@@ -1,0 +1,784 @@
+//! GPUI view rendering the embedded worktree PTY terminal dock (`Ctrl+\``).
+//!
+//! Renders styled VT100 cells using `surco_tokens::Theme` ANSI palette colors,
+//! supports keyboard input, `Cmd+C`/`Cmd+V` clipboard, scrollback wheel navigation,
+//! live resize, and clean remote/Windows read-only fallback with zero local PTY spawns.
+
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::time::Duration;
+
+use gpui::{
+    div, prelude::*, px, Context, Entity, FocusHandle, Focusable, Render, SharedString, Window,
+};
+#[cfg(unix)]
+use gpui::{ClipboardItem, KeyDownEvent, MouseButton, ScrollEvent};
+
+use crate::theme::{mono_font_family, DesktopTheme};
+use crate::workspace::DesktopStore;
+#[cfg(unix)]
+use crate::workspace::FocusedPane;
+
+#[cfg(unix)]
+use crate::terminal::pty_unix::{
+    CellColor, TerminalSnapshot, UnixPtySession, DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS,
+};
+
+/// Minimum repaint interval in milliseconds for coalescing high-throughput PTY output (`~60fps`).
+#[cfg(unix)]
+const PTY_REPAINT_COALESCE_MS: u64 = 16;
+
+/// Header height in logical pixels for the terminal dock tab strip (`28px`).
+const TERMINAL_HEADER_PX: f32 = 28.0;
+
+/// Scrollback lines moved per mouse-wheel scroll step (`3` lines).
+#[cfg(unix)]
+const SCROLLBACK_WHEEL_LINES: usize = 3;
+
+/// Approximate monospace cell width-to-font-size ratio used for live PTY column calculation (`0.6`).
+#[cfg(unix)]
+const MONO_CELL_WIDTH_RATIO: f32 = 0.60;
+
+/// Vertical padding inside the PTY viewport subtracted when computing live row count (`12px`).
+#[cfg(unix)]
+const TERMINAL_VPAD_PX: f32 = 12.0;
+
+/// Horizontal padding inside the PTY viewport subtracted when computing live column count (`20px`).
+#[cfg(unix)]
+const TERMINAL_HPAD_PX: f32 = 20.0;
+
+/// Titlebar + status bar chrome height subtracted when the bottom terminal dock is maximized (`62px`).
+#[cfg(unix)]
+const TERMINAL_MAXIMIZED_CHROME_PX: f32 = 62.0;
+
+/// GPUI entity managing the bottom-dock embedded PTY terminal (or remote/Windows fallback).
+pub struct TerminalPane {
+    store: Entity<DesktopStore>,
+    focus: FocusHandle,
+    #[cfg(unix)]
+    session: Option<UnixPtySession>,
+    #[cfg(unix)]
+    session_cwd: Option<PathBuf>,
+    #[cfg(unix)]
+    spawn_error: Option<String>,
+    #[cfg(unix)]
+    scrollback_offset: usize,
+    #[cfg(unix)]
+    rows: u16,
+    #[cfg(unix)]
+    cols: u16,
+    #[cfg(unix)]
+    _pump_task: Option<gpui::Task<()>>,
+}
+
+impl Focusable for TerminalPane {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl TerminalPane {
+    /// Creates a new [`TerminalPane`] observing `store`.
+    pub fn new(store: Entity<DesktopStore>, cx: &mut Context<Self>) -> Self {
+        let pane = Self {
+            store,
+            focus: cx.focus_handle(),
+            #[cfg(unix)]
+            session: None,
+            #[cfg(unix)]
+            session_cwd: None,
+            #[cfg(unix)]
+            spawn_error: None,
+            #[cfg(unix)]
+            scrollback_offset: 0,
+            #[cfg(unix)]
+            rows: DEFAULT_TERMINAL_ROWS,
+            #[cfg(unix)]
+            cols: DEFAULT_TERMINAL_COLS,
+            #[cfg(unix)]
+            _pump_task: None,
+        };
+        cx.observe(&pane.store, |this, _, cx| {
+            this.sync_worktree_if_open(cx);
+            cx.notify();
+        })
+        .detach();
+        pane
+    }
+
+    /// Ensures a live Unix PTY exists when the dock is open on a local worktree, or tears it
+    /// down when switching to a remote server.
+    pub fn sync_worktree_if_open(&mut self, cx: &mut Context<Self>) {
+        let (is_open, is_remote, is_preview, worktree) = {
+            let s = self.store.read(cx);
+            (
+                s.bottom_dock_open,
+                s.active_daemon.is_remote,
+                s.active_daemon.is_preview,
+                s.active_local_worktree(),
+            )
+        };
+        #[cfg(unix)]
+        {
+            if is_remote || !is_open {
+                if is_remote {
+                    self.stop_session();
+                }
+                return;
+            }
+            let target_dir = if is_preview {
+                std::env::current_dir().ok()
+            } else {
+                worktree
+            };
+            let Some(dir) = target_dir else {
+                self.stop_session();
+                return;
+            };
+            let needs_spawn = self.session.is_none()
+                || self.session_cwd.as_ref() != Some(&dir)
+                || self
+                    .session
+                    .as_ref()
+                    .is_some_and(UnixPtySession::has_exited);
+            if needs_spawn {
+                self.start_in_dir(dir, cx);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            drop((is_open, is_remote, is_preview, worktree));
+        }
+    }
+
+    /// Starts (or restarts) a Unix PTY shell inside `dir`.
+    #[cfg(unix)]
+    pub fn start_in_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.stop_session();
+        match UnixPtySession::spawn(&dir, self.rows, self.cols) {
+            Ok(session) => {
+                let mut rx = session.subscribe_updates();
+                self.session_cwd = Some(dir);
+                self.spawn_error = None;
+                self.scrollback_offset = 0;
+                self.session = Some(session);
+                self._pump_task = Some(cx.spawn(async move |entity, cx| {
+                    while rx.changed().await.is_ok() {
+                        // Notify immediately on leading edge for snappy interactive echo,
+                        // then coalesce trailing burst bytes within one 60fps frame window.
+                        if entity
+                            .update(cx, |_, cx| {
+                                cx.notify();
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(PTY_REPAINT_COALESCE_MS))
+                            .await;
+                    }
+                }));
+            }
+            Err(err) => {
+                self.spawn_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Stops and drops the active Unix PTY session cleanly.
+    #[cfg(unix)]
+    pub fn stop_session(&mut self) {
+        self._pump_task = None;
+        self.session = None;
+        self.session_cwd = None;
+        self.scrollback_offset = 0;
+    }
+
+    /// Resizes the active PTY grid cleanly when container geometry changes.
+    #[cfg(unix)]
+    pub fn resize_grid(&mut self, rows: u16, cols: u16, cx: &mut Context<Self>) {
+        if self.apply_grid_dimensions(rows, cols) {
+            cx.notify();
+        }
+    }
+
+    #[cfg(unix)]
+    fn apply_grid_dimensions(&mut self, rows: u16, cols: u16) -> bool {
+        let rows = rows.max(4);
+        let cols = cols.max(20);
+        if self.rows == rows && self.cols == cols {
+            return false;
+        }
+        self.rows = rows;
+        self.cols = cols;
+        if let Some(ref session) = self.session {
+            // best-effort: PTY may have already exited.
+            let _ = session.resize(rows, cols);
+        }
+        true
+    }
+
+    /// Returns the currently active terminal plain-text contents (for clipboard copy & tests).
+    #[must_use]
+    pub fn plain_contents(&self) -> String {
+        #[cfg(unix)]
+        {
+            self.session
+                .as_ref()
+                .map(UnixPtySession::contents)
+                .unwrap_or_default()
+        }
+        #[cfg(not(unix))]
+        {
+            String::new()
+        }
+    }
+
+    /// Returns `true` when this pane currently holds a running local PTY process.
+    #[must_use]
+    pub fn has_live_pty(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.session.as_ref().is_some_and(|s| !s.has_exited())
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    #[cfg(unix)]
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let primary = if cfg!(target_os = "macos") {
+            ks.modifiers.platform
+        } else {
+            ks.modifiers.control && ks.modifiers.shift
+        };
+        if primary && ks.key.eq_ignore_ascii_case("c") {
+            let text = self.plain_contents();
+            if !text.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if primary && ks.key.eq_ignore_ascii_case("v") {
+            if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                if let Some(ref session) = self.session {
+                    // best-effort: PTY write fails only after shell exit.
+                    let _ = session.write_bytes(text.as_bytes());
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        // Preserve global Cmd shortcuts and Ctrl+` toggle for the parent workstation.
+        if ks.modifiers.platform || (ks.modifiers.control && ks.key == "`") {
+            return;
+        }
+
+        let Some(bytes) = encode_keystroke_for_pty(ks) else {
+            return;
+        };
+        if let Some(ref session) = self.session {
+            if self.scrollback_offset > 0 {
+                self.scrollback_offset = 0;
+                session.set_scrollback(0);
+            }
+            // best-effort: PTY write fails only after shell exit.
+            let _ = session.write_bytes(&bytes);
+            cx.stop_propagation();
+        }
+    }
+
+    #[cfg(unix)]
+    fn handle_scroll_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        let delta_y = match event.delta {
+            gpui::ScrollDelta::Lines(p) => p.y,
+            gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / 16.0,
+        };
+        if delta_y > 0.0 {
+            self.scrollback_offset = self
+                .scrollback_offset
+                .saturating_add(SCROLLBACK_WHEEL_LINES);
+        } else if delta_y < 0.0 {
+            self.scrollback_offset = self
+                .scrollback_offset
+                .saturating_sub(SCROLLBACK_WHEEL_LINES);
+        }
+        if let Some(ref session) = self.session {
+            session.set_scrollback(self.scrollback_offset);
+        }
+        cx.notify();
+    }
+
+    fn render_remote_or_unsupported_fallback(
+        &self,
+        theme: &DesktopTheme,
+        reason: &str,
+        _cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let store = self.store.clone();
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(8.0))
+            .bg(theme.surface_base())
+            .px(px(16.0))
+            .child(
+                div()
+                    .text_size(theme.scaled(12.5))
+                    .text_color(theme.ink_muted())
+                    .child(SharedString::from(reason.to_string())),
+            )
+            .child(
+                div()
+                    .id("terminal-open-readonly-inspector")
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                    .border_1()
+                    .border_color(theme.border_default())
+                    .bg(theme.surface_raised())
+                    .hover(|s| s.bg(theme.control_highlight()))
+                    .text_size(theme.scaled(12.0))
+                    .text_color(theme.tone_accent_fg())
+                    .child("Open read-only file inspector ->")
+                    .on_click(move |_, _, cx| {
+                        store.update(cx, |s, cx| {
+                            let first_file = s
+                                .file_trees
+                                .get(&s.active_session_id)
+                                .and_then(|files| files.first())
+                                .map(|f| f.path.clone())
+                                .unwrap_or_else(|| "README.md".to_string());
+                            s.open_file_tab(first_file, Some(1));
+                            s.bottom_dock_open = false;
+                            cx.notify();
+                        });
+                    }),
+            )
+            .into_any_element()
+    }
+
+    #[cfg(unix)]
+    fn render_unix_cells(
+        &self,
+        snap: &TerminalSnapshot,
+        theme: &DesktopTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let mono = mono_font_family();
+        let line_h = theme.code_line_px();
+        let font_sz = theme.code_px();
+        let default_fg = theme.ink_body();
+        let default_bg = theme.surface_base();
+
+        let mut rows_el = div()
+            .id("terminal-pty-viewport")
+            .key_context("Terminal")
+            .track_focus(&self.focus)
+            .flex_1()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(default_bg)
+            .px(px(10.0))
+            .py(px(6.0))
+            .font_family(mono)
+            .text_size(font_sz)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.focus, cx);
+                    this.store.update(cx, |s, cx| {
+                        s.focused_pane = FocusedPane::Terminal;
+                        cx.notify();
+                    });
+                }),
+            )
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_scroll(cx.listener(|this, ev, _, cx| {
+                this.handle_scroll_wheel(ev, cx);
+            }));
+
+        for (row_idx, cells) in snap.lines.iter().enumerate() {
+            let mut row_div = div().flex().flex_row().items_center().h(line_h);
+            let mut run_text = String::new();
+            let mut run_fg = default_fg;
+            let mut run_bg: Option<gpui::Hsla> = None;
+            let mut run_bold = false;
+
+            let flush = |parent: gpui::Div,
+                         text: &mut String,
+                         fg: gpui::Hsla,
+                         bg: Option<gpui::Hsla>,
+                         bold: bool|
+             -> gpui::Div {
+                if text.is_empty() {
+                    return parent;
+                }
+                let chunk = std::mem::take(text);
+                let mut span = div().text_color(fg).child(SharedString::from(chunk));
+                if let Some(bg_col) = bg {
+                    span = span.bg(bg_col);
+                }
+                if bold {
+                    span = span.font_weight(gpui::FontWeight::SEMIBOLD);
+                }
+                parent.child(span)
+            };
+
+            let cursor_on_row = !snap.hide_cursor
+                && snap.scrollback_offset == 0
+                && usize::from(snap.cursor.0) == row_idx;
+            let cursor_col = usize::from(snap.cursor.1);
+
+            for (col_idx, cell) in cells.iter().enumerate() {
+                let is_cursor = cursor_on_row && col_idx == cursor_col;
+                let (fg, bg) =
+                    resolve_cell_colors(cell.fg, cell.bg, cell.inverse || is_cursor, theme);
+                let bg_opt = if bg == default_bg { None } else { Some(bg) };
+                if fg != run_fg || bg_opt != run_bg || cell.bold != run_bold {
+                    row_div = flush(row_div, &mut run_text, run_fg, run_bg, run_bold);
+                    run_fg = fg;
+                    run_bg = bg_opt;
+                    run_bold = cell.bold;
+                }
+                run_text.push_str(&cell.text);
+            }
+            if run_bg.is_none() && !cursor_on_row {
+                let trimmed = run_text.trim_end().to_string();
+                run_text = if trimmed.is_empty() {
+                    " ".to_string()
+                } else {
+                    trimmed
+                };
+            }
+            row_div = flush(row_div, &mut run_text, run_fg, run_bg, run_bold);
+            rows_el = rows_el.child(row_div);
+        }
+
+        rows_el.into_any_element()
+    }
+}
+
+impl Render for TerminalPane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (theme, is_remote, maximized, active_label, dock_h, left_w, right_w) = {
+            let s = self.store.read(cx);
+            let short = s
+                .active_run()
+                .map(|r| format!("r/{}", r.id.short_id()))
+                .unwrap_or_else(|| "workspace".to_string());
+            let lw = if s.left_dock_open {
+                s.left_dock_px
+            } else {
+                0.0
+            };
+            let rw = if s.right_dock_open {
+                s.right_dock_px
+            } else {
+                0.0
+            };
+            (
+                s.theme,
+                s.active_daemon.is_remote,
+                s.bottom_dock_maximized,
+                short,
+                s.bottom_dock_px,
+                lw,
+                rw,
+            )
+        };
+
+        #[cfg(unix)]
+        if !is_remote && self.session.is_some() {
+            let vp = window.viewport_size();
+            let vp_w = f32::from(vp.width);
+            let vp_h = f32::from(vp.height);
+            let avail_w = (vp_w - left_w - right_w - TERMINAL_HPAD_PX).max(160.0);
+            let pane_h = if maximized {
+                (vp_h - TERMINAL_MAXIMIZED_CHROME_PX).max(120.0)
+            } else {
+                dock_h
+            };
+            let avail_h =
+                (pane_h - f32::from(theme.scaled(TERMINAL_HEADER_PX)) - TERMINAL_VPAD_PX).max(64.0);
+            let cell_h = f32::from(theme.code_line_px()).max(12.0);
+            let cell_w = (f32::from(theme.code_px()) * MONO_CELL_WIDTH_RATIO).max(6.0);
+            let target_rows = (avail_h / cell_h).floor().clamp(4.0, 200.0) as u16;
+            let target_cols = (avail_w / cell_w).floor().clamp(20.0, 400.0) as u16;
+            self.apply_grid_dimensions(target_rows, target_cols);
+        }
+        #[cfg(not(unix))]
+        drop((window, dock_h, left_w, right_w));
+
+        let shell_title = {
+            #[cfg(unix)]
+            {
+                self.session
+                    .as_ref()
+                    .map(|s| format!("{} - {active_label}", s.shell_label()))
+                    .unwrap_or_else(|| format!("shell - {active_label}"))
+            }
+            #[cfg(not(unix))]
+            {
+                format!("terminal - {active_label}")
+            }
+        };
+
+        let store_max = self.store.clone();
+        let store_close = self.store.clone();
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .h(theme.scaled(TERMINAL_HEADER_PX))
+            .px(px(10.0))
+            .bg(theme.surface_subtle())
+            .border_b_1()
+            .border_color(theme.border_subtle())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(theme.scaled(11.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.ink_muted())
+                            .child("TERMINAL"),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono_font_family())
+                            .text_size(theme.mono_compact_px())
+                            .text_color(theme.ink_primary())
+                            .child(SharedString::from(shell_title)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .when(cfg!(unix) && !is_remote, |row| {
+                        row.child(
+                            div()
+                                .id("terminal-restart-btn")
+                                .cursor_pointer()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                                .hover(|s| s.bg(theme.control_highlight()))
+                                .text_size(theme.scaled(11.5))
+                                .text_color(theme.ink_muted())
+                                .child("Restart")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    #[cfg(unix)]
+                                    {
+                                        let dir = {
+                                            let s = this.store.read(cx);
+                                            if s.active_daemon.is_preview {
+                                                s.active_local_worktree()
+                                                    .or_else(|| std::env::current_dir().ok())
+                                            } else {
+                                                s.active_local_worktree()
+                                            }
+                                        };
+                                        if let Some(dir) = dir {
+                                            this.start_in_dir(dir, cx);
+                                        }
+                                    }
+                                    #[cfg(not(unix))]
+                                    drop((this, cx));
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("terminal-maximize-btn")
+                            .cursor_pointer()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                            .hover(|s| s.bg(theme.control_highlight()))
+                            .text_size(theme.scaled(11.5))
+                            .text_color(theme.ink_muted())
+                            .child(if maximized { "Restore" } else { "Max" })
+                            .on_click(move |_, _, cx| {
+                                store_max.update(cx, |s, cx| {
+                                    s.bottom_dock_maximized = !s.bottom_dock_maximized;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("terminal-close-btn")
+                            .cursor_pointer()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                            .hover(|s| s.bg(theme.control_highlight()))
+                            .text_size(theme.scaled(12.0))
+                            .text_color(theme.ink_muted())
+                            .child("×")
+                            .on_click(move |_, _, cx| {
+                                store_close.update(cx, |s, cx| {
+                                    s.bottom_dock_open = false;
+                                    s.bottom_dock_maximized = false;
+                                    s.persist_geometry();
+                                    cx.notify();
+                                });
+                            }),
+                    ),
+            );
+
+        let body: gpui::AnyElement = if is_remote {
+            self.render_remote_or_unsupported_fallback(
+                &theme,
+                "Embedded terminal requires a local worktree (connected to a remote server).",
+                cx,
+            )
+        } else {
+            #[cfg(unix)]
+            {
+                if let Some(ref err) = self.spawn_error {
+                    self.render_remote_or_unsupported_fallback(&theme, err, cx)
+                } else if let Some(ref session) = self.session {
+                    let snap = session.snapshot();
+                    self.render_unix_cells(&snap, &theme, cx)
+                } else {
+                    self.render_remote_or_unsupported_fallback(
+                        &theme,
+                        "No local worktree available for this session.",
+                        cx,
+                    )
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                self.render_remote_or_unsupported_fallback(
+                    &theme,
+                    "Embedded local worktree terminal is available on Unix hosts; remote file inspection is active.",
+                    cx,
+                )
+            }
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(theme.surface_base())
+            .border_t_1()
+            .border_color(theme.border_subtle())
+            .child(header)
+            .child(body)
+    }
+}
+
+#[cfg(unix)]
+fn resolve_cell_colors(
+    fg: CellColor,
+    bg: CellColor,
+    inverse: bool,
+    theme: &DesktopTheme,
+) -> (gpui::Hsla, gpui::Hsla) {
+    let mut fg_col = match fg {
+        CellColor::Default => theme.ink_body(),
+        CellColor::Indexed(i) => theme.ansi_color(i),
+        CellColor::Rgb(r, g, b) => crate::theme::rgb_to_hsla(surco_tokens::Rgb(r, g, b)),
+    };
+    let mut bg_col = match bg {
+        CellColor::Default => theme.surface_base(),
+        CellColor::Indexed(i) => theme.ansi_color(i),
+        CellColor::Rgb(r, g, b) => crate::theme::rgb_to_hsla(surco_tokens::Rgb(r, g, b)),
+    };
+    if inverse {
+        std::mem::swap(&mut fg_col, &mut bg_col);
+    }
+    (fg_col, bg_col)
+}
+
+#[cfg(unix)]
+fn encode_keystroke_for_pty(ks: &gpui::Keystroke) -> Option<Vec<u8>> {
+    if ks.modifiers.control && ks.key.len() == 1 {
+        let ch = ks.key.bytes().next()?;
+        if ch.is_ascii_alphabetic() {
+            let ctrl = ch.to_ascii_lowercase().saturating_sub(b'a') + 1;
+            return Some(vec![ctrl]);
+        }
+        let special = match ch {
+            b'[' => Some(0x1b),
+            b'\\' => Some(0x1c),
+            b']' => Some(0x1d),
+            b'^' => Some(0x1e),
+            b'_' => Some(0x1f),
+            _ => None,
+        };
+        if let Some(byte) = special {
+            return Some(vec![byte]);
+        }
+    }
+    if ks.modifiers.alt && !ks.modifiers.control && !ks.modifiers.platform {
+        if let Some(ref ch) = ks.key_char {
+            if !ch.is_empty() {
+                let mut seq = Vec::with_capacity(1 + ch.len());
+                seq.push(0x1b);
+                seq.extend_from_slice(ch.as_bytes());
+                return Some(seq);
+            }
+        } else if ks.key.len() == 1 {
+            let mut seq = Vec::with_capacity(2);
+            seq.push(0x1b);
+            seq.extend_from_slice(ks.key.as_bytes());
+            return Some(seq);
+        }
+    }
+    let bytes: &[u8] = match ks.key.as_str() {
+        "enter" => b"\r",
+        "backspace" => b"\x7f",
+        "tab" => b"\t",
+        "escape" => b"\x1b",
+        "up" => b"\x1b[A",
+        "down" => b"\x1b[B",
+        "right" => b"\x1b[C",
+        "left" => b"\x1b[D",
+        "home" => b"\x1b[H",
+        "end" => b"\x1b[F",
+        "delete" => b"\x1b[3~",
+        "space" => b" ",
+        _ => {
+            if let Some(ref ch) = ks.key_char {
+                return Some(ch.as_bytes().to_vec());
+            }
+            if ks.key.len() == 1 {
+                return Some(ks.key.as_bytes().to_vec());
+            }
+            return None;
+        }
+    };
+    Some(bytes.to_vec())
+}

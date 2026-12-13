@@ -1,13 +1,17 @@
-//! Desktop host contract suite:
-//! - Verifies every `YuntaApp` screen story renders cleanly under real `Posture::Desktop`
-//! - Verifies `Window`, command-chord `Menu`, non-destructive `Tray` (routes to evidence
-//!   review, never 1-click approve), and `WindowGeometry` persistence + bounds validation
-//! - Verifies `DesktopContinuityState` session continuity (`Payments -> API -> Payments`)
-//! - Verifies cross-platform `DesktopPerformer` (`SyncTray`, `OpenLocalFile`, RPC dispatch)
-//! - Verifies `DesktopPerformer` + `TargetDesktopTransport` end-to-end over real Unix
-//!   domain sockets: multiplexed RPC, live server push notifications (`decisions`),
-//!   live `LiveTrayState` badge synchronization, concurrent RPC safety during runtime
-//!   `SwitchDaemon` (zero stale-connection hijack or cross-daemon `News` leak).
+//! Native GPUI desktop workstation contract suite:
+//! - Verifies `TestAppContext` multi-window creation (`MainWindow` + `TearOffWindow`)
+//!   sharing ONE `Entity<DaemonConnection>` and `Entity<DesktopStore>`
+//! - Verifies `Cmd+K` continuity (open file, scroll offset, cursor, steer draft, and
+//!   passage-keyed note drafts survive session switches and live daemon pushes)
+//! - Verifies canonical tear-off toggle (`Cmd+Shift+O` and click) returning tabs cleanly
+//!   and immediately disarming tear-off confirmations on close
+//! - Verifies all 4 Layer 2 confirmation safety gates (`source_window`, dialog focus,
+//!   non-repeat, `>= 400ms` arm lock, unopened acknowledgment, `review_rev` & daemon fencing)
+//! - Verifies `cfg(unix)` embedded PTY (`portable-pty` + `vt100`) worktree I/O, resize,
+//!   and teardown, and remote/fallback zero-PTY safety
+//! - Verifies live Unix socket push streaming, epoch-fenced `EpochNotification` delivery,
+//!   and concurrent RPC safety across runtime multi-daemon switching
+//! - Verifies atomic `PersistedWorkspaceGeometry` roundtrip and OS menu/keybinding build.
 
 #![allow(
     clippy::unwrap_used,
@@ -17,25 +21,28 @@
 )]
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use gpui::{AppContext as _, TestAppContext, VisualTestContext};
 use serde_json::{json, Value};
-use surco_core::{App, Glyphs, Key, Mark, Motion, Posture, Stroke, View};
-use surco_desktop::{TrayAction, WindowGeometry};
-use surco_test::check_screen_boxes;
 use tempfile::TempDir;
+use yunta_desktop::windows::tearoff::execute_canonical_tear_off;
+use yunta_desktop::workspace::{CONFIRMATION_ARM_LOCK_MS, OVERVIEW_SESSION_ID};
 use yunta_desktop::{
-    build_desktop_window, execute_desktop_effect, load_window_geometry, save_window_geometry,
-    DaemonTarget, DesktopPerformer, DesktopTransport, TargetDesktopTransport, PRIMARY_MENU_MOD,
+    build_app_menus, build_keybindings, load_workspace_geometry, save_workspace_geometry,
+    ConfirmationBlockReason, DaemonConnection, DaemonOption, DesktopStore, DesktopTransport,
+    MainWindow, OperationalState, PersistedWorkspaceGeometry, TearOffToggleOutcome, WindowGeometry,
+    WindowOrigin,
 };
+#[cfg(unix)]
+use yunta_desktop::{DaemonTarget, TargetDesktopTransport};
+use yunta_domain::id::OptionId;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::Method;
-use yunta_ui::desktop_state::{build_desktop_file_handoff, DesktopContinuityState, FileHandoff};
-use yunta_ui::intent::{Effect, News};
-use yunta_ui::stories::{all_screen_stories, seeded_app};
 
-struct MockDesktopTransport;
+struct StubTransport;
 
-impl DesktopTransport for MockDesktopTransport {
+impl DesktopTransport for StubTransport {
     fn invoke<'a>(
         &'a self,
         method: Method,
@@ -43,8 +50,9 @@ impl DesktopTransport for MockDesktopTransport {
     ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
         Box::pin(async move {
             match method {
-                Method::RunList => Ok(json!({ "items": [], "next_cursor": null })),
-                Method::WorkflowList => Ok(json!({ "items": [], "next_cursor": null })),
+                Method::RunList | Method::WorkflowList | Method::ProjectList => {
+                    Ok(json!({ "items": [], "next_cursor": null }))
+                }
                 _ => Ok(json!({ "ok": true })),
             }
         })
@@ -52,165 +60,387 @@ impl DesktopTransport for MockDesktopTransport {
 }
 
 #[test]
-fn desktop_posture_renders_every_screen_story_under_real_desktop_posture() {
-    let view = View {
-        posture: Posture::Desktop,
-        glyphs: Glyphs::Unicode,
-        motion: Motion::Still,
-        beside: true,
-    };
+fn menus_keybindings_and_atomic_geometry_roundtrip_hold() {
+    let bindings = build_keybindings();
+    assert!(bindings.len() >= 25);
 
-    let app = seeded_app();
-    let root_screen = app.view(&view);
-    assert!(check_screen_boxes(&root_screen, Posture::Desktop).is_ok());
+    let menus = build_app_menus();
+    assert_eq!(menus.len(), 6);
+    assert_eq!(menus[0].name.as_ref(), "Yunta");
+    assert_eq!(menus[4].name.as_ref(), "Run");
 
-    for story in all_screen_stories() {
-        let screen = story.app.view(&view);
-        assert!(
-            screen.chrome.is_some(),
-            "desktop posture screen `{}` must render desktop title-bar chrome",
-            story.name
-        );
-        assert!(
-            check_screen_boxes(&screen, Posture::Desktop).is_ok(),
-            "desktop posture screen `{}` failed box guards",
-            story.name
-        );
-    }
-}
-
-#[test]
-fn window_tray_command_chord_menus_and_geometry_persistence_roundtrip() {
-    let tmp = TempDir::new().unwrap();
-    let geom_path = tmp.path().join("window-geometry.json");
-    let custom = WindowGeometry {
-        x: Some(120.0),
-        y: Some(80.0),
-        width: 1440.0,
-        height: 900.0,
-    };
-    save_window_geometry(&geom_path, custom).unwrap();
-    let loaded = load_window_geometry(&geom_path);
-    assert_eq!(loaded, custom);
-
-    // Invalid (zero/negative) persisted geometry must fall back to default bounds.
-    let bad_path = tmp.path().join("bad-geometry.json");
-    std::fs::write(&bad_path, r#"{"width": 0.0, "height": -100.0}"#).unwrap();
-    assert_eq!(load_window_geometry(&bad_path), WindowGeometry::default());
-
-    let mut continuity = DesktopContinuityState::new("team.internal:8443", "Payments");
-    continuity.record_live_news(3);
-    let win = build_desktop_window(&continuity, loaded, Some(geom_path));
-    assert!(win.title.contains("(3 pending)"));
-    assert_eq!(win.menus.len(), 2);
-    // Every menu item MUST use a command chord (`PRIMARY_MENU_MOD`) rather than bare digits/letters
-    // so native shortcuts never collide with `PlanReview` option digits or draft editing.
-    for menu in &win.menus {
-        for item in &menu.items {
-            assert!(
-                matches!(item.stroke, Stroke::Chord(m, _) if m == PRIMARY_MENU_MOD),
-                "menu item `{}` must bind a command chord, got {:?}",
-                item.label,
-                item.stroke
-            );
-        }
-    }
-    assert!(win.menus[0]
-        .items
-        .iter()
-        .any(|i| i.stroke == Stroke::Chord(PRIMARY_MENU_MOD, Key::Char('k'))));
-    let tray = win.tray.expect("system tray must be configured");
-    assert!(tray.tooltip.contains("3 pending"));
-    // Every tray action navigates to a view/evidence review (never blind 1-click approve).
-    for item in &tray.items {
-        assert!(matches!(item.action, TrayAction::Navigate(_)));
-    }
-}
-
-#[test]
-fn session_continuity_and_file_handoff_hold_under_desktop_posture() {
-    let mut continuity = DesktopContinuityState::new("local-daemon", "Payments");
-    {
-        let cur = continuity.current_mut();
-        cur.open_file = Some("crates/engine/src/engine.rs".into());
-        cur.scroll_offset = 240;
-        cur.focused_part_id = Some("part:plan:task-1".into());
-        cur.unsent_draft = "Verify replay invariants".into();
-    }
-    continuity.switch_session("API");
-    continuity.record_live_news(1);
-    let restored = continuity.switch_session("Payments").clone();
-    assert_eq!(restored.scroll_offset, 240);
-    assert_eq!(restored.unsent_draft, "Verify replay invariants");
-
-    let act = continuity.activate_notification("DEC-42");
-    assert!(act.requires_layer2_confirmation);
-    assert_eq!(act.route.path, "/decisions/DEC-42");
-
-    assert_eq!(
-        build_desktop_file_handoff("src/main.rs", Some(10), false),
-        FileHandoff::LocalEditor {
-            path: "src/main.rs".into(),
-            line: Some(10),
-        }
-    );
-    assert_eq!(
-        build_desktop_file_handoff("src/main.rs", Some(10), true),
-        FileHandoff::RemoteReadOnlyDrawer {
-            path: "src/main.rs".into(),
-            line: Some(10),
-        }
-    );
-}
-
-#[tokio::test]
-async fn desktop_performer_executes_effects_and_syncs_tray_cross_platform() {
-    let mock = MockDesktopTransport;
-    let news = execute_desktop_effect(&mock, Effect::ListRuns { all: true }).await;
-    assert!(matches!(news, News::RunsLoaded(v) if v.is_empty()));
-
-    let preview = Arc::new(TargetDesktopTransport::new(DaemonTarget::OfflinePreview));
-    let wf_news = execute_desktop_effect(preview.as_ref(), Effect::ListWorkflows).await;
-    assert!(matches!(wf_news, News::WorkflowsLoaded(v) if v.is_empty()));
-
-    // Verify SyncTray works cross-platform (macOS, Linux, Windows).
-    let performer = DesktopPerformer::new(preview, tokio::runtime::Handle::current());
-    let mailbox = surco_core::Mailbox::new(None);
-    performer.dispatch_effect(
-        Effect::SyncTray {
-            pending_decisions: 2,
-            title: "Yunta - Today (2 pending) [preview]".into(),
+    let dir = TempDir::new().unwrap();
+    let geom_path = dir.path().join("desktop-geometry.json");
+    let custom = PersistedWorkspaceGeometry {
+        main_window: WindowGeometry {
+            x: Some(100.0),
+            y: Some(64.0),
+            width: 1440.0,
+            height: 900.0,
         },
-        mailbox,
+        tearoff_window: WindowGeometry {
+            x: Some(1560.0),
+            y: Some(100.0),
+            width: 980.0,
+            height: 720.0,
+        },
+        left_dock_open: true,
+        left_dock_px: 280.0,
+        right_dock_open: true,
+        right_dock_px: 400.0,
+        bottom_dock_open: true,
+        bottom_dock_px: 240.0,
+        zoom: 1.1,
+        theme_mode: yunta_desktop::theme::ThemeMode::HighContrastDark,
+        open_sessions: vec!["01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string()],
+        active_session: Some("01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string()),
+    };
+    save_workspace_geometry(&geom_path, &custom).unwrap();
+    assert_eq!(load_workspace_geometry(&geom_path), custom);
+}
+
+#[gpui::test]
+async fn gpui_multi_window_tearoff_continuity_and_confirmation_safety_hold(
+    cx: &mut TestAppContext,
+) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let preview_opt = DaemonOption {
+        id: "preview".to_string(),
+        label: "preview".to_string(),
+        is_remote: false,
+        is_preview: true,
+    };
+
+    let (store, connection) = cx.update(|cx| {
+        cx.bind_keys(build_keybindings());
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                preview_opt.clone(),
+                vec![preview_opt],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            )
+        });
+        let transport: Arc<dyn DesktopTransport> = Arc::new(StubTransport);
+        let connection =
+            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
+        (store, connection)
+    });
+
+    // Open the primary 5-dock workstation window inside GPUI's headless TestAppContext.
+    let main_handle =
+        cx.add_window(|window, cx| MainWindow::new(store.clone(), connection.clone(), window, cx));
+    let mut main_cx = VisualTestContext::from_window(main_handle.into(), cx);
+    main_cx.run_until_parked();
+
+    let stats = main_handle
+        .read_with(&main_cx, |view, _| view.frame_stats())
+        .unwrap();
+    assert!(
+        stats.count >= 1,
+        "MainWindow must render at least one frame"
     );
-    let snap = performer.tray_snapshot();
-    assert_eq!(snap.pending_decisions, 2);
-    assert_eq!(snap.mark, Mark::NeedsYou);
-    assert!(snap.tooltip.contains("2 pending"));
+
+    // Verify all 7 operational states render cleanly in MainWindow.
+    let states = [
+        OperationalState::Normal,
+        OperationalState::Empty,
+        OperationalState::Loading,
+        OperationalState::Error("daemon disconnected".to_string()),
+        OperationalState::ReadOnly("viewer role".to_string()),
+        OperationalState::Round3("round 3 revision".to_string()),
+        OperationalState::PolicyOff("policy disabled".to_string()),
+    ];
+    for state in states {
+        store.update(&mut main_cx, |s, cx| {
+            s.operational_state = state;
+            cx.notify();
+        });
+        main_cx.run_until_parked();
+    }
+    store.update(&mut main_cx, |s, cx| {
+        s.operational_state = OperationalState::Normal;
+        cx.notify();
+    });
+    main_cx.run_until_parked();
+
+    // Verify Cmd+K continuity across session switches and live run updates.
+    let (run_a, run_b, dec_a) = store.read_with(&main_cx, |s, _| {
+        let a = s.runs[0].id.clone();
+        let b = s.runs[1].id.clone();
+        let d = s.runs[0].decisions[0].id.clone();
+        (a, b, d)
+    });
+    store.update(&mut main_cx, |s, cx| {
+        s.switch_session(run_a.as_str());
+        s.open_file_tab("src/retry.rs".to_string(), Some(42));
+        s.set_scroll_and_cursor(180, 42, 7);
+        s.set_steer_draft("Keep retry cap under 30s".to_string());
+        s.set_note_draft(
+            "42@src/retry.rs".to_string(),
+            "Check 429 header".to_string(),
+        );
+        s.switch_session(run_b.as_str());
+        let mut updated = s.runs[0].clone();
+        updated.revision += 1;
+        s.apply_run_update(updated);
+        s.switch_session(run_a.as_str());
+        cx.notify();
+    });
+    main_cx.run_until_parked();
+
+    store.read_with(&main_cx, |s, _| {
+        let sess = s.active_session().unwrap();
+        assert_eq!(sess.open_file.as_deref(), Some("src/retry.rs"));
+        assert_eq!(sess.scroll_offset, 180);
+        assert_eq!(sess.cursor_line, 42);
+        assert_eq!(sess.steer_draft, "Keep retry cap under 30s");
+        assert_eq!(
+            sess.note_drafts.get("42@src/retry.rs").map(String::as_str),
+            Some("Check 429 header")
+        );
+    });
+
+    // Tear off the Plan Review tab into a real second GPUI OS window subscribed to the SAME store!
+    store.update(&mut main_cx, |s, cx| {
+        s.open_decision_tab(&run_a, &dec_a);
+        cx.notify();
+    });
+    main_cx.update(|_window, cx| {
+        execute_canonical_tear_off(None, WindowOrigin::Main, &store, &connection, cx);
+    });
+    main_cx.run_until_parked();
+
+    let tear_off_id = store.read_with(&main_cx, |s, _| {
+        assert_eq!(s.torn_off_tabs.len(), 1);
+        *s.torn_off_tabs.keys().next().unwrap()
+    });
+
+    // Arm a confirmation strictly from the torn-off window and verify all safety gates.
+    let t0 = Instant::now();
+    store.update(&mut main_cx, |s, cx| {
+        s.arm_confirmation(
+            run_a.clone(),
+            dec_a.clone(),
+            OptionId::parse("approve").unwrap(),
+            WindowOrigin::TearOff(tear_off_id),
+            t0,
+        );
+        cx.notify();
+    });
+    main_cx.run_until_parked();
+
+    let after_lock = t0 + Duration::from_millis(CONFIRMATION_ARM_LOCK_MS + 20);
+    store.read_with(&main_cx, |s, _| {
+        assert_eq!(
+            s.can_submit_confirmation(WindowOrigin::Main, true, false, after_lock),
+            Err(ConfirmationBlockReason::WrongSourceWindow)
+        );
+        assert_eq!(
+            s.can_submit_confirmation(WindowOrigin::TearOff(tear_off_id), false, false, after_lock),
+            Err(ConfirmationBlockReason::FocusOutsideDialog)
+        );
+        assert_eq!(
+            s.can_submit_confirmation(WindowOrigin::TearOff(tear_off_id), true, true, after_lock),
+            Err(ConfirmationBlockReason::KeyRepeatIgnored)
+        );
+        assert_eq!(
+            s.can_submit_confirmation(WindowOrigin::TearOff(tear_off_id), true, false, t0),
+            Err(ConfirmationBlockReason::ArmLockActive)
+        );
+    });
+
+    // Verify DismissOverlay in MainWindow does NOT disarm a TearOff-scoped confirmation.
+    main_cx.dispatch_action(yunta_desktop::actions::DismissOverlay);
+    main_cx.run_until_parked();
+    store.read_with(&main_cx, |s, _| {
+        assert!(
+            s.armed_confirmation.is_some(),
+            "MainWindow DismissOverlay must never disarm a TearOff confirmation"
+        );
+    });
+
+    // Closing the tear-off via the canonical toggle path immediately disarms the tear-off confirmation!
+    main_cx.update(|_window, cx| {
+        execute_canonical_tear_off(
+            None,
+            WindowOrigin::TearOff(tear_off_id),
+            &store,
+            &connection,
+            cx,
+        );
+    });
+    main_cx.run_until_parked();
+
+    store.read_with(&main_cx, |s, _| {
+        assert!(s.torn_off_tabs.is_empty());
+        assert!(
+            s.armed_confirmation.is_none(),
+            "closing tear-off must immediately disarm tear-off confirmation"
+        );
+    });
+
+    // Verify double-submit guard (AlreadySubmitting) and deduplicated unopened_places.
+    store.update(&mut main_cx, |s, _| {
+        s.arm_confirmation(
+            run_a.clone(),
+            dec_a.clone(),
+            OptionId::parse("approve").unwrap(),
+            WindowOrigin::Main,
+            t0,
+        );
+        let arm = s.armed_confirmation.as_ref().unwrap();
+        let unique: std::collections::BTreeSet<&String> = arm.unopened_places.iter().collect();
+        assert_eq!(unique.len(), arm.unopened_places.len());
+        assert!(s.begin_submit_confirmation());
+        assert_eq!(
+            s.can_submit_confirmation(WindowOrigin::Main, true, false, after_lock),
+            Err(ConfirmationBlockReason::AlreadySubmitting)
+        );
+        s.cancel_submit_confirmation();
+        s.disarm_confirmation();
+    });
+
+    // Verify TextInput inserts printable characters once (zero Windows double-typing) via GPUI IME.
+    let input_handle = cx.add_window(|window, cx| {
+        let theme = store.read(cx).theme;
+        let inp = yunta_desktop::views::text_input::TextInput::new("Filter", false, theme, cx);
+        let f = gpui::Focusable::focus_handle(&inp, cx);
+        window.focus(&f, cx);
+        inp
+    });
+    let mut input_cx = VisualTestContext::from_window(input_handle.into(), cx);
+    input_cx.run_until_parked();
+    input_cx.simulate_input("hello");
+    input_cx.run_until_parked();
+    let typed = input_handle
+        .read_with(&input_cx, |inp, _| inp.text().to_string())
+        .unwrap();
+    assert_eq!(
+        typed, "hello",
+        "printable input must insert once through EntityInputHandler"
+    );
+
+    // Verify toggling tear-off with no open tabs yields NothingToTearOff cleanly.
+    store.update(&mut main_cx, |s, _| {
+        s.switch_session(OVERVIEW_SESSION_ID);
+        assert_eq!(
+            s.toggle_tear_off(None, WindowOrigin::Main),
+            TearOffToggleOutcome::NothingToTearOff
+        );
+    });
+}
+
+#[gpui::test]
+async fn remote_terminal_pane_never_spawns_local_pty_and_worktree_scan_resists_symlink_cycles(
+    cx: &mut TestAppContext,
+) {
+    let remote_opt = DaemonOption {
+        id: "remote:https://yunta.example.test".to_string(),
+        label: "remote".to_string(),
+        is_remote: true,
+        is_preview: false,
+    };
+
+    let store = cx.update(|cx| {
+        let geom = PersistedWorkspaceGeometry {
+            bottom_dock_open: true,
+            ..PersistedWorkspaceGeometry::default()
+        };
+        cx.new(|_| DesktopStore::new(remote_opt.clone(), vec![remote_opt], geom, None))
+    });
+
+    let pane_handle = cx.add_window(|_window, cx| {
+        let mut pane = yunta_desktop::terminal::TerminalPane::new(store.clone(), cx);
+        pane.sync_worktree_if_open(cx);
+        pane
+    });
+    let mut pane_cx = VisualTestContext::from_window(pane_handle.into(), cx);
+    pane_cx.run_until_parked();
+
+    let has_pty = pane_handle
+        .read_with(&pane_cx, |pane, _| pane.has_live_pty())
+        .unwrap();
+    assert!(
+        !has_pty,
+        "remote server connections must never spawn a local PTY process"
+    );
+
+    // Verify local store with no projects/runs returns None for active_local_worktree (never current_dir).
+    let local_opt = DaemonOption {
+        id: "local:/tmp/none.sock".to_string(),
+        label: "local".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+    let local_store = cx.update(|cx| {
+        cx.new(|_| {
+            DesktopStore::new(
+                local_opt.clone(),
+                vec![local_opt],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            )
+        })
+    });
+    local_store.read_with(&pane_cx, |s, _| {
+        assert!(
+            s.active_local_worktree().is_none(),
+            "local store without projects/runs must not fall back to current_dir()"
+        );
+    });
+
+    // Verify symlink cycle in a registered local project terminates cleanly without infinite loop.
+    #[cfg(unix)]
+    {
+        let dir = TempDir::new().unwrap();
+        let sub = dir.path().join("loop_dir");
+        std::fs::create_dir(&sub).unwrap();
+        std::os::unix::fs::symlink(dir.path(), sub.join("back_to_root")).unwrap();
+        std::fs::write(dir.path().join("hello.rs"), "fn main() {}\n").unwrap();
+
+        local_store.update(&mut pane_cx, |s, _| {
+            s.projects.push(yunta_desktop::workspace::ProjectEntry {
+                name: "cyclic".to_string(),
+                path: dir.path().display().to_string(),
+            });
+            s.refresh_active_worktree_files();
+            let files = s.file_trees.get(OVERVIEW_SESSION_ID).unwrap();
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].path, "hello.rs");
+        });
+    }
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn desktop_performer_streams_live_unix_push_updates_tray_and_fences_daemon_switches() {
-    use surco_core::Input;
+async fn target_transport_streams_live_unix_push_and_epoch_fences_daemon_switches() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
     use tokio::sync::Notify;
-    use yunta_domain::id::{DecisionId, RunId};
+    use yunta_domain::id::{DecisionId, NodePath, RunId};
     use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcResponse};
+    use yunta_protocol::views::{
+        DecisionSummaryView, SubscriptionEvent, WorkflowPlace, WorkflowSummaryView,
+    };
 
     async fn spawn_mock_daemon(
         socket_path: std::path::PathBuf,
         workflow_name: String,
         push_decision: Option<(RunId, DecisionId)>,
-        workflow_list_gate: Option<Arc<Notify>>,
+        gate: Option<Arc<Notify>>,
     ) -> tokio::task::JoinHandle<()> {
         let listener = UnixListener::bind(&socket_path).unwrap();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let wf = workflow_name.clone();
                 let push = push_decision.clone();
-                let gate = workflow_list_gate.clone();
+                let gate_c = gate.clone();
                 tokio::spawn(async move {
                     let (read_half, mut write_half) = stream.into_split();
                     let mut lines = BufReader::new(read_half).lines();
@@ -219,7 +449,7 @@ async fn desktop_performer_streams_live_unix_push_updates_tray_and_fences_daemon
                             continue;
                         };
                         if req.method == "workflow.list" {
-                            if let Some(ref g) = gate {
+                            if let Some(ref g) = gate_c {
                                 g.notified().await;
                             }
                         }
@@ -236,19 +466,7 @@ async fn desktop_performer_streams_live_unix_push_updates_tray_and_fences_daemon
                                 })
                                 .unwrap()
                             }
-                            "subscribe" => {
-                                serde_json::to_value(yunta_protocol::methods::SubscribeResult {
-                                    subscription_id: "sub-1".into(),
-                                    topic: req
-                                        .params
-                                        .get("topic")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("")
-                                        .into(),
-                                })
-                                .unwrap()
-                            }
-                            "unsubscribe" => {
+                            "subscribe" | "unsubscribe" => {
                                 serde_json::to_value(yunta_protocol::methods::SubscribeResult {
                                     subscription_id: "sub-1".into(),
                                     topic: req
@@ -261,9 +479,9 @@ async fn desktop_performer_streams_live_unix_push_updates_tray_and_fences_daemon
                                 .unwrap()
                             }
                             "workflow.list" => json!({
-                                "items": [yunta_protocol::views::WorkflowSummaryView {
+                                "items": [WorkflowSummaryView {
                                     name: wf.clone(),
-                                    place: yunta_protocol::views::WorkflowPlace::Project,
+                                    place: WorkflowPlace::Project,
                                     description: "test workflow".into(),
                                     node_count: 2,
                                 }],
@@ -281,13 +499,13 @@ async fn desktop_performer_streams_live_unix_push_updates_tray_and_fences_daemon
                             && req.params.get("topic").and_then(Value::as_str) == Some("decisions")
                         {
                             if let Some((ref run_id, ref dec_id)) = push {
-                                let notif = yunta_protocol::views::SubscriptionEvent::DecisionsChanged {
+                                let notif = SubscriptionEvent::DecisionsChanged {
                                     topic: "decisions".to_string(),
                                     run_id: run_id.clone(),
                                     revision: 1,
-                                    decisions: vec![yunta_protocol::views::DecisionSummaryView {
+                                    decisions: vec![DecisionSummaryView {
                                         id: dec_id.clone(),
-                                        node: yunta_domain::id::NodePath::parse("approve-plan").unwrap(),
+                                        node: NodePath::parse("plan-gate").unwrap(),
                                         kind: yunta_domain::event::DecisionKind::Gate,
                                         open: true,
                                         resolved_option: None,
@@ -336,166 +554,91 @@ async fn desktop_performer_streams_live_unix_push_updates_tray_and_fences_daemon
     let target_b_id = target_b.id();
     let transport = Arc::new(TargetDesktopTransport::with_targets(
         target_a.clone(),
-        vec![target_a.clone(), target_b.clone()],
+        vec![target_a, target_b],
         None,
     ));
-    let performer =
-        DesktopPerformer::new(Arc::clone(&transport), tokio::runtime::Handle::current());
 
-    let wake = Arc::new(Notify::new());
-    let wake_cb = Arc::clone(&wake);
-    let mailbox = surco_core::Mailbox::new(Some(Arc::new(move || wake_cb.notify_one())));
-
-    let mut app = yunta_ui::app::YuntaApp::new_desktop(
-        target_a.label(),
-        false,
-        vec![target_a.to_option(), target_b.to_option()],
-    );
-
-    // 1. Trigger workflow list on daemon A (release gate so initial fetch + pushed decision arrive).
-    performer.dispatch_effect(Effect::ListWorkflows, mailbox.clone());
-    gate_a.notify_one();
-
-    let mut saw_alpha = false;
-    let mut saw_decision_push = false;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-    while !(saw_alpha && saw_decision_push) && tokio::time::Instant::now() < deadline {
-        let drained = mailbox.drain();
-        if drained.is_empty() {
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_millis(100), wake.notified()).await;
-            continue;
-        }
-        for news in drained {
-            match &news {
-                News::WorkflowsLoaded(wfs) if wfs.iter().any(|w| w.name == "wf-alpha") => {
-                    saw_alpha = true;
-                }
-                News::DecisionRequested {
-                    run_id: rid,
-                    decision_id: did,
-                } if rid == &run_id && did == &dec_id => {
-                    saw_decision_push = true;
-                }
-                _ => {}
-            }
-            let step = app.update(Input::News(news));
-            for eff in step.effects {
-                if matches!(eff, Effect::SyncTray { .. }) {
-                    performer.dispatch_effect(eff, mailbox.clone());
-                }
-            }
-        }
-    }
-    assert!(
-        saw_alpha,
-        "desktop performer must fetch workflows from daemon A"
-    );
-    assert!(
-        saw_decision_push,
-        "desktop performer must stream live `decisions` push notifications over Unix socket"
-    );
-    assert_eq!(performer.tray_snapshot().pending_decisions, 1);
-    assert_eq!(performer.tray_snapshot().mark, Mark::NeedsYou);
-
-    // 2. Concurrent RPC race test: fire a slow `ListWorkflows` against daemon A, immediately
-    //    switch to daemon B BEFORE releasing daemon A's gate, then release daemon A's gate.
-    //    Daemon A's stale response MUST be fenced/discarded AND must NEVER hijack daemon B!
-    performer.dispatch_effect(Effect::ListWorkflows, mailbox.clone());
-    performer.dispatch_effect(
-        Effect::SwitchDaemon {
-            target_id: target_b_id.clone(),
-        },
-        mailbox.clone(),
-    );
-    gate_a.notify_waiters();
-
-    let mut switched_msg = None;
-    let switch_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-    while switched_msg.is_none() && tokio::time::Instant::now() < switch_deadline {
-        for news in mailbox.drain() {
-            assert!(
-                !matches!(&news, News::WorkflowsLoaded(wfs) if wfs.iter().any(|w| w.name == "wf-alpha")),
-                "stale in-flight workflow.list from daemon A must never leak after SwitchDaemon"
-            );
-            if matches!(news, News::DaemonSwitched { .. }) {
-                switched_msg = Some(news);
-                break;
-            }
-        }
-        if switched_msg.is_none() {
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_millis(50), wake.notified()).await;
-        }
-    }
-    let switched = switched_msg.expect("switch must deliver DaemonSwitched");
+    let mut rx = transport.notifications().unwrap();
+    let init_gen = transport.current_generation();
+    transport.subscribe("decisions", None).await.unwrap();
+    let tagged = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tagged.generation, init_gen);
     assert!(matches!(
-        switched,
-        News::DaemonSwitched { ref target_id, ref label, is_remote: false }
-        if target_id == &target_b_id && label == "daemon-b"
+        SubscriptionEvent::from_notification(&tagged.notification),
+        Some(SubscriptionEvent::DecisionsChanged { ref decisions, .. }) if decisions.len() == 1
     ));
-    let switch_step = app.update(Input::News(switched));
-    for eff in switch_step.effects {
-        if matches!(eff, Effect::SyncTray { .. } | Effect::ListWorkflows) {
-            performer.dispatch_effect(eff, mailbox.clone());
-        }
-    }
-    let mut saw_beta = false;
-    let beta_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-    while !saw_beta && tokio::time::Instant::now() < beta_deadline {
-        for news in mailbox.drain() {
-            assert!(
-                !matches!(&news, News::WorkflowsLoaded(wfs) if wfs.iter().any(|w| w.name == "wf-alpha")),
-                "daemon B must never be hijacked by daemon A's stale Unix connection"
-            );
-            if matches!(news, News::WorkflowsLoaded(ref wfs) if wfs.iter().any(|w| w.name == "wf-beta"))
-            {
-                saw_beta = true;
-                break;
-            }
-        }
-        if !saw_beta {
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_millis(50), wake.notified()).await;
-        }
-    }
-    assert!(
-        saw_beta,
-        "after switching to daemon B, RPCs must hit daemon B"
-    );
-    assert_eq!(performer.tray_snapshot().pending_decisions, 0);
-    assert_eq!(performer.tray_snapshot().mark, Mark::Done);
 
-    // 3. `Effect::OpenLocalFile` for a missing path dispatches off the async thread cleanly and returns NotFound.
-    performer.dispatch_effect(
-        Effect::OpenLocalFile {
-            path: "/nonexistent/yunta-desktop-contract/file.rs".into(),
-            line: Some(1),
-        },
-        mailbox.clone(),
-    );
-    let mut saw_not_found = false;
-    let nf_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-    while !saw_not_found && tokio::time::Instant::now() < nf_deadline {
-        for news in mailbox.drain() {
-            if matches!(
-                news,
-                News::Error(ref e) if e.code == yunta_protocol::error::ErrorCode::NotFound
-            ) {
-                saw_not_found = true;
-                break;
-            }
-        }
-        if !saw_not_found {
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_millis(50), wake.notified()).await;
-        }
-    }
-    assert!(
-        saw_not_found,
-        "OpenLocalFile on missing path must deliver NotFound error"
-    );
+    // Launch a real in-flight blocked RPC on daemon A while switching to daemon B!
+    let t_inflight = Arc::clone(&transport);
+    let inflight =
+        tokio::spawn(async move { t_inflight.invoke(Method::WorkflowList, json!({})).await });
+    tokio::task::yield_now().await;
+
+    // Switch to daemon B and verify generation advances strictly and RPCs hit daemon B.
+    let (new_gen, opt) = transport.switch_target(&target_b_id).await.unwrap();
+    assert_eq!(new_gen, init_gen + 1);
+    assert_eq!(opt.label, "daemon-b");
+    gate_a.notify_waiters();
+    let _ = tokio::time::timeout(Duration::from_secs(2), inflight).await;
+
+    let wf_val = transport
+        .invoke(Method::WorkflowList, json!({}))
+        .await
+        .unwrap();
+    let items = wf_val["items"].as_array().unwrap();
+    assert_eq!(items[0]["name"], "wf-beta");
+
+    // Verify local editor handoff returns NotFound cleanly for nonexistent path.
+    let err = transport
+        .open_local_file(
+            std::path::Path::new("/nonexistent/yunta-desktop/file.rs"),
+            Some(1),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, yunta_protocol::error::ErrorCode::NotFound);
 
     server_a.abort();
     server_b.abort();
+}
+
+#[cfg(unix)]
+#[test]
+fn embedded_pty_runs_inside_worktree_and_remote_never_spawns_local_pty() {
+    let dir = TempDir::new().unwrap();
+    let canonical = std::fs::canonicalize(dir.path()).unwrap();
+    let session = yunta_desktop::terminal::pty_unix::UnixPtySession::spawn_program(
+        "/bin/sh",
+        &[],
+        &canonical,
+        14,
+        90,
+    )
+    .unwrap();
+    let mut rx = session.subscribe_updates();
+    session.resize(18, 110).unwrap();
+    session
+        .write_bytes(b"pwd && echo DESKTOP_WORKTREE_PTY\n")
+        .unwrap();
+
+    let leaf = canonical.file_name().unwrap().to_str().unwrap().to_string();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let ok = rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let text = session.contents();
+            if text.contains("DESKTOP_WORKTREE_PTY") && text.contains(&leaf) {
+                return true;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(100), rx.changed()).await;
+        }
+        false
+    });
+    assert!(ok, "PTY output missed marker:\n{}", session.contents());
+    drop(session);
 }

@@ -6,10 +6,10 @@ no-default-features = false
 
 [advisories]
 ignore = [
-    { id = "RUSTSEC-2026-0192", reason = "unmaintained notice for ttf-parser pulled transitively by surco-desktop font stack" },
-    { id = "RUSTSEC-2026-0370", reason = "unmaintained notice for zbus_names pulled transitively by surco-desktop linux accessibility" },
-    { id = "RUSTSEC-2026-0371", reason = "unmaintained notice for zvariant pulled transitively by surco-desktop linux accessibility" },
-    { id = "RUSTSEC-2026-0372", reason = "unmaintained notice for zvariant_derive pulled transitively by surco-desktop linux accessibility" },
+    { id = "RUSTSEC-2026-0192", reason = "unmaintained notice for ttf-parser pulled transitively by gpui font stack" },
+    { id = "RUSTSEC-2026-0370", reason = "unmaintained notice for zbus_names pulled transitively by gpui linux accessibility" },
+    { id = "RUSTSEC-2026-0371", reason = "unmaintained notice for zvariant pulled transitively by gpui linux accessibility" },
+    { id = "RUSTSEC-2026-0372", reason = "unmaintained notice for zvariant_derive pulled transitively by gpui linux accessibility" },
 ]
 
 [licenses]

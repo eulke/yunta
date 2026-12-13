@@ -247,6 +247,10 @@ jobs:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+    - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa
+      with:
+        manifest-path: crates/desktop/Cargo.toml
+        command: check bans licenses sources
     - name: clippy yunta-desktop on macOS
       run: >-
         cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked
@@ -268,6 +272,10 @@ jobs:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+    - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa
+      with:
+        manifest-path: crates/desktop/Cargo.toml
+        command: check bans licenses sources
     - name: install Linux desktop libraries
       run: >-
         sudo apt-get update && sudo apt-get install -y --no-install-recommends
@@ -280,7 +288,7 @@ jobs:
         -- -D warnings && cargo test --manifest-path crates/desktop/Cargo.toml --locked &&
         cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop
         --locked && LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1280x820x24'
-        dbus-run-session -- env SURCO_DESKTOP_QUIT_AFTER_MS=2000 timeout --kill-after=5s 30s
+        dbus-run-session -- env YUNTA_DESKTOP_QUIT_AFTER_MS=2000 timeout --kill-after=5s 30s
         ./crates/desktop/target/debug/yunta-desktop
   desktop-windows:
     runs-on: windows-latest
@@ -295,6 +303,10 @@ jobs:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+    - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa
+      with:
+        manifest-path: crates/desktop/Cargo.toml
+        command: check bans licenses sources
     - name: clippy, test, and build yunta-desktop on Windows
       run: >-
         cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked

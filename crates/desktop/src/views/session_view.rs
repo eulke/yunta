@@ -1,0 +1,604 @@
+//! Right Agent Dock: virtualized variable-height `list` voice stream, collapsible
+//! tool-call rows, `worker_lost` recovery banner, and persistent Steer Composer.
+//!
+//! Renders agent prose at `13px/20px` and left-aligned operator steer turns with
+//! a `2px` accent bar (never chat bubbles), scaling smoothly to 10,000+ entries.
+
+use gpui::{
+    div, list, prelude::*, px, Context, Entity, FocusHandle, Focusable, ListAlignment, ListState,
+    MouseButton, Render, SharedString, Window,
+};
+use yunta_domain::event::RunStatus;
+use yunta_protocol::methods::Method;
+
+use crate::connection::DaemonConnection;
+use crate::theme::{mono_font_family, DesktopTheme};
+use crate::views::text_input::{TextInput, TextInputEvent};
+use crate::workspace::{DesktopStore, FocusedPane, OperationalState, VoiceEntryKind};
+
+/// Agent dock header height in logical pixels (`32px`).
+const AGENT_HEADER_PX: f32 = 32.0;
+
+/// Overdraw buffer in logical pixels for virtualized variable-height voice rows (`320px`).
+const VOICE_LIST_OVERDRAW_PX: f32 = 320.0;
+
+/// GPUI view driving the right-hand Agent Voice Stream and persistent Steer Composer.
+pub struct AgentDockView {
+    store: Entity<DesktopStore>,
+    connection: Entity<DaemonConnection>,
+    composer: Entity<TextInput>,
+    list_state: ListState,
+    focus: FocusHandle,
+    synced_session_id: String,
+    synced_list_sig: (Option<String>, usize, u64),
+}
+
+impl Focusable for AgentDockView {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl AgentDockView {
+    /// Creates an [`AgentDockView`] bound to shared `store` and `connection`.
+    pub fn new(
+        store: Entity<DesktopStore>,
+        connection: Entity<DaemonConnection>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let initial_theme = store.read(cx).theme;
+        let initial_session = store.read(cx).active_session_id.clone();
+        let initial_draft = store
+            .read(cx)
+            .active_session()
+            .map(|s| s.steer_draft.clone())
+            .unwrap_or_default();
+
+        let composer = cx.new(|cx| {
+            let mut input = TextInput::new(
+                "Steer active session (Enter to send, Shift+Enter for newline)...",
+                true,
+                initial_theme,
+                cx,
+            );
+            input.set_text(initial_draft, cx);
+            input
+        });
+
+        let store_for_input = store.clone();
+        let conn_for_input = connection.clone();
+        cx.subscribe(&composer, move |this, _, event, cx| match event {
+            TextInputEvent::Changed(text) => {
+                store_for_input.update(cx, |s, _| {
+                    s.set_steer_draft(text.clone());
+                });
+            }
+            TextInputEvent::Submitted(text) => {
+                let (run_id, can_steer) = {
+                    let s = store_for_input.read(cx);
+                    let run = s.active_run();
+                    let writable = !matches!(s.operational_state, OperationalState::ReadOnly(_))
+                        && run.is_some_and(|r| {
+                            !matches!(r.status, RunStatus::Finished | RunStatus::Closed)
+                        });
+                    (run.map(|r| r.id.clone()), writable)
+                };
+                if can_steer {
+                    if let Some(rid) = run_id {
+                        let trimmed = text.trim().to_string();
+                        if !trimmed.is_empty() {
+                            conn_for_input.update(cx, |c, cx| c.steer_session(rid, trimmed, cx));
+                            this.composer.update(cx, |input, cx| input.clear(cx));
+                        }
+                    }
+                }
+            }
+            TextInputEvent::Cancelled => {}
+        })
+        .detach();
+
+        cx.observe(&store, |this, store, cx| {
+            let (theme, session_id, draft, disabled, placeholder) = {
+                let s = store.read(cx);
+                let is_readonly = matches!(s.operational_state, OperationalState::ReadOnly(_));
+                let run = s.active_run();
+                let finished = run
+                    .is_some_and(|r| matches!(r.status, RunStatus::Finished | RunStatus::Closed));
+                let disabled = is_readonly || run.is_none() || finished;
+                let placeholder = if is_readonly {
+                    "Read-only access: steering is disabled".to_string()
+                } else if run.is_none() {
+                    "Select an active session to steer...".to_string()
+                } else if finished {
+                    "Session finished: steering is disabled".to_string()
+                } else {
+                    "Steer active session (Enter to send, Shift+Enter for newline)...".to_string()
+                };
+                let draft = s
+                    .active_session()
+                    .map(|sess| sess.steer_draft.clone())
+                    .unwrap_or_default();
+                (
+                    s.theme,
+                    s.active_session_id.clone(),
+                    draft,
+                    disabled,
+                    placeholder,
+                )
+            };
+            let switched = this.synced_session_id != session_id;
+            if switched {
+                this.synced_session_id = session_id;
+            }
+            this.composer.update(cx, |input, cx| {
+                input.set_theme(theme);
+                input.set_disabled(disabled, Some(placeholder));
+                if switched || input.text() != draft {
+                    input.set_text(draft, cx);
+                }
+            });
+            cx.notify();
+        })
+        .detach();
+
+        Self {
+            store,
+            connection,
+            composer,
+            list_state: ListState::new(0, ListAlignment::Bottom, px(VOICE_LIST_OVERDRAW_PX)),
+            focus: cx.focus_handle(),
+            synced_session_id: initial_session,
+            synced_list_sig: (None, 0, 0),
+        }
+    }
+
+    /// Focuses the steer composer input (`Cmd+L`).
+    pub fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = self.composer.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        self.store.update(cx, |s, cx| {
+            s.focused_pane = FocusedPane::Agent;
+            cx.notify();
+        });
+    }
+}
+
+impl Render for AgentDockView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (theme, active_run, entries_count, expanded_sig, is_focused_pane, is_readonly) = {
+            let s = self.store.read(cx);
+            let run = s.active_run().cloned();
+            let (count, sig) = run
+                .as_ref()
+                .and_then(|r| s.voice_streams.get(&r.id))
+                .map(|entries| {
+                    let mut hash = 0u64;
+                    for (i, e) in entries.iter().enumerate() {
+                        if e.expanded {
+                            hash = hash.wrapping_mul(31).wrapping_add(i as u64 + 1);
+                        }
+                    }
+                    (entries.len(), hash)
+                })
+                .unwrap_or((0, 0));
+            (
+                s.theme,
+                run,
+                count,
+                sig,
+                s.focused_pane == FocusedPane::Agent,
+                matches!(s.operational_state, OperationalState::ReadOnly(_)),
+            )
+        };
+        let can_control = !is_readonly
+            && active_run
+                .as_ref()
+                .is_some_and(|r| !matches!(r.status, RunStatus::Finished | RunStatus::Closed));
+
+        let next_sig = (
+            active_run.as_ref().map(|r| r.id.as_str().to_string()),
+            entries_count,
+            expanded_sig,
+        );
+        if self.synced_list_sig != next_sig {
+            self.synced_list_sig = next_sig;
+            self.list_state.reset(entries_count);
+        }
+
+        let header_title = active_run
+            .as_ref()
+            .and_then(|r| r.sessions.last().map(|sess| sess.node.to_string()))
+            .unwrap_or_else(|| "agent".to_string());
+        let model_caption = active_run
+            .as_ref()
+            .and_then(|r| {
+                r.sessions
+                    .last()
+                    .map(|sess| format!("{} / {}", sess.runner, sess.model))
+            })
+            .unwrap_or_else(|| "idle".to_string());
+
+        let conn_interrupt = self.connection.clone();
+        let run_for_interrupt = active_run.as_ref().map(|r| r.id.clone());
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .h(theme.scaled(AGENT_HEADER_PX))
+            .px(px(10.0))
+            .bg(theme.surface_subtle())
+            .border_b_1()
+            .border_color(theme.border_subtle())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .font_family(mono_font_family())
+                            .text_size(theme.scaled(12.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(if is_focused_pane {
+                                theme.ink_primary()
+                            } else {
+                                theme.ink_body()
+                            })
+                            .child(SharedString::from(header_title)),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.scaled(11.5))
+                            .text_color(theme.ink_muted())
+                            .child(SharedString::from(model_caption)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("agent-interrupt-btn")
+                    .when(can_control, |el| el.cursor_pointer())
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                    .when(can_control, |el| {
+                        el.hover(|s| s.bg(theme.control_highlight()))
+                    })
+                    .text_size(theme.scaled(11.5))
+                    .text_color(if can_control {
+                        theme.ink_muted()
+                    } else {
+                        theme.ink_disabled()
+                    })
+                    .child("■ Stop")
+                    .on_click(move |_, _, cx| {
+                        if !can_control {
+                            return;
+                        }
+                        if let Some(ref rid) = run_for_interrupt {
+                            conn_interrupt.update(cx, |c, cx| c.interrupt_session(rid.clone(), cx));
+                        }
+                    }),
+            );
+
+        let worker_recovery_banner = active_run.as_ref().and_then(|run| {
+            let rec = run.worker_recovery.as_ref()?;
+            let conn_resume = self.connection.clone();
+            let rid = run.id.clone();
+            Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .bg(theme.tone_danger_bg())
+                    .border_b_1()
+                    .border_color(theme.border_subtle())
+                    .child(
+                        div()
+                            .text_size(theme.scaled(12.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.tone_danger_fg())
+                            .child(SharedString::from(format!(
+                                "! Worker `{}` lost; checkpoint `{}` ready",
+                                rec.lost_worker, rec.checkpoint_digest
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .id("agent-worker-resume-btn")
+                            .cursor_pointer()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                            .bg(theme.surface_base())
+                            .border_1()
+                            .border_color(theme.border_default())
+                            .text_size(theme.scaled(11.5))
+                            .text_color(theme.ink_primary())
+                            .child("Resume from checkpoint")
+                            .on_click(move |_, _, cx| {
+                                conn_resume.update(cx, |c, cx| {
+                                    c.run_lifecycle_action(Method::RunResume, rid.clone(), cx);
+                                });
+                            }),
+                    ),
+            )
+        });
+
+        let stream_body: gpui::AnyElement = if let Some(ref run) = active_run {
+            let run_id = run.id.clone();
+            if entries_count == 0 {
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px(px(12.0))
+                    .text_size(theme.scaled(12.0))
+                    .text_color(theme.ink_muted())
+                    .child("Listening for live agent voice and tool calls...")
+                    .into_any_element()
+            } else {
+                let store_for_list = self.store.clone();
+                list(self.list_state.clone(), move |idx, _, cx| {
+                    let s = store_for_list.read(cx);
+                    let list_theme = s.theme;
+                    let entries = s
+                        .voice_streams
+                        .get(&run_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    if let Some(entry) = entries.get(idx) {
+                        render_voice_row(idx, entry, &run_id, &list_theme, store_for_list.clone())
+                    } else {
+                        div().into_any_element()
+                    }
+                })
+                .flex_1()
+                .w_full()
+                .into_any_element()
+            }
+        } else {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(12.0))
+                .text_size(theme.scaled(12.0))
+                .text_color(theme.ink_muted())
+                .child("Select a run session to view its live agent stream.")
+                .into_any_element()
+        };
+
+        let conn_send = self.connection.clone();
+        let composer_for_send = self.composer.clone();
+        let store_for_send = self.store.clone();
+
+        let footer = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .p(px(10.0))
+            .bg(theme.surface_subtle())
+            .border_t_1()
+            .border_color(theme.border_subtle())
+            .child(self.composer.clone())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .h(theme.scaled(24.0))
+                    .child(
+                        div()
+                            .text_size(theme.scaled(11.0))
+                            .text_color(theme.ink_muted())
+                            .child(if is_readonly {
+                                "Read-only observer mode"
+                            } else if !can_control {
+                                "Steering inactive"
+                            } else {
+                                "Draft preserved across switches"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("agent-steer-send-btn")
+                            .when(can_control, |el| el.cursor_pointer())
+                            .px(px(10.0))
+                            .py(px(3.0))
+                            .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                            .bg(if can_control {
+                                theme.control_primary_bg()
+                            } else {
+                                theme.surface_base()
+                            })
+                            .when(can_control, |el| {
+                                el.hover(|s| s.bg(theme.control_primary_highlight()))
+                            })
+                            .text_size(theme.scaled(12.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(if can_control {
+                                theme.control_primary_ink()
+                            } else {
+                                theme.ink_disabled()
+                            })
+                            .child("Send")
+                            .on_click(move |_, _, cx| {
+                                if !can_control {
+                                    return;
+                                }
+                                let run_id =
+                                    store_for_send.read(cx).active_run().map(|r| r.id.clone());
+                                let draft = composer_for_send.read(cx).text().trim().to_string();
+                                if let Some(rid) = run_id {
+                                    if !draft.is_empty() {
+                                        conn_send.update(cx, |c, cx| {
+                                            c.steer_session(rid, draft, cx);
+                                        });
+                                        composer_for_send.update(cx, |input, cx| input.clear(cx));
+                                    }
+                                }
+                            }),
+                    ),
+            );
+
+        div()
+            .id("agent-dock-root")
+            .track_focus(&self.focus)
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(theme.surface_subtle())
+            .border_l_1()
+            .border_color(theme.border_subtle())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.store.update(cx, |s, cx| {
+                        s.focused_pane = FocusedPane::Agent;
+                        cx.notify();
+                    });
+                }),
+            )
+            .child(header)
+            .children(worker_recovery_banner)
+            .child(stream_body)
+            .child(footer)
+    }
+}
+
+fn render_voice_row(
+    idx: usize,
+    entry: &crate::workspace::VoiceEntry,
+    run_id: &yunta_domain::id::RunId,
+    theme: &DesktopTheme,
+    store: Entity<DesktopStore>,
+) -> gpui::AnyElement {
+    match &entry.kind {
+        VoiceEntryKind::AgentProse => div()
+            .px(px(12.0))
+            .py(px(6.0))
+            .text_size(theme.scaled(13.0))
+            .line_height(theme.code_line_px())
+            .text_color(theme.ink_body())
+            .child(SharedString::from(entry.text.clone()))
+            .into_any_element(),
+        VoiceEntryKind::OperatorSteer => div()
+            .mx(px(12.0))
+            .my(px(4.0))
+            .pl(px(8.0))
+            .border_l_2()
+            .border_color(theme.control_selected_border())
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .text_size(theme.scaled(11.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.ink_muted())
+                    .child("You"),
+            )
+            .child(
+                div()
+                    .text_size(theme.scaled(13.0))
+                    .text_color(theme.ink_primary())
+                    .child(SharedString::from(entry.text.clone())),
+            )
+            .into_any_element(),
+        VoiceEntryKind::ToolCall {
+            tool,
+            argument,
+            status,
+            output,
+        } => {
+            let rid = run_id.clone();
+            let expanded = entry.expanded;
+            let caret = if expanded { "▾" } else { "▸" };
+            let mut container = div().px(px(10.0)).py(px(2.0)).flex().flex_col().child(
+                div()
+                    .id(("voice-tool-row", idx))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .h(theme.scaled(24.0))
+                    .px(px(6.0))
+                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                    .hover(|s| s.bg(theme.surface_raised()))
+                    .on_click(move |_, _, cx| {
+                        store.update(cx, |s, cx| {
+                            s.toggle_voice_tool_expanded(&rid, idx);
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .text_size(theme.scaled(11.0))
+                                    .text_color(theme.ink_muted())
+                                    .child(caret),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.scaled(12.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.ink_primary())
+                                    .child(SharedString::from(tool.clone())),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono_font_family())
+                                    .text_size(theme.mono_compact_px())
+                                    .text_color(theme.ink_muted())
+                                    .child(SharedString::from(argument.clone())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono_font_family())
+                            .text_size(theme.scaled(11.0))
+                            .text_color(theme.tone_success_fg())
+                            .child(SharedString::from(status.clone())),
+                    ),
+            );
+            if expanded {
+                container = container.child(
+                    div()
+                        .mt(px(2.0))
+                        .ml(px(14.0))
+                        .p(px(6.0))
+                        .bg(theme.surface_base())
+                        .border_l_1()
+                        .border_color(theme.border_subtle())
+                        .font_family(mono_font_family())
+                        .text_size(theme.mono_compact_px())
+                        .text_color(theme.ink_muted())
+                        .child(SharedString::from(output.clone())),
+                );
+            }
+            container.into_any_element()
+        }
+        VoiceEntryKind::SystemNotice => div()
+            .px(px(12.0))
+            .py(px(4.0))
+            .text_size(theme.scaled(11.5))
+            .text_color(theme.ink_muted())
+            .child(SharedString::from(entry.text.clone()))
+            .into_any_element(),
+    }
+}
