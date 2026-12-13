@@ -211,6 +211,12 @@ nodes:
             }
         }
 
+        /// Drains all PTY output chunks until the stream stays quiet for `quiet`,
+        /// guaranteeing we never assert against a half-transmitted frame split across reads.
+        fn drain_quiet(&mut self, quiet: Duration) {
+            while self.pump_once(quiet) {}
+        }
+
         fn wait_for<F>(&mut self, desc: &str, mut pred: F)
         where
             F: FnMut(&vt100::Screen) -> bool,
@@ -518,8 +524,9 @@ nodes:
 
             // 1. Pressing Enter while unread after resize (is_repeat == false) MUST NOT commit!
             pty.send(b"\r");
-            // Pump PTY output so any accidental commit would have rendered by now.
-            let _ = pty.pump_once(Duration::from_millis(120));
+            // Drain until PTY output goes quiet so a complete frame is rendered and any
+            // accidental commit would have already cleared the Plan Review screen.
+            pty.drain_quiet(Duration::from_millis(120));
             assert!(
                 pty.screen_text().contains("Read remaining consequences"),
                 "Enter must remain blocked while consequences are unread:\n{}",
@@ -544,7 +551,7 @@ nodes:
                 scr.contents().contains("Terminal unfocused")
             });
             pty.send(b"\r");
-            let _ = pty.pump_once(Duration::from_millis(120));
+            pty.drain_quiet(Duration::from_millis(120));
             assert!(
                 pty.screen_text().contains("Terminal unfocused"),
                 "Enter must remain blocked while terminal is unfocused:\n{}",
