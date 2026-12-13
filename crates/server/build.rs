@@ -1,12 +1,15 @@
 //! Build script that resolves the compiled browser workspace directory for
 //! `rust-embed` (`YUNTA_WEB_DIST` when set and complete, else `target/web-dist/`,
 //! else an empty fallback directory so dev builds compile without a web bundle).
+//!
+//! Supports both the WebAssembly layout (`boot.js`, `surco.css`, `pkg/*`)
+//! and the Vite SPA layout (`index.html` + non-empty `assets/` directory).
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const REQUIRED_ASSETS: &[&str] = &[
+const WASM_REQUIRED_ASSETS: &[&str] = &[
     "index.html",
     "boot.js",
     "surco.css",
@@ -28,19 +31,30 @@ fn main() -> Result<(), std::io::Error> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+        .map(|p| {
+            if p.is_relative() {
+                workspace_root.join(p)
+            } else {
+                p
+            }
+        })
         .unwrap_or_else(|| workspace_root.join("target").join("web-dist"));
 
     println!("cargo:rerun-if-env-changed=YUNTA_WEB_DIST");
     println!("cargo:rerun-if-changed={}", dist_dir.display());
-    for rel in REQUIRED_ASSETS {
+    for rel in WASM_REQUIRED_ASSETS {
         println!("cargo:rerun-if-changed={}", dist_dir.join(rel).display());
     }
+    let assets_dir = dist_dir.join("assets");
+    println!("cargo:rerun-if-changed={}", assets_dir.display());
+    let vite_has_assets = emit_rerun_recursive(&assets_dir)?;
 
-    let all_present = REQUIRED_ASSETS
+    let has_wasm_bundle = WASM_REQUIRED_ASSETS
         .iter()
         .all(|rel| dist_dir.join(rel).is_file());
+    let has_vite_bundle = dist_dir.join("index.html").is_file() && vite_has_assets;
 
-    let embed_dir = if all_present {
+    let embed_dir = if has_vite_bundle || has_wasm_bundle {
         canonical_literal(&dist_dir)
     } else {
         let out_dir = env::var("OUT_DIR")
@@ -53,6 +67,36 @@ fn main() -> Result<(), std::io::Error> {
 
     println!("cargo:rustc-env=YUNTA_EMBED_WEB_DIR={embed_dir}");
     Ok(())
+}
+
+/// Recursively emits `cargo:rerun-if-changed` for every directory and file inside `dir`
+/// and returns `true` when at least one regular file exists.
+fn emit_rerun_recursive(dir: &Path) -> Result<bool, std::io::Error> {
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .collect();
+    entries.sort();
+    let mut found_file = false;
+    for path in entries {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        println!("cargo:rerun-if-changed={}", path.display());
+        if meta.is_dir() {
+            if emit_rerun_recursive(&path)? {
+                found_file = true;
+            }
+        } else if meta.is_file() {
+            found_file = true;
+        }
+    }
+    Ok(found_file)
 }
 
 fn canonical_literal(path: &Path) -> String {

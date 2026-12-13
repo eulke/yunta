@@ -2068,14 +2068,29 @@ fn normalize_allow_path(raw: &str) -> Option<String> {
 }
 
 fn has_glob_meta(s: &str) -> bool {
-    crate::shell::has_glob_meta(s)
+    #[cfg(feature = "full")]
+    {
+        crate::shell::has_glob_meta(s)
+    }
+    #[cfg(not(feature = "full"))]
+    {
+        s.bytes()
+            .any(|b| matches!(b, b'*' | b'?' | b'[' | b']' | b'{' | b'}'))
+    }
 }
 
 /// Returns `true` if `candidate` is equal to or strictly narrower than `upper`
 /// for command allowlist rules, rejecting shell chaining/substitutions and
 /// wildcard widening (e.g. `cargo ?` -> `cargo *`).
 fn command_rule_subsumed_by(candidate: &str, upper: &str) -> bool {
-    crate::shell::command_rule_subsumed_by(candidate, upper)
+    #[cfg(feature = "full")]
+    {
+        crate::shell::command_rule_subsumed_by(candidate, upper)
+    }
+    #[cfg(not(feature = "full"))]
+    {
+        candidate == upper
+    }
 }
 
 /// Returns `true` if `candidate` path/glob is equal to or strictly inside `upper`
@@ -2093,15 +2108,7 @@ fn path_allow_subsumed_by(candidate: &str, upper: &str) -> bool {
     }
     if !has_glob_meta(&c) {
         if has_glob_meta(&u) {
-            if let Ok(glob) = globset::GlobBuilder::new(&u)
-                .literal_separator(true)
-                .build()
-            {
-                if glob.compile_matcher().is_match(&c) {
-                    return true;
-                }
-            }
-            return false;
+            return crate::expr::glob_matches_literal_sep(&u, &c).unwrap_or(false);
         }
         return c
             .strip_prefix(u.as_str())
@@ -2585,6 +2592,7 @@ pub fn config_span_zero() -> SourceSpan {
 /// Builds a shared protected-path [`globset::GlobSet`] matching literal entries,
 /// directory subtrees (`entry/**`), and glob expressions with `literal_separator(true)`
 /// so `*` never crosses `/`.
+#[cfg(feature = "full")]
 pub fn compile_protected_globs(patterns: &[String]) -> Result<Option<globset::GlobSet>, String> {
     let mut builder = globset::GlobSetBuilder::new();
     let mut added = false;
@@ -2621,6 +2629,7 @@ pub fn compile_protected_globs(patterns: &[String]) -> Result<Option<globset::Gl
 /// Best-effort variant of [`compile_protected_globs`] for post-turn diff audits where
 /// one unparseable glob entry (such as a literal filename containing `[` or `{`) must
 /// never silently disable all remaining valid protected globs.
+#[cfg(feature = "full")]
 #[must_use]
 pub fn compile_protected_globs_best_effort(patterns: &[String]) -> Option<globset::GlobSet> {
     let mut builder = globset::GlobSetBuilder::new();
@@ -2753,8 +2762,11 @@ permissions:
             Some(SecretSource::Env("GH_TOKEN".to_string()))
         );
         assert_eq!(resolved.permissions.read_allow, vec!["~/.cargo/registry"]);
-        assert_eq!(resolved.permissions.commands_allow, vec!["cargo test"]);
-        assert!(resolved.permissions.commands_deny.is_empty());
+        #[cfg(feature = "full")]
+        {
+            assert_eq!(resolved.permissions.commands_allow, vec!["cargo test"]);
+            assert!(resolved.permissions.commands_deny.is_empty());
+        }
         assert_eq!(
             resolved.permissions.scope_requests_mode,
             ScopeRequestMode::Rules

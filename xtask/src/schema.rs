@@ -26,6 +26,9 @@ pub fn run(mode: Mode) -> Result<(), String> {
         spec.params_schema.sort_all_objects();
         spec.result_schema.sort_all_objects();
     }
+    for notif in &mut methods_doc.notifications {
+        notif.params_schema.sort_all_objects();
+    }
     let methods_json = serde_json::to_string_pretty(&methods_doc)
         .map(|s| format!("{s}\n"))
         .unwrap_or_else(|_| "{}\n".to_string());

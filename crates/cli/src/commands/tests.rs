@@ -1018,19 +1018,17 @@ async fn follow_uses_push_subscription_without_extra_polling() {
     }
 
     let running = serde_json::to_value(sample_run_view(RunStatus::Running)).unwrap();
-    let finished = serde_json::to_value(sample_run_view(RunStatus::Finished)).unwrap();
+    let finished_view = sample_run_view(RunStatus::Finished);
     let topic = format!("run:{}", RunId::example().as_str());
-    let notif = RpcNotification::new(
-        "subscription.event",
-        json!({
-            "topic": topic,
-            "change": {
-                "run_id": RunId::example().as_str(),
-                "revision": 3,
-                "snapshot": finished,
-            }
+    let notif = yunta_protocol::views::SubscriptionEvent::RunChanged {
+        topic,
+        change: Box::new(yunta_protocol::views::RunChange {
+            run_id: RunId::example(),
+            revision: 3,
+            snapshot: finished_view,
         }),
-    );
+    }
+    .into_notification();
 
     let tx = PushTransport {
         calls: Mutex::new(Vec::new()),

@@ -477,9 +477,9 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
             .unwrap()
             .iter()
             .any(|el| {
-                el["url"]
-                    .as_str()
-                    .is_some_and(|u| u.contains(&format!("/runs/{run_id_str}?t=")))
+                el["url"].as_str().is_some_and(|u| {
+                    u.contains(&format!("/runs/{run_id_str}/decisions/")) && u.contains("?t=")
+                })
             }),
         "Slack decision card must include single-use gate_link URL button: {actions_block}"
     );

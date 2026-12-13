@@ -197,7 +197,7 @@ async fn desktop_performer_streams_live_unix_push_updates_tray_and_fences_daemon
     use tokio::net::UnixListener;
     use tokio::sync::Notify;
     use yunta_domain::id::{DecisionId, RunId};
-    use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcNotification, RpcResponse};
+    use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcResponse};
 
     async fn spawn_mock_daemon(
         socket_path: std::path::PathBuf,
@@ -281,22 +281,21 @@ async fn desktop_performer_streams_live_unix_push_updates_tray_and_fences_daemon
                             && req.params.get("topic").and_then(Value::as_str) == Some("decisions")
                         {
                             if let Some((ref run_id, ref dec_id)) = push {
-                                let notif = RpcNotification::new(
-                                    "subscription.event",
-                                    json!({
-                                        "topic": "decisions",
-                                        "run_id": run_id,
-                                        "decisions": [yunta_protocol::views::DecisionSummaryView {
-                                            id: dec_id.clone(),
-                                            node: yunta_domain::id::NodePath::parse("approve-plan").unwrap(),
-                                            kind: yunta_domain::event::DecisionKind::Gate,
-                                            open: true,
-                                            resolved_option: None,
-                                            note_count: 0,
-                                            expires_at: None,
-                                        }]
-                                    }),
-                                );
+                                let notif = yunta_protocol::views::SubscriptionEvent::DecisionsChanged {
+                                    topic: "decisions".to_string(),
+                                    run_id: run_id.clone(),
+                                    revision: 1,
+                                    decisions: vec![yunta_protocol::views::DecisionSummaryView {
+                                        id: dec_id.clone(),
+                                        node: yunta_domain::id::NodePath::parse("approve-plan").unwrap(),
+                                        kind: yunta_domain::event::DecisionKind::Gate,
+                                        open: true,
+                                        resolved_option: None,
+                                        note_count: 0,
+                                        expires_at: None,
+                                    }],
+                                }
+                                .into_notification();
                                 let mut nline = serde_json::to_string(&notif).unwrap();
                                 nline.push('\n');
                                 let _ = write_half.write_all(nline.as_bytes()).await;

@@ -308,7 +308,6 @@ pub fn render_fragua_drawing_html() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     use yunta_domain::id::{DecisionId, NodePath, RunId, SessionId};
     use yunta_ui::stories::{all_screen_stories, seeded_app};
 
@@ -351,24 +350,23 @@ mod tests {
     #[test]
     fn decode_push_notification_maps_run_gap_decisions_and_voice_frames() {
         use yunta_client::core::ClientCore;
-        use yunta_protocol::rpc::RpcNotification;
-        use yunta_protocol::views::{DecisionSummaryView, RunViewSurface};
+        use yunta_protocol::views::{
+            DecisionSummaryView, RunChange, RunViewSurface, SubscriptionEvent, VoiceMessage,
+        };
         use yunta_ui::intent::{decode_push_notification, PushOutcome};
 
         let mut core = ClientCore::new("yunta-web", "0.1.0", RunViewSurface::Web);
         let app = seeded_app();
         let run = app.runs[0].clone();
-        let run_notif = RpcNotification::new(
-            "subscription.event",
-            json!({
-                "topic": format!("run:{}", run.id),
-                "change": {
-                    "run_id": run.id,
-                    "revision": run.revision,
-                    "snapshot": run,
-                }
+        let run_notif = SubscriptionEvent::RunChanged {
+            topic: format!("run:{}", run.id),
+            change: Box::new(RunChange {
+                run_id: run.id.clone(),
+                revision: run.revision,
+                snapshot: run.clone(),
             }),
-        );
+        }
+        .into_notification();
         assert!(matches!(
             decode_push_notification(&mut core, run_notif),
             Some(PushOutcome::Deliver(ref m)) if matches!(**m, News::RunUpdated(_))
@@ -377,17 +375,15 @@ mod tests {
         // Skipping ahead by > 1 revision triggers RefreshRun gap recovery.
         let mut gapped = run.clone();
         gapped.revision = run.revision + 3;
-        let gap_notif = RpcNotification::new(
-            "subscription.event",
-            json!({
-                "topic": format!("run:{}", gapped.id),
-                "change": {
-                    "run_id": gapped.id,
-                    "revision": gapped.revision,
-                    "snapshot": gapped,
-                }
+        let gap_notif = SubscriptionEvent::RunChanged {
+            topic: format!("run:{}", gapped.id),
+            change: Box::new(RunChange {
+                run_id: gapped.id.clone(),
+                revision: gapped.revision,
+                snapshot: gapped,
             }),
-        );
+        }
+        .into_notification();
         assert!(matches!(
             decode_push_notification(&mut core, gap_notif),
             Some(PushOutcome::RefreshRun { .. })
@@ -403,29 +399,42 @@ mod tests {
             note_count: 0,
             expires_at: None,
         };
-        let dec_notif = RpcNotification::new(
-            "subscription.event",
-            json!({
-                "topic": "decisions",
-                "run_id": RunId::example(),
-                "decisions": [summary]
-            }),
-        );
+        let dec_notif = SubscriptionEvent::DecisionsChanged {
+            topic: "decisions".to_string(),
+            run_id: RunId::example(),
+            revision: 2,
+            decisions: vec![summary],
+        }
+        .into_notification();
         assert!(matches!(
             decode_push_notification(&mut core, dec_notif),
             Some(PushOutcome::Deliver(ref m)) if matches!(**m, News::DecisionRequested { .. })
         ));
 
-        let voice_notif = RpcNotification::new(
-            format!("run:{}/voice", RunId::example()),
-            json!({
-                "run_id": RunId::example(),
-                "session_id": SessionId::example(),
-                "seq": 1,
-                "kind": "voice",
-                "text": "checking tests"
-            }),
-        );
+        let cleared_notif = SubscriptionEvent::DecisionsChanged {
+            topic: "decisions".to_string(),
+            run_id: RunId::example(),
+            revision: 3,
+            decisions: Vec::new(),
+        }
+        .into_notification();
+        assert!(matches!(
+            decode_push_notification(&mut core, cleared_notif),
+            Some(PushOutcome::Deliver(ref m)) if matches!(**m, News::DecisionsCleared { .. })
+        ));
+
+        let voice_notif = SubscriptionEvent::RunVoice {
+            topic: format!("run:{}/voice", RunId::example()),
+            run_id: RunId::example(),
+            message: VoiceMessage {
+                run_id: RunId::example(),
+                session_id: SessionId::example(),
+                seq: 1,
+                kind: "voice".to_string(),
+                text: "checking tests".to_string(),
+            },
+        }
+        .into_notification();
         assert!(matches!(
             decode_push_notification(&mut core, voice_notif),
             Some(PushOutcome::Deliver(ref m)) if matches!(**m, News::VoiceReceived(_))

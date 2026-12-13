@@ -27,8 +27,8 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
-    ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, Page,
-    ProviderStatusView, RunChange, RunView, VoiceMessage, WorkflowSourceView, WorkflowSummaryView,
+    ConfigSourceView, DaemonStatusView, DecisionView, Page, ProviderStatusView, RunView,
+    VoiceMessage, WorkflowSourceView, WorkflowSummaryView,
 };
 
 /// Declarative side-effect request emitted by [`crate::app::YuntaApp`].
@@ -326,43 +326,48 @@ pub enum PushOutcome {
     },
 }
 
-/// Decodes one JSON-RPC push notification (`run:<id>`, `decisions`, `run:<id>/voice`)
-/// while tracking per-run revision continuity in `core`.
+/// Decodes one unified JSON-RPC `subscription.event` push notification while tracking
+/// per-run revision continuity in `core`.
 #[must_use]
 pub fn decode_push_notification(
     core: &mut ClientCore,
     notif: RpcNotification,
 ) -> Option<PushOutcome> {
-    if notif.method == "subscription.event" {
-        let topic = notif.params.get("topic").and_then(Value::as_str)?;
-        if topic.starts_with("run:") && !topic.ends_with("/voice") {
-            let change_val = notif.params.get("change")?.clone();
-            let change: RunChange = serde_json::from_value(change_val).ok()?;
+    let event = yunta_protocol::views::SubscriptionEvent::from_notification(&notif)?;
+    match event {
+        yunta_protocol::views::SubscriptionEvent::RunChanged { change, .. } => {
             if core.record_revision(change.run_id.as_str(), change.revision) {
                 return Some(PushOutcome::RefreshRun {
                     run_id: change.run_id,
                     fallback: Box::new(change.snapshot),
                 });
             }
-            return Some(PushOutcome::Deliver(Box::new(News::RunUpdated(
+            Some(PushOutcome::Deliver(Box::new(News::RunUpdated(
                 change.snapshot,
-            ))));
+            ))))
         }
-        if topic == "decisions" {
-            let run_id = serde_json::from_value(notif.params.get("run_id")?.clone()).ok()?;
-            let decs: Vec<DecisionSummaryView> =
-                serde_json::from_value(notif.params.get("decisions")?.clone()).ok()?;
-            let open = decs.into_iter().find(|d| d.open)?;
-            return Some(PushOutcome::Deliver(Box::new(News::DecisionRequested {
-                run_id,
-                decision_id: open.id,
-            })));
+        yunta_protocol::views::SubscriptionEvent::RunVoice { message, .. } => {
+            Some(PushOutcome::Deliver(Box::new(News::VoiceReceived(message))))
         }
-    } else if notif.method.starts_with("run:") && notif.method.ends_with("/voice") {
-        let msg: VoiceMessage = serde_json::from_value(notif.params).ok()?;
-        return Some(PushOutcome::Deliver(Box::new(News::VoiceReceived(msg))));
+        yunta_protocol::views::SubscriptionEvent::DecisionsChanged {
+            run_id, decisions, ..
+        } => {
+            if let Some(open) = decisions.into_iter().find(|d| d.open) {
+                Some(PushOutcome::Deliver(Box::new(News::DecisionRequested {
+                    run_id,
+                    decision_id: open.id,
+                })))
+            } else {
+                Some(PushOutcome::Deliver(Box::new(News::DecisionsCleared {
+                    run_id,
+                })))
+            }
+        }
+        yunta_protocol::views::SubscriptionEvent::MergeQueueChanged { status, .. } => Some(
+            PushOutcome::Deliver(Box::new(News::MergeQueueLoaded(status))),
+        ),
+        yunta_protocol::views::SubscriptionEvent::InitiativesChanged { .. } => None,
     }
-    None
 }
 
 /// Asynchronous updates delivered by a host performer back into [`crate::app::YuntaApp`].
@@ -387,6 +392,9 @@ pub enum News {
     DecisionRequested {
         run_id: RunId,
         decision_id: DecisionId,
+    },
+    DecisionsCleared {
+        run_id: RunId,
     },
     WorkflowSaved(WorkflowSaveResult),
     ConfigLoaded(ConfigSourceView),

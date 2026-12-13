@@ -1027,3 +1027,255 @@ async fn websocket_connection_tracks_single_active_client_and_releases_on_close(
 
     srv.stop().await;
 }
+
+#[tokio::test]
+async fn gate_link_preserves_decision_path_and_query_params_with_split_csp() {
+    use yunta_client::bridge::mint_gate_link;
+    use yunta_client::http::HttpClient;
+    use yunta_domain::id::{DecisionId, RunId};
+
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    setup_git_project(&project);
+    std::fs::create_dir_all(&person).unwrap();
+    let forge = Arc::new(InMemoryForge::new());
+    let engine =
+        Arc::new(Engine::open(project, person, data.clone(), forge, fixed_clock(), true).unwrap());
+    let disp = Arc::new(Dispatcher::new(engine, data.join("daemon.sock"), "admin".into()).unwrap());
+    let srv = RemoteServer::bind(
+        "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+        Arc::clone(&disp),
+    )
+    .await
+    .expect("bind remote");
+    let addr = srv.local_addr();
+    let public_url = format!("http://{addr}");
+
+    let admin_tok = disp
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "bridge-admin".into(),
+            role: Role::Admin,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+
+    let mut client = HttpClient::connect(&public_url, &admin_tok, "test", "0.1.0", Surface::Bridge)
+        .await
+        .unwrap();
+    let run_id = RunId::example();
+    let dec_id = DecisionId::example();
+    let minted = mint_gate_link(&mut client, &public_url, &run_id, &dec_id, None)
+        .await
+        .expect("mint gate link");
+    let expected_path = format!("/runs/{}/decisions/{}", run_id.as_str(), dec_id.as_str());
+    assert!(
+        minted.starts_with(&format!("{public_url}{expected_path}?t=")),
+        "mint_gate_link must target decision route: {minted}"
+    );
+    assert!(
+        !minted.contains("&next="),
+        "mint_gate_link should omit redundant next param so extra query params compose cleanly: {minted}"
+    );
+
+    // Duplicate/smuggled `%74=leak` alongside `?t=` must fail closed with 400 without consuming the token.
+    let path_and_query = minted.strip_prefix(&public_url).unwrap();
+    let dup_req = format!("{path_and_query}&place=task:auth&lines=12-24&%74=leak");
+    let (dup_status, _, _) = send_req(
+        addr,
+        &format!("GET {dup_req} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(
+        dup_status, 400,
+        "duplicate auth query parameter must fail closed with 400"
+    );
+
+    // Clean deep-link with safe query params (`place` & `lines`) redeems once and preserves them verbatim.
+    let deep_req = format!("{path_and_query}&place=task:auth&lines=12-24");
+    let (status, headers, _) = send_req(
+        addr,
+        &format!("GET {deep_req} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(status, 303, "expected 303 See Other, headers:\n{headers}");
+    let location = headers
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim().eq_ignore_ascii_case("location").then(|| v.trim())
+        })
+        .expect("Location header present");
+    assert_eq!(
+        location,
+        format!("{expected_path}?place=task:auth&lines=12-24"),
+        "GateLink 303 redirect must strip t/token/next while preserving place & lines"
+    );
+    let cookie = extract_set_cookie(&headers).expect("session cookie minted");
+
+    // Authenticated GET on the deep decision URL returns 200 OK with split CSP3 header vs <meta> and no-store.
+    let (html_status, html_headers, html_body) = send_req(
+        addr,
+        &format!(
+            "GET {location} HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(html_status, 200);
+    let hdr_lower = html_headers.to_ascii_lowercase();
+    assert!(
+        hdr_lower.contains("cache-control: no-store"),
+        "index.html must carry Cache-Control: no-store:\n{html_headers}"
+    );
+    assert!(
+        hdr_lower.contains("frame-ancestors 'none'"),
+        "HTTP CSP header must enforce frame-ancestors 'none':\n{html_headers}"
+    );
+    let html_text = String::from_utf8_lossy(&html_body);
+    assert!(
+        !html_text.contains("frame-ancestors"),
+        "<meta> CSP must omit frame-ancestors because browsers restrict it to HTTP headers:\n{html_text}"
+    );
+
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn vite_assets_route_serves_immutable_files_and_blocks_traversal() {
+    let dir = TempDir::new().unwrap();
+    let dist_dir = dir.path().join("vite-dist");
+    std::fs::create_dir_all(dist_dir.join("assets")).unwrap();
+    std::fs::write(
+        dist_dir.join("index.html"),
+        "<!doctype html><html><head><meta http-equiv=\"Content-Security-Policy\" content=\"placeholder\"></head><body><script type=\"module\" src=\"/assets/index-abc123.js\"></script></body></html>",
+    )
+    .unwrap();
+    std::fs::write(
+        dist_dir.join("assets/index-abc123.js"),
+        "export const yunta = 1;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dist_dir.join("assets/index-abc123.css"),
+        "body { margin: 0; }\n",
+    )
+    .unwrap();
+    std::fs::write(dist_dir.join("assets/.env"), "SECRET=nope\n").unwrap();
+
+    let project = dir.path().join("project");
+    let person = dir.path().join("person");
+    let data = dir.path().join("data");
+    setup_git_project(&project);
+    std::fs::create_dir_all(&person).unwrap();
+    let forge = Arc::new(InMemoryForge::new());
+    let engine =
+        Arc::new(Engine::open(project, person, data.clone(), forge, fixed_clock(), true).unwrap());
+    let disp = Arc::new(Dispatcher::new(engine, data.join("daemon.sock"), "admin".into()).unwrap());
+    let srv = RemoteServer::bind_with_web_dist(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&disp),
+        dist_dir,
+    )
+    .await
+    .unwrap();
+    let addr = srv.local_addr();
+    let tok_resp = disp
+        .handle(
+            RpcRequest::new(
+                RpcId::Number(1),
+                "token.create",
+                json!({
+                    "name": "vite-asset-test",
+                    "role": "admin",
+                    "purpose": "gate_link"
+                }),
+            ),
+            Surface::Cli,
+        )
+        .await;
+    assert!(
+        tok_resp.error.is_none(),
+        "token.create: {:?}",
+        tok_resp.error
+    );
+    let web_tok = tok_resp
+        .result
+        .unwrap()
+        .get("token")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+
+    let (redeem_status, redeem_hdrs, _) = send_req(
+        addr,
+        &format!("GET /today?t={web_tok} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(redeem_status, 303);
+    let cookie = extract_set_cookie(&redeem_hdrs).expect("session cookie");
+
+    // Vite index.html served with no-store, rewritten <meta> CSP (no frame-ancestors), and script tag.
+    let (idx_status, idx_hdrs, idx_body) = send_req(
+        addr,
+        &format!(
+            "GET /today HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(idx_status, 200);
+    assert!(idx_hdrs
+        .to_ascii_lowercase()
+        .contains("cache-control: no-store"));
+    let idx_text = String::from_utf8_lossy(&idx_body);
+    assert!(idx_text.contains("/assets/index-abc123.js"));
+    assert!(idx_text.contains("'wasm-unsafe-eval'"));
+    assert!(!idx_text.contains("frame-ancestors"));
+
+    // Content-hashed JS and CSS assets under /assets/* return 200 with immutable caching and UTF-8 MIME types.
+    let (js_status, js_hdrs, js_body) = send_req(
+        addr,
+        &format!("GET /assets/index-abc123.js HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(js_status, 200);
+    let js_lower = js_hdrs.to_ascii_lowercase();
+    assert!(js_lower.contains("cache-control: public, max-age=31536000, immutable"));
+    assert!(js_lower.contains("content-type: application/javascript; charset=utf-8"));
+    assert_eq!(
+        String::from_utf8_lossy(&js_body),
+        "export const yunta = 1;\n"
+    );
+
+    let (css_status, css_hdrs, css_body) = send_req(
+        addr,
+        &format!("GET /assets/index-abc123.css HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(css_status, 200);
+    let css_lower = css_hdrs.to_ascii_lowercase();
+    assert!(css_lower.contains("cache-control: public, max-age=31536000, immutable"));
+    assert!(css_lower.contains("content-type: text/css; charset=utf-8"));
+    assert_eq!(String::from_utf8_lossy(&css_body), "body { margin: 0; }\n");
+
+    // Hidden dotfile and `..` traversal under /assets/* must fail closed with 404.
+    let (dot_status, _, _) = send_req(
+        addr,
+        &format!("GET /assets/.env HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(dot_status, 404);
+
+    let (trav_status, _, _) = send_req(
+        addr,
+        &format!("GET /assets/../index.html HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(trav_status, 404);
+
+    srv.stop().await;
+}

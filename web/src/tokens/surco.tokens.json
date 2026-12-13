@@ -1,0 +1,4887 @@
+{
+  "$description": "Surco perceptual design tokens (W3C DTCG 2025.10)",
+  "themes": {
+    "light": {
+      "surfaces": {
+        "canvas": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.9725, 0.9804, 0.9922],
+            "alpha": 1,
+            "hex": "#f8fafd"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.9844,
+              "c": 0.0045,
+              "h": 258.32
+            }
+          }
+        },
+        "base": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [1, 1, 1],
+            "alpha": 1,
+            "hex": "#ffffff"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 1,
+              "c": 0,
+              "h": 0
+            }
+          }
+        },
+        "subtle": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.9333, 0.9412, 0.9569],
+            "alpha": 1,
+            "hex": "#eef0f4"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.9548,
+              "c": 0.0058,
+              "h": 264.53
+            }
+          }
+        },
+        "raised": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [1, 1, 1],
+            "alpha": 1,
+            "hex": "#ffffff"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 1,
+              "c": 0,
+              "h": 0
+            }
+          }
+        },
+        "overlay": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [1, 1, 1],
+            "alpha": 1,
+            "hex": "#ffffff"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 1,
+              "c": 0,
+              "h": 0
+            }
+          }
+        },
+        "scrim": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0588, 0.0667, 0.0902],
+            "alpha": 0.361,
+            "hex": "#0f1117"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.1783,
+              "c": 0.0128,
+              "h": 270.6
+            }
+          }
+        }
+      },
+      "ink": {
+        "primary": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0745, 0.0863, 0.1137],
+            "alpha": 1,
+            "hex": "#13161d"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.2003,
+              "c": 0.0148,
+              "h": 266.83
+            }
+          }
+        },
+        "body": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.1647, 0.1804, 0.2078],
+            "alpha": 1,
+            "hex": "#2a2e35"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.3001,
+              "c": 0.0139,
+              "h": 261.71
+            }
+          }
+        },
+        "muted": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.3686, 0.3843, 0.4196],
+            "alpha": 1,
+            "hex": "#5e626b"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.4958,
+              "c": 0.0152,
+              "h": 266.59
+            }
+          }
+        },
+        "disabled": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.549, 0.5608, 0.5922],
+            "alpha": 1,
+            "hex": "#8c8f97"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.6501,
+              "c": 0.0123,
+              "h": 269.49
+            }
+          }
+        },
+        "inverse": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.9922, 0.9922, 1],
+            "alpha": 1,
+            "hex": "#fdfdff"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.9946,
+              "c": 0.0026,
+              "h": 286.35
+            }
+          }
+        }
+      },
+      "borders": {
+        "subtle": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.8784, 0.8902, 0.9098],
+            "alpha": 1,
+            "hex": "#e0e3e8"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.915,
+              "c": 0.0075,
+              "h": 260.73
+            }
+          }
+        },
+        "default": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.7843, 0.8, 0.8275],
+            "alpha": 1,
+            "hex": "#c8ccd3"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.8442,
+              "c": 0.0107,
+              "h": 261.79
+            }
+          }
+        },
+        "strong": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.4941, 0.5176, 0.549],
+            "alpha": 1,
+            "hex": "#7e848c"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.611,
+              "c": 0.014,
+              "h": 255.55
+            }
+          }
+        },
+        "focus": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0, 0.498, 0.6314],
+            "alpha": 1,
+            "hex": "#007fa1"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.5549,
+              "c": 0.1051,
+              "h": 225.01
+            }
+          }
+        }
+      },
+      "controls": {
+        "highlight": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.9373, 0.949, 0.9686],
+            "alpha": 1,
+            "hex": "#eff2f7"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.9603,
+              "c": 0.0074,
+              "h": 260.73
+            }
+          }
+        },
+        "active": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.8902, 0.9098, 0.9412],
+            "alpha": 1,
+            "hex": "#e3e8f0"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.9295,
+              "c": 0.0121,
+              "h": 259.82
+            }
+          }
+        },
+        "selected": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.8471, 0.898, 0.9922],
+            "alpha": 1,
+            "hex": "#d8e5fd"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.9195,
+              "c": 0.0356,
+              "h": 262.82
+            }
+          }
+        },
+        "selectedBorder": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.2039, 0.4196, 0.8392],
+            "alpha": 1,
+            "hex": "#346bd6"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.5505,
+              "c": 0.1749,
+              "h": 261.96
+            }
+          }
+        },
+        "disabledBg": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.9451, 0.949, 0.9608],
+            "alpha": 1,
+            "hex": "#f1f2f5"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.9612,
+              "c": 0.0041,
+              "h": 271.37
+            }
+          }
+        },
+        "primaryBg": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0902, 0.3255, 0.7961],
+            "alpha": 1,
+            "hex": "#1753cb"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.4846,
+              "c": 0.1959,
+              "h": 262.14
+            }
+          }
+        },
+        "primaryHighlight": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0314, 0.2745, 0.7412],
+            "alpha": 1,
+            "hex": "#0846bd"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.444,
+              "c": 0.1956,
+              "h": 262.08
+            }
+          }
+        },
+        "primaryActive": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0039, 0.2353, 0.6667],
+            "alpha": 1,
+            "hex": "#013caa"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.4054,
+              "c": 0.1841,
+              "h": 261.87
+            }
+          }
+        },
+        "primaryInk": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.9922, 0.9922, 1],
+            "alpha": 1,
+            "hex": "#fdfdff"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.9946,
+              "c": 0.0026,
+              "h": 286.35
+            }
+          }
+        }
+      },
+      "tones": {
+        "accent": {
+          "solid": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.0902, 0.3255, 0.7961],
+              "alpha": 1,
+              "hex": "#1753cb"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.4846,
+                "c": 0.1959,
+                "h": 262.14
+              }
+            }
+          },
+          "fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.0667, 0.298, 0.749],
+              "alpha": 1,
+              "hex": "#114cbf"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.459,
+                "c": 0.1898,
+                "h": 261.99
+              }
+            }
+          },
+          "bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.8902, 0.9294, 1],
+              "alpha": 1,
+              "hex": "#e3edff"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.944,
+                "c": 0.0266,
+                "h": 262.34
+              }
+            }
+          },
+          "border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.4902, 0.6431, 0.9294],
+              "alpha": 1,
+              "hex": "#7da4ed"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7199,
+                "c": 0.1154,
+                "h": 262.34
+              }
+            }
+          }
+        },
+        "success": {
+          "solid": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0, 0.4235, 0.2078],
+              "alpha": 1,
+              "hex": "#006c35"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.4654,
+                "c": 0.122,
+                "h": 152.15
+              }
+            }
+          },
+          "fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0, 0.3843, 0.1843],
+              "alpha": 1,
+              "hex": "#00622f"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.4345,
+                "c": 0.1145,
+                "h": 151.94
+              }
+            }
+          },
+          "bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.8824, 0.9569, 0.898],
+              "alpha": 1,
+              "hex": "#e1f4e5"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.949,
+                "c": 0.0282,
+                "h": 151.92
+              }
+            }
+          },
+          "border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.4235, 0.7059, 0.5059],
+              "alpha": 1,
+              "hex": "#6cb481"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7087,
+                "c": 0.1044,
+                "h": 152.32
+              }
+            }
+          }
+        },
+        "warning": {
+          "solid": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.5608, 0.3333, 0],
+              "alpha": 1,
+              "hex": "#8f5500"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.5047,
+                "c": 0.1125,
+                "h": 65.87
+              }
+            }
+          },
+          "fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.4863, 0.2863, 0],
+              "alpha": 1,
+              "hex": "#7c4900"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.4552,
+                "c": 0.1015,
+                "h": 65.85
+              }
+            }
+          },
+          "bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [1, 0.9294, 0.8588],
+              "alpha": 1,
+              "hex": "#ffeddb"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.9557,
+                "c": 0.0309,
+                "h": 67.45
+              }
+            }
+          },
+          "border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.8627, 0.6078, 0.3412],
+              "alpha": 1,
+              "hex": "#dc9b57"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7392,
+                "c": 0.1151,
+                "h": 65.6
+              }
+            }
+          }
+        },
+        "danger": {
+          "solid": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.7098, 0.1137, 0.1608],
+              "alpha": 1,
+              "hex": "#b51d29"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.4998,
+                "c": 0.185,
+                "h": 23.98
+              }
+            }
+          },
+          "fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.6627, 0.0745, 0.1333],
+              "alpha": 1,
+              "hex": "#a91322"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.4706,
+                "c": 0.1802,
+                "h": 24.13
+              }
+            }
+          },
+          "bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [1, 0.9098, 0.902],
+              "alpha": 1,
+              "hex": "#ffe8e6"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.9489,
+                "c": 0.0254,
+                "h": 23.59
+              }
+            }
+          },
+          "border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.9255, 0.5294, 0.5059],
+              "alpha": 1,
+              "hex": "#ec8781"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7307,
+                "c": 0.1246,
+                "h": 24.16
+              }
+            }
+          }
+        },
+        "info": {
+          "solid": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0, 0.4078, 0.5529],
+              "alpha": 1,
+              "hex": "#00688d"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.4857,
+                "c": 0.0988,
+                "h": 231.75
+              }
+            }
+          },
+          "fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0, 0.3725, 0.5059],
+              "alpha": 1,
+              "hex": "#005f81"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.4557,
+                "c": 0.0925,
+                "h": 231.61
+              }
+            }
+          },
+          "bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.8706, 0.949, 0.9922],
+              "alpha": 1,
+              "hex": "#def2fd"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.9497,
+                "c": 0.0258,
+                "h": 231.61
+              }
+            }
+          },
+          "border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.3373, 0.6824, 0.851],
+              "alpha": 1,
+              "hex": "#56aed9"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7137,
+                "c": 0.1051,
+                "h": 232.07
+              }
+            }
+          }
+        }
+      },
+      "diff": {
+        "addedFg": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0, 0.3412, 0.1451],
+            "alpha": 1,
+            "hex": "#005725"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.3993,
+              "c": 0.1094,
+              "h": 150.23
+            }
+          }
+        },
+        "addedBg": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.8902, 0.9647, 0.902],
+            "alpha": 1,
+            "hex": "#e3f6e6"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.9548,
+              "c": 0.0291,
+              "h": 150.1
+            }
+          }
+        },
+        "addedEmphasis": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.7608, 0.9176, 0.7882],
+            "alpha": 1,
+            "hex": "#c2eac9"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.8997,
+              "c": 0.0611,
+              "h": 150.12
+            }
+          }
+        },
+        "removedFg": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.6118, 0.0157, 0.1294],
+            "alpha": 1,
+            "hex": "#9c0421"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.439,
+              "c": 0.1747,
+              "h": 22.03
+            }
+          }
+        },
+        "removedBg": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [1, 0.9216, 0.9137],
+            "alpha": 1,
+            "hex": "#ffebe9"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.9555,
+              "c": 0.022,
+              "h": 24.44
+            }
+          }
+        },
+        "removedEmphasis": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [1, 0.8196, 0.8118],
+            "alpha": 1,
+            "hex": "#ffd1cf"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.8997,
+              "c": 0.0521,
+              "h": 21.09
+            }
+          }
+        }
+      },
+      "dataviz": {
+        "series": {
+          "0": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.149, 0.3686, 0.7961],
+              "alpha": 1,
+              "hex": "#265ecb"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.5106,
+                "c": 0.1796,
+                "h": 261.88
+              }
+            }
+          },
+          "1": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0, 0.4549, 0.3961],
+              "alpha": 1,
+              "hex": "#007465"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.5007,
+                "c": 0.0911,
+                "h": 179.65
+              }
+            }
+          },
+          "2": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.6235, 0.4039, 0],
+              "alpha": 1,
+              "hex": "#9f6700"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.5605,
+                "c": 0.1199,
+                "h": 72.19
+              }
+            }
+          },
+          "3": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.7294, 0.1647, 0.1922],
+              "alpha": 1,
+              "hex": "#ba2a31"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.5195,
+                "c": 0.1799,
+                "h": 23.91
+              }
+            }
+          },
+          "4": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.4902, 0.2667, 0.698],
+              "alpha": 1,
+              "hex": "#7d44b2"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.5088,
+                "c": 0.1703,
+                "h": 304.96
+              }
+            }
+          },
+          "5": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.0627, 0.4706, 0.1373],
+              "alpha": 1,
+              "hex": "#107823"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.5001,
+                "c": 0.1502,
+                "h": 145.03
+              }
+            }
+          },
+          "6": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0, 0.4667, 0.6039],
+              "alpha": 1,
+              "hex": "#00779a"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.531,
+                "c": 0.1027,
+                "h": 227.19
+              }
+            }
+          },
+          "7": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.6588, 0.2039, 0.498],
+              "alpha": 1,
+              "hex": "#a8347f"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.52,
+                "c": 0.1704,
+                "h": 344.93
+              }
+            }
+          }
+        }
+      },
+      "syntax": {
+        "keyword": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.4157, 0.1765, 0.6588],
+            "alpha": 1,
+            "hex": "#6a2da8"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.4492,
+              "c": 0.1855,
+              "h": 301.92
+            }
+          }
+        },
+        "type": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0, 0.3882, 0.4157],
+            "alpha": 1,
+            "hex": "#00636a"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.4553,
+              "c": 0.0776,
+              "h": 203.27
+            }
+          }
+        },
+        "function": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0, 0.3412, 0.6549],
+            "alpha": 1,
+            "hex": "#0057a7"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.4605,
+              "c": 0.1469,
+              "h": 254.06
+            }
+          }
+        },
+        "string": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0235, 0.4118, 0.1059],
+            "alpha": 1,
+            "hex": "#06691b"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.4536,
+              "c": 0.1396,
+              "h": 145.02
+            }
+          }
+        },
+        "number": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.5412, 0.2863, 0],
+            "alpha": 1,
+            "hex": "#8a4900"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.4754,
+              "c": 0.1135,
+              "h": 58.27
+            }
+          }
+        },
+        "comment": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.3765, 0.3961, 0.4353],
+            "alpha": 1,
+            "hex": "#60656f"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.5059,
+              "c": 0.017,
+              "h": 264.41
+            }
+          }
+        },
+        "attribute": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.5725, 0.1451, 0.451],
+            "alpha": 1,
+            "hex": "#922573"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.4646,
+              "c": 0.1658,
+              "h": 341.76
+            }
+          }
+        },
+        "macro": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.6627, 0.1098, 0.1255],
+            "alpha": 1,
+            "hex": "#a91c20"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.4755,
+              "c": 0.1754,
+              "h": 26.05
+            }
+          }
+        }
+      },
+      "shadows": {
+        "sm": {
+          "$type": "shadow",
+          "$value": [
+            {
+              "color": {
+                "colorSpace": "srgb",
+                "components": [0.0588, 0.0667, 0.0902],
+                "alpha": 0.071,
+                "hex": "#0f1117"
+              },
+              "offsetX": { "value": 0, "unit": "px" },
+              "offsetY": { "value": 1, "unit": "px" },
+              "blur": { "value": 2, "unit": "px" },
+              "spread": { "value": 0, "unit": "px" }
+            },
+            {
+              "color": {
+                "colorSpace": "srgb",
+                "components": [0.0588, 0.0667, 0.0902],
+                "alpha": 0.047,
+                "hex": "#0f1117"
+              },
+              "offsetX": { "value": 0, "unit": "px" },
+              "offsetY": { "value": 1, "unit": "px" },
+              "blur": { "value": 3, "unit": "px" },
+              "spread": { "value": 0, "unit": "px" }
+            }
+          ]
+        },
+        "md": {
+          "$type": "shadow",
+          "$value": [
+            {
+              "color": {
+                "colorSpace": "srgb",
+                "components": [0.0588, 0.0667, 0.0902],
+                "alpha": 0.118,
+                "hex": "#0f1117"
+              },
+              "offsetX": { "value": 0, "unit": "px" },
+              "offsetY": { "value": 4, "unit": "px" },
+              "blur": { "value": 12, "unit": "px" },
+              "spread": { "value": -2, "unit": "px" }
+            },
+            {
+              "color": {
+                "colorSpace": "srgb",
+                "components": [0.0588, 0.0667, 0.0902],
+                "alpha": 0.071,
+                "hex": "#0f1117"
+              },
+              "offsetX": { "value": 0, "unit": "px" },
+              "offsetY": { "value": 2, "unit": "px" },
+              "blur": { "value": 4, "unit": "px" },
+              "spread": { "value": -1, "unit": "px" }
+            }
+          ]
+        },
+        "lg": {
+          "$type": "shadow",
+          "$value": [
+            {
+              "color": {
+                "colorSpace": "srgb",
+                "components": [0.0588, 0.0667, 0.0902],
+                "alpha": 0.18,
+                "hex": "#0f1117"
+              },
+              "offsetX": { "value": 0, "unit": "px" },
+              "offsetY": { "value": 12, "unit": "px" },
+              "blur": { "value": 32, "unit": "px" },
+              "spread": { "value": -4, "unit": "px" }
+            },
+            {
+              "color": {
+                "colorSpace": "srgb",
+                "components": [0.0588, 0.0667, 0.0902],
+                "alpha": 0.094,
+                "hex": "#0f1117"
+              },
+              "offsetX": { "value": 0, "unit": "px" },
+              "offsetY": { "value": 4, "unit": "px" },
+              "blur": { "value": 10, "unit": "px" },
+              "spread": { "value": -2, "unit": "px" }
+            }
+          ]
+        }
+      }
+    },
+    "dark": {
+      "surfaces": {
+        "canvas": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0275, 0.0353, 0.051],
+            "alpha": 1,
+            "hex": "#07090d"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.1392,
+              "c": 0.0097,
+              "h": 261.76
+            }
+          }
+        },
+        "base": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0627, 0.0745, 0.0941],
+            "alpha": 1,
+            "hex": "#101318"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.1858,
+              "c": 0.0113,
+              "h": 260.65
+            }
+          }
+        },
+        "subtle": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0431, 0.051, 0.0706],
+            "alpha": 1,
+            "hex": "#0b0d12"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.1593,
+              "c": 0.0111,
+              "h": 267.98
+            }
+          }
+        },
+        "raised": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0941, 0.1059, 0.1294],
+            "alpha": 1,
+            "hex": "#181b21"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.2217,
+              "c": 0.0126,
+              "h": 264.28
+            }
+          }
+        },
+        "overlay": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.1137, 0.1255, 0.1529],
+            "alpha": 1,
+            "hex": "#1d2027"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.2435,
+              "c": 0.0141,
+              "h": 266.99
+            }
+          }
+        },
+        "scrim": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0, 0, 0],
+            "alpha": 0.561,
+            "hex": "#000000"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0,
+              "c": 0,
+              "h": 0
+            }
+          }
+        }
+      },
+      "ink": {
+        "primary": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.9294, 0.9412, 0.9647],
+            "alpha": 1,
+            "hex": "#edf0f6"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.9546,
+              "c": 0.0087,
+              "h": 264.52
+            }
+          }
+        },
+        "body": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.8275, 0.8392, 0.8667],
+            "alpha": 1,
+            "hex": "#d3d6dd"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.8758,
+              "c": 0.0101,
+              "h": 267.35
+            }
+          }
+        },
+        "muted": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.5804, 0.5961, 0.6314],
+            "alpha": 1,
+            "hex": "#9498a1"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.6793,
+              "c": 0.014,
+              "h": 266.65
+            }
+          }
+        },
+        "disabled": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.3647, 0.3765, 0.4039],
+            "alpha": 1,
+            "hex": "#5d6067"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.4888,
+              "c": 0.0118,
+              "h": 267.26
+            }
+          }
+        },
+        "inverse": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.9804, 0.9882, 1],
+            "alpha": 1,
+            "hex": "#fafcff"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.9904,
+              "c": 0.0045,
+              "h": 258.32
+            }
+          }
+        }
+      },
+      "borders": {
+        "subtle": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.1333, 0.1451, 0.1725],
+            "alpha": 1,
+            "hex": "#22252c"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.2644,
+              "c": 0.0138,
+              "h": 267.04
+            }
+          }
+        },
+        "default": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.1843, 0.2, 0.2314],
+            "alpha": 1,
+            "hex": "#2f333b"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.3204,
+              "c": 0.0153,
+              "h": 264.33
+            }
+          }
+        },
+        "strong": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.3843, 0.4078, 0.4471],
+            "alpha": 1,
+            "hex": "#626872"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.5156,
+              "c": 0.0174,
+              "h": 260.71
+            }
+          }
+        },
+        "focus": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0, 0.7529, 0.9255],
+            "alpha": 1,
+            "hex": "#00c0ec"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.7489,
+              "c": 0.1385,
+              "h": 222.11
+            }
+          }
+        }
+      },
+      "controls": {
+        "highlight": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.102, 0.1176, 0.149],
+            "alpha": 1,
+            "hex": "#1a1e26"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.2346,
+              "c": 0.0166,
+              "h": 264.18
+            }
+          }
+        },
+        "active": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.1333, 0.149, 0.1882],
+            "alpha": 1,
+            "hex": "#222630"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.269,
+              "c": 0.0195,
+              "h": 267.95
+            }
+          }
+        },
+        "selected": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0784, 0.1333, 0.2392],
+            "alpha": 1,
+            "hex": "#14223d"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.2548,
+              "c": 0.0548,
+              "h": 262.43
+            }
+          }
+        },
+        "selectedBorder": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.3176, 0.5216, 0.9137],
+            "alpha": 1,
+            "hex": "#5185e9"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.6295,
+              "c": 0.1608,
+              "h": 262.12
+            }
+          }
+        },
+        "disabledBg": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.051, 0.0549, 0.0706],
+            "alpha": 1,
+            "hex": "#0d0e12"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.1645,
+              "c": 0.0086,
+              "h": 274.34
+            }
+          }
+        },
+        "primaryBg": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.1333, 0.3725, 0.8431],
+            "alpha": 1,
+            "hex": "#225fd7"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.5211,
+              "c": 0.195,
+              "h": 261.97
+            }
+          }
+        },
+        "primaryHighlight": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.1686, 0.4078, 0.8824],
+            "alpha": 1,
+            "hex": "#2b68e1"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.5497,
+              "c": 0.1952,
+              "h": 262.06
+            }
+          }
+        },
+        "primaryActive": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0824, 0.3098, 0.7647],
+            "alpha": 1,
+            "hex": "#154fc3"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.4692,
+              "c": 0.1908,
+              "h": 262.15
+            }
+          }
+        },
+        "primaryInk": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.9804, 0.9882, 1],
+            "alpha": 1,
+            "hex": "#fafcff"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.9904,
+              "c": 0.0045,
+              "h": 258.32
+            }
+          }
+        }
+      },
+      "tones": {
+        "accent": {
+          "solid": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.1333, 0.3725, 0.8431],
+              "alpha": 1,
+              "hex": "#225fd7"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.5211,
+                "c": 0.195,
+                "h": 261.97
+              }
+            }
+          },
+          "fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.5451, 0.7059, 1],
+              "alpha": 1,
+              "hex": "#8bb4ff"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7699,
+                "c": 0.117,
+                "h": 261.99
+              }
+            }
+          },
+          "bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.0588, 0.1137, 0.2196],
+              "alpha": 1,
+              "hex": "#0f1d38"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.2345,
+                "c": 0.0557,
+                "h": 262.27
+              }
+            }
+          },
+          "border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.2627, 0.4431, 0.7843],
+              "alpha": 1,
+              "hex": "#4371c8"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.5599,
+                "c": 0.1442,
+                "h": 261.87
+              }
+            }
+          }
+        },
+        "success": {
+          "solid": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0, 0.4549, 0.2235],
+              "alpha": 1,
+              "hex": "#007439"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.4895,
+                "c": 0.1288,
+                "h": 152.01
+              }
+            }
+          },
+          "fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.3804, 0.8039, 0.5176],
+              "alpha": 1,
+              "hex": "#61cd84"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7659,
+                "c": 0.1452,
+                "h": 152.08
+              }
+            }
+          },
+          "bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.0275, 0.1333, 0.0627],
+              "alpha": 1,
+              "hex": "#072210"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.2253,
+                "c": 0.048,
+                "h": 151.7
+              }
+            }
+          },
+          "border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.1098, 0.4902, 0.2627],
+              "alpha": 1,
+              "hex": "#1c7d43"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.5211,
+                "c": 0.1253,
+                "h": 151.95
+              }
+            }
+          }
+        },
+        "warning": {
+          "solid": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.5647, 0.3608, 0],
+              "alpha": 1,
+              "hex": "#905c00"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.5196,
+                "c": 0.1116,
+                "h": 71.43
+              }
+            }
+          },
+          "fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.9725, 0.6824, 0.2745],
+              "alpha": 1,
+              "hex": "#f8ae46"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.8038,
+                "c": 0.1448,
+                "h": 71.9
+              }
+            }
+          },
+          "bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.1804, 0.102, 0],
+              "alpha": 1,
+              "hex": "#2e1a00"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.2389,
+                "c": 0.0515,
+                "h": 70.86
+              }
+            }
+          },
+          "border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.6706, 0.4353, 0],
+              "alpha": 1,
+              "hex": "#ab6f00"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.5912,
+                "c": 0.1265,
+                "h": 72.1
+              }
+            }
+          }
+        },
+        "danger": {
+          "solid": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.7294, 0.1412, 0.1765],
+              "alpha": 1,
+              "hex": "#ba242d"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.5143,
+                "c": 0.1847,
+                "h": 24.11
+              }
+            }
+          },
+          "fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [1, 0.5412, 0.5176],
+              "alpha": 1,
+              "hex": "#ff8a84"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7602,
+                "c": 0.1428,
+                "h": 24.06
+              }
+            }
+          },
+          "bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.2118, 0.0627, 0.0588],
+              "alpha": 1,
+              "hex": "#36100f"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.2356,
+                "c": 0.0614,
+                "h": 24.48
+              }
+            }
+          },
+          "border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.7529, 0.2824, 0.2784],
+              "alpha": 1,
+              "hex": "#c04847"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.5647,
+                "c": 0.1548,
+                "h": 23.91
+              }
+            }
+          }
+        },
+        "info": {
+          "solid": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0, 0.4353, 0.5922],
+              "alpha": 1,
+              "hex": "#006f97"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.509,
+                "c": 0.1042,
+                "h": 232.29
+              }
+            }
+          },
+          "fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.2667, 0.7608, 0.9843],
+              "alpha": 1,
+              "hex": "#44c2fb"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7691,
+                "c": 0.1352,
+                "h": 232.24
+              }
+            }
+          },
+          "bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0, 0.1255, 0.1843],
+              "alpha": 1,
+              "hex": "#00202f"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.229,
+                "c": 0.0472,
+                "h": 232.79
+              }
+            }
+          },
+          "border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0, 0.4784, 0.6471],
+              "alpha": 1,
+              "hex": "#007aa5"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.5443,
+                "c": 0.111,
+                "h": 231.97
+              }
+            }
+          }
+        }
+      },
+      "diff": {
+        "addedFg": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.4588, 0.8431, 0.5529],
+            "alpha": 1,
+            "hex": "#75d78d"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.8003,
+              "c": 0.1402,
+              "h": 150.16
+            }
+          }
+        },
+        "addedBg": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0353, 0.1255, 0.0588],
+            "alpha": 1,
+            "hex": "#09200f"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.2193,
+              "c": 0.0441,
+              "h": 149.93
+            }
+          }
+        },
+        "addedEmphasis": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0118, 0.1922, 0.0745],
+            "alpha": 1,
+            "hex": "#033113"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.275,
+              "c": 0.0721,
+              "h": 150.05
+            }
+          }
+        },
+        "removedFg": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [1, 0.6039, 0.5922],
+            "alpha": 1,
+            "hex": "#ff9a97"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.7896,
+              "c": 0.1216,
+              "h": 22
+            }
+          }
+        },
+        "removedBg": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.1922, 0.0588, 0.0627],
+            "alpha": 1,
+            "hex": "#310f10"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.2244,
+              "c": 0.0555,
+              "h": 20.92
+            }
+          }
+        },
+        "removedEmphasis": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.2902, 0.0706, 0.0824],
+            "alpha": 1,
+            "hex": "#4a1215"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.2791,
+              "c": 0.0845,
+              "h": 21.59
+            }
+          }
+        }
+      },
+      "dataviz": {
+        "series": {
+          "0": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.3608, 0.5804, 1],
+              "alpha": 1,
+              "hex": "#5c94ff"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.679,
+                "c": 0.1691,
+                "h": 262.06
+              }
+            }
+          },
+          "1": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0, 0.749, 0.6471],
+              "alpha": 1,
+              "hex": "#00bfa5"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7201,
+                "c": 0.1322,
+                "h": 178.27
+              }
+            }
+          },
+          "2": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.898, 0.6392, 0.1373],
+              "alpha": 1,
+              "hex": "#e5a323"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7599,
+                "c": 0.1501,
+                "h": 77.66
+              }
+            }
+          },
+          "3": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.949, 0.4118, 0.4],
+              "alpha": 1,
+              "hex": "#f26966"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.6892,
+                "c": 0.1698,
+                "h": 23.83
+              }
+            }
+          },
+          "4": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.7255, 0.5216, 0.9451],
+              "alpha": 1,
+              "hex": "#b985f1"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7106,
+                "c": 0.1601,
+                "h": 304.88
+              }
+            }
+          },
+          "5": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.3922, 0.7529, 0.4157],
+              "alpha": 1,
+              "hex": "#64c06a"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7301,
+                "c": 0.15,
+                "h": 145.16
+              }
+            }
+          },
+          "6": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.0078, 0.7373, 0.9294],
+              "alpha": 1,
+              "hex": "#02bced"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.74,
+                "c": 0.1402,
+                "h": 225.2
+              }
+            }
+          },
+          "7": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.9137, 0.4392, 0.7255],
+              "alpha": 1,
+              "hex": "#e970b9"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7092,
+                "c": 0.1704,
+                "h": 345.16
+              }
+            }
+          }
+        }
+      },
+      "syntax": {
+        "keyword": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.7569, 0.5804, 1],
+            "alpha": 1,
+            "hex": "#c194ff"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.7504,
+              "c": 0.1554,
+              "h": 302.2
+            }
+          }
+        },
+        "type": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0, 0.8078, 0.8431],
+            "alpha": 1,
+            "hex": "#00ced7"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.7741,
+              "c": 0.1316,
+              "h": 200.39
+            }
+          }
+        },
+        "function": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.4314, 0.7137, 1],
+            "alpha": 1,
+            "hex": "#6eb6ff"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.759,
+              "c": 0.1283,
+              "h": 250.16
+            }
+          }
+        },
+        "string": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.5098, 0.8118, 0.4784],
+            "alpha": 1,
+            "hex": "#82cf7a"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.7838,
+              "c": 0.1398,
+              "h": 142.04
+            }
+          }
+        },
+        "number": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.9843, 0.6588, 0.251],
+            "alpha": 1,
+            "hex": "#fba840"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.7959,
+              "c": 0.1504,
+              "h": 68.07
+            }
+          }
+        },
+        "comment": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.5451, 0.5686, 0.6157],
+            "alpha": 1,
+            "hex": "#8b919d"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.6556,
+              "c": 0.0191,
+              "h": 264.43
+            }
+          }
+        },
+        "attribute": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.9373, 0.549, 0.8118],
+            "alpha": 1,
+            "hex": "#ef8ccf"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.7651,
+              "c": 0.1446,
+              "h": 340.29
+            }
+          }
+        },
+        "macro": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [1, 0.5686, 0.4863],
+            "alpha": 1,
+            "hex": "#ff917c"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.7695,
+              "c": 0.1371,
+              "h": 31.83
+            }
+          }
+        }
+      },
+      "shadows": {
+        "sm": {
+          "$type": "shadow",
+          "$value": [
+            {
+              "color": {
+                "colorSpace": "srgb",
+                "components": [0, 0, 0],
+                "alpha": 0.322,
+                "hex": "#000000"
+              },
+              "offsetX": { "value": 0, "unit": "px" },
+              "offsetY": { "value": 1, "unit": "px" },
+              "blur": { "value": 2, "unit": "px" },
+              "spread": { "value": 0, "unit": "px" }
+            },
+            {
+              "color": {
+                "colorSpace": "srgb",
+                "components": [0, 0, 0],
+                "alpha": 0.22,
+                "hex": "#000000"
+              },
+              "offsetX": { "value": 0, "unit": "px" },
+              "offsetY": { "value": 1, "unit": "px" },
+              "blur": { "value": 3, "unit": "px" },
+              "spread": { "value": 0, "unit": "px" }
+            }
+          ]
+        },
+        "md": {
+          "$type": "shadow",
+          "$value": [
+            {
+              "color": {
+                "colorSpace": "srgb",
+                "components": [0, 0, 0],
+                "alpha": 0.463,
+                "hex": "#000000"
+              },
+              "offsetX": { "value": 0, "unit": "px" },
+              "offsetY": { "value": 4, "unit": "px" },
+              "blur": { "value": 12, "unit": "px" },
+              "spread": { "value": -2, "unit": "px" }
+            },
+            {
+              "color": {
+                "colorSpace": "srgb",
+                "components": [0, 0, 0],
+                "alpha": 0.302,
+                "hex": "#000000"
+              },
+              "offsetX": { "value": 0, "unit": "px" },
+              "offsetY": { "value": 2, "unit": "px" },
+              "blur": { "value": 4, "unit": "px" },
+              "spread": { "value": -1, "unit": "px" }
+            }
+          ]
+        },
+        "lg": {
+          "$type": "shadow",
+          "$value": [
+            {
+              "color": {
+                "colorSpace": "srgb",
+                "components": [0, 0, 0],
+                "alpha": 0.6,
+                "hex": "#000000"
+              },
+              "offsetX": { "value": 0, "unit": "px" },
+              "offsetY": { "value": 12, "unit": "px" },
+              "blur": { "value": 32, "unit": "px" },
+              "spread": { "value": -4, "unit": "px" }
+            },
+            {
+              "color": {
+                "colorSpace": "srgb",
+                "components": [0, 0, 0],
+                "alpha": 0.4,
+                "hex": "#000000"
+              },
+              "offsetX": { "value": 0, "unit": "px" },
+              "offsetY": { "value": 4, "unit": "px" },
+              "blur": { "value": 10, "unit": "px" },
+              "spread": { "value": -2, "unit": "px" }
+            }
+          ]
+        }
+      }
+    },
+    "highContrastLight": {
+      "surfaces": {
+        "canvas": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.9882, 0.9882, 0.9961],
+            "alpha": 1,
+            "hex": "#fcfcfe"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.9916,
+              "c": 0.0026,
+              "h": 286.35
+            }
+          }
+        },
+        "base": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [1, 1, 1],
+            "alpha": 1,
+            "hex": "#ffffff"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 1,
+              "c": 0,
+              "h": 0
+            }
+          }
+        },
+        "subtle": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.9216, 0.9294, 0.9412],
+            "alpha": 1,
+            "hex": "#ebedf0"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.9454,
+              "c": 0.0046,
+              "h": 258.32
+            }
+          }
+        },
+        "raised": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [1, 1, 1],
+            "alpha": 1,
+            "hex": "#ffffff"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 1,
+              "c": 0,
+              "h": 0
+            }
+          }
+        },
+        "overlay": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [1, 1, 1],
+            "alpha": 1,
+            "hex": "#ffffff"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 1,
+              "c": 0,
+              "h": 0
+            }
+          }
+        },
+        "scrim": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0588, 0.0667, 0.0902],
+            "alpha": 0.541,
+            "hex": "#0f1117"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.1783,
+              "c": 0.0128,
+              "h": 270.6
+            }
+          }
+        }
+      },
+      "ink": {
+        "primary": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0039, 0.0078, 0.0078],
+            "alpha": 1,
+            "hex": "#010202"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.0809,
+              "c": 0.0057,
+              "h": 196.09
+            }
+          }
+        },
+        "body": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0471, 0.051, 0.0667],
+            "alpha": 1,
+            "hex": "#0c0d11"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.1598,
+              "c": 0.0086,
+              "h": 274.31
+            }
+          }
+        },
+        "muted": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.2314, 0.2431, 0.2706],
+            "alpha": 1,
+            "hex": "#3b3e45"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.3637,
+              "c": 0.0127,
+              "h": 267.18
+            }
+          }
+        },
+        "disabled": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.4471, 0.4549, 0.4824],
+            "alpha": 1,
+            "hex": "#72747b"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.5596,
+              "c": 0.011,
+              "h": 273.24
+            }
+          }
+        },
+        "inverse": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [1, 1, 1],
+            "alpha": 1,
+            "hex": "#ffffff"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 1,
+              "c": 0,
+              "h": 0
+            }
+          }
+        }
+      },
+      "borders": {
+        "subtle": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.6824, 0.6941, 0.7137],
+            "alpha": 1,
+            "hex": "#aeb1b6"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.7595,
+              "c": 0.0079,
+              "h": 260.73
+            }
+          }
+        },
+        "default": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.4392, 0.4588, 0.4863],
+            "alpha": 1,
+            "hex": "#70757c"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.5605,
+              "c": 0.0124,
+              "h": 256.73
+            }
+          }
+        },
+        "strong": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.2235, 0.2392, 0.2706],
+            "alpha": 1,
+            "hex": "#393d45"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.3593,
+              "c": 0.0149,
+              "h": 264.37
+            }
+          }
+        },
+        "focus": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0, 0.3725, 0.4745],
+            "alpha": 1,
+            "hex": "#005f79"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.4515,
+              "c": 0.0853,
+              "h": 224.74
+            }
+          }
+        }
+      },
+      "controls": {
+        "highlight": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.9059, 0.9216, 0.949],
+            "alpha": 1,
+            "hex": "#e7ebf2"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.939,
+              "c": 0.0104,
+              "h": 261.79
+            }
+          }
+        },
+        "active": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.8471, 0.8706, 0.9098],
+            "alpha": 1,
+            "hex": "#d8dee8"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.899,
+              "c": 0.0151,
+              "h": 260.73
+            }
+          }
+        },
+        "selected": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.7922, 0.8667, 1],
+            "alpha": 1,
+            "hex": "#caddff"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.8943,
+              "c": 0.0512,
+              "h": 262.12
+            }
+          }
+        },
+        "selectedBorder": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0, 0.2078, 0.6157],
+            "alpha": 1,
+            "hex": "#00359d"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.3788,
+              "c": 0.1759,
+              "h": 262.05
+            }
+          }
+        },
+        "disabledBg": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.9333, 0.9412, 0.9529],
+            "alpha": 1,
+            "hex": "#eef0f3"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.9545,
+              "c": 0.0046,
+              "h": 258.32
+            }
+          }
+        },
+        "primaryBg": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0, 0.1961, 0.5843],
+            "alpha": 1,
+            "hex": "#003295"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.3648,
+              "c": 0.1691,
+              "h": 262.03
+            }
+          }
+        },
+        "primaryHighlight": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0, 0.1569, 0.4863],
+            "alpha": 1,
+            "hex": "#00287c"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.3189,
+              "c": 0.1482,
+              "h": 262.07
+            }
+          }
+        },
+        "primaryActive": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0, 0.1255, 0.4039],
+            "alpha": 1,
+            "hex": "#002067"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.2799,
+              "c": 0.1296,
+              "h": 262.02
+            }
+          }
+        },
+        "primaryInk": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [1, 1, 1],
+            "alpha": 1,
+            "hex": "#ffffff"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 1,
+              "c": 0,
+              "h": 0
+            }
+          }
+        }
+      },
+      "tones": {
+        "accent": {
+          "solid": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0, 0.1961, 0.5843],
+              "alpha": 1,
+              "hex": "#003295"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.3648,
+                "c": 0.1691,
+                "h": 262.03
+              }
+            }
+          },
+          "fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0, 0.1804, 0.5412],
+              "alpha": 1,
+              "hex": "#002e8a"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.3456,
+                "c": 0.1595,
+                "h": 261.97
+              }
+            }
+          },
+          "bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.8706, 0.9176, 1],
+              "alpha": 1,
+              "hex": "#deeaff"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.9344,
+                "c": 0.0313,
+                "h": 261.74
+              }
+            }
+          },
+          "border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.1255, 0.3333, 0.7451],
+              "alpha": 1,
+              "hex": "#2055be"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.4799,
+                "c": 0.1747,
+                "h": 262.04
+              }
+            }
+          }
+        },
+        "success": {
+          "solid": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0, 0.2941, 0.1333],
+              "alpha": 1,
+              "hex": "#004b22"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.3614,
+                "c": 0.0957,
+                "h": 151.7
+              }
+            }
+          },
+          "fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0, 0.2627, 0.1176],
+              "alpha": 1,
+              "hex": "#00431e"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.3353,
+                "c": 0.0884,
+                "h": 151.88
+              }
+            }
+          },
+          "bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.8706, 0.9529, 0.8902],
+              "alpha": 1,
+              "hex": "#def3e3"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.9443,
+                "c": 0.0307,
+                "h": 152.87
+              }
+            }
+          },
+          "border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0, 0.4314, 0.2078],
+              "alpha": 1,
+              "hex": "#006e35"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.4713,
+                "c": 0.1247,
+                "h": 151.74
+              }
+            }
+          }
+        },
+        "warning": {
+          "solid": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.3922, 0.2275, 0],
+              "alpha": 1,
+              "hex": "#643a00"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.391,
+                "c": 0.087,
+                "h": 66.01
+              }
+            }
+          },
+          "fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.3412, 0.1961, 0],
+              "alpha": 1,
+              "hex": "#573200"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.3553,
+                "c": 0.0789,
+                "h": 66.3
+              }
+            }
+          },
+          "bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [1, 0.9216, 0.8431],
+              "alpha": 1,
+              "hex": "#ffebd7"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.9508,
+                "c": 0.0343,
+                "h": 67.4
+              }
+            }
+          },
+          "border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.5686, 0.3373, 0],
+              "alpha": 1,
+              "hex": "#915600"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.5093,
+                "c": 0.1137,
+                "h": 65.65
+              }
+            }
+          }
+        },
+        "danger": {
+          "solid": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.5137, 0, 0.0784],
+              "alpha": 1,
+              "hex": "#830014"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.3846,
+                "c": 0.1555,
+                "h": 23.98
+              }
+            }
+          },
+          "fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.4706, 0, 0.0667],
+              "alpha": 1,
+              "hex": "#780011"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.361,
+                "c": 0.1461,
+                "h": 24.13
+              }
+            }
+          },
+          "bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [1, 0.902, 0.8941],
+              "alpha": 1,
+              "hex": "#ffe6e4"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.9446,
+                "c": 0.0276,
+                "h": 23.15
+              }
+            }
+          },
+          "border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.6941, 0.149, 0.1765],
+              "alpha": 1,
+              "hex": "#b1262d"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.4993,
+                "c": 0.1746,
+                "h": 24.02
+              }
+            }
+          }
+        },
+        "info": {
+          "solid": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0, 0.2745, 0.3804],
+              "alpha": 1,
+              "hex": "#004661"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.3705,
+                "c": 0.076,
+                "h": 232.41
+              }
+            }
+          },
+          "fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0, 0.2471, 0.3412],
+              "alpha": 1,
+              "hex": "#003f57"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.3451,
+                "c": 0.0701,
+                "h": 231.59
+              }
+            }
+          },
+          "bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.851, 0.9451, 1],
+              "alpha": 1,
+              "hex": "#d9f1ff"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.9448,
+                "c": 0.0316,
+                "h": 233.29
+              }
+            }
+          },
+          "border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0, 0.4078, 0.5529],
+              "alpha": 1,
+              "hex": "#00688d"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.4857,
+                "c": 0.0988,
+                "h": 231.75
+              }
+            }
+          }
+        }
+      },
+      "diff": {
+        "addedFg": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0, 0.2353, 0.0902],
+            "alpha": 1,
+            "hex": "#003c17"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.3113,
+              "c": 0.0857,
+              "h": 150.03
+            }
+          }
+        },
+        "addedBg": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.8745, 0.9647, 0.8863],
+            "alpha": 1,
+            "hex": "#dff6e2"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.9509,
+              "c": 0.0359,
+              "h": 149.11
+            }
+          }
+        },
+        "addedEmphasis": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.7255, 0.9059, 0.7569],
+            "alpha": 1,
+            "hex": "#b9e7c1"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.8854,
+              "c": 0.0704,
+              "h": 149.9
+            }
+          }
+        },
+        "removedFg": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.4314, 0, 0.0784],
+            "alpha": 1,
+            "hex": "#6e0014"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.34,
+              "c": 0.1369,
+              "h": 21.8
+            }
+          }
+        },
+        "removedBg": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [1, 0.9098, 0.9059],
+            "alpha": 1,
+            "hex": "#ffe8e7"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.9492,
+              "c": 0.0252,
+              "h": 20.61
+            }
+          }
+        },
+        "removedEmphasis": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [1, 0.7922, 0.7804],
+            "alpha": 1,
+            "hex": "#ffcac7"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.8847,
+              "c": 0.0607,
+              "h": 22.13
+            }
+          }
+        }
+      },
+      "dataviz": {
+        "series": {
+          "0": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.0118, 0.2314, 0.651],
+              "alpha": 1,
+              "hex": "#033ba6"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.3999,
+                "c": 0.1799,
+                "h": 262
+              }
+            }
+          },
+          "1": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0, 0.3176, 0.2745],
+              "alpha": 1,
+              "hex": "#005146"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.3896,
+                "c": 0.0709,
+                "h": 179.6
+              }
+            }
+          },
+          "2": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.4314, 0.2745, 0],
+              "alpha": 1,
+              "hex": "#6e4600"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.4297,
+                "c": 0.0918,
+                "h": 72.35
+              }
+            }
+          },
+          "3": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.5608, 0, 0.0902],
+              "alpha": 1,
+              "hex": "#8f0017"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.4099,
+                "c": 0.1657,
+                "h": 23.92
+              }
+            }
+          },
+          "4": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.3686, 0.1294, 0.5608],
+              "alpha": 1,
+              "hex": "#5e218f"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.4005,
+                "c": 0.1703,
+                "h": 304.94
+              }
+            }
+          },
+          "5": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0, 0.3333, 0.0706],
+              "alpha": 1,
+              "hex": "#005512"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.3907,
+                "c": 0.1229,
+                "h": 144.99
+              }
+            }
+          },
+          "6": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0, 0.3216, 0.4235],
+              "alpha": 1,
+              "hex": "#00526c"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.4095,
+                "c": 0.0798,
+                "h": 227.92
+              }
+            }
+          },
+          "7": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.5137, 0.0235, 0.3725],
+              "alpha": 1,
+              "hex": "#83065f"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.4094,
+                "c": 0.17,
+                "h": 344.76
+              }
+            }
+          }
+        }
+      },
+      "syntax": {
+        "keyword": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.298, 0, 0.5098],
+            "alpha": 1,
+            "hex": "#4c0082"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.3404,
+              "c": 0.1794,
+              "h": 302.26
+            }
+          }
+        },
+        "type": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0, 0.2627, 0.2863],
+            "alpha": 1,
+            "hex": "#004349"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.3493,
+              "c": 0.0596,
+              "h": 204.91
+            }
+          }
+        },
+        "function": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0, 0.2275, 0.4471],
+            "alpha": 1,
+            "hex": "#003a72"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.3505,
+              "c": 0.1106,
+              "h": 253.73
+            }
+          }
+        },
+        "string": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0, 0.2824, 0.0549],
+            "alpha": 1,
+            "hex": "#00480e"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.3491,
+              "c": 0.1097,
+              "h": 145.04
+            }
+          }
+        },
+        "number": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.3804, 0.1922, 0],
+            "alpha": 1,
+            "hex": "#613100"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.3687,
+              "c": 0.0886,
+              "h": 57.68
+            }
+          }
+        },
+        "comment": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.2431, 0.2588, 0.2941],
+            "alpha": 1,
+            "hex": "#3e424b"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.3788,
+              "c": 0.0163,
+              "h": 266.5
+            }
+          }
+        },
+        "attribute": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.4275, 0, 0.3255],
+            "alpha": 1,
+            "hex": "#6d0053"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.3592,
+              "c": 0.1548,
+              "h": 341.9
+            }
+          }
+        },
+        "macro": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.4863, 0, 0.0471],
+            "alpha": 1,
+            "hex": "#7c000c"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.3691,
+              "c": 0.15,
+              "h": 26.04
+            }
+          }
+        }
+      },
+      "shadows": {
+        "sm": {
+          "$type": "shadow",
+          "$value": [
+            {
+              "color": {
+                "colorSpace": "srgb",
+                "components": [0.0588, 0.0667, 0.0902],
+                "alpha": 0.071,
+                "hex": "#0f1117"
+              },
+              "offsetX": { "value": 0, "unit": "px" },
+              "offsetY": { "value": 1, "unit": "px" },
+              "blur": { "value": 2, "unit": "px" },
+              "spread": { "value": 0, "unit": "px" }
+            },
+            {
+              "color": {
+                "colorSpace": "srgb",
+                "components": [0.0588, 0.0667, 0.0902],
+                "alpha": 0.047,
+                "hex": "#0f1117"
+              },
+              "offsetX": { "value": 0, "unit": "px" },
+              "offsetY": { "value": 1, "unit": "px" },
+              "blur": { "value": 3, "unit": "px" },
+              "spread": { "value": 0, "unit": "px" }
+            }
+          ]
+        },
+        "md": {
+          "$type": "shadow",
+          "$value": [
+            {
+              "color": {
+                "colorSpace": "srgb",
+                "components": [0.0588, 0.0667, 0.0902],
+                "alpha": 0.118,
+                "hex": "#0f1117"
+              },
+              "offsetX": { "value": 0, "unit": "px" },
+              "offsetY": { "value": 4, "unit": "px" },
+              "blur": { "value": 12, "unit": "px" },
+              "spread": { "value": -2, "unit": "px" }
+            },
+            {
+              "color": {
+                "colorSpace": "srgb",
+                "components": [0.0588, 0.0667, 0.0902],
+                "alpha": 0.071,
+                "hex": "#0f1117"
+              },
+              "offsetX": { "value": 0, "unit": "px" },
+              "offsetY": { "value": 2, "unit": "px" },
+              "blur": { "value": 4, "unit": "px" },
+              "spread": { "value": -1, "unit": "px" }
+            }
+          ]
+        },
+        "lg": {
+          "$type": "shadow",
+          "$value": [
+            {
+              "color": {
+                "colorSpace": "srgb",
+                "components": [0.0588, 0.0667, 0.0902],
+                "alpha": 0.18,
+                "hex": "#0f1117"
+              },
+              "offsetX": { "value": 0, "unit": "px" },
+              "offsetY": { "value": 12, "unit": "px" },
+              "blur": { "value": 32, "unit": "px" },
+              "spread": { "value": -4, "unit": "px" }
+            },
+            {
+              "color": {
+                "colorSpace": "srgb",
+                "components": [0.0588, 0.0667, 0.0902],
+                "alpha": 0.094,
+                "hex": "#0f1117"
+              },
+              "offsetX": { "value": 0, "unit": "px" },
+              "offsetY": { "value": 4, "unit": "px" },
+              "blur": { "value": 10, "unit": "px" },
+              "spread": { "value": -2, "unit": "px" }
+            }
+          ]
+        }
+      }
+    },
+    "highContrastDark": {
+      "surfaces": {
+        "canvas": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0039, 0.0078, 0.0078],
+            "alpha": 1,
+            "hex": "#010202"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.0809,
+              "c": 0.0057,
+              "h": 196.09
+            }
+          }
+        },
+        "base": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0275, 0.0314, 0.0431],
+            "alpha": 1,
+            "hex": "#07080b"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.1346,
+              "c": 0.0072,
+              "h": 269
+            }
+          }
+        },
+        "subtle": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0157, 0.0157, 0.0235],
+            "alpha": 1,
+            "hex": "#040406"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.1083,
+              "c": 0.007,
+              "h": 285.17
+            }
+          }
+        },
+        "raised": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0588, 0.0627, 0.0784],
+            "alpha": 1,
+            "hex": "#0f1014"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.1738,
+              "c": 0.0084,
+              "h": 274.39
+            }
+          }
+        },
+        "overlay": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0784, 0.0863, 0.102],
+            "alpha": 1,
+            "hex": "#14161a"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.1998,
+              "c": 0.0086,
+              "h": 264.36
+            }
+          }
+        },
+        "scrim": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0, 0, 0],
+            "alpha": 0.722,
+            "hex": "#000000"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0,
+              "c": 0,
+              "h": 0
+            }
+          }
+        }
+      },
+      "ink": {
+        "primary": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [1, 1, 1],
+            "alpha": 1,
+            "hex": "#ffffff"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 1,
+              "c": 0,
+              "h": 0
+            }
+          }
+        },
+        "body": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.9137, 0.9216, 0.9373],
+            "alpha": 1,
+            "hex": "#e9ebef"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.9397,
+              "c": 0.0058,
+              "h": 264.53
+            }
+          }
+        },
+        "muted": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.7216, 0.7294, 0.7529],
+            "alpha": 1,
+            "hex": "#b8bac0"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.7891,
+              "c": 0.0087,
+              "h": 271.3
+            }
+          }
+        },
+        "disabled": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.4471, 0.4549, 0.4745],
+            "alpha": 1,
+            "hex": "#727479"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.5589,
+              "c": 0.0081,
+              "h": 268.49
+            }
+          }
+        },
+        "inverse": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0039, 0.0078, 0.0078],
+            "alpha": 1,
+            "hex": "#010202"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.0809,
+              "c": 0.0057,
+              "h": 196.09
+            }
+          }
+        }
+      },
+      "borders": {
+        "subtle": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.2275, 0.2392, 0.2627],
+            "alpha": 1,
+            "hex": "#3a3d43"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.3594,
+              "c": 0.0111,
+              "h": 264.43
+            }
+          }
+        },
+        "default": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.3961, 0.4118, 0.4392],
+            "alpha": 1,
+            "hex": "#656970"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.5197,
+              "c": 0.0121,
+              "h": 261.77
+            }
+          }
+        },
+        "strong": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.6784, 0.6941, 0.7294],
+            "alpha": 1,
+            "hex": "#adb1ba"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.76,
+              "c": 0.0136,
+              "h": 266.67
+            }
+          }
+        },
+        "focus": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0, 0.8902, 0.9961],
+            "alpha": 1,
+            "hex": "#00e3fe"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.8391,
+              "c": 0.1451,
+              "h": 209.94
+            }
+          }
+        }
+      },
+      "controls": {
+        "highlight": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0863, 0.098, 0.1294],
+            "alpha": 1,
+            "hex": "#161921"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.214,
+              "c": 0.0165,
+              "h": 268.88
+            }
+          }
+        },
+        "active": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.1216, 0.1412, 0.1804],
+            "alpha": 1,
+            "hex": "#1f242e"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.2598,
+              "c": 0.0202,
+              "h": 264.13
+            }
+          }
+        },
+        "selected": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0392, 0.1137, 0.2588],
+            "alpha": 1,
+            "hex": "#0a1d42"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.24,
+              "c": 0.0746,
+              "h": 262
+            }
+          }
+        },
+        "selectedBorder": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.6039, 0.7451, 1],
+            "alpha": 1,
+            "hex": "#9abeff"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.7996,
+              "c": 0.1008,
+              "h": 261.92
+            }
+          }
+        },
+        "disabledBg": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0196, 0.0235, 0.0314],
+            "alpha": 1,
+            "hex": "#050608"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.1217,
+              "c": 0.0062,
+              "h": 261.58
+            }
+          }
+        },
+        "primaryBg": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.4863, 0.6667, 1],
+            "alpha": 1,
+            "hex": "#7caaff"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.7407,
+              "c": 0.1334,
+              "h": 261.98
+            }
+          }
+        },
+        "primaryHighlight": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.5843, 0.7333, 1],
+            "alpha": 1,
+            "hex": "#95bbff"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.7903,
+              "c": 0.1059,
+              "h": 261.71
+            }
+          }
+        },
+        "primaryActive": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.3608, 0.5804, 1],
+            "alpha": 1,
+            "hex": "#5c94ff"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.679,
+              "c": 0.1691,
+              "h": 262.06
+            }
+          }
+        },
+        "primaryInk": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.0039, 0.0078, 0.0078],
+            "alpha": 1,
+            "hex": "#010202"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.0809,
+              "c": 0.0057,
+              "h": 196.09
+            }
+          }
+        }
+      },
+      "tones": {
+        "accent": {
+          "solid": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.4863, 0.6667, 1],
+              "alpha": 1,
+              "hex": "#7caaff"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7407,
+                "c": 0.1334,
+                "h": 261.98
+              }
+            }
+          },
+          "fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.7137, 0.8157, 1],
+              "alpha": 1,
+              "hex": "#b6d0ff"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.8544,
+                "c": 0.0716,
+                "h": 262.19
+              }
+            }
+          },
+          "bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.0314, 0.0941, 0.2157],
+              "alpha": 1,
+              "hex": "#081837"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.2162,
+                "c": 0.0645,
+                "h": 261.88
+              }
+            }
+          },
+          "border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.5255, 0.6941, 1],
+              "alpha": 1,
+              "hex": "#86b1ff"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7608,
+                "c": 0.1221,
+                "h": 261.79
+              }
+            }
+          }
+        },
+        "success": {
+          "solid": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.3098, 0.7765, 0.4706],
+              "alpha": 1,
+              "hex": "#4fc678"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7398,
+                "c": 0.1554,
+                "h": 151.92
+              }
+            }
+          },
+          "fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.5137, 0.9176, 0.6314],
+              "alpha": 1,
+              "hex": "#83eaa1"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.8558,
+                "c": 0.1409,
+                "h": 151.83
+              }
+            }
+          },
+          "bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0, 0.1176, 0.0392],
+              "alpha": 1,
+              "hex": "#001e0a"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.2058,
+                "c": 0.0542,
+                "h": 151.99
+              }
+            }
+          },
+          "border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.349, 0.7686, 0.4863],
+              "alpha": 1,
+              "hex": "#59c47c"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7389,
+                "c": 0.1441,
+                "h": 151.98
+              }
+            }
+          }
+        },
+        "warning": {
+          "solid": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.9569, 0.6667, 0.1725],
+              "alpha": 1,
+              "hex": "#f4aa2c"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7903,
+                "c": 0.155,
+                "h": 74.8
+              }
+            }
+          },
+          "fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [1, 0.8, 0.5216],
+              "alpha": 1,
+              "hex": "#ffcc85"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.8748,
+                "c": 0.1057,
+                "h": 74.85
+              }
+            }
+          },
+          "bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.1451, 0.0863, 0],
+              "alpha": 1,
+              "hex": "#251600"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.2148,
+                "c": 0.0451,
+                "h": 76.35
+              }
+            }
+          },
+          "border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.9412, 0.6745, 0.2392],
+              "alpha": 1,
+              "hex": "#f0ac3d"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7906,
+                "c": 0.145,
+                "h": 75.44
+              }
+            }
+          }
+        },
+        "danger": {
+          "solid": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [1, 0.4706, 0.451],
+              "alpha": 1,
+              "hex": "#ff7873"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7305,
+                "c": 0.1658,
+                "h": 24.16
+              }
+            }
+          },
+          "fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [1, 0.7176, 0.6941],
+              "alpha": 1,
+              "hex": "#ffb7b1"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.845,
+                "c": 0.0847,
+                "h": 24.36
+              }
+            }
+          },
+          "bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.1961, 0.0235, 0.0275],
+              "alpha": 1,
+              "hex": "#320607"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.2105,
+                "c": 0.0707,
+                "h": 24.35
+              }
+            }
+          },
+          "border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [1, 0.5176, 0.4941],
+              "alpha": 1,
+              "hex": "#ff847e"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7499,
+                "c": 0.1506,
+                "h": 24.2
+              }
+            }
+          }
+        },
+        "info": {
+          "solid": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.1373, 0.7333, 0.9725],
+              "alpha": 1,
+              "hex": "#23bbf8"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7454,
+                "c": 0.1454,
+                "h": 232.14
+              }
+            }
+          },
+          "fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.5961, 0.8588, 1],
+              "alpha": 1,
+              "hex": "#98dbff"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.8593,
+                "c": 0.084,
+                "h": 232.51
+              }
+            }
+          },
+          "bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0, 0.1059, 0.1569],
+              "alpha": 1,
+              "hex": "#001b28"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.2086,
+                "c": 0.0426,
+                "h": 232.04
+              }
+            }
+          },
+          "border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.1961, 0.7373, 0.9686],
+              "alpha": 1,
+              "hex": "#32bcf7"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7496,
+                "c": 0.1404,
+                "h": 232.24
+              }
+            }
+          }
+        }
+      },
+      "diff": {
+        "addedFg": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.5451, 0.9255, 0.6314],
+            "alpha": 1,
+            "hex": "#8beca1"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.8641,
+              "c": 0.1392,
+              "h": 149.98
+            }
+          }
+        },
+        "addedBg": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0, 0.102, 0.0235],
+            "alpha": 1,
+            "hex": "#001a06"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.1902,
+              "c": 0.0531,
+              "h": 149.46
+            }
+          }
+        },
+        "addedEmphasis": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0, 0.1725, 0.0588],
+            "alpha": 1,
+            "hex": "#002c0f"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.2562,
+              "c": 0.0705,
+              "h": 150.04
+            }
+          }
+        },
+        "removedFg": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [1, 0.7255, 0.7137],
+            "alpha": 1,
+            "hex": "#ffb9b6"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.8498,
+              "c": 0.0817,
+              "h": 21.69
+            }
+          }
+        },
+        "removedBg": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.1647, 0.0235, 0.0314],
+            "alpha": 1,
+            "hex": "#2a0608"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.193,
+              "c": 0.0602,
+              "h": 21.22
+            }
+          }
+        },
+        "removedEmphasis": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.2745, 0.0353, 0.0588],
+            "alpha": 1,
+            "hex": "#46090f"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.2595,
+              "c": 0.0901,
+              "h": 21.44
+            }
+          }
+        }
+      },
+      "dataviz": {
+        "series": {
+          "0": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.5647, 0.7176, 1],
+              "alpha": 1,
+              "hex": "#90b7ff"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7791,
+                "c": 0.1119,
+                "h": 262.21
+              }
+            }
+          },
+          "1": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.2157, 0.8824, 0.7686],
+              "alpha": 1,
+              "hex": "#37e1c4"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.8195,
+                "c": 0.1397,
+                "h": 178.06
+              }
+            }
+          },
+          "2": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [1, 0.7608, 0.3569],
+              "alpha": 1,
+              "hex": "#ffc25b"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.8505,
+                "c": 0.1377,
+                "h": 78.08
+              }
+            }
+          },
+          "3": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [1, 0.5647, 0.5373],
+              "alpha": 1,
+              "hex": "#ff9089"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7705,
+                "c": 0.1352,
+                "h": 24.49
+              }
+            }
+          },
+          "4": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.8196, 0.6588, 1],
+              "alpha": 1,
+              "hex": "#d1a8ff"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.7996,
+                "c": 0.1272,
+                "h": 305.33
+              }
+            }
+          },
+          "5": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.5059, 0.8667, 0.5216],
+              "alpha": 1,
+              "hex": "#81dd85"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.8187,
+                "c": 0.1501,
+                "h": 144.98
+              }
+            }
+          },
+          "6": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [0.4196, 0.8431, 1],
+              "alpha": 1,
+              "hex": "#6bd7ff"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.8303,
+                "c": 0.1138,
+                "h": 225
+              }
+            }
+          },
+          "7": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "srgb",
+              "components": [1, 0.5882, 0.8275],
+              "alpha": 1,
+              "hex": "#ff96d3"
+            },
+            "$extensions": {
+              "surco.oklch": {
+                "l": 0.8005,
+                "c": 0.1446,
+                "h": 345.04
+              }
+            }
+          }
+        }
+      },
+      "syntax": {
+        "keyword": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.8353, 0.7294, 1],
+            "alpha": 1,
+            "hex": "#d5baff"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.8354,
+              "c": 0.0988,
+              "h": 302.23
+            }
+          }
+        },
+        "type": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.2275, 0.9137, 0.949],
+            "alpha": 1,
+            "hex": "#3ae9f2"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.8539,
+              "c": 0.1346,
+              "h": 200.28
+            }
+          }
+        },
+        "function": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.6353, 0.8118, 1],
+            "alpha": 1,
+            "hex": "#a2cfff"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.8396,
+              "c": 0.0827,
+              "h": 250.45
+            }
+          }
+        },
+        "string": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.6039, 0.9098, 0.5725],
+            "alpha": 1,
+            "hex": "#9ae892"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.8595,
+              "c": 0.1394,
+              "h": 142.13
+            }
+          }
+        },
+        "number": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [1, 0.7882, 0.5569],
+            "alpha": 1,
+            "hex": "#ffc98e"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.8706,
+              "c": 0.0971,
+              "h": 68.47
+            }
+          }
+        },
+        "comment": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [0.6745, 0.6941, 0.7333],
+            "alpha": 1,
+            "hex": "#acb1bb"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.7595,
+              "c": 0.0153,
+              "h": 264.48
+            }
+          }
+        },
+        "attribute": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [1, 0.6824, 0.8941],
+            "alpha": 1,
+            "hex": "#ffaee4"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.8445,
+              "c": 0.1159,
+              "h": 339.84
+            }
+          }
+        },
+        "macro": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [1, 0.7294, 0.6745],
+            "alpha": 1,
+            "hex": "#ffbaac"
+          },
+          "$extensions": {
+            "surco.oklch": {
+              "l": 0.8492,
+              "c": 0.083,
+              "h": 31.73
+            }
+          }
+        }
+      },
+      "shadows": {
+        "sm": {
+          "$type": "shadow",
+          "$value": [
+            {
+              "color": {
+                "colorSpace": "srgb",
+                "components": [0, 0, 0],
+                "alpha": 0.322,
+                "hex": "#000000"
+              },
+              "offsetX": { "value": 0, "unit": "px" },
+              "offsetY": { "value": 1, "unit": "px" },
+              "blur": { "value": 2, "unit": "px" },
+              "spread": { "value": 0, "unit": "px" }
+            },
+            {
+              "color": {
+                "colorSpace": "srgb",
+                "components": [0, 0, 0],
+                "alpha": 0.22,
+                "hex": "#000000"
+              },
+              "offsetX": { "value": 0, "unit": "px" },
+              "offsetY": { "value": 1, "unit": "px" },
+              "blur": { "value": 3, "unit": "px" },
+              "spread": { "value": 0, "unit": "px" }
+            }
+          ]
+        },
+        "md": {
+          "$type": "shadow",
+          "$value": [
+            {
+              "color": {
+                "colorSpace": "srgb",
+                "components": [0, 0, 0],
+                "alpha": 0.463,
+                "hex": "#000000"
+              },
+              "offsetX": { "value": 0, "unit": "px" },
+              "offsetY": { "value": 4, "unit": "px" },
+              "blur": { "value": 12, "unit": "px" },
+              "spread": { "value": -2, "unit": "px" }
+            },
+            {
+              "color": {
+                "colorSpace": "srgb",
+                "components": [0, 0, 0],
+                "alpha": 0.302,
+                "hex": "#000000"
+              },
+              "offsetX": { "value": 0, "unit": "px" },
+              "offsetY": { "value": 2, "unit": "px" },
+              "blur": { "value": 4, "unit": "px" },
+              "spread": { "value": -1, "unit": "px" }
+            }
+          ]
+        },
+        "lg": {
+          "$type": "shadow",
+          "$value": [
+            {
+              "color": {
+                "colorSpace": "srgb",
+                "components": [0, 0, 0],
+                "alpha": 0.6,
+                "hex": "#000000"
+              },
+              "offsetX": { "value": 0, "unit": "px" },
+              "offsetY": { "value": 12, "unit": "px" },
+              "blur": { "value": 32, "unit": "px" },
+              "spread": { "value": -4, "unit": "px" }
+            },
+            {
+              "color": {
+                "colorSpace": "srgb",
+                "components": [0, 0, 0],
+                "alpha": 0.4,
+                "hex": "#000000"
+              },
+              "offsetX": { "value": 0, "unit": "px" },
+              "offsetY": { "value": 4, "unit": "px" },
+              "blur": { "value": 10, "unit": "px" },
+              "spread": { "value": -2, "unit": "px" }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "scales": {
+    "typography": {
+      "title1": {
+        "$type": "typography",
+        "$value": {
+          "fontFamily": ["ui-sans-serif", "system-ui", "-apple-system", "BlinkMacSystemFont", "Segoe UI", "Roboto", "sans-serif"],
+          "fontSize": { "value": 21.99, "unit": "px" },
+          "fontWeight": 600,
+          "letterSpacing": { "value": -0.55, "unit": "px" },
+          "lineHeight": 1.25
+        }
+      },
+      "title2": {
+        "$type": "typography",
+        "$value": {
+          "fontFamily": ["ui-sans-serif", "system-ui", "-apple-system", "BlinkMacSystemFont", "Segoe UI", "Roboto", "sans-serif"],
+          "fontSize": { "value": 18, "unit": "px" },
+          "fontWeight": 600,
+          "letterSpacing": { "value": -0.27, "unit": "px" },
+          "lineHeight": 1.3
+        }
+      },
+      "title3": {
+        "$type": "typography",
+        "$value": {
+          "fontFamily": ["ui-sans-serif", "system-ui", "-apple-system", "BlinkMacSystemFont", "Segoe UI", "Roboto", "sans-serif"],
+          "fontSize": { "value": 14.99, "unit": "px" },
+          "fontWeight": 600,
+          "letterSpacing": { "value": -0.15, "unit": "px" },
+          "lineHeight": 1.35
+        }
+      },
+      "body": {
+        "$type": "typography",
+        "$value": {
+          "fontFamily": ["ui-sans-serif", "system-ui", "-apple-system", "BlinkMacSystemFont", "Segoe UI", "Roboto", "sans-serif"],
+          "fontSize": { "value": 14, "unit": "px" },
+          "fontWeight": 400,
+          "letterSpacing": { "value": 0, "unit": "px" },
+          "lineHeight": 1.5
+        }
+      },
+      "label": {
+        "$type": "typography",
+        "$value": {
+          "fontFamily": ["ui-sans-serif", "system-ui", "-apple-system", "BlinkMacSystemFont", "Segoe UI", "Roboto", "sans-serif"],
+          "fontSize": { "value": 13.01, "unit": "px" },
+          "fontWeight": 500,
+          "letterSpacing": { "value": 0, "unit": "px" },
+          "lineHeight": 1.35
+        }
+      },
+      "caption": {
+        "$type": "typography",
+        "$value": {
+          "fontFamily": ["ui-sans-serif", "system-ui", "-apple-system", "BlinkMacSystemFont", "Segoe UI", "Roboto", "sans-serif"],
+          "fontSize": { "value": 12, "unit": "px" },
+          "fontWeight": 400,
+          "letterSpacing": { "value": 0.06, "unit": "px" },
+          "lineHeight": 1.4
+        }
+      },
+      "code": {
+        "$type": "typography",
+        "$value": {
+          "fontFamily": ["ui-monospace", "SFMono-Regular", "Menlo", "Monaco", "Consolas", "Liberation Mono", "monospace"],
+          "fontSize": { "value": 13.01, "unit": "px" },
+          "fontWeight": 400,
+          "letterSpacing": { "value": 0, "unit": "px" },
+          "lineHeight": 1.55
+        }
+      }
+    },
+    "spacing": {
+      "none": {
+        "$type": "dimension",
+        "$value": { "value": 0, "unit": "px" }
+      },
+      "xxs": {
+        "$type": "dimension",
+        "$value": { "value": 2, "unit": "px" }
+      },
+      "xs": {
+        "$type": "dimension",
+        "$value": { "value": 4, "unit": "px" }
+      },
+      "sm": {
+        "$type": "dimension",
+        "$value": { "value": 8, "unit": "px" }
+      },
+      "md": {
+        "$type": "dimension",
+        "$value": { "value": 12, "unit": "px" }
+      },
+      "lg": {
+        "$type": "dimension",
+        "$value": { "value": 16, "unit": "px" }
+      },
+      "xl": {
+        "$type": "dimension",
+        "$value": { "value": 24, "unit": "px" }
+      },
+      "xxl": {
+        "$type": "dimension",
+        "$value": { "value": 32, "unit": "px" }
+      },
+      "density": {
+        "compact": {
+          "$type": "number",
+          "$value": 0.75
+        },
+        "default": {
+          "$type": "number",
+          "$value": 1
+        },
+        "comfortable": {
+          "$type": "number",
+          "$value": 1.25
+        }
+      }
+    },
+    "radius": {
+      "none": {
+        "$type": "dimension",
+        "$value": { "value": 0, "unit": "px" }
+      },
+      "xs": {
+        "$type": "dimension",
+        "$value": { "value": 3, "unit": "px" }
+      },
+      "sm": {
+        "$type": "dimension",
+        "$value": { "value": 6, "unit": "px" }
+      },
+      "md": {
+        "$type": "dimension",
+        "$value": { "value": 8, "unit": "px" }
+      },
+      "lg": {
+        "$type": "dimension",
+        "$value": { "value": 12, "unit": "px" }
+      },
+      "full": {
+        "$type": "dimension",
+        "$value": { "value": 9999, "unit": "px" }
+      }
+    },
+    "motion": {
+      "duration": {
+        "instant": {
+          "$type": "duration",
+          "$value": { "value": 0, "unit": "ms" }
+        },
+        "fast": {
+          "$type": "duration",
+          "$value": { "value": 120, "unit": "ms" }
+        },
+        "normal": {
+          "$type": "duration",
+          "$value": { "value": 180, "unit": "ms" }
+        },
+        "slow": {
+          "$type": "duration",
+          "$value": { "value": 260, "unit": "ms" }
+        }
+      },
+      "easing": {
+        "standard": {
+          "$type": "cubicBezier",
+          "$value": [0.2, 0, 0, 1]
+        },
+        "enter": {
+          "$type": "cubicBezier",
+          "$value": [0, 0, 0.2, 1]
+        },
+        "exit": {
+          "$type": "cubicBezier",
+          "$value": [0.4, 0, 1, 1]
+        }
+      }
+    }
+  }
+}

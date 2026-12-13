@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/domain",
+    "crates/domain-wasm",
     "crates/contract",
     "crates/store",
     "crates/sandbox",
@@ -30,6 +31,7 @@ members = [
 # once added so routine local builds remain fast.
 default-members = [
     "crates/domain",
+    "crates/domain-wasm",
     "crates/contract",
     "crates/store",
     "crates/sandbox",
@@ -131,6 +133,7 @@ hmac = { version = "0.13", features = ["zeroize"] }
 http = "1"
 http-body-util = "0.1"
 httpdate = "1"
+humantime = "2"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "http2", "server", "server-auto", "tokio"] }
 indexmap = { version = "2", features = ["serde"] }
@@ -158,7 +161,8 @@ pulldown-cmark = { version = "0.13", default-features = false }
 quick-xml = { version = "0.42", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 reflink-copy = "0.1"
-regex = "1"
+regex = { version = "1", default-features = false, features = ["std"] }
+regex-lite = "0.1"
 reqwest = { version = "0.13", default-features = false, features = ["form", "json", "rustls", "stream"] }
 rmcp = { version = "3", default-features = false, features = ["server", "transport-io", "transport-async-rw"] }
 rusqlite = { version = "0.43", default-features = false }
@@ -212,6 +216,8 @@ unidiff = { version = "0.4", default-features = false }
 url = "2"
 vergen-gitcl = { version = "10", default-features = false, features = ["emit_and_set"] }
 walkdir = "2"
+wasm-bindgen = "0.2.130"
+wasm-bindgen-cli-support = "0.2.130"
 wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3.107", features = ["Event", "Location", "RequestCredentials", "Window"] }
 webpki-roots = "1"
@@ -237,6 +243,14 @@ opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = true
+panic = "abort"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "debuginfo"
 panic = "abort"
 
 [profile.dev]

@@ -7,20 +7,35 @@ license.workspace = true
 publish = false
 description = "Pure domain types, YAML parser, expression language, static workflow checker, events, fold, and pure scheduler."
 
+[features]
+default = ["full"]
+full = [
+    "dep:brush-parser",
+    "dep:globset",
+    "dep:oci-spec",
+    "dep:quick-xml",
+    "dep:regex",
+    "dep:slug",
+    "regex/perf",
+    "regex/unicode",
+]
+wasm-slim = ["dep:regex-lite"]
+
 [dependencies]
 base64.workspace = true
-brush-parser.workspace = true
+brush-parser = { workspace = true, optional = true }
 bytesize.workspace = true
 const-hex.workspace = true
 ed25519-compact.workspace = true
 gix-validate.workspace = true
-globset.workspace = true
+globset = { workspace = true, optional = true }
+humantime.workspace = true
 indexmap.workspace = true
 ipnet.workspace = true
-jiff.workspace = true
-oci-spec.workspace = true
-quick-xml.workspace = true
-regex.workspace = true
+oci-spec = { workspace = true, optional = true }
+quick-xml = { workspace = true, optional = true }
+regex = { workspace = true, optional = true }
+regex-lite = { workspace = true, optional = true }
 saphyr-parser.workspace = true
 schemars.workspace = true
 serde.workspace = true
@@ -29,7 +44,7 @@ serde_json.workspace = true
 serde_json_canonicalizer.workspace = true
 serde_with.workspace = true
 sha2.workspace = true
-slug.workspace = true
+slug = { workspace = true, optional = true }
 thiserror.workspace = true
 ulid.workspace = true
 url.workspace = true

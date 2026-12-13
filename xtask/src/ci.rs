@@ -121,6 +121,18 @@ pub(crate) const JOBS: &[Job] = &[
                 portable: true,
             },
             Step::Shell {
+                name: "committed TypeScript SDK matches methods.json",
+                run: "cargo xtask sdk --check",
+                env: &[],
+                portable: true,
+            },
+            Step::Shell {
+                name: "committed Surco web tokens match surco-tokens",
+                run: "cargo xtask tokens --check",
+                env: &[],
+                portable: true,
+            },
+            Step::Shell {
                 name: "smell counts have not risen",
                 run: "cargo xtask smells --check",
                 env: &[],
@@ -146,13 +158,13 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "check each crate in isolation",
-                run: "for crate in yunta-domain yunta-contract yunta-store yunta-sandbox yunta-providers yunta-workspace yunta-exec yunta-forge yunta-protocol yunta-engine yunta-server yunta-worker yunta-client yunta-render yunta-ui yunta-tui yunta-mcp yunta-bridge-github yunta-bridge-jira yunta-bridge-slack yunta-testkit yunta xtask; do echo \"::group::cargo check -p $crate\"; cargo check -p \"$crate\" --locked; echo \"::endgroup::\"; done",
+                run: "for crate in yunta-domain yunta-domain-wasm yunta-contract yunta-store yunta-sandbox yunta-providers yunta-workspace yunta-exec yunta-forge yunta-protocol yunta-engine yunta-server yunta-worker yunta-client yunta-render yunta-ui yunta-tui yunta-mcp yunta-bridge-github yunta-bridge-jira yunta-bridge-slack yunta-testkit yunta xtask; do echo \"::group::cargo check -p $crate\"; cargo check -p \"$crate\" --locked; echo \"::endgroup::\"; done",
                 env: &[],
                 portable: true,
             },
             Step::Shell {
                 name: "browser-capable crates compile for wasm32",
-                run: "for crate in yunta-domain yunta-protocol yunta-client yunta-render yunta-ui yunta-web; do cargo check -p \"$crate\" --target wasm32-unknown-unknown --locked; done",
+                run: "for crate in yunta-domain yunta-domain-wasm yunta-protocol yunta-client yunta-render yunta-ui yunta-web; do cargo check -p \"$crate\" --target wasm32-unknown-unknown --locked; done",
                 env: &[],
                 portable: true,
             },
@@ -246,6 +258,11 @@ pub(crate) const JOBS: &[Job] = &[
         timeout_minutes: 15,
         extra_targets: "wasm32-unknown-unknown",
         steps: &[
+            Step::Action {
+                uses: "actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38",
+                with: &[("node-version", "24")],
+                local_cmd: None,
+            },
             Step::Shell {
                 name: "test yunta-web static pages and fragua drawing parity",
                 run: "cargo test -p yunta-web --locked",
@@ -253,8 +270,20 @@ pub(crate) const JOBS: &[Job] = &[
                 portable: true,
             },
             Step::Shell {
-                name: "build release wasm32 web bundle and verify 2 MiB gzip ceiling",
+                name: "test yunta-domain-wasm bindings",
+                run: "cargo test -p yunta-domain-wasm --locked",
+                env: &[],
+                portable: true,
+            },
+            Step::Shell {
+                name: "build release wasm32 web bundle and domain-wasm verifying gzip ceilings",
                 run: "cargo xtask web",
+                env: &[],
+                portable: true,
+            },
+            Step::Shell {
+                name: "typecheck, lint, test, and build web workspace",
+                run: "cd web && npm ci && npm run typecheck && npm run lint && npm run test && npm run build",
                 env: &[],
                 portable: true,
             },

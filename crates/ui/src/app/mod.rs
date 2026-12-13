@@ -670,6 +670,10 @@ impl YuntaApp {
                 }
                 self.sync_desktop_pending_and_notify(step)
             }
+            News::DecisionsCleared { run_id } => {
+                self.pushed_open_decisions.retain(|_, r| r != &run_id);
+                self.sync_desktop_pending_and_notify(Step::handled())
+            }
             News::WorkflowSaved(res) => {
                 if let Some(ed) = self.workflow_editor.as_mut() {
                     ed.record_saved(&res);

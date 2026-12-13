@@ -1237,28 +1237,76 @@ impl Timestamp {
 pub struct DurationSpec(pub u64);
 
 impl DurationSpec {
-    /// Parses a duration string such as `30s`, `10m`, `2h`, or `7d` using `jiff`.
+    /// Parses a duration string such as `30s`, `10m`, `2h`, or `7d` using `humantime`.
     pub fn parse(raw: &str) -> Result<Self, IdError> {
         let s = raw.trim();
-        let span: jiff::Span = s.parse().map_err(|_| IdError::Invalid {
-            kind: "DurationSpec",
-            value: raw.to_string(),
-            reason: "must be a non-negative duration with unit suffix (`s`, `m`, `h`, `d`)",
-        })?;
-        if span.is_negative() {
+        if s.is_empty() || s.starts_with('-') {
             return Err(IdError::Invalid {
                 kind: "DurationSpec",
                 value: raw.to_string(),
                 reason: "duration must be non-negative",
             });
         }
-        let dur = span
-            .to_duration(jiff::SpanRelativeTo::days_are_24_hours())
-            .map_err(|_| IdError::Invalid {
+        // Validate every alphabetic unit token explicitly so sub-second units (`ms`, `us`,
+        // `ns`), weeks (`w`), and variable calendar units (`M`, `mo`, `month`, `y`, `year`)
+        // are rejected while fixed-length whole-second units (`s`, `m`, `h`, `d` and their
+        // word forms such as `day`/`days`) pass through to `humantime::parse_duration`.
+        let mut saw_unit = false;
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while let Some(&b) = bytes.get(i) {
+            if b.is_ascii_alphabetic() {
+                let start = i;
+                while bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
+                    i += 1;
+                }
+                saw_unit = true;
+                let unit = s.get(start..i).unwrap_or("");
+                let allowed = unit != "M"
+                    && matches!(
+                        unit.to_ascii_lowercase().as_str(),
+                        "s" | "sec"
+                            | "secs"
+                            | "second"
+                            | "seconds"
+                            | "m"
+                            | "min"
+                            | "mins"
+                            | "minute"
+                            | "minutes"
+                            | "h"
+                            | "hr"
+                            | "hrs"
+                            | "hour"
+                            | "hours"
+                            | "d"
+                            | "day"
+                            | "days"
+                    );
+                if !allowed {
+                    return Err(IdError::Invalid {
+                        kind: "DurationSpec",
+                        value: raw.to_string(),
+                        reason:
+                            "duration must use fixed-length whole-second units (`s`, `m`, `h`, `d`)",
+                    });
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if !saw_unit {
+            return Err(IdError::Invalid {
                 kind: "DurationSpec",
                 value: raw.to_string(),
-                reason: "duration must use fixed-length units (`s`, `m`, `h`, `d`)",
-            })?;
+                reason: "must be a non-negative duration with unit suffix (`s`, `m`, `h`, `d`)",
+            });
+        }
+        let dur = humantime::parse_duration(s).map_err(|_| IdError::Invalid {
+            kind: "DurationSpec",
+            value: raw.to_string(),
+            reason: "must be a non-negative duration with unit suffix (`s`, `m`, `h`, `d`)",
+        })?;
         if dur.subsec_nanos() != 0 {
             return Err(IdError::Invalid {
                 kind: "DurationSpec",
@@ -1266,13 +1314,7 @@ impl DurationSpec {
                 reason: "duration must specify whole seconds",
             });
         }
-        u64::try_from(dur.as_secs())
-            .map(Self)
-            .map_err(|_| IdError::Invalid {
-                kind: "DurationSpec",
-                value: raw.to_string(),
-                reason: "duration overflows u64 seconds",
-            })
+        Ok(Self(dur.as_secs()))
     }
 
     /// Returns the duration in seconds.
@@ -1398,9 +1440,17 @@ mod tests {
         assert!(SecretName::parse("lowercase").is_err());
 
         assert_eq!(DurationSpec::parse("10m").unwrap().as_secs(), 600);
+        assert_eq!(DurationSpec::parse("1day").unwrap().as_secs(), 86_400);
+        assert_eq!(DurationSpec::parse("7days").unwrap().as_secs(), 604_800);
+        assert_eq!(DurationSpec::parse("1h 30m").unwrap().as_secs(), 5_400);
         assert!(DurationSpec::parse("-5s").is_err());
+        assert!(DurationSpec::parse("0ms").is_err());
         assert!(DurationSpec::parse("500ms").is_err());
+        assert!(DurationSpec::parse("1000ms").is_err());
+        assert!(DurationSpec::parse("1w").is_err());
+        assert!(DurationSpec::parse("1M").is_err());
         assert!(DurationSpec::parse("1mo").is_err());
+        assert!(DurationSpec::parse("1y").is_err());
 
         assert_eq!(ByteSize::parse("4MiB").unwrap().as_bytes(), 4 * 1024 * 1024);
         assert_eq!(ByteSize::parse("1024").unwrap().as_bytes(), 1024);
