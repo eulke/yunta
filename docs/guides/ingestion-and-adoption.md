@@ -8,7 +8,7 @@ External bridges submit normalized `WorkItemEnvelope` payloads carrying:
 
 - `source` (`github`, `jira`, `sentry`, `datadog`, `snyk`, `zendesk`, `schedule`)
 - `external_id` and canonical deduplication `fingerprint` (`github:<owner>/<repo>#<number>`, `jira:<site_id>:<issue_key>`)
-- `idempotency_key`, target `(project_id, workflow, priority)`, `trigger_actor`, `content_trust`, and normalized `payload`
+- `idempotency_key`, target `(project_id, workflow, priority)` (optionally resolved by `server.ingestion.routing` rules with `input_map`), `trigger_actor`, `content_trust`, and normalized `payload`
 
 Every submission checks the `incidents` table atomically inside a transaction. Repeat webhooks while a run is active or within the cooldown window increment `occurrence_count` and return `deduplicated: true` with the existing `run_id` instead of spawning duplicate runs.
 
@@ -39,8 +39,8 @@ The `untrusted-safe` checker proves that every path to a privileged node passes 
 
 ## Signed packs and gradual adoption levels
 
-- **Signed `packs.lock`:** Setting `policy.packs_require_signature: true` and configuring `packs_publisher_keys` verifies canonical Ed25519 signatures on every locked pack during `yunta pack audit` and ingestion. The bundled `packs/bugfix-repro` pack demonstrates a test-first reproduction workflow.
-- **Adoption levels:** Each `(project_id, pack_ref)` starts at Level 0 (`repro_only`, writes limited to test paths) and computes `effective_level = min(config_level, policy.adoption_max_level, current_level)`, frozen into `run_created.effective_level`.
+- **Signed `packs.lock`:** Setting `policy.packs_require_signature: true` and configuring `packs_publisher_keys` verifies canonical Ed25519 signatures on every project and global locked pack during `yunta pack audit`, `run.start`, and `ingestion.submit`. The bundled `packs/bugfix-repro` pack demonstrates a test-first reproduction workflow.
+- **Adoption levels:** Each `(project_id, pack_ref)` starts at Level 0 (`repro_only`) and computes `effective_level = min(config.adoption.level, policy.adoption_max_level, current_level)`, frozen into `run_created.effective_level`. Level 0 requires non-empty `workspace.test_paths` and `scope: test_paths` on edit nodes; Level 1 raises `ask` to `always` on non-`external` gates showing `tasks` or `changes`; Level 2 rejects `unproven` on tasks touching non-documentation paths (exempting `merge_repair` inherited criteria).
 
 ```sh
 yunta adoption status --project default --pack yunta/bugfix-repro

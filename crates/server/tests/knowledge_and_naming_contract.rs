@@ -168,7 +168,11 @@ async fn git_knowledge_mirror_pins_sha_rejects_symlinks_and_binary_and_records_r
 
     let expected_sha = init_git_repo(&kb_repo);
 
-    // Register org-required Git knowledge source (precedence >= 900).
+    // Register org-required Git knowledge source (precedence >= 900) using a local test fixture.
+    dispatcher
+        .engine()
+        .knowledge()
+        .allow_local_git_paths_for_testing();
     dispatcher
         .engine()
         .knowledge()

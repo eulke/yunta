@@ -26,8 +26,11 @@ pub enum JudgmentPhase {
     Delivery,
 }
 
+/// Maximum automatic infrastructure retries for repeatable checks returning `NoResult`.
+pub const MAX_INFRA_FLAKE_RETRIES: u32 = 2;
+
 /// One declared check (criterion, guard, or invariant) evaluated by the judge.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckSpec {
     pub id: String,
     pub proves: String,
@@ -35,6 +38,14 @@ pub struct CheckSpec {
     pub is_guard: bool,
     pub is_compile_fast_fail: bool,
     pub has_proof_files: bool,
+    #[serde(default)]
+    pub report_junit: bool,
+    #[serde(default)]
+    pub flake_sensitive: bool,
+    #[serde(default)]
+    pub repeatable: bool,
+    #[serde(default)]
+    pub environment: Option<String>,
 }
 
 /// Verdict for a single criterion or guard in one judgment phase.
@@ -59,6 +70,10 @@ pub struct CheckVerdict {
     pub duration_ms: u64,
     pub distilled_output: String,
     pub full_output: String,
+    #[serde(default)]
+    pub report_xml: Option<String>,
+    #[serde(default)]
+    pub infra_retries: u32,
 }
 
 /// Complete report emitted by [`judge_phase`].
@@ -101,7 +116,7 @@ pub async fn judge_phase(
     let mut all_ok = true;
     let mut fast_failed = false;
 
-    for spec in ordered {
+    for (check_idx, spec) in ordered.into_iter().enumerate() {
         if phase == JudgmentPhase::Proof && !spec.has_proof_files {
             verdicts.push(CheckVerdict {
                 id: spec.id.clone(),
@@ -113,6 +128,8 @@ pub async fn judge_phase(
                 duration_ms: 0,
                 distilled_output: "skipped: no proof files declared".to_string(),
                 full_output: String::new(),
+                report_xml: None,
+                infra_retries: 0,
             });
             continue;
         }
@@ -128,81 +145,130 @@ pub async fn judge_phase(
                 duration_ms: 0,
                 distilled_output: "skipped: earlier compile check failed".to_string(),
                 full_output: String::new(),
+                report_xml: None,
+                infra_retries: 0,
             });
             continue;
         }
 
-        let exec_res = run_confined_command(
-            confinement,
-            &spec.command,
-            opts.session_mark,
-            opts.timeout,
-            opts.inline_limit,
-            opts.redactor,
-        )
-        .await;
+        let max_attempts = if spec.repeatable {
+            1u32.saturating_add(MAX_INFRA_FLAKE_RETRIES)
+        } else {
+            1
+        };
+        let mut attempt = 0u32;
+        let mut infra_retries = 0u32;
+        let (status, exit_code, cause, duration_ms, distilled_output, full_output, report_xml) = loop {
+            attempt = attempt.saturating_add(1);
+            let mut check_conf = confinement.clone();
+            let report_path = if spec.report_junit {
+                let base_dir = check_conf
+                    .writable
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| check_conf.tree.clone());
+                let p = base_dir.join(format!("yunta-report-{check_idx}-{attempt}.xml"));
+                // best-effort: clear any prior report file before running the check.
+                let _ = tokio::fs::remove_file(&p).await;
+                check_conf
+                    .env
+                    .insert("YUNTA_REPORT".to_string(), p.to_string_lossy().to_string());
+                Some(p)
+            } else {
+                None
+            };
 
-        let (status, exit_code, cause, duration_ms, distilled_output, full_output) = match exec_res
-        {
-            Ok(outcome) => {
-                total_command_ms = total_command_ms.saturating_add(outcome.duration_ms);
-                let full = if outcome.stderr.is_empty() {
-                    outcome.stdout
-                } else if outcome.stdout.is_empty() {
-                    outcome.stderr
-                } else {
-                    format!("{}\n{}", outcome.stdout, outcome.stderr)
-                };
-                match outcome.exit_code {
-                    Some(0) => (
-                        CheckStatus::Green,
-                        Some(0),
-                        None,
-                        outcome.duration_ms,
-                        outcome.distilled,
-                        full,
-                    ),
-                    Some(code) => (
-                        CheckStatus::Red,
-                        Some(code),
-                        None,
-                        outcome.duration_ms,
-                        outcome.distilled,
-                        full,
-                    ),
-                    None => (
+            let exec_res = run_confined_command(
+                &check_conf,
+                &spec.command,
+                opts.session_mark,
+                opts.timeout,
+                opts.inline_limit,
+                opts.redactor,
+            )
+            .await;
+
+            let report_xml = match report_path.as_ref() {
+                Some(p) => tokio::fs::read_to_string(p).await.ok(),
+                None => None,
+            };
+            if let Some(ref p) = report_path {
+                // best-effort: clean up temporary JUnit XML report file.
+                let _ = tokio::fs::remove_file(p).await;
+            }
+
+            let outcome_tuple = match exec_res {
+                Ok(outcome) => {
+                    total_command_ms = total_command_ms.saturating_add(outcome.duration_ms);
+                    let full = if outcome.stderr.is_empty() {
+                        outcome.stdout
+                    } else if outcome.stdout.is_empty() {
+                        outcome.stderr
+                    } else {
+                        format!("{}\n{}", outcome.stdout, outcome.stderr)
+                    };
+                    match outcome.exit_code {
+                        Some(0) => (
+                            CheckStatus::Green,
+                            Some(0),
+                            None,
+                            outcome.duration_ms,
+                            outcome.distilled,
+                            full,
+                            report_xml,
+                        ),
+                        Some(code) => (
+                            CheckStatus::Red,
+                            Some(code),
+                            None,
+                            outcome.duration_ms,
+                            outcome.distilled,
+                            full,
+                            report_xml,
+                        ),
+                        None => (
+                            CheckStatus::NoResult,
+                            None,
+                            Some("command terminated by signal without an exit code".to_string()),
+                            outcome.duration_ms,
+                            outcome.distilled,
+                            full,
+                            report_xml,
+                        ),
+                    }
+                }
+                Err(ExecError::TimedOut { secs }) => {
+                    let msg = format!("command timed out after {secs}s");
+                    (
                         CheckStatus::NoResult,
                         None,
-                        Some("command terminated by signal without an exit code".to_string()),
-                        outcome.duration_ms,
-                        outcome.distilled,
-                        full,
-                    ),
+                        Some(msg.clone()),
+                        secs.saturating_mul(1000),
+                        msg.clone(),
+                        msg,
+                        report_xml,
+                    )
                 }
+                Err(ExecError::Sandbox(err)) => {
+                    let msg = format!("sandbox refused command: {err}");
+                    (
+                        CheckStatus::NoResult,
+                        None,
+                        Some(msg.clone()),
+                        0,
+                        msg.clone(),
+                        msg,
+                        report_xml,
+                    )
+                }
+                Err(other) => return Err(other),
+            };
+
+            if outcome_tuple.0 == CheckStatus::NoResult && attempt < max_attempts {
+                infra_retries = infra_retries.saturating_add(1);
+                continue;
             }
-            Err(ExecError::TimedOut { secs }) => {
-                let msg = format!("command timed out after {secs}s");
-                (
-                    CheckStatus::NoResult,
-                    None,
-                    Some(msg.clone()),
-                    secs.saturating_mul(1000),
-                    msg.clone(),
-                    msg,
-                )
-            }
-            Err(ExecError::Sandbox(err)) => {
-                let msg = format!("sandbox refused command: {err}");
-                (
-                    CheckStatus::NoResult,
-                    None,
-                    Some(msg.clone()),
-                    0,
-                    msg.clone(),
-                    msg,
-                )
-            }
-            Err(other) => return Err(other),
+            break outcome_tuple;
         };
 
         let check_ok = match phase {
@@ -236,6 +302,8 @@ pub async fn judge_phase(
             duration_ms,
             distilled_output,
             full_output,
+            report_xml,
+            infra_retries,
         });
     }
 
@@ -303,6 +371,7 @@ mod tests {
                 is_guard: false,
                 is_compile_fast_fail: false,
                 has_proof_files: false,
+                ..CheckSpec::default()
             },
             CheckSpec {
                 id: "compile".into(),
@@ -311,6 +380,7 @@ mod tests {
                 is_guard: true,
                 is_compile_fast_fail: true,
                 has_proof_files: false,
+                ..CheckSpec::default()
             },
         ];
 

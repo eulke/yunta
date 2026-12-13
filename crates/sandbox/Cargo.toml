@@ -10,8 +10,11 @@ description = "Operating-system confinement (macOS Seatbelt and Linux bubblewrap
 [dependencies]
 aho-corasick.workspace = true
 base64.workspace = true
+bollard.workspace = true
 bytes.workspace = true
+bytesize.workspace = true
 directories.workspace = true
+futures-util.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true

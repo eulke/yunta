@@ -11,13 +11,14 @@ pub mod prompt;
 pub mod session;
 pub mod tasks;
 
+use std::collections::BTreeMap;
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use yunta_domain::event::{Actor, Event, EventBody};
-use yunta_domain::id::{DecisionId, Digest, FindingId, RunId, Seq};
+use yunta_domain::id::{DecisionId, Digest, FindingId, RunId};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::VoiceMessage;
 use yunta_providers::declaration::ProviderKind;
@@ -241,10 +242,43 @@ pub struct EngineRuntimeHandle {
     pub clock: Clock,
     pub id_counter: Arc<Mutex<u128>>,
     pub run_event_sink: Arc<Mutex<Option<RunEventSink>>>,
+    pub run_environments: Arc<
+        Mutex<
+            BTreeMap<
+                (RunId, yunta_domain::id::EnvName),
+                yunta_sandbox::compose::ProvisionedEnvironment,
+            >,
+        >,
+    >,
+    pub rag: Arc<crate::rag::RagBroker>,
     pub external_sandbox: bool,
 }
 
 impl EngineRuntimeHandle {
+    /// Returns all active sandbox forwarder endpoints and `YUNTA_ENV_*` environment variables
+    /// currently provisioned for `run_id`.
+    pub fn active_run_env_bindings(
+        &self,
+        run_id: &RunId,
+    ) -> (
+        Vec<yunta_sandbox::confinement::EnvEndpoint>,
+        BTreeMap<String, String>,
+    ) {
+        let Ok(guard) = self.run_environments.lock() else {
+            return (Vec::new(), BTreeMap::new());
+        };
+        let mut endpoints = Vec::new();
+        let mut env_vars = BTreeMap::new();
+        for ((rid, _), prov) in guard.iter() {
+            if rid == run_id {
+                endpoints.extend(prov.sandbox_endpoints.iter().cloned());
+                env_vars.extend(yunta_domain::environment::env_vars_for_endpoints(
+                    &prov.endpoints,
+                ));
+            }
+        }
+        (endpoints, env_vars)
+    }
     /// Builds a [`yunta_sandbox::env::SecretRedactor`] carrying active organization redaction patterns.
     #[must_use]
     pub fn active_redactor(&self) -> yunta_sandbox::env::SecretRedactor {
@@ -289,30 +323,21 @@ impl EngineRuntimeHandle {
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string()))
     }
 
-    /// Appends `body` as the next sequential event on `run_id`.
+    /// Appends `body` atomically as the next sequential event on `run_id`.
     pub fn append_next_event(
         &self,
         run_id: &RunId,
         actor: Actor,
         body: EventBody,
     ) -> Result<(), ProtocolError> {
-        let existing = self
+        let at = (self.clock)();
+        let appended = self
             .store
-            .events_for_run(run_id)
+            .append_next_batch(run_id, at, vec![(actor, body)])
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string()))?;
-        let next_n = existing.last().map_or(1, |e| e.seq.get() + 1);
-        let seq = Seq::new(next_n)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("seq"), e.to_string()))?;
-        let ev = Event {
-            run: run_id.clone(),
-            seq,
-            at: (self.clock)(),
-            actor,
-            body,
-        };
-        self.store
-            .append(&ev)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string()))?;
+        if appended.is_none() {
+            return Err(ProtocolError::not_found("run", run_id.as_str()));
+        }
         let sink = self.run_event_sink.lock().ok().and_then(|g| g.clone());
         if let Some(f) = sink {
             f(run_id);

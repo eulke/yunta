@@ -710,6 +710,22 @@ pub fn build_session_confinement(
     })
 }
 
+/// Attaches provisioned ephemeral environment forwarder endpoints and their `YUNTA_ENV_*`
+/// variables onto `confinement`, ensuring socket paths stay readable inside private-home boxes.
+pub fn apply_env_endpoints(
+    confinement: &mut Confinement,
+    endpoints: &[yunta_sandbox::confinement::EnvEndpoint],
+    env_vars: &BTreeMap<String, String>,
+) {
+    for ep in endpoints {
+        confinement.env_endpoints.push(ep.clone());
+        confinement.readable.push(ep.socket_path.clone());
+    }
+    for (k, v) in env_vars {
+        confinement.env.insert(k.clone(), v.clone());
+    }
+}
+
 fn build_read_boundaries(
     config: &Config,
     host_home: &Path,

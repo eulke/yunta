@@ -9,8 +9,10 @@
 //! - `packs`: Pack installation, `packs.lock` management, auditing, removal, and scaffolding.
 //! - `knowledge`: Local and Git federated knowledge registry, symlink/binary-safe scanner, mirror pinning, search, and line-range reads.
 //! - `rag`: Control-Plane-only federated `kind: rag` broker with anti-SSRF validation, redaction, and crash-safe deterministic replay.
+//! - `learning`: Automatic learning signal capture, bounded `learning-proposer` synthesis, real Git branch commits, and Draft PR opening.
 //! - `merge_queue`: PR-only merge queue coordinator, `RejudgmentReceipt` persistence/verification, and guarded `merge_repair`.
 //! - `cluster`: Active-Passive leader election and Kubernetes ephemeral environment controller.
+//! - `environments`: Per-run ephemeral environment lifecycle, confined `seed_command`, and virgin delivery environments.
 //! - `tools`: Per-session Unix-socket MCP run-tool server (`session-bridge` endpoint).
 //! - `exec_loop`: Real run execution loop (confinement, proxy, workspace leasing, 4-phase delivery judgment, live provider sessions, fallback handover, and parallel task integration).
 //! - `projection`: Pure event-log folding into [`yunta_protocol::views::RunView`], [`yunta_protocol::views::DecisionView`], stats, and receipt verification.
@@ -19,8 +21,10 @@
 pub mod backup;
 pub mod cluster;
 pub mod engine;
+pub mod environments;
 pub mod exec_loop;
 pub mod knowledge;
+pub mod learning;
 pub mod merge_queue;
 pub mod notes;
 pub mod packs;

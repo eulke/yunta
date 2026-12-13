@@ -19,6 +19,10 @@ use crate::policy::PolicyKeyPair;
 /// Maximum adoption level permitted across all deployment profiles (`Level 3`).
 pub const MAX_ADOPTION_LEVEL: u8 = 3;
 
+/// Canonical decision node path used when `UntrustedMode::GateBeforeAnyAgent` opens
+/// a synthetic pre-agent human approval gate for external untrusted work items.
+pub const UNTRUSTED_ENTRY_NODE_PATH: &str = "untrusted-entry";
+
 /// Default incident deduplication cooldown window in milliseconds (30 minutes).
 pub const DEFAULT_INCIDENT_COOLDOWN_MS: i64 = 30 * 60 * 1_000;
 

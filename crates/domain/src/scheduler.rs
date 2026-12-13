@@ -299,6 +299,15 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
         let ns = state.nodes.get(&path);
         if ns.is_some_and(|s| s.owed_by_route && !s.in_flight) {
             let visit = ns.map_or(1, |s| s.visits + 1);
+            if let Some(env_name) = node_required_environment(node, &state.config) {
+                if !state.active_environments.contains_key(&env_name) {
+                    return vec![Step::ProvisionEnv {
+                        step: StepId::derive(&path, visit, None, StepKind::ProvisionEnv, 1),
+                        node: path,
+                        env_name,
+                    }];
+                }
+            }
             return vec![step_for_node(
                 nid,
                 node,
@@ -389,6 +398,15 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
         }
 
         let visit = state.nodes.get(&path).map_or(1, |s| s.visits + 1);
+        if let Some(env_name) = node_required_environment(node, &state.config) {
+            if !state.active_environments.contains_key(&env_name) {
+                return vec![Step::ProvisionEnv {
+                    step: StepId::derive(&path, visit, None, StepKind::ProvisionEnv, 1),
+                    node: path,
+                    env_name,
+                }];
+            }
+        }
         ready_steps.push(step_for_node(
             nid,
             node,
@@ -422,6 +440,22 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
         }];
     }
 
+    // 8b. Release any provisioned ephemeral environments before finishing the run.
+    if !state.active_environments.is_empty() {
+        return state
+            .active_environments
+            .keys()
+            .enumerate()
+            .map(|(idx, env_name)| Step::ReleaseEnv {
+                step: StepId::run_level(
+                    StepKind::ReleaseEnv,
+                    u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX),
+                ),
+                env_name: env_name.clone(),
+            })
+            .collect();
+    }
+
     // 9. Every active node is up to date -> finish run.
     let outcome = if state.has_changes() {
         RunOutcome::Delivered
@@ -432,6 +466,25 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
         step: StepId::run_level(StepKind::Finish, 1),
         outcome,
     }]
+}
+
+/// Returns the ephemeral environment required before executing `node`, checking both
+/// the node's own `environment:` field and (for command nodes) the referenced command spec.
+fn node_required_environment(
+    node: &crate::workflow::Node,
+    config: &crate::config::Config,
+) -> Option<crate::id::EnvName> {
+    match &node.kind {
+        NodeKind::Agent(a) => a.environment.clone(),
+        NodeKind::Tasks(t) => t.environment.clone(),
+        NodeKind::Command(c) => c.environment.clone().or_else(|| {
+            c.run
+                .as_ref()
+                .and_then(|(_, cmd)| config.commands.get(cmd))
+                .and_then(|spec| spec.environment.clone())
+        }),
+        NodeKind::Gate(_) | NodeKind::PullRequest(_) | NodeKind::Call(_) => None,
+    }
 }
 
 /// Builds a [`MapValueEnv`] containing all run inputs, resolved gate choices,
@@ -1247,11 +1300,27 @@ pub fn run_pure_driver(
                 );
                 break;
             }
-            Step::LeaseTree { .. }
-            | Step::ReleaseTree { .. }
-            | Step::ProvisionEnv { .. }
-            | Step::ReleaseEnv { .. }
-            | Step::CheckpointToBlob { .. } => {}
+            Step::ProvisionEnv { env_name, .. } => {
+                push(
+                    EventBody::EnvironmentProvisioned {
+                        env_name,
+                        endpoints: BTreeMap::new(),
+                    },
+                    &mut state,
+                    &mut events,
+                );
+            }
+            Step::ReleaseEnv { env_name, .. } => {
+                push(
+                    EventBody::EnvironmentReleased {
+                        env_name,
+                        reason: "run_completed".to_string(),
+                    },
+                    &mut state,
+                    &mut events,
+                );
+            }
+            Step::LeaseTree { .. } | Step::ReleaseTree { .. } | Step::CheckpointToBlob { .. } => {}
         }
     }
 

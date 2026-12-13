@@ -20,6 +20,9 @@ pub const DEFAULT_LEARNING_REJECT_COOLDOWN_MS: i64 = 14 * 24 * 60 * 60 * 1_000;
 /// Default daily cap on automated `learning-proposer` runs.
 pub const DEFAULT_LEARNING_MAX_RUNS_PER_DAY: u32 = 3;
 
+/// Default maximum learning signals processed per `learning-proposer` batch.
+pub const DEFAULT_LEARNING_MAX_SIGNALS_PER_BATCH: usize = 100;
+
 /// Multiplier converting cluster occurrence ratios into whole percentage points.
 const PERCENT_SCALE: usize = 100;
 
@@ -309,9 +312,11 @@ fn check_yaml_not_weakened(
     // 1. Existing control keys cannot disappear or drop occurrences across block or flow YAML.
     for key in [
         "guards",
+        "judges",
         "silencers",
         "required_sources",
         "commands",
+        "deny",
         "no_self_approval",
         "packs_require_signature",
     ] {
@@ -327,9 +332,14 @@ fn check_yaml_not_weakened(
         }
     }
 
-    // 2. Forbid flipping strict booleans or widening network/permissions/direct_push.
-    let forbidden: [(&str, serde_json::Value, &str); 5] = [
+    // 2. Forbid flipping strict booleans or widening network/permissions/read.mode/direct_push.
+    let forbidden: [(&str, serde_json::Value, &str); 6] = [
         ("network", serde_json::json!("open"), "network: open"),
+        (
+            "mode",
+            serde_json::json!("open"),
+            "permissions.read.mode: open",
+        ),
         (
             "permissions",
             serde_json::json!("edit"),
@@ -356,8 +366,16 @@ fn check_yaml_not_weakened(
         }
     }
 
-    // 3. Forbid removing any element from `guards`, `commands`, `silencers`, or `required_sources`.
-    for section in ["guards", "commands", "silencers", "required_sources"] {
+    // 3. Forbid removing any element from `guards`, `judges`, `commands`, `silencers`,
+    //    `required_sources`, or `permissions.paths.deny` (`deny`).
+    for section in [
+        "guards",
+        "judges",
+        "commands",
+        "silencers",
+        "required_sources",
+        "deny",
+    ] {
         let mut before_vals = Vec::new();
         let mut after_vals = Vec::new();
         collect_key_values(&before_doc, section, &mut before_vals);
@@ -376,6 +394,108 @@ fn check_yaml_not_weakened(
                     path: path.to_string(),
                     key: format!("{section} ({item})"),
                 });
+            }
+        }
+    }
+
+    // 4. Forbid widening `network.hosts`, sequence-form `network: [...]`, or `permissions.read.allow`.
+    for (key, label) in [
+        ("hosts", "network.hosts"),
+        ("network", "network"),
+        ("allow", "permissions.read.allow"),
+    ] {
+        let mut before_vals = Vec::new();
+        let mut after_vals = Vec::new();
+        collect_key_values(&before_doc, key, &mut before_vals);
+        collect_key_values(&after_doc, key, &mut after_vals);
+        let extract = |vals: Vec<&serde_json::Value>| -> Vec<String> {
+            vals.into_iter()
+                .flat_map(|v| {
+                    if key == "network" && !v.is_array() {
+                        Vec::new()
+                    } else {
+                        flatten_control_items(v)
+                    }
+                })
+                .collect()
+        };
+        let before_items = extract(before_vals);
+        let after_items = extract(after_vals);
+        for item in &after_items {
+            if !before_items.contains(item) {
+                return Err(LearningGuardError::WeakenedControl {
+                    path: path.to_string(),
+                    key: format!("{label} ({item})"),
+                });
+            }
+        }
+    }
+
+    // 4b. Forbid nested `direct_push.allowed: true` and nested `packs.require_signature: false`.
+    {
+        let count_nested_bool = |doc: &serde_json::Value, parent: &str, child: &str, val: bool| {
+            let mut parents = Vec::new();
+            collect_key_values(doc, parent, &mut parents);
+            parents
+                .into_iter()
+                .filter(|v| v.get(child).and_then(serde_json::Value::as_bool) == Some(val))
+                .count()
+        };
+        if count_nested_bool(&after_doc, "direct_push", "allowed", true)
+            > count_nested_bool(&before_doc, "direct_push", "allowed", true)
+        {
+            return Err(LearningGuardError::WeakenedControl {
+                path: path.to_string(),
+                key: "merge_queue.direct_push.allowed: true".to_string(),
+            });
+        }
+        if count_nested_bool(&after_doc, "packs", "require_signature", false)
+            > count_nested_bool(&before_doc, "packs", "require_signature", false)
+            || count_nested_bool(&after_doc, "packs", "require_signature", true)
+                < count_nested_bool(&before_doc, "packs", "require_signature", true)
+        {
+            return Err(LearningGuardError::WeakenedControl {
+                path: path.to_string(),
+                key: "packs.require_signature".to_string(),
+            });
+        }
+        if count_kv(&after_doc, "network", &serde_json::json!("none"))
+            < count_kv(&before_doc, "network", &serde_json::json!("none"))
+        {
+            return Err(LearningGuardError::WeakenedControl {
+                path: path.to_string(),
+                key: "network: none".to_string(),
+            });
+        }
+    }
+
+    // 5. Forbid raising or removing `adoption.level` or `adoption.max_level`.
+    {
+        let mut before_adoption = Vec::new();
+        let mut after_adoption = Vec::new();
+        collect_key_values(&before_doc, "adoption", &mut before_adoption);
+        collect_key_values(&after_doc, "adoption", &mut after_adoption);
+        for field in ["level", "max_level"] {
+            let max_val = |vals: &[&serde_json::Value]| -> Option<i64> {
+                vals.iter()
+                    .filter_map(|v| v.get(field).and_then(serde_json::Value::as_i64))
+                    .max()
+            };
+            match (max_val(&before_adoption), max_val(&after_adoption)) {
+                (Some(before_lvl), None) => {
+                    return Err(LearningGuardError::WeakenedControl {
+                        path: path.to_string(),
+                        key: format!("adoption.{field} removed (was {before_lvl})"),
+                    });
+                }
+                (before_opt, Some(after_lvl)) if after_lvl > before_opt.unwrap_or(-1) => {
+                    let before_lvl = before_opt.unwrap_or(-1);
+                    return Err(LearningGuardError::WeakenedControl {
+                        path: path.to_string(),
+                        key: format!("adoption.{field} ({before_lvl} -> {after_lvl})"),
+                    });
+                }
+                _ => {}
             }
         }
     }

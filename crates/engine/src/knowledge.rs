@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
@@ -51,6 +52,7 @@ pub struct KnowledgeRegistry {
     org_catalog: Mutex<BTreeMap<String, KnowledgeSourceSpec>>,
     project_sources: Mutex<BTreeMap<String, KnowledgeSourceSpec>>,
     cache: Mutex<BTreeMap<String, CachedSourceDocs>>,
+    allow_local_git_paths: AtomicBool,
 }
 
 impl KnowledgeRegistry {
@@ -62,7 +64,25 @@ impl KnowledgeRegistry {
             org_catalog: Mutex::new(BTreeMap::new()),
             project_sources: Mutex::new(BTreeMap::new()),
             cache: Mutex::new(BTreeMap::new()),
+            allow_local_git_paths: AtomicBool::new(false),
         }
+    }
+
+    /// Permits local absolute filesystem paths for `kind: git` fixtures in integration tests.
+    #[doc(hidden)]
+    pub fn allow_local_git_paths_for_testing(&self) {
+        self.allow_local_git_paths.store(true, Ordering::SeqCst);
+    }
+
+    fn validate_git_location(&self, location: &str) -> Result<(), ProtocolError> {
+        let trimmed = location.trim();
+        if self.allow_local_git_paths.load(Ordering::SeqCst)
+            && !trimmed.starts_with('-')
+            && Path::new(trimmed).is_absolute()
+        {
+            return Ok(());
+        }
+        validate_git_knowledge_url(location)
     }
 
     /// Registers or replaces an organization catalog source (may use required / `>= 900` precedence).
@@ -120,6 +140,7 @@ impl KnowledgeRegistry {
             let (root, pinned_sha) = match spec.kind {
                 KnowledgeSourceKind::Local => (self.resolve_local_root(&spec.location), None),
                 KnowledgeSourceKind::Git => {
+                    self.validate_git_location(&spec.location)?;
                     let mirror_dir = self.mirror_dir_for(&id);
                     let sha = git
                         .sync_knowledge_mirror(&spec.location, spec.git_ref.as_deref(), &mirror_dir)
@@ -358,6 +379,7 @@ impl KnowledgeRegistry {
             let (root, mut pinned_sha) = match spec.kind {
                 KnowledgeSourceKind::Local => (self.resolve_local_root(&spec.location), None),
                 KnowledgeSourceKind::Git => {
+                    self.validate_git_location(&spec.location)?;
                     let mirror_dir = self.mirror_dir_for(&id);
                     if !mirror_dir.join(".git").exists() {
                         if let Some(g) = git {
@@ -695,26 +717,127 @@ fn is_text_knowledge_extension(path: &Path) -> bool {
 fn dir_mtime_fingerprint(root: &Path) -> String {
     let mut max_ns: u128 = 0;
     let mut count: u64 = 0;
-    if let Ok(meta) = std::fs::metadata(root) {
-        if let Ok(modified) = meta.modified() {
-            if let Ok(d) = modified.duration_since(UNIX_EPOCH) {
-                max_ns = max_ns.max(d.as_nanos());
+    let mut total_size: u64 = 0;
+    for entry in walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| e.file_name() != ".git")
+        .flatten()
+    {
+        if entry.file_type().is_symlink() {
+            continue;
+        }
+        count = count.saturating_add(1);
+        if let Ok(m) = entry.metadata() {
+            total_size = total_size.saturating_add(m.len());
+            if let Ok(modified) = m.modified() {
+                if let Ok(d) = modified.duration_since(UNIX_EPOCH) {
+                    max_ns = max_ns.max(d.as_nanos());
+                }
             }
         }
     }
-    if let Ok(entries) = std::fs::read_dir(root) {
-        for entry in entries.flatten() {
-            count = count.saturating_add(1);
-            if let Ok(m) = entry.metadata() {
-                if let Ok(modified) = m.modified() {
-                    if let Ok(d) = modified.duration_since(UNIX_EPOCH) {
-                        max_ns = max_ns.max(d.as_nanos());
+    format!("local:{count}:{total_size}:{max_ns}")
+}
+
+/// Validates a `kind: git` knowledge mirror URL against scheme injection (`ext::`, `file://`,
+/// `http://`, leading `-` git options), local filesystem paths, and cloud metadata / SSRF targets
+/// while permitting `https://`, `ssh://`, and validated SCP `user@host:path` locations.
+pub fn validate_git_knowledge_url(location: &str) -> Result<(), ProtocolError> {
+    let trimmed = location.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.chars().any(char::is_whitespace) {
+        return Err(ProtocolError::new(
+            ErrorCode::Forbidden,
+            Some("knowledge_git_url_invalid"),
+            format!("rejected unsafe git knowledge location `{trimmed}`"),
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("ext::") || lower.starts_with("file://") || lower.starts_with("http://") {
+        return Err(ProtocolError::new(
+            ErrorCode::Forbidden,
+            Some("knowledge_git_scheme_forbidden"),
+            format!(
+                "git knowledge source `{trimmed}` must use `https://` or `ssh://` (not cleartext HTTP, `file://`, or `ext::`)"
+            ),
+        ));
+    }
+    if lower.starts_with("https://") || lower.starts_with("ssh://") {
+        let parsed = url::Url::parse(trimmed).map_err(|e| {
+            ProtocolError::invalid(
+                "knowledge_git_url",
+                format!("invalid git knowledge URL `{trimmed}`: {e}"),
+            )
+        })?;
+        let Some(host) = parsed.host() else {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("knowledge_git_url_invalid"),
+                format!("git knowledge URL `{trimmed}` must include a host"),
+            ));
+        };
+        match host {
+            url::Host::Ipv4(v4) => validate_git_ip(trimmed, std::net::IpAddr::V4(v4))?,
+            url::Host::Ipv6(v6) => validate_git_ip(trimmed, std::net::IpAddr::V6(v6))?,
+            url::Host::Domain(dom) => validate_git_domain(trimmed, dom)?,
+        }
+        return Ok(());
+    }
+    // Permit SCP-style `user@host:path` only after validating `host` with the same SSRF rules.
+    if !trimmed.contains("://") && !Path::new(trimmed).is_absolute() {
+        if let Some((user, rest)) = trimmed.split_once('@') {
+            if !user.is_empty() && !user.starts_with('-') {
+                let host_and_path = if let Some(after_open) = rest.strip_prefix('[') {
+                    after_open.split_once("]:")
+                } else {
+                    rest.split_once(':')
+                };
+                if let Some((host, path)) = host_and_path {
+                    if !host.is_empty() && !host.starts_with('-') && !path.is_empty() {
+                        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                            validate_git_ip(trimmed, ip)?;
+                        } else {
+                            validate_git_domain(trimmed, host)?;
+                        }
+                        return Ok(());
                     }
                 }
             }
         }
     }
-    format!("local:{count}:{max_ns}")
+    Err(ProtocolError::new(
+        ErrorCode::Forbidden,
+        Some("knowledge_git_scheme_forbidden"),
+        format!("git knowledge source `{trimmed}` must use `https://` or `ssh://`"),
+    ))
+}
+
+fn validate_git_ip(trimmed: &str, ip: std::net::IpAddr) -> Result<(), ProtocolError> {
+    if yunta_domain::rag::is_cloud_metadata_ip(ip) || yunta_domain::rag::is_non_global_ip(ip) {
+        return Err(ProtocolError::new(
+            ErrorCode::Forbidden,
+            Some("knowledge_ssrf_blocked"),
+            format!("git knowledge URL `{trimmed}` targets a blocked non-global IP"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_git_domain(trimmed: &str, dom: &str) -> Result<(), ProtocolError> {
+    let dom_low = dom.trim_end_matches('.').to_ascii_lowercase();
+    if dom_low.is_empty()
+        || dom_low == "localhost"
+        || dom_low.ends_with(".localhost")
+        || dom_low == "metadata.google.internal"
+        || dom_low == "metadata.goog"
+    {
+        return Err(ProtocolError::new(
+            ErrorCode::Forbidden,
+            Some("knowledge_ssrf_blocked"),
+            format!("git knowledge URL `{trimmed}` targets a blocked host `{dom}`"),
+        ));
+    }
+    Ok(())
 }
 
 fn build_snippet(content: &str, tokens: &[String]) -> String {

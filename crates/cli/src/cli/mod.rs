@@ -468,16 +468,19 @@ pub enum Command {
     #[command(name = "session-bridge", hide = true)]
     SessionBridge,
 
-    /// Internal Linux confinement proxy forwarder helper.
+    /// Internal Linux confinement proxy and ephemeral-environment forwarder helper.
     #[cfg(unix)]
     #[command(name = "sandbox-helper", hide = true)]
     SandboxHelper {
         /// Unix socket path connected to the host egress proxy.
-        #[arg(long, value_name = "PATH")]
-        proxy_socket: PathBuf,
+        #[arg(long, value_name = "PATH", requires = "proxy_token")]
+        proxy_socket: Option<PathBuf>,
         /// Per-session proxy authentication token.
-        #[arg(long, value_name = "TOKEN")]
-        proxy_token: String,
+        #[arg(long, value_name = "TOKEN", requires = "proxy_socket")]
+        proxy_token: Option<String>,
+        /// Ephemeral environment Unix-socket forwarders (`<SERVICE>=<SOCKET_PATH>`).
+        #[arg(long = "env-endpoint", value_name = "SERVICE=PATH")]
+        env_endpoints: Vec<String>,
         /// Confined child command and arguments.
         #[arg(last = true, required = true)]
         command: Vec<String>,

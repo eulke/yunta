@@ -159,11 +159,21 @@ pub async fn execute_run_agent(
         None,
     );
     let run_changed = compute_run_changed_paths(engine, &tree, &state.base_sha);
-    let scope_patterns = resolve_scope_patterns(
-        agent_node.scope.as_ref().map(|(_, s)| s),
-        &state.config,
-        &run_changed,
-    );
+    let scope_patterns = if writes_tree && state.effective_level == Some(0) {
+        if state.config.workspace.test_paths.is_empty() {
+            return Err(ProtocolError::refused(
+                "adoption_level_0_test_paths_required",
+                "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths`",
+            ));
+        }
+        state.config.workspace.test_paths.clone()
+    } else {
+        resolve_scope_patterns(
+            agent_node.scope.as_ref().map(|(_, s)| s),
+            &state.config,
+            &run_changed,
+        )
+    };
     let (granted_scope, decision_resolutions) =
         collect_resolved_parked_context(engine, events, &node);
     let parked_resume = find_parked_resume_candidate(events, &node, None);
@@ -203,6 +213,7 @@ pub async fn execute_run_agent(
     // Agent nodes (including `scope: tree` nodes such as `fix-findings`) never receive write
     // exemptions for `config.judges`; only planners inspect `run_approved_judge_paths` for `submit`.
     let run_approved_judge_paths = collect_approved_judge_paths(events);
+    let starter_actor_kind = run_starter_actor_kind(events);
     let declared_outputs: BTreeMap<OutputName, OutputType> =
         wf_node.declared_outputs().into_iter().collect();
 
@@ -253,6 +264,8 @@ pub async fn execute_run_agent(
                         run_approved_judge_paths: run_approved_judge_paths.clone(),
                         keep_open_for_integration: false,
                         parked_resume: None,
+                        knowledge_rag: agent_node.knowledge_rag.clone(),
+                        run_starter_actor_kind: starter_actor_kind,
                     },
                 )
             })
@@ -345,6 +358,8 @@ pub async fn execute_run_agent(
             run_approved_judge_paths,
             keep_open_for_integration: false,
             parked_resume,
+            knowledge_rag: agent_node.knowledge_rag.clone(),
+            run_starter_actor_kind: starter_actor_kind,
         },
     )
     .await?;
@@ -443,6 +458,16 @@ pub(crate) struct SessionInvocation {
     pub(crate) run_approved_judge_paths: BTreeSet<String>,
     pub(crate) keep_open_for_integration: bool,
     pub(crate) parked_resume: Option<ParkedResumeCandidate>,
+    pub(crate) knowledge_rag: Vec<yunta_domain::id::SourceId>,
+    pub(crate) run_starter_actor_kind: yunta_domain::event::ActorKind,
+}
+
+/// Extracts the `ActorKind` from the initial `RunCreated` event (fail-closed `ActorKind::Engine`).
+pub(crate) fn run_starter_actor_kind(events: &[Event]) -> yunta_domain::event::ActorKind {
+    events
+        .iter()
+        .find(|ev| matches!(ev.body, EventBody::RunCreated { .. }))
+        .map_or(yunta_domain::event::ActorKind::Engine, |ev| ev.actor.kind)
 }
 
 fn collect_closed_tasks_from_events(
@@ -1076,7 +1101,8 @@ pub(crate) async fn run_confined_session(
     let has_on_demand_knowledge = engine
         .knowledge()
         .sources()
-        .is_ok_and(|sources| !sources.is_empty());
+        .is_ok_and(|sources| !sources.is_empty())
+        || (!inv.knowledge_rag.is_empty() && engine.rag().sources().is_ok_and(|s| !s.is_empty()));
 
     let active_policy = engine.active_policy();
     let redaction_patterns = active_policy
@@ -1378,6 +1404,156 @@ pub(crate) async fn run_confined_session(
                 )
             });
 
+            let rag_search: Option<crate::tools::session_handler::RagSearchFn> =
+                has_on_demand_knowledge.then(|| {
+                    let rt_for_rag = engine.runtime_handle();
+                    let run_id_for_rag = inv.run_id.clone();
+                    let node_for_rag = inv.node.clone();
+                    let visit_for_rag = inv.visit;
+                    let project_for_rag = project_id.clone();
+                    let declared_rag_sources: BTreeSet<String> = inv
+                        .knowledge_rag
+                        .iter()
+                        .map(|s| s.as_str().to_string())
+                        .collect();
+                    let network_is_none =
+                        matches!(inv.network, Some(yunta_domain::workflow::NetworkSpec::None));
+                    let node_is_edit = writes_tree
+                        || !inv.secrets.is_empty()
+                        || matches!(
+                            inv.network,
+                            Some(yunta_domain::workflow::NetworkSpec::Hosts(ref h)) if !h.is_empty()
+                        )
+                        || matches!(inv.network, Some(yunta_domain::workflow::NetworkSpec::Open));
+                    let starter_actor_kind = inv.run_starter_actor_kind;
+                    let allow_untrusted = active_policy
+                        .as_ref()
+                        .is_some_and(|p| p.rag_allow_untrusted_with_edit);
+                    let redactor_for_rag = redactor.clone();
+                    let append_for_rag = Arc::clone(&append_event);
+                    let handle_for_rag = tokio::runtime::Handle::current();
+                    Arc::new(move |source_id: &str, query: &str| {
+                        if !rt_for_rag.rag.has_source(source_id) {
+                            return Ok(None);
+                        }
+                        if !declared_rag_sources.contains(source_id) {
+                            return Err(yunta_contract::rules::ToolRefusal {
+                                rule: yunta_contract::rules::RuleId::ToolNotOffered,
+                                why: format!(
+                                    "RAG source `{source_id}` is not declared in this node's `knowledge_rag` list"
+                                ),
+                                remedy: "only query RAG sources explicitly declared in the node's `knowledge_rag`".to_string(),
+                            });
+                        }
+                        let step_id = yunta_domain::id::StepId::derive(
+                            &node_for_rag,
+                            visit_for_rag,
+                            None,
+                            yunta_domain::id::StepKind::SessionOpen,
+                            1,
+                        );
+                        let ctx = crate::rag::RagQueryContext {
+                            run_id: run_id_for_rag.clone(),
+                            node_path: node_for_rag.clone(),
+                            visit_index: visit_for_rag,
+                            step_id: step_id.clone(),
+                            project_id: project_for_rag.clone(),
+                            actor_kind: starter_actor_kind,
+                            actor_groups: Vec::new(),
+                            actor_subject: None,
+                            actor_oidc_token: None,
+                            project_attributes: BTreeMap::new(),
+                            network_is_none,
+                            node_is_edit,
+                            policy_allow_untrusted_with_edit: allow_untrusted,
+                            use_replay_cache: true,
+                        };
+                        let res = if matches!(
+                            handle_for_rag.runtime_flavor(),
+                            tokio::runtime::RuntimeFlavor::MultiThread
+                        ) {
+                            tokio::task::block_in_place(|| {
+                                handle_for_rag.block_on(rt_for_rag.rag.query(
+                                    source_id,
+                                    query,
+                                    &ctx,
+                                    &redactor_for_rag,
+                                    &rt_for_rag.blobs,
+                                ))
+                            })
+                        } else {
+                            let rt_clone = rt_for_rag.clone();
+                            let sid_owned = source_id.to_string();
+                            let query_owned = query.to_string();
+                            let ctx_clone = ctx.clone();
+                            let redactor_clone = redactor_for_rag.clone();
+                            std::thread::spawn(move || {
+                                let rt = tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .build()
+                                    .map_err(|e| {
+                                        ProtocolError::new(
+                                            ErrorCode::Internal,
+                                            Some("rag_runtime"),
+                                            e.to_string(),
+                                        )
+                                    })?;
+                                rt.block_on(rt_clone.rag.query(
+                                    &sid_owned,
+                                    &query_owned,
+                                    &ctx_clone,
+                                    &redactor_clone,
+                                    &rt_clone.blobs,
+                                ))
+                            })
+                            .join()
+                            .unwrap_or_else(|_| {
+                                Err(ProtocolError::new(
+                                    ErrorCode::Internal,
+                                    Some("rag_runtime"),
+                                    "RAG worker thread panicked",
+                                ))
+                            })
+                        }
+                        .map_err(|e| {
+                            yunta_contract::rules::ToolRefusal {
+                                rule: yunta_contract::rules::RuleId::Shape,
+                                why: e.fix,
+                                remedy: "verify RAG source permissions, network policy, and query"
+                                    .to_string(),
+                            }
+                        })?;
+                        let (rag_res, op, typed_source) = res;
+                        // best-effort: pin RAG result blob to run GC root set.
+                        let _ = yunta_store::traits::EventStore::record_object_ref(
+                            &*rt_for_rag.store,
+                            yunta_store::traits::ObjectRefOwner::Run,
+                            run_id_for_rag.as_str(),
+                            &rag_res.result_digest,
+                        );
+                        let item_count = u32::try_from(rag_res.chunks.len()).unwrap_or(u32::MAX);
+                        // best-effort: record KnowledgeConsulted event for session RAG lookup.
+                        let _ = append_for_rag(EventBody::KnowledgeConsulted {
+                            node: node_for_rag.clone(),
+                            visit: visit_for_rag,
+                            step: step_id,
+                            source_id: typed_source,
+                            op,
+                            query_digest: rag_res.query_digest.clone(),
+                            result_digest: rag_res.result_digest.clone(),
+                            item_count,
+                            status: rag_res.status,
+                        });
+                        serde_json::to_value(rag_res).map(Some).map_err(|e| {
+                            yunta_contract::rules::ToolRefusal {
+                                rule: yunta_contract::rules::RuleId::Shape,
+                                why: e.to_string(),
+                                remedy: "retry with valid query".to_string(),
+                            }
+                        })
+                    }) as crate::tools::session_handler::RagSearchFn
+                });
+
             let max_object_bytes = if inv.state.config.limits.object_size.0 == 0 {
                 MAX_STORED_OUTPUT_BYTES
             } else {
@@ -1400,8 +1576,25 @@ pub(crate) async fn run_confined_session(
                 carried_notes: inv.carried_notes.clone(),
                 spec_protected_files: spec_rel_paths,
                 approved_judge_paths: inv.run_approved_judge_paths.clone(),
+                effective_level: inv
+                    .state
+                    .effective_level
+                    .map(yunta_domain::ingestion::AdoptionLevel::from_u8),
+                has_tasks_exec_node: inv
+                    .checked
+                    .workflow
+                    .nodes
+                    .values()
+                    .any(|n| matches!(n.kind, NodeKind::Tasks(_))),
+                is_merge_repair: inv.state.inputs.contains_key("merge_repair_item_id")
+                    || inv
+                        .state
+                        .workflow
+                        .as_ref()
+                        .is_some_and(|w| w.as_str().ends_with("merge-repair")),
                 blobs: Arc::clone(engine.blobs()),
                 knowledge: knowledge_handler,
+                rag_search,
                 append_event,
                 next_decision_id,
                 next_finding_id,
@@ -1449,7 +1642,7 @@ pub(crate) async fn run_confined_session(
             let proxy_ep = proxy.as_ref().map(|p| p.endpoint().clone());
 
             let helper_bin = super::confinement::resolve_helper_binary();
-            let confinement = build_session_confinement(&SessionConfinementInput {
+            let mut confinement = build_session_confinement(&SessionConfinementInput {
                 tree: &inv.tree,
                 project_root: engine.project_root(),
                 data_dir: engine.data_dir(),
@@ -1472,6 +1665,8 @@ pub(crate) async fn run_confined_session(
                 load_person_config: inv.load_person_config,
             })
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
+            let (run_env_eps, run_env_vars) = engine.active_run_env_bindings(&inv.run_id);
+            super::confinement::apply_env_endpoints(&mut confinement, &run_env_eps, &run_env_vars);
 
             let driver = (engine.provider_factory())(runner.kind);
             let session_spec = SessionSpec {

@@ -84,6 +84,11 @@ const VERSION_WORD_EXEMPTIONS: &[(&str, &str, &str)] = &[
         ".v1()",
         "external agent-client-protocol SDK client builder",
     ),
+    (
+        "crates/engine/src/cluster.rs",
+        "k8s_openapi::",
+        "external Kubernetes k8s-openapi API version module path",
+    ),
 ];
 
 /// Counts whole-word occurrences of `v1`, `v2`, `legacy`, and `deprecated` across

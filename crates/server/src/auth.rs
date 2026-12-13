@@ -35,6 +35,8 @@ pub struct AuthContext {
     pub role: Role,
     pub project: Option<String>,
     pub remote: bool,
+    pub groups: Vec<String>,
+    pub oidc_token: Option<String>,
 }
 
 impl AuthContext {
@@ -46,6 +48,21 @@ impl AuthContext {
             role: Role::Admin,
             project: None,
             remote: false,
+            groups: Vec::new(),
+            oidc_token: None,
+        }
+    }
+
+    /// Constructs a remote authenticated caller context with no OIDC groups or bearer token.
+    #[must_use]
+    pub fn remote_principal(actor_id: String, role: Role, project: Option<String>) -> Self {
+        Self {
+            actor_id,
+            role,
+            project,
+            remote: true,
+            groups: Vec::new(),
+            oidc_token: None,
         }
     }
 
@@ -286,12 +303,11 @@ impl TokenStore {
             }
         }
         check_token_active(&entry, now_ms)?;
-        Ok(AuthContext {
-            actor_id: entry.view.name.clone(),
-            role: entry.view.role,
-            project: entry.view.project.clone(),
-            remote: true,
-        })
+        Ok(AuthContext::remote_principal(
+            entry.view.name.clone(),
+            entry.view.role,
+            entry.view.project.clone(),
+        ))
     }
 
     /// Redeems a single-use `TokenPurpose::GateLink` deep-link token at `now_ms`, marking it spent atomically.
@@ -330,12 +346,11 @@ impl TokenStore {
                     tok.used_once = true;
                 }
             }
-            return Ok(AuthContext {
-                actor_id: entry.view.name,
-                role: entry.view.role,
-                project: entry.view.project,
-                remote: true,
-            });
+            return Ok(AuthContext::remote_principal(
+                entry.view.name,
+                entry.view.role,
+                entry.view.project,
+            ));
         }
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
         let Some(entry) = guard.tokens.values_mut().find(|t| t.hash_hex == hash) else {
@@ -361,12 +376,11 @@ impl TokenStore {
             ));
         }
         entry.used_once = true;
-        Ok(AuthContext {
-            actor_id: entry.view.name.clone(),
-            role: entry.view.role,
-            project: entry.view.project.clone(),
-            remote: true,
-        })
+        Ok(AuthContext::remote_principal(
+            entry.view.name.clone(),
+            entry.view.role,
+            entry.view.project.clone(),
+        ))
     }
 
     /// Redeems a single-use `TokenPurpose::Web` token at `now_ms`, marking it spent atomically.
@@ -404,12 +418,11 @@ impl TokenStore {
             if entry.local_person {
                 return Ok(AuthContext::local_admin(entry.view.name));
             }
-            return Ok(AuthContext {
-                actor_id: entry.view.name,
-                role: entry.view.role,
-                project: entry.view.project,
-                remote: true,
-            });
+            return Ok(AuthContext::remote_principal(
+                entry.view.name,
+                entry.view.role,
+                entry.view.project,
+            ));
         }
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
         let Some(entry) = guard.tokens.values_mut().find(|t| t.hash_hex == hash) else {
@@ -431,12 +444,11 @@ impl TokenStore {
         if entry.local_person {
             return Ok(AuthContext::local_admin(entry.view.name.clone()));
         }
-        Ok(AuthContext {
-            actor_id: entry.view.name.clone(),
-            role: entry.view.role,
-            project: entry.view.project.clone(),
-            remote: true,
-        })
+        Ok(AuthContext::remote_principal(
+            entry.view.name.clone(),
+            entry.view.role,
+            entry.view.project.clone(),
+        ))
     }
 
     fn lookup_by_hash(&self, hash_hex: &str) -> Result<Option<StoredToken>, ProtocolError> {

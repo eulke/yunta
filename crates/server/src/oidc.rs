@@ -310,7 +310,7 @@ impl OidcVerifier {
                 "OIDC JWT signature verification failed",
             ));
         };
-        self.validate_claims(&claims, now_ms)
+        self.validate_claims(&claims, raw_token, now_ms)
     }
 
     async fn resolve_candidate_keys(
@@ -447,6 +447,7 @@ impl OidcVerifier {
     fn validate_claims(
         &self,
         claims: &serde_json::Value,
+        raw_token: &str,
         now_ms: i64,
     ) -> Result<AuthContext, ProtocolError> {
         let Some(obj) = claims.as_object() else {
@@ -513,6 +514,7 @@ impl OidcVerifier {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| unauth("missing_sub", "OIDC token missing required `sub` claim"))?;
 
+        let groups = extract_groups(obj, &self.config.groups_claim);
         let role = map_claims_to_role(
             obj,
             &self.config.groups_claim,
@@ -525,6 +527,8 @@ impl OidcVerifier {
             role,
             project: None,
             remote: true,
+            groups,
+            oidc_token: Some(raw_token.to_string()),
         })
     }
 }
@@ -572,6 +576,21 @@ fn jwk_matches_algorithm(alg: Algorithm, jwk: &Jwk) -> bool {
             okp.curve == EllipticCurve::Ed25519
         }
         _ => false,
+    }
+}
+
+fn extract_groups(
+    claims: &serde_json::Map<String, serde_json::Value>,
+    groups_claim: &str,
+) -> Vec<String> {
+    match claims.get(groups_claim) {
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(ToString::to_string)
+            .collect(),
+        Some(serde_json::Value::String(single)) => vec![single.clone()],
+        _ => Vec::new(),
     }
 }
 

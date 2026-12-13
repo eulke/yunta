@@ -238,18 +238,40 @@ fn wrap_with_bin(
     bwrap_args.extend(["--chdir".to_string(), path_str(&canon_tree)]);
     bwrap_args.push("--".to_string());
 
-    // When proxying over a Unix socket inside `--unshare-net`, interpose `yunta sandbox-helper`.
-    if let (Network::Proxy(ProxyEndpoint::UnixSocket { socket_path, token }), Some(helper_bin)) =
-        (&confinement.network, &confinement.helper_binary)
-    {
-        let canon_sock = canonicalize_best_effort(socket_path);
-        bwrap_args.push(path_str(helper_bin));
-        bwrap_args.push("sandbox-helper".to_string());
-        bwrap_args.push("--proxy-socket".to_string());
-        bwrap_args.push(path_str(&canon_sock));
-        bwrap_args.push("--proxy-token".to_string());
-        bwrap_args.push(token.clone());
-        bwrap_args.push("--".to_string());
+    // When proxying over a Unix socket or exposing ephemeral environment sockets inside
+    // `--unshare-net`, interpose `yunta sandbox-helper`.
+    let proxy_unix = match &confinement.network {
+        Network::Proxy(ProxyEndpoint::UnixSocket { socket_path, token }) => {
+            Some((socket_path, token))
+        }
+        _ => None,
+    };
+    if !confinement.env_endpoints.is_empty() && confinement.helper_binary.is_none() {
+        return Err(SandboxError::Unavailable {
+            backend: "bwrap",
+            reason: "ephemeral environment endpoints inside `--unshare-net` require `sandbox-helper`"
+                .to_string(),
+            remediation: "ensure the `yunta` binary is resolvable as `helper_binary` before running confined environment commands".to_string(),
+        });
+    }
+    if let Some(helper_bin) = &confinement.helper_binary {
+        if proxy_unix.is_some() || !confinement.env_endpoints.is_empty() {
+            bwrap_args.push(path_str(helper_bin));
+            bwrap_args.push("sandbox-helper".to_string());
+            if let Some((socket_path, token)) = proxy_unix {
+                let canon_sock = canonicalize_best_effort(socket_path);
+                bwrap_args.push("--proxy-socket".to_string());
+                bwrap_args.push(path_str(&canon_sock));
+                bwrap_args.push("--proxy-token".to_string());
+                bwrap_args.push(token.clone());
+            }
+            for ep in &confinement.env_endpoints {
+                let canon_sock = canonicalize_best_effort(&ep.socket_path);
+                bwrap_args.push("--env-endpoint".to_string());
+                bwrap_args.push(format!("{}={}", ep.service, path_str(&canon_sock)));
+            }
+            bwrap_args.push("--".to_string());
+        }
     }
 
     bwrap_args.push(path_str(program));

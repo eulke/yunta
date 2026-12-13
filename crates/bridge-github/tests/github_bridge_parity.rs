@@ -342,6 +342,18 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
     disp.engine()
         .set_identity_mapping("github", "octocat", "oidc:octocat@acme.test")
         .unwrap();
+    // Promote `project/ship` (which edits README.md with `scope: tree`) from Level 0 (`repro_only`)
+    // to Level 1 (`guarded_unproven`) so automated ingestion can open its human-gated workflow.
+    disp.engine()
+        .adoption_promote(
+            &yunta_protocol::methods::AdoptionPromoteParams {
+                project_id: Some("default".into()),
+                pack_ref: "project/ship".into(),
+                target_level: 1,
+            },
+            disp.policy().active_policy().as_ref(),
+        )
+        .unwrap();
 
     let relay_tok = disp
         .tokens()

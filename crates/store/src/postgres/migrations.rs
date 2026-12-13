@@ -7,7 +7,7 @@ use tokio_postgres::Client;
 use crate::traits::StoreError;
 
 /// Current PostgreSQL schema version supported by this build.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 1;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 2;
 
 /// Advisory lock key serializing concurrent startup schema migrations across Control Plane pods.
 const POSTGRES_MIGRATION_LOCK_KEY: i64 = 0x5955_4E54_415F_4D47;
@@ -370,7 +370,24 @@ CREATE TABLE IF NOT EXISTS knowledge_index (
 );
 "#;
 
-const POSTGRES_MIGRATIONS: &[(u32, &str)] = &[(1, POSTGRES_MIGRATION_1_SQL)];
+const POSTGRES_MIGRATION_2_SQL: &str = r#"
+ALTER TABLE flaky_tests ADD COLUMN IF NOT EXISTS failures BIGINT NOT NULL DEFAULT 1;
+ALTER TABLE flaky_tests ADD COLUMN IF NOT EXISTS total_runs BIGINT NOT NULL DEFAULT 1;
+ALTER TABLE flaky_tests ADD COLUMN IF NOT EXISTS window_started_ms BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS reroutes BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS open_findings BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS confined BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS untrusted_gated BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS engine_faults BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS weighted_tokens BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS cache_read_tokens BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS estimated_cost_cents BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE audit ADD COLUMN IF NOT EXISTS allowed BOOLEAN NOT NULL DEFAULT TRUE;
+CREATE INDEX IF NOT EXISTS idx_audit_allowed ON audit(allowed);
+"#;
+
+const POSTGRES_MIGRATIONS: &[(u32, &str)] =
+    &[(1, POSTGRES_MIGRATION_1_SQL), (2, POSTGRES_MIGRATION_2_SQL)];
 
 /// Validates that `schema` is a safe unquoted PostgreSQL identifier (`[a-zA-Z_][a-zA-Z0-9_]*`).
 pub fn validate_pg_schema(schema: &str) -> Result<(), StoreError> {

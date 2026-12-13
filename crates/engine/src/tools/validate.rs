@@ -250,6 +250,48 @@ pub(crate) fn validate_tasks_static(
     Ok(TasksStaticValidation { touched_judges })
 }
 
+/// Validates that every task scope stays strictly inside `workspace.test_paths`
+/// under Adoption Level 0 (`repro_only`).
+pub(crate) fn validate_adoption_level_0_tasks(
+    adoption_level: yunta_domain::ingestion::AdoptionLevel,
+    doc: &TasksDocument,
+    config: &Config,
+) -> Result<(), ToolRefusal> {
+    if adoption_level != yunta_domain::ingestion::AdoptionLevel::ReproOnly {
+        return Ok(());
+    }
+    if config.workspace.test_paths.is_empty() {
+        return Err(refusal(
+            RuleId::ScopeAllowed,
+            Some("Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths`"),
+        ));
+    }
+    for task in &doc.tasks {
+        if task.scope.is_empty() {
+            return Err(refusal(
+                RuleId::ScopeAllowed,
+                Some(&format!(
+                    "task `{}` must declare explicit scope within `workspace.test_paths` under Adoption Level 0",
+                    task.id
+                )),
+            ));
+        }
+        for pat in &task.scope {
+            let norm = pat.trim().trim_start_matches("./");
+            if !path_matches_pattern_list(norm, &config.workspace.test_paths) {
+                return Err(refusal(
+                    RuleId::ScopeAllowed,
+                    Some(&format!(
+                        "task `{}` scope `{norm}` is outside `workspace.test_paths` under Adoption Level 0 (repro_only)",
+                        task.id
+                    )),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates a submitted [`SpecDocument`] against an accepted [`TasksDocument`] (`spec-covers-plan`).
 pub fn validate_spec_against_plan(
     spec: &SpecDocument,

@@ -349,11 +349,16 @@ impl SqliteStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut stmt = tx.prepare_cached(
-                "INSERT INTO audit (at_ms, actor_json, action, detail_json)
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO audit (at_ms, actor_json, action, detail_json, allowed)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
             for (at_ms, actor_id, method, detail_json) in rows {
-                stmt.execute(params![at_ms, actor_id, method, detail_json])?;
+                let allowed = serde_json::from_str::<serde_json::Value>(detail_json)
+                    .ok()
+                    .and_then(|v| v.get("allowed").and_then(serde_json::Value::as_bool))
+                    .unwrap_or(true);
+                let allowed_i = i64::from(allowed);
+                stmt.execute(params![at_ms, actor_id, method, detail_json, allowed_i])?;
             }
         }
         tx.commit()?;

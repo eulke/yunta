@@ -18,8 +18,8 @@ use crate::traits::StoreError;
 #[cfg(unix)]
 const PRE_MIGRATE_BACKUP_MODE: u32 = 0o600;
 
-/// Current SQLite schema version supported by this build (five numbered forward migrations).
-pub const SCHEMA_VERSION: u32 = 5;
+/// Current SQLite schema version supported by this build (six numbered forward migrations).
+pub const SCHEMA_VERSION: u32 = 6;
 
 const MIGRATION_1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -365,12 +365,29 @@ CREATE TABLE IF NOT EXISTS leader_leases (
 );
 "#;
 
+const MIGRATION_6_SQL: &str = r#"
+ALTER TABLE flaky_tests ADD COLUMN failures INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE flaky_tests ADD COLUMN total_runs INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE flaky_tests ADD COLUMN window_started_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN reroutes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN open_findings INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN confined INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE runs ADD COLUMN untrusted_gated INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN engine_faults INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN weighted_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN estimated_cost_cents INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE audit ADD COLUMN allowed INTEGER NOT NULL DEFAULT 1;
+CREATE INDEX IF NOT EXISTS idx_audit_allowed ON audit(allowed);
+"#;
+
 const MIGRATION_SQLS: &[&str] = &[
     MIGRATION_1_SQL,
     MIGRATION_2_SQL,
     MIGRATION_3_SQL,
     MIGRATION_4_SQL,
     MIGRATION_5_SQL,
+    MIGRATION_6_SQL,
 ];
 
 /// Returns the ordered forward-only SQLite [`Migrations`] bundle.

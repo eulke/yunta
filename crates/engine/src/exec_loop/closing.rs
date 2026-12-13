@@ -276,6 +276,7 @@ pub(crate) async fn evaluate_closing_judgment(
                 is_guard: false,
                 is_compile_fast_fail: false,
                 has_proof_files: false,
+                ..CheckSpec::default()
             }),
             NodeCriterion::Run { run, proves, .. } => {
                 if let Some(def) = inv.state.config.commands.get(run) {
@@ -286,6 +287,11 @@ pub(crate) async fn evaluate_closing_judgment(
                         is_guard: false,
                         is_compile_fast_fail: false,
                         has_proof_files: false,
+                        report_junit: def.report
+                            == yunta_domain::config::CommandReportFormat::JunitXml,
+                        flake_sensitive: def.flake_sensitive,
+                        repeatable: def.repeatable,
+                        environment: def.environment.as_ref().map(|e| e.as_str().to_string()),
                     });
                 }
             }
@@ -321,6 +327,10 @@ pub(crate) async fn evaluate_closing_judgment(
                     is_compile_fast_fail: g.as_str().contains("check")
                         || g.as_str().contains("compile"),
                     has_proof_files: false,
+                    report_junit: def.report == yunta_domain::config::CommandReportFormat::JunitXml,
+                    flake_sensitive: def.flake_sensitive,
+                    repeatable: def.repeatable,
+                    environment: def.environment.as_ref().map(|e| e.as_str().to_string()),
                 });
             }
         }
@@ -437,20 +447,26 @@ pub(crate) async fn evaluate_closing_judgment(
             });
             let redactor = engine.active_redactor();
             let judge_res = match conf_res {
-                Ok(conf) => judge_phase(
-                    JudgmentPhase::Proof,
-                    std::slice::from_ref(&spec),
-                    &conf,
-                    &JudgeOptions {
-                        session_mark: &format!("pf-{short_run}-{nonce}"),
-                        timeout: Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
-                        inline_limit: effective_inline_limit(&inv.state.config),
-                        redactor: &redactor,
-                        clone_ms: u64::try_from(jt.clone_duration.as_millis()).unwrap_or(0),
-                    },
-                )
-                .await
-                .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("judge"), e.to_string())),
+                Ok(mut conf) => {
+                    let (run_env_eps, run_env_vars) = engine.active_run_env_bindings(&inv.run_id);
+                    super::confinement::apply_env_endpoints(&mut conf, &run_env_eps, &run_env_vars);
+                    judge_phase(
+                        JudgmentPhase::Proof,
+                        std::slice::from_ref(&spec),
+                        &conf,
+                        &JudgeOptions {
+                            session_mark: &format!("pf-{short_run}-{nonce}"),
+                            timeout: Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
+                            inline_limit: effective_inline_limit(&inv.state.config),
+                            redactor: &redactor,
+                            clone_ms: u64::try_from(jt.clone_duration.as_millis()).unwrap_or(0),
+                        },
+                    )
+                    .await
+                    .map_err(|e| {
+                        ProtocolError::new(ErrorCode::Internal, Some("judge"), e.to_string())
+                    })
+                }
                 Err(e) => Err(ProtocolError::new(
                     ErrorCode::Internal,
                     Some("sandbox"),
@@ -628,7 +644,7 @@ pub(crate) async fn evaluate_closing_judgment(
                 .join("r")
                 .join(short_run_id(&inv.run_id))
                 .join(format!("close-judge-{}-{nonce}", inv.visit));
-            let conf = build_command_confinement(&CommandConfinementInput {
+            let mut conf = build_command_confinement(&CommandConfinementInput {
                 tree: &inv.tree,
                 project_root: engine.project_root(),
                 data_dir: engine.data_dir(),
@@ -643,6 +659,8 @@ pub(crate) async fn evaluate_closing_judgment(
                 helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
             })
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
+            let (run_env_eps, run_env_vars) = engine.active_run_env_bindings(&inv.run_id);
+            super::confinement::apply_env_endpoints(&mut conf, &run_env_eps, &run_env_vars);
 
             let redactor = engine.active_redactor();
             let report = judge_phase(
@@ -1172,6 +1190,7 @@ pub(crate) async fn run_live_check(
                 is_guard: false,
                 is_compile_fast_fail: false,
                 has_proof_files: false,
+                ..CheckSpec::default()
             }),
             NodeCriterion::Run { run, proves, .. } => {
                 if let Some(def) = config.commands.get(run) {
@@ -1182,6 +1201,11 @@ pub(crate) async fn run_live_check(
                         is_guard: false,
                         is_compile_fast_fail: false,
                         has_proof_files: false,
+                        report_junit: def.report
+                            == yunta_domain::config::CommandReportFormat::JunitXml,
+                        flake_sensitive: def.flake_sensitive,
+                        repeatable: def.repeatable,
+                        environment: def.environment.as_ref().map(|e| e.as_str().to_string()),
                     });
                 }
             }
@@ -1215,6 +1239,10 @@ pub(crate) async fn run_live_check(
                     is_compile_fast_fail: g.as_str().contains("check")
                         || g.as_str().contains("compile"),
                     has_proof_files: false,
+                    report_junit: def.report == yunta_domain::config::CommandReportFormat::JunitXml,
+                    flake_sensitive: def.flake_sensitive,
+                    repeatable: def.repeatable,
+                    environment: def.environment.as_ref().map(|e| e.as_str().to_string()),
                 });
             }
         }
@@ -1272,7 +1300,7 @@ pub(crate) async fn run_live_check(
             .join("r")
             .join(short_run)
             .join(format!("live-check-{nonce}"));
-        let conf = build_command_confinement(&CommandConfinementInput {
+        let mut conf = build_command_confinement(&CommandConfinementInput {
             tree,
             project_root: &engine.project_root,
             data_dir: &engine.data_dir,
@@ -1287,6 +1315,8 @@ pub(crate) async fn run_live_check(
             helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
         })
         .map_err(|e| e.to_string())?;
+        let (run_env_eps, run_env_vars) = engine.active_run_env_bindings(run_id);
+        super::confinement::apply_env_endpoints(&mut conf, &run_env_eps, &run_env_vars);
         let redactor = engine.active_redactor();
         let report = judge_phase(
             JudgmentPhase::Work,
@@ -1361,6 +1391,7 @@ pub(crate) fn task_check_specs(
                 is_guard: *guard,
                 is_compile_fast_fail: false,
                 has_proof_files: !proof.is_empty(),
+                ..CheckSpec::default()
             }),
             TaskCriterion::Run {
                 run,
@@ -1377,6 +1408,11 @@ pub(crate) fn task_check_specs(
                         is_guard: *guard,
                         is_compile_fast_fail: false,
                         has_proof_files: !proof.is_empty(),
+                        report_junit: def.report
+                            == yunta_domain::config::CommandReportFormat::JunitXml,
+                        flake_sensitive: def.flake_sensitive,
+                        repeatable: def.repeatable,
+                        environment: def.environment.as_ref().map(|e| e.as_str().to_string()),
                     });
                 }
             }
@@ -1393,6 +1429,7 @@ pub(crate) fn task_check_specs(
                     is_guard: false,
                     is_compile_fast_fail: false,
                     has_proof_files: !tspec.files.is_empty(),
+                    ..CheckSpec::default()
                 });
             }
         }
@@ -1450,6 +1487,7 @@ fn task_proof_specs(
                     is_guard: false,
                     is_compile_fast_fail: false,
                     has_proof_files: !proof.is_empty(),
+                    ..CheckSpec::default()
                 },
                 proof.clone(),
             )),
@@ -1469,6 +1507,11 @@ fn task_proof_specs(
                             is_guard: false,
                             is_compile_fast_fail: false,
                             has_proof_files: !proof.is_empty(),
+                            report_junit: def.report
+                                == yunta_domain::config::CommandReportFormat::JunitXml,
+                            flake_sensitive: def.flake_sensitive,
+                            repeatable: def.repeatable,
+                            environment: def.environment.as_ref().map(|e| e.as_str().to_string()),
                         },
                         proof.clone(),
                     ));
@@ -1489,6 +1532,7 @@ fn task_proof_specs(
                         is_guard: false,
                         is_compile_fast_fail: false,
                         has_proof_files: !files.is_empty(),
+                        ..CheckSpec::default()
                     },
                     files.clone(),
                 ));

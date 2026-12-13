@@ -733,15 +733,43 @@ async fn handle_metrics(
     if state.mode != ServerMode::Remote {
         return not_found_response();
     }
-    if state
-        .disp
-        .policy()
-        .active_policy()
-        .is_some_and(|p| !p.metrics_allowed)
+    let Some(raw_token) = extract_bearer(header_str(&headers, AUTHORIZATION)) else {
+        return json_bytes_response(
+            StatusCode::UNAUTHORIZED,
+            b"{\"error\":\"missing Authorization Bearer token for /metrics\"}",
+        );
+    };
+    let now_ms = current_epoch_ms();
+    let auth = match authenticate_remote_bearer(&state.disp, raw_token, now_ms).await {
+        Ok(auth) => auth,
+        Err(err) => {
+            let payload = serde_json::to_vec(&err).unwrap_or_default();
+            return json_vec_response(StatusCode::UNAUTHORIZED, payload);
+        }
+    };
+    if !auth
+        .role
+        .can_invoke(yunta_protocol::methods::Method::MetricsExport)
     {
         return json_bytes_response(
             StatusCode::FORBIDDEN,
+            b"{\"error\":\"caller role is not authorized to read /metrics\"}",
+        );
+    }
+    let active_policy = state.disp.policy().active_policy();
+    if active_policy.as_ref().is_some_and(|p| !p.metrics_allowed) {
+        return json_bytes_response(
+            StatusCode::FORBIDDEN,
             b"{\"error\":\"metrics disabled by organization policy\"}",
+        );
+    }
+    let allow_opt_out = active_policy
+        .as_ref()
+        .is_none_or(|p| p.metrics_allow_project_opt_out);
+    if allow_opt_out && !state.disp.engine().load_config().metrics_enabled {
+        return json_bytes_response(
+            StatusCode::FORBIDDEN,
+            b"{\"error\":\"metrics disabled by project configuration\"}",
         );
     }
     let text = state.disp.render_openmetrics();
