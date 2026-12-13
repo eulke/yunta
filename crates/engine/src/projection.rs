@@ -827,6 +827,7 @@ pub fn project_decision_view<B: BlobStore>(
         document_deliverers,
         base_criteria,
         proof_files,
+        diff_files,
         findings,
         notes,
         previous_round,

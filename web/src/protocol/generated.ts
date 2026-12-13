@@ -371,6 +371,7 @@ export type DecisionSummaryView = {
 
 export type DecisionView = {
   base_criteria?: Array<BaseCriterionView> | undefined;
+  diff_files?: Record<string, Array<[number, string]>> | undefined;
   document_deliverers?: Record<string, DocumentDelivererView> | undefined;
   findings?: Array<FindingView> | undefined;
   id: DecisionId;

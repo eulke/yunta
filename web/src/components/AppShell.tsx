@@ -1,0 +1,340 @@
+import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
+import {
+  Activity,
+  BookOpen,
+  Boxes,
+  Cpu,
+  FileCode2,
+  GitBranch,
+  Inbox,
+  Keyboard,
+  MoreHorizontal,
+  Search,
+  Server,
+  Settings,
+  SunMoon,
+} from "lucide-react";
+import { DropdownMenu } from "radix-ui";
+import { lazy, type ReactNode, Suspense, useEffect, useState } from "react";
+import { StartRunDialog } from "../features/work/StartRunDialog";
+import { useTheme } from "../lib/theme";
+import { isTypingOrDialogOpen } from "../lib/ui-helpers";
+import { hasMinimumRole, isUnauthenticatedError, type YuntaRpcError } from "../protocol/client";
+import { useInitialize, useRealtime } from "../protocol/queries";
+import { SessionRequiredScreen } from "./SessionRequiredScreen";
+import { ReadOnlyBanner } from "./StateNotice";
+import { ModalDialog } from "./ui";
+
+const LazyCommandPalette = lazy(async () => {
+  const mod = await import("./CommandPalette");
+  return { default: mod.CommandPalette };
+});
+
+const PRIMARY_NAV = [
+  { to: "/today", label: "Today", icon: Inbox },
+  { to: "/work", label: "Work", icon: GitBranch },
+  { to: "/health", label: "Health", icon: Activity },
+  { to: "/knowledge", label: "Knowledge", icon: BookOpen },
+] as const;
+
+export function AppShell({ children }: { children: ReactNode }) {
+  const navigate = useNavigate();
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const { connectionState, authError, clearAuthError } = useRealtime();
+  const initQuery = useInitialize();
+  const { cycleTheme, theme } = useTheme();
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [startRunOpen, setStartRunOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+
+  const effectiveAuthError =
+    authError ??
+    (isUnauthenticatedError(initQuery.error) ? (initQuery.error as YuntaRpcError) : null);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setPaletteOpen((prev) => !prev);
+        return;
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key === ",") {
+        event.preventDefault();
+        void navigate({ to: "/settings/$scope", params: { scope: "person" } });
+        return;
+      }
+      if (
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        event.key === "?" &&
+        !isTypingOrDialogOpen(event.target)
+      ) {
+        event.preventDefault();
+        setShortcutsOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [navigate]);
+
+  if (effectiveAuthError) {
+    return (
+      <SessionRequiredScreen
+        error={effectiveAuthError}
+        onRetry={() => {
+          clearAuthError();
+          void initQuery.refetch();
+        }}
+      />
+    );
+  }
+
+  const role = initQuery.data?.role;
+  const isReadOnly = role === "viewer";
+  const isDecisionRoute = pathname.includes("/decisions/");
+
+  const wsTone =
+    connectionState === "connected"
+      ? "bg-tone-success-solid"
+      : connectionState === "reconnecting" || connectionState === "connecting"
+        ? "bg-tone-warning-solid"
+        : "bg-tone-danger-solid";
+  const wsLabel =
+    connectionState === "connected"
+      ? "Live"
+      : connectionState === "reconnecting"
+        ? "Reconnecting"
+        : connectionState === "connecting"
+          ? "Connecting"
+          : "Offline";
+
+  return (
+    <div className="min-h-dvh bg-surface-canvas text-ink-body flex flex-col">
+      <header className="sticky top-0 z-30 h-[52px] shrink-0 border-b border-border-subtle bg-surface-base px-4 md:px-6 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-5 min-w-0">
+          <Link
+            to="/today"
+            className="flex items-center gap-2 text-title3 text-ink-primary hover:opacity-90 shrink-0"
+          >
+            <span className="h-2.5 w-2.5 rounded-full bg-tone-accent-solid" aria-hidden="true" />
+            <span>Yunta</span>
+          </Link>
+
+          <nav aria-label="Primary" className="hidden md:flex items-center gap-1">
+            {PRIMARY_NAV.map((item) => {
+              const active =
+                pathname === item.to ||
+                (item.to === "/work" &&
+                  (pathname.startsWith("/runs") || pathname.startsWith("/work")));
+              return (
+                <Link
+                  key={item.to}
+                  to={item.to}
+                  className={`rounded-sm px-2.5 py-1.5 text-label transition-colors ${
+                    active
+                      ? "bg-ctrl-selected text-ink-primary"
+                      : "text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary"
+                  }`}
+                >
+                  {item.label}
+                </Link>
+              );
+            })}
+          </nav>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setPaletteOpen(true)}
+            aria-label="Open command palette"
+            className="inline-flex items-center gap-2 rounded-sm border border-border-default bg-surface-subtle px-2.5 py-1 text-caption text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary cursor-pointer"
+          >
+            <Search className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Jump to…</span>
+            <kbd className="font-mono text-caption text-ink-muted">⌘K</kbd>
+          </button>
+
+          <span
+            title={`Realtime connection: ${wsLabel}`}
+            className="hidden sm:inline-flex items-center gap-1.5 rounded-full border border-border-subtle bg-surface-subtle px-2 py-0.5 text-caption text-ink-muted"
+          >
+            <span className={`h-1.5 w-1.5 rounded-full ${wsTone}`} aria-hidden="true" />
+            <span>{wsLabel}</span>
+          </span>
+
+          <button
+            type="button"
+            onClick={cycleTheme}
+            aria-label={`Switch theme (current ${theme})`}
+            title={`Theme: ${theme}`}
+            className="rounded-sm p-1.5 text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary cursor-pointer"
+          >
+            <SunMoon className="h-4 w-4" />
+          </button>
+
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger asChild>
+              <button
+                type="button"
+                aria-label="More destinations"
+                className="rounded-sm p-1.5 text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary cursor-pointer"
+              >
+                <MoreHorizontal className="h-4 w-4" />
+              </button>
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Portal>
+              <DropdownMenu.Content
+                align="end"
+                sideOffset={6}
+                className="z-50 min-w-[200px] rounded-md border border-border-default bg-surface-overlay p-1 shadow-md"
+              >
+                <MenuLink to="/editor" icon={<FileCode2 className="h-4 w-4" />}>
+                  Workflows
+                </MenuLink>
+                <MenuLink to="/packs" icon={<Boxes className="h-4 w-4" />}>
+                  Packs
+                </MenuLink>
+                <MenuLink to="/providers" icon={<Cpu className="h-4 w-4" />}>
+                  Providers
+                </MenuLink>
+                <MenuLink to="/daemon" icon={<Server className="h-4 w-4" />}>
+                  Daemon
+                </MenuLink>
+                <DropdownMenu.Separator className="my-1 h-px bg-border-subtle" />
+                <MenuLink to="/settings/person" icon={<Settings className="h-4 w-4" />}>
+                  Settings
+                </MenuLink>
+                <DropdownMenu.Item
+                  onSelect={() => setShortcutsOpen(true)}
+                  className="flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-label text-ink-primary outline-none hover:bg-ctrl-highlight cursor-pointer"
+                >
+                  <Keyboard className="h-4 w-4 text-ink-muted" />
+                  Keyboard shortcuts
+                </DropdownMenu.Item>
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
+          </DropdownMenu.Root>
+        </div>
+      </header>
+
+      {isReadOnly && !isDecisionRoute ? (
+        <div className="mx-auto w-full max-w-5xl px-4 pt-3 md:px-6">
+          <ReadOnlyBanner role={role} />
+        </div>
+      ) : null}
+
+      <div className={`flex-1 min-w-0 ${isDecisionRoute ? "" : "pb-16 md:pb-8"}`}>{children}</div>
+
+      {/* Mobile bottom navigation (< 768px), hidden inside focused full-screen Decision Desk */}
+      {!isDecisionRoute ? (
+        <nav
+          aria-label="Mobile navigation"
+          className="fixed bottom-0 left-0 right-0 z-30 flex md:hidden items-center justify-around border-t border-border-subtle bg-surface-base px-2 py-1.5"
+        >
+          {PRIMARY_NAV.slice(0, 2).map((item) => {
+            const Icon = item.icon;
+            const active =
+              pathname === item.to ||
+              (item.to === "/work" &&
+                (pathname.startsWith("/runs") || pathname.startsWith("/work")));
+            return (
+              <Link
+                key={item.to}
+                to={item.to}
+                className={`flex flex-col items-center gap-0.5 rounded-sm px-3 py-1 text-caption ${
+                  active ? "text-tone-accent-fg font-medium" : "text-ink-muted"
+                }`}
+              >
+                <Icon className="h-4 w-4" />
+                <span>{item.label}</span>
+              </Link>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => setPaletteOpen(true)}
+            className="flex flex-col items-center gap-0.5 rounded-sm px-3 py-1 text-caption text-ink-muted cursor-pointer"
+          >
+            <Search className="h-4 w-4" />
+            <span>Jump</span>
+          </button>
+          <Link
+            to="/settings/$scope"
+            params={{ scope: "person" }}
+            className={`flex flex-col items-center gap-0.5 rounded-sm px-3 py-1 text-caption ${
+              pathname.startsWith("/settings")
+                ? "text-tone-accent-fg font-medium"
+                : "text-ink-muted"
+            }`}
+          >
+            <Settings className="h-4 w-4" />
+            <span>Settings</span>
+          </Link>
+        </nav>
+      ) : null}
+
+      {paletteOpen ? (
+        <Suspense fallback={null}>
+          <LazyCommandPalette
+            open={paletteOpen}
+            onOpenChange={setPaletteOpen}
+            {...(hasMinimumRole(role, "runner")
+              ? { onOpenStartRun: () => setStartRunOpen(true) }
+              : {})}
+          />
+        </Suspense>
+      ) : null}
+
+      {startRunOpen ? <StartRunDialog open={startRunOpen} onOpenChange={setStartRunOpen} /> : null}
+
+      <ModalDialog
+        open={shortcutsOpen}
+        onOpenChange={setShortcutsOpen}
+        title="Keyboard shortcuts"
+        description="Available across the workspace and Plan Review Desk."
+      >
+        <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-body">
+          <ShortcutRow keys="⌘K / Ctrl+K" label="Open command palette" />
+          <ShortcutRow keys="⌘, / Ctrl+," label="Open Settings" />
+          <ShortcutRow keys="?" label="Toggle keyboard help" />
+          <ShortcutRow keys="[" label="Toggle Plan Review place rail" />
+          <ShortcutRow keys="j / k" label="Next / previous place in Plan Review" />
+          <ShortcutRow keys="n" label="Next unopened place in Plan Review" />
+          <ShortcutRow keys="p" label="Toggle proof files in active task" />
+          <ShortcutRow keys="c" label="Focus the pinned decision bar" />
+          <ShortcutRow keys="Shift+Click" label="Extend inline note line range" />
+          <ShortcutRow keys="Esc" label="Close open composer or dialog" />
+        </dl>
+      </ModalDialog>
+    </div>
+  );
+}
+
+function MenuLink({ to, icon, children }: { to: string; icon: ReactNode; children: ReactNode }) {
+  return (
+    <DropdownMenu.Item asChild>
+      <Link
+        to={to}
+        className="flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-label text-ink-primary outline-none hover:bg-ctrl-highlight"
+      >
+        <span className="text-ink-muted">{icon}</span>
+        <span>{children}</span>
+      </Link>
+    </DropdownMenu.Item>
+  );
+}
+
+function ShortcutRow({ keys, label }: { keys: string; label: string }) {
+  return (
+    <>
+      <dt>
+        <kbd className="rounded-xs border border-border-default bg-surface-subtle px-1.5 py-0.5 font-mono text-caption text-ink-primary">
+          {keys}
+        </kbd>
+      </dt>
+      <dd className="text-ink-body">{label}</dd>
+    </>
+  );
+}

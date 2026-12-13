@@ -1,2 +1,17 @@
 @import "tailwindcss";
 @import "./tokens/surco.css";
+
+@layer base {
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--s-font-sans);
+    font-size: var(--s-text-body);
+    line-height: var(--s-leading-body);
+    background-color: var(--s-surface-canvas);
+    color: var(--s-ink-body);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+}

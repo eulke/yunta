@@ -1,13 +1,27 @@
-import { PROTOCOL_METHODS, SUBSCRIPTION_TOPICS } from "./protocol/generated";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { RouterProvider } from "@tanstack/react-router";
+import { ThemeProvider } from "./lib/theme";
+import { isUnauthenticatedError } from "./protocol/client";
+import { RealtimeProvider } from "./protocol/queries";
+import { router } from "./routes/router";
+
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      refetchOnWindowFocus: false,
+      retry: (failureCount, error) => !isUnauthenticatedError(error) && failureCount < 1,
+    },
+  },
+});
 
 export function App() {
   return (
-    <main className="mx-auto max-w-3xl px-6 py-12 font-sans text-sm">
-      <h1 className="text-xl font-semibold tracking-tight">Yunta</h1>
-      <p className="mt-2 opacity-80">
-        Connected workspace shell ({PROTOCOL_METHODS.length} RPC methods,{" "}
-        {SUBSCRIPTION_TOPICS.length} live topics).
-      </p>
-    </main>
+    <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <RealtimeProvider>
+          <RouterProvider router={router} />
+        </RealtimeProvider>
+      </ThemeProvider>
+    </QueryClientProvider>
   );
 }

@@ -1,0 +1,387 @@
+import {
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Link,
+  Outlet,
+  redirect,
+} from "@tanstack/react-router";
+import { lazy, Suspense } from "react";
+import { AppShell } from "../components/AppShell";
+import { EmptyState, LoadingSkeleton } from "../components/StateNotice";
+import type { DecisionSearchParams } from "../features/decision/DecisionDeskPage";
+import type { RunDetailTab } from "../features/runs/RunDetailPage";
+import type { SettingsScope } from "../features/secondary/SecondaryPages";
+import { TodayPage } from "../features/today/TodayPage";
+import type { RunStatusFilter, WorkSearchParams, WorkTab } from "../features/work/WorkPage";
+
+// Route-level code splitting keeps the initial /today bundle lean (<= 250 KiB gz)
+// and defers @shikijs/core + secondary views until navigated to.
+const LazyWorkPage = lazy(async () => {
+  const mod = await import("../features/work/WorkPage");
+  return { default: mod.WorkPage };
+});
+
+const LazyDecisionDeskPage = lazy(async () => {
+  const mod = await import("../features/decision/DecisionDeskPage");
+  return { default: mod.DecisionDeskPage };
+});
+
+const LazyRunDetailPage = lazy(async () => {
+  const mod = await import("../features/runs/RunDetailPage");
+  return { default: mod.RunDetailPage };
+});
+
+const LazyHealthPage = lazy(async () => {
+  const mod = await import("../features/secondary/SecondaryPages");
+  return { default: mod.HealthPage };
+});
+
+const LazyKnowledgePage = lazy(async () => {
+  const mod = await import("../features/secondary/SecondaryPages");
+  return { default: mod.KnowledgePage };
+});
+
+const LazyWorkflowsListPage = lazy(async () => {
+  const mod = await import("../features/secondary/SecondaryPages");
+  return { default: mod.WorkflowsListPage };
+});
+
+const LazySettingsPage = lazy(async () => {
+  const mod = await import("../features/secondary/SecondaryPages");
+  return { default: mod.SettingsPage };
+});
+
+const LazyPacksPage = lazy(async () => {
+  const mod = await import("../features/admin/PacksPage");
+  return { default: mod.PacksPage };
+});
+
+const LazyProvidersPage = lazy(async () => {
+  const mod = await import("../features/admin/ProvidersPage");
+  return { default: mod.ProvidersPage };
+});
+
+const LazyDaemonPage = lazy(async () => {
+  const mod = await import("../features/admin/DaemonPage");
+  return { default: mod.DaemonPage };
+});
+
+function RouteFallback({ label }: { label: string }) {
+  return (
+    <main className="mx-auto w-full max-w-5xl px-4 py-8">
+      <LoadingSkeleton rows={4} label={label} />
+    </main>
+  );
+}
+
+const rootRoute = createRootRoute({
+  component: () => (
+    <AppShell>
+      <Outlet />
+    </AppShell>
+  ),
+  notFoundComponent: () => (
+    <main className="mx-auto w-full max-w-3xl px-4 py-12">
+      <EmptyState
+        title="Page not found"
+        description="The workspace route you opened does not exist."
+        action={
+          <Link
+            to="/today"
+            className="inline-flex items-center rounded-sm bg-ctrl-primary-bg px-3 py-1.5 text-label font-medium text-ctrl-primary-ink hover:bg-ctrl-primary-highlight"
+          >
+            Back to Today
+          </Link>
+        }
+      />
+    </main>
+  ),
+});
+
+const indexRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/",
+  beforeLoad: () => {
+    throw redirect({ to: "/today", replace: true });
+  },
+});
+
+const todayRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/today",
+  component: TodayPage,
+});
+
+function coerceStringParam(value: unknown): string | undefined {
+  if (typeof value === "string" && value.length > 0) {
+    return value;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return String(value);
+  }
+  return undefined;
+}
+
+function parsePlainSearch(searchStr: string): Record<string, unknown> {
+  const params = new URLSearchParams(searchStr.startsWith("?") ? searchStr.slice(1) : searchStr);
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of params.entries()) {
+    out[k] = v;
+  }
+  return out;
+}
+
+function stringifyPlainSearch(search: Record<string, unknown>): string {
+  const params = new URLSearchParams();
+  for (const [k, v] of Object.entries(search)) {
+    if (v === undefined || v === null || v === "") {
+      continue;
+    }
+    params.set(k, String(v));
+  }
+  const encoded = params.toString();
+  return encoded ? `?${encoded}` : "";
+}
+
+const workRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/work",
+  validateSearch: (search: Record<string, unknown>): WorkSearchParams => {
+    const out: WorkSearchParams = {};
+    if (search.tab === "runs" || search.tab === "queue" || search.tab === "initiatives") {
+      out.tab = search.tab as WorkTab;
+    }
+    if (
+      search.status === "active" ||
+      search.status === "waiting" ||
+      search.status === "stopped" ||
+      search.status === "all"
+    ) {
+      out.status = search.status as RunStatusFilter;
+    }
+    const wf = coerceStringParam(search.workflow);
+    if (wf) {
+      out.workflow = wf;
+    }
+    const q = coerceStringParam(search.q);
+    if (q) {
+      out.q = q;
+    }
+    return out;
+  },
+  component: function WorkRouteView() {
+    const search = workRoute.useSearch();
+    return (
+      <Suspense fallback={<RouteFallback label="Loading work" />}>
+        <LazyWorkPage search={search} />
+      </Suspense>
+    );
+  },
+});
+
+const runsIndexRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/runs",
+  beforeLoad: () => {
+    throw redirect({ to: "/work", replace: true });
+  },
+});
+
+const runDetailRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/runs/$runId",
+  validateSearch: (search: Record<string, unknown>): { tab?: RunDetailTab } => {
+    if (
+      search.tab === "map" ||
+      search.tab === "logs" ||
+      search.tab === "receipt" ||
+      search.tab === "events"
+    ) {
+      return { tab: search.tab };
+    }
+    return {};
+  },
+  component: function RunDetailRouteView() {
+    const { runId } = runDetailRoute.useParams();
+    const { tab } = runDetailRoute.useSearch();
+    return (
+      <Suspense
+        fallback={
+          <main className="mx-auto w-full max-w-5xl px-4 py-8">
+            <LoadingSkeleton rows={4} label="Loading run detail" />
+          </main>
+        }
+      >
+        <LazyRunDetailPage key={runId} runId={runId} tab={tab ?? "map"} />
+      </Suspense>
+    );
+  },
+});
+
+const decisionDeskRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/runs/$runId/decisions/$decisionId",
+  validateSearch: (search: Record<string, unknown>): DecisionSearchParams => {
+    const out: DecisionSearchParams = {};
+    const place = coerceStringParam(search.place);
+    if (place) {
+      out.place = place;
+    }
+    const lines = coerceStringParam(search.lines);
+    if (lines) {
+      out.lines = lines;
+    }
+    return out;
+  },
+  component: function DecisionDeskRouteView() {
+    const { runId, decisionId } = decisionDeskRoute.useParams();
+    const search = decisionDeskRoute.useSearch();
+    return (
+      <Suspense
+        fallback={
+          <main className="mx-auto w-full max-w-4xl px-4 py-8">
+            <LoadingSkeleton rows={4} label="Loading decision desk" />
+          </main>
+        }
+      >
+        <LazyDecisionDeskPage
+          key={`${runId}:${decisionId}`}
+          runId={runId}
+          decisionId={decisionId}
+          search={search}
+        />
+      </Suspense>
+    );
+  },
+});
+
+const healthRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/health",
+  component: () => (
+    <Suspense fallback={<RouteFallback label="Loading health" />}>
+      <LazyHealthPage />
+    </Suspense>
+  ),
+});
+
+const knowledgeRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/knowledge",
+  component: () => (
+    <Suspense fallback={<RouteFallback label="Loading knowledge" />}>
+      <LazyKnowledgePage />
+    </Suspense>
+  ),
+});
+
+const editorRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/editor",
+  component: () => (
+    <Suspense fallback={<RouteFallback label="Loading workflows" />}>
+      <LazyWorkflowsListPage />
+    </Suspense>
+  ),
+});
+
+const settingsIndexRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/settings",
+  beforeLoad: () => {
+    throw redirect({ to: "/settings/$scope", params: { scope: "person" }, replace: true });
+  },
+});
+
+const settingsScopeRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/settings/$scope",
+  component: function SettingsScopeRouteView() {
+    const { scope } = settingsScopeRoute.useParams();
+    const valid: SettingsScope = scope === "project" || scope === "organization" ? scope : "person";
+    return (
+      <Suspense fallback={<RouteFallback label="Loading settings" />}>
+        <LazySettingsPage scope={valid} />
+      </Suspense>
+    );
+  },
+});
+
+const packsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/packs",
+  component: () => (
+    <Suspense fallback={<RouteFallback label="Loading packs" />}>
+      <LazyPacksPage />
+    </Suspense>
+  ),
+});
+
+const providersRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/providers",
+  component: () => (
+    <Suspense fallback={<RouteFallback label="Loading providers" />}>
+      <LazyProvidersPage />
+    </Suspense>
+  ),
+});
+
+const daemonRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/daemon",
+  component: () => (
+    <Suspense fallback={<RouteFallback label="Loading daemon" />}>
+      <LazyDaemonPage />
+    </Suspense>
+  ),
+});
+
+const queueRedirectRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/queue",
+  beforeLoad: () => {
+    throw redirect({ to: "/work", search: { tab: "queue" }, replace: true });
+  },
+});
+
+const initiativesRedirectRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/initiatives",
+  beforeLoad: () => {
+    throw redirect({ to: "/work", search: { tab: "initiatives" }, replace: true });
+  },
+});
+
+const routeTree = rootRoute.addChildren([
+  indexRoute,
+  todayRoute,
+  workRoute,
+  runsIndexRoute,
+  runDetailRoute,
+  decisionDeskRoute,
+  healthRoute,
+  knowledgeRoute,
+  editorRoute,
+  settingsIndexRoute,
+  settingsScopeRoute,
+  packsRoute,
+  providersRoute,
+  daemonRoute,
+  queueRedirectRoute,
+  initiativesRedirectRoute,
+]);
+
+export const router = createRouter({
+  routeTree,
+  defaultPreload: "intent",
+  parseSearch: parsePlainSearch,
+  stringifySearch: stringifyPlainSearch,
+});
+
+declare module "@tanstack/react-router" {
+  interface Register {
+    router: typeof router;
+  }
+}

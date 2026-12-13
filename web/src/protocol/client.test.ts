@@ -1,0 +1,302 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  extractConflictFoundSha,
+  hasMinimumRole,
+  isConflictError,
+  isForbiddenError,
+  isUnauthenticatedError,
+  YuntaWebClient,
+} from "./client";
+import type { SubscriptionEvent } from "./generated";
+import { buildWsUrl, YuntaWsStream } from "./ws";
+
+describe("YuntaWebClient", () => {
+  it("sends same-origin JSON-RPC 2.0 requests and decodes results", async () => {
+    const fetchMock = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      expect(init?.credentials).toBe("same-origin");
+      const body = JSON.parse(String(init?.body)) as { method: string; id: number };
+      expect(body.method).toBe("daemon.status");
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            version: "0.1.0",
+            uptime_secs: 42,
+            sandbox_backend: "seatbelt",
+            live_runs: 1,
+            waiting_runs: 0,
+            socket_path: "/tmp/yunta.sock",
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const client = new YuntaWebClient({ fetchImpl: fetchMock as unknown as typeof fetch });
+    const status = await client.call("daemon.status", {});
+    expect(status.version).toBe("0.1.0");
+    expect(status.live_runs).toBe(1);
+  });
+
+  it("emits auth error on HTTP 401 missing_web_session or missing_token", async () => {
+    const fetchMock = vi.fn(async () => {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32005,
+            message: "missing web session",
+            data: {
+              code: "unauthenticated",
+              rule: "missing_web_session",
+              data: null,
+              fix: "run yunta open",
+            },
+          },
+        }),
+        { status: 401, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const client = new YuntaWebClient({ fetchImpl: fetchMock as unknown as typeof fetch });
+    const listener = vi.fn();
+    client.onAuthError(listener);
+
+    await expect(client.initialize()).rejects.toSatisfy((err: unknown) => {
+      return isUnauthenticatedError(err);
+    });
+    expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it("surfaces CAS conflict found SHA and RBAC forbidden errors over HTTP 200 JSON-RPC", async () => {
+    const fetchConflict = vi.fn(async () => {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          error: {
+            code: -32002,
+            message: "stale revision",
+            data: {
+              code: "conflict",
+              rule: "stale_revision",
+              data: { found: "abc1234567890" },
+              fix: "reload and retry",
+            },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const conflictClient = new YuntaWebClient({
+      fetchImpl: fetchConflict as unknown as typeof fetch,
+    });
+    let caught: unknown;
+    try {
+      await conflictClient.call("workflow.get", { name: "fragua" });
+    } catch (e) {
+      caught = e;
+    }
+    expect(isConflictError(caught)).toBe(true);
+    expect(extractConflictFoundSha(caught)).toBe("abc1234567890");
+
+    const fetchForbidden = vi.fn(async () => {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          error: {
+            code: -32004,
+            message: "forbidden",
+            data: {
+              code: "forbidden",
+              rule: "role_denied",
+              data: null,
+              fix: "requires approver role",
+            },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+    const forbiddenClient = new YuntaWebClient({
+      fetchImpl: fetchForbidden as unknown as typeof fetch,
+    });
+    await expect(forbiddenClient.call("daemon.stop", {})).rejects.toSatisfy(isForbiddenError);
+  });
+
+  it("evaluates role hierarchy accurately", () => {
+    expect(hasMinimumRole("viewer", "viewer")).toBe(true);
+    expect(hasMinimumRole("viewer", "runner")).toBe(false);
+    expect(hasMinimumRole("runner", "runner")).toBe(true);
+    expect(hasMinimumRole("runner", "approver")).toBe(false);
+    expect(hasMinimumRole("approver", "approver")).toBe(true);
+    expect(hasMinimumRole("admin", "admin")).toBe(true);
+  });
+});
+
+class FakeWebSocket {
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSING = 2;
+  static readonly CLOSED = 3;
+
+  readyState = FakeWebSocket.CONNECTING;
+  sent: string[] = [];
+  onopen: (() => void) | null = null;
+  onmessage: ((ev: { data: string }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  onclose: ((ev: { code: number }) => void) | null = null;
+
+  send(payload: string): void {
+    this.sent.push(payload);
+  }
+
+  close(code = 1000): void {
+    this.readyState = FakeWebSocket.CLOSED;
+    this.onclose?.({ code });
+  }
+
+  open(): void {
+    this.readyState = FakeWebSocket.OPEN;
+    this.onopen?.();
+  }
+
+  receive(obj: unknown): void {
+    this.onmessage?.({ data: JSON.stringify(obj) });
+  }
+}
+
+describe("YuntaWsStream", () => {
+  it("builds ws/wss URLs matching page protocol", () => {
+    expect(buildWsUrl({ protocol: "http:", host: "127.0.0.1:8787" })).toBe(
+      "ws://127.0.0.1:8787/ws",
+    );
+    expect(buildWsUrl({ protocol: "https:", host: "yunta.example.com" })).toBe(
+      "wss://yunta.example.com/ws",
+    );
+  });
+
+  it("handshakes initialize, subscribes active topics, detects revision gaps, and replays since_revision on reconnect", () => {
+    vi.useFakeTimers();
+    const sockets: FakeWebSocket[] = [];
+    const received: Array<{ event: SubscriptionEvent; gap: boolean }> = [];
+    const reconnected = vi.fn();
+
+    // Ensure WebSocket constants exist in Node test env.
+    if (typeof globalThis.WebSocket === "undefined") {
+      (globalThis as unknown as { WebSocket: typeof FakeWebSocket }).WebSocket = FakeWebSocket;
+    }
+
+    const stream = new YuntaWsStream(
+      {
+        onEvent: (event, gap) => received.push({ event, gap }),
+        onReconnected: reconnected,
+      },
+      {
+        urlFactory: () => "ws://127.0.0.1:8787/ws",
+        wsFactory: () => {
+          const sock = new FakeWebSocket();
+          sockets.push(sock);
+          return sock as unknown as WebSocket;
+        },
+      },
+    );
+
+    const unsubRuns = stream.subscribeTopic("runs");
+    const unsubRun = stream.subscribeTopic("run:01JTEST000000000000000001");
+    stream.start();
+
+    const first = sockets[0];
+    expect(first).toBeDefined();
+    first?.open();
+    expect(first?.sent.length).toBe(1);
+    const initFrame = JSON.parse(first?.sent[0] ?? "{}") as { id: number; method: string };
+    expect(initFrame.method).toBe("initialize");
+
+    // Acknowledge initialize -> should send subscribe for both active topics.
+    first?.receive({ jsonrpc: "2.0", id: initFrame.id, result: { protocol_version: 1 } });
+    expect(first?.sent.length).toBe(3);
+
+    // Emit rev 1 then rev 3 (gap!).
+    first?.receive({
+      jsonrpc: "2.0",
+      method: "subscription.event",
+      params: {
+        kind: "run_changed",
+        topic: "run:01JTEST000000000000000001",
+        change: { run_id: "01JTEST000000000000000001", revision: 1, snapshot: {} },
+      },
+    });
+    first?.receive({
+      jsonrpc: "2.0",
+      method: "subscription.event",
+      params: {
+        kind: "run_changed",
+        topic: "run:01JTEST000000000000000001",
+        change: { run_id: "01JTEST000000000000000001", revision: 3, snapshot: {} },
+      },
+    });
+    expect(received[0]?.gap).toBe(false);
+    expect(received[1]?.gap).toBe(true);
+
+    // Drop socket -> triggers jittered reconnect and replays since_revision: 3.
+    first?.close(1006);
+    vi.advanceTimersByTime(1_000);
+    const second = sockets[1];
+    expect(second).toBeDefined();
+    second?.open();
+    const init2 = JSON.parse(second?.sent[0] ?? "{}") as { id: number };
+    second?.receive({ jsonrpc: "2.0", id: init2.id, result: { protocol_version: 1 } });
+    expect(reconnected).toHaveBeenCalledTimes(1);
+
+    const subFrames = second?.sent
+      .slice(1)
+      .map((s) => JSON.parse(s) as { params: { topic: string; since_revision?: number } });
+    const runSub = subFrames?.find((f) => f.params.topic === "run:01JTEST000000000000000001");
+    expect(runSub?.params.since_revision).toBe(3);
+
+    unsubRuns();
+    unsubRun();
+    stream.stop();
+    vi.useRealTimers();
+  });
+
+  it("stops reconnecting on unauthenticated initialize failure", () => {
+    const sockets: FakeWebSocket[] = [];
+    const states: string[] = [];
+    if (typeof globalThis.WebSocket === "undefined") {
+      (globalThis as unknown as { WebSocket: typeof FakeWebSocket }).WebSocket = FakeWebSocket;
+    }
+
+    const stream = new YuntaWsStream(
+      {
+        onEvent: () => {},
+        onStateChange: (s) => states.push(s),
+      },
+      {
+        urlFactory: () => "ws://127.0.0.1:8787/ws",
+        wsFactory: () => {
+          const sock = new FakeWebSocket();
+          sockets.push(sock);
+          return sock as unknown as WebSocket;
+        },
+      },
+    );
+
+    stream.start();
+    const sock = sockets[0];
+    sock?.open();
+    const init = JSON.parse(sock?.sent[0] ?? "{}") as { id: number };
+    sock?.receive({
+      jsonrpc: "2.0",
+      id: init.id,
+      error: { code: -32005, message: "unauth", data: { code: "unauthenticated" } },
+    });
+    expect(stream.getState()).toBe("unauthenticated");
+    expect(states).toContain("unauthenticated");
+  });
+});

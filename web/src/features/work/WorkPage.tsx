@@ -1,0 +1,810 @@
+import { Link, useNavigate } from "@tanstack/react-router";
+import {
+  AlertTriangle,
+  Archive,
+  ArrowUpRight,
+  GitBranch,
+  MoreHorizontal,
+  Play,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  Square,
+  Trash2,
+  Zap,
+} from "lucide-react";
+import { ContextMenu, DropdownMenu } from "radix-ui";
+import { useMemo, useRef, useState } from "react";
+import { ConfirmModal } from "../../components/ConfirmModal";
+import { EmptyState, ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
+import { Button, ModalDialog, TonePill } from "../../components/ui";
+import {
+  formatBytes,
+  formatStopReason,
+  formatTokens,
+  groupRuns,
+  RUN_GROUP_LABELS,
+  RUN_GROUP_ORDER,
+  shortRunId,
+} from "../../lib/format";
+import { runStatusTone } from "../../lib/ui-helpers";
+import { hasMinimumRole } from "../../protocol/client";
+import type { RunPruneResult, RunView } from "../../protocol/generated";
+import {
+  useInitialize,
+  usePolicyStatus,
+  useProviders,
+  useRunMutations,
+  useRuns,
+} from "../../protocol/queries";
+import { InitiativesTab } from "./InitiativesTab";
+import { MergeQueueTab } from "./MergeQueueTab";
+import { StartRunDialog } from "./StartRunDialog";
+
+export type WorkTab = "runs" | "queue" | "initiatives";
+export type RunStatusFilter = "active" | "waiting" | "stopped" | "all";
+
+export interface WorkSearchParams {
+  tab?: WorkTab;
+  status?: RunStatusFilter;
+  workflow?: string;
+  q?: string;
+}
+
+export function WorkPage({ search }: { search: WorkSearchParams }) {
+  const navigate = useNavigate();
+  const tab: WorkTab = search.tab ?? "runs";
+  const statusFilter: RunStatusFilter = search.status ?? "active";
+  const queryText = search.q ?? "";
+  const workflowFilter = search.workflow ?? "";
+
+  const initQuery = useInitialize();
+  const policyQuery = usePolicyStatus();
+  const providersQuery = useProviders();
+  const runsQuery = useRuns(statusFilter === "all");
+  const mutations = useRunMutations();
+
+  const canRun = hasMinimumRole(initQuery.data?.role, "runner");
+  const canApprove = hasMinimumRole(initQuery.data?.role, "approver");
+  const canAdmin = hasMinimumRole(initQuery.data?.role, "admin");
+  const immutableRetention = policyQuery.data?.policy.immutable_run_retention ?? false;
+
+  const [startOpen, setStartOpen] = useState(false);
+  const [closeTarget, setCloseTarget] = useState<RunView | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<RunView | null>(null);
+  const [runnerTarget, setRunnerTarget] = useState<RunView | null>(null);
+  const [selectedRunner, setSelectedRunner] = useState("");
+  const [grantTarget, setGrantTarget] = useState<RunView | null>(null);
+  const [grantCap, setGrantCap] = useState("tokens");
+  const [grantAmount, setGrantAmount] = useState("250000");
+
+  // Clean up prune modal (2-step preview via run.prune { dry_run: true }).
+  const [pruneOpen, setPruneOpen] = useState(false);
+  const [pruneIncludeFinished, setPruneIncludeFinished] = useState(false);
+  const [prunePreview, setPrunePreview] = useState<RunPruneResult | null>(null);
+  const prunePreviewSeqRef = useRef(0);
+
+  const updateSearch = (patch: Partial<WorkSearchParams>) => {
+    void navigate({
+      to: "/work",
+      search: {
+        ...search,
+        ...patch,
+      },
+      replace: true,
+    });
+  };
+
+  const rawRuns = runsQuery.data?.items ?? [];
+  const filteredRuns = useMemo(() => {
+    const q = queryText.trim().toLowerCase();
+    return rawRuns.filter((run) => {
+      if (statusFilter === "waiting" && run.status !== "waiting") return false;
+      if (statusFilter === "stopped" && run.status !== "stopped") return false;
+      if (workflowFilter && run.workflow !== workflowFilter) return false;
+      if (q) {
+        const hay =
+          `${run.id} ${shortRunId(run.id)} ${run.workflow} ${run.request ?? ""} ${run.branch ?? ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [rawRuns, statusFilter, workflowFilter, queryText]);
+
+  const grouped = useMemo(() => groupRuns(filteredRuns), [filteredRuns]);
+  const workflowsPresent = useMemo(
+    () => Array.from(new Set(rawRuns.map((r) => r.workflow))).sort(),
+    [rawRuns],
+  );
+
+  const openPruneDialog = (includeFinished: boolean) => {
+    const seq = ++prunePreviewSeqRef.current;
+    setPruneIncludeFinished(includeFinished);
+    setPrunePreview(null);
+    setPruneOpen(true);
+    mutations.pruneRuns.mutate(
+      { dry_run: true, include_finished: includeFinished },
+      {
+        onSuccess: (res) => {
+          if (prunePreviewSeqRef.current === seq) {
+            setPrunePreview(res);
+          }
+        },
+      },
+    );
+  };
+
+  const parsedGrantAmount = /^\d+$/.test(grantAmount.trim())
+    ? Number.parseInt(grantAmount.trim(), 10)
+    : Number.NaN;
+  const grantAmountValid = Number.isInteger(parsedGrantAmount) && parsedGrantAmount > 0;
+
+  return (
+    <main className="mx-auto w-full max-w-5xl px-4 py-7 md:px-9 md:py-9">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <p className="text-caption font-medium uppercase tracking-wider text-ink-muted">
+            Workspace
+          </p>
+          <h1 className="mt-1 text-title1 text-ink-primary">Work</h1>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {tab === "runs" && canAdmin ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={immutableRetention}
+              title={
+                immutableRetention
+                  ? "Disabled by organization immutable run retention policy"
+                  : "Preview and clean up closed or finished runs"
+              }
+              onClick={() => openPruneDialog(false)}
+            >
+              <Archive className="h-3.5 w-3.5" />
+              Clean up
+            </Button>
+          ) : null}
+          {canRun ? (
+            <Button variant="primary" size="sm" onClick={() => setStartOpen(true)}>
+              <Play className="h-3.5 w-3.5" />
+              Start run
+            </Button>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Segmented primary tabs */}
+      <div
+        role="tablist"
+        aria-label="Work sections"
+        className="mt-5 flex items-center gap-1 border-b border-border-subtle"
+      >
+        {(
+          [
+            ["runs", "Runs"],
+            ["queue", "Merge Queue"],
+            ["initiatives", "Initiatives"],
+          ] as const
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            role="tab"
+            type="button"
+            aria-selected={tab === key}
+            onClick={() => updateSearch({ tab: key })}
+            className={`border-b-2 px-3.5 py-2 text-label font-medium transition-colors cursor-pointer ${
+              tab === key
+                ? "border-tone-accent-solid text-ink-primary"
+                : "border-transparent text-ink-muted hover:text-ink-primary"
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      <div className="mt-5">
+        {tab === "queue" ? (
+          <MergeQueueTab />
+        ) : tab === "initiatives" ? (
+          <InitiativesTab />
+        ) : (
+          <div className="space-y-4">
+            {/* Filter bar synced to URL */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <fieldset
+                className="m-0 border-0 p-0 flex flex-wrap items-center gap-1.5"
+                aria-label="Status filter"
+              >
+                {(
+                  [
+                    ["active", "Active"],
+                    ["waiting", "Waiting"],
+                    ["stopped", "Stopped"],
+                    ["all", "All"],
+                  ] as const
+                ).map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    aria-pressed={statusFilter === val}
+                    onClick={() => updateSearch({ status: val })}
+                    className={`rounded-full border px-3 py-1 text-caption font-medium transition-colors cursor-pointer ${
+                      statusFilter === val
+                        ? "border-ctrl-selected-border bg-ctrl-selected text-ink-primary"
+                        : "border-border-subtle bg-surface-base text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </fieldset>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {workflowsPresent.length > 1 || workflowFilter.length > 0 ? (
+                  <select
+                    aria-label="Filter by workflow"
+                    value={workflowFilter}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      updateSearch(val ? { workflow: val } : { workflow: "" });
+                    }}
+                    className="rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-label text-ink-primary focus:border-border-focus focus:outline-none"
+                  >
+                    <option value="">All workflows</option>
+                    {workflowFilter && !workflowsPresent.includes(workflowFilter) ? (
+                      <option value={workflowFilter}>{workflowFilter}</option>
+                    ) : null}
+                    {workflowsPresent.map((wf) => (
+                      <option key={wf} value={wf}>
+                        {wf}
+                      </option>
+                    ))}
+                  </select>
+                ) : null}
+
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted" />
+                  <input
+                    type="search"
+                    value={queryText}
+                    onChange={(e) => updateSearch({ q: e.target.value })}
+                    placeholder="Filter by ID, branch, request…"
+                    aria-label="Filter runs"
+                    className="w-56 rounded-sm border border-border-default bg-surface-base pl-8 pr-2.5 py-1.5 text-label text-ink-primary placeholder:text-ink-muted focus:border-border-focus focus:outline-none"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {runsQuery.isError ? (
+              <ErrorBanner error={runsQuery.error} onRetry={() => void runsQuery.refetch()} />
+            ) : null}
+            {mutations.stopRun.isError ? <ErrorBanner error={mutations.stopRun.error} /> : null}
+            {mutations.resumeRun.isError ? <ErrorBanner error={mutations.resumeRun.error} /> : null}
+            {mutations.syncRun.isError ? <ErrorBanner error={mutations.syncRun.error} /> : null}
+            {mutations.closeRun.isError ? <ErrorBanner error={mutations.closeRun.error} /> : null}
+            {mutations.deleteRun.isError ? <ErrorBanner error={mutations.deleteRun.error} /> : null}
+
+            {runsQuery.isLoading ? (
+              <LoadingSkeleton rows={4} label="Loading runs" />
+            ) : filteredRuns.length === 0 ? (
+              <EmptyState
+                title="No matching runs"
+                description={
+                  queryText || workflowFilter || statusFilter !== "active"
+                    ? "Try clearing your search or status filter."
+                    : "Start a run to watch tasks, judgments, and human gates here."
+                }
+              />
+            ) : (
+              <div className="space-y-6">
+                {RUN_GROUP_ORDER.map((groupKey) => {
+                  const items = grouped[groupKey];
+                  if (items.length === 0) {
+                    return null;
+                  }
+                  return (
+                    <section key={groupKey} aria-label={RUN_GROUP_LABELS[groupKey]}>
+                      <div className="mb-2 flex items-center justify-between">
+                        <h2 className="text-label font-medium text-ink-muted">
+                          {RUN_GROUP_LABELS[groupKey]} ({items.length})
+                        </h2>
+                      </div>
+                      <ul className="divide-y divide-border-subtle rounded-md border border-border-subtle bg-surface-base">
+                        {items.map((run) => (
+                          <RunListRow
+                            key={run.id}
+                            run={run}
+                            canRun={canRun}
+                            canApprove={canApprove}
+                            canAdmin={canAdmin}
+                            immutableRetention={immutableRetention}
+                            onStop={() => mutations.stopRun.mutate({ run_id: run.id })}
+                            onResume={() => mutations.resumeRun.mutate({ run_id: run.id })}
+                            onSwitchRunner={() => {
+                              setRunnerTarget(run);
+                              setSelectedRunner(providersQuery.data?.[0]?.id ?? "");
+                            }}
+                            onGrant={() => {
+                              setGrantTarget(run);
+                              setGrantCap("tokens");
+                              setGrantAmount("250000");
+                            }}
+                            onSync={() => mutations.syncRun.mutate(run.id)}
+                            onClose={() => setCloseTarget(run)}
+                            onDelete={() => setDeleteTarget(run)}
+                          />
+                        ))}
+                      </ul>
+                    </section>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      <StartRunDialog open={startOpen} onOpenChange={setStartOpen} />
+
+      <ConfirmModal
+        open={Boolean(closeTarget)}
+        onOpenChange={(open) => {
+          if (!open) setCloseTarget(null);
+        }}
+        title={closeTarget ? `Close run ${shortRunId(closeTarget.id)}` : "Close run"}
+        description="Terminates any live session, removes the run worktree and exclusively owned local branch, and preserves the event log."
+        confirmLabel="Close run"
+        confirmTone="danger"
+        busy={mutations.closeRun.isPending}
+        {...(closeTarget ? { revisionKey: closeTarget.revision } : {})}
+        onConfirm={() => {
+          if (!closeTarget) return;
+          mutations.closeRun.mutate(
+            { run_id: closeTarget.id },
+            { onSuccess: () => setCloseTarget(null) },
+          );
+        }}
+      >
+        {closeTarget ? (
+          <p className="font-mono text-code text-ink-muted">
+            {closeTarget.id} · {closeTarget.workflow}
+          </p>
+        ) : null}
+      </ConfirmModal>
+
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTarget(null);
+        }}
+        title={deleteTarget ? `Delete run ${shortRunId(deleteTarget.id)}` : "Delete run"}
+        description="Permanently deletes the event log, snapshots, worktrees, and unreferenced blobs for this run."
+        confirmLabel={
+          deleteTarget?.status === "stopped" ? "Force delete stopped run" : "Delete run"
+        }
+        confirmTone="danger"
+        busy={mutations.deleteRun.isPending}
+        {...(deleteTarget ? { revisionKey: deleteTarget.revision } : {})}
+        onConfirm={() => {
+          if (!deleteTarget) return;
+          mutations.deleteRun.mutate(
+            { run_id: deleteTarget.id, force: deleteTarget.status === "stopped" },
+            { onSuccess: () => setDeleteTarget(null) },
+          );
+        }}
+      >
+        {deleteTarget?.status === "stopped" ? (
+          <div className="rounded-sm border border-tone-warning-border bg-tone-warning-bg px-3 py-2 text-label text-tone-warning-fg">
+            This run is still stopped and resumable. Deleting it discards its worktree and branch
+            permanently.
+          </div>
+        ) : null}
+      </ConfirmModal>
+
+      <ModalDialog
+        open={Boolean(runnerTarget)}
+        onOpenChange={(open) => {
+          if (!open) setRunnerTarget(null);
+        }}
+        title={runnerTarget ? `Switch runner for ${shortRunId(runnerTarget.id)}` : "Switch runner"}
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setRunnerTarget(null)}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              disabled={!runnerTarget || !selectedRunner.trim() || mutations.resumeRun.isPending}
+              onClick={() => {
+                if (!runnerTarget) return;
+                mutations.resumeRun.mutate(
+                  { run_id: runnerTarget.id, runner_override: selectedRunner.trim() },
+                  { onSuccess: () => setRunnerTarget(null) },
+                );
+              }}
+            >
+              Resume with runner
+            </Button>
+          </>
+        }
+      >
+        <label className="block">
+          <span className="text-label text-ink-primary">Runner / provider</span>
+          <input
+            type="text"
+            value={selectedRunner}
+            onChange={(e) => setSelectedRunner(e.target.value)}
+            placeholder="claude / codex / acp"
+            className="mt-1.5 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary focus:border-border-focus focus:outline-none"
+          />
+        </label>
+        {providersQuery.data && providersQuery.data.length > 0 ? (
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {providersQuery.data.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => setSelectedRunner(p.id)}
+                className="rounded-full border border-border-subtle bg-surface-subtle px-2.5 py-0.5 text-caption text-ink-body hover:bg-ctrl-highlight cursor-pointer"
+              >
+                {p.id}
+              </button>
+            ))}
+          </div>
+        ) : null}
+      </ModalDialog>
+
+      <ModalDialog
+        open={Boolean(grantTarget)}
+        onOpenChange={(open) => {
+          if (!open) setGrantTarget(null);
+        }}
+        title={grantTarget ? `Grant cap for ${shortRunId(grantTarget.id)}` : "Grant cap"}
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setGrantTarget(null)}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              disabled={!grantTarget || !grantAmountValid || mutations.grantRun.isPending}
+              onClick={() => {
+                if (!grantTarget || !grantAmountValid) return;
+                mutations.grantRun.mutate(
+                  {
+                    run_id: grantTarget.id,
+                    cap: grantCap,
+                    amount: parsedGrantAmount,
+                  },
+                  { onSuccess: () => setGrantTarget(null) },
+                );
+              }}
+            >
+              Grant cap
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          {mutations.grantRun.isError ? <ErrorBanner error={mutations.grantRun.error} /> : null}
+          <label className="block">
+            <span className="text-label text-ink-primary">Cap</span>
+            <select
+              value={grantCap}
+              onChange={(e) => setGrantCap(e.target.value)}
+              className="mt-1 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary"
+            >
+              <option value="tokens">tokens</option>
+              <option value="visits">visits</option>
+              <option value="wall_time">wall_time (seconds)</option>
+            </select>
+          </label>
+          <label className="block">
+            <span className="text-label text-ink-primary">Amount to add</span>
+            <input
+              type="number"
+              min={1}
+              value={grantAmount}
+              onChange={(e) => setGrantAmount(e.target.value)}
+              className="mt-1 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary"
+            />
+          </label>
+        </div>
+      </ModalDialog>
+
+      <ConfirmModal
+        open={pruneOpen}
+        onOpenChange={setPruneOpen}
+        title="Clean up runs"
+        description="Previewed directly from the daemon before deleting any run records, worktrees, or blobs."
+        confirmLabel={
+          prunePreview
+            ? `Delete ${prunePreview.deleted_runs.length} ${prunePreview.deleted_runs.length === 1 ? "run" : "runs"}`
+            : "Delete runs"
+        }
+        confirmTone="danger"
+        busy={mutations.pruneRuns.isPending}
+        disabled={!prunePreview || prunePreview.deleted_runs.length === 0}
+        armKey={pruneIncludeFinished ? "with-finished" : "closed-only"}
+        onConfirm={() => {
+          mutations.pruneRuns.mutate(
+            { dry_run: false, include_finished: pruneIncludeFinished },
+            { onSuccess: () => setPruneOpen(false) },
+          );
+        }}
+      >
+        <label className="flex items-center gap-2 text-body text-ink-body cursor-pointer">
+          <input
+            type="checkbox"
+            checked={pruneIncludeFinished}
+            onChange={(e) => openPruneDialog(e.target.checked)}
+            className="h-4 w-4 accent-ctrl-primary-bg"
+          />
+          <span>Also include finished runs (not only closed runs)</span>
+        </label>
+
+        {mutations.pruneRuns.isError ? <ErrorBanner error={mutations.pruneRuns.error} /> : null}
+        {mutations.pruneRuns.isPending && !prunePreview ? (
+          <LoadingSkeleton rows={2} label="Computing cleanup preview" />
+        ) : prunePreview ? (
+          prunePreview.deleted_runs.length === 0 ? (
+            <p className="text-body text-ink-muted">No eligible runs to clean up.</p>
+          ) : (
+            <div className="rounded-md border border-border-subtle bg-surface-subtle p-3 space-y-1.5 text-caption">
+              <p className="text-label text-ink-primary">
+                {prunePreview.deleted_runs.length} runs · {prunePreview.removed_trees.length}{" "}
+                worktrees · {prunePreview.removed_branches.length} branches ·{" "}
+                {formatBytes(prunePreview.reclaimed_bytes)} reclaimed
+              </p>
+              <div className="flex flex-wrap gap-1.5 font-mono">
+                {prunePreview.deleted_runs.slice(0, 12).map((id) => (
+                  <span key={id} className="rounded-xs bg-surface-base px-1.5 py-0.5 text-ink-body">
+                    {shortRunId(id)}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )
+        ) : null}
+      </ConfirmModal>
+    </main>
+  );
+}
+
+function RunListRow({
+  run,
+  canRun,
+  canApprove,
+  canAdmin,
+  immutableRetention,
+  onStop,
+  onResume,
+  onSwitchRunner,
+  onGrant,
+  onSync,
+  onClose,
+  onDelete,
+}: {
+  run: RunView;
+  canRun: boolean;
+  canApprove: boolean;
+  canAdmin: boolean;
+  immutableRetention: boolean;
+  onStop: () => void;
+  onResume: () => void;
+  onSwitchRunner: () => void;
+  onGrant: () => void;
+  onSync: () => void;
+  onClose: () => void;
+  onDelete: () => void;
+}) {
+  const openDecision = run.decisions.find((d) => d.open);
+  const stopReasonText = formatStopReason(run.stop_reason);
+
+  const renderMenuItems = (ItemComp: typeof DropdownMenu.Item | typeof ContextMenu.Item) => (
+    <>
+      <ItemComp asChild>
+        <Link
+          to="/runs/$runId"
+          params={{ runId: run.id }}
+          className="flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-label text-ink-primary outline-none hover:bg-ctrl-highlight"
+        >
+          <ArrowUpRight className="h-3.5 w-3.5 text-ink-muted" />
+          Open run
+        </Link>
+      </ItemComp>
+
+      {openDecision ? (
+        <ItemComp asChild>
+          <Link
+            to="/runs/$runId/decisions/$decisionId"
+            params={{ runId: run.id, decisionId: openDecision.id }}
+            className="flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-label text-ink-primary outline-none hover:bg-ctrl-highlight"
+          >
+            <ArrowUpRight className="h-3.5 w-3.5 text-tone-warning-fg" />
+            Decide
+          </Link>
+        </ItemComp>
+      ) : null}
+
+      {canRun && (run.status === "waiting" || run.status === "running") ? (
+        <ItemComp
+          onSelect={onStop}
+          className="flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-label text-ink-primary outline-none hover:bg-ctrl-highlight cursor-pointer"
+        >
+          <Square className="h-3.5 w-3.5 text-ink-muted" />
+          Stop
+        </ItemComp>
+      ) : null}
+
+      {canRun && run.status === "stopped" ? (
+        <>
+          <ItemComp
+            onSelect={onResume}
+            className="flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-label text-ink-primary outline-none hover:bg-ctrl-highlight cursor-pointer"
+          >
+            <Play className="h-3.5 w-3.5 text-tone-accent-fg" />
+            Resume
+          </ItemComp>
+          <ItemComp
+            onSelect={onSwitchRunner}
+            className="flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-label text-ink-primary outline-none hover:bg-ctrl-highlight cursor-pointer"
+          >
+            <Zap className="h-3.5 w-3.5 text-ink-muted" />
+            Switch runner…
+          </ItemComp>
+        </>
+      ) : null}
+
+      {canApprove && run.status === "stopped" ? (
+        <ItemComp
+          onSelect={onGrant}
+          className="flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-label text-ink-primary outline-none hover:bg-ctrl-highlight cursor-pointer"
+        >
+          <ShieldAlert className="h-3.5 w-3.5 text-ink-muted" />
+          Grant cap…
+        </ItemComp>
+      ) : null}
+
+      {canRun &&
+      (run.status === "waiting" || run.status === "running" || run.status === "stopped") ? (
+        <>
+          <ItemComp
+            onSelect={onSync}
+            className="flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-label text-ink-primary outline-none hover:bg-ctrl-highlight cursor-pointer"
+          >
+            <RefreshCw className="h-3.5 w-3.5 text-ink-muted" />
+            Sync
+          </ItemComp>
+          <ItemComp
+            onSelect={onClose}
+            className="flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-label text-tone-danger-fg outline-none hover:bg-tone-danger-bg cursor-pointer"
+          >
+            <Archive className="h-3.5 w-3.5" />
+            Close…
+          </ItemComp>
+        </>
+      ) : null}
+
+      {canAdmin &&
+      !immutableRetention &&
+      (run.status === "stopped" || run.status === "finished" || run.status === "closed") ? (
+        <ItemComp
+          onSelect={onDelete}
+          className="flex items-center gap-2 rounded-sm px-2.5 py-1.5 text-label text-tone-danger-fg outline-none hover:bg-tone-danger-bg cursor-pointer"
+        >
+          <Trash2 className="h-3.5 w-3.5" />
+          Delete…
+        </ItemComp>
+      ) : null}
+    </>
+  );
+
+  return (
+    <ContextMenu.Root>
+      <ContextMenu.Trigger asChild>
+        <li className="px-4 py-3 hover:bg-ctrl-highlight/40 transition-colors">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <TonePill tone={runStatusTone(run.status)}>
+                  {run.status === "waiting" ? "needs you" : run.status}
+                </TonePill>
+                <Link
+                  to="/runs/$runId"
+                  params={{ runId: run.id }}
+                  className="font-mono text-code font-medium text-ink-primary hover:text-tone-accent-fg hover:underline"
+                >
+                  {shortRunId(run.id)}
+                </Link>
+                <span className="text-label text-ink-body">{run.workflow}</span>
+                {run.branch ? (
+                  <span className="inline-flex items-center gap-1 font-mono text-caption text-ink-muted">
+                    <GitBranch className="h-3 w-3" />
+                    {run.branch}
+                  </span>
+                ) : null}
+                {run.outcome ? <TonePill tone="success">{run.outcome}</TonePill> : null}
+              </div>
+
+              {run.request ? (
+                <p className="truncate text-body text-ink-body">{run.request}</p>
+              ) : null}
+
+              <div className="flex flex-wrap items-center gap-3 text-caption text-ink-muted tabular-nums">
+                <span>{run.tasks.length} tasks</span>
+                <span>{formatTokens(run.usage.weighted_tokens)} tokens</span>
+                {stopReasonText ? (
+                  <span className="text-tone-danger-fg">{stopReasonText}</span>
+                ) : null}
+              </div>
+
+              {run.worker_recovery ? (
+                <div className="mt-1.5 flex items-center gap-2 rounded-sm border border-tone-warning-border bg-tone-warning-bg px-2.5 py-1 text-caption text-tone-warning-fg">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    Worker recovery:{" "}
+                    <span className="font-mono">{run.worker_recovery.lost_worker}</span>
+                    {run.worker_recovery.resumed_worker &&
+                    run.worker_recovery.resumed_worker !== "pending"
+                      ? ` → resumed on ${run.worker_recovery.resumed_worker}`
+                      : " awaiting worker recovery"}
+                  </span>
+                </div>
+              ) : null}
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {openDecision ? (
+                <Link
+                  to="/runs/$runId/decisions/$decisionId"
+                  params={{ runId: run.id, decisionId: openDecision.id }}
+                  className="inline-flex items-center gap-1 rounded-sm bg-ctrl-primary-bg px-2.5 py-1 text-label font-medium text-ctrl-primary-ink hover:bg-ctrl-primary-highlight"
+                >
+                  Decide
+                </Link>
+              ) : (
+                <Link
+                  to="/runs/$runId"
+                  params={{ runId: run.id }}
+                  className="rounded-sm border border-border-default bg-surface-base px-2.5 py-1 text-label text-ink-primary hover:bg-ctrl-highlight"
+                >
+                  Open
+                </Link>
+              )}
+
+              <DropdownMenu.Root>
+                <DropdownMenu.Trigger asChild>
+                  <button
+                    type="button"
+                    aria-label={`Actions for run ${shortRunId(run.id)}`}
+                    className="rounded-sm p-1.5 text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary cursor-pointer"
+                  >
+                    <MoreHorizontal className="h-4 w-4" />
+                  </button>
+                </DropdownMenu.Trigger>
+                <DropdownMenu.Portal>
+                  <DropdownMenu.Content
+                    align="end"
+                    className="z-50 min-w-[180px] rounded-md border border-border-default bg-surface-overlay p-1 shadow-md"
+                  >
+                    {renderMenuItems(DropdownMenu.Item)}
+                  </DropdownMenu.Content>
+                </DropdownMenu.Portal>
+              </DropdownMenu.Root>
+            </div>
+          </div>
+        </li>
+      </ContextMenu.Trigger>
+      <ContextMenu.Portal>
+        <ContextMenu.Content className="z-50 min-w-[180px] rounded-md border border-border-default bg-surface-overlay p-1 shadow-md">
+          {renderMenuItems(ContextMenu.Item)}
+        </ContextMenu.Content>
+      </ContextMenu.Portal>
+    </ContextMenu.Root>
+  );
+}

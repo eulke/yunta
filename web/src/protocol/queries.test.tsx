@@ -1,0 +1,196 @@
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { yuntaClient } from "./client";
+import type { InitializeResult } from "./generated";
+import { RealtimeProvider, useRunTopicSubscription } from "./queries";
+
+class MockWebSocket {
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSING = 2;
+  static readonly CLOSED = 3;
+
+  readyState = MockWebSocket.CONNECTING;
+  sent: string[] = [];
+  onopen: (() => void) | null = null;
+  onmessage: ((ev: { data: string }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  onclose: ((ev: { code: number }) => void) | null = null;
+
+  send(payload: string): void {
+    this.sent.push(payload);
+  }
+
+  close(code = 1000): void {
+    this.readyState = MockWebSocket.CLOSED;
+    this.onclose?.({ code });
+  }
+
+  open(): void {
+    this.readyState = MockWebSocket.OPEN;
+    this.onopen?.();
+  }
+
+  receive(obj: unknown): void {
+    this.onmessage?.({ data: JSON.stringify(obj) });
+  }
+}
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+const INIT_OK: InitializeResult = {
+  protocol_version: 1,
+  server_version: "0.1.0",
+  capabilities: [],
+  role: "admin",
+  actor_id: "alice",
+};
+
+function RunTopicSubscriber({
+  runId,
+  includeVoice,
+  revision,
+}: {
+  runId: string;
+  includeVoice: boolean;
+  revision: number | undefined;
+}) {
+  useRunTopicSubscription(runId, includeVoice, revision);
+  return null;
+}
+
+describe("RealtimeProvider & useRunTopicSubscription", () => {
+  it("subscribes per-run and voice topics mounted before initialize resolves without resubscribe churn on revision bumps", async () => {
+    (globalThis as unknown as { WebSocket: typeof MockWebSocket }).WebSocket = MockWebSocket;
+
+    let resolveInit!: (val: InitializeResult) => void;
+    const initPromise = new Promise<InitializeResult>((resolve) => {
+      resolveInit = resolve;
+    });
+    vi.spyOn(yuntaClient, "initialize").mockReturnValue(initPromise);
+
+    const sockets: MockWebSocket[] = [];
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <RealtimeProvider
+          wsFactory={() => {
+            const sock = new MockWebSocket();
+            sockets.push(sock);
+            return sock as unknown as WebSocket;
+          }}
+        >
+          <RunTopicSubscriber runId="01JTEST000000000000000099" includeVoice revision={1} />
+        </RealtimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // Before initialize resolves, no doomed WS upgrade attempt is made.
+    expect(sockets).toHaveLength(0);
+
+    // Resolve initialize -> stream connects and sends WS initialize handshake.
+    await act(async () => {
+      resolveInit(INIT_OK);
+      await initPromise;
+    });
+
+    await waitFor(() => {
+      expect(sockets).toHaveLength(1);
+    });
+
+    const sock = sockets[0];
+    expect(sock).toBeDefined();
+    act(() => {
+      sock?.open();
+    });
+    const initFrame = JSON.parse(sock?.sent[0] ?? "{}") as { id: number; method: string };
+    expect(initFrame.method).toBe("initialize");
+
+    act(() => {
+      sock?.receive({ jsonrpc: "2.0", id: initFrame.id, result: { protocol_version: 1 } });
+    });
+
+    const subscribedTopics = (sock?.sent ?? [])
+      .slice(1)
+      .map((s) => JSON.parse(s) as { method: string; params: { topic: string } })
+      .filter((f) => f.method === "subscribe")
+      .map((f) => f.params.topic);
+    expect(subscribedTopics).toContain("run:01JTEST000000000000000099");
+    expect(subscribedTopics).toContain("run:01JTEST000000000000000099/voice");
+
+    const sentBeforeBumps = sock?.sent.length ?? 0;
+
+    // Live run revisions increment -> must NOT unsubscribe/resubscribe on the socket!
+    for (const rev of [2, 3, 4]) {
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <RealtimeProvider
+            wsFactory={() => {
+              const nextSock = new MockWebSocket();
+              sockets.push(nextSock);
+              return nextSock as unknown as WebSocket;
+            }}
+          >
+            <RunTopicSubscriber runId="01JTEST000000000000000099" includeVoice revision={rev} />
+          </RealtimeProvider>
+        </QueryClientProvider>,
+      );
+    }
+
+    expect(sock?.sent.length).toBe(sentBeforeBumps);
+  });
+
+  it("triggers an auth re-probe when repeated WebSocket handshakes fail before opening", async () => {
+    (globalThis as unknown as { WebSocket: typeof MockWebSocket }).WebSocket = MockWebSocket;
+
+    const initSpy = vi.spyOn(yuntaClient, "initialize").mockResolvedValue(INIT_OK);
+    const sockets: MockWebSocket[] = [];
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <RealtimeProvider
+          wsFactory={() => {
+            const sock = new MockWebSocket();
+            sockets.push(sock);
+            return sock as unknown as WebSocket;
+          }}
+        >
+          <div />
+        </RealtimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(sockets).toHaveLength(1);
+    });
+    vi.useFakeTimers();
+    const initialCalls = initSpy.mock.calls.length;
+
+    // Fail socket #1 before open (simulating HTTP 401 upgrade rejection).
+    act(() => {
+      sockets[0]?.close(1006);
+      vi.advanceTimersByTime(1_000);
+    });
+    expect(sockets).toHaveLength(2);
+
+    // Fail socket #2 before open -> triggers onAuthProbeNeeded -> invalidates initialize!
+    await act(async () => {
+      sockets[1]?.close(1006);
+      await vi.advanceTimersByTimeAsync(10);
+    });
+
+    expect(initSpy.mock.calls.length).toBeGreaterThan(initialCalls);
+    vi.useRealTimers();
+  });
+});

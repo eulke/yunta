@@ -1,0 +1,573 @@
+import { Link, useNavigate } from "@tanstack/react-router";
+import { ArrowLeft, Check, ChevronLeft, Copy, PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CodeDiffViewer } from "../../components/CodeDiffViewer";
+import { ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
+import { Button, EvidenceDrawer, TonePill } from "../../components/ui";
+import { splitNumberedLines } from "../../lib/diff";
+import { useDecisionDraft } from "../../lib/drafts";
+import { formatLinesParam, parseLinesParam, partKey, shortRunId } from "../../lib/format";
+import { isTypingOrDialogOpen } from "../../lib/ui-helpers";
+import { hasMinimumRole } from "../../protocol/client";
+import type { NoteView, Part, Passage } from "../../protocol/generated";
+import {
+  useDecision,
+  useDecisionMutations,
+  useInitialize,
+  useRun,
+  useRunTopicSubscription,
+} from "../../protocol/queries";
+import { DecisionBar } from "./DecisionBar";
+import {
+  buildDecisionPlaces,
+  buildSubmitAnswers,
+  missingRequiredQuestions,
+  notesForPart,
+  placeIdForPart,
+} from "./DecisionPlaces";
+import {
+  ChangedFilePlace,
+  ChoicesPlace,
+  FindingsPlace,
+  NotesPlace,
+  OverviewPlace,
+  QuestionsPlace,
+  SimpleListPlace,
+  TaskPlace,
+} from "./DecisionPlaceViews";
+import { PlaceRailList } from "./PlaceRailList";
+
+export interface DecisionSearchParams {
+  place?: string;
+  lines?: string;
+}
+
+function isProofPart(part: Part): boolean {
+  if (part.kind === "proof" || part.kind === "proof_file") {
+    return true;
+  }
+  if (part.kind === "qualified_shown") {
+    return isProofPart(part.inner);
+  }
+  return false;
+}
+
+export function DecisionDeskPage({
+  runId,
+  decisionId,
+  search,
+}: {
+  runId: string;
+  decisionId: string;
+  search: DecisionSearchParams;
+}) {
+  const navigate = useNavigate();
+  const initQuery = useInitialize();
+  const runQuery = useRun(runId);
+  const decisionQuery = useDecision({ run_id: runId, decision_id: decisionId });
+  const mutations = useDecisionMutations();
+
+  useRunTopicSubscription(runId, false, runQuery.data?.revision);
+
+  const actorId = initQuery.data?.actor_id;
+  const canApprove = hasMinimumRole(initQuery.data?.role, "approver");
+  const draft = useDecisionDraft(actorId, runId, decisionId);
+
+  const decision = decisionQuery.data;
+  const run = runQuery.data;
+  const places = useMemo(() => (decision ? buildDecisionPlaces(decision) : []), [decision]);
+
+  const activePlaceId = useMemo(() => {
+    if (search.place && places.some((p) => p.id === search.place)) {
+      return search.place;
+    }
+    if (decision?.kind === "questions" && places.some((p) => p.id === "questions")) {
+      return "questions";
+    }
+    return places[0]?.id ?? "overview";
+  }, [search.place, places, decision?.kind]);
+
+  const [railCollapsed, setRailCollapsed] = useState(false);
+  const [mobileShowPlaces, setMobileShowPlaces] = useState(false);
+  const [showProof, setShowProof] = useState(false);
+  const [selectedBlockKey, setSelectedBlockKey] = useState<string | null>(null);
+  const [selectedRange, setSelectedRange] = useState<Passage | null>(() =>
+    parseLinesParam(search.lines),
+  );
+  const [drawerProof, setDrawerProof] = useState<{
+    path: string;
+    content: string;
+    taskId: string;
+  } | null>(null);
+  const [copiedLink, setCopiedLink] = useState(false);
+
+  const cardScrollRef = useRef<HTMLDivElement>(null);
+  const decisionBarRef = useRef<HTMLDivElement>(null);
+
+  // Unconditionally sync ?lines= on URL changes (including browser back/forward).
+  useEffect(() => {
+    setSelectedRange(parseLinesParam(search.lines));
+  }, [search.lines]);
+
+  // Reset reading scroll whenever the active place changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional scroll reset on place transition
+  useEffect(() => {
+    if (cardScrollRef.current) {
+      cardScrollRef.current.scrollTop = 0;
+    }
+  }, [activePlaceId]);
+
+  // Mark active place opened in persistent actor draft state once actor & decision load.
+  const decisionIdLoaded = decision?.id;
+  const markPlaceOpened = draft.markPlaceOpened;
+  useEffect(() => {
+    if (activePlaceId && decisionIdLoaded && actorId) {
+      markPlaceOpened(activePlaceId);
+    }
+  }, [activePlaceId, decisionIdLoaded, actorId, markPlaceOpened]);
+
+  const selectPlace = useCallback(
+    (nextPlaceId: string, preserveLines?: Passage | null, targetBlockKey?: string | null) => {
+      // Clear stale selection and orphaned inline composers; reset reading scroll.
+      setSelectedBlockKey(targetBlockKey ?? null);
+      setSelectedRange(preserveLines ?? null);
+      setMobileShowPlaces(false);
+      if (cardScrollRef.current) {
+        cardScrollRef.current.scrollTop = 0;
+      }
+      const nextLines = formatLinesParam(preserveLines);
+      void navigate({
+        to: "/runs/$runId/decisions/$decisionId",
+        params: { runId, decisionId },
+        search: nextLines ? { place: nextPlaceId, lines: nextLines } : { place: nextPlaceId },
+        replace: true,
+      });
+    },
+    [navigate, runId, decisionId],
+  );
+
+  // Keyboard walkthrough: [, j/k, n (next unopened), p (toggle proof), c (decision bar), Esc.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey || isTypingOrDialogOpen(event.target)) {
+        return;
+      }
+      if (event.key === "[") {
+        event.preventDefault();
+        setRailCollapsed((prev) => !prev);
+      } else if (event.key === "j" && places.length > 0) {
+        event.preventDefault();
+        const idx = places.findIndex((p) => p.id === activePlaceId);
+        const next = places[(idx + 1) % places.length];
+        if (next) selectPlace(next.id);
+      } else if (event.key === "k" && places.length > 0) {
+        event.preventDefault();
+        const idx = places.findIndex((p) => p.id === activePlaceId);
+        const prev = places[(idx - 1 + places.length) % places.length];
+        if (prev) selectPlace(prev.id);
+      } else if (event.key === "n" && places.length > 0) {
+        event.preventDefault();
+        const nextUnopened = places.find(
+          (p) => p.id !== activePlaceId && !draft.state.openedPlaces.includes(p.id),
+        );
+        if (nextUnopened) selectPlace(nextUnopened.id);
+      } else if (event.key === "p") {
+        event.preventDefault();
+        setShowProof((prev) => !prev);
+      } else if (event.key === "c") {
+        event.preventDefault();
+        decisionBarRef.current?.focus();
+      } else if (event.key === "Escape") {
+        setSelectedBlockKey(null);
+        setSelectedRange(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [activePlaceId, places, draft.state.openedPlaces, selectPlace]);
+
+  if (decisionQuery.isLoading) {
+    return (
+      <main className="mx-auto w-full max-w-4xl px-4 py-8">
+        <LoadingSkeleton rows={4} label="Loading decision" />
+      </main>
+    );
+  }
+
+  if (decisionQuery.isError || !decision) {
+    return (
+      <main className="mx-auto w-full max-w-4xl px-4 py-8">
+        <ErrorBanner error={decisionQuery.error} onRetry={() => void decisionQuery.refetch()} />
+      </main>
+    );
+  }
+
+  // Only gate decisions accept inline `decision.note` attachments on the backend.
+  const canComment = canApprove && decision.open && decision.kind === "gate";
+  const questions = decision.questions?.questions ?? [];
+  const missingReq = missingRequiredQuestions(questions, draft.state.questionAnswers);
+
+  const handleSubmitNote = (
+    part: Part,
+    passage: Passage | null,
+    text: string,
+    onSuccess?: () => void,
+  ) => {
+    const cKey = partKey(part);
+    mutations.addNote.mutate(
+      {
+        run_id: runId,
+        decision_id: decisionId,
+        part,
+        passage,
+        text,
+      },
+      {
+        onSuccess: () => {
+          draft.setNoteDraft(cKey, "");
+          setSelectedBlockKey(null);
+          setSelectedRange(null);
+          onSuccess?.();
+        },
+      },
+    );
+  };
+
+  const handleDeleteNote = (note: NoteView) => {
+    mutations.addNote.mutate({
+      run_id: runId,
+      decision_id: decisionId,
+      part: note.part,
+      passage: note.passage ?? null,
+      text: "",
+    });
+  };
+
+  const handleCopyActiveLink = () => {
+    const url = new URL(window.location.href);
+    url.searchParams.set("place", activePlaceId);
+    const linesStr = formatLinesParam(selectedRange);
+    if (linesStr) {
+      url.searchParams.set("lines", linesStr);
+    } else {
+      url.searchParams.delete("lines");
+    }
+    void navigator.clipboard?.writeText(url.toString());
+    setCopiedLink(true);
+    setTimeout(() => setCopiedLink(false), 1500);
+  };
+
+  const activePlace = places.find((p) => p.id === activePlaceId) ?? places[0];
+
+  return (
+    <div className="flex h-[calc(100dvh-52px)] flex-col overflow-hidden bg-surface-canvas">
+      {/* Top context strip */}
+      <div className="shrink-0 border-b border-border-subtle bg-surface-base px-4 py-2.5 md:px-6">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <Link
+              to="/runs/$runId"
+              params={{ runId }}
+              className="inline-flex items-center gap-1 text-caption text-ink-muted hover:text-ink-primary"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              <span className="font-mono">{shortRunId(runId)}</span>
+            </Link>
+            <span className="text-caption text-ink-muted">·</span>
+            <span className="text-label text-ink-primary">{run?.workflow ?? "workflow"}</span>
+            <span className="text-caption text-ink-muted">·</span>
+            <span className="font-mono text-caption text-ink-muted">{decision.node}</span>
+            <TonePill tone={decision.open ? "warning" : "success"}>
+              {decision.open ? "Needs you" : "Resolved"}
+            </TonePill>
+            {decision.previous_round ? <TonePill tone="info">Round 2+</TonePill> : null}
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <Button
+              variant="ghost"
+              size="sm"
+              className="hidden md:inline-flex"
+              onClick={() => setRailCollapsed((prev) => !prev)}
+              aria-label={railCollapsed ? "Show place index" : "Hide place index"}
+            >
+              {railCollapsed ? (
+                <PanelLeftOpen className="h-3.5 w-3.5" />
+              ) : (
+                <PanelLeftClose className="h-3.5 w-3.5" />
+              )}
+              <span className="hidden lg:inline">Places</span>
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="md:hidden"
+              onClick={() => setMobileShowPlaces((prev) => !prev)}
+            >
+              {mobileShowPlaces ? "Detail" : `‹ Places (${places.length})`}
+            </Button>
+            <Button variant="secondary" size="sm" onClick={handleCopyActiveLink}>
+              {copiedLink ? (
+                <Check className="h-3.5 w-3.5 text-tone-success-fg" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
+              <span>{copiedLink ? "Copied" : "Copy link"}</span>
+            </Button>
+          </div>
+        </div>
+
+        <p className="mt-1 truncate text-body text-ink-primary font-medium">
+          {decision.plan?.summary || decision.question}
+        </p>
+        {run?.request ? (
+          <p className="truncate text-caption text-ink-muted">You asked: {run.request}</p>
+        ) : null}
+      </div>
+
+      {/* Middle split: Left place rail + bounded-scroll reading card */}
+      <div className="flex flex-1 min-h-0 overflow-hidden">
+        {/* Desktop left rail */}
+        {!railCollapsed ? (
+          <aside
+            aria-label="Decision places"
+            className="hidden md:flex w-[224px] shrink-0 flex-col overflow-y-auto border-r border-border-subtle bg-surface-subtle p-2.5"
+          >
+            <PlaceRailList
+              places={places}
+              activePlaceId={activePlaceId}
+              openedPlaces={draft.state.openedPlaces}
+              onSelect={(id) => selectPlace(id)}
+            />
+          </aside>
+        ) : null}
+
+        {/* Mobile two-step Places list OR reading card (zero double-scroll!) */}
+        {mobileShowPlaces ? (
+          <aside
+            aria-label="Decision places mobile"
+            className="flex md:hidden flex-1 flex-col overflow-y-auto bg-surface-subtle p-3"
+          >
+            <PlaceRailList
+              places={places}
+              activePlaceId={activePlaceId}
+              openedPlaces={draft.state.openedPlaces}
+              onSelect={(id) => selectPlace(id)}
+            />
+          </aside>
+        ) : (
+          <main
+            ref={cardScrollRef}
+            className="min-w-0 flex-1 overflow-y-auto px-4 py-5 md:px-8 md:py-6"
+          >
+            <div className="mx-auto w-full max-w-[76ch] space-y-5">
+              {/* Mobile active place breadcrumb */}
+              {activePlace ? (
+                <div className="flex md:hidden items-center justify-between gap-2 border-b border-border-subtle pb-2">
+                  <button
+                    type="button"
+                    onClick={() => setMobileShowPlaces(true)}
+                    className="inline-flex items-center gap-1 text-label text-tone-accent-fg cursor-pointer"
+                  >
+                    <ChevronLeft className="h-4 w-4" />
+                    <span>Places</span>
+                  </button>
+                  <span className="text-label font-medium text-ink-primary truncate">
+                    {activePlace.label}
+                  </span>
+                </div>
+              ) : null}
+
+              {mutations.addNote.isError ? <ErrorBanner error={mutations.addNote.error} /> : null}
+
+              {activePlaceId === "overview" ? (
+                <OverviewPlace decision={decision} onJumpPlace={(id) => selectPlace(id)} />
+              ) : activePlaceId.startsWith("task:") ? (
+                <TaskPlace
+                  decision={decision}
+                  taskId={activePlaceId.slice(5)}
+                  showProof={showProof}
+                  onToggleProof={() => setShowProof((prev) => !prev)}
+                  selectedBlockKey={selectedBlockKey}
+                  selectedRange={selectedRange}
+                  noteDrafts={draft.state.noteDrafts}
+                  canComment={canComment}
+                  savingNote={mutations.addNote.isPending}
+                  onSelectBlockRange={(bKey, range) => {
+                    setSelectedBlockKey(range ? bKey : null);
+                    setSelectedRange(range);
+                  }}
+                  onDraftChange={draft.setNoteDraft}
+                  onSubmitNote={handleSubmitNote}
+                  onDeleteNote={handleDeleteNote}
+                  onOpenProofDrawer={(taskId, path, content) =>
+                    setDrawerProof({ taskId, path, content })
+                  }
+                />
+              ) : activePlaceId.startsWith("file:") ? (
+                <ChangedFilePlace
+                  decision={decision}
+                  path={activePlaceId.slice(5)}
+                  selectedRange={selectedRange}
+                  noteDrafts={draft.state.noteDrafts}
+                  canComment={canComment}
+                  savingNote={mutations.addNote.isPending}
+                  onSelectRange={(range) => {
+                    setSelectedBlockKey(range ? `changed_file:${activePlaceId.slice(5)}` : null);
+                    setSelectedRange(range);
+                  }}
+                  onDraftChange={draft.setNoteDraft}
+                  onSubmitNote={handleSubmitNote}
+                  onDeleteNote={handleDeleteNote}
+                />
+              ) : activePlaceId === "choices" ? (
+                <ChoicesPlace
+                  decision={decision}
+                  canComment={canComment}
+                  savingNote={mutations.addNote.isPending}
+                  onSubmitNote={handleSubmitNote}
+                  onDeleteNote={handleDeleteNote}
+                />
+              ) : activePlaceId === "out_of_scope" ? (
+                <SimpleListPlace
+                  title="Out of scope"
+                  items={decision.plan?.out_of_scope ?? []}
+                  part={{ kind: "out_of_scope" }}
+                  notes={notesForPart(decision.notes ?? [], (p) => p.kind === "out_of_scope")}
+                  canComment={canComment}
+                  savingNote={mutations.addNote.isPending}
+                  onSubmitNote={handleSubmitNote}
+                  onDeleteNote={handleDeleteNote}
+                />
+              ) : activePlaceId === "risks" ? (
+                <SimpleListPlace
+                  title="Risks"
+                  items={decision.plan?.risks ?? []}
+                  part={{ kind: "risks" }}
+                  notes={notesForPart(decision.notes ?? [], (p) => p.kind === "risks")}
+                  canComment={canComment}
+                  savingNote={mutations.addNote.isPending}
+                  onSubmitNote={handleSubmitNote}
+                  onDeleteNote={handleDeleteNote}
+                />
+              ) : activePlaceId === "findings" ? (
+                <FindingsPlace
+                  decision={decision}
+                  canComment={canComment}
+                  savingNote={mutations.addNote.isPending}
+                  onSubmitNote={handleSubmitNote}
+                  onDeleteNote={handleDeleteNote}
+                />
+              ) : activePlaceId === "questions" ? (
+                <QuestionsPlace
+                  decision={decision}
+                  answers={draft.state.questionAnswers}
+                  canEdit={canApprove && decision.open}
+                  onChangeAnswer={draft.setQuestionAnswer}
+                />
+              ) : activePlaceId === "notes" ? (
+                <NotesPlace
+                  notes={decision.notes ?? []}
+                  canDelete={canComment}
+                  onJump={(note) => {
+                    if (isProofPart(note.part)) {
+                      setShowProof(true);
+                    }
+                    selectPlace(placeIdForPart(note.part), note.passage, partKey(note.part));
+                  }}
+                  onDelete={handleDeleteNote}
+                />
+              ) : null}
+            </div>
+          </main>
+        )}
+      </div>
+
+      {/* Pinned bottom 2-step Decision Bar (always visible above the fold at 1440x900 & 728px) */}
+      <DecisionBar
+        decision={decision}
+        runRevision={run?.revision}
+        noteCount={decision.notes?.length ?? 0}
+        places={places}
+        openedPlaces={draft.state.openedPlaces}
+        missingQuestions={missingReq}
+        answerText={draft.state.answerText}
+        canResolve={canApprove}
+        resolving={mutations.resolveDecision.isPending}
+        resolveError={mutations.resolveDecision.error}
+        onAnswerTextChange={draft.setAnswerText}
+        onJumpToQuestions={() => selectPlace("questions")}
+        onJumpToPlace={(id) => selectPlace(id)}
+        onResolve={(option, text) => {
+          const answersPayload =
+            questions.length > 0
+              ? buildSubmitAnswers(questions, draft.state.questionAnswers)
+              : undefined;
+          mutations.resolveDecision.mutate(
+            {
+              run_id: runId,
+              decision_id: decisionId,
+              option,
+              text,
+              ...(answersPayload ? { answers: answersPayload } : {}),
+            },
+            {
+              onSuccess: () => {
+                draft.clear();
+              },
+            },
+          );
+        }}
+        containerRef={decisionBarRef}
+      />
+
+      {/* Layer 3 On-Demand Proof File Drawer */}
+      <EvidenceDrawer
+        open={Boolean(drawerProof)}
+        onOpenChange={(open) => {
+          if (!open) setDrawerProof(null);
+        }}
+        title={drawerProof?.path ?? "Proof file"}
+        {...(drawerProof ? { subtitle: `Task ${drawerProof.taskId}` } : {})}
+        wide
+      >
+        {drawerProof ? (
+          <CodeDiffViewer
+            key={`drawer:${drawerProof.taskId}:${drawerProof.path}`}
+            path={drawerProof.path}
+            lines={splitNumberedLines(drawerProof.content)}
+            part={{ kind: "proof_file", task: drawerProof.taskId, path: drawerProof.path }}
+            notes={notesForPart(
+              decision.notes ?? [],
+              (p) =>
+                p.kind === "proof_file" &&
+                p.task === drawerProof.taskId &&
+                p.path === drawerProof.path,
+            )}
+            foldProofHelpers
+            selectedRange={selectedBlockKey === `drawer:${drawerProof.path}` ? selectedRange : null}
+            draftText={
+              draft.state.noteDrafts[
+                partKey({ kind: "proof_file", task: drawerProof.taskId, path: drawerProof.path })
+              ] ?? ""
+            }
+            canComment={canComment}
+            savingNote={mutations.addNote.isPending}
+            onSelectRange={(range) => {
+              setSelectedBlockKey(range ? `drawer:${drawerProof.path}` : null);
+              setSelectedRange(range);
+            }}
+            onDraftChange={(text) =>
+              draft.setNoteDraft(
+                partKey({ kind: "proof_file", task: drawerProof.taskId, path: drawerProof.path }),
+                text,
+              )
+            }
+            onSubmitNote={handleSubmitNote}
+            onDeleteNote={handleDeleteNote}
+          />
+        ) : null}
+      </EvidenceDrawer>
+    </div>
+  );
+}
