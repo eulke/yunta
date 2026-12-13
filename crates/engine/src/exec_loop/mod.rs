@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use yunta_domain::event::{Actor, Event, EventBody};
-use yunta_domain::id::{DecisionId, Digest, FindingId, RunId, Seq};
+use yunta_domain::id::{DecisionId, Digest, FindingId, RunId};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::VoiceMessage;
 use yunta_providers::declaration::ProviderKind;
@@ -323,30 +323,21 @@ impl EngineRuntimeHandle {
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string()))
     }
 
-    /// Appends `body` as the next sequential event on `run_id`.
+    /// Appends `body` atomically as the next sequential event on `run_id`.
     pub fn append_next_event(
         &self,
         run_id: &RunId,
         actor: Actor,
         body: EventBody,
     ) -> Result<(), ProtocolError> {
-        let existing = self
+        let at = (self.clock)();
+        let appended = self
             .store
-            .events_for_run(run_id)
+            .append_next_batch(run_id, at, vec![(actor, body)])
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string()))?;
-        let next_n = existing.last().map_or(1, |e| e.seq.get() + 1);
-        let seq = Seq::new(next_n)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("seq"), e.to_string()))?;
-        let ev = Event {
-            run: run_id.clone(),
-            seq,
-            at: (self.clock)(),
-            actor,
-            body,
-        };
-        self.store
-            .append(&ev)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string()))?;
+        if appended.is_none() {
+            return Err(ProtocolError::not_found("run", run_id.as_str()));
+        }
         let sink = self.run_event_sink.lock().ok().and_then(|g| g.clone());
         if let Some(f) = sink {
             f(run_id);

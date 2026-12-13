@@ -6123,23 +6123,14 @@ impl Engine {
         actor: Actor,
         body: EventBody,
     ) -> Result<Event, ProtocolError> {
-        let ev = {
-            let store = &*self.store;
-            let Some(last_seq) = store.last_seq_for_run(run_id).map_err(store_err)? else {
-                return Err(ProtocolError::not_found("run", run_id.as_str()));
-            };
-            let ev = Event {
-                run: run_id.clone(),
-                seq: last_seq.next(),
-                at: (self.clock)(),
-                actor,
-                body,
-            };
-            store.append(&ev).map_err(store_err)?;
-            ev
-        };
-        self.emit_run_event(run_id);
-        Ok(ev)
+        let mut appended = self.append_next_events(run_id, vec![(actor, body)])?;
+        appended.pop().ok_or_else(|| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("store"),
+                "atomic event append returned no event",
+            )
+        })
     }
 
     fn next_run_id(&self) -> RunId {
