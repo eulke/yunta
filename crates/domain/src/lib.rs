@@ -32,6 +32,7 @@
 //! - `scheduler`: Pure deterministic `next` scheduler and in-memory `run_pure_driver`.
 
 pub mod check;
+#[cfg(feature = "full")]
 pub mod cluster;
 pub mod config;
 pub mod document;
@@ -39,6 +40,7 @@ pub mod edit;
 pub mod environment;
 pub mod event;
 pub mod expr;
+#[cfg(feature = "full")]
 pub mod flakiness;
 pub mod fold;
 pub mod id;
@@ -52,6 +54,7 @@ pub mod naming;
 pub mod policy;
 pub mod rag;
 pub mod scheduler;
+#[cfg(feature = "full")]
 pub mod shell;
 pub mod workflow;
 pub mod yaml;

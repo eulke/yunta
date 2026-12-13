@@ -10,6 +10,7 @@
 //! - `socket`: Optional Unix domain socket JSON-RPC 2.0 client (enabled by the `socket` feature).
 //! - `http`: Optional cross-platform HTTP/HTTPS (TLS 1.3) JSON-RPC 2.0 client with bearer auth (enabled by the `https` feature).
 //! - `oidc`: Optional cross-platform OIDC PKCE and Device Authorization Grant client flow (enabled by `https`).
+//! - `ws`: Optional authenticated remote WebSocket (`wss://` / `ws://`) push subscription client with TLS 1.3, mTLS, jittered reconnect, and revision-gap resync (enabled by `https`).
 
 #[cfg(feature = "https")]
 pub mod bridge;
@@ -24,6 +25,8 @@ pub mod http;
 pub mod oidc;
 #[cfg(feature = "socket")]
 pub mod socket;
+#[cfg(feature = "https")]
+pub mod ws;
 
 /// Default auto-idle timeout passed when CLI, TUI, MCP, or Desktop auto-starts a local daemon (`15m`).
 pub const DEFAULT_AUTO_SPAWN_IDLE_EXIT: &str = "15m";

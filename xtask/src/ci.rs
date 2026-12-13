@@ -121,6 +121,18 @@ pub(crate) const JOBS: &[Job] = &[
                 portable: true,
             },
             Step::Shell {
+                name: "committed TypeScript SDK matches methods.json",
+                run: "cargo xtask sdk --check",
+                env: &[],
+                portable: true,
+            },
+            Step::Shell {
+                name: "committed Surco web tokens match surco-tokens",
+                run: "cargo xtask tokens --check",
+                env: &[],
+                portable: true,
+            },
+            Step::Shell {
                 name: "smell counts have not risen",
                 run: "cargo xtask smells --check",
                 env: &[],
@@ -146,13 +158,13 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "check each crate in isolation",
-                run: "for crate in yunta-domain yunta-contract yunta-store yunta-sandbox yunta-providers yunta-workspace yunta-exec yunta-forge yunta-protocol yunta-engine yunta-server yunta-worker yunta-client yunta-render yunta-ui yunta-tui yunta-mcp yunta-bridge-github yunta-bridge-jira yunta-bridge-slack yunta-testkit yunta xtask; do echo \"::group::cargo check -p $crate\"; cargo check -p \"$crate\" --locked; echo \"::endgroup::\"; done",
+                run: "for crate in yunta-domain yunta-domain-wasm yunta-contract yunta-store yunta-sandbox yunta-providers yunta-workspace yunta-exec yunta-forge yunta-protocol yunta-engine yunta-server yunta-worker yunta-client yunta-render yunta-ui yunta-tui yunta-mcp yunta-bridge-github yunta-bridge-jira yunta-bridge-slack yunta-testkit yunta xtask; do echo \"::group::cargo check -p $crate\"; cargo check -p \"$crate\" --locked; echo \"::endgroup::\"; done",
                 env: &[],
                 portable: true,
             },
             Step::Shell {
                 name: "browser-capable crates compile for wasm32",
-                run: "for crate in yunta-domain yunta-protocol yunta-client yunta-render yunta-ui yunta-web; do cargo check -p \"$crate\" --target wasm32-unknown-unknown --locked; done",
+                run: "for crate in yunta-domain yunta-domain-wasm yunta-protocol yunta-client yunta-render yunta-ui yunta-web; do cargo check -p \"$crate\" --target wasm32-unknown-unknown --locked; done",
                 env: &[],
                 portable: true,
             },
@@ -216,7 +228,7 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::CiContainer {
                 name: "run real PostgreSQL 16 and S3 multi-pod failover, LISTEN/NOTIFY, pg_dump, and worker contract tests",
-                run: "bash -euo pipefail -c '\ncleanup() {\n  docker rm -f yunta-ci-pg yunta-ci-s3 >/dev/null 2>&1 || true\n}\ntrap cleanup EXIT\ncleanup\ndocker run -d --name yunta-ci-pg -e POSTGRES_USER=yunta -e POSTGRES_PASSWORD=yuntapass -e POSTGRES_DB=yunta -p 127.0.0.1:15432:5432 postgres:16-alpine >/dev/null\ndocker run -d --name yunta-ci-s3 -e RUSTFS_ACCESS_KEY=minioadmin -e RUSTFS_SECRET_KEY=minioadmin -e RUSTFS_ADDRESS=:9000 -p 127.0.0.1:19000:9000 rustfs/rustfs:latest /data >/dev/null\nfor i in $(seq 1 60); do\n  if docker exec yunta-ci-pg pg_isready -U yunta -d yunta >/dev/null 2>&1; then break; fi\n  sleep 0.5\ndone\nfor i in $(seq 1 60); do\n  if curl -s -o /dev/null -w \"%{http_code}\" http://127.0.0.1:19000/ | grep -qE \"^[2345]\"; then break; fi\n  sleep 0.5\ndone\nexport YUNTA_REQUIRE_FACTORY_SERVICES=1\nexport YUNTA_TEST_POSTGRES_URL=\"postgres://yunta:yuntapass@127.0.0.1:15432/yunta\"\nexport YUNTA_TEST_S3_ENDPOINT=\"http://127.0.0.1:19000\"\nexport YUNTA_TEST_S3_BUCKET=\"yunta-test-blobs\"\nexport YUNTA_TEST_S3_ACCESS_KEY=\"minioadmin\"\nexport YUNTA_TEST_S3_SECRET_KEY=\"minioadmin\"\ncargo test -p yunta-store --test postgres_s3_contract --locked\ncargo test -p yunta-server --test factory_services_contract --locked\ncargo test -p yunta-server --test factory_platform_contract postgres_event_append_p95_under_15ms --locked\n'",
+                run: "bash -euo pipefail -c '\ncleanup() {\n  docker rm -f yunta-ci-pg yunta-ci-s3 >/dev/null 2>&1 || true\n}\ntrap cleanup EXIT\ncleanup\ndocker run -d --name yunta-ci-pg --tmpfs /var/lib/postgresql/data:rw,size=256m -e POSTGRES_USER=yunta -e POSTGRES_PASSWORD=yuntapass -e POSTGRES_DB=yunta -p 127.0.0.1:15432:5432 postgres:16-alpine >/dev/null\ndocker run -d --name yunta-ci-s3 -e RUSTFS_ACCESS_KEY=minioadmin -e RUSTFS_SECRET_KEY=minioadmin -e RUSTFS_ADDRESS=:9000 -p 127.0.0.1:19000:9000 rustfs/rustfs:latest /data >/dev/null\nfor i in $(seq 1 60); do\n  if docker exec yunta-ci-pg pg_isready -U yunta -d yunta >/dev/null 2>&1; then break; fi\n  sleep 0.5\ndone\nfor i in $(seq 1 60); do\n  if curl -s -o /dev/null -w \"%{http_code}\" http://127.0.0.1:19000/ | grep -qE \"^[2345]\"; then break; fi\n  sleep 0.5\ndone\nexport YUNTA_REQUIRE_FACTORY_SERVICES=1\nexport YUNTA_TEST_POSTGRES_URL=\"postgres://yunta:yuntapass@127.0.0.1:15432/yunta\"\nexport YUNTA_TEST_S3_ENDPOINT=\"http://127.0.0.1:19000\"\nexport YUNTA_TEST_S3_BUCKET=\"yunta-test-blobs\"\nexport YUNTA_TEST_S3_ACCESS_KEY=\"minioadmin\"\nexport YUNTA_TEST_S3_SECRET_KEY=\"minioadmin\"\ncargo test -p yunta-store --test postgres_s3_contract --locked\ncargo test -p yunta-server --test factory_services_contract --locked\ncargo test -p yunta-server --test factory_platform_contract postgres_event_append_p95_under_15ms --locked\n'",
             },
         ],
     },
@@ -246,6 +258,11 @@ pub(crate) const JOBS: &[Job] = &[
         timeout_minutes: 15,
         extra_targets: "wasm32-unknown-unknown",
         steps: &[
+            Step::Action {
+                uses: "actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38",
+                with: &[("node-version", "24")],
+                local_cmd: None,
+            },
             Step::Shell {
                 name: "test yunta-web static pages and fragua drawing parity",
                 run: "cargo test -p yunta-web --locked",
@@ -253,8 +270,20 @@ pub(crate) const JOBS: &[Job] = &[
                 portable: true,
             },
             Step::Shell {
-                name: "build release wasm32 web bundle and verify 2 MiB gzip ceiling",
+                name: "test yunta-domain-wasm bindings",
+                run: "cargo test -p yunta-domain-wasm --locked",
+                env: &[],
+                portable: true,
+            },
+            Step::Shell {
+                name: "build release wasm32 web bundle and domain-wasm verifying gzip ceilings",
                 run: "cargo xtask web",
+                env: &[],
+                portable: true,
+            },
+            Step::Shell {
+                name: "typecheck, lint, test, and build web workspace",
+                run: "cd web && npm ci && npm run typecheck && npm run lint && npm run test && npm run build",
                 env: &[],
                 portable: true,
             },

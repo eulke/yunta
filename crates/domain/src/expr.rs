@@ -18,8 +18,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+#[cfg(all(not(feature = "full"), not(feature = "wasm-slim")))]
+compile_error!("yunta-domain requires either the `full` or `wasm-slim` feature");
+
+#[cfg(feature = "full")]
 use globset::GlobBuilder;
+#[cfg(feature = "full")]
 use regex::Regex;
+#[cfg(all(feature = "full", feature = "wasm-slim"))]
+use regex_lite as _;
 use thiserror::Error;
 
 use crate::document::FindingSeverity;
@@ -999,9 +1006,7 @@ fn type_check_call(name: &str, args: &[Expr], env: &dyn TypeEnv) -> Result<ExprT
                 ));
             }
             if let Expr::Lit(Literal::Str(pattern)) = g {
-                GlobBuilder::new(pattern)
-                    .literal_separator(true)
-                    .build()
+                validate_glob_literal_sep(pattern)
                     .map_err(|e| ExprError::Type(format!("invalid glob `{pattern}`: {e}")))?;
             }
             Ok(ExprType::Bool)
@@ -1172,7 +1177,7 @@ fn type_check_call(name: &str, args: &[Expr], env: &dyn TypeEnv) -> Result<ExprT
                 ));
             }
             if let Expr::Lit(Literal::Str(pattern)) = re_arg {
-                Regex::new(pattern)
+                validate_regex_pattern(pattern)
                     .map_err(|e| ExprError::Type(format!("invalid regex `{pattern}`: {e}")))?;
             }
             Ok(ExprType::Text)
@@ -1343,14 +1348,18 @@ fn eval_call(
                     "`matches` expects `(paths, text)`".to_string(),
                 ));
             };
-            let matcher = GlobBuilder::new(&pat)
-                .literal_separator(true)
-                .build()
-                .map_err(|e| ExprError::Eval(format!("invalid glob `{pat}`: {e}")))?
-                .compile_matcher();
-            Ok(Some(ExprValue::Bool(
-                paths.iter().any(|p| matcher.is_match(p)),
-            )))
+            let mut matched = false;
+            validate_glob_literal_sep(&pat)
+                .map_err(|e| ExprError::Eval(format!("invalid glob `{pat}`: {e}")))?;
+            for path in &paths {
+                if glob_matches_literal_sep(&pat, path)
+                    .map_err(|e| ExprError::Eval(format!("invalid glob `{pat}`: {e}")))?
+                {
+                    matched = true;
+                    break;
+                }
+            }
+            Ok(Some(ExprValue::Bool(matched)))
         }
         "slug" => {
             /// Default maximum character length for single-argument `slug(s)` calls.
@@ -1439,14 +1448,9 @@ fn eval_call(
             else {
                 return Ok(None);
             };
-            let re = Regex::new(&pat)
-                .map_err(|e| ExprError::Eval(format!("invalid regex `{pat}`: {e}")))?;
             let grp_idx = usize::try_from(grp).unwrap_or(0);
-            let extracted = re
-                .captures(&s)
-                .and_then(|caps| caps.get(grp_idx))
-                .map(|m| m.as_str().to_string())
-                .unwrap_or_default();
+            let extracted = regex_extract_group(&s, &pat, grp_idx)
+                .map_err(|e| ExprError::Eval(format!("invalid regex `{pat}`: {e}")))?;
             Ok(Some(ExprValue::Text(extracted)))
         }
         "contains" => {
@@ -1483,9 +1487,320 @@ pub fn eval_fits(expr: &Expr, env: &dyn ValueEnv) -> Result<FitsOutcome, ExprErr
     }
 }
 
+/// Validates a glob expression under `literal_separator(true)` semantics.
+fn validate_glob_literal_sep(pattern: &str) -> Result<(), String> {
+    #[cfg(feature = "full")]
+    {
+        GlobBuilder::new(pattern)
+            .literal_separator(true)
+            .build()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(all(not(feature = "full"), feature = "wasm-slim"))]
+    {
+        compile_wasm_glob_regex(pattern).map(|_| ())
+    }
+}
+
+/// Evaluates a single glob expression against `path` without allowing `*` to cross `/`.
+pub(crate) fn glob_matches_literal_sep(pattern: &str, path: &str) -> Result<bool, String> {
+    #[cfg(feature = "full")]
+    {
+        let matcher = GlobBuilder::new(pattern)
+            .literal_separator(true)
+            .build()
+            .map_err(|e| e.to_string())?
+            .compile_matcher();
+        Ok(matcher.is_match(path))
+    }
+    #[cfg(all(not(feature = "full"), feature = "wasm-slim"))]
+    {
+        let compiled = compile_wasm_glob_regex(pattern)?;
+        Ok(compiled.is_match(path))
+    }
+}
+
+/// Compiles a glob pattern onto `regex_lite::Regex` with `globset` `literal_separator(true)`
+/// semantics (`*`/`?` never cross `/`, `**/` matches zero or more directories, `{a,b}` balanced
+/// alternation, `[!...]`/`[^...]` and `[a-z]` character classes strictly excluding `/`, and `\`
+/// escapes).
+#[cfg(all(not(feature = "full"), feature = "wasm-slim"))]
+fn compile_wasm_glob_regex(pattern: &str) -> Result<regex_lite::Regex, String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len().saturating_mul(2) + 4);
+    out.push('^');
+    let mut i = 0;
+    let mut brace_depth: usize = 0;
+    while let Some(&ch) = chars.get(i) {
+        match ch {
+            '\\' => {
+                i += 1;
+                let Some(&escaped) = chars.get(i) else {
+                    return Err("unclosed escape sequence in glob".to_string());
+                };
+                push_regex_escaped(&mut out, escaped);
+                i += 1;
+            }
+            '*' => {
+                if chars.get(i + 1) == Some(&'*') {
+                    while chars.get(i) == Some(&'*') {
+                        i += 1;
+                    }
+                    if chars.get(i) == Some(&'/') {
+                        out.push_str("(?:[^/]+/)*");
+                        i += 1;
+                    } else {
+                        out.push_str(".*");
+                    }
+                } else {
+                    out.push_str("[^/]*");
+                    i += 1;
+                }
+            }
+            '?' => {
+                out.push_str("[^/]");
+                i += 1;
+            }
+            '{' => {
+                brace_depth += 1;
+                out.push_str("(?:");
+                i += 1;
+            }
+            ',' if brace_depth > 0 => {
+                out.push('|');
+                i += 1;
+            }
+            '}' => {
+                if brace_depth == 0 {
+                    return Err("unmatched closing `}` in glob".to_string());
+                }
+                brace_depth -= 1;
+                out.push(')');
+                i += 1;
+            }
+            '[' => {
+                i += 1;
+                let negated = matches!(chars.get(i), Some('!' | '^'));
+                if negated {
+                    i += 1;
+                }
+                let mut items: Vec<(char, char)> = Vec::new();
+                let mut closed = false;
+                let mut first = true;
+                while let Some(&cur) = chars.get(i) {
+                    if cur == ']' && !first {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    first = false;
+                    let start = if cur == '\\' {
+                        i += 1;
+                        let Some(&c) = chars.get(i) else {
+                            return Err("unclosed character class escape in glob".to_string());
+                        };
+                        i += 1;
+                        c
+                    } else {
+                        i += 1;
+                        cur
+                    };
+                    if chars.get(i) == Some(&'-') && chars.get(i + 1).is_some_and(|&c| c != ']') {
+                        i += 1;
+                        let Some(&end_raw) = chars.get(i) else {
+                            return Err("unclosed character range in glob".to_string());
+                        };
+                        let end = if end_raw == '\\' {
+                            i += 1;
+                            let Some(&c) = chars.get(i) else {
+                                return Err("unclosed character class escape in glob".to_string());
+                            };
+                            i += 1;
+                            c
+                        } else {
+                            i += 1;
+                            end_raw
+                        };
+                        if end < start {
+                            return Err("invalid character range in glob".to_string());
+                        }
+                        items.push((start, end));
+                    } else {
+                        items.push((start, start));
+                    }
+                }
+                if !closed {
+                    return Err("unclosed character class `[` in glob".to_string());
+                }
+                if negated {
+                    out.push_str("[^/");
+                    for (start, end) in items {
+                        push_char_class_range(&mut out, start, end);
+                    }
+                    out.push(']');
+                } else {
+                    let mut filtered: Vec<(char, char)> = Vec::new();
+                    for (start, end) in items {
+                        if start == '/' && end == '/' {
+                            continue;
+                        }
+                        if start <= '/' && '/' <= end {
+                            if start < '/' {
+                                filtered.push((start, '.'));
+                            }
+                            if '/' < end {
+                                filtered.push(('0', end));
+                            }
+                        } else {
+                            filtered.push((start, end));
+                        }
+                    }
+                    if filtered.is_empty() {
+                        out.push_str("[^\\s\\S]");
+                    } else {
+                        out.push('[');
+                        for (start, end) in filtered {
+                            push_char_class_range(&mut out, start, end);
+                        }
+                        out.push(']');
+                    }
+                }
+            }
+            other => {
+                push_regex_escaped(&mut out, other);
+                i += 1;
+            }
+        }
+    }
+    if brace_depth != 0 {
+        return Err("unclosed `{` alternation in glob".to_string());
+    }
+    out.push('$');
+    regex_lite::Regex::new(&out).map_err(|e| e.to_string())
+}
+
+#[cfg(all(not(feature = "full"), feature = "wasm-slim"))]
+fn push_regex_escaped(out: &mut String, ch: char) {
+    if matches!(
+        ch,
+        '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+    ) {
+        out.push('\\');
+    }
+    out.push(ch);
+}
+
+#[cfg(all(not(feature = "full"), feature = "wasm-slim"))]
+fn push_char_class_range(out: &mut String, start: char, end: char) {
+    let push_cc = |buf: &mut String, c: char| {
+        if matches!(c, '\\' | '-' | '[' | ']' | '^') {
+            buf.push('\\');
+        }
+        buf.push(c);
+    };
+    push_cc(out, start);
+    if end != start {
+        out.push('-');
+        push_cc(out, end);
+    }
+}
+
+/// Validates a regex pattern for `regex_extract`.
+fn validate_regex_pattern(pattern: &str) -> Result<(), String> {
+    #[cfg(feature = "full")]
+    {
+        Regex::new(pattern).map(|_| ()).map_err(|e| e.to_string())
+    }
+    #[cfg(all(not(feature = "full"), feature = "wasm-slim"))]
+    {
+        regex_lite::Regex::new(pattern)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Evaluates `regex_extract` returning the requested capture group (or empty string).
+fn regex_extract_group(input: &str, pattern: &str, group_idx: usize) -> Result<String, String> {
+    #[cfg(feature = "full")]
+    {
+        let re = Regex::new(pattern).map_err(|e| e.to_string())?;
+        Ok(re
+            .captures(input)
+            .and_then(|caps| caps.get(group_idx))
+            .map(|m| m.as_str().to_string())
+            .unwrap_or_default())
+    }
+    #[cfg(all(not(feature = "full"), feature = "wasm-slim"))]
+    {
+        let re = regex_lite::Regex::new(pattern).map_err(|e| e.to_string())?;
+        Ok(re
+            .captures(input)
+            .and_then(|caps| caps.get(group_idx))
+            .map(|m| m.as_str().to_string())
+            .unwrap_or_default())
+    }
+}
+
 /// Converts arbitrary text into lowercase ASCII kebab-case safe for git refs and paths.
 pub fn slugify(input: &str, max_len: usize) -> String {
+    #[cfg(feature = "full")]
     let mut out = slug::slugify(input);
+    #[cfg(all(not(feature = "full"), feature = "wasm-slim"))]
+    let mut out = {
+        let mut s = String::with_capacity(input.len());
+        let mut prev_dash = true;
+        for ch in input.chars() {
+            let folded: &str = match ch {
+                'a'..='z' | '0'..='9' => {
+                    s.push(ch);
+                    prev_dash = false;
+                    continue;
+                }
+                'A'..='Z' => {
+                    s.push(ch.to_ascii_lowercase());
+                    prev_dash = false;
+                    continue;
+                }
+                'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ā' | 'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å'
+                | 'Ā' => "a",
+                'æ' | 'Æ' => "ae",
+                'ç' | 'ć' | 'č' | 'Ç' | 'Ć' | 'Č' => "c",
+                'ď' | 'đ' | 'Ď' | 'Đ' => "d",
+                'é' | 'è' | 'ê' | 'ë' | 'ē' | 'ě' | 'É' | 'È' | 'Ê' | 'Ë' | 'Ē' | 'Ě' => {
+                    "e"
+                }
+                'í' | 'ì' | 'î' | 'ï' | 'ī' | 'Í' | 'Ì' | 'Î' | 'Ï' | 'Ī' => "i",
+                'ł' | 'Ł' => "l",
+                'ñ' | 'ń' | 'ň' | 'Ñ' | 'Ń' | 'Ň' => "n",
+                'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'ō' | 'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' | 'Ø'
+                | 'Ō' => "o",
+                'œ' | 'Œ' => "oe",
+                'ř' | 'Ř' => "r",
+                'ś' | 'š' | 'Ś' | 'Š' => "s",
+                'ß' => "ss",
+                'ť' | 'Ť' => "t",
+                'ú' | 'ù' | 'û' | 'ü' | 'ū' | 'ů' | 'Ú' | 'Ù' | 'Û' | 'Ü' | 'Ū' | 'Ů' => {
+                    "u"
+                }
+                'ý' | 'ÿ' | 'Ý' | 'Ÿ' => "y",
+                'ź' | 'ż' | 'ž' | 'Ź' | 'Ż' | 'Ž' => "z",
+                _ => {
+                    if !prev_dash {
+                        s.push('-');
+                        prev_dash = true;
+                    }
+                    continue;
+                }
+            };
+            s.push_str(folded);
+            prev_dash = false;
+        }
+        while s.ends_with('-') {
+            s.pop();
+        }
+        s
+    };
     if max_len > 0 && out.len() > max_len {
         out.truncate(max_len);
         while out.ends_with('-') {
@@ -1582,6 +1897,23 @@ mod tests {
         assert_eq!(eval_expr(&m, &env).unwrap(), Some(ExprValue::Bool(true)));
 
         assert_eq!(slugify("Fix Bug #42: Parse!", 10), "fix-bug-42");
+        assert_eq!(slugify("Café & Über", 32), "cafe-uber");
+
+        // Glob parity across `{a,b}`, zero-directory `/**/`, negation, literal `/` exclusion,
+        // and escapes (`full` globset and `wasm-slim` regex-lite).
+        assert!(glob_matches_literal_sep("src/*.{rs,toml}", "src/lib.rs").unwrap());
+        assert!(!glob_matches_literal_sep("src/*.{rs,toml}", "src/a/lib.rs").unwrap());
+        assert!(validate_glob_literal_sep("src/{unclosed").is_err());
+        assert!(glob_matches_literal_sep("a/**/b", "a/b").unwrap());
+        assert!(glob_matches_literal_sep("a/**/b", "a/x/y/b").unwrap());
+        assert!(glob_matches_literal_sep("[^a]", "b").unwrap());
+        assert!(!glob_matches_literal_sep("[^a]", "a").unwrap());
+        assert!(!glob_matches_literal_sep("[^a]", "/").unwrap());
+        assert!(glob_matches_literal_sep("[.-0]", ".").unwrap());
+        assert!(glob_matches_literal_sep("[.-0]", "0").unwrap());
+        assert!(!glob_matches_literal_sep("[.-0]", "/").unwrap());
+        assert!(glob_matches_literal_sep(r"a\*b", "a*b").unwrap());
+        assert!(!glob_matches_literal_sep(r"a\*b", "axb").unwrap());
     }
 
     #[test]

@@ -579,8 +579,10 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         "outbound GitHub comment must carry anti-loop marker: {first_comment}"
     );
     assert!(
-        first_comment.contains(&format!("http://{remote_endpoint}/runs/{run_id_str}?t=")),
-        "outbound GitHub comment must include single-use gate_link URL: {first_comment}"
+        first_comment.contains(&format!(
+            "http://{remote_endpoint}/runs/{run_id_str}/decisions/"
+        )) && first_comment.contains("?t="),
+        "outbound GitHub comment must include single-use decision gate_link URL: {first_comment}"
     );
 
     // Redeem the single-use gate_link URL against remote HTTP server: first succeeds 303, second 401.
@@ -592,6 +594,15 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
     let gate_first = http.get(gate_url).send().await.unwrap();
     assert_eq!(gate_first.status().as_u16(), 303);
     assert!(gate_first.headers().contains_key("set-cookie"));
+    let redirect_loc = gate_first
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        redirect_loc.starts_with(&format!("/runs/{run_id_str}/decisions/")),
+        "GateLink 303 must redirect directly to the decision route: {redirect_loc}"
+    );
     let gate_second = http.get(gate_url).send().await.unwrap();
     assert_eq!(gate_second.status().as_u16(), 401);
 

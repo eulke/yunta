@@ -18,7 +18,7 @@ use tokio::sync::broadcast;
 use yunta_domain::check::CheckProfile;
 use yunta_domain::cluster::{LeaderRole, WorkerControlSignal};
 use yunta_domain::event::{Actor, ActorKind, EventBody, RunStatus, Surface};
-use yunta_domain::id::{DecisionId, RunId, RunRef};
+use yunta_domain::id::{RunId, RunRef};
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
@@ -79,7 +79,14 @@ const MAX_DIAGNOSE_LOG_LINES: usize = 200;
 /// Poll interval in milliseconds for closing the on-demand loopback web listener once idle.
 const LOCAL_WEB_REAPER_POLL_MS: u64 = 250;
 
-type PublishedRunState = BTreeMap<RunId, (u64, Vec<DecisionId>)>;
+#[derive(Debug, Clone)]
+struct PublishedRunEntry {
+    run_rev: u64,
+    decisions_rev: Option<u64>,
+    open_decisions: Vec<yunta_protocol::views::DecisionSummaryView>,
+}
+
+type PublishedRunState = BTreeMap<RunId, PublishedRunEntry>;
 
 struct LocalWebSlot {
     addr: SocketAddr,
@@ -240,11 +247,14 @@ impl Dispatcher {
         engine.set_run_event_sink(Arc::new(move |run_id| {
             outbox_cb.notify_deliveries();
             if run_events_tx.receiver_count() == 0 {
+                if let Ok(mut tracker) = run_rev_tracker.lock() {
+                    tracker.remove(run_id);
+                }
                 return;
             }
             if let Some(eng) = engine_weak.upgrade() {
                 if let Ok(run) = eng.get_run(run_id) {
-                    broadcast_run_change(&run_events_tx, &run_rev_tracker, &run);
+                    broadcast_run_change(&run_events_tx, &run_rev_tracker, &run, false);
                 }
             }
         }));
@@ -1336,7 +1346,7 @@ impl Dispatcher {
                 let run = eng.stop_run(&p.run_id, effective_actor).await?;
                 self.broadcast_worker_control(&p.run_id, WorkerControlSignal::Interrupt);
                 self.outbox.notify_deliveries();
-                self.publish_run_change(&run);
+                self.publish_decisions_change(&run);
                 to_val(run)
             }
             "run.resume" => {
@@ -1382,7 +1392,7 @@ impl Dispatcher {
                 let run = eng.close_run(&p.run_id, effective_actor).await?;
                 self.broadcast_worker_control(&p.run_id, WorkerControlSignal::Interrupt);
                 self.outbox.notify_deliveries();
-                self.publish_run_change(&run);
+                self.publish_decisions_change(&run);
                 to_val(run)
             }
             "run.delete" => {
@@ -1484,7 +1494,7 @@ impl Dispatcher {
                 let eng = self.engine_for_run(&p.run_id);
                 let dec = eng.note_decision(&p, effective_actor)?;
                 if let Ok(run) = eng.get_run(&p.run_id) {
-                    self.publish_run_change(&run);
+                    self.publish_decisions_change(&run);
                 }
                 to_val(dec)
             }
@@ -1501,7 +1511,7 @@ impl Dispatcher {
                     self.maybe_publish_verified_check(&run);
                 }
                 self.outbox.notify_deliveries();
-                self.publish_run_change(&run);
+                self.publish_decisions_change(&run);
                 to_val(run)
             }
             "session.steer" => {
@@ -2373,7 +2383,9 @@ impl Dispatcher {
             }
             "initiative.define" => {
                 let p: InitiativeDefineParams = parse_params(params)?;
-                to_val(self.engine.initiative_define(&p.spec)?)
+                let view = self.engine.initiative_define(&p.spec)?;
+                self.publish_initiative_change(&view.id, view.state);
+                to_val(view)
             }
             "initiative.check" => {
                 let p: InitiativeDefineParams = parse_params(params)?;
@@ -2382,6 +2394,7 @@ impl Dispatcher {
             "initiative.start" => {
                 let p: InitiativeIdParams = parse_params(params)?;
                 let view = self.start_initiative_authorized(&p.id, auth, actor).await?;
+                self.publish_initiative_change(&view.id, view.state);
                 to_val(view)
             }
             "initiative.get" => {
@@ -2391,15 +2404,21 @@ impl Dispatcher {
             "initiative.list" => to_val(self.engine.initiative_list()?),
             "initiative.pause" => {
                 let p: InitiativeIdParams = parse_params(params)?;
-                to_val(self.engine.initiative_pause(&p.id)?)
+                let view = self.engine.initiative_pause(&p.id)?;
+                self.publish_initiative_change(&view.id, view.state);
+                to_val(view)
             }
             "initiative.resume" => {
                 let p: InitiativeIdParams = parse_params(params)?;
-                to_val(self.engine.initiative_resume(&p.id)?)
+                let view = self.engine.initiative_resume(&p.id)?;
+                self.publish_initiative_change(&view.id, view.state);
+                to_val(view)
             }
             "initiative.abort" => {
                 let p: InitiativeIdParams = parse_params(params)?;
-                to_val(self.engine.initiative_abort(&p.id)?)
+                let view = self.engine.initiative_abort(&p.id)?;
+                self.publish_initiative_change(&view.initiative.id, view.initiative.state);
+                to_val(view)
             }
             "deployment.status" => {
                 let p: DeploymentStatusParams = parse_params(params)?;
@@ -3265,14 +3284,31 @@ impl Dispatcher {
         if let Ok(status) = self.engine.merge_queue_status(&MergeQueueStatusParams {
             project_id: project_id.map(str::to_string),
         }) {
-            let params = serde_json::to_value(&status).unwrap_or_default();
+            let notif = yunta_protocol::views::SubscriptionEvent::MergeQueueChanged {
+                topic: "merge_queue".to_string(),
+                status,
+            }
+            .into_notification();
             // best-effort: broadcast merge queue state to any active subscribers.
-            let _ = self.events_tx.send(RpcNotification {
-                jsonrpc: "2.0".to_string(),
-                method: "merge_queue".to_string(),
-                params,
-            });
+            let _ = self.events_tx.send(notif);
         }
+    }
+
+    /// Broadcasts a live `"initiatives"` subscription notification when an initiative
+    /// transitions state or advances across stages.
+    pub fn publish_initiative_change(
+        &self,
+        initiative_id: &str,
+        state: yunta_domain::initiative::InitiativeState,
+    ) {
+        let notif = yunta_protocol::views::SubscriptionEvent::InitiativesChanged {
+            topic: "initiatives".to_string(),
+            initiative_id: initiative_id.to_string(),
+            state,
+        }
+        .into_notification();
+        // best-effort: broadcast initiative state transition to any active subscribers.
+        let _ = self.events_tx.send(notif);
     }
 
     /// Runs one leader-gated PR-only merge queue reconciliation tick and notifies subscribers.
@@ -3423,15 +3459,16 @@ impl Dispatcher {
                         Some(run_state.head_commit.clone()),
                         None,
                     ) {
-                        // best-effort: launch any downstream stages enabled after NoChanges propagation.
-                        let _ = self
+                        let next_view = self
                             .spawn_running_initiative_stage_runs(
                                 &spec,
-                                updated_view,
+                                updated_view.clone(),
                                 Actor::engine(),
                                 is_remote,
                             )
-                            .await;
+                            .await
+                            .unwrap_or(updated_view);
+                        self.publish_initiative_change(&next_view.id, next_view.state);
                         advanced += 1;
                     }
                     continue;
@@ -3490,27 +3527,29 @@ impl Dispatcher {
                         head_sha,
                         tracked_merge,
                     ) {
-                        // best-effort: launch downstream stages newly unblocked by stage completion.
-                        let _ = self
+                        let next_view = self
                             .spawn_running_initiative_stage_runs(
                                 &spec,
-                                updated_view,
+                                updated_view.clone(),
                                 Actor::engine(),
                                 is_remote,
                             )
-                            .await;
+                            .await
+                            .unwrap_or(updated_view);
+                        self.publish_initiative_change(&next_view.id, next_view.state);
                         advanced += 1;
                     }
                 } else if run_state.status == RunStatus::Closed {
-                    // best-effort: mark stage failed when its child run closed before producing output.
-                    let _ = self.engine.initiative_complete_stage(
+                    if let Ok((updated_view, _)) = self.engine.initiative_complete_stage(
                         &spec.id,
                         &stage_rt.id,
                         yunta_domain::initiative::InitiativeStageStatus::Failed,
                         None,
                         head_sha,
                         None,
-                    );
+                    ) {
+                        self.publish_initiative_change(&updated_view.id, updated_view.state);
+                    }
                     advanced += 1;
                 }
             }
@@ -3650,7 +3689,11 @@ impl Dispatcher {
     }
 
     pub(crate) fn publish_run_change(&self, run: &yunta_protocol::views::RunView) {
-        broadcast_run_change(&self.events_tx, &self.last_published_rev, run);
+        broadcast_run_change(&self.events_tx, &self.last_published_rev, run, false);
+    }
+
+    pub(crate) fn publish_decisions_change(&self, run: &yunta_protocol::views::RunView) {
+        broadcast_run_change(&self.events_tx, &self.last_published_rev, run, true);
     }
 }
 
@@ -3672,63 +3715,81 @@ fn publish_voice_frame(
     events_tx: &broadcast::Sender<RpcNotification>,
     msg: VoiceMessage,
 ) {
-    let topic = format!("run:{}/voice", msg.run_id);
-    let params = serde_json::to_value(&msg).unwrap_or_default();
+    let run_id = msg.run_id.clone();
+    let topic = format!("run:{run_id}/voice");
+    let notif = yunta_protocol::views::SubscriptionEvent::RunVoice {
+        topic,
+        run_id,
+        message: msg.clone(),
+    }
+    .into_notification();
     voice.push(msg);
     // best-effort: broadcast live voice frame to any active subscribers.
-    let _ = events_tx.send(RpcNotification {
-        jsonrpc: "2.0".to_string(),
-        method: topic,
-        params,
-    });
+    let _ = events_tx.send(notif);
 }
 
 fn broadcast_run_change(
     events_tx: &broadcast::Sender<RpcNotification>,
     last_published_rev: &Mutex<PublishedRunState>,
     run: &yunta_protocol::views::RunView,
+    force_decisions: bool,
 ) {
-    let open_ids: Vec<DecisionId> = run
-        .decisions
-        .iter()
-        .filter(|d| d.open)
-        .map(|d| d.id.clone())
-        .collect();
-    let mut decisions_changed = !open_ids.is_empty();
+    let open_decisions: Vec<yunta_protocol::views::DecisionSummaryView> =
+        run.decisions.iter().filter(|d| d.open).cloned().collect();
+    let mut emit_run = true;
+    let mut emit_decisions = !open_decisions.is_empty() || force_decisions;
     if let Ok(mut tracker) = last_published_rev.lock() {
-        if let Some((prev_rev, prev_open)) = tracker.get(&run.id) {
-            if *prev_rev >= run.revision {
-                return;
-            }
-            decisions_changed = !open_ids.is_empty() && *prev_open != open_ids;
+        let prev = tracker.get(&run.id);
+        emit_run = prev.is_none_or(|p| p.run_rev < run.revision);
+        let already_sent_decisions = prev.is_some_and(|p| {
+            p.decisions_rev == Some(run.revision) && p.open_decisions == open_decisions
+        });
+        let decisions_differ = match prev {
+            Some(p) => p.open_decisions != open_decisions,
+            None => !open_decisions.is_empty(),
+        };
+        emit_decisions = !already_sent_decisions && (decisions_differ || force_decisions);
+        if !emit_run && !emit_decisions {
+            return;
         }
-        tracker.insert(run.id.clone(), (run.revision, open_ids));
-    }
-    let change = RunChange {
-        run_id: run.id.clone(),
-        revision: run.revision,
-        snapshot: run.clone(),
-    };
-    let notif = RpcNotification::new(
-        "subscription.event",
-        json!({
-            "topic": format!("run:{}", run.id),
-            "change": change,
-        }),
-    );
-    // best-effort: no subscribers may be attached.
-    let _ = events_tx.send(notif);
-
-    if decisions_changed {
-        let dec_notif = RpcNotification::new(
-            "subscription.event",
-            json!({
-                "topic": "decisions",
-                "run_id": run.id.as_str(),
-                "revision": run.revision,
-                "decisions": &run.decisions,
-            }),
+        let next_run_rev = prev.map_or(run.revision, |p| p.run_rev.max(run.revision));
+        let next_decisions_rev = if emit_decisions {
+            Some(run.revision)
+        } else {
+            prev.and_then(|p| p.decisions_rev)
+        };
+        tracker.insert(
+            run.id.clone(),
+            PublishedRunEntry {
+                run_rev: next_run_rev,
+                decisions_rev: next_decisions_rev,
+                open_decisions: open_decisions.clone(),
+            },
         );
+    }
+    if emit_run {
+        let change = RunChange {
+            run_id: run.id.clone(),
+            revision: run.revision,
+            snapshot: run.clone(),
+        };
+        let notif = yunta_protocol::views::SubscriptionEvent::RunChanged {
+            topic: format!("run:{}", run.id),
+            change: Box::new(change),
+        }
+        .into_notification();
+        // best-effort: no subscribers may be attached.
+        let _ = events_tx.send(notif);
+    }
+
+    if emit_decisions {
+        let dec_notif = yunta_protocol::views::SubscriptionEvent::DecisionsChanged {
+            topic: "decisions".to_string(),
+            run_id: run.id.clone(),
+            revision: run.revision,
+            decisions: open_decisions,
+        }
+        .into_notification();
         // best-effort: no subscribers may be attached.
         let _ = events_tx.send(dec_notif);
     }
@@ -3772,10 +3833,14 @@ pub(crate) fn build_initial_subscription_frames(
     {
         if let Ok(run_id) = RunId::parse(raw_id) {
             for msg in dispatcher.voice().snapshot(&run_id) {
-                frames.push(RpcNotification::new(
-                    sub.topic.clone(),
-                    serde_json::to_value(msg).unwrap_or_default(),
-                ));
+                frames.push(
+                    yunta_protocol::views::SubscriptionEvent::RunVoice {
+                        topic: sub.topic.clone(),
+                        run_id: run_id.clone(),
+                        message: msg,
+                    }
+                    .into_notification(),
+                );
             }
         }
     } else if let Some(raw_id) = sub.topic.strip_prefix("run:") {
@@ -3788,13 +3853,13 @@ pub(crate) fn build_initial_subscription_frames(
                             revision: run.revision,
                             snapshot: run,
                         };
-                        frames.push(RpcNotification::new(
-                            "subscription.event",
-                            json!({
-                                "topic": sub.topic,
-                                "change": change,
-                            }),
-                        ));
+                        frames.push(
+                            yunta_protocol::views::SubscriptionEvent::RunChanged {
+                                topic: sub.topic.clone(),
+                                change: Box::new(change),
+                            }
+                            .into_notification(),
+                        );
                     }
                 }
             }
@@ -3805,27 +3870,21 @@ pub(crate) fn build_initial_subscription_frames(
 
 /// Returns `true` when `notif` matches one of the topics currently tracked in `subscribed`.
 pub(crate) fn notification_matches(subscribed: &HashSet<String>, notif: &RpcNotification) -> bool {
-    if subscribed.is_empty() {
+    if subscribed.is_empty() || notif.method != yunta_protocol::views::SUBSCRIPTION_EVENT_METHOD {
         return false;
     }
-    if notif.method == "subscription.event" {
-        let Some(topic) = notif
-            .params
-            .get("topic")
-            .and_then(serde_json::Value::as_str)
-        else {
-            return false;
-        };
-        if subscribed.contains(topic) {
-            return true;
-        }
-        // `runs` receives state changes for every run topic (`run:<id>`, excluding `/voice`).
-        if topic.starts_with("run:") && !topic.ends_with("/voice") && subscribed.contains("runs") {
-            return true;
-        }
+    let Some(topic) = notif
+        .params
+        .get("topic")
+        .and_then(serde_json::Value::as_str)
+    else {
         return false;
+    };
+    if subscribed.contains(topic) {
+        return true;
     }
-    subscribed.contains(&notif.method)
+    // `runs` receives state changes for every run topic (`run:<id>`, excluding `/voice`).
+    topic.starts_with("run:") && !topic.ends_with("/voice") && subscribed.contains("runs")
 }
 
 fn enforce_token_project_scope(

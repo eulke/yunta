@@ -1,5 +1,16 @@
 {
   "protocol_version": 1,
+  "error_codes": [
+    "invalid",
+    "not_found",
+    "conflict",
+    "refused",
+    "forbidden",
+    "unauthenticated",
+    "incompatible",
+    "unavailable",
+    "internal"
+  ],
   "methods": [
     {
       "method": "initialize",
@@ -11,7 +22,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -148,7 +163,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -202,7 +221,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -256,7 +279,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -315,7 +342,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -357,7 +388,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -416,7 +451,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -475,7 +514,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -534,7 +577,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -649,7 +696,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -824,7 +875,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -909,7 +964,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -1034,7 +1093,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -1222,7 +1285,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1254,7 +1321,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -1377,7 +1448,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -2605,7 +2680,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -3779,7 +3858,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -4982,7 +5065,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -6186,7 +6273,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -7414,7 +7505,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -8618,7 +8713,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -8705,7 +8804,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -8789,7 +8892,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -10003,7 +10110,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -11177,7 +11288,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -15585,7 +15700,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -15843,7 +15962,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -15972,7 +16095,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -16273,7 +16400,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -16421,7 +16552,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -17734,7 +17869,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -19366,7 +19505,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -20598,7 +20741,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -20703,7 +20850,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -20808,7 +20959,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -20888,7 +21043,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -20968,7 +21127,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -21048,7 +21211,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -21229,7 +21396,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -21309,7 +21480,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -21389,7 +21564,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -21449,7 +21628,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -21479,7 +21662,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -21539,7 +21726,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -21557,8 +21748,1159 @@
         "type": "object"
       },
       "result_schema": {
+        "$defs": {
+          "AskPolicy": {
+            "description": "Gate asking dial (`when_needed` < `always`). Only rises across layers.",
+            "enum": [
+              "when_needed",
+              "always"
+            ],
+            "type": "string"
+          },
+          "ByteSize": {
+            "description": "Parsed byte size (`512KiB`, `4MiB`, `2GiB`, or plain integer bytes).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "CommandName": {
+            "description": "Identifier of a configured project command.",
+            "type": "string"
+          },
+          "CommandReportFormat": {
+            "description": "Optional structured test report format written to `$YUNTA_REPORT`.",
+            "enum": [
+              "none",
+              "junit_xml"
+            ],
+            "type": "string"
+          },
+          "CommandSpec": {
+            "additionalProperties": false,
+            "description": "Configured project command specification.",
+            "properties": {
+              "cmd": {
+                "type": "string"
+              },
+              "environment": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/EnvName"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "flake_sensitive": {
+                "default": false,
+                "type": "boolean"
+              },
+              "network": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "repeatable": {
+                "default": false,
+                "type": "boolean"
+              },
+              "report": {
+                "$ref": "#/$defs/CommandReportFormat",
+                "default": "none"
+              },
+              "secrets": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/SecretName"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "cmd"
+            ],
+            "type": "object"
+          },
+          "Config": {
+            "additionalProperties": false,
+            "description": "Resolved frozen configuration attached to a run in `run_created`.",
+            "properties": {
+              "adoption_level": {
+                "default": null,
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "available_skills": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/SkillName"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "commands": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/CommandSpec"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "default_ask": {
+                "$ref": "#/$defs/AskPolicy"
+              },
+              "default_loads": {
+                "$ref": "#/$defs/LoadsPolicy"
+              },
+              "env_pass": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "forge": {
+                "$ref": "#/$defs/ForgeConfig"
+              },
+              "guards": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/CommandName"
+                },
+                "type": "array"
+              },
+              "hooks": {
+                "$ref": "#/$defs/HooksConfig"
+              },
+              "ingestion_routes": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/IngestionRouteRule"
+                },
+                "type": "array"
+              },
+              "judges": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "knowledge_rag_sources": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/SourceId"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "knowledge_sources": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/SourceId"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "limits": {
+                "$ref": "#/$defs/LimitsConfig"
+              },
+              "mcp": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/McpServerConfig"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "merge_queue": {
+                "$ref": "#/$defs/MergeQueueConfig",
+                "default": {
+                  "max_repairs": 2,
+                  "mode": "pr_api_strict",
+                  "on_stale_approval": "sync_before_approval"
+                }
+              },
+              "metrics_enabled": {
+                "default": true,
+                "type": "boolean"
+              },
+              "network_hosts": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "permissions": {
+                "$ref": "#/$defs/PermissionsConfig"
+              },
+              "project_base": {
+                "type": "string"
+              },
+              "providers": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/ProviderConfig"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "runners": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/RunnerConfig"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "sandbox_external": {
+                "default": false,
+                "type": "boolean"
+              },
+              "secrets": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/SecretSource"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "silencers": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "skills_paths": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "upstream_proxy": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace": {
+                "$ref": "#/$defs/WorkspaceConfig"
+              }
+            },
+            "required": [
+              "project_base",
+              "default_ask",
+              "default_loads",
+              "limits",
+              "permissions",
+              "workspace",
+              "hooks",
+              "forge"
+            ],
+            "type": "object"
+          },
+          "ConfigSourceView": {
+            "description": "Raw configuration layer file source and SHA-256 revision for scoped `config.get`.",
+            "properties": {
+              "revision": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "scope": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "scope",
+              "source"
+            ],
+            "type": "object"
+          },
+          "DurationSpec": {
+            "description": "Parsed duration value stored in whole seconds (`30s`, `10m`, `2h`, `7d`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "EnvName": {
+            "description": "Identifier of an ephemeral environment stack.",
+            "type": "string"
+          },
+          "EnvResetStrategy": {
+            "description": "Reset strategy applied between runs or stability passes inside an ephemeral environment.",
+            "enum": [
+              "recreate",
+              "template_clone",
+              "truncate"
+            ],
+            "type": "string"
+          },
+          "EnvServiceReadiness": {
+            "description": "Readiness probe declaration for one environment service container.",
+            "properties": {
+              "tcp_port": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "timeout_secs": {
+                "default": 30,
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "tcp_port"
+            ],
+            "type": "object"
+          },
+          "EnvServiceResources": {
+            "description": "CPU and memory limits applied to one environment service container.",
+            "properties": {
+              "cpu": {
+                "type": "string"
+              },
+              "memory": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "cpu",
+              "memory"
+            ],
+            "type": "object"
+          },
+          "EnvServiceSpec": {
+            "description": "One allowlisted service declared under `workspace.environments.<name>.services`.",
+            "properties": {
+              "env": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "image": {
+                "type": "string"
+              },
+              "port": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "readiness": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/EnvServiceReadiness"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "resources": {
+                "$ref": "#/$defs/EnvServiceResources",
+                "default": {
+                  "cpu": "1",
+                  "memory": "1Gi"
+                }
+              }
+            },
+            "required": [
+              "image",
+              "port"
+            ],
+            "type": "object"
+          },
+          "EnvironmentSpec": {
+            "description": "Strict allowlisted manifest for one ephemeral test environment stack.",
+            "properties": {
+              "max_total_ttl_secs": {
+                "default": 900,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "name": {
+                "type": "string"
+              },
+              "reset_strategy": {
+                "$ref": "#/$defs/EnvResetStrategy",
+                "default": "recreate"
+              },
+              "seed_command": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "services": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/EnvServiceSpec"
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "name",
+              "services"
+            ],
+            "type": "object"
+          },
+          "ForgeConfig": {
+            "additionalProperties": false,
+            "description": "Forge connection settings (token never enters session `secrets`).",
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "poll": {
+                "$ref": "#/$defs/DurationSpec"
+              },
+              "remote": {
+                "type": "string"
+              },
+              "repo": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "title": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "token": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SecretSource"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "kind",
+              "remote",
+              "poll"
+            ],
+            "type": "object"
+          },
+          "HookFailPolicy": {
+            "description": "Hook failure behavior for `before` and `after` hooks.",
+            "enum": [
+              "stop",
+              "continue"
+            ],
+            "type": "string"
+          },
+          "HookStep": {
+            "additionalProperties": false,
+            "description": "One hook command step.",
+            "properties": {
+              "if_fails": {
+                "$ref": "#/$defs/HookFailPolicy",
+                "default": "stop"
+              },
+              "run": {
+                "$ref": "#/$defs/CommandName"
+              },
+              "timeout": {
+                "$ref": "#/$defs/DurationSpec",
+                "default": 60
+              }
+            },
+            "required": [
+              "run"
+            ],
+            "type": "object"
+          },
+          "HooksConfig": {
+            "additionalProperties": false,
+            "description": "Configured hooks across the five lifecycle moments.",
+            "properties": {
+              "after": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/HookStep"
+                },
+                "type": "array"
+              },
+              "attention": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/HookStep"
+                },
+                "type": "array"
+              },
+              "before": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/HookStep"
+                },
+                "type": "array"
+              },
+              "failed": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/HookStep"
+                },
+                "type": "array"
+              },
+              "finished": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/HookStep"
+                },
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
+          "IngestionRouteMatch": {
+            "description": "Match predicate inside `server.ingestion.routing`.",
+            "properties": {
+              "issue_type": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "labels": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "repo_or_project": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkItemSource"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
+            "type": "object"
+          },
+          "IngestionRouteRule": {
+            "description": "Server-level routing rule resolving target `project_id`, `workflow`, `priority`, and `input_map`.",
+            "properties": {
+              "input_map": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "match": {
+                "$ref": "#/$defs/IngestionRouteMatch"
+              },
+              "priority": {
+                "$ref": "#/$defs/WorkItemPriority",
+                "default": "normal"
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "match",
+              "project_id",
+              "workflow"
+            ],
+            "type": "object"
+          },
+          "KnownCli": {
+            "description": "Known built-in provider CLI identifier.",
+            "enum": [
+              "claude",
+              "codex",
+              "antigravity"
+            ],
+            "type": "string"
+          },
+          "LimitsConfig": {
+            "additionalProperties": false,
+            "description": "Resource and execution ceilings.",
+            "properties": {
+              "artifact_size": {
+                "$ref": "#/$defs/ByteSize"
+              },
+              "call_depth": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "checkpoint_size": {
+                "$ref": "#/$defs/ByteSize"
+              },
+              "contest_rounds": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "disk": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ByteSize"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "inline_context": {
+                "$ref": "#/$defs/ByteSize"
+              },
+              "knowledge_calls_per_session": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "max_concurrent_runs_per_repo": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "object_size": {
+                "$ref": "#/$defs/ByteSize"
+              },
+              "parallel_environments": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "parallel_runs": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "parallel_sessions": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "session_idle": {
+                "$ref": "#/$defs/DurationSpec"
+              },
+              "session_memory": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ByteSize"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "session_processes": {
+                "default": null,
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "session_wall": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/DurationSpec"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "tool_output_inline": {
+                "$ref": "#/$defs/ByteSize"
+              },
+              "visits": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "weighted_tokens_per_run": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "weighted_tokens_per_session": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "weighted_tokens_per_run",
+              "weighted_tokens_per_session",
+              "tool_output_inline",
+              "session_idle",
+              "parallel_sessions",
+              "parallel_runs",
+              "parallel_environments",
+              "max_concurrent_runs_per_repo",
+              "contest_rounds",
+              "visits",
+              "call_depth",
+              "inline_context",
+              "object_size",
+              "artifact_size",
+              "checkpoint_size",
+              "knowledge_calls_per_session"
+            ],
+            "type": "object"
+          },
+          "LoadsPolicy": {
+            "description": "Session configuration loading policy (`run` keeps personal CLI config out).",
+            "enum": [
+              "run",
+              "person"
+            ],
+            "type": "string"
+          },
+          "McpServerConfig": {
+            "additionalProperties": false,
+            "description": "MCP server definition in `mcp:`.",
+            "properties": {
+              "command": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "hosts": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "secrets": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/SecretName"
+                },
+                "type": "array"
+              },
+              "url": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "MergeQueueConfig": {
+            "description": "Project-level merge queue configuration.",
+            "properties": {
+              "max_repairs": {
+                "default": 2,
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "mode": {
+                "$ref": "#/$defs/MergeQueueMode",
+                "default": "pr_api_strict"
+              },
+              "on_stale_approval": {
+                "$ref": "#/$defs/StaleApprovalPolicy",
+                "default": "sync_before_approval"
+              }
+            },
+            "type": "object"
+          },
+          "MergeQueueMode": {
+            "description": "Merge strategy used by the PR-only merge queue.",
+            "oneOf": [
+              {
+                "const": "pr_api_strict",
+                "description": "Default: sync PR branch, run `delivery_rejudgment` (`RejudgmentReceipt`),\npublish `yunta/verified`, and call forge PR merge API with expected head SHA.",
+                "type": "string"
+              },
+              {
+                "const": "external",
+                "description": "Delegate merge serialization to GitHub Merge Queue / GitLab Merge Trains;\nYunta re-judges `merge_group` and publishes `yunta/verified`.",
+                "type": "string"
+              },
+              {
+                "const": "manual_pr_merge",
+                "description": "Keep PR synced and verified with `yunta/verified`, leaving final Merge click to a human.",
+                "type": "string"
+              }
+            ]
+          },
+          "PermissionsConfig": {
+            "additionalProperties": false,
+            "description": "Permissions and read-mode policy.",
+            "properties": {
+              "commands_allow": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "commands_deny": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "paths_deny": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "read_allow": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "read_deny": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "read_mode": {
+                "$ref": "#/$defs/ReadMode"
+              },
+              "scope_requests_allow": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "scope_requests_max_files": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "scope_requests_mode": {
+                "$ref": "#/$defs/ScopeRequestMode"
+              }
+            },
+            "required": [
+              "read_mode",
+              "scope_requests_mode",
+              "scope_requests_max_files"
+            ],
+            "type": "object"
+          },
+          "ProviderConfig": {
+            "additionalProperties": false,
+            "description": "Provider entry in `providers:` (either a known CLI or an arbitrary ACP agent command).",
+            "properties": {
+              "acp": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "cli": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/KnownCli"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "command": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "env": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "hosts": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "secrets": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/SecretName"
+                },
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
+          "ProviderId": {
+            "description": "Identifier of a configured provider.",
+            "type": "string"
+          },
+          "ReadMode": {
+            "description": "Home read confinement mode ordered from loosest (`Open`) to strictest (`Allowlist`).",
+            "enum": [
+              "open",
+              "private-home",
+              "allowlist"
+            ],
+            "type": "string"
+          },
+          "RunnerConfig": {
+            "additionalProperties": false,
+            "description": "Named runner mapping to a provider, model, effort, and fallback chain.",
+            "properties": {
+              "effort": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "fallback": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "type": "array"
+              },
+              "model": {
+                "type": "string"
+              },
+              "provider": {
+                "$ref": "#/$defs/ProviderId"
+              }
+            },
+            "required": [
+              "provider",
+              "model"
+            ],
+            "type": "object"
+          },
+          "RunnerName": {
+            "description": "Identifier of a configured runner.",
+            "type": "string"
+          },
+          "ScopeRequestMode": {
+            "description": "Scope request handling mode ordered from loosest (`Rules`) to strictest (`Deny`).",
+            "enum": [
+              "rules",
+              "ask",
+              "deny"
+            ],
+            "type": "string"
+          },
+          "SecretName": {
+            "description": "Environment-variable secret name (`[A-Z][A-Z0-9_]*`).",
+            "type": "string"
+          },
+          "SecretSource": {
+            "description": "Secret value source resolved only outside the box.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "env": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "env"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "file": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "file"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "exec": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "exec"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "SkillName": {
+            "description": "Bare project skill name or pack-qualified `publisher/skill` name.",
+            "type": "string"
+          },
+          "SourceId": {
+            "description": "Identifier of a federated knowledge source.",
+            "type": "string"
+          },
+          "StaleApprovalPolicy": {
+            "description": "Strategy when repository branch protection dismisses stale approvals on sync.",
+            "enum": [
+              "sync_before_approval",
+              "require_reapproval"
+            ],
+            "type": "string"
+          },
+          "WorkItemPriority": {
+            "description": "Scheduling priority for an ingested work item (`urgent > high > normal > low`).",
+            "enum": [
+              "urgent",
+              "high",
+              "normal",
+              "low"
+            ],
+            "type": "string"
+          },
+          "WorkItemSource": {
+            "description": "Origin system of an ingested work item.",
+            "enum": [
+              "github",
+              "jira",
+              "sentry",
+              "datadog",
+              "snyk",
+              "zendesk",
+              "schedule"
+            ],
+            "type": "string"
+          },
+          "WorkspaceConfig": {
+            "additionalProperties": false,
+            "description": "Workspace naming, warm paths, test paths, and ephemeral environment declarations.",
+            "properties": {
+              "branch_template": {
+                "type": "string"
+              },
+              "edit_branch_template": {
+                "type": "string"
+              },
+              "environments": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/EnvironmentSpec"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "test_paths": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "vars": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "warm": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "worktree_template": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "branch_template",
+              "edit_branch_template",
+              "worktree_template"
+            ],
+            "type": "object"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "AnyValue"
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ConfigSourceView"
+          },
+          {
+            "$ref": "#/$defs/Config"
+          }
+        ],
+        "description": "Typed result of `config.get`: raw layer source when `scope` is passed, or the\nmerged resolved [`yunta_domain::config::Config`] when unscoped.",
+        "title": "ConfigGetResult"
       }
     },
     {
@@ -21571,7 +22913,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -21656,7 +23002,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -21746,7 +23096,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -21829,7 +23183,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -21868,7 +23226,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -21907,7 +23269,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -21952,7 +23318,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -21991,7 +23361,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -22038,7 +23412,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -22112,7 +23490,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -22171,7 +23553,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -22335,7 +23721,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -22442,7 +23832,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -22489,7 +23883,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -22586,7 +23984,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -22705,7 +24107,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -22752,7 +24158,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -22823,7 +24233,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -22922,7 +24336,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -22975,7 +24393,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -23041,7 +24463,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -23100,7 +24526,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -23147,7 +24577,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -23536,7 +24970,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -24230,7 +25668,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -24394,7 +25836,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -24715,7 +26161,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -24835,7 +26285,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -24980,7 +26434,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -25095,7 +26553,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -25204,7 +26666,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -25281,7 +26747,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -25587,7 +27057,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -25679,7 +27153,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -25777,7 +27255,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -25986,7 +27468,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -26067,7 +27553,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -26292,7 +27782,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -26474,7 +27968,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -26590,7 +28088,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -26707,7 +28209,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -26877,7 +28383,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -26930,7 +28440,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -26977,7 +28491,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -27151,7 +28669,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -27338,7 +28860,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -27481,7 +29007,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -27624,7 +29154,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -27771,7 +29305,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -28049,7 +29587,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -28273,7 +29815,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -28405,7 +29951,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -28545,7 +30095,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -28685,7 +30239,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -28832,7 +30390,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -28972,7 +30534,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -29112,7 +30678,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -29281,7 +30851,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -29394,7 +30968,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -29512,7 +31090,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -29663,7 +31245,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -29798,7 +31384,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -34132,7 +35722,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -34233,7 +35827,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -34345,7 +35943,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -34412,7 +36014,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -34514,7 +36120,11 @@
         "not_found",
         "conflict",
         "refused",
-        "forbidden"
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
       ],
       "params_schema": {
         "$defs": {
@@ -34598,6 +36208,1506 @@
         ],
         "title": "BlobPresignResult",
         "type": "object"
+      }
+    }
+  ],
+  "notifications": [
+    {
+      "method": "subscription.event",
+      "topics": [
+        "runs",
+        "run:<run_id>",
+        "run:<run_id>/voice",
+        "decisions",
+        "merge_queue",
+        "initiatives"
+      ],
+      "params_schema": {
+        "$defs": {
+          "CapKind": {
+            "description": "Resource cap discriminant.",
+            "enum": [
+              "tokens",
+              "wall_time",
+              "visits",
+              "depth",
+              "memory",
+              "processes",
+              "disk"
+            ],
+            "type": "string"
+          },
+          "DecisionId": {
+            "description": "Unique ULID identifier of a decision waiting on a person or rule.",
+            "type": "string"
+          },
+          "DecisionKind": {
+            "description": "Closed set of decision kinds.",
+            "enum": [
+              "gate",
+              "questions",
+              "scope",
+              "contest",
+              "judge_change",
+              "failure",
+              "cap",
+              "reopen"
+            ],
+            "type": "string"
+          },
+          "DecisionSummaryView": {
+            "description": "Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).",
+            "properties": {
+              "expires_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "id": {
+                "$ref": "#/$defs/DecisionId"
+              },
+              "kind": {
+                "$ref": "#/$defs/DecisionKind"
+              },
+              "node": {
+                "$ref": "#/$defs/NodePath"
+              },
+              "note_count": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "open": {
+                "type": "boolean"
+              },
+              "resolved_option": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/OptionId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "kind",
+              "node",
+              "open",
+              "note_count"
+            ],
+            "type": "object"
+          },
+          "DeliveryView": {
+            "description": "Independent delivery judgment summary per judged commit.",
+            "properties": {
+              "clone_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "command_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "commit": {
+                "type": "string"
+              },
+              "failed_checks": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "passed": {
+                "type": "boolean"
+              },
+              "passed_checks": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "commit",
+              "passed",
+              "passed_checks",
+              "failed_checks",
+              "clone_ms",
+              "command_ms"
+            ],
+            "type": "object"
+          },
+          "Digest": {
+            "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+            "type": "string"
+          },
+          "FindingId": {
+            "description": "Unique ULID identifier of a review finding.",
+            "type": "string"
+          },
+          "FindingSeverity": {
+            "description": "Severity of a review finding, ordered from most severe to least severe.",
+            "enum": [
+              "note",
+              "minor",
+              "major",
+              "blocking"
+            ],
+            "type": "string"
+          },
+          "FindingView": {
+            "description": "Reviewer finding shown in run views and plan review gates.",
+            "properties": {
+              "answer": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "location": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "proposed_criterion": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "settled": {
+                "type": "boolean"
+              },
+              "severity": {
+                "$ref": "#/$defs/FindingSeverity"
+              },
+              "summary": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "severity",
+              "summary",
+              "settled"
+            ],
+            "type": "object"
+          },
+          "InitiativeState": {
+            "description": "Overall lifecycle state of an initiative.",
+            "enum": [
+              "defined",
+              "running",
+              "paused",
+              "completed",
+              "aborted",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "MergeQueueItem": {
+            "description": "Durable merge queue item stored in `merge_queue_items`.",
+            "properties": {
+              "branch_name": {
+                "type": "string"
+              },
+              "eviction_reason": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "human_approved_sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "item_id": {
+                "type": "string"
+              },
+              "merge_sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "parent_receipt": {
+                "$ref": "#/$defs/Digest"
+              },
+              "pr_head_sha": {
+                "type": "string"
+              },
+              "pr_number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "rejudgment_receipt": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Digest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "repair_count": {
+                "default": 0,
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "requires_human_reapproval": {
+                "default": false,
+                "type": "boolean"
+              },
+              "run_id": {
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/$defs/MergeQueueItemState"
+              },
+              "target_branch": {
+                "type": "string"
+              },
+              "updated_at_ms": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "item_id",
+              "project_id",
+              "pr_number",
+              "run_id",
+              "branch_name",
+              "target_branch",
+              "pr_head_sha",
+              "parent_receipt",
+              "state",
+              "updated_at_ms"
+            ],
+            "type": "object"
+          },
+          "MergeQueueItemState": {
+            "description": "Lifecycle state of one PR in the merge queue.",
+            "enum": [
+              "queued",
+              "syncing",
+              "rejudging",
+              "awaiting_reapproval",
+              "repairing",
+              "ready_to_merge",
+              "merged",
+              "evicted",
+              "paused"
+            ],
+            "type": "string"
+          },
+          "MergeQueueMode": {
+            "description": "Merge strategy used by the PR-only merge queue.",
+            "oneOf": [
+              {
+                "const": "pr_api_strict",
+                "description": "Default: sync PR branch, run `delivery_rejudgment` (`RejudgmentReceipt`),\npublish `yunta/verified`, and call forge PR merge API with expected head SHA.",
+                "type": "string"
+              },
+              {
+                "const": "external",
+                "description": "Delegate merge serialization to GitHub Merge Queue / GitLab Merge Trains;\nYunta re-judges `merge_group` and publishes `yunta/verified`.",
+                "type": "string"
+              },
+              {
+                "const": "manual_pr_merge",
+                "description": "Keep PR synced and verified with `yunta/verified`, leaving final Merge click to a human.",
+                "type": "string"
+              }
+            ]
+          },
+          "MergeQueueStatusView": {
+            "description": "Status view returned by `merge_queue.status`.",
+            "properties": {
+              "items": {
+                "items": {
+                  "$ref": "#/$defs/MergeQueueItem"
+                },
+                "type": "array"
+              },
+              "mode": {
+                "$ref": "#/$defs/MergeQueueMode"
+              },
+              "paused": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "mode",
+              "paused",
+              "items"
+            ],
+            "type": "object"
+          },
+          "NodePath": {
+            "description": "Hierarchical path of one or more [`NodeId`] segments joined by `/` (`build/plan`).",
+            "type": "string"
+          },
+          "NodeRouteView": {
+            "description": "Status of one node in the run's route.",
+            "properties": {
+              "excluded_reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "in_walk": {
+                "type": "boolean"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "parked_by": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/DecisionId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "path": {
+                "$ref": "#/$defs/NodePath"
+              },
+              "status": {
+                "type": "string"
+              },
+              "visits": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "path",
+              "kind",
+              "in_walk",
+              "status",
+              "visits"
+            ],
+            "type": "object"
+          },
+          "NoteAnswerView": {
+            "description": "One session's answer to a carried person note.",
+            "properties": {
+              "commit": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "followed": {
+                "type": "boolean"
+              },
+              "session_id": {
+                "$ref": "#/$defs/SessionId"
+              },
+              "task_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "text": {
+                "type": "string"
+              },
+              "work_not_kept": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "session_id",
+              "followed",
+              "text",
+              "work_not_kept"
+            ],
+            "type": "object"
+          },
+          "NoteState": {
+            "description": "Derived delivery state of a person's note after a gate is answered.",
+            "enum": [
+              "pending",
+              "waiting_for_task",
+              "carried",
+              "reached_no_session"
+            ],
+            "type": "string"
+          },
+          "NoteView": {
+            "description": "One person note attached to a gate decision, hydrated with lines and answers.",
+            "properties": {
+              "answers": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/NoteAnswerView"
+                },
+                "type": "array"
+              },
+              "author": {
+                "type": "string"
+              },
+              "index": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "part": {
+                "$ref": "#/$defs/Part"
+              },
+              "passage": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Passage"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "passage_status": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PartDiffState"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "quoted_lines": {
+                "default": [],
+                "items": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "format": "uint",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ],
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              "state": {
+                "$ref": "#/$defs/NoteState"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "index",
+              "author",
+              "part",
+              "text",
+              "state"
+            ],
+            "type": "object"
+          },
+          "OptionId": {
+            "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
+            "type": "string"
+          },
+          "Part": {
+            "description": "Closed set of addressable parts of a document or gate `shows` item.",
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "const": "plan",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "task",
+                    "type": "string"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "change",
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task",
+                  "path"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "shape",
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "name"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "proof",
+                    "type": "string"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "proof_file",
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task",
+                  "path"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "choices",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "id": {
+                    "$ref": "#/$defs/TaskId"
+                  },
+                  "kind": {
+                    "const": "choice",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "out_of_scope",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "risks",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "findings",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "id": {
+                    "$ref": "#/$defs/FindingId"
+                  },
+                  "kind": {
+                    "const": "finding",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "changed_file",
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "path"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "index": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "kind": {
+                    "const": "shown",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "index"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Disambiguated part inside the `index`-th shown item (`shown:<n>#<part>`).",
+                "properties": {
+                  "index": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "inner": {
+                    "$ref": "#/$defs/Part"
+                  },
+                  "kind": {
+                    "const": "qualified_shown",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "index",
+                  "inner"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "PartDiffState": {
+            "description": "Status of a part or passage when comparing two rounds of the same gate.",
+            "enum": [
+              "new",
+              "stands",
+              "changed",
+              "gone",
+              "settled"
+            ],
+            "type": "string"
+          },
+          "Passage": {
+            "description": "Inclusive 1-based range of consecutive lines or list items inside a [`Part`].\n\nNot Surco's `Span`, which is a styled text run.",
+            "properties": {
+              "end": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "start": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "start",
+              "end"
+            ],
+            "type": "object"
+          },
+          "PullRequestView": {
+            "description": "Pull request summary attached to a run.",
+            "properties": {
+              "base_branch": {
+                "type": "string"
+              },
+              "head_branch": {
+                "type": "string"
+              },
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "state": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "number",
+              "url",
+              "head_branch",
+              "base_branch",
+              "state"
+            ],
+            "type": "object"
+          },
+          "RouteView": {
+            "description": "Derived walk graph of a run so interfaces render maps without evaluating expressions.",
+            "properties": {
+              "nodes": {
+                "items": {
+                  "$ref": "#/$defs/NodeRouteView"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "nodes"
+            ],
+            "type": "object"
+          },
+          "RunChange": {
+            "description": "Incremental change emitted on `run:<id>` subscriptions.",
+            "properties": {
+              "revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "run_id": {
+                "$ref": "#/$defs/RunId"
+              },
+              "snapshot": {
+                "$ref": "#/$defs/RunView"
+              }
+            },
+            "required": [
+              "run_id",
+              "revision",
+              "snapshot"
+            ],
+            "type": "object"
+          },
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          },
+          "RunOutcome": {
+            "description": "Terminal outcome of a finished run.",
+            "enum": [
+              "delivered",
+              "no_changes"
+            ],
+            "type": "string"
+          },
+          "RunStatus": {
+            "description": "Lifecycle state of a run derived by folding the event log.",
+            "enum": [
+              "running",
+              "waiting",
+              "stopped",
+              "finished",
+              "closed"
+            ],
+            "type": "string"
+          },
+          "RunView": {
+            "description": "Complete folded snapshot of one run returned by `run.get` and `run:<id>` attach.",
+            "properties": {
+              "base_sha": {
+                "type": "string"
+              },
+              "branch": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "decisions": {
+                "items": {
+                  "$ref": "#/$defs/DecisionSummaryView"
+                },
+                "type": "array"
+              },
+              "delivery": {
+                "items": {
+                  "$ref": "#/$defs/DeliveryView"
+                },
+                "type": "array"
+              },
+              "findings": {
+                "items": {
+                  "$ref": "#/$defs/FindingView"
+                },
+                "type": "array"
+              },
+              "head_commit": {
+                "type": "string"
+              },
+              "id": {
+                "$ref": "#/$defs/RunId"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RunOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "pull_request": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PullRequestView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "receipt": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Digest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "request": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "route": {
+                "$ref": "#/$defs/RouteView"
+              },
+              "sessions": {
+                "items": {
+                  "$ref": "#/$defs/SessionView"
+                },
+                "type": "array"
+              },
+              "status": {
+                "$ref": "#/$defs/RunStatus"
+              },
+              "stop_reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/StopReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "tasks": {
+                "items": {
+                  "$ref": "#/$defs/TaskView"
+                },
+                "type": "array"
+              },
+              "trees": {
+                "items": {
+                  "$ref": "#/$defs/TreeView"
+                },
+                "type": "array"
+              },
+              "usage": {
+                "$ref": "#/$defs/UsageView"
+              },
+              "worker_recovery": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkerRecoveryView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "revision",
+              "workflow",
+              "status",
+              "base_sha",
+              "head_commit",
+              "route",
+              "tasks",
+              "decisions",
+              "findings",
+              "sessions",
+              "usage",
+              "trees",
+              "delivery"
+            ],
+            "type": "object"
+          },
+          "SessionId": {
+            "description": "Unique ULID identifier of an agent session.",
+            "type": "string"
+          },
+          "SessionView": {
+            "description": "Summary of one provider session inside a run.",
+            "properties": {
+              "active": {
+                "type": "boolean"
+              },
+              "backend": {
+                "type": "string"
+              },
+              "id": {
+                "$ref": "#/$defs/SessionId"
+              },
+              "model": {
+                "type": "string"
+              },
+              "node": {
+                "$ref": "#/$defs/NodePath"
+              },
+              "parked": {
+                "type": "boolean"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "runner": {
+                "type": "string"
+              },
+              "visit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "node",
+              "visit",
+              "runner",
+              "provider",
+              "model",
+              "active",
+              "parked",
+              "backend"
+            ],
+            "type": "object"
+          },
+          "StopReason": {
+            "description": "Typed reason a run entered [`RunStatus::Stopped`].",
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "const": "person",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "cap": {
+                    "$ref": "#/$defs/CapKind"
+                  },
+                  "kind": {
+                    "const": "cap",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "cap"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "come_back_at": {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  "kind": {
+                    "const": "provider_limit",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "come_back_at"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "quota_exhausted",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "authentication",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "fault_id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "engine_fault",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "fault_id"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "TaskId": {
+            "description": "Identifier of a task inside a tasks document or choice inside a plan.",
+            "type": "string"
+          },
+          "TaskView": {
+            "description": "Folded state of one task within a `tasks` node.",
+            "properties": {
+              "carried_notes": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/NoteView"
+                },
+                "type": "array"
+              },
+              "commit": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "status"
+            ],
+            "type": "object"
+          },
+          "Timestamp": {
+            "description": "UTC instant stored as milliseconds since Unix epoch (deterministic and WASM-safe).",
+            "format": "int64",
+            "type": "integer"
+          },
+          "TokenTotals": {
+            "additionalProperties": false,
+            "description": "Four-counter raw token usage plus cost-weighted normalized total.",
+            "properties": {
+              "cache_read": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "cache_write": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "output": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "uncached_input": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "weighted_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "uncached_input",
+              "cache_write",
+              "cache_read",
+              "output",
+              "weighted_tokens"
+            ],
+            "type": "object"
+          },
+          "TreeView": {
+            "description": "Active worktree lease summary.",
+            "properties": {
+              "holder": {
+                "type": "string"
+              },
+              "mode": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "holder",
+              "mode"
+            ],
+            "type": "object"
+          },
+          "UsageView": {
+            "description": "Token and cost usage summary including cost-weighted normalized total and KV hit rate.",
+            "properties": {
+              "cache_hit_rate": {
+                "format": "double",
+                "type": "number"
+              },
+              "cap": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "tokens": {
+                "$ref": "#/$defs/TokenTotals"
+              },
+              "weighted_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "tokens",
+              "weighted_tokens",
+              "cap",
+              "cache_hit_rate"
+            ],
+            "type": "object"
+          },
+          "VoiceMessage": {
+            "description": "Ephemeral voice or tool-activity frame emitted on `run:<id>/voice`.",
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "run_id": {
+                "$ref": "#/$defs/RunId"
+              },
+              "seq": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "session_id": {
+                "$ref": "#/$defs/SessionId"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "run_id",
+              "session_id",
+              "seq",
+              "kind",
+              "text"
+            ],
+            "type": "object"
+          },
+          "WorkerRecoveryView": {
+            "description": "Folded summary of worker failover recovery after `worker_lost`.",
+            "properties": {
+              "checkpoint_digest": {
+                "type": "string"
+              },
+              "interrupted_non_repeatable": {
+                "type": "boolean"
+              },
+              "lost_worker": {
+                "type": "string"
+              },
+              "resumed_worker": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "lost_worker",
+              "resumed_worker",
+              "checkpoint_digest",
+              "interrupted_non_repeatable"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Unified server-push event delivered as `params` of JSON-RPC 2.0\n`method: \"subscription.event\"` notifications across Unix sockets and WebSockets.",
+        "oneOf": [
+          {
+            "description": "Incremental run state snapshot on `runs` or `run:<run_id>`.",
+            "properties": {
+              "change": {
+                "$ref": "#/$defs/RunChange"
+              },
+              "kind": {
+                "const": "run_changed",
+                "type": "string"
+              },
+              "topic": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "topic",
+              "change"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Ephemeral agent voice or tool-activity frame on `run:<run_id>/voice`.",
+            "properties": {
+              "kind": {
+                "const": "run_voice",
+                "type": "string"
+              },
+              "message": {
+                "$ref": "#/$defs/VoiceMessage"
+              },
+              "run_id": {
+                "$ref": "#/$defs/RunId"
+              },
+              "topic": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "topic",
+              "run_id",
+              "message"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Open decision set update on `decisions`, including when `decisions` becomes empty.",
+            "properties": {
+              "decisions": {
+                "items": {
+                  "$ref": "#/$defs/DecisionSummaryView"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "const": "decisions_changed",
+                "type": "string"
+              },
+              "revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "run_id": {
+                "$ref": "#/$defs/RunId"
+              },
+              "topic": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "topic",
+              "run_id",
+              "revision",
+              "decisions"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Merge queue status snapshot update on `merge_queue`.",
+            "properties": {
+              "kind": {
+                "const": "merge_queue_changed",
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/$defs/MergeQueueStatusView"
+              },
+              "topic": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "topic",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Multi-repository initiative state update on `initiatives`.",
+            "properties": {
+              "initiative_id": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "initiatives_changed",
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/$defs/InitiativeState"
+              },
+              "topic": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "topic",
+              "initiative_id",
+              "state"
+            ],
+            "type": "object"
+          }
+        ],
+        "title": "SubscriptionEvent"
       }
     }
   ]

@@ -10,8 +10,10 @@
 //! - `phase`: milestone-scoped verification suites without wiping build caches.
 //! - `quick`: diff-aware verification over the affected crate subgraph.
 //! - `schema`: JSON Schema emission and freshness verification for public types.
+//! - `sdk`: deterministic TypeScript 7 protocol SDK generation and drift check.
 //! - `smells`: source and prose smell ratchet over the repository tree.
-//! - `web`: release `wasm32` browser bundle build and compressed weight verification.
+//! - `tokens`: deterministic Surco design-token export (`surco.css`, `surco.ts`, `surco.tokens.json`).
+//! - `web`: release `wasm32` browser bundle and lazy `domain-wasm` build with compressed weight verification.
 
 mod canary;
 mod ci;
@@ -21,7 +23,9 @@ mod packs;
 mod phase;
 mod quick;
 mod schema;
+mod sdk;
 mod smells;
+mod tokens;
 mod web;
 
 use std::path::{Path, PathBuf};
@@ -47,6 +51,18 @@ enum XtaskCommand {
         #[arg(long)]
         check: bool,
     },
+    /// Generate or verify the TypeScript 7 protocol SDK (`web/src/protocol/generated.ts`).
+    Sdk {
+        /// Fail if the generated TypeScript SDK drifts from `methods.json`.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Generate or verify exported Surco design tokens under `web/src/tokens/`.
+    Tokens {
+        /// Fail if committed token bundles drift from `surco-tokens`.
+        #[arg(long)]
+        check: bool,
+    },
     /// Update or verify `xtask/smells.baseline` counters.
     Smells {
         /// Fail on any smell counter rise instead of updating the baseline.
@@ -65,8 +81,12 @@ enum XtaskCommand {
     Packs,
     /// Run diff-aware verification over the affected crate subgraph.
     Quick,
-    /// Build release `wasm32` web bundle and verify compressed size ceiling.
-    Web,
+    /// Build release `wasm32` web bundle and lazy `domain-wasm` verifying compressed size ceilings.
+    Web {
+        /// Build only `crates/domain-wasm` bindings into `web/src/wasm`.
+        #[arg(long)]
+        domain_wasm: bool,
+    },
     /// Run stage-scoped verification suites without wiping build caches.
     Phase {
         /// Stage identifier (`base`, `domain`, `sandbox`, `engine`, `tui`, `server`, `organizations`, `web`, `knowledge`, `ingestion`, `factory`, `environments`, `cluster`, `desktop`, or `all`).
@@ -99,6 +119,10 @@ fn main() -> ExitCode {
         XtaskCommand::Schema { check } => {
             schema::run(if check { Mode::Check } else { Mode::Write })
         }
+        XtaskCommand::Sdk { check } => sdk::run(if check { Mode::Check } else { Mode::Write }),
+        XtaskCommand::Tokens { check } => {
+            tokens::run(if check { Mode::Check } else { Mode::Write })
+        }
         XtaskCommand::Smells { check } => {
             if check {
                 smells::check()
@@ -116,7 +140,13 @@ fn main() -> ExitCode {
         }
         XtaskCommand::Packs => packs::run(),
         XtaskCommand::Quick => quick::run(),
-        XtaskCommand::Web => web::run(),
+        XtaskCommand::Web { domain_wasm } => {
+            if domain_wasm {
+                workspace_root().and_then(|root| web::build_domain_wasm(&root))
+            } else {
+                web::run()
+            }
+        }
         XtaskCommand::Phase { id } => phase::run(&id),
         XtaskCommand::Ci(args) => ci::run(&args),
     };

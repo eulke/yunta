@@ -1,5 +1,5 @@
-//! Embedded (`rust-embed`) and on-disk WebAssembly workspace asset loader,
-//! MIME detection (`mime_guess`), and HTML5 Content-Security-Policy rewriting (`lol_html`)
+//! Embedded (`rust-embed`) and on-disk web workspace asset loader, MIME detection
+//! (`mime_guess`), and W3C CSP3 HTML5/header Content-Security-Policy rewriting (`lol_html`)
 //! for local and remote web hosts.
 
 use std::path::{Path, PathBuf};
@@ -15,91 +15,185 @@ struct EmbeddedWebDist;
 pub struct ResolvedWebAsset {
     pub content_type: String,
     pub bytes: Vec<u8>,
+    /// `true` for content-hashed Vite `/assets/*` files safe for `immutable` caching.
+    pub immutable: bool,
 }
 
-/// Builds the strict Content-Security-Policy directive string for a page served
-/// on `host` (`127.0.0.1:<port>` or remote host), explicitly naming the exact
-/// WebSocket origin so browsers never rely on ambiguous `'self'` WS matching.
+/// Builds the W3C CSP3 `<meta http-equiv="Content-Security-Policy">` directive string
+/// (explicitly omitting `frame-ancestors`, which the Content Security Policy specification restricts to HTTP headers).
 #[must_use]
-pub fn build_web_csp(host: Option<&str>, tls: bool) -> String {
+pub fn build_web_csp_meta(host: Option<&str>, tls: bool) -> String {
     let ws_scheme = if tls { "wss" } else { "ws" };
-    match host.map(str::trim).filter(|h| !h.is_empty()) {
+    let connect_src = match host.map(str::trim).filter(|h| !h.is_empty()) {
         Some(h) => {
             let safe_host: String = h
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '[' | ']'))
                 .collect();
             if safe_host.is_empty() {
-                "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'".to_string()
+                "connect-src 'self'".to_string()
             } else {
-                format!(
-                    "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' {ws_scheme}://{safe_host}"
-                )
+                format!("connect-src 'self' {ws_scheme}://{safe_host}")
             }
         }
-        None => "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'".to_string(),
-    }
+        None => "connect-src 'self'".to_string(),
+    };
+    format!(
+        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; {connect_src}; base-uri 'none'; object-src 'none'; form-action 'self'"
+    )
+}
+
+/// Builds the HTTP `Content-Security-Policy` response header, extending
+/// [`build_web_csp_meta`] with `frame-ancestors 'none'`.
+#[must_use]
+pub fn build_web_csp_header(host: Option<&str>, tls: bool) -> String {
+    format!("{}; frame-ancestors 'none'", build_web_csp_meta(host, tls))
 }
 
 /// Resolves the root HTML page (`index.html`), rewriting relative asset links to
-/// root-relative paths (`/surco.css`, `/boot.js`) and injecting `csp` into any
-/// `<meta http-equiv="Content-Security-Policy">` tag via `lol_html` so deep routes reload cleanly.
+/// root-relative paths and injecting `meta_csp` into any `<meta http-equiv="Content-Security-Policy">`
+/// tag via `lol_html` so deep routes reload cleanly.
 #[must_use]
-pub fn load_index_html(csp: &str) -> Vec<u8> {
-    let raw = load_raw_asset("index.html");
+pub fn load_index_html(meta_csp: &str) -> Vec<u8> {
+    load_index_html_from(None, meta_csp)
+}
+
+/// Variant of [`load_index_html`] preferring an explicit bundle directory `dist_dir`
+/// when provided before falling back to `YUNTA_WEB_DIST` and embedded assets.
+#[must_use]
+pub fn load_index_html_from(dist_dir: Option<&Path>, meta_csp: &str) -> Vec<u8> {
+    let raw = load_raw_asset(dist_dir, "index.html");
     match raw {
         Some(bytes) => {
             let text = String::from_utf8_lossy(&bytes);
-            let rewritten = rewrite_index_html(&text, csp);
+            let rewritten = rewrite_index_html(&text, meta_csp);
             rewritten.into_bytes()
         }
         None => format!(
-            "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\"><title>Yunta</title></head>\n<body><div id=\"surco-root\">Yunta web workspace ready. Run <code>cargo xtask web</code> to build the WebAssembly bundle.</div></body>\n</html>\n"
+            "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"{meta_csp}\"><title>Yunta</title></head>\n<body><div id=\"root\">Yunta web workspace ready. Run <code>cargo xtask web</code> to build the web bundle.</div></body>\n</html>\n"
         )
         .into_bytes(),
     }
 }
 
-/// Resolves a static asset path (`/boot.js`, `/surco.css`, `/pkg/yunta_web.js`,
-/// `/pkg/yunta_web_bg.wasm`) from the embedded bundle or on-disk `target/web-dist/`.
+/// Resolves a static asset path (either content-hashed Vite `/assets/*` or fixed
+/// `/boot.js`, `/surco.css`, `/pkg/yunta_web.js`, `/pkg/yunta_web_bg.wasm`) from
+/// `YUNTA_WEB_DIST`, the embedded bundle, or on-disk `target/web-dist/`.
 #[must_use]
 pub fn load_static_asset(clean_path: &str) -> Option<ResolvedWebAsset> {
-    let rel = match clean_path {
-        "/boot.js" => "boot.js",
-        "/surco.css" => "surco.css",
-        "/pkg/yunta_web.js" => "pkg/yunta_web.js",
-        "/pkg/yunta_web_bg.wasm" => "pkg/yunta_web_bg.wasm",
-        _ => return None,
-    };
-    let mut bytes = load_raw_asset(rel)?;
-    if clean_path == "/boot.js" {
+    load_static_asset_from(None, clean_path)
+}
+
+/// Variant of [`load_static_asset`] preferring an explicit bundle directory `dist_dir`
+/// when provided before falling back to `YUNTA_WEB_DIST` and embedded assets.
+#[must_use]
+pub fn load_static_asset_from(
+    dist_dir: Option<&Path>,
+    clean_path: &str,
+) -> Option<ResolvedWebAsset> {
+    let rel = normalize_asset_rel_path(clean_path)?;
+    let is_vite_asset = rel.starts_with("assets/");
+    let is_wasm_asset = matches!(
+        rel.as_str(),
+        "boot.js" | "surco.css" | "pkg/yunta_web.js" | "pkg/yunta_web_bg.wasm"
+    );
+    if !is_vite_asset && !is_wasm_asset {
+        return None;
+    }
+    let mut bytes = load_raw_asset(dist_dir, &rel)?;
+    if rel == "boot.js" {
         let text = String::from_utf8_lossy(&bytes);
         bytes = text.replace("./pkg/", "/pkg/").into_bytes();
     }
     Some(ResolvedWebAsset {
-        content_type: content_type_for_path(rel),
+        content_type: content_type_for_path(&rel),
         bytes,
+        immutable: is_vite_asset,
     })
+}
+
+/// Safely normalizes a request path into a relative asset path, rejecting empty paths,
+/// backslashes, null bytes, `..` traversal, and hidden dot-segments.
+#[must_use]
+pub(crate) fn normalize_asset_rel_path(clean_path: &str) -> Option<String> {
+    let stripped = clean_path.trim_start_matches('/');
+    if stripped.is_empty() || stripped.contains('\\') || stripped.contains('\0') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in stripped.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.') {
+            return None;
+        }
+        parts.push(seg);
+    }
+    Some(parts.join("/"))
 }
 
 /// Returns `true` when `clean_path` is a known client-side SPA destination route
 /// that should serve `index.html` on browser navigation or reload.
+///
+/// Never intercepts `/rpc`, `/ws`, `/assets/*`, `/healthz`, `/metrics`, `/.well-known/*`,
+/// `/blobs/*`, or paths ending with static asset extensions.
 #[must_use]
 pub fn is_spa_route(clean_path: &str) -> bool {
-    matches!(
+    if matches!(
         clean_path,
         "/" | "/index.html"
             | "/today"
             | "/work"
-            | "/health"
-            | "/knowledge"
-            | "/settings"
-            | "/editor"
-            | "/daemon"
             | "/runs"
             | "/decisions"
-    ) || clean_path.starts_with("/runs/")
+            | "/health"
+            | "/knowledge"
+            | "/editor"
+            | "/settings"
+            | "/packs"
+            | "/providers"
+            | "/queue"
+            | "/initiatives"
+            | "/daemon"
+    ) {
+        return true;
+    }
+    let matches_prefix = clean_path.starts_with("/runs/")
         || clean_path.starts_with("/decisions/")
+        || clean_path.starts_with("/editor/")
+        || clean_path.starts_with("/settings/")
+        || clean_path.starts_with("/initiatives/");
+    if !matches_prefix || clean_path.contains("..") {
+        return false;
+    }
+    !has_static_extension(clean_path)
+}
+
+fn has_static_extension(path: &str) -> bool {
+    let Some(last) = path.rsplit('/').next() else {
+        return false;
+    };
+    let Some((_, ext)) = last.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "js" | "mjs"
+            | "css"
+            | "wasm"
+            | "map"
+            | "svg"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "ico"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "json"
+            | "txt"
+            | "xml"
+    )
 }
 
 /// Sanitizes an optional post-login redirect target (`next` query parameter),
@@ -120,6 +214,16 @@ pub fn sanitize_next_path(raw: Option<&str>) -> String {
 }
 
 fn content_type_for_path(rel: &str) -> String {
+    let lower = rel.to_ascii_lowercase();
+    if lower.ends_with(".wasm") {
+        return "application/wasm".to_string();
+    }
+    if lower.ends_with(".js") || lower.ends_with(".mjs") {
+        return "application/javascript; charset=utf-8".to_string();
+    }
+    if lower.ends_with(".svg") {
+        return "image/svg+xml; charset=utf-8".to_string();
+    }
     let mime = mime_guess::from_path(rel).first_or_octet_stream();
     let essence = mime.essence_str();
     if essence.starts_with("text/") || essence == "application/javascript" {
@@ -159,12 +263,21 @@ fn rewrite_index_html(html: &str, csp: &str) -> String {
     rewrite_str(html, settings).unwrap_or_else(|_| html.to_string())
 }
 
-fn load_raw_asset(rel: &str) -> Option<Vec<u8>> {
-    // Precedence: explicit `YUNTA_WEB_DIST` env override -> compile-time `rust-embed` bundle -> on-disk `target/web-dist` dev fallback.
-    if let Ok(override_dir) = std::env::var("YUNTA_WEB_DIST") {
-        let p = Path::new(&override_dir).join(rel);
+fn load_raw_asset(dist_dir: Option<&Path>, rel: &str) -> Option<Vec<u8>> {
+    // Precedence: explicit per-server `dist_dir` -> `YUNTA_WEB_DIST` env override -> compile-time `rust-embed` bundle -> on-disk `target/web-dist` dev fallback.
+    if let Some(dir) = dist_dir {
+        let p = dir.join(rel);
         if let Ok(bytes) = std::fs::read(&p) {
             return Some(bytes);
+        }
+    }
+    if let Ok(override_dir) = std::env::var("YUNTA_WEB_DIST") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            let p = Path::new(trimmed).join(rel);
+            if let Ok(bytes) = std::fs::read(&p) {
+                return Some(bytes);
+            }
         }
     }
     if let Some(embedded) = EmbeddedWebDist::get(rel) {
@@ -198,20 +311,101 @@ mod tests {
     use super::*;
 
     #[test]
-    fn build_web_csp_includes_explicit_websocket_origin() {
-        let csp = build_web_csp(Some("127.0.0.1:51234"), false);
-        assert!(csp.contains("default-src 'none'"));
-        assert!(csp.contains("script-src 'self' 'wasm-unsafe-eval'"));
-        assert!(csp.contains("connect-src 'self' ws://127.0.0.1:51234"));
+    fn split_csp_meta_and_header_obey_csp3_rules() {
+        let meta = build_web_csp_meta(Some("127.0.0.1:51234"), false);
+        assert!(meta.contains("default-src 'none'"));
+        assert!(meta.contains("script-src 'self' 'wasm-unsafe-eval'"));
+        assert!(meta.contains("style-src 'self' 'unsafe-inline'"));
+        assert!(meta.contains("img-src 'self' data:"));
+        assert!(meta.contains("font-src 'self'"));
+        assert!(meta.contains("connect-src 'self' ws://127.0.0.1:51234"));
+        assert!(meta.contains("base-uri 'none'"));
+        assert!(meta.contains("object-src 'none'"));
+        assert!(meta.contains("form-action 'self'"));
+        assert!(!meta.contains("'unsafe-eval'"));
+        assert!(
+            !meta.contains("frame-ancestors"),
+            "CSP3 forbids frame-ancestors in <meta>"
+        );
 
-        let tls_csp = build_web_csp(Some("yunta.example:443"), true);
-        assert!(tls_csp.contains("connect-src 'self' wss://yunta.example:443"));
+        let header = build_web_csp_header(Some("yunta.example:443"), true);
+        assert!(header.contains("connect-src 'self' wss://yunta.example:443"));
+        assert!(header.ends_with("; frame-ancestors 'none'"));
+    }
+
+    #[test]
+    fn normalize_asset_rel_path_blocks_traversal_and_hidden_segments() {
+        assert_eq!(
+            normalize_asset_rel_path("/assets/index-Abc123.js").as_deref(),
+            Some("assets/index-Abc123.js")
+        );
+        assert_eq!(
+            normalize_asset_rel_path("/assets/chunks/editor.wasm").as_deref(),
+            Some("assets/chunks/editor.wasm")
+        );
+        assert!(normalize_asset_rel_path("").is_none());
+        assert!(normalize_asset_rel_path("/").is_none());
+        assert!(normalize_asset_rel_path("/assets/../secret.txt").is_none());
+        assert!(normalize_asset_rel_path("/assets/..\\secret.txt").is_none());
+        assert!(normalize_asset_rel_path("/assets/.env").is_none());
+        assert!(normalize_asset_rel_path("/assets/.hidden/a.js").is_none());
+        assert!(normalize_asset_rel_path("/assets/a\0.js").is_none());
+        assert!(normalize_asset_rel_path("/assets//double.js").is_none());
+    }
+
+    #[test]
+    fn is_spa_route_covers_all_web_views_without_intercepting_api_or_assets() {
+        for route in [
+            "/",
+            "/index.html",
+            "/today",
+            "/work",
+            "/runs",
+            "/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV/decisions/01ARZ3NDEKTSV4RRFFQ69G5FB2",
+            "/decisions",
+            "/decisions/01ARZ3NDEKTSV4RRFFQ69G5FB2",
+            "/health",
+            "/knowledge",
+            "/editor",
+            "/editor/feature",
+            "/settings",
+            "/settings/organization",
+            "/packs",
+            "/providers",
+            "/queue",
+            "/initiatives",
+            "/initiatives/release-q1",
+            "/daemon",
+        ] {
+            assert!(is_spa_route(route), "expected SPA route: {route}");
+        }
+        for non_spa in [
+            "/rpc",
+            "/ws",
+            "/assets/index-abc.js",
+            "/healthz",
+            "/metrics",
+            "/.well-known/jwks.json",
+            "/blobs/sha256:abc",
+            "/runs/missing.js",
+            "/editor/foo.wasm",
+            "/runs/../etc/passwd",
+        ] {
+            assert!(
+                !is_spa_route(non_spa),
+                "must not match SPA route: {non_spa}"
+            );
+        }
     }
 
     #[test]
     fn sanitize_next_path_blocks_open_redirects() {
         assert_eq!(sanitize_next_path(None), "/today");
-        assert_eq!(sanitize_next_path(Some("/runs/run-1")), "/runs/run-1");
+        assert_eq!(
+            sanitize_next_path(Some("/runs/r1/decisions/d1?place=task:auth&lines=12-24")),
+            "/runs/r1/decisions/d1?place=task:auth&lines=12-24"
+        );
         assert_eq!(sanitize_next_path(Some("https://evil.example")), "/today");
         assert_eq!(sanitize_next_path(Some("//evil.example")), "/today");
         assert_eq!(sanitize_next_path(Some("/today\r\nX-Inject: 1")), "/today");
@@ -220,23 +414,30 @@ mod tests {
     #[test]
     fn rewrite_index_html_updates_csp_and_root_relative_assets() {
         let raw = "<meta content=\"default-src 'none'\" http-equiv='content-security-policy'><link rel=\"stylesheet\" href=\"./surco.css\"><script type=\"module\" src='./boot.js'></script>";
-        let csp = build_web_csp(Some("127.0.0.1:9999"), false);
+        let csp = build_web_csp_meta(Some("127.0.0.1:9999"), false);
         let rewritten = rewrite_index_html(raw, &csp);
         assert!(rewritten.contains("connect-src 'self' ws://127.0.0.1:9999"));
+        assert!(!rewritten.contains("frame-ancestors"));
         assert!(rewritten.contains("href=\"/surco.css\""));
         assert!(rewritten.contains("src=\"/boot.js\""));
     }
 
     #[test]
-    fn content_type_for_path_uses_mime_guess_with_utf8_for_text_and_js() {
-        assert!(content_type_for_path("boot.js").contains("javascript"));
-        assert!(content_type_for_path("boot.js").ends_with("charset=utf-8"));
+    fn content_type_for_path_uses_utf8_for_text_js_svg_and_wasm() {
         assert_eq!(
-            content_type_for_path("surco.css"),
+            content_type_for_path("assets/app-123.js"),
+            "application/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            content_type_for_path("assets/style-123.css"),
             "text/css; charset=utf-8"
         );
         assert_eq!(
-            content_type_for_path("pkg/yunta_web_bg.wasm"),
+            content_type_for_path("assets/logo.svg"),
+            "image/svg+xml; charset=utf-8"
+        );
+        assert_eq!(
+            content_type_for_path("assets/domain_wasm_bg.wasm"),
             "application/wasm"
         );
     }

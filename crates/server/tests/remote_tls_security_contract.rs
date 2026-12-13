@@ -1604,3 +1604,468 @@ async fn gateway_sse_passthrough_normalizes_mixed_case_content_type_and_skips_gz
     srv.stop().await;
     upstream_task.abort();
 }
+
+#[tokio::test]
+async fn wss_client_tls13_mtls_receives_unified_push_empty_decisions_and_initiatives() {
+    use yunta_client::ws::WssClient;
+    use yunta_domain::initiative::{InitiativeSpec, InitiativeStageSpec, InitiativeState};
+    use yunta_protocol::views::{RunView, SubscriptionEvent};
+
+    let (_tmp, disp) = setup_dispatcher();
+    let pki = generate_test_pki();
+    let srv = RemoteServer::bind_tls_pem(
+        "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+        Arc::clone(&disp),
+        pki.server_cert_pem.as_bytes(),
+        pki.server_key_pem.as_bytes(),
+        Some(pki.ca_pem.as_bytes()),
+    )
+    .await
+    .expect("bind mTLS remote server");
+    let addr = srv.local_addr();
+    let endpoint = format!("https://127.0.0.1:{}", addr.port());
+
+    let admin_tok = disp
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "wss-admin".into(),
+            role: Role::Admin,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+
+    // 1. Without mTLS client identity, WSS connect fails closed.
+    let no_cert_err = WssClient::connect_with_tls_pem(
+        &endpoint,
+        &admin_tok,
+        Some(pki.ca_pem.as_bytes()),
+        None,
+        "yunta-test",
+        "0.1.0",
+        Surface::Desktop,
+    )
+    .await;
+    assert!(
+        no_cert_err.is_err(),
+        "mTLS WSS server must reject client without identity cert"
+    );
+
+    // 2. With valid CA + mTLS client identity PEM, WssClient connects and completes `initialize`.
+    let wss = WssClient::connect_with_tls_pem(
+        &endpoint,
+        &admin_tok,
+        Some(pki.ca_pem.as_bytes()),
+        Some(pki.client_identity_pem.as_bytes()),
+        "yunta-test",
+        "0.1.0",
+        Surface::Desktop,
+    )
+    .await
+    .expect("connect WssClient over mTLS TLS 1.3");
+    assert!(wss.is_connected());
+
+    let mut rx = wss.subscribe_notifications();
+    wss.subscribe("runs", None).await.unwrap();
+    wss.subscribe("decisions", None).await.unwrap();
+    wss.subscribe("initiatives", None).await.unwrap();
+
+    // Save a simple gated workflow locally and start a run over WSS -> triggers RunChanged + non-empty DecisionsChanged.
+    let wf_yaml = "version: 1\ndescription: wss push test\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  approve:\n    kind: gate\n    ask: always\n    options:\n      - id: ok\n        label: Approve\n";
+    let save = disp
+        .handle(
+            RpcRequest::new(
+                RpcId::Number(1),
+                "workflow.save",
+                json!({
+                    "name": "wss-push-wf",
+                    "place": yunta_protocol::views::WorkflowPlace::Project,
+                    "source": wf_yaml,
+                    "expected": yunta_protocol::views::ExpectedRevision::Absent
+                }),
+            ),
+            Surface::Cli,
+        )
+        .await;
+    assert!(save.error.is_none());
+    let started: RunView = wss
+        .call("run.start", &json!({ "workflow": "wss-push-wf" }))
+        .await
+        .unwrap();
+    let dec_id = started.decisions[0].id.clone();
+
+    let mut saw_run_changed = false;
+    let mut saw_nonempty_decisions = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(saw_run_changed && saw_nonempty_decisions) {
+            let notif = rx.recv().await.unwrap();
+            match SubscriptionEvent::from_notification(&notif) {
+                Some(SubscriptionEvent::RunChanged { change, .. })
+                    if change.run_id == started.id =>
+                {
+                    saw_run_changed = true;
+                }
+                Some(SubscriptionEvent::DecisionsChanged {
+                    run_id, decisions, ..
+                }) if run_id == started.id && !decisions.is_empty() => {
+                    saw_nonempty_decisions = true;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("expected RunChanged and non-empty DecisionsChanged over WSS");
+
+    // 2b. Adding a note on the open decision MUST broadcast `DecisionsChanged` with updated `note_count`.
+    let _: serde_json::Value = wss
+        .call(
+            "decision.note",
+            &json!({
+                "run_id": started.id,
+                "decision_id": dec_id,
+                "part": yunta_domain::document::Part::Plan,
+                "text": "check retry policy"
+            }),
+        )
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let notif = rx.recv().await.unwrap();
+            if let Some(SubscriptionEvent::DecisionsChanged {
+                run_id, decisions, ..
+            }) = SubscriptionEvent::from_notification(&notif)
+            {
+                if run_id == started.id
+                    && decisions
+                        .iter()
+                        .any(|d| d.id == dec_id && d.note_count >= 1)
+                {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("decision.note must broadcast DecisionsChanged with updated note_count");
+
+    // 3. Resolve the final open decision -> MUST broadcast `DecisionsChanged` with empty `decisions`!
+    let _: RunView = wss
+        .call(
+            "decision.resolve",
+            &json!({
+                "run_id": started.id,
+                "decision_id": dec_id,
+                "option": "ok"
+            }),
+        )
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let notif = rx.recv().await.unwrap();
+            if let Some(SubscriptionEvent::DecisionsChanged {
+                run_id, decisions, ..
+            }) = SubscriptionEvent::from_notification(&notif)
+            {
+                if run_id == started.id && decisions.is_empty() {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("final decision resolution must broadcast empty DecisionsChanged over WSS");
+
+    // 4. Initiative state transitions MUST broadcast `InitiativesChanged` on `"initiatives"`.
+    let spec = InitiativeSpec {
+        id: "wss-init-1".to_string(),
+        description: "WSS initiative push".to_string(),
+        stages: vec![InitiativeStageSpec {
+            id: "stage-a".to_string(),
+            project_id: "default".to_string(),
+            workflow: "wss-push-wf".to_string(),
+            after: Vec::new(),
+            inputs: std::collections::BTreeMap::new(),
+            wait_for: yunta_domain::initiative::StageWaitFor::PrOpened,
+            on_upstream_no_changes: yunta_domain::initiative::UpstreamNoChangesPolicy::Skip,
+        }],
+    };
+    let _: serde_json::Value = wss
+        .call("initiative.define", &json!({ "spec": spec }))
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let notif = rx.recv().await.unwrap();
+            if let Some(SubscriptionEvent::InitiativesChanged {
+                topic,
+                initiative_id,
+                state,
+            }) = SubscriptionEvent::from_notification(&notif)
+            {
+                if topic == "initiatives"
+                    && initiative_id == "wss-init-1"
+                    && state == InitiativeState::Defined
+                {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("initiative.define must broadcast InitiativesChanged over WSS");
+
+    wss.close();
+    assert!(wss.is_closed());
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn wss_client_zero_subscriber_gate_clear_drop_shutdown_and_reconnect_catchup() {
+    use yunta_client::ws::WssClient;
+    use yunta_domain::id::RunId;
+    use yunta_protocol::views::{RunView, SubscriptionEvent};
+
+    let (_tmp, disp) = setup_dispatcher();
+    let pki = generate_test_pki();
+    let srv = RemoteServer::bind_tls_pem(
+        "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+        Arc::clone(&disp),
+        pki.server_cert_pem.as_bytes(),
+        pki.server_key_pem.as_bytes(),
+        Some(pki.ca_pem.as_bytes()),
+    )
+    .await
+    .unwrap();
+    let addr = srv.local_addr();
+    let endpoint = format!("https://127.0.0.1:{}", addr.port());
+
+    let admin_tok = disp
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "wss-zero-sub".into(),
+            role: Role::Admin,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+
+    let wf_yaml = r#"version: 1
+description: Gate workflow for zero-subscriber clear and reconnect catch-up
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  approve:
+    kind: gate
+    ask: always
+    options:
+      - { id: ok, label: Approve }
+"#;
+    let save = disp
+        .handle(
+            RpcRequest::new(
+                RpcId::Number(1),
+                "workflow.save",
+                json!({
+                    "name": "zero-sub-wf",
+                    "place": yunta_protocol::views::WorkflowPlace::Project,
+                    "source": wf_yaml,
+                    "expected": yunta_protocol::views::ExpectedRevision::Absent
+                }),
+            ),
+            Surface::Cli,
+        )
+        .await;
+    assert!(save.error.is_none());
+
+    // 1. Start the run and open its gate while ZERO WSS clients are subscribed (`receiver_count() == 0`).
+    let started_resp = disp
+        .handle(
+            RpcRequest::new(
+                RpcId::Number(2),
+                "run.start",
+                json!({ "workflow": "zero-sub-wf" }),
+            ),
+            Surface::Cli,
+        )
+        .await;
+    assert!(started_resp.error.is_none());
+    let started: RunView = serde_json::from_value(started_resp.result.unwrap()).unwrap();
+    let dec_id = started
+        .decisions
+        .iter()
+        .find(|d| d.open)
+        .expect("gate decision opened with 0 subscribers")
+        .id
+        .clone();
+
+    // 2. Connect a fresh WssClient AFTER the gate opened, subscribe, and resolve the final decision.
+    let wss = WssClient::connect_with_tls_pem(
+        &endpoint,
+        &admin_tok,
+        Some(pki.ca_pem.as_bytes()),
+        Some(pki.client_identity_pem.as_bytes()),
+        "wss-zero-sub-test",
+        "0.1.0",
+        Surface::Desktop,
+    )
+    .await
+    .unwrap();
+    let mut rx = wss.subscribe_notifications();
+    wss.subscribe("decisions", None).await.unwrap();
+    wss.subscribe(&format!("run:{}", started.id), None)
+        .await
+        .unwrap();
+
+    let _: RunView = wss
+        .call(
+            "decision.resolve",
+            &json!({
+                "run_id": started.id,
+                "decision_id": dec_id,
+                "option": "ok"
+            }),
+        )
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let notif = rx.recv().await.unwrap();
+            if let Some(SubscriptionEvent::DecisionsChanged {
+                run_id, decisions, ..
+            }) = SubscriptionEvent::from_notification(&notif)
+            {
+                if run_id == started.id && decisions.is_empty() {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("resolving a gate opened with 0 subscribers must still emit empty DecisionsChanged");
+
+    // 3. Dropping a WssClient WITHOUT calling `close()` must terminate its background task cleanly
+    // (closing its notification broadcast channel instead of busy-looping).
+    {
+        let ephemeral = WssClient::connect_with_tls_pem(
+            &endpoint,
+            &admin_tok,
+            Some(pki.ca_pem.as_bytes()),
+            Some(pki.client_identity_pem.as_bytes()),
+            "wss-drop-test",
+            "0.1.0",
+            Surface::Desktop,
+        )
+        .await
+        .unwrap();
+        let mut ephemeral_rx = ephemeral.subscribe_notifications();
+        drop(ephemeral);
+        let closed_ok = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match ephemeral_rx.recv().await {
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                }
+            }
+        })
+        .await;
+        assert!(
+            closed_ok.is_ok(),
+            "dropping WssClient without close() must shut down its background supervisor cleanly"
+        );
+    }
+
+    // 4. Restart the remote TLS server on the SAME address while `wss` stays alive ->
+    // `wss` must reconnect via `backon`, replay subscriptions, and catch up on a run created during downtime.
+    let second_resp = disp
+        .handle(
+            RpcRequest::new(
+                RpcId::Number(3),
+                "run.start",
+                json!({ "workflow": "zero-sub-wf" }),
+            ),
+            Surface::Cli,
+        )
+        .await;
+    assert!(second_resp.error.is_none());
+    let second_run: RunView = serde_json::from_value(second_resp.result.unwrap()).unwrap();
+    let second_topic = format!("run:{}", second_run.id);
+    wss.subscribe(&second_topic, None).await.unwrap();
+    let initial_rev = second_run.revision;
+
+    // Drain any initial snapshot frame before forcing disconnect.
+    let _ = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
+    srv.stop().await;
+
+    // Mutate `second_run` while the server listener is offline so `revision` advances past `initial_rev`.
+    let second_dec = second_run
+        .decisions
+        .iter()
+        .find(|d| d.open)
+        .unwrap()
+        .id
+        .clone();
+    let resolve_resp = disp
+        .handle(
+            RpcRequest::new(
+                RpcId::Number(4),
+                "decision.resolve",
+                json!({
+                    "run_id": second_run.id,
+                    "decision_id": second_dec,
+                    "option": "ok"
+                }),
+            ),
+            Surface::Cli,
+        )
+        .await;
+    assert!(resolve_resp.error.is_none());
+
+    // Re-bind the TLS server on the exact same `SocketAddr` over the same `Dispatcher`.
+    let srv2 = RemoteServer::bind_tls_pem(
+        addr,
+        Arc::clone(&disp),
+        pki.server_cert_pem.as_bytes(),
+        pki.server_key_pem.as_bytes(),
+        Some(pki.ca_pem.as_bytes()),
+    )
+    .await
+    .unwrap();
+
+    let caught_up_run: RunId = second_run.id.clone();
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            match rx.recv().await {
+                Ok(notif) => {
+                    if let Some(SubscriptionEvent::RunChanged { change, .. }) =
+                        SubscriptionEvent::from_notification(&notif)
+                    {
+                        if change.run_id == caught_up_run && change.revision > initial_rev {
+                            break;
+                        }
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(e) => panic!("notification stream closed unexpectedly during reconnect: {e}"),
+            }
+        }
+    })
+    .await
+    .expect(
+        "WssClient must reconnect and catch up on missed RunChanged revision via since_revision",
+    );
+
+    wss.close();
+    assert!(wss.is_closed());
+    srv2.stop().await;
+}

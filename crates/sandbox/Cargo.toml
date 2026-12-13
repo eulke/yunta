@@ -20,7 +20,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 path-clean.workspace = true
-regex.workspace = true
+regex = { workspace = true, features = ["perf", "unicode"] }
 serde.workspace = true
 serde_json.workspace = true
 shellexpand.workspace = true

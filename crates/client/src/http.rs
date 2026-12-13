@@ -335,7 +335,7 @@ pub(crate) fn normalize_base_url(raw: &str) -> Result<String, ProtocolError> {
     Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
-const fn surface_wire_name(surface: RunViewSurface) -> &'static str {
+pub(crate) const fn surface_wire_name(surface: RunViewSurface) -> &'static str {
     match surface {
         RunViewSurface::Cli => "cli",
         RunViewSurface::Mcp => "mcp",

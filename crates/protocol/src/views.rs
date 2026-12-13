@@ -363,6 +363,77 @@ pub struct VoiceMessage {
     pub text: String,
 }
 
+/// Canonical JSON-RPC 2.0 notification method name for all daemon push events.
+pub const SUBSCRIPTION_EVENT_METHOD: &str = "subscription.event";
+
+/// Unified server-push event delivered as `params` of JSON-RPC 2.0
+/// `method: "subscription.event"` notifications across Unix sockets and WebSockets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SubscriptionEvent {
+    /// Incremental run state snapshot on `runs` or `run:<run_id>`.
+    RunChanged {
+        topic: String,
+        change: Box<RunChange>,
+    },
+    /// Ephemeral agent voice or tool-activity frame on `run:<run_id>/voice`.
+    RunVoice {
+        topic: String,
+        run_id: RunId,
+        message: VoiceMessage,
+    },
+    /// Open decision set update on `decisions`, including when `decisions` becomes empty.
+    DecisionsChanged {
+        topic: String,
+        run_id: RunId,
+        revision: u64,
+        decisions: Vec<DecisionSummaryView>,
+    },
+    /// Merge queue status snapshot update on `merge_queue`.
+    MergeQueueChanged {
+        topic: String,
+        status: crate::methods::MergeQueueStatusView,
+    },
+    /// Multi-repository initiative state update on `initiatives`.
+    InitiativesChanged {
+        topic: String,
+        initiative_id: String,
+        state: yunta_domain::initiative::InitiativeState,
+    },
+}
+
+impl SubscriptionEvent {
+    /// Subscription topic carried by this push event.
+    #[must_use]
+    pub fn topic(&self) -> &str {
+        match self {
+            Self::RunChanged { topic, .. }
+            | Self::RunVoice { topic, .. }
+            | Self::DecisionsChanged { topic, .. }
+            | Self::MergeQueueChanged { topic, .. }
+            | Self::InitiativesChanged { topic, .. } => topic.as_str(),
+        }
+    }
+
+    /// Wraps this event in a canonical JSON-RPC 2.0 `subscription.event` notification.
+    #[must_use]
+    pub fn into_notification(self) -> crate::rpc::RpcNotification {
+        crate::rpc::RpcNotification::new(
+            SUBSCRIPTION_EVENT_METHOD,
+            serde_json::to_value(self).unwrap_or_default(),
+        )
+    }
+
+    /// Decodes a canonical `subscription.event` JSON-RPC notification into a typed event.
+    #[must_use]
+    pub fn from_notification(notif: &crate::rpc::RpcNotification) -> Option<Self> {
+        if notif.method != SUBSCRIPTION_EVENT_METHOD {
+            return None;
+        }
+        serde_json::from_value(notif.params.clone()).ok()
+    }
+}
+
 /// Where a workflow file is read from or saved to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -407,6 +478,15 @@ pub struct ConfigSourceView {
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
+}
+
+/// Typed result of `config.get`: raw layer source when `scope` is passed, or the
+/// merged resolved [`yunta_domain::config::Config`] when unscoped.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ConfigGetResult {
+    Source(ConfigSourceView),
+    Resolved(Box<yunta_domain::config::Config>),
 }
 
 /// Static workflow check report returned by `workflow.check`.
@@ -520,4 +600,72 @@ pub struct StatsView {
     pub weighted_tokens: u64,
     pub cache_hit_rate: f64,
     pub wall_ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_get_result_discriminates_source_and_resolved() {
+        let src = ConfigSourceView {
+            scope: "project".to_string(),
+            source: "commands: {}\n".to_string(),
+            revision: Some("abc".to_string()),
+        };
+        let src_json = serde_json::to_value(&src).unwrap();
+        let decoded_src: ConfigGetResult = serde_json::from_value(src_json).unwrap();
+        assert_eq!(decoded_src, ConfigGetResult::Source(src));
+
+        let cfg = yunta_domain::config::Config::default();
+        let cfg_json = serde_json::to_value(&cfg).unwrap();
+        let decoded_cfg: ConfigGetResult = serde_json::from_value(cfg_json).unwrap();
+        assert_eq!(decoded_cfg, ConfigGetResult::Resolved(Box::new(cfg)));
+    }
+
+    #[test]
+    fn subscription_event_round_trips_all_variants_including_empty_decisions() {
+        let cleared = SubscriptionEvent::DecisionsChanged {
+            topic: "decisions".to_string(),
+            run_id: RunId::example(),
+            revision: 4,
+            decisions: Vec::new(),
+        };
+        let notif = cleared.clone().into_notification();
+        assert_eq!(notif.method, SUBSCRIPTION_EVENT_METHOD);
+        assert_eq!(notif.params["kind"], "decisions_changed");
+        assert_eq!(notif.params["topic"], "decisions");
+        assert_eq!(SubscriptionEvent::from_notification(&notif), Some(cleared));
+
+        let voice = SubscriptionEvent::RunVoice {
+            topic: format!("run:{}/voice", RunId::example()),
+            run_id: RunId::example(),
+            message: VoiceMessage {
+                run_id: RunId::example(),
+                session_id: SessionId::example(),
+                seq: 1,
+                kind: "voice".to_string(),
+                text: "hello".to_string(),
+            },
+        };
+        let voice_notif = voice.clone().into_notification();
+        assert_eq!(voice_notif.method, SUBSCRIPTION_EVENT_METHOD);
+        assert_eq!(voice_notif.params["kind"], "run_voice");
+        assert_eq!(
+            SubscriptionEvent::from_notification(&voice_notif),
+            Some(voice)
+        );
+
+        let init = SubscriptionEvent::InitiativesChanged {
+            topic: "initiatives".to_string(),
+            initiative_id: "release-q1".to_string(),
+            state: yunta_domain::initiative::InitiativeState::Running,
+        };
+        let init_notif = init.clone().into_notification();
+        assert_eq!(init_notif.params["kind"], "initiatives_changed");
+        assert_eq!(
+            SubscriptionEvent::from_notification(&init_notif),
+            Some(init)
+        );
+    }
 }

@@ -20,7 +20,7 @@ k8s-openapi.workspace = true
 kube.workspace = true
 prometheus-client.workspace = true
 reflink-copy.workspace = true
-regex.workspace = true
+regex = { workspace = true, features = ["perf", "unicode"] }
 reqwest.workspace = true
 rmcp.workspace = true
 schemars.workspace = true

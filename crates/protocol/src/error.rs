@@ -23,6 +23,19 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
+    /// Complete ordered list of all closed [`ErrorCode`] variants.
+    pub const ALL: &'static [Self] = &[
+        Self::Invalid,
+        Self::NotFound,
+        Self::Conflict,
+        Self::Refused,
+        Self::Forbidden,
+        Self::Unauthenticated,
+        Self::Incompatible,
+        Self::Unavailable,
+        Self::Internal,
+    ];
+
     /// Lowercase protocol wire name for this [`ErrorCode`].
     #[must_use]
     pub const fn as_str(self) -> &'static str {

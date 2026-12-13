@@ -2,8 +2,10 @@
 //! Compose manifest generation, and service forwarder environment variables.
 
 use std::collections::BTreeMap;
+#[cfg(feature = "full")]
 use std::str::FromStr;
 
+#[cfg(feature = "full")]
 use oci_spec::distribution::Reference;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -115,6 +117,7 @@ pub enum EnvValidationError {
 ///
 /// Every image must carry a 64-character `@sha256:` digest pin, and its registry host
 /// must match `allowed_registries` (when non-empty).
+#[cfg(feature = "full")]
 pub fn validate_environment_spec(
     spec: &EnvironmentSpec,
     allowed_registries: &[String],
@@ -242,6 +245,7 @@ pub fn env_vars_for_endpoints(endpoints: &[EnvEndpointBinding]) -> BTreeMap<Stri
     vars
 }
 
+#[cfg(feature = "full")]
 fn parse_pinned_oci_reference(service: &str, image: &str) -> Result<Reference, EnvValidationError> {
     let reference = Reference::from_str(image).map_err(|_| EnvValidationError::UnpinnedImage {
         service: service.to_string(),
@@ -271,6 +275,7 @@ fn parse_pinned_oci_reference(service: &str, image: &str) -> Result<Reference, E
     Ok(reference)
 }
 
+#[cfg(feature = "full")]
 fn normalize_oci_registry(registry: &str) -> String {
     let lower = registry.trim().to_ascii_lowercase();
     match lower.as_str() {
@@ -283,6 +288,7 @@ fn normalize_oci_registry(registry: &str) -> String {
     }
 }
 
+#[cfg(feature = "full")]
 fn registry_matches(allowed: &str, registry: &str) -> bool {
     let norm = allowed.trim();
     norm == "*" || normalize_oci_registry(norm) == registry
@@ -292,6 +298,7 @@ fn registry_matches(allowed: &str, registry: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "full")]
     fn sample_spec(image: &str) -> EnvironmentSpec {
         let mut services = BTreeMap::new();
         let mut env = BTreeMap::new();
@@ -318,6 +325,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "full")]
     #[test]
     fn rejects_unpinned_tag_and_unapproved_registry_before_pull() {
         let unpinned = sample_spec("ghcr.io/org/postgres:16");

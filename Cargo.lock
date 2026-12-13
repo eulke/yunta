@@ -2447,6 +2447,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
+name = "humantime"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15cdd26707701c53297e2fa6afb323d55fbc1d0810c3aec078ae3ef0424c3c15"
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4390,6 +4396,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "regex-lite"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
+
+[[package]]
 name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5328,7 +5340,7 @@ version = "0.2.1"
 source = "git+https://github.com/eulke/surco?tag=v0.2.1#d070de55a94e3fbae07aca9cdc083e9d27eb7cae"
 dependencies = [
  "surco-core",
- "surco-tokens",
+ "surco-tokens 0.2.1",
 ]
 
 [[package]]
@@ -5338,7 +5350,7 @@ source = "git+https://github.com/eulke/surco?tag=v0.2.1#d070de55a94e3fbae07aca9c
 dependencies = [
  "clap",
  "surco-core",
- "surco-tokens",
+ "surco-tokens 0.2.1",
  "surco-tty",
 ]
 
@@ -5348,7 +5360,7 @@ version = "0.2.1"
 source = "git+https://github.com/eulke/surco?tag=v0.2.1#d070de55a94e3fbae07aca9cdc083e9d27eb7cae"
 dependencies = [
  "strsim",
- "surco-tokens",
+ "surco-tokens 0.2.1",
  "unicode-segmentation",
  "unicode-width",
 ]
@@ -5359,7 +5371,7 @@ version = "0.2.1"
 source = "git+https://github.com/eulke/surco?tag=v0.2.1#d070de55a94e3fbae07aca9cdc083e9d27eb7cae"
 dependencies = [
  "surco-core",
- "surco-tokens",
+ "surco-tokens 0.2.1",
 ]
 
 [[package]]
@@ -5371,7 +5383,7 @@ dependencies = [
  "surco-cli",
  "surco-core",
  "surco-markdown",
- "surco-tokens",
+ "surco-tokens 0.2.1",
  "surco-tty",
  "surco-tui",
  "surco-web",
@@ -5384,6 +5396,11 @@ version = "0.2.1"
 source = "git+https://github.com/eulke/surco?tag=v0.2.1#d070de55a94e3fbae07aca9cdc083e9d27eb7cae"
 
 [[package]]
+name = "surco-tokens"
+version = "1.0.0"
+source = "git+https://github.com/eulke/surco?rev=151e2007c742085d4407856f047f6dbc513a6d90#151e2007c742085d4407856f047f6dbc513a6d90"
+
+[[package]]
 name = "surco-tty"
 version = "0.2.1"
 source = "git+https://github.com/eulke/surco?tag=v0.2.1#d070de55a94e3fbae07aca9cdc083e9d27eb7cae"
@@ -5392,7 +5409,7 @@ dependencies = [
  "rustix 1.1.6",
  "signal-hook",
  "surco-core",
- "surco-tokens",
+ "surco-tokens 0.2.1",
 ]
 
 [[package]]
@@ -5402,7 +5419,7 @@ source = "git+https://github.com/eulke/surco?tag=v0.2.1#d070de55a94e3fbae07aca9c
 dependencies = [
  "ratatui",
  "surco-core",
- "surco-tokens",
+ "surco-tokens 0.2.1",
  "surco-tty",
 ]
 
@@ -5414,7 +5431,7 @@ dependencies = [
  "flate2",
  "js-sys",
  "surco-core",
- "surco-tokens",
+ "surco-tokens 0.2.1",
  "wasm-bindgen",
  "wasm-bindgen-cli-support",
  "wasm-bindgen-futures",
@@ -6830,6 +6847,7 @@ version = "0.1.0"
 dependencies = [
  "cargo_metadata",
  "clap",
+ "flate2",
  "globset",
  "indexmap 2.15.0",
  "path-clean",
@@ -6840,12 +6858,14 @@ dependencies = [
  "serde-saphyr 3.0.0",
  "serde_json",
  "surco-core",
+ "surco-tokens 1.0.0",
  "surco-web",
  "syn 2.0.119",
  "tempfile",
  "tokio",
  "toml",
  "walkdir",
+ "wasm-bindgen-cli-support",
  "which 8.0.7",
  "yunta-domain",
  "yunta-engine",
@@ -7039,8 +7059,11 @@ dependencies = [
  "gloo-net",
  "gloo-timers",
  "hmac",
+ "http",
  "jiff 1.1.1",
  "reqwest",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2",
@@ -7048,10 +7071,12 @@ dependencies = [
  "subtle",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
  "url",
  "wasm-bindgen-futures",
  "web-sys",
+ "webpki-roots 1.0.12",
  "yunta-domain",
  "yunta-protocol",
  "zeroize",
@@ -7078,13 +7103,14 @@ dependencies = [
  "ed25519-compact",
  "gix-validate",
  "globset",
+ "humantime",
  "indexmap 2.15.0",
  "ipnet",
- "jiff 1.1.1",
  "oci-spec",
  "proptest",
  "quick-xml",
  "regex",
+ "regex-lite",
  "saphyr-parser",
  "schemars 1.2.3",
  "serde",
@@ -7098,6 +7124,16 @@ dependencies = [
  "ulid",
  "url",
  "yaml-edit",
+]
+
+[[package]]
+name = "yunta-domain-wasm"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "yunta-domain",
 ]
 
 [[package]]
@@ -7240,7 +7276,7 @@ dependencies = [
  "surco-cli",
  "surco-core",
  "surco-markdown",
- "surco-tokens",
+ "surco-tokens 0.2.1",
  "syn 2.0.119",
  "yunta-domain",
  "yunta-protocol",
@@ -7412,7 +7448,7 @@ dependencies = [
  "serde_json",
  "surco-core",
  "surco-test",
- "surco-tokens",
+ "surco-tokens 0.2.1",
  "unicode-segmentation",
  "url",
  "yunta-client",

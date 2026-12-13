@@ -36,6 +36,23 @@ Errors never carry free-form prose from the daemon; `yunta-render` turns structu
 
 Closed error codes: `invalid`, `not_found`, `conflict`, `refused`, `forbidden`, `unauthenticated`, `incompatible`, `unavailable`, `internal`.
 
+## Live subscriptions
+
+Clients call `subscribe` and `unsubscribe` over a local socket or authenticated remote WebSocket (`/ws`) to receive real-time push updates. Every server-pushed notification uses the single JSON-RPC 2.0 notification method `subscription.event` carrying a tagged `SubscriptionEvent` payload (`kind`: `run_changed`, `run_voice`, `decisions_changed`, `merge_queue_changed`, or `initiatives_changed`).
+
+Public subscription topics:
+
+- `runs` — run lifecycle changes across projects.
+- `run:<run_id>` — state transitions for a specific run.
+- `run:<run_id>/voice` — streaming agent voice lines for a specific run.
+- `decisions` — open decision updates (emitting an empty `decisions: []` frame when the final open decision resolves).
+- `merge_queue` — merge queue status snapshots.
+- `initiatives` — multi-repository initiative state changes.
+
+## TypeScript SDK
+
+`cargo xtask sdk` generates the strict TypeScript client definitions at [generated.ts](../../web/src/protocol/generated.ts) directly from [methods.json](../../crates/protocol/schemas/methods.json), including `PROTOCOL_METHODS`, `PROTOCOL_ERROR_CODES`, `ConfigGetResult`, `SubscriptionTopic`, and `SubscriptionEvent`. `cargo xtask sdk --check` verifies byte-for-byte freshness in CI.
+
 ## Control MCP parity
 
 `yunta mcp` exposes every non-internal method in the catalog as an MCP tool named `<group>_<action>` (for example `run_start`, `decision_note`, `decision_resolve`). Every tool advertises its generated JSON Schema parameter contract in `tools/list`, and calls share a single persistent daemon connection across invocations. Each call returns:

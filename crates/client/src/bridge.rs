@@ -741,12 +741,15 @@ pub async fn mint_gate_link(
             },
         )
         .await?;
-    let next_path = format!("/runs/{}", run_id.as_str());
+    let next_path = format!(
+        "/runs/{}/decisions/{}",
+        run_id.as_str(),
+        decision_id.as_str()
+    );
     url.set_path(&next_path);
     url.query_pairs_mut()
         .clear()
-        .append_pair("t", &created.token)
-        .append_pair("next", &next_path);
+        .append_pair("t", &created.token);
     Ok(url.to_string())
 }
 

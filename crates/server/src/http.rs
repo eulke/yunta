@@ -59,7 +59,8 @@ use crate::dispatch::{ActiveClientGuard, Dispatcher};
 use crate::gateway::MAX_GATEWAY_BUFFERED_BODY_BYTES;
 use crate::oidc::{OidcDiscoveryView, OidcVerifier};
 use crate::web_assets::{
-    build_web_csp, is_spa_route, load_index_html, load_static_asset, sanitize_next_path,
+    build_web_csp_header, build_web_csp_meta, is_spa_route, load_index_html_from,
+    load_static_asset_from, sanitize_next_path,
 };
 use crate::ws::MAX_WS_PAYLOAD_BYTES;
 
@@ -107,12 +108,12 @@ struct HttpAppState {
     mode: ServerMode,
     tls_enabled: bool,
     trusted_proxies: Arc<Vec<IpNet>>,
+    web_dist_dir: Option<PathBuf>,
 }
 
-/// Query parameters accepted on browser SPA login/navigation routes.
-#[derive(Debug, Default, Deserialize)]
+/// Parsed auth/redirect query parameters on browser SPA routes.
+#[derive(Debug, Default)]
 struct FallbackQuery {
-    t: Option<String>,
     token: Option<String>,
     next: Option<String>,
 }
@@ -202,7 +203,23 @@ impl RemoteServer {
         bind_addr: SocketAddr,
         dispatcher: Arc<Dispatcher>,
     ) -> Result<Self, std::io::Error> {
-        Self::bind_internal(bind_addr, dispatcher, ServerMode::Remote, None).await
+        Self::bind_internal(bind_addr, dispatcher, ServerMode::Remote, None, None).await
+    }
+
+    /// Binds a remote plain-HTTP/WebSocket server serving static web assets from `web_dist_dir`.
+    pub async fn bind_with_web_dist(
+        bind_addr: SocketAddr,
+        dispatcher: Arc<Dispatcher>,
+        web_dist_dir: PathBuf,
+    ) -> Result<Self, std::io::Error> {
+        Self::bind_internal(
+            bind_addr,
+            dispatcher,
+            ServerMode::Remote,
+            None,
+            Some(web_dist_dir),
+        )
+        .await
     }
 
     /// Binds a remote TLS 1.3 HTTPS/WSS server on `bind_addr` using PEM files from `tls_config`.
@@ -236,7 +253,14 @@ impl RemoteServer {
         client_ca_pem: Option<&[u8]>,
     ) -> Result<Self, std::io::Error> {
         let rustls_cfg = build_rustls_server_config(cert_pem, key_pem, client_ca_pem)?;
-        Self::bind_internal(bind_addr, dispatcher, ServerMode::Remote, Some(rustls_cfg)).await
+        Self::bind_internal(
+            bind_addr,
+            dispatcher,
+            ServerMode::Remote,
+            Some(rustls_cfg),
+            None,
+        )
+        .await
     }
 
     /// Binds an on-demand local loopback web server strictly enforcing exact-port loopback
@@ -254,6 +278,7 @@ impl RemoteServer {
             dispatcher,
             ServerMode::LocalWeb,
             None,
+            None,
         ))
     }
 
@@ -262,6 +287,7 @@ impl RemoteServer {
         dispatcher: Arc<Dispatcher>,
         mode: ServerMode,
         rustls_cfg: Option<Arc<rustls::ServerConfig>>,
+        web_dist_dir: Option<PathBuf>,
     ) -> Result<Self, std::io::Error> {
         dispatcher.attach_self(&dispatcher);
         if mode == ServerMode::Remote {
@@ -281,6 +307,7 @@ impl RemoteServer {
             mode,
             tls_enabled,
             trusted_proxies,
+            web_dist_dir,
         };
         let router = build_router(state);
         let handle = Handle::new();
@@ -498,6 +525,7 @@ fn build_router(state: HttpAppState) -> Router {
         .route("/.well-known/yunta-oidc", get(handle_oidc_discovery))
         .route("/gateway/messages", post(handle_gateway_messages))
         .route("/rpc", post(handle_rpc))
+        .route("/assets/{*path}", get(handle_static_asset))
         .route("/boot.js", get(handle_static_asset))
         .route("/surco.css", get(handle_static_asset))
         .route("/pkg/yunta_web.js", get(handle_static_asset))
@@ -1020,10 +1048,16 @@ async fn handle_static_asset(
             );
         }
     }
-    if let Some(asset) = load_static_asset(uri.path()) {
+    if let Some(asset) = load_static_asset_from(state.web_dist_dir.as_deref(), uri.path()) {
+        let cache_control = if asset.immutable {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        };
         Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, asset.content_type)
+            .header(CACHE_CONTROL, cache_control)
             .body(Body::from(asset.bytes))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
     } else {
@@ -1041,7 +1075,6 @@ async fn handle_fallback(
     uri: Uri,
     headers: HeaderMap,
     jar: CookieJar,
-    query: Result<Query<FallbackQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
     if let Some(resp) = check_common_host_origin(&state, peer_addr.ip(), &headers, &uri, false) {
         return resp;
@@ -1051,13 +1084,20 @@ async fn handle_fallback(
         return not_found_response();
     }
 
-    let q = query.map(|Query(inner)| inner).unwrap_or_default();
+    let q = match parse_fallback_query(uri.query()) {
+        Ok(parsed) => parsed,
+        Err(()) => {
+            return json_bytes_response(
+                StatusCode::BAD_REQUEST,
+                b"{\"error\":\"duplicate authentication query parameter\"}",
+            );
+        }
+    };
     let now_ms = current_epoch_ms();
     let host = extract_request_host(&headers, &uri);
     let is_tls = effective_is_tls(&state, peer_addr.ip(), &headers);
 
-    let raw_tok = q.t.or(q.token);
-    if let Some(tok) = raw_tok {
+    if let Some(tok) = q.token {
         let auth_res = match state.mode {
             ServerMode::LocalWeb => state
                 .disp
@@ -1084,8 +1124,7 @@ async fn handle_fallback(
                 return json_vec_response(StatusCode::INTERNAL_SERVER_ERROR, payload);
             }
         };
-        let fallback_next =
-            (clean_path != "/" && clean_path != "/index.html").then(|| clean_path.to_string());
+        let fallback_next = build_fallback_next_path(clean_path, uri.query());
         let decoded_next = q.next.or(fallback_next);
         let next_loc = sanitize_next_path(decoded_next.as_deref());
         let session_cookie = Cookie::build((WEB_SESSION_COOKIE_NAME, sid))
@@ -1113,14 +1152,68 @@ async fn handle_fallback(
         });
         if !authed {
             let expired_html = "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Yunta</title></head>\n<body><main><h1>Web session expired</h1><p>Run <code>yunta open</code> to start a new local web session.</p></main></body>\n</html>\n";
-            let csp = build_web_csp(host.as_deref(), is_tls);
-            return html_csp_response(StatusCode::UNAUTHORIZED, &csp, expired_html.as_bytes());
+            let header_csp = build_web_csp_header(host.as_deref(), is_tls);
+            return html_csp_response(
+                StatusCode::UNAUTHORIZED,
+                &header_csp,
+                expired_html.as_bytes(),
+            );
         }
     }
 
-    let csp = build_web_csp(host.as_deref(), is_tls);
-    let html = load_index_html(&csp);
-    html_csp_response(StatusCode::OK, &csp, &html)
+    let meta_csp = build_web_csp_meta(host.as_deref(), is_tls);
+    let header_csp = build_web_csp_header(host.as_deref(), is_tls);
+    let html = load_index_html_from(state.web_dist_dir.as_deref(), &meta_csp);
+    html_csp_response(StatusCode::OK, &header_csp, &html)
+}
+
+fn parse_fallback_query(raw_query: Option<&str>) -> Result<FallbackQuery, ()> {
+    let mut out = FallbackQuery::default();
+    let Some(query) = raw_query.filter(|q| !q.is_empty()) else {
+        return Ok(out);
+    };
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        match k.as_ref() {
+            "t" | "token" => {
+                if out.token.is_some() {
+                    return Err(());
+                }
+                out.token = Some(v.into_owned());
+            }
+            "next" => {
+                if out.next.is_some() {
+                    return Err(());
+                }
+                out.next = Some(v.into_owned());
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn build_fallback_next_path(clean_path: &str, raw_query: Option<&str>) -> Option<String> {
+    if clean_path == "/" || clean_path == "/index.html" {
+        return None;
+    }
+    let Some(query) = raw_query.filter(|q| !q.is_empty()) else {
+        return Some(clean_path.to_string());
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|seg| !seg.is_empty())
+        .filter(|seg| {
+            let decoded_key = url::form_urlencoded::parse(seg.as_bytes())
+                .next()
+                .map(|(k, _)| k.into_owned());
+            !matches!(decoded_key.as_deref(), Some("t" | "token" | "next"))
+        })
+        .collect();
+    if kept.is_empty() {
+        Some(clean_path.to_string())
+    } else {
+        Some(format!("{clean_path}?{}", kept.join("&")))
+    }
 }
 
 fn check_common_host_origin(

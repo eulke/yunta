@@ -25,9 +25,10 @@ use yunta_domain::policy::{OrgPolicy, SignedPolicyBundle};
 
 use crate::error::ErrorCode;
 use crate::views::{
-    DaemonStatusView, DecisionSummaryView, DecisionView, ExpectedRevision, PackSummary, Page,
-    PreflightReport, ProviderStatusView, RunView, StatsView, VerifyReport, WorkflowCheckView,
-    WorkflowGraphView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
+    ConfigGetResult, DaemonStatusView, DecisionSummaryView, DecisionView, ExpectedRevision,
+    PackSummary, Page, PreflightReport, ProviderStatusView, RunView, StatsView, SubscriptionEvent,
+    VerifyReport, WorkflowCheckView, WorkflowGraphView, WorkflowPlace, WorkflowSourceView,
+    WorkflowSummaryView, SUBSCRIPTION_EVENT_METHOD,
 };
 
 /// Current wire protocol version negotiated during `initialize`.
@@ -1168,11 +1169,21 @@ pub struct MethodSpec {
     pub result_schema: serde_json::Value,
 }
 
+/// Schema entry emitted for one server-push notification envelope in `methods.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationSpec {
+    pub method: String,
+    pub topics: Vec<String>,
+    pub params_schema: serde_json::Value,
+}
+
 /// Complete protocol schema bundle written to `crates/protocol/schemas/methods.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MethodsDocument {
     pub protocol_version: u32,
+    pub error_codes: Vec<ErrorCode>,
     pub methods: Vec<MethodSpec>,
+    pub notifications: Vec<NotificationSpec>,
 }
 
 /// Generates the authoritative [`MethodsDocument`] directly from [`Method::ALL`].
@@ -1186,22 +1197,31 @@ pub fn methods_document() -> MethodsDocument {
                 mcp_tool: (!m.is_internal()).then(|| m.mcp_tool_name()),
                 internal: m.is_internal(),
                 min_role: m.min_role(),
-                errors: vec![
-                    ErrorCode::Invalid,
-                    ErrorCode::NotFound,
-                    ErrorCode::Conflict,
-                    ErrorCode::Refused,
-                    ErrorCode::Forbidden,
-                ],
+                errors: ErrorCode::ALL.to_vec(),
                 params_schema,
                 result_schema,
             }
         })
         .collect();
 
+    let notifications = vec![NotificationSpec {
+        method: SUBSCRIPTION_EVENT_METHOD.to_string(),
+        topics: vec![
+            "runs".to_string(),
+            "run:<run_id>".to_string(),
+            "run:<run_id>/voice".to_string(),
+            "decisions".to_string(),
+            "merge_queue".to_string(),
+            "initiatives".to_string(),
+        ],
+        params_schema: schema_val::<SubscriptionEvent>(),
+    }];
+
     MethodsDocument {
         protocol_version: PROTOCOL_VERSION,
+        error_codes: ErrorCode::ALL.to_vec(),
         methods,
+        notifications,
     }
 }
 
@@ -1307,7 +1327,7 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
         ),
         Method::ConfigGet => (
             schema_val::<ConfigGetParams>(),
-            schema_val::<serde_json::Value>(),
+            schema_val::<ConfigGetResult>(),
         ),
         Method::ConfigCheck => (
             schema_val::<ConfigCheckParams>(),

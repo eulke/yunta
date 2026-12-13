@@ -14,7 +14,7 @@ use std::process::Command;
 use cargo_metadata::{Metadata, Package, PackageId};
 
 use crate::deps;
-use crate::{docs, smells, workspace_root};
+use crate::{docs, schema, sdk, smells, tokens, workspace_root, Mode};
 
 /// Heavy host crates excluded from transitive fan-out unless directly edited.
 const HEAVY_HOSTS: &[&str] = &["yunta-desktop", "yunta-web"];
@@ -27,6 +27,10 @@ pub fn run() -> Result<(), String> {
     let affected = affected_crates(&root, &meta, &changed);
 
     deps::check()?;
+    run_fmt(&root)?;
+    schema::run(Mode::Check)?;
+    sdk::run(Mode::Check)?;
+    tokens::run(Mode::Check)?;
 
     if affected.is_empty() {
         println!("quick: no workspace crates affected by diff");
@@ -158,6 +162,13 @@ fn has_nextest() -> bool {
         .args(["nextest", "--version"])
         .output()
         .is_ok_and(|out| out.status.success())
+}
+
+fn run_fmt(root: &Path) -> Result<(), String> {
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(root)
+        .args(["fmt", "--all", "--", "--check"]);
+    run_checked(&mut cmd, "quick fmt")
 }
 
 fn run_tests(root: &Path, crates: &[String]) -> Result<(), String> {

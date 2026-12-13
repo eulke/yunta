@@ -13,14 +13,15 @@
 //!    dependency must be optional and owned by a transport feature (`socket`, `https`,
 //!    `browser`).
 //! 5. Process-spawning ownership is enforced by the `command_new_outside_owner` smell.
-//! 6. Browser-capable crates (`domain`, `protocol`, `render`, `client`, `ui`, `web`)
+//! 6. Browser-capable crates (`domain`, `domain-wasm`, `protocol`, `render`, `client`, `ui`, `web`)
 //!    forbid native-only dependencies (`rusqlite`, `rustix`, `nix`, `libproc`).
 //! 7. `yunta` (the CLI binary) pulls `yunta-server` only under `cfg(unix)`; its Windows
 //!    dependency graph never includes `exec`, `engine`, `store`, `sandbox`, `providers`,
 //!    or `workspace`.
 //! 8. Surco owns drawing: no Yunta crate depends directly on `unicode-width`, `ratatui`,
 //!    `crossterm`, or `gpui`. Browser bindings (`wasm-bindgen`, `wasm-bindgen-futures`,
-//!    `web-sys`, `js-sys`) are permitted only in `yunta-client` and `yunta-web`.
+//!    `web-sys`, `js-sys`) are permitted only in `yunta-client`, `yunta-domain-wasm`,
+//!    and `yunta-web`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -74,6 +75,7 @@ const DOMAIN_FORBIDDEN_DEPS: &[&str] = &[
 
 const WASM_CRATES: &[&str] = &[
     "yunta-domain",
+    "yunta-domain-wasm",
     "yunta-protocol",
     "yunta-render",
     "yunta-client",
@@ -276,9 +278,10 @@ pub(crate) fn check_metadata(meta: &Metadata) -> Vec<String> {
                 if BROWSER_BINDING_DEPS.contains(&dep.name.as_str())
                     && pkg_name != "yunta-client"
                     && pkg_name != "yunta-web"
+                    && pkg_name != "yunta-domain-wasm"
                 {
                     violations.push(format!(
-                        "[rule 8] `{pkg_name}` depends on `{}`: browser bindings are permitted only in `yunta-client` and `yunta-web`",
+                        "[rule 8] `{pkg_name}` depends on `{}`: browser bindings are permitted only in `yunta-client`, `yunta-web`, and `yunta-domain-wasm`",
                         dep.name
                     ));
                 }
@@ -521,6 +524,7 @@ mod tests {
             vec![
                 pkg("yunta-tui", vec![dep("ratatui")]),
                 pkg("yunta-render", vec![dep("wasm-bindgen")]),
+                pkg("yunta-domain-wasm", vec![dep("wasm-bindgen")]),
                 pkg("yunta-web", vec![dep("wasm-bindgen")]),
             ],
             None,

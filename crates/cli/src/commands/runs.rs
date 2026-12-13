@@ -170,7 +170,7 @@ async fn follow_until_settled(
                 .await
             {
                 Ok(Ok(notif)) => {
-                    if let Some(snapshot_val) = extract_run_topic_snapshot(&notif.params, &topic) {
+                    if let Some(snapshot_val) = extract_run_topic_snapshot(&notif, &topic) {
                         current = snapshot_val;
                         let Ok(view) = serde_json::from_value::<RunView>(current.clone()) else {
                             break Some(Ok(current));
@@ -227,11 +227,18 @@ async fn follow_until_settled(
     }
 }
 
-fn extract_run_topic_snapshot(params: &Value, expected_topic: &str) -> Option<Value> {
-    if params.get("topic").and_then(Value::as_str) != Some(expected_topic) {
-        return None;
+fn extract_run_topic_snapshot(
+    notif: &yunta_protocol::rpc::RpcNotification,
+    expected_topic: &str,
+) -> Option<Value> {
+    match yunta_protocol::views::SubscriptionEvent::from_notification(notif)? {
+        yunta_protocol::views::SubscriptionEvent::RunChanged { topic, change }
+            if topic == expected_topic =>
+        {
+            serde_json::to_value(change.snapshot).ok()
+        }
+        _ => None,
     }
-    params.get("change")?.get("snapshot").cloned()
 }
 
 pub(super) async fn handle_say(
