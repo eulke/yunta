@@ -52,6 +52,7 @@ pub struct PreparedIngestItem {
     pub(crate) follow_events: Vec<Event>,
     pub(crate) follow_ser: Vec<SerializedEvent>,
     pub(crate) starter_project_id: String,
+    pub(crate) audit_row: Option<(i64, String, String, String)>,
 }
 
 impl PreparedIngestItem {
@@ -99,7 +100,16 @@ impl PreparedIngestItem {
             follow_events,
             follow_ser,
             starter_project_id,
+            audit_row: None,
         })
+    }
+
+    /// Attaches an allowed protocol audit row `(at_ms, actor_id, method, detail_json)` to be
+    /// committed atomically inside the same database transaction as the incident and run.
+    #[must_use]
+    pub fn with_audit_row(mut self, row: (i64, String, String, String)) -> Self {
+        self.audit_row = Some(row);
+        self
     }
 }
 
@@ -2570,8 +2580,22 @@ fn apply_prepared_ingest_in_tx(
             &item.starter_project_id,
             item.created.at.as_millis(),
         )?;
+        if let Some((at_ms, actor_id, method, detail_json)) = item.audit_row {
+            tx.prepare_cached(
+                "INSERT INTO audit (at_ms, actor_json, action, detail_json, allowed)
+                 VALUES (?1, ?2, ?3, ?4, 1)",
+            )?
+            .execute(params![at_ms, actor_id, method, detail_json])?;
+        }
         Ok((res, item.follow_events))
     } else {
+        if let Some((at_ms, actor_id, method, detail_json)) = item.audit_row {
+            tx.prepare_cached(
+                "INSERT INTO audit (at_ms, actor_json, action, detail_json, allowed)
+                 VALUES (?1, ?2, ?3, ?4, 1)",
+            )?
+            .execute(params![at_ms, actor_id, method, detail_json])?;
+        }
         Ok((res, Vec::new()))
     }
 }

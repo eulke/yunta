@@ -124,6 +124,7 @@ pub struct Dispatcher {
     public_base_url: Mutex<Option<String>>,
     other_project_stores: Mutex<BTreeMap<String, Arc<yunta_engine::workflows::WorkflowStore>>>,
     project_engines: Mutex<BTreeMap<String, Arc<yunta_engine::engine::Engine>>>,
+    has_non_default_projects: AtomicBool,
     draft_prs: Mutex<BTreeMap<String, (String, u64)>>,
     daemon_log: Mutex<Vec<String>>,
     secrets: Arc<Mutex<Vec<String>>>,
@@ -179,11 +180,14 @@ impl Dispatcher {
         // Seed the `default` project entry if not already present and reload
         // persisted webhook signing secrets into the active redactor.
         let mut initial_secrets = Vec::new();
+        let has_non_default_projects;
         {
-            let has_default = store
-                .get_project("default")
-                .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string()))?
-                .is_some();
+            let existing_projects = store.list_projects().map_err(|e| {
+                ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
+            })?;
+            let has_default = existing_projects.iter().any(|(id, _)| id == "default");
+            has_non_default_projects =
+                store.is_postgres() || existing_projects.iter().any(|(id, _)| id != "default");
             if !has_default {
                 store
                     .upsert_project("default", &engine.project_root().display().to_string())
@@ -288,6 +292,7 @@ impl Dispatcher {
             public_base_url: Mutex::new(None),
             other_project_stores: Mutex::new(BTreeMap::new()),
             project_engines: Mutex::new(BTreeMap::new()),
+            has_non_default_projects: AtomicBool::new(has_non_default_projects),
             draft_prs: Mutex::new(BTreeMap::new()),
             daemon_log: Mutex::new(Vec::new()),
             secrets,
@@ -845,6 +850,49 @@ impl Dispatcher {
                 return RpcResponse::err(id, err);
             }
         }
+        if req.method == "ingestion.submit" {
+            let audit_row = self.audit.prepare_allowed_store_row(
+                now_ms,
+                &auth.actor_id,
+                auth.role,
+                surface,
+                &req.method,
+            );
+            match Box::pin(self.dispatch_ingestion_submit(req.params, surface, auth, audit_row))
+                .await
+            {
+                Ok((val, audit_committed)) => {
+                    if !audit_committed {
+                        self.record_audit(
+                            now_ms,
+                            &auth.actor_id,
+                            auth.role,
+                            surface,
+                            &req.method,
+                            true,
+                            None,
+                            None,
+                        )
+                        .await;
+                    }
+                    return RpcResponse::ok(id, val);
+                }
+                Err(err) => {
+                    self.record_audit(
+                        now_ms,
+                        &auth.actor_id,
+                        auth.role,
+                        surface,
+                        &req.method,
+                        false,
+                        Some(err.code),
+                        err.rule.clone(),
+                    )
+                    .await;
+                    return RpcResponse::err(id, err);
+                }
+            }
+        }
         match Box::pin(self.dispatch(&req.method, req.params, surface, auth)).await {
             Ok(val) => {
                 self.record_audit(
@@ -1034,6 +1082,9 @@ impl Dispatcher {
                     .store_arc()
                     .upsert_project(&name, &path)
                     .map_err(store_err)?;
+                if name != "default" {
+                    self.has_non_default_projects.store(true, Ordering::Release);
+                }
                 if let Ok(mut stores) = self.other_project_stores.lock() {
                     stores.remove(&name);
                 }
@@ -2251,46 +2302,9 @@ impl Dispatcher {
                 to_val(self.engine.sync_knowledge(&p)?)
             }
             "ingestion.submit" => {
-                let mut p: IngestionSubmitParams = parse_params(params)?;
-                let active_policy = self.policy.active_policy();
-                let (resolved_project, resolved_wf, resolved_prio, _) =
-                    self.engine.resolve_envelope_with_routes(&p.envelope);
-                let target_engine = self.engine_for_project(&resolved_project)?;
-                if target_engine.project_root() != self.engine.project_root() {
-                    p.envelope.target.project_id = resolved_project.clone();
-                    if p.envelope.target.workflow.trim().is_empty()
-                        && !resolved_wf.trim().is_empty()
-                    {
-                        p.envelope.target.workflow = resolved_wf.clone();
-                    }
-                    p.envelope.target.priority = resolved_prio;
-                }
-                if active_policy.is_some() {
-                    let cfg = target_engine.load_config();
-                    let wf_name = resolved_wf.trim();
-                    let runners = if wf_name.is_empty() {
-                        None
-                    } else {
-                        self.referenced_runners_for_workflow(
-                            &target_engine,
-                            wf_name,
-                            &BTreeMap::new(),
-                            &cfg,
-                        )
-                    };
-                    self.policy.check_run_start_for_project_with_runners(
-                        &resolved_project,
-                        &cfg,
-                        runners.as_deref(),
-                        auth.remote,
-                        now_epoch_ms(),
-                    )?;
-                }
-                let ingest_actor = self.resolve_ingestion_actor(auth, actor, &p.envelope)?;
-                let res = target_engine
-                    .ingest_work_item(&p, active_policy.as_ref(), ingest_actor)
-                    .await?;
-                to_val(res)
+                let (val, _) =
+                    Box::pin(self.dispatch_ingestion_submit(params, surface, auth, None)).await?;
+                Ok(val)
             }
             "adoption.status" => {
                 let p: AdoptionStatusParams = parse_params(params)?;
@@ -2777,6 +2791,86 @@ impl Dispatcher {
             project_id,
             now_epoch_ms(),
         );
+    }
+
+    /// Handles `ingestion.submit`, folding the allowed audit record into the atomic ingestion
+    /// transaction when possible to avoid a second serial SQLite/PostgreSQL commit round-trip.
+    async fn dispatch_ingestion_submit(
+        &self,
+        params: serde_json::Value,
+        surface: Surface,
+        auth: &AuthContext,
+        audit_row: Option<(i64, String, String, String)>,
+    ) -> Result<(serde_json::Value, bool), ProtocolError> {
+        let mut p: IngestionSubmitParams = parse_params(params)?;
+        let actor = Actor::person(&auth.actor_id, surface);
+        let active_policy = self.policy.active_policy();
+        let ingest_actor = self.resolve_ingestion_actor(auth, actor, &p.envelope)?;
+        let needs_routing_or_policy =
+            active_policy.is_some() || self.has_non_default_projects.load(Ordering::Acquire);
+        let (res, audit_committed) = if !needs_routing_or_policy {
+            self.engine
+                .ingest_work_item_with_config(&p, None, ingest_actor, None, audit_row)
+                .await?
+        } else {
+            let root_engine = Arc::clone(&self.engine);
+            let env_for_route = p.envelope.clone();
+            let (raw_cfg, cfg_rev, resolved_project, resolved_wf, resolved_prio) =
+                tokio::task::spawn_blocking(move || {
+                    let (raw_cfg, cfg_rev) = root_engine.load_raw_config_with_rev_arc();
+                    let (proj, wf, prio, _) =
+                        yunta_engine::engine::Engine::resolve_envelope_with_config(
+                            &raw_cfg,
+                            &env_for_route,
+                        );
+                    (raw_cfg, cfg_rev, proj, wf, prio)
+                })
+                .await
+                .map_err(|e| {
+                    ProtocolError::new(ErrorCode::Internal, Some("runtime"), e.to_string())
+                })?;
+            let target_engine = self.engine_for_project(&resolved_project)?;
+            let same_engine = target_engine.project_root() == self.engine.project_root();
+            if !same_engine {
+                p.envelope.target.project_id = resolved_project.clone();
+                if p.envelope.target.workflow.trim().is_empty() && !resolved_wf.trim().is_empty() {
+                    p.envelope.target.workflow = resolved_wf.clone();
+                }
+                p.envelope.target.priority = resolved_prio;
+            }
+            if active_policy.is_some() {
+                let cfg = target_engine.load_config();
+                let wf_name = resolved_wf.trim();
+                let runners = if wf_name.is_empty() {
+                    None
+                } else {
+                    self.referenced_runners_for_workflow(
+                        &target_engine,
+                        wf_name,
+                        &BTreeMap::new(),
+                        &cfg,
+                    )
+                };
+                self.policy.check_run_start_for_project_with_runners(
+                    &resolved_project,
+                    &cfg,
+                    runners.as_deref(),
+                    auth.remote,
+                    now_epoch_ms(),
+                )?;
+            }
+            let preloaded = same_engine.then_some((raw_cfg, cfg_rev));
+            target_engine
+                .ingest_work_item_with_config(
+                    &p,
+                    active_policy.as_ref(),
+                    ingest_actor,
+                    preloaded,
+                    audit_row,
+                )
+                .await?
+        };
+        Ok((to_val(res)?, audit_committed))
     }
 
     /// Resolves the initiating [`Actor`] for `ingestion.submit` when submitted by a
