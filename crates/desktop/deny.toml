@@ -1,6 +1,11 @@
 # cargo-deny configuration for `yunta-desktop` (native desktop sub-workspace).
 
 [graph]
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+]
 all-features = false
 no-default-features = false
 

@@ -247,10 +247,6 @@ jobs:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-    - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa
-      with:
-        manifest-path: crates/desktop/Cargo.toml
-        command: check bans licenses sources
     - name: clippy yunta-desktop on macOS
       run: >-
         cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked
@@ -303,10 +299,6 @@ jobs:
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-    - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa
-      with:
-        manifest-path: crates/desktop/Cargo.toml
-        command: check bans licenses sources
     - name: clippy, test, and build yunta-desktop on Windows
       run: >-
         cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked

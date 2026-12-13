@@ -315,16 +315,6 @@ pub(crate) const JOBS: &[Job] = &[
         timeout_minutes: 30,
         extra_targets: "",
         steps: &[
-            Step::Action {
-                uses: "EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa",
-                with: &[
-                    ("manifest-path", "crates/desktop/Cargo.toml"),
-                    ("command", "check bans licenses sources"),
-                ],
-                local_cmd: Some(
-                    "cargo deny --manifest-path crates/desktop/Cargo.toml check bans licenses sources",
-                ),
-            },
             Step::Shell {
                 name: "clippy yunta-desktop on macOS",
                 run: "cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked -- -D warnings",
@@ -375,16 +365,6 @@ pub(crate) const JOBS: &[Job] = &[
         timeout_minutes: 30,
         extra_targets: "",
         steps: &[
-            Step::Action {
-                uses: "EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa",
-                with: &[
-                    ("manifest-path", "crates/desktop/Cargo.toml"),
-                    ("command", "check bans licenses sources"),
-                ],
-                local_cmd: Some(
-                    "cargo deny --manifest-path crates/desktop/Cargo.toml check bans licenses sources",
-                ),
-            },
             Step::Shell {
                 name: "clippy, test, and build yunta-desktop on Windows",
                 run: "cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked -- -D warnings && cargo test --manifest-path crates/desktop/Cargo.toml --locked && cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked",
