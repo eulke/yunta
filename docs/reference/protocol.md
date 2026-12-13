@@ -55,7 +55,27 @@ Public subscription topics:
 
 ## Control MCP parity
 
-`yunta mcp` exposes every non-internal method in the catalog as an MCP tool named `<group>_<action>` (for example `run_start`, `decision_note`, `decision_resolve`). Every tool advertises its generated JSON Schema parameter contract in `tools/list`, and calls share a single persistent daemon connection across invocations. Each call returns:
+`yunta mcp` exposes every non-internal method in the catalog as an MCP tool named `<group>_<action>` (for example `run_start`, `decision_note`, `decision_resolve`, `workflow_graph`). Every tool advertises its generated JSON Schema parameter contract in `tools/list`, validates argument types strictly without coercion, and shares a single persistent daemon connection across invocations. Each successful call returns:
 
 - `structuredContent` — the exact protocol JSON view.
-- `content` — Markdown prose rendered from the same `yunta-render` `Doc` via `surco-markdown`.
+- `content` — Markdown prose rendered from the same `yunta-render` `Doc` via `surco-markdown` (or canonical Mermaid syntax when `workflow_graph` receives `format: "mermaid"`).
+
+Hardened MCP safeguards and JSON-RPC 2.0 error codes:
+
+- `-32601` — unknown tool name.
+- `-32602` — invalid parameter types, partial note anchors, non-boolean `execute` on `run_prune`, conflicting flags, or workflow/run mismatch on `workflow_graph`.
+- `-32001` — refused note anchor, out-of-bounds passage, unknown document part, or empty note body.
+- `-32002` — step-1 confirmation required or stale `confirmation_token` on `decision_resolve` (returns consequences, live `review_rev`, and a single-use `confirmation_token` for step 2).
+- `-32003` — policy, RBAC, or authentication refusal.
+- `-32004` — missing run, decision, workflow, or file.
+- `-32005` — unavailable or conflicting live daemon action.
+
+## CLI output modes and exit codes
+
+The CLI supports four deterministic output modes: TTY ANSI (with shortest unique run suffix highlighted), live TTY (`--follow` using an ANSI stderr live region), headerless tab-separated machine output (`--tsv`, zero ANSI escapes), and typed JSON (`--json`). Process exit codes are:
+
+- `0` — success.
+- `1` — policy, retention, verification, or runtime refusal.
+- `2` — invalid arguments, validation failure, ambiguous run ID, unknown workflow/file, or non-interactive `prune` without `--dry-run`/`--apply`.
+- `3` — attached run or `status --follow` settled on a waiting gate.
+- `130` — interrupted by `SIGINT`.

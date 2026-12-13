@@ -1,0 +1,1306 @@
+//! Secondary native Ratatui views: Health (four-quadrant metrics table +
+//! Braille/block/ASCII sparklines from a unified bucket array), Knowledge
+//! (sources, search, learning proposals), Packs, Providers, Daemon status, and
+//! external `$EDITOR` diagnostics / CAS conflict recovery.
+
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::Frame;
+use surco_tokens::Tone;
+use yunta_domain::knowledge::KnowledgeSourceKind;
+use yunta_domain::learning::LearningProposalStatus;
+
+use crate::editor::format_diagnostic_snippet;
+use crate::geometry::{hard_wrap_tokens, pad_to_width, truncate_to_width};
+use crate::state::{HealthMetricRow, KnowledgeTab, TuiApp};
+use crate::theme::TuiTheme;
+use crate::views::runs::compute_cursor_span;
+use crate::views::{render_cockpit_header, render_status_bar};
+
+/// Number of vertical amplitude levels per Braille column (dots 7, 3, 2, 1 on left; 8, 6, 5, 4 on right).
+const BRAILLE_LEVELS: usize = 4;
+
+/// Unicode Braille Patterns block base code point (`U+2800`).
+const BRAILLE_BASE: u32 = 0x2800;
+
+/// Bitmasks for left Braille column vertical levels `0..=3` (bottom-to-top: dot 7, 3, 2, 1).
+const BRAILLE_LEFT_MASKS: [u32; BRAILLE_LEVELS] = [0x40, 0x44, 0x46, 0x47];
+
+/// Bitmasks for right Braille column vertical levels `0..=3` (bottom-to-top: dot 8, 6, 5, 4).
+const BRAILLE_RIGHT_MASKS: [u32; BRAILLE_LEVELS] = [0x80, 0xA0, 0xB0, 0xB8];
+
+/// Unicode eight-level lower-block fallback ramp for terminals without Braille glyphs.
+const BLOCK_RAMP: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+/// Strictly ASCII six-level fallback ramp for `--glyphs ascii` / plain terminals.
+const ASCII_RAMP: [char; 6] = ['.', ':', '-', '=', '+', '#'];
+
+/// Minimum terminal columns required to show side-by-side list + detail split on secondary views.
+const SECONDARY_SPLIT_MIN_COLS: u16 = 80;
+
+/// Maximum bucket samples listed per row inside the Health `Enter` inspection pane.
+const INSPECT_BUCKETS_PER_LINE: usize = 6;
+
+/// Visual rendering style for sparklines backed by ONE numeric bucket array.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SparklineStyle {
+    /// Two vertical 4-dot samples per terminal cell (`24` buckets -> `12` cells).
+    Braille,
+    /// Single-column Unicode block characters (`▁`..`█`).
+    Block,
+    /// Pure ASCII ramp characters (`.:-=+#`) for `--glyphs ascii`.
+    Ascii,
+}
+
+/// Renders one numeric bucket array (`None` = missing gap, never disguised as zero)
+/// into a fixed-cell sparkline string in Braille, block, or ASCII mode.
+#[must_use]
+pub fn render_sparkline(
+    buckets: &[Option<f64>],
+    min_val: f64,
+    max_val: f64,
+    style: SparklineStyle,
+) -> String {
+    let span = (max_val - min_val).max(f64::EPSILON);
+    let normalize = |v: f64| -> f64 { ((v - min_val) / span).clamp(0.0, 1.0) };
+
+    match style {
+        SparklineStyle::Braille => {
+            let mut out = String::with_capacity(buckets.len().div_ceil(2) * 3);
+            for pair in buckets.chunks(2) {
+                let left = pair.first().copied().flatten();
+                let right = pair.get(1).copied().flatten();
+                if left.is_none() && right.is_none() {
+                    out.push(' ');
+                    continue;
+                }
+                let mut mask = 0u32;
+                if let Some(lv) = left {
+                    let level = quantize_level(normalize(lv), BRAILLE_LEVELS);
+                    mask |= BRAILLE_LEFT_MASKS.get(level).copied().unwrap_or(0x40);
+                }
+                if let Some(rv) = right {
+                    let level = quantize_level(normalize(rv), BRAILLE_LEVELS);
+                    mask |= BRAILLE_RIGHT_MASKS.get(level).copied().unwrap_or(0x80);
+                }
+                out.push(char::from_u32(BRAILLE_BASE | mask).unwrap_or(' '));
+            }
+            out
+        }
+        SparklineStyle::Block => {
+            let mut out = String::with_capacity(buckets.len().div_ceil(2) * 3);
+            for pair in buckets.chunks(2) {
+                match pair_mean(pair) {
+                    None => out.push(' '),
+                    Some(v) => {
+                        let level = quantize_level(normalize(v), BLOCK_RAMP.len());
+                        out.push(BLOCK_RAMP.get(level).copied().unwrap_or('▁'));
+                    }
+                }
+            }
+            out
+        }
+        SparklineStyle::Ascii => {
+            let mut out = String::with_capacity(buckets.len().div_ceil(2));
+            for pair in buckets.chunks(2) {
+                match pair_mean(pair) {
+                    None => out.push(' '),
+                    Some(v) => {
+                        let level = quantize_level(normalize(v), ASCII_RAMP.len());
+                        out.push(ASCII_RAMP.get(level).copied().unwrap_or('.'));
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+fn pair_mean(pair: &[Option<f64>]) -> Option<f64> {
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for sample in pair.iter().copied().flatten() {
+        sum += sample;
+        count += 1;
+    }
+    if count == 0 {
+        None
+    } else {
+        Some(sum / (count as f64))
+    }
+}
+
+fn quantize_level(norm: f64, levels: usize) -> usize {
+    if levels <= 1 {
+        return 0;
+    }
+    let max_idx = levels - 1;
+    let scaled = (norm.clamp(0.0, 1.0) * (max_idx as f64)).round();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let idx = scaled as usize;
+    idx.min(max_idx)
+}
+
+/// Renders the Health four-quadrant telemetry view with Braille/ASCII sparklines,
+/// `j`/`k` metric selection, `Enter` bucket inspection, and calm policy-disabled state.
+pub(crate) fn render_health(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(8),
+            Constraint::Length(1),
+        ])
+        .split(area);
+    let Some(&header_area) = chunks.first() else {
+        return;
+    };
+    let Some(&body_area) = chunks.get(1) else {
+        return;
+    };
+    let Some(&status_area) = chunks.get(2) else {
+        return;
+    };
+
+    render_cockpit_header(frame, header_area, app, theme);
+
+    if let Some(reason) = &app.health.policy_disabled {
+        render_health_policy_disabled(frame, body_area, reason, theme);
+        render_status_bar(
+            frame,
+            status_area,
+            "NORMAL",
+            "Health",
+            "r refresh | 1-8 views | : palette | ? keys",
+            theme,
+        );
+        return;
+    }
+
+    let rows = app.health_metric_rows();
+    let style = if matches!(theme.glyphs, surco_term::GlyphSet::Ascii) {
+        SparklineStyle::Ascii
+    } else if app.health.use_block_fallback {
+        SparklineStyle::Block
+    } else {
+        SparklineStyle::Braille
+    };
+
+    if app.health.inspecting {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(body_area);
+        if let Some(&top) = split.first() {
+            render_health_table(frame, top, app, &rows, style, theme);
+        }
+        if let Some(&bottom) = split.get(1) {
+            let selected = rows.get(app.health.selected_metric);
+            render_health_inspector(frame, bottom, app, selected, style, theme);
+        }
+    } else {
+        render_health_table(frame, body_area, app, &rows, style, theme);
+    }
+
+    let spark_label = match style {
+        SparklineStyle::Braille => "braille",
+        SparklineStyle::Block => "block",
+        SparklineStyle::Ascii => "ascii",
+    };
+    let hints = if app.health.inspecting {
+        "j/k metric | Enter/Esc close detail | b style | r refresh | ? keys"
+    } else {
+        "j/k metric | Enter inspect | b style | r refresh | : palette | ? keys"
+    };
+    render_status_bar(
+        frame,
+        status_area,
+        "NORMAL",
+        &format!("Health ({spark_label})"),
+        hints,
+        theme,
+    );
+}
+
+fn render_health_policy_disabled(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    reason: &str,
+    theme: &TuiTheme,
+) {
+    let block = Block::default()
+        .title(" Metrics ")
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.border(true))
+        .style(theme.surface());
+    let inner = block.inner(area);
+    let w = usize::from(inner.width).max(1);
+    let mut lines = vec![
+        Line::from(Span::styled(
+            truncate_to_width(
+                "Metrics collection is disabled by policy.",
+                w,
+                theme.ellipsis(),
+            ),
+            theme.tone(Tone::Warning),
+        )),
+        Line::default(),
+    ];
+    for chunk in hard_wrap_tokens(reason, w) {
+        lines.push(Line::from(Span::styled(chunk, theme.body())));
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        truncate_to_width(
+            "No telemetry is collected or displayed while disabled.",
+            w,
+            theme.ellipsis(),
+        ),
+        theme.muted(),
+    )));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn render_health_table(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &TuiApp,
+    rows: &[HealthMetricRow],
+    style: SparklineStyle,
+    theme: &TuiTheme,
+) {
+    let block = Block::default()
+        .title(format!(
+            " Metrics {} {} ",
+            theme.sep(),
+            app.health.window_label
+        ))
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.border(true))
+        .style(theme.surface());
+    let inner = block.inner(area);
+    let w = usize::from(inner.width).max(1);
+    let h = usize::from(inner.height).max(1);
+
+    let mut flat: Vec<(Option<usize>, Line<'static>)> = Vec::new();
+    let compact = w < 68;
+    let hdr = if compact {
+        format!("{:<16} {:>8} {:<12}", "Metric", "Now", "Trend")
+    } else {
+        format!(
+            "{:<20} {:>9} {:>9}  {:<12}  {}",
+            "Metric", "Now", "Peak/p95", "Trend", "Scale"
+        )
+    };
+    flat.push((
+        None,
+        Line::from(Span::styled(
+            truncate_to_width(&hdr, w, theme.ellipsis()),
+            theme.muted(),
+        )),
+    ));
+
+    let mut current_quadrant = "";
+    let mut selected_flat_idx = 0usize;
+    for (idx, row) in rows.iter().enumerate() {
+        if row.quadrant != current_quadrant {
+            current_quadrant = row.quadrant;
+            flat.push((
+                None,
+                Line::from(Span::styled(
+                    truncate_to_width(current_quadrant, w, theme.ellipsis()),
+                    theme.primary(),
+                )),
+            ));
+        }
+        let is_sel = idx == app.health.selected_metric;
+        if is_sel {
+            selected_flat_idx = flat.len();
+        }
+        let cursor = if is_sel { theme.cursor_glyph() } else { " " };
+        let spark = render_sparkline(&row.buckets, row.min_val, row.max_val, style);
+        let text = if compact {
+            format!(
+                "{cursor} {:<14} {:>8} {}",
+                truncate_to_width(&row.name, 14, theme.ellipsis()),
+                row.now_label,
+                spark
+            )
+        } else {
+            format!(
+                "{cursor} {:<18} {:>9} {:>9}  {}  {}",
+                truncate_to_width(&row.name, 18, theme.ellipsis()),
+                row.now_label,
+                row.p95_label,
+                spark,
+                row.scale_label
+            )
+        };
+        let row_style = if is_sel {
+            theme.selected()
+        } else if row.policy_denied {
+            theme.muted()
+        } else {
+            theme.body()
+        };
+        flat.push((
+            Some(idx),
+            Line::from(Span::styled(
+                pad_to_width(&text, w, theme.ellipsis()),
+                row_style,
+            )),
+        ));
+    }
+
+    let total_samples: usize = rows
+        .first()
+        .map_or(0, |r| r.buckets.iter().filter(|b| b.is_some()).count());
+    let total_gaps: usize = rows
+        .first()
+        .map_or(0, |r| r.buckets.iter().filter(|b| b.is_none()).count());
+    let sample_footer = if !app.connection.connected {
+        "Offline - showing last received metrics snapshot".to_string()
+    } else if app.health.summary.is_none() {
+        "Waiting for daemon metrics.summary...".to_string()
+    } else {
+        format!(
+            "Samples: {total_samples} populated, {total_gaps} gaps {} {} quarantined flaky tests",
+            theme.sep(),
+            app.health.flaky.iter().filter(|f| f.quarantined).count()
+        )
+    };
+    flat.push((None, Line::default()));
+    flat.push((
+        None,
+        Line::from(Span::styled(
+            truncate_to_width(&sample_footer, w, theme.ellipsis()),
+            theme.muted(),
+        )),
+    ));
+
+    let (start, end) = compute_cursor_span(flat.len(), selected_flat_idx, h);
+    let visible: Vec<Line<'static>> = flat
+        .into_iter()
+        .skip(start)
+        .take(end.saturating_sub(start))
+        .map(|(_, l)| l)
+        .collect();
+    frame.render_widget(Paragraph::new(visible).block(block), area);
+}
+
+fn render_health_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &TuiApp,
+    row: Option<&HealthMetricRow>,
+    style: SparklineStyle,
+    theme: &TuiTheme,
+) {
+    let title = row.map_or_else(
+        || " Bucket inspection ".to_string(),
+        |r| format!(" Inspect {} {} ", r.quadrant, r.name),
+    );
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.border(false))
+        .style(theme.surface());
+    let inner = block.inner(area);
+    let w = usize::from(inner.width).max(1);
+    let Some(metric) = row else {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "No metric selected.",
+                theme.muted(),
+            )))
+            .block(block),
+            area,
+        );
+        return;
+    };
+
+    let present = metric.buckets.iter().filter(|b| b.is_some()).count();
+    let gaps = metric.buckets.len().saturating_sub(present);
+    let spark = render_sparkline(&metric.buckets, metric.min_val, metric.max_val, style);
+    let mut lines = vec![
+        Line::from(Span::styled(
+            truncate_to_width(
+                &format!(
+                    "{} ({})  now: {}  peak/p95: {}  scale: {}",
+                    metric.name,
+                    metric.unit,
+                    metric.now_label,
+                    metric.p95_label,
+                    metric.scale_label
+                ),
+                w,
+                theme.ellipsis(),
+            ),
+            theme.primary(),
+        )),
+        Line::from(Span::styled(
+            truncate_to_width(
+                &format!("Sparkline: {spark}  ({present} samples, {gaps} gaps)"),
+                w,
+                theme.ellipsis(),
+            ),
+            theme.body(),
+        )),
+    ];
+
+    if metric.policy_denied {
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(
+                "This metric quadrant is hidden by organization policy.",
+                w,
+                theme.ellipsis(),
+            ),
+            theme.tone(Tone::Warning),
+        )));
+    } else {
+        for (chunk_idx, chunk) in metric.buckets.chunks(INSPECT_BUCKETS_PER_LINE).enumerate() {
+            let base = chunk_idx * INSPECT_BUCKETS_PER_LINE + 1;
+            let cells: Vec<String> = chunk
+                .iter()
+                .enumerate()
+                .map(|(i, val)| match val {
+                    Some(v) => format!("b{:02}={v:.1}", base + i),
+                    None => format!("b{:02}=gap", base + i),
+                })
+                .collect();
+            lines.push(Line::from(Span::styled(
+                truncate_to_width(&cells.join("  "), w, theme.ellipsis()),
+                theme.muted(),
+            )));
+        }
+    }
+
+    if !app.health.flaky.is_empty() {
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(
+                &format!("Flaky tests tracked: {}", app.health.flaky.len()),
+                w,
+                theme.ellipsis(),
+            ),
+            theme.tone(Tone::Info),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// Renders the Knowledge view (`Sources`, `Search`, and `Learning Proposals`).
+pub(crate) fn render_knowledge(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Length(1),
+            Constraint::Min(7),
+            Constraint::Length(1),
+        ])
+        .split(area);
+    let Some(&header_area) = chunks.first() else {
+        return;
+    };
+    let Some(&tab_area) = chunks.get(1) else {
+        return;
+    };
+    let Some(&body_area) = chunks.get(2) else {
+        return;
+    };
+    let Some(&status_area) = chunks.get(3) else {
+        return;
+    };
+
+    render_cockpit_header(frame, header_area, app, theme);
+
+    let tab_span = |label: &str, active: bool| -> Span<'static> {
+        let txt = format!(" {label}  ");
+        if active {
+            Span::styled(txt, theme.selected())
+        } else {
+            Span::styled(txt, theme.muted())
+        }
+    };
+    let tabs = Line::from(vec![
+        tab_span(
+            &format!("Sources ({})", app.knowledge.sources.len()),
+            app.knowledge.tab == KnowledgeTab::Sources,
+        ),
+        tab_span(
+            &format!("Search ({})", app.knowledge.hits.len()),
+            app.knowledge.tab == KnowledgeTab::Search,
+        ),
+        tab_span(
+            &format!("Proposals ({})", app.knowledge.proposals.len()),
+            app.knowledge.tab == KnowledgeTab::Proposals,
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(tabs).style(theme.subtle()), tab_area);
+
+    match app.knowledge.tab {
+        KnowledgeTab::Sources => render_knowledge_sources(frame, body_area, app, theme),
+        KnowledgeTab::Search => render_knowledge_search(frame, body_area, app, theme),
+        KnowledgeTab::Proposals => render_knowledge_proposals(frame, body_area, app, theme),
+    }
+
+    let mode = if app.knowledge.searching {
+        "SEARCH"
+    } else {
+        "NORMAL"
+    };
+    let hints = if app.knowledge.searching {
+        "Enter search | Esc cancel | Ctrl+U clear"
+    } else {
+        match app.knowledge.tab {
+            KnowledgeTab::Sources => "Tab sub-tab | j/k move | s sync | / search | ? keys",
+            KnowledgeTab::Search => "Tab sub-tab | / edit query | j/k move | ? keys",
+            KnowledgeTab::Proposals => "Tab sub-tab | j/k move | x dismiss | r refresh | ? keys",
+        }
+    };
+    render_status_bar(frame, status_area, mode, "Knowledge", hints, theme);
+}
+
+fn render_knowledge_sources(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
+    let block = Block::default()
+        .title(" Knowledge Sources ")
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.border(true))
+        .style(theme.surface());
+    let inner = block.inner(area);
+    let w = usize::from(inner.width).max(1);
+    let h = usize::from(inner.height).max(1);
+
+    if app.knowledge.sources.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_to_width(
+                    "No federated knowledge sources configured.",
+                    w,
+                    theme.ellipsis(),
+                ),
+                theme.muted(),
+            )))
+            .block(block),
+            area,
+        );
+        return;
+    }
+
+    let sel = app
+        .knowledge
+        .selected_source
+        .min(app.knowledge.sources.len().saturating_sub(1));
+    let (start, end) = compute_cursor_span(app.knowledge.sources.len(), sel, h);
+    let mut lines = Vec::new();
+    for (idx, src) in app
+        .knowledge
+        .sources
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(end.saturating_sub(start))
+    {
+        let is_sel = idx == sel;
+        let cursor = if is_sel { theme.cursor_glyph() } else { " " };
+        let kind = match src.kind {
+            KnowledgeSourceKind::Local => "local",
+            KnowledgeSourceKind::Git => "git",
+            KnowledgeSourceKind::Rag => "rag",
+        };
+        let req = if src.required { " [required]" } else { "" };
+        let row = format!(
+            "{cursor} {:<14} {:<5} p={:<4} {}{req}",
+            truncate_to_width(&src.source_id, 14, theme.ellipsis()),
+            kind,
+            src.precedence,
+            src.location
+        );
+        let style = if is_sel {
+            theme.selected()
+        } else {
+            theme.body()
+        };
+        lines.push(Line::from(Span::styled(
+            pad_to_width(&row, w, theme.ellipsis()),
+            style,
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn render_knowledge_search(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
+    let block = Block::default()
+        .title(" Knowledge Search ")
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.border(true))
+        .style(theme.surface());
+    let inner = block.inner(area);
+    let w = usize::from(inner.width).max(1);
+    let h = usize::from(inner.height).max(1);
+
+    let mut lines = Vec::new();
+    let query_line = if app.knowledge.searching {
+        let (before, after) = app.knowledge.query.split_at_cursor();
+        format!("/ {before}|{after}")
+    } else if app.knowledge.query.is_empty() {
+        "Press / to search RBAC-authorized knowledge sources.".to_string()
+    } else {
+        format!("Query: {}  (/ edit)", app.knowledge.query.as_str())
+    };
+    lines.push(Line::from(Span::styled(
+        truncate_to_width(&query_line, w, theme.ellipsis()),
+        if app.knowledge.searching {
+            theme.tone(Tone::Accent)
+        } else {
+            theme.muted()
+        },
+    )));
+    lines.push(Line::default());
+
+    if app.knowledge.hits.is_empty() {
+        lines.push(Line::from(Span::styled(
+            truncate_to_width("No search hits yet.", w, theme.ellipsis()),
+            theme.muted(),
+        )));
+    } else {
+        let body_h = h.saturating_sub(2).max(1);
+        let sel = app
+            .knowledge
+            .selected_hit
+            .min(app.knowledge.hits.len().saturating_sub(1));
+        let (start, end) = compute_cursor_span(app.knowledge.hits.len(), sel, body_h);
+        for (idx, hit) in app
+            .knowledge
+            .hits
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(end.saturating_sub(start))
+        {
+            let is_sel = idx == sel;
+            let cursor = if is_sel { theme.cursor_glyph() } else { " " };
+            let snippet = hit.snippet.replace('\n', " ");
+            let row = format!(
+                "{cursor} {}:{} (score {}) - {snippet}",
+                hit.source_id, hit.path, hit.score
+            );
+            lines.push(Line::from(Span::styled(
+                pad_to_width(&row, w, theme.ellipsis()),
+                if is_sel {
+                    theme.selected()
+                } else {
+                    theme.body()
+                },
+            )));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn render_knowledge_proposals(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
+    let block = Block::default()
+        .title(" Learning Proposals ")
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.border(true))
+        .style(theme.surface());
+    let inner = block.inner(area);
+    let w = usize::from(inner.width).max(1);
+    let h = usize::from(inner.height).max(1);
+
+    if app.knowledge.proposals.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_to_width("No learning proposals recorded.", w, theme.ellipsis()),
+                theme.muted(),
+            )))
+            .block(block),
+            area,
+        );
+        return;
+    }
+
+    let sel = app
+        .knowledge
+        .selected_proposal
+        .min(app.knowledge.proposals.len().saturating_sub(1));
+    let (start, end) = compute_cursor_span(app.knowledge.proposals.len(), sel, h);
+    let mut lines = Vec::new();
+    for (idx, prop) in app
+        .knowledge
+        .proposals
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(end.saturating_sub(start))
+    {
+        let is_sel = idx == sel;
+        let cursor = if is_sel { theme.cursor_glyph() } else { " " };
+        let status = match prop.status {
+            LearningProposalStatus::DraftPrOpen => "open",
+            LearningProposalStatus::Merged => "merged",
+            LearningProposalStatus::Dismissed => "dismissed",
+            LearningProposalStatus::EvaluatedEffective => "effective",
+            LearningProposalStatus::EvaluatedConfounded => "confounded",
+            LearningProposalStatus::Reverted => "reverted",
+        };
+        let judge_flag = if prop.requires_human_judge_review {
+            " [judge-review]"
+        } else {
+            ""
+        };
+        let row = format!(
+            "{cursor} [{status}] {} -> {}:{}{judge_flag}",
+            prop.title, prop.target_source_id, prop.target_path
+        );
+        lines.push(Line::from(Span::styled(
+            pad_to_width(&row, w, theme.ellipsis()),
+            if is_sel {
+                theme.selected()
+            } else if prop.requires_human_judge_review {
+                theme.tone(Tone::Warning)
+            } else {
+                theme.body()
+            },
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// Renders the installed Packs view with split detail pane at `>= 80` cols.
+pub(crate) fn render_packs(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(8),
+            Constraint::Length(1),
+        ])
+        .split(area);
+    let Some(&header_area) = chunks.first() else {
+        return;
+    };
+    let Some(&body_area) = chunks.get(1) else {
+        return;
+    };
+    let Some(&status_area) = chunks.get(2) else {
+        return;
+    };
+
+    render_cockpit_header(frame, header_area, app, theme);
+
+    if body_area.width >= SECONDARY_SPLIT_MIN_COLS {
+        let split = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+            .split(body_area);
+        if let Some(&left) = split.first() {
+            render_packs_list(frame, left, app, theme);
+        }
+        if let Some(&right) = split.get(1) {
+            render_pack_detail(frame, right, app, theme);
+        }
+    } else {
+        render_packs_list(frame, body_area, app, theme);
+    }
+
+    render_status_bar(
+        frame,
+        status_area,
+        "NORMAL",
+        "Packs",
+        "j/k move | r refresh | 1-8 views | : palette | ? keys",
+        theme,
+    );
+}
+
+fn render_packs_list(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
+    let block = Block::default()
+        .title(format!(" Packs ({}) ", app.packs.len()))
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.border(true))
+        .style(theme.surface());
+    let inner = block.inner(area);
+    let w = usize::from(inner.width).max(1);
+    let h = usize::from(inner.height).max(1);
+
+    if app.packs.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_to_width("No workflow packs installed.", w, theme.ellipsis()),
+                theme.muted(),
+            )))
+            .block(block),
+            area,
+        );
+        return;
+    }
+
+    let sel = app.selected_pack.min(app.packs.len().saturating_sub(1));
+    let (start, end) = compute_cursor_span(app.packs.len(), sel, h);
+    let mut lines = Vec::new();
+    for (idx, pack) in app
+        .packs
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(end.saturating_sub(start))
+    {
+        let is_sel = idx == sel;
+        let cursor = if is_sel { theme.cursor_glyph() } else { " " };
+        let row = format!(
+            "{cursor} {}/{}  {}  ({})",
+            pack.publisher, pack.name, pack.version, pack.source
+        );
+        lines.push(Line::from(Span::styled(
+            pad_to_width(&row, w, theme.ellipsis()),
+            if is_sel {
+                theme.selected()
+            } else {
+                theme.body()
+            },
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn render_pack_detail(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
+    let block = Block::default()
+        .title(" Pack Detail ")
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.border(false))
+        .style(theme.surface());
+    let inner = block.inner(area);
+    let w = usize::from(inner.width).max(1);
+
+    let Some(pack) = app.packs.get(app.selected_pack) else {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "Select a pack to inspect.",
+                theme.muted(),
+            )))
+            .block(block),
+            area,
+        );
+        return;
+    };
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            truncate_to_width(
+                &format!("{}/{} {}", pack.publisher, pack.name, pack.version),
+                w,
+                theme.ellipsis(),
+            ),
+            theme.primary(),
+        )),
+        Line::from(Span::styled(
+            truncate_to_width(
+                &format!(
+                    "Source: {}  License: {}",
+                    pack.source, pack.manifest.license
+                ),
+                w,
+                theme.ellipsis(),
+            ),
+            theme.muted(),
+        )),
+        Line::default(),
+    ];
+    for chunk in hard_wrap_tokens(&pack.manifest.description, w) {
+        lines.push(Line::from(Span::styled(chunk, theme.body())));
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        truncate_to_width(
+            &format!(
+                "Contents: {} workflows, {} prompts, {} skills, {} docs",
+                pack.manifest.contents.workflows.len(),
+                pack.manifest.contents.prompts.len(),
+                pack.manifest.contents.skills.len(),
+                pack.manifest.contents.docs.len(),
+            ),
+            w,
+            theme.ellipsis(),
+        ),
+        theme.tone(Tone::Info),
+    )));
+    for wf in &pack.manifest.contents.workflows {
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(&format!("  workflow: {wf}"), w, theme.ellipsis()),
+            theme.body(),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// Renders the Providers health and binary availability view.
+pub(crate) fn render_providers(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(8),
+            Constraint::Length(1),
+        ])
+        .split(area);
+    let Some(&header_area) = chunks.first() else {
+        return;
+    };
+    let Some(&body_area) = chunks.get(1) else {
+        return;
+    };
+    let Some(&status_area) = chunks.get(2) else {
+        return;
+    };
+
+    render_cockpit_header(frame, header_area, app, theme);
+
+    let block = Block::default()
+        .title(format!(" Providers ({}) ", app.providers.len()))
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.border(true))
+        .style(theme.surface());
+    let body_inner = block.inner(body_area);
+    let w = usize::from(body_inner.width).max(1);
+    let h = usize::from(body_inner.height).max(1);
+
+    let mut lines = Vec::new();
+    if app.providers.is_empty() {
+        lines.push(Line::from(Span::styled(
+            truncate_to_width("No providers reported by daemon.", w, theme.ellipsis()),
+            theme.muted(),
+        )));
+    } else {
+        let sel = app
+            .selected_provider
+            .min(app.providers.len().saturating_sub(1));
+        let (start, end) = compute_cursor_span(app.providers.len(), sel, h);
+        for (idx, p) in app
+            .providers
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(end.saturating_sub(start))
+        {
+            let is_sel = idx == sel;
+            let cursor = if is_sel { theme.cursor_glyph() } else { " " };
+            let state = if p.available { "ready" } else { "missing" };
+            let ipc = if p.loopback_ipc { "loopback" } else { "egress" };
+            let hosts = if p.hosts.is_empty() {
+                "none".to_string()
+            } else {
+                p.hosts.join(", ")
+            };
+            let row = format!(
+                "{cursor} {:<10} [{state:<7}] {:<12} ({ipc}) hosts: {hosts}",
+                truncate_to_width(&p.id, 10, theme.ellipsis()),
+                truncate_to_width(&p.binary, 12, theme.ellipsis()),
+            );
+            let style = if is_sel {
+                theme.selected()
+            } else if p.available {
+                theme.tone(Tone::Success)
+            } else {
+                theme.tone(Tone::Warning)
+            };
+            lines.push(Line::from(Span::styled(
+                pad_to_width(&row, w, theme.ellipsis()),
+                style,
+            )));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), body_area);
+
+    render_status_bar(
+        frame,
+        status_area,
+        "NORMAL",
+        "Providers",
+        "j/k move | r refresh | 1-8 views | : palette | ? keys",
+        theme,
+    );
+}
+
+/// Renders the Daemon runtime status view.
+pub(crate) fn render_daemon(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(8),
+            Constraint::Length(1),
+        ])
+        .split(area);
+    let Some(&header_area) = chunks.first() else {
+        return;
+    };
+    let Some(&body_area) = chunks.get(1) else {
+        return;
+    };
+    let Some(&status_area) = chunks.get(2) else {
+        return;
+    };
+
+    render_cockpit_header(frame, header_area, app, theme);
+
+    let block = Block::default()
+        .title(" Daemon Status ")
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.border(true))
+        .style(theme.surface());
+    let inner = block.inner(body_area);
+    let w = usize::from(inner.width).max(1);
+
+    let mut lines = Vec::new();
+    if let Some(d) = &app.daemon_status {
+        let pairs: Vec<(&str, String)> = vec![
+            ("Version", d.version.clone()),
+            ("Uptime", format!("{}s", d.uptime_secs)),
+            ("Sandbox", d.sandbox_backend.clone()),
+            ("Live runs", d.live_runs.to_string()),
+            ("Waiting runs", d.waiting_runs.to_string()),
+            ("Active clients", d.active_clients.to_string()),
+            ("Failed deliveries", d.failed_deliveries.to_string()),
+            ("Socket", d.socket_path.clone()),
+            (
+                "Build ID",
+                d.build_id.clone().unwrap_or_else(|| "unknown".to_string()),
+            ),
+            (
+                "Executable",
+                d.exe_path.clone().unwrap_or_else(|| "unknown".to_string()),
+            ),
+            (
+                "Stream",
+                if app.connection.connected {
+                    format!("connected (rev {})", app.connection.last_revision)
+                } else {
+                    "offline".to_string()
+                },
+            ),
+        ];
+        for (k, v) in pairs {
+            lines.push(Line::from(Span::styled(
+                truncate_to_width(&format!("{k:<18} {v}"), w, theme.ellipsis()),
+                theme.body(),
+            )));
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            truncate_to_width("Loading daemon status...", w, theme.ellipsis()),
+            theme.muted(),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), body_area);
+
+    render_status_bar(
+        frame,
+        status_area,
+        "NORMAL",
+        "Daemon",
+        "r refresh | 1-8 views | : palette | ? keys",
+        theme,
+    );
+}
+
+/// Renders the external `$EDITOR` diagnostics and CAS conflict recovery screen.
+pub(crate) fn render_editor_diagnostics(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &TuiApp,
+    theme: &TuiTheme,
+) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(8),
+            Constraint::Length(1),
+        ])
+        .split(area);
+    let Some(&header_area) = chunks.first() else {
+        return;
+    };
+    let Some(&body_area) = chunks.get(1) else {
+        return;
+    };
+    let Some(&status_area) = chunks.get(2) else {
+        return;
+    };
+
+    render_cockpit_header(frame, header_area, app, theme);
+
+    let Some(recovery) = &app.editor_recovery else {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "No active editor recovery buffer.",
+                theme.muted(),
+            ))),
+            body_area,
+        );
+        render_status_bar(frame, status_area, "NORMAL", "Editor", "q back", theme);
+        return;
+    };
+
+    let block_title = if recovery.conflict_notice.is_some() {
+        format!(" Conflict {} {} ", theme.sep(), recovery.label)
+    } else {
+        format!(" Diagnostics {} {} ", theme.sep(), recovery.label)
+    };
+    let block = Block::default()
+        .title(block_title)
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.tone(Tone::Warning))
+        .style(theme.surface());
+    let inner = block.inner(body_area);
+    let w = usize::from(inner.width).max(1);
+    let h = usize::from(inner.height).max(1);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if let Some(conflict) = &recovery.conflict_notice {
+        for chunk in hard_wrap_tokens(conflict, w) {
+            lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Danger))));
+        }
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(
+                "Your edited buffer is preserved. Press e to reopen, r to reload latest revision, or q to discard.",
+                w,
+                theme.ellipsis(),
+            ),
+            theme.body(),
+        )));
+    } else if let Some(err_msg) = &recovery.editor_error {
+        for chunk in hard_wrap_tokens(err_msg, w) {
+            lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Danger))));
+        }
+    }
+
+    if !recovery.diagnostics.is_empty() {
+        let diag_noun = if recovery.diagnostics.len() == 1 {
+            "diagnostic"
+        } else {
+            "diagnostics"
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(
+                &format!(
+                    "Check failed: {} {diag_noun} - edited buffer retained",
+                    recovery.diagnostics.len()
+                ),
+                w,
+                theme.ellipsis(),
+            ),
+            theme.tone(Tone::Warning),
+        )));
+        lines.push(Line::default());
+        for diag in &recovery.diagnostics {
+            for raw_line in format_diagnostic_snippet(&recovery.label, &recovery.source, diag) {
+                let style = if raw_line.starts_with("error[") {
+                    theme.tone(Tone::Danger)
+                } else if raw_line.starts_with("help:") {
+                    theme.tone(Tone::Info)
+                } else {
+                    theme.body()
+                };
+                lines.push(Line::from(Span::styled(
+                    truncate_to_width(&raw_line, w, theme.ellipsis()),
+                    style,
+                )));
+            }
+            lines.push(Line::default());
+        }
+    }
+
+    if let Some(first_line) = recovery.first_error_line() {
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(
+                &format!("Press e to reopen the recovery buffer at line {first_line}."),
+                w,
+                theme.ellipsis(),
+            ),
+            theme.muted(),
+        )));
+    }
+
+    if recovery.confirm_discard {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(
+                "Discard unsaved edits? Press Enter to confirm discard or Esc to keep editing.",
+                w,
+                theme.ellipsis(),
+            ),
+            theme.tone(Tone::Danger),
+        )));
+    }
+
+    let max_scroll = lines.len().saturating_sub(h);
+    let offset = recovery.scroll.min(max_scroll);
+    let visible: Vec<Line<'static>> = lines.into_iter().skip(offset).take(h).collect();
+    frame.render_widget(Paragraph::new(visible).block(block), body_area);
+
+    let hints = if recovery.confirm_discard {
+        "Enter discard edits | Esc keep buffer"
+    } else if recovery.conflict_notice.is_some() {
+        "e reopen editor | r reload latest | j/k scroll | q discard"
+    } else {
+        "e reopen at line | j/k scroll | q discard | Ctrl+Z suspend"
+    };
+    render_status_bar(frame, status_area, "EDITOR", &recovery.label, hints, theme);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparkline_renders_braille_block_and_ascii_from_single_bucket_array_with_gaps() {
+        let buckets: Vec<Option<f64>> = vec![
+            Some(0.0),
+            Some(10.0),
+            None,
+            None,
+            Some(5.0),
+            Some(10.0),
+            Some(2.0),
+            None,
+        ];
+        let braille = render_sparkline(&buckets, 0.0, 10.0, SparklineStyle::Braille);
+        let block = render_sparkline(&buckets, 0.0, 10.0, SparklineStyle::Block);
+        let ascii = render_sparkline(&buckets, 0.0, 10.0, SparklineStyle::Ascii);
+
+        assert_eq!(braille.chars().count(), 4);
+        assert_eq!(block.chars().count(), 4);
+        assert_eq!(ascii.chars().count(), 4);
+
+        // Missing bucket pair renders as space gap across all styles (never disguised as zero).
+        assert_eq!(braille.chars().nth(1), Some(' '));
+        assert_eq!(block.chars().nth(1), Some(' '));
+        assert_eq!(ascii.chars().nth(1), Some(' '));
+
+        // ASCII fallback is strictly 7-bit ASCII.
+        assert!(ascii.is_ascii(), "ascii sparkline must be ASCII: {ascii:?}");
+        // Braille characters live strictly in U+2800..=U+28FF (or space for gaps).
+        assert!(
+            braille
+                .chars()
+                .all(|c| c == ' ' || ('\u{2800}'..='\u{28FF}').contains(&c)),
+            "braille sparkline invalid chars: {braille:?}"
+        );
+    }
+}

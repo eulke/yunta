@@ -97,6 +97,8 @@ jobs:
       run: cargo build --bin yunta --locked
     - name: workspace unit, integration, and property tests
       run: cargo test --workspace --locked
+    - name: TUI 200-row frame render latency budget
+      run: cargo bench -p yunta-tui --bench render_frame --locked
   test-linux-container:
     runs-on: ubuntu-26.04
     timeout-minutes: 15
@@ -187,6 +189,8 @@ jobs:
       run: cargo build --bin yunta --locked
     - name: workspace unit, integration, and property tests
       run: cargo test --workspace --locked
+    - name: TUI 200-row frame render latency budget
+      run: cargo bench -p yunta-tui --bench render_frame --locked
   web:
     runs-on: ubuntu-26.04
     timeout-minutes: 20

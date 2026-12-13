@@ -181,7 +181,7 @@ nodes:
             }
         }
 
-        async fn call(&mut self, id: u64, name: &str, args: Value) -> Value {
+        async fn call_raw(&mut self, id: u64, name: &str, args: Value) -> Value {
             use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
             let req = json!({
                 "jsonrpc": "2.0",
@@ -200,7 +200,11 @@ nodes:
             let mut raw = String::new();
             let n = self.reader.read_line(&mut raw).await.unwrap();
             assert!(n > 0, "unexpected EOF on MCP call `{name}`");
-            let parsed: Value = serde_json::from_str(raw.trim()).unwrap();
+            serde_json::from_str(raw.trim()).unwrap()
+        }
+
+        async fn call(&mut self, id: u64, name: &str, args: Value) -> Value {
+            let parsed = self.call_raw(id, name, args).await;
             assert_eq!(
                 parsed["result"]["isError"],
                 Value::Bool(false),
@@ -231,8 +235,8 @@ nodes:
             run_cli_with_transport(&argv(&["--json", "run", "parity", "Ship parity"]), &cli_tx)
                 .await;
         assert_eq!(
-            cli_start.exit_code, 0,
-            "cli run failed: {}",
+            cli_start.exit_code, 3,
+            "attached run settling on waiting gate must exit 3: {}",
             cli_start.stderr
         );
         let cli_run: Value = serde_json::from_str(&cli_start.stdout).unwrap();
@@ -305,8 +309,8 @@ nodes:
                 }),
             )
             .await;
-        let mcp_after_go = mcp
-            .call(
+        let step1 = mcp
+            .call_raw(
                 3,
                 "decision_resolve",
                 json!({
@@ -314,6 +318,28 @@ nodes:
                     "decision_id": mcp_dec_id,
                     "option": "go",
                     "text": "Ship it"
+                }),
+            )
+            .await;
+        assert_eq!(
+            step1["error"]["code"],
+            json!(-32002),
+            "decision_resolve without confirmation_token must return -32002: {step1}"
+        );
+        let confirm_tok = step1["error"]["data"]["confirmation_token"]
+            .as_str()
+            .expect("step-1 confirmation_token")
+            .to_string();
+        let mcp_after_go = mcp
+            .call(
+                30,
+                "decision_resolve",
+                json!({
+                    "run_id": mcp_run_id,
+                    "decision_id": mcp_dec_id,
+                    "option": "go",
+                    "text": "Ship it",
+                    "confirmation_token": confirm_tok
                 }),
             )
             .await;
@@ -654,8 +680,8 @@ nodes:
         )
         .await;
         assert_eq!(
-            bad.exit_code, 1,
-            "invalid config must fail check; stdout={}, stderr={}",
+            bad.exit_code, 2,
+            "invalid config must fail check with exit 2; stdout={}, stderr={}",
             bad.stdout, bad.stderr
         );
 
@@ -726,7 +752,11 @@ nodes:
 
         let started =
             run_cli_with_transport(&argv(&["--json", "run", "parity", "Grant test"]), &tx).await;
-        assert_eq!(started.exit_code, 0, "run failed: {}", started.stderr);
+        assert_eq!(
+            started.exit_code, 3,
+            "attached run settling on waiting gate must exit 3: {}",
+            started.stderr
+        );
         let run_json: Value = serde_json::from_str(&started.stdout).unwrap();
         let run_id_str = run_json["id"].as_str().unwrap().to_string();
         let run_id = RunId::parse(&run_id_str).unwrap();
@@ -992,10 +1022,10 @@ nodes:
             person_ok.stderr
         );
 
-        // `--scope project` fails on broken project config.
+        // `--scope project` fails validation (exit 2) on broken project config.
         let proj_bad =
             run_cli_with_transport(&argv(&["check", "--config", "--scope", "project"]), &tx).await;
-        assert_eq!(proj_bad.exit_code, 1);
+        assert_eq!(proj_bad.exit_code, 2);
 
         // `yunta doctor` fails (exit 1) when default config layers have diagnostics.
         let doc_bad = run_cli_with_transport(&argv(&["doctor"]), &tx).await;

@@ -5,6 +5,9 @@
 //! buttons + optional single-use `gate_link` URL button) alongside stripped plain-text
 //! fallback strings for Slack notifications and screen readers.
 
+use std::collections::BTreeSet;
+
+use serde_json::{json, Value};
 use slack_blocks::blocks::{Actions, Section};
 use slack_blocks::compose::text::Mrkdwn;
 use slack_blocks::elems::Button;
@@ -12,16 +15,67 @@ use slack_blocks::Block;
 use surco_markdown::{Limits, Message};
 use url::Url;
 use yunta_domain::document::Receipt;
+use yunta_domain::id::OptionId;
 use yunta_protocol::views::{DecisionView, RunView};
 
-use crate::{SlackButton, SlackDecisionCard};
+use crate::{SlackButton, SlackDecisionCard, SLACK_TEXT_LIMIT};
 
 /// Maximum number of action buttons placed in one Slack `actions` block (`5` per Slack Block Kit spec).
 const MAX_SLACK_BUTTONS_PER_ACTIONS_BLOCK: usize = 5;
 
+/// Strict character ceiling for Slack modal titles and action button labels (`24` characters per Slack Block Kit modal title budget).
+pub const SLACK_LABEL_MAX_CHARS: usize = 24;
+
+/// Length of the ASCII ellipsis suffix (`"..."`) used when truncating Slack labels.
+const SLACK_ELLIPSIS_CHARS: usize = 3;
+
+/// Truncates a Slack modal title or button label to at most `max_chars` Unicode characters,
+/// collapsing internal whitespace so Block Kit payload validation always succeeds.
+#[must_use]
+pub fn truncate_slack_label(raw: &str, max_chars: usize) -> String {
+    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = normalized.chars().count();
+    if count <= max_chars {
+        return normalized;
+    }
+    if max_chars <= SLACK_ELLIPSIS_CHARS {
+        return normalized.chars().take(max_chars).collect();
+    }
+    let keep = max_chars - SLACK_ELLIPSIS_CHARS;
+    let mut out: String = normalized.chars().take(keep).collect();
+    out.push_str("...");
+    out
+}
+
+/// Returns the ordered list of reviewable place keys for a [`DecisionView`] used
+/// to track shared actor `openedPlaces` progress across Web and Slack.
+#[must_use]
+pub fn decision_review_places(decision: &DecisionView) -> Vec<String> {
+    let mut places = Vec::new();
+    if decision.plan.is_some() {
+        places.push("plan".to_string());
+    }
+    if decision.questions.is_some() {
+        places.push("questions".to_string());
+    }
+    if !decision.findings.is_empty() {
+        places.push("findings".to_string());
+    }
+    for path in decision.diff_files.keys() {
+        places.push(format!("diff:{path}"));
+    }
+    for path in decision.proof_files.keys() {
+        places.push(format!("proof:{path}"));
+    }
+    if places.is_empty() {
+        places.push("plan".to_string());
+    }
+    places
+}
+
 /// Formats a [`DecisionView`] as a [`SlackDecisionCard`] with validated `slack-blocks`
-/// Block Kit blocks, option buttons, optional single-use `gate_link` URL button, and
-/// plain-text notification fallback.
+/// Block Kit blocks, option buttons (bounded to 24 characters), optional single-use
+/// `gate_link` URL button, and plain-text notification fallback.
 #[must_use]
 pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> SlackDecisionCard {
     let doc = yunta_render::plan::render_decision(decision);
@@ -55,7 +109,7 @@ pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> 
         .filter(|entry| entry.offered)
         .map(|entry| SlackButton {
             action_id: format!("yunta:decide:{}:{}", decision.id, entry.option),
-            label: entry.option.to_string(),
+            label: truncate_slack_label(&entry.option.to_string(), SLACK_LABEL_MAX_CHARS),
             value: format!("{}:{}:{}", decision.run, decision.id, entry.option),
         })
         .collect();
@@ -72,10 +126,16 @@ pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> 
         .collect();
 
     if let Some(link) = gate_link.and_then(|raw| Url::parse(raw).ok()) {
+        let anchor_value = link
+            .query_pairs()
+            .find(|(k, _)| k == "place")
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_else(|| "plan".to_string());
         action_buttons.push(
             Button::builder()
-                .text("Open in Yunta")
+                .text(truncate_slack_label("Open in Yunta", SLACK_LABEL_MAX_CHARS))
                 .action_id(format!("yunta:gate_link:{}", decision.id))
+                .value(anchor_value)
                 .url(link.to_string())
                 .build(),
         );
@@ -100,6 +160,102 @@ pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> 
         buttons,
         blocks,
     }
+}
+
+/// Builds the 2-step Slack Block Kit confirmation modal for `option`, obeying
+/// the strict 24-character title budget and disclosing consequence routing,
+/// accepted major/blocking findings, note destinations, `reviewRev`, and
+/// shared actor `openedPlaces` progress.
+#[must_use]
+pub fn build_confirmation_modal(
+    decision: &DecisionView,
+    option: &OptionId,
+    review_rev: u64,
+    opened_places: &BTreeSet<String>,
+    private_metadata: &str,
+) -> Value {
+    let all_places = decision_review_places(decision);
+    let unopened_places: Vec<String> = all_places
+        .iter()
+        .filter(|place| !opened_places.contains(place.as_str()))
+        .cloned()
+        .collect();
+    let opened_count = all_places.len().saturating_sub(unopened_places.len());
+    let total_places = all_places.len();
+
+    let consequences = decision
+        .menu
+        .iter()
+        .enumerate()
+        .find(|(_, entry)| &entry.option == option)
+        .map(|(idx, entry)| {
+            yunta_render::plan::format_confirm_consequences(
+                idx + 1,
+                entry,
+                decision,
+                &unopened_places,
+            )
+        })
+        .unwrap_or_else(|| vec![format!("Select option `{option}`.")]);
+
+    let note_count = decision.notes.len();
+    let note_noun = if note_count == 1 { "note" } else { "notes" };
+    let summary_text = format!(
+        "*Decision:* `{}` · *Option:* `{option}`\n*Reviewed places:* {opened_count}/{total_places} · *Review revision:* r{review_rev} ({note_count} {note_noun})",
+        decision.node,
+    );
+    let mut consequence_md = String::from("*Consequences before commit:*\n");
+    for line in &consequences {
+        consequence_md.push_str("• ");
+        consequence_md.push_str(line);
+        consequence_md.push('\n');
+    }
+    if consequence_md.len() > SLACK_TEXT_LIMIT {
+        let mut end = SLACK_TEXT_LIMIT.saturating_sub(SLACK_ELLIPSIS_CHARS);
+        while end > 0 && !consequence_md.is_char_boundary(end) {
+            end -= 1;
+        }
+        consequence_md.truncate(end);
+        consequence_md.push_str("...");
+    }
+
+    let title_text = truncate_slack_label(&format!("Confirm: {option}"), SLACK_LABEL_MAX_CHARS);
+    let submit_text = truncate_slack_label("Confirm decision", SLACK_LABEL_MAX_CHARS);
+    let close_text = truncate_slack_label("Cancel", SLACK_LABEL_MAX_CHARS);
+
+    json!({
+        "type": "modal",
+        "callback_id": "yunta:confirm",
+        "title": {
+            "type": "plain_text",
+            "text": title_text,
+        },
+        "submit": {
+            "type": "plain_text",
+            "text": submit_text,
+        },
+        "close": {
+            "type": "plain_text",
+            "text": close_text,
+        },
+        "private_metadata": private_metadata,
+        "blocks": [
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": summary_text,
+                }
+            },
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": consequence_md,
+                }
+            }
+        ]
+    })
 }
 
 /// Builds a single Markdown section Block Kit block.

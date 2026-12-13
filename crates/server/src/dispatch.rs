@@ -1209,6 +1209,18 @@ impl Dispatcher {
                     Some(run_id) => Some(self.engine.get_run(run_id)?),
                     None => None,
                 };
+                if let (Some(name), Some(run)) = (p.workflow.as_deref(), run_opt.as_ref()) {
+                    if !name.trim().is_empty() && name != run.workflow {
+                        return Err(ProtocolError::invalid(
+                            "workflow_run_mismatch",
+                            format!(
+                                "run `{}` belongs to workflow `{}`, not `{name}`",
+                                run.id.as_str(),
+                                run.workflow
+                            ),
+                        ));
+                    }
+                }
                 let workflow_name = match (p.workflow.as_deref(), run_opt.as_ref()) {
                     (Some(name), _) if !name.trim().is_empty() => name.to_string(),
                     (_, Some(run)) => run.workflow.clone(),
@@ -1229,8 +1241,25 @@ impl Dispatcher {
                     yunta_engine::workflows::WorkflowStore::build_graph(&workflow_name, &wf);
                 if let Some(run) = run_opt {
                     for n in &mut graph.nodes {
-                        if let Some(rn) = run.route.nodes.iter().find(|r| r.path.as_str() == n.id) {
-                            n.status = Some(rn.status.clone());
+                        let open_gate = run
+                            .decisions
+                            .iter()
+                            .any(|d| d.open && d.node.as_str() == n.id);
+                        if open_gate {
+                            n.status = Some("waiting".to_string());
+                        } else if let Some(rn) =
+                            run.route.nodes.iter().find(|r| r.path.as_str() == n.id)
+                        {
+                            let normalized = match rn.status.as_str() {
+                                "finished" => "done",
+                                "parked" => "stopped",
+                                other => other,
+                            };
+                            n.status = Some(normalized.to_string());
+                        } else if n.standby {
+                            n.status = Some("standby".to_string());
+                        } else {
+                            n.status = Some("pending".to_string());
                         }
                     }
                 }
@@ -1468,6 +1497,24 @@ impl Dispatcher {
                             tracker.remove(rid);
                         }
                     }
+                    let primary_run = res
+                        .deleted_runs
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(RunId::example);
+                    self.outbox.record(
+                        "RunsPruned",
+                        primary_run,
+                        json!({
+                            "event": "RunsPruned",
+                            "include_finished": p.include_finished,
+                            "deleted_runs": res.deleted_runs,
+                            "removed_trees": res.removed_trees,
+                            "removed_branches": res.removed_branches,
+                            "removed_blobs": res.removed_blobs,
+                            "reclaimed_bytes": res.reclaimed_bytes,
+                        }),
+                    );
                 }
                 to_val(res)
             }

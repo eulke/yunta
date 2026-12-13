@@ -532,7 +532,18 @@ pub async fn execute_parsed(
             ctx.exec(Method::RunDelete, json!({ "run_id": run, "force": force }))
                 .await
         }
-        Command::Prune { finished, dry_run } => {
+        Command::Prune {
+            finished,
+            dry_run,
+            apply,
+        } => {
+            if !dry_run && !apply {
+                return CliOutput::err(
+                    "yunta prune: specify `--dry-run` to preview or `--apply` to delete eligible runs\n"
+                        .into(),
+                    2,
+                );
+            }
             ctx.exec(
                 Method::RunPrune,
                 json!({ "include_finished": finished, "dry_run": dry_run }),
@@ -648,23 +659,51 @@ pub fn format_method_output(
     stream: StreamContext,
     graph_format: Option<&str>,
 ) -> CliOutput {
+    let validation_failed = matches!(method, Method::WorkflowCheck | Method::ConfigCheck)
+        && val.get("ok").and_then(Value::as_bool) == Some(false);
     let check_failed = matches!(
         method,
-        Method::WorkflowCheck
-            | Method::ConfigCheck
-            | Method::RunVerify
-            | Method::MergeQueueVerify
-            | Method::InitiativeCheck
-            | Method::PackAudit
+        Method::RunVerify | Method::MergeQueueVerify | Method::InitiativeCheck | Method::PackAudit
     ) && val.get("ok").and_then(Value::as_bool) == Some(false);
+    let exit_code = if validation_failed {
+        2
+    } else if check_failed {
+        1
+    } else {
+        0
+    };
+
+    if method == Method::WorkflowGraph {
+        if matches!(graph_format, Some("mermaid" | "dot")) && (flags.json || flags.tsv) {
+            return CliOutput::err(
+                "yunta graph: `--format mermaid|dot` cannot be combined with `--json` or `--tsv`\n"
+                    .into(),
+                2,
+            );
+        }
+        if graph_format == Some("json") {
+            let pretty = serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string());
+            return CliOutput::ok(format!("{pretty}\n"));
+        }
+    }
 
     if flags.json {
         let pretty = serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string());
         return CliOutput {
             stdout: format!("{pretty}\n"),
             stderr: String::new(),
-            exit_code: u8::from(check_failed),
+            exit_code,
         };
+    }
+
+    if flags.tsv {
+        if let Some(tsv) = format_tsv_output(method, val) {
+            return CliOutput {
+                stdout: tsv,
+                stderr: String::new(),
+                exit_code,
+            };
+        }
     }
 
     if method == Method::WorkflowGraph {
@@ -695,15 +734,149 @@ pub fn format_method_output(
     }
 
     if let Some(doc) = yunta_render::views::render_method_result(method, val) {
-        let rendered = draw_doc(&doc, flags, check_failed, stream);
-        if check_failed {
-            return CliOutput::err(rendered, 1);
+        let is_err = exit_code != 0;
+        let rendered = draw_doc(&doc, flags, is_err, stream);
+        if is_err {
+            return CliOutput::err(rendered, exit_code);
         }
         return CliOutput::ok(rendered);
     }
 
     let pretty = serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string());
-    CliOutput::ok(format!("{pretty}\n"))
+    CliOutput {
+        stdout: format!("{pretty}\n"),
+        stderr: String::new(),
+        exit_code,
+    }
+}
+
+/// Escapes one TSV field (`\\`, `\t`, `\n`, `\r`, and control characters) so records
+/// are strictly pipe-safe with literal `\t` column separators and trailing `\n`.
+fn escape_tsv_field(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn tsv_line(fields: &[String]) -> String {
+    let escaped: Vec<String> = fields.iter().map(|f| escape_tsv_field(f)).collect();
+    format!("{}\n", escaped.join("\t"))
+}
+
+/// Formats protocol payloads into deterministic headerless TSV for `--tsv` pipelines.
+fn format_tsv_output(method: Method, val: &Value) -> Option<String> {
+    match method {
+        Method::RunList => {
+            let page = serde_json::from_value::<
+                yunta_protocol::views::Page<yunta_protocol::views::RunView>,
+            >(val.clone())
+            .ok()?;
+            let mut out = String::new();
+            for run in yunta_render::views::ordered_runs(&page.items) {
+                let status = yunta_render::views::run_status_label(run.status).to_string();
+                let req = run.request.as_deref().unwrap_or("");
+                out.push_str(&tsv_line(&[
+                    run.id.as_str().to_string(),
+                    status,
+                    run.workflow.clone(),
+                    run.revision.to_string(),
+                    req.to_string(),
+                ]));
+            }
+            Some(out)
+        }
+        Method::WorkflowList => {
+            let page = serde_json::from_value::<
+                yunta_protocol::views::Page<yunta_protocol::views::WorkflowSummaryView>,
+            >(val.clone())
+            .ok()?;
+            let mut out = String::new();
+            for wf in page.items {
+                let place = match wf.place {
+                    yunta_protocol::views::WorkflowPlace::Project => "project".to_string(),
+                    yunta_protocol::views::WorkflowPlace::Person => "person".to_string(),
+                    yunta_protocol::views::WorkflowPlace::OtherProject { project } => {
+                        format!("project:{project}")
+                    }
+                };
+                out.push_str(&tsv_line(&[
+                    wf.name,
+                    place,
+                    wf.node_count.to_string(),
+                    wf.description,
+                ]));
+            }
+            Some(out)
+        }
+        Method::WorkflowGraph => {
+            let graph = serde_json::from_value::<WorkflowGraphView>(val.clone()).ok()?;
+            let mut out = String::new();
+            for n in graph.nodes {
+                out.push_str(&tsv_line(&[
+                    "node".to_string(),
+                    n.id,
+                    n.kind,
+                    n.status.unwrap_or_default(),
+                    n.standby.to_string(),
+                ]));
+            }
+            for e in graph.edges {
+                out.push_str(&tsv_line(&[
+                    "edge".to_string(),
+                    e.from,
+                    e.to,
+                    e.kind,
+                    e.label,
+                ]));
+            }
+            Some(out)
+        }
+        Method::RunPrune => {
+            let res =
+                serde_json::from_value::<yunta_protocol::methods::RunPruneResult>(val.clone())
+                    .ok()?;
+            let action = if res.dry_run { "preview" } else { "pruned" };
+            let mut out = String::new();
+            for id in res.deleted_runs {
+                out.push_str(&tsv_line(&[
+                    action.to_string(),
+                    id.as_str().to_string(),
+                    res.removed_trees.len().to_string(),
+                    res.reclaimed_bytes.to_string(),
+                ]));
+            }
+            Some(out)
+        }
+        Method::DecisionNote => {
+            let dec =
+                serde_json::from_value::<yunta_protocol::views::DecisionView>(val.clone()).ok()?;
+            let mut out = String::new();
+            if let Some(last) = dec.notes.last() {
+                let (p_start, p_end) = last.passage.map_or((String::new(), String::new()), |p| {
+                    (p.start.to_string(), p.end.to_string())
+                });
+                out.push_str(&tsv_line(&[
+                    dec.run.as_str().to_string(),
+                    dec.id.as_str().to_string(),
+                    last.part.to_string(),
+                    p_start,
+                    p_end,
+                    last.text.clone(),
+                ]));
+            }
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
 /// Renders a [`ProtocolError`] to [`CliOutput`] honoring `--json`, color, and TTY width.

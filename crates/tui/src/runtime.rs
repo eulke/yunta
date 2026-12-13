@@ -20,12 +20,13 @@ use surco_cli::ColorWhen;
 use surco_tty::{KeyCode, RawOptions, RawTerminal, Reader, TtyEvent};
 use tokio::sync::{broadcast, mpsc};
 use yunta_client::core::ClientCore;
-use yunta_protocol::error::ProtocolError;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::Method;
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{RunView, RunViewSurface};
 
 use crate::backend::SurcoTtyBackend;
+use crate::editor::run_external_editor;
 use crate::intent::{decode_push_notification, Effect, News, PushOutcome};
 use crate::state::{InitialView, TuiApp, TuiExit};
 use crate::theme::TuiTheme;
@@ -403,7 +404,22 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
     let params = effect.to_rpc_params();
     match transport.invoke(method, params).await {
         Ok(val) => effect.decode_response(val),
-        Err(err) => News::Error(err),
+        Err(err) => match (&effect, err.code) {
+            (Effect::GetMetricsSummary, ErrorCode::Forbidden | ErrorCode::Refused) => {
+                News::MetricsPolicyDisabled(err.fix)
+            }
+            (Effect::SaveWorkflow { name, .. }, ErrorCode::Conflict) => {
+                News::WorkflowSaveConflict {
+                    name: name.clone(),
+                    message: err.fix,
+                }
+            }
+            (Effect::SaveConfig { scope, .. }, ErrorCode::Conflict) => News::ConfigSaveConflict {
+                scope: *scope,
+                message: err.fix,
+            },
+            _ => News::Error(err),
+        },
     }
 }
 
@@ -512,6 +528,10 @@ async fn event_loop<T: TuiTransport + 'static>(
                     if let Some(news) = maybe_news {
                         let follow_up = app.apply_news(news);
                         performer.dispatch_all(follow_up, news_tx);
+                        if run_pending_editor(terminal, reader, app, performer, news_tx)? {
+                            pending_redraw_deadline = None;
+                            terminal.draw(|frame| render_frame(frame, app, theme))?;
+                        }
                     }
                 }
             }
@@ -533,7 +553,11 @@ async fn event_loop<T: TuiTransport + 'static>(
                     if let Some(news) = maybe_news {
                         let follow_up = app.apply_news(news);
                         performer.dispatch_all(follow_up, news_tx);
-                        pending_redraw_deadline = Some(tokio::time::Instant::now() + coalesce);
+                        if run_pending_editor(terminal, reader, app, performer, news_tx)? {
+                            terminal.draw(|frame| render_frame(frame, app, theme))?;
+                        } else {
+                            pending_redraw_deadline = Some(tokio::time::Instant::now() + coalesce);
+                        }
                     }
                 }
             }
@@ -569,6 +593,10 @@ fn handle_tty_event<T: TuiTransport + 'static>(
                 suspend_and_recover(terminal, reader, app)?;
                 return Ok(None);
             }
+            let ran_editor = run_pending_editor(terminal, reader, app, performer, news_tx)?;
+            if ran_editor {
+                return Ok(None);
+            }
             Ok(outcome.exit)
         }
         TtyEvent::Paste(raw) => {
@@ -602,18 +630,50 @@ fn handle_tty_event<T: TuiTransport + 'static>(
     }
 }
 
+fn run_pending_editor<T: TuiTransport + 'static>(
+    terminal: &mut Terminal<SurcoTtyBackend<&mut RawTerminal>>,
+    reader: &Reader,
+    app: &mut TuiApp,
+    performer: &DaemonPerformer<T>,
+    news_tx: &mpsc::UnboundedSender<News>,
+) -> Result<bool, TuiError> {
+    let Some(req) = app.take_pending_editor_request() else {
+        return Ok(false);
+    };
+    let outcome = terminal
+        .backend_mut()
+        .sink_mut()
+        .with_released_terminal(Some(reader), || run_external_editor(&req))?;
+    if let Ok(sz) = terminal.size() {
+        app.on_resize(sz.width, sz.height);
+    }
+    terminal.clear()?;
+    let follow_up = app.apply_editor_outcome(outcome);
+    performer.dispatch_all(follow_up, news_tx);
+    Ok(true)
+}
+
 fn suspend_and_recover(
     terminal: &mut Terminal<SurcoTtyBackend<&mut RawTerminal>>,
     reader: &Reader,
     app: &mut TuiApp,
 ) -> Result<(), TuiError> {
-    terminal
+    match terminal
         .backend_mut()
         .sink_mut()
-        .suspend_with_reader(Some(reader))?;
-    if let Ok(sz) = terminal.size() {
-        app.on_resize(sz.width, sz.height);
+        .suspend_with_reader(Some(reader))
+    {
+        Ok(()) => {
+            if let Ok(sz) = terminal.size() {
+                app.on_resize(sz.width, sz.height);
+            }
+            terminal.clear()?;
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+            app.notice = Some("Shell suspend unavailable on this terminal.".to_string());
+            Ok(())
+        }
+        Err(err) => Err(TuiError::Io(err)),
     }
-    terminal.clear()?;
-    Ok(())
 }

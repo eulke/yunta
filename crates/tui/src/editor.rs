@@ -1,0 +1,506 @@
+//! Foreground `$VISUAL`/`$EDITOR` controller for lossless YAML workflow and
+//! configuration editing with span-accurate local diagnostics.
+//!
+//! This module is the sole subprocess-spawning boundary inside `yunta-tui`.
+//! It stages exact YAML bytes into an owner-only temporary file, splits
+//! `$VISUAL`/`$EDITOR` without invoking a shell, runs the editor directly while
+//! [`surco_tty::RawTerminal::with_released_terminal`] holds the paused reader
+//! and cooked terminal, and reads edited bytes back verbatim so comments,
+//! blank lines, line endings, and key ordering survive roundtrips intact.
+
+use std::io::Write;
+use std::path::Path;
+use std::process::Command;
+
+use yunta_domain::check::{check_workflow, CheckContext};
+use yunta_domain::config::{parse_config, Config, ConfigScope};
+use yunta_domain::workflow::parse_workflow;
+use yunta_domain::yaml::SourceSpan;
+use yunta_protocol::views::WorkflowPlace;
+
+use crate::intent::SettingsScope;
+
+/// Tab stop width in display cells used when expanding tabs for caret alignment.
+const TAB_STOP_WIDTH: usize = 4;
+
+/// Target source document edited in an external `$VISUAL`/`$EDITOR` session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorTarget {
+    Workflow { name: String, place: WorkflowPlace },
+    Config { scope: SettingsScope },
+}
+
+/// Request queued by [`crate::state::TuiApp`] and executed on the foreground TTY
+/// by [`crate::runtime`] via `surco_tty::RawTerminal::with_released_terminal`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorRequest {
+    pub target: EditorTarget,
+    pub label: String,
+    pub initial_source: String,
+    pub expected_revision: Option<String>,
+    pub jump_line: Option<usize>,
+}
+
+/// Span-accurate source diagnostic extracted locally from exact edited YAML bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorSpanDiagnostic {
+    pub rule: String,
+    pub message: String,
+    pub fix: String,
+    pub line: usize,
+    pub column: usize,
+    pub length: usize,
+}
+
+/// Result returned after the foreground external editor process exits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorOutcome {
+    /// Operator exited cleanly without modifying the staged YAML bytes.
+    Unchanged { label: String },
+    /// Operator saved modified YAML bytes (comments and formatting preserved verbatim).
+    Edited {
+        target: EditorTarget,
+        label: String,
+        source: String,
+        expected_revision: Option<String>,
+        local_diagnostics: Vec<EditorSpanDiagnostic>,
+    },
+    /// Editor failed to spawn or exited non-zero; any modified buffer is retained for recovery.
+    Failed {
+        target: EditorTarget,
+        label: String,
+        source: String,
+        expected_revision: Option<String>,
+        message: String,
+    },
+}
+
+/// Resolves the foreground editor argv from `$VISUAL`, `$EDITOR`, or a platform
+/// default without invoking a shell.
+#[must_use]
+pub fn resolve_editor_argv(visual: Option<&str>, editor: Option<&str>) -> Vec<String> {
+    for raw in [visual, editor].into_iter().flatten() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(parts) = shlex::split(trimmed) {
+            if !parts.is_empty() {
+                return parts;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        vec!["notepad".to_string()]
+    }
+    #[cfg(not(windows))]
+    {
+        vec!["vi".to_string()]
+    }
+}
+
+/// Appends optional line-jump arguments and the staged file path for known editors.
+pub fn append_editor_target_args(cmd: &mut Vec<String>, path: &Path, jump_line: Option<usize>) {
+    let path_str = path.to_string_lossy().to_string();
+    let Some(line) = jump_line.filter(|&l| l > 0) else {
+        cmd.push(path_str);
+        return;
+    };
+    let bin = cmd
+        .first()
+        .and_then(|p| Path::new(p).file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match bin.as_str() {
+        "vi" | "vim" | "nvim" | "nano" | "hx" | "helix" | "emacs" | "emacsclient" | "kak"
+        | "less" | "micro" | "joe" | "jed" => {
+            cmd.push(format!("+{line}"));
+            cmd.push(path_str);
+        }
+        "code" | "code-insiders" | "cursor" | "codium" => {
+            cmd.push("--wait".to_string());
+            cmd.push("--goto".to_string());
+            cmd.push(format!("{path_str}:{line}:1"));
+        }
+        _ => {
+            cmd.push(path_str);
+        }
+    }
+}
+
+/// Stages `req.initial_source` in an owner-only temp file, executes `$VISUAL`/`$EDITOR`
+/// directly (no shell), reads back the exact bytes, and extracts span diagnostics.
+#[must_use]
+pub fn run_external_editor(req: &EditorRequest) -> EditorOutcome {
+    let visual = std::env::var("VISUAL").ok();
+    let editor = std::env::var("EDITOR").ok();
+    let argv = resolve_editor_argv(visual.as_deref(), editor.as_deref());
+    run_external_editor_with_argv(req, &argv)
+}
+
+/// Executes an explicit pre-split `argv` against a staged temporary file.
+#[must_use]
+pub fn run_external_editor_with_argv(req: &EditorRequest, base_argv: &[String]) -> EditorOutcome {
+    let mut staged = match tempfile::Builder::new()
+        .prefix("yunta-edit-")
+        .suffix(".yaml")
+        .tempfile()
+    {
+        Ok(f) => f,
+        Err(err) => {
+            return EditorOutcome::Failed {
+                target: req.target.clone(),
+                label: req.label.clone(),
+                source: req.initial_source.clone(),
+                expected_revision: req.expected_revision.clone(),
+                message: format!("Could not create recovery buffer: {err}"),
+            };
+        }
+    };
+    if let Err(err) = staged
+        .as_file_mut()
+        .write_all(req.initial_source.as_bytes())
+        .and_then(|()| staged.as_file_mut().flush())
+    {
+        return EditorOutcome::Failed {
+            target: req.target.clone(),
+            label: req.label.clone(),
+            source: req.initial_source.clone(),
+            expected_revision: req.expected_revision.clone(),
+            message: format!("Could not write staged YAML: {err}"),
+        };
+    }
+
+    let mut full_argv = base_argv.to_vec();
+    append_editor_target_args(&mut full_argv, staged.path(), req.jump_line);
+    let Some((program, args)) = full_argv.split_first() else {
+        return EditorOutcome::Failed {
+            target: req.target.clone(),
+            label: req.label.clone(),
+            source: req.initial_source.clone(),
+            expected_revision: req.expected_revision.clone(),
+            message: "No editor command configured ($VISUAL or $EDITOR).".to_string(),
+        };
+    };
+
+    let status = match Command::new(program).args(args).status() {
+        Ok(s) => s,
+        Err(err) => {
+            return EditorOutcome::Failed {
+                target: req.target.clone(),
+                label: req.label.clone(),
+                source: req.initial_source.clone(),
+                expected_revision: req.expected_revision.clone(),
+                message: format!("Could not launch editor `{program}`: {err}"),
+            };
+        }
+    };
+
+    let edited = match std::fs::read_to_string(staged.path()) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return EditorOutcome::Failed {
+                target: req.target.clone(),
+                label: req.label.clone(),
+                source: req.initial_source.clone(),
+                expected_revision: req.expected_revision.clone(),
+                message: format!("Could not read edited YAML buffer: {err}"),
+            };
+        }
+    };
+
+    if !status.success() {
+        let code = status
+            .code()
+            .map_or_else(|| "signal".to_string(), |c| c.to_string());
+        return EditorOutcome::Failed {
+            target: req.target.clone(),
+            label: req.label.clone(),
+            source: edited,
+            expected_revision: req.expected_revision.clone(),
+            message: format!(
+                "Editor `{program}` exited with status {code}; edited buffer retained."
+            ),
+        };
+    }
+
+    if edited == req.initial_source {
+        return EditorOutcome::Unchanged {
+            label: req.label.clone(),
+        };
+    }
+
+    let local_diagnostics = match &req.target {
+        EditorTarget::Workflow { .. } => extract_workflow_span_diagnostics(&edited),
+        EditorTarget::Config { scope } => extract_config_span_diagnostics(&edited, *scope),
+    };
+
+    EditorOutcome::Edited {
+        target: req.target.clone(),
+        label: req.label.clone(),
+        source: edited,
+        expected_revision: req.expected_revision.clone(),
+        local_diagnostics,
+    }
+}
+
+/// Parses and validates workflow YAML locally, returning 1-based `(line, column, length)` spans.
+#[must_use]
+pub fn extract_workflow_span_diagnostics(source: &str) -> Vec<EditorSpanDiagnostic> {
+    let wf = match parse_workflow(source) {
+        Ok(wf) => wf,
+        Err(err) => {
+            let (line, column, length) = span_to_caret(source, *err.span);
+            return vec![EditorSpanDiagnostic {
+                rule: err.rule.to_string(),
+                message: err.message,
+                fix: err
+                    .fix
+                    .unwrap_or_else(|| "fix the workflow YAML syntax at this line".to_string()),
+                line,
+                column,
+                length,
+            }];
+        }
+    };
+    let config = Config::default();
+    let ctx = CheckContext::default();
+    match check_workflow(wf, &config, &ctx) {
+        Ok(_) => Vec::new(),
+        Err(diags) => diags
+            .into_iter()
+            .map(|d| {
+                let (line, column, length) = span_to_caret(source, d.span);
+                EditorSpanDiagnostic {
+                    rule: d.rule.as_str().to_string(),
+                    message: d.message,
+                    fix: d.fix,
+                    line,
+                    column,
+                    length,
+                }
+            })
+            .collect(),
+    }
+}
+
+/// Parses a layered config YAML file locally, returning any 1-based `(line, column, length)` error span.
+#[must_use]
+pub fn extract_config_span_diagnostics(
+    source: &str,
+    scope: SettingsScope,
+) -> Vec<EditorSpanDiagnostic> {
+    let cfg_scope = match scope {
+        SettingsScope::Project => ConfigScope::Project,
+        SettingsScope::Person => ConfigScope::Person,
+        SettingsScope::Organization => ConfigScope::Organization,
+    };
+    match parse_config(source, cfg_scope) {
+        Ok(_) => Vec::new(),
+        Err(err) => {
+            let (line, column, length) = span_to_caret(source, *err.span);
+            vec![EditorSpanDiagnostic {
+                rule: err.rule.to_string(),
+                message: err.message,
+                fix: err
+                    .fix
+                    .unwrap_or_else(|| "fix the configuration YAML at this line".to_string()),
+                line,
+                column,
+                length,
+            }]
+        }
+    }
+}
+
+/// Converts a [`SourceSpan`] against `source` into 1-based `(line, column, length)`.
+#[must_use]
+pub fn span_to_caret(source: &str, span: SourceSpan) -> (usize, usize, usize) {
+    let line = span.start_line.max(1);
+    let column = span.start_col.max(1);
+    let line_text = source.lines().nth(line.saturating_sub(1)).unwrap_or("");
+    let line_chars = line_text.chars().count();
+    let length = if span.end_line == span.start_line && span.end_col > span.start_col {
+        span.end_col.saturating_sub(span.start_col).max(1)
+    } else if span.end_byte > span.start_byte {
+        source
+            .get(span.start_byte..span.end_byte)
+            .and_then(|slice| slice.lines().next())
+            .map_or(1, |first| first.chars().count().max(1))
+    } else {
+        line_chars
+            .saturating_sub(column.saturating_sub(1))
+            .clamp(1, 16)
+    };
+    (line, column, length)
+}
+
+/// Renders one diagnostic with Rustc-style surrounding numbered source lines and aligned carets.
+#[must_use]
+pub fn format_diagnostic_snippet(
+    path_label: &str,
+    source: &str,
+    diag: &EditorSpanDiagnostic,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    out.push(format!("error[{}]: {}", diag.rule, diag.message));
+    out.push(format!("  --> {path_label}:{}:{}", diag.line, diag.column));
+    let lines: Vec<&str> = source.lines().collect();
+    if let Some(target_idx) = diag.line.checked_sub(1) {
+        if target_idx < lines.len() {
+            let start = target_idx.saturating_sub(1);
+            let end = (target_idx + 1).min(lines.len().saturating_sub(1));
+            let gutter_w = (end + 1).to_string().len().max(2);
+            out.push(format!("{} |", " ".repeat(gutter_w)));
+            for idx in start..=end {
+                let raw = lines.get(idx).copied().unwrap_or("");
+                let expanded = expand_tabs(raw);
+                out.push(format!("{:>gutter_w$} | {expanded}", idx + 1));
+                if idx == target_idx {
+                    let prefix_chars: String =
+                        raw.chars().take(diag.column.saturating_sub(1)).collect();
+                    let col_offset = expand_tabs(&prefix_chars).chars().count();
+                    let caret_len = diag.length.max(1);
+                    out.push(format!(
+                        "{} | {}{}",
+                        " ".repeat(gutter_w),
+                        " ".repeat(col_offset),
+                        "^".repeat(caret_len)
+                    ));
+                }
+            }
+            out.push(format!("{} |", " ".repeat(gutter_w)));
+        }
+    }
+    if !diag.fix.trim().is_empty() {
+        out.push(format!("help: {}", diag.fix.trim()));
+    }
+    out
+}
+
+fn expand_tabs(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut col = 0usize;
+    for ch in line.chars() {
+        if ch == '\t' {
+            let spaces = TAB_STOP_WIDTH - (col % TAB_STOP_WIDTH);
+            for _ in 0..spaces {
+                out.push(' ');
+            }
+            col += spaces;
+        } else {
+            out.push(ch);
+            col += 1;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_editor_argv_prefers_visual_and_splits_without_shell() {
+        let argv = resolve_editor_argv(Some("code --wait --reuse-window"), Some("vim"));
+        assert_eq!(argv, vec!["code", "--wait", "--reuse-window"]);
+
+        let fallback = resolve_editor_argv(Some("   "), Some("nvim -u NONE"));
+        assert_eq!(fallback, vec!["nvim", "-u", "NONE"]);
+    }
+
+    #[test]
+    fn append_editor_target_args_formats_line_jump_for_supported_editors() {
+        let mut vim = vec!["nvim".to_string()];
+        append_editor_target_args(&mut vim, Path::new("/tmp/a.yaml"), Some(18));
+        assert_eq!(vim, vec!["nvim", "+18", "/tmp/a.yaml"]);
+
+        let mut code = vec!["code".to_string()];
+        append_editor_target_args(&mut code, Path::new("/tmp/a.yaml"), Some(18));
+        assert_eq!(code, vec!["code", "--wait", "--goto", "/tmp/a.yaml:18:1"]);
+    }
+
+    #[test]
+    fn workflow_span_diagnostics_pinpoint_unknown_node_kind() {
+        let yaml = "\
+# keep comment
+version: 1
+description: check span
+nodes:
+  plan-gate:
+    kind: gta
+    options:
+      approve:
+        label: Approve
+";
+        let diags = extract_workflow_span_diagnostics(yaml);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].rule, "unknown-node-kind");
+        assert_eq!(diags[0].line, 6);
+        assert_eq!(diags[0].column, 11);
+        assert_eq!(diags[0].length, 3);
+        let snippet = format_diagnostic_snippet(".yunta/workflows/sample.yaml", yaml, &diags[0]);
+        assert!(snippet.iter().any(|l| l.contains("^^^")), "{snippet:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_editor_roundtrip_preserves_comments_and_retains_buffer_on_nonzero_exit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("edit.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nfile=\"$1\"\nprintf '# preserved comment\\n' > \"$file.tmp\"\ncat \"$file\" >> \"$file.tmp\"\nmv \"$file.tmp\" \"$file\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let req = EditorRequest {
+            target: EditorTarget::Workflow {
+                name: "demo".to_string(),
+                place: WorkflowPlace::Project,
+            },
+            label: "demo.yaml".to_string(),
+            initial_source: "version: 1\ndescription: demo\nnodes:\n  step:\n    kind: command\n    script: echo ok\n    on_failure:\n      \"*\": ask\n"
+                .to_string(),
+            expected_revision: Some("rev-1".to_string()),
+            jump_line: None,
+        };
+        let outcome = run_external_editor_with_argv(&req, &[script.to_string_lossy().to_string()]);
+        match outcome {
+            EditorOutcome::Edited {
+                source,
+                local_diagnostics,
+                ..
+            } => {
+                assert!(source.starts_with("# preserved comment\n"));
+                assert!(local_diagnostics.is_empty(), "{local_diagnostics:?}");
+            }
+            other => panic!("expected Edited, got {other:?}"),
+        }
+
+        // Non-zero exit retains edited content for recovery instead of discarding.
+        let fail_script = dir.path().join("fail_edit.sh");
+        std::fs::write(
+            &fail_script,
+            "#!/bin/sh\necho '# partial edit' >> \"$1\"\nexit 7\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fail_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let failed =
+            run_external_editor_with_argv(&req, &[fail_script.to_string_lossy().to_string()]);
+        match failed {
+            EditorOutcome::Failed {
+                source, message, ..
+            } => {
+                assert!(source.contains("# partial edit"));
+                assert!(message.contains("status 7"));
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+}

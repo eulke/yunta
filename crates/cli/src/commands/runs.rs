@@ -2,13 +2,19 @@
 //! steering, event stream, and browser open handlers.
 
 use std::collections::BTreeMap;
+use std::io;
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use surco_cli::LiveRegion;
+use surco_core::{Block, Document, RichText};
+use surco_term::{ColorDepth, GlyphSet};
+use surco_tokens::{Theme, Tone};
+use yunta_domain::document::{Part, Passage, QuestionType};
 use yunta_domain::event::RunStatus;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::Method;
-use yunta_protocol::views::{DecisionSummaryView, Page, PreflightReport, RunView};
+use yunta_protocol::views::{DecisionSummaryView, DecisionView, Page, PreflightReport, RunView};
 
 use super::{parse_note_address, CliOutput, CommandCtx};
 use crate::cli::{AskArg, CapArg, DecideArgs, EventsAction, EventsArgs, RunArgs};
@@ -18,6 +24,20 @@ const FOLLOW_POLL_INTERVAL_MS: u64 = 150;
 
 /// Safety resync timeout while awaiting daemon push notifications on a followed run.
 const FOLLOW_PUSH_RESYNC_MS: u64 = 2_000;
+
+/// Exit code returned when an attached `run` or `status --follow` settles on an open waiting gate.
+const EXIT_WAITING_GATE: u8 = 3;
+
+/// Exit code returned when `SIGINT` interrupts a live CLI observation.
+const EXIT_SIGINT: u8 = 130;
+
+/// Default width in cells for `LiveRegion` progress rendering when stderr width is unmeasured.
+const DEFAULT_LIVE_REGION_WIDTH: u16 = 80;
+
+enum FollowResult {
+    Settled(Value),
+    Interrupted,
+}
 
 pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput {
     let mut inputs: BTreeMap<String, String> = BTreeMap::new();
@@ -91,10 +111,15 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
     }
 
     let settled = match follow_until_settled(ctx, start_val).await {
-        Ok(v) => v,
+        Ok(FollowResult::Settled(v)) => v,
+        Ok(FollowResult::Interrupted) => return CliOutput::err(String::new(), EXIT_SIGINT),
         Err(err) => return ctx.render_error(&err),
     };
-    ctx.format_output(Method::RunStart, &settled, None)
+    let mut out = ctx.format_output(Method::RunStart, &settled, None);
+    if out.exit_code == 0 && settled_is_waiting(&settled) {
+        out.exit_code = EXIT_WAITING_GATE;
+    }
+    out
 }
 
 pub(super) async fn handle_status(
@@ -110,7 +135,8 @@ pub(super) async fn handle_status(
 
     let current = if follow {
         match follow_until_settled(ctx, initial).await {
-            Ok(v) => v,
+            Ok(FollowResult::Settled(v)) => v,
+            Ok(FollowResult::Interrupted) => return CliOutput::err(String::new(), EXIT_SIGINT),
             Err(err) => return ctx.render_error(&err),
         }
     } else {
@@ -118,7 +144,11 @@ pub(super) async fn handle_status(
     };
 
     let Some(node_filter) = node else {
-        return ctx.format_output(Method::RunGet, &current, None);
+        let mut out = ctx.format_output(Method::RunGet, &current, None);
+        if follow && out.exit_code == 0 && settled_is_waiting(&current) {
+            out.exit_code = EXIT_WAITING_GATE;
+        }
+        return out;
     };
 
     let Ok(mut view) = serde_json::from_value::<RunView>(current.clone()) else {
@@ -147,15 +177,85 @@ pub(super) async fn handle_status(
     CliOutput::ok(ctx.draw(&doc, false))
 }
 
+fn settled_is_waiting(val: &Value) -> bool {
+    serde_json::from_value::<RunView>(val.clone())
+        .is_ok_and(|view| view.status == RunStatus::Waiting)
+}
+
+fn live_progress_doc(view: &RunView) -> Document {
+    let active_node = view
+        .route
+        .nodes
+        .iter()
+        .find(|n| n.status == "running" || n.status == "waiting")
+        .map_or("running", |n| n.path.as_str());
+    let summary = format!(
+        "{}  {}  node={}  rev={}  {} tokens",
+        view.id.short_id(),
+        view.workflow,
+        active_node,
+        view.revision,
+        view.usage.weighted_tokens
+    );
+    Document::new().with(Block::Paragraph {
+        role: surco_tokens::TypeRole::Body,
+        wrap: surco_core::WrapMode::default(),
+        content: RichText::toned(Tone::Info, summary),
+    })
+}
+
 async fn follow_until_settled(
     ctx: &CommandCtx<'_>,
     mut current: Value,
-) -> Result<Value, ProtocolError> {
+) -> Result<FollowResult, ProtocolError> {
     let Ok(initial_view) = serde_json::from_value::<RunView>(current.clone()) else {
-        return Ok(current);
+        return Ok(FollowResult::Settled(current));
     };
     if initial_view.status != RunStatus::Running {
-        return Ok(current);
+        return Ok(FollowResult::Settled(current));
+    }
+
+    // Register SIGINT handler eagerly BEFORE painting LiveRegion or awaiting RPCs so
+    // an early Ctrl+C always clears the region and exits cleanly with status 130.
+    #[cfg(unix)]
+    let mut sigint_stream =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+
+    let interactive_live = ctx.stream.stderr_tty && !ctx.flags.json && !ctx.flags.tsv;
+    let width = ctx
+        .stream
+        .measured_columns
+        .and_then(|c| u16::try_from(c).ok())
+        .filter(|&c| c > 0)
+        .unwrap_or(DEFAULT_LIVE_REGION_WIDTH);
+    let mut live_region = interactive_live.then(|| {
+        let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+        let depth = if no_color || ctx.flags.color == surco_cli::ColorWhen::Never {
+            ColorDepth::Plain
+        } else {
+            ColorDepth::Ansi256
+        };
+        let glyphs = if std::env::var("YUNTA_GLYPHS")
+            .ok()
+            .is_some_and(|g| g.eq_ignore_ascii_case("ascii"))
+        {
+            GlyphSet::Ascii
+        } else {
+            GlyphSet::Unicode
+        };
+        LiveRegion::new(
+            io::stderr(),
+            width,
+            Theme::dark(),
+            depth,
+            glyphs,
+            false,
+            true,
+        )
+    });
+    if let Some(region) = &mut live_region {
+        // best-effort: live progress painting is cosmetic if stderr closes.
+        let _ = region.update(&live_progress_doc(&initial_view));
     }
 
     let run_id = initial_view.id.as_str().to_string();
@@ -166,48 +266,78 @@ async fn follow_until_settled(
         .await
     {
         let settled = loop {
-            match tokio::time::timeout(Duration::from_millis(FOLLOW_PUSH_RESYNC_MS), rx.recv())
-                .await
-            {
-                Ok(Ok(notif)) => {
-                    if let Some(snapshot_val) = extract_run_topic_snapshot(&notif, &topic) {
-                        current = snapshot_val;
-                        let Ok(view) = serde_json::from_value::<RunView>(current.clone()) else {
-                            break Some(Ok(current));
-                        };
-                        if view.status != RunStatus::Running {
-                            break Some(Ok(current));
-                        }
+            tokio::select! {
+                _ = async {
+                    #[cfg(unix)]
+                    if let Some(s) = sigint_stream.as_mut() {
+                        // best-effort: wait for registered POSIX SIGINT signal.
+                        let _ = s.recv().await;
+                        return;
                     }
+                    // best-effort: fallback Ctrl+C signal listener on non-Unix targets.
+                    let _ = tokio::signal::ctrl_c().await;
+                } => {
+                    if let Some(region) = &mut live_region {
+                        // best-effort: restore stderr cursor before exiting 130.
+                        let _ = region.clear();
+                    }
+                    ctx.transport.unsubscribe_topic(&topic).await;
+                    return Ok(FollowResult::Interrupted);
                 }
-                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) | Err(_) => {
-                    match ctx
-                        .invoke(Method::RunGet, json!({ "run_id": run_id }))
-                        .await
-                    {
-                        Ok(next) => {
-                            current = next;
-                            let Ok(view) = serde_json::from_value::<RunView>(current.clone())
-                            else {
-                                break Some(Ok(current));
-                            };
-                            if view.status != RunStatus::Running {
-                                break Some(Ok(current));
+                recv = tokio::time::timeout(Duration::from_millis(FOLLOW_PUSH_RESYNC_MS), rx.recv()) => {
+                    match recv {
+                        Ok(Ok(notif)) => {
+                            if let Some(snapshot_val) = extract_run_topic_snapshot(&notif, &topic) {
+                                current = snapshot_val;
+                                let Ok(view) = serde_json::from_value::<RunView>(current.clone()) else {
+                                    break Some(Ok(current));
+                                };
+                                if let Some(region) = &mut live_region {
+                                    // best-effort: refresh live progress region on stderr.
+                                    let _ = region.update(&live_progress_doc(&view));
+                                }
+                                if view.status != RunStatus::Running {
+                                    break Some(Ok(current));
+                                }
                             }
                         }
-                        Err(err) => break Some(Err(err)),
+                        Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) | Err(_) => {
+                            match ctx
+                                .invoke(Method::RunGet, json!({ "run_id": run_id }))
+                                .await
+                            {
+                                Ok(next) => {
+                                    current = next;
+                                    let Ok(view) = serde_json::from_value::<RunView>(current.clone())
+                                    else {
+                                        break Some(Ok(current));
+                                    };
+                                    if let Some(region) = &mut live_region {
+                                        // best-effort: refresh live progress region after resync.
+                                        let _ = region.update(&live_progress_doc(&view));
+                                    }
+                                    if view.status != RunStatus::Running {
+                                        break Some(Ok(current));
+                                    }
+                                }
+                                Err(err) => break Some(Err(err)),
+                            }
+                        }
+                        Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                            break None;
+                        }
                     }
-                }
-                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
-                    break None;
                 }
             }
         };
         ctx.transport.unsubscribe_topic(&topic).await;
-        if let Some(done) = settled {
-            return done;
+        if let Some(region) = &mut live_region {
+            // best-effort: clear stderr live region before printing final receipt on stdout.
+            let _ = region.clear();
         }
-        // Push channel closed before the run settled; resync once and fall through to polling.
+        if let Some(done) = settled {
+            return done.map(FollowResult::Settled);
+        }
         current = ctx
             .invoke(Method::RunGet, json!({ "run_id": run_id }))
             .await?;
@@ -215,12 +345,42 @@ async fn follow_until_settled(
 
     loop {
         let Ok(view) = serde_json::from_value::<RunView>(current.clone()) else {
-            return Ok(current);
+            if let Some(region) = &mut live_region {
+                // best-effort: clear live region before exiting.
+                let _ = region.clear();
+            }
+            return Ok(FollowResult::Settled(current));
         };
-        if view.status != RunStatus::Running {
-            return Ok(current);
+        if let Some(region) = &mut live_region {
+            // best-effort: update live progress region while polling.
+            let _ = region.update(&live_progress_doc(&view));
         }
-        tokio::time::sleep(Duration::from_millis(FOLLOW_POLL_INTERVAL_MS)).await;
+        if view.status != RunStatus::Running {
+            if let Some(region) = &mut live_region {
+                // best-effort: clear live region before printing final stdout receipt.
+                let _ = region.clear();
+            }
+            return Ok(FollowResult::Settled(current));
+        }
+        tokio::select! {
+            _ = async {
+                #[cfg(unix)]
+                if let Some(s) = sigint_stream.as_mut() {
+                    // best-effort: wait for registered POSIX SIGINT signal.
+                    let _ = s.recv().await;
+                    return;
+                }
+                // best-effort: fallback Ctrl+C signal listener on non-Unix targets.
+                let _ = tokio::signal::ctrl_c().await;
+            } => {
+                if let Some(region) = &mut live_region {
+                    // best-effort: clear live region before SIGINT exit 130.
+                    let _ = region.clear();
+                }
+                return Ok(FollowResult::Interrupted);
+            }
+            () = tokio::time::sleep(Duration::from_millis(FOLLOW_POLL_INTERVAL_MS)) => {}
+        }
         current = ctx
             .invoke(Method::RunGet, json!({ "run_id": view.id.as_str() }))
             .await?;
@@ -308,6 +468,57 @@ pub(super) async fn handle_resume(
 }
 
 pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> CliOutput {
+    // 1. Validate EVERY `--note` address/body and `--answers` file atomically BEFORE any mutation.
+    let (note_pairs, _) = args.notes.as_chunks::<2>();
+    let mut parsed_notes: Vec<(Part, Option<Passage>, String)> =
+        Vec::with_capacity(note_pairs.len());
+    for [addr, body] in note_pairs {
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            let err = ProtocolError::invalid(
+                "empty_note",
+                format!("note body for `{addr}` cannot be empty"),
+            );
+            return ctx.render_error(&err);
+        }
+        if trimmed.starts_with("--") {
+            let err = ProtocolError::invalid(
+                "invalid_note_body",
+                format!("note body `{trimmed}` looks like a CLI flag; supply non-flag note text"),
+            );
+            return ctx.render_error(&err);
+        }
+        let (part, passage) = match parse_note_address(addr) {
+            Ok(parsed) => parsed,
+            Err(err) => return ctx.render_error(&err),
+        };
+        parsed_notes.push((part, passage, body.clone()));
+    }
+
+    let answers: BTreeMap<String, Value> = if let Some(path) = args.answers {
+        let raw = match tokio::fs::read_to_string(&path).await {
+            Ok(s) => s,
+            Err(err) => {
+                return CliOutput::err(
+                    format!(
+                        "yunta decide: cannot read answers `{}`: {err}\n",
+                        path.display()
+                    ),
+                    2,
+                );
+            }
+        };
+        match serde_json::from_str(&raw) {
+            Ok(map) => map,
+            Err(err) => {
+                return CliOutput::err(format!("yunta decide: invalid answers JSON: {err}\n"), 2);
+            }
+        }
+    } else {
+        BTreeMap::new()
+    };
+
+    // 2. Resolve target decision, failing closed when multiple open gates exist without `--decision`.
     let target_decision = match args.decision {
         Some(id) => id,
         None => {
@@ -330,6 +541,23 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
                     );
                 }
             };
+            if page.items.len() > 1 {
+                let ids: Vec<String> = page
+                    .items
+                    .iter()
+                    .map(|d| format!("{} ({})", d.id.as_str(), d.node.as_str()))
+                    .collect();
+                let err = ProtocolError::invalid(
+                    "ambiguous_decision",
+                    format!(
+                        "run `{}` has {} open decisions; pass `--decision <id>` with one of: {}",
+                        args.run,
+                        page.items.len(),
+                        ids.join(", ")
+                    ),
+                );
+                return ctx.render_error(&err);
+            }
             match page.items.first() {
                 Some(d) => d.id.as_str().to_string(),
                 None => {
@@ -342,13 +570,34 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
         }
     };
 
+    // 3. When mutating notes or resolving, fetch DecisionView up front and validate EVERY anchor,
+    //    passage bound, answer type, and option BEFORE writing note #1 or bumping reviewRev.
+    if !parsed_notes.is_empty() || args.option.is_some() || !answers.is_empty() {
+        if let Ok(dec_val) = ctx
+            .invoke(
+                Method::DecisionGet,
+                json!({
+                    "run_id": args.run,
+                    "decision_id": target_decision,
+                }),
+            )
+            .await
+        {
+            if let Ok(dec_view) = serde_json::from_value::<DecisionView>(dec_val) {
+                if let Err(err) = validate_decide_batch_against_view(
+                    &dec_view,
+                    &parsed_notes,
+                    args.option.as_deref(),
+                    &answers,
+                ) {
+                    return ctx.render_error(&err);
+                }
+            }
+        }
+    }
+
     let mut last_decision_val: Option<Value> = None;
-    let (note_pairs, _) = args.notes.as_chunks::<2>();
-    for [addr, body] in note_pairs {
-        let (part, passage) = match parse_note_address(addr) {
-            Ok(parsed) => parsed,
-            Err(err) => return ctx.render_error(&err),
-        };
+    for (part, passage, body) in parsed_notes {
         match ctx
             .invoke(
                 Method::DecisionNote,
@@ -366,29 +615,6 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
             Err(err) => return ctx.render_error(&err),
         }
     }
-
-    let answers: BTreeMap<String, Value> = if let Some(path) = args.answers {
-        let raw = match tokio::fs::read_to_string(&path).await {
-            Ok(s) => s,
-            Err(err) => {
-                return CliOutput::err(
-                    format!(
-                        "yunta decide: cannot read answers `{}`: {err}\n",
-                        path.display()
-                    ),
-                    1,
-                );
-            }
-        };
-        match serde_json::from_str(&raw) {
-            Ok(map) => map,
-            Err(err) => {
-                return CliOutput::err(format!("yunta decide: invalid answers JSON: {err}\n"), 2);
-            }
-        }
-    } else {
-        BTreeMap::new()
-    };
 
     if let Some(opt) = args.option {
         ctx.exec(
@@ -414,6 +640,225 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
         )
         .await
     }
+}
+
+fn validate_decide_batch_against_view(
+    dec: &DecisionView,
+    notes: &[(Part, Option<Passage>, String)],
+    option: Option<&str>,
+    answers: &BTreeMap<String, Value>,
+) -> Result<(), ProtocolError> {
+    if !dec.open {
+        return Err(ProtocolError::invalid(
+            "decision_closed",
+            format!("decision `{}` is already resolved", dec.id.as_str()),
+        ));
+    }
+    for (part, passage, _) in notes {
+        validate_note_anchor_on_view(dec, part, *passage)?;
+    }
+    if let Some(qdoc) = &dec.questions {
+        for (qid, val) in answers {
+            let Some(q) = qdoc.questions.iter().find(|q| q.id.as_str() == qid) else {
+                return Err(ProtocolError::invalid(
+                    "unknown_question",
+                    format!("unknown question id `{qid}`"),
+                ));
+            };
+            match q.kind {
+                QuestionType::Bool if !val.is_boolean() => {
+                    return Err(ProtocolError::invalid(
+                        "invalid_answer_type",
+                        format!("question `{qid}` requires a boolean answer"),
+                    ));
+                }
+                QuestionType::Choice => {
+                    let Some(s) = val.as_str() else {
+                        return Err(ProtocolError::invalid(
+                            "invalid_answer_type",
+                            format!("question `{qid}` requires a string choice"),
+                        ));
+                    };
+                    if !q.values.iter().any(|v| v == s) {
+                        return Err(ProtocolError::invalid(
+                            "invalid_choice",
+                            format!("`{s}` is not a valid choice for question `{qid}`"),
+                        ));
+                    }
+                }
+                QuestionType::Text if !val.is_string() => {
+                    return Err(ProtocolError::invalid(
+                        "invalid_answer_type",
+                        format!("question `{qid}` requires a string answer"),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(opt_name) = option {
+        if !dec.menu.is_empty() {
+            let Some(entry) = dec.menu.iter().find(|e| e.option.as_str() == opt_name) else {
+                return Err(ProtocolError::invalid(
+                    "unknown_option",
+                    format!(
+                        "option `{opt_name}` is not offered on decision `{}`",
+                        dec.id.as_str()
+                    ),
+                ));
+            };
+            if !entry.offered {
+                return Err(ProtocolError::invalid(
+                    "option_not_offered",
+                    entry
+                        .not_offered_reason
+                        .clone()
+                        .unwrap_or_else(|| format!("option `{opt_name}` is currently unavailable")),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_note_anchor_on_view(
+    dec: &DecisionView,
+    part: &Part,
+    passage: Option<Passage>,
+) -> Result<(), ProtocolError> {
+    if passage.is_some() && !part.accepts_passage() {
+        return Err(ProtocolError::invalid(
+            "passage_not_accepted",
+            format!("part `{part}` does not accept a line passage"),
+        ));
+    }
+    let line_count: Option<usize> = match part {
+        Part::Plan | Part::Choices | Part::Findings | Part::Shown { .. } => None,
+        Part::Task { task } => {
+            let exists = dec
+                .plan
+                .as_ref()
+                .is_some_and(|p| p.tasks.iter().any(|t| &t.id == task));
+            if !exists {
+                return Err(ProtocolError::invalid(
+                    "unknown_part",
+                    format!("task `{}` does not exist on this decision", task.as_str()),
+                ));
+            }
+            None
+        }
+        Part::Change { task, path } => {
+            let ch = dec
+                .plan
+                .as_ref()
+                .and_then(|p| p.tasks.iter().find(|t| &t.id == task))
+                .and_then(|t| t.changes.iter().find(|c| &c.at == path))
+                .ok_or_else(|| {
+                    ProtocolError::invalid(
+                        "unknown_part",
+                        format!(
+                            "change `{}:{path}` does not exist on this decision",
+                            task.as_str()
+                        ),
+                    )
+                })?;
+            Some(ch.code.as_deref().map_or(0, |c| c.lines().count()))
+        }
+        Part::Shape { name } => {
+            let sh = dec
+                .plan
+                .as_ref()
+                .and_then(|p| p.shapes.iter().find(|s| &s.name == name))
+                .ok_or_else(|| {
+                    ProtocolError::invalid(
+                        "unknown_part",
+                        format!("shape `{name}` does not exist on this decision"),
+                    )
+                })?;
+            Some(sh.code.as_deref().map_or(0, |c| c.lines().count()))
+        }
+        Part::Proof { task } => {
+            let t = dec
+                .plan
+                .as_ref()
+                .and_then(|p| p.tasks.iter().find(|t| &t.id == task))
+                .ok_or_else(|| {
+                    ProtocolError::invalid(
+                        "unknown_part",
+                        format!("task `{}` does not exist on this decision", task.as_str()),
+                    )
+                })?;
+            Some(t.criteria.len())
+        }
+        Part::ProofFile { path, .. } => {
+            let content = dec.proof_files.get(path).ok_or_else(|| {
+                ProtocolError::invalid(
+                    "unknown_part",
+                    format!("proof file `{path}` does not exist on this decision"),
+                )
+            })?;
+            Some(content.lines().count())
+        }
+        Part::ChangedFile { path } => {
+            let lines = dec.diff_files.get(path).ok_or_else(|| {
+                ProtocolError::invalid(
+                    "unknown_part",
+                    format!("changed file `{path}` is not shown in this decision diff"),
+                )
+            })?;
+            if let Some(pass) = passage {
+                let start = usize::try_from(pass.start).unwrap_or(1);
+                let end = usize::try_from(pass.end).unwrap_or(start);
+                for n in start..=end {
+                    if !lines.iter().any(|(ln, _)| *ln == n) {
+                        return Err(ProtocolError::invalid(
+                            "passage_outside_diff",
+                            format!("line {n} is not shown in the diff for `{path}`"),
+                        ));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        Part::OutOfScope => Some(dec.plan.as_ref().map_or(0, |p| p.out_of_scope.len())),
+        Part::Risks => Some(dec.plan.as_ref().map_or(0, |p| p.risks.len())),
+        Part::Choice { id } => {
+            let exists = dec
+                .plan
+                .as_ref()
+                .is_some_and(|p| p.choices.iter().any(|c| &c.id == id));
+            if !exists {
+                return Err(ProtocolError::invalid(
+                    "unknown_part",
+                    format!("choice `{}` does not exist on this decision", id.as_str()),
+                ));
+            }
+            None
+        }
+        Part::Finding { id } => {
+            let exists = dec.findings.iter().any(|f| f.id == id.as_str());
+            if !exists {
+                return Err(ProtocolError::invalid(
+                    "unknown_part",
+                    format!("finding `{}` does not exist on this decision", id.as_str()),
+                ));
+            }
+            None
+        }
+        Part::QualifiedShown { inner, .. } => {
+            return validate_note_anchor_on_view(dec, inner, passage);
+        }
+    };
+    if let (Some(pass), Some(total)) = (passage, line_count) {
+        let end = usize::try_from(pass.end).unwrap_or(usize::MAX);
+        if end > total {
+            return Err(ProtocolError::invalid(
+                "passage_out_of_bounds",
+                format!("passage `{pass}` exceeds `{part}`, which holds {total} lines"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn handle_events(ctx: &CommandCtx<'_>, args: EventsArgs) -> CliOutput {

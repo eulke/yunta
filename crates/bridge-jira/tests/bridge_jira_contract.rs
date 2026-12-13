@@ -714,6 +714,45 @@ async fn jira_bridge_http_server_validates_jwt_qsh_delivers_adf_and_transitions_
         k == "PAY-77" && b["object"]["url"] == "https://github.com/acme/app/pull/55"
     }));
 
+    // 7. Atlassian Connect JWT subject mismatch (`sub` != payload `actor_account_id`) is rejected 403 Forbidden!
+    let spoof_jwt = sign_jira_jwt(
+        secret,
+        &JiraJwtClaims {
+            iss: Some("jira-cloud".into()),
+            aud: Some("yunta-bridge".into()),
+            sub: Some("acct-attacker".into()),
+            qsh: Some(compute_jira_qsh("POST", "/webhook?issue=PAY-79")),
+            iat: Some(now),
+            nbf: Some(now.saturating_sub(5)),
+            exp: now + 300,
+        },
+    )
+    .unwrap();
+    let spoof_payload = serde_json::json!({
+        "webhookEvent": "jira:issue_updated",
+        "timestamp": 1700000105u64,
+        "user": { "accountId": "acct-bob", "accountType": "atlassian" },
+        "issue": {
+            "key": "PAY-79",
+            "fields": {
+                "summary": "Impersonated Jira actor",
+                "labels": ["ai-ready"]
+            }
+        }
+    });
+    let spoof_resp = http
+        .post(format!("{bridge_url}/webhook?issue=PAY-79"))
+        .header("authorization", format!("JWT {spoof_jwt}"))
+        .json(&spoof_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        spoof_resp.status().as_u16(),
+        403,
+        "Jira Connect JWT subject mismatch must fail closed with 403 Forbidden"
+    );
+
     let _ = dispatcher;
     bridge_srv.stop().await;
     jira_task.abort();

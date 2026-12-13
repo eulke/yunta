@@ -1,8 +1,10 @@
 //! Ratatui view renderers for every screen in the native Yunta TUI cockpit.
 
+mod palette;
 mod plan_review;
 mod run_map;
 mod runs;
+mod secondary;
 mod settings;
 mod start_form;
 
@@ -44,7 +46,15 @@ pub fn render_frame(frame: &mut Frame<'_>, app: &mut TuiApp, theme: &TuiTheme) {
         ScreenId::StartForm => start_form::render_start_form(frame, area, app, theme),
         ScreenId::RunMap => run_map::render_run_map(frame, area, app, theme),
         ScreenId::LiveSession => run_map::render_live_session(frame, area, app, theme),
+        ScreenId::Health => secondary::render_health(frame, area, app, theme),
+        ScreenId::Knowledge => secondary::render_knowledge(frame, area, app, theme),
+        ScreenId::Packs => secondary::render_packs(frame, area, app, theme),
+        ScreenId::Providers => secondary::render_providers(frame, area, app, theme),
+        ScreenId::Daemon => secondary::render_daemon(frame, area, app, theme),
         ScreenId::Settings => settings::render_settings(frame, area, app, theme),
+        ScreenId::EditorDiagnostics => {
+            secondary::render_editor_diagnostics(frame, area, app, theme)
+        }
         ScreenId::Today => runs::render_today(frame, area, app, theme),
         ScreenId::Runs => runs::render_work(frame, area, app, theme),
     }
@@ -54,6 +64,12 @@ pub fn render_frame(frame: &mut Frame<'_>, app: &mut TuiApp, theme: &TuiTheme) {
     }
     if let Some(confirm) = &app.lifecycle_confirm {
         render_lifecycle_confirm(frame, area, confirm, theme);
+    }
+    if app.show_help {
+        palette::render_keymap_overlay(frame, area, app, theme);
+    }
+    if app.palette.open {
+        palette::render_command_palette(frame, area, app, theme);
     }
 }
 
@@ -134,6 +150,11 @@ pub(crate) fn render_cockpit_header(
         (ScreenId::Runs, WorkTab::Runs) => "runs",
         (ScreenId::Runs, WorkTab::Queue) => "queue",
         (ScreenId::Runs, WorkTab::Initiatives) => "initiatives",
+        (ScreenId::Packs, _) => "packs",
+        (ScreenId::Health, _) => "health",
+        (ScreenId::Knowledge, _) => "knowledge",
+        (ScreenId::Providers, _) => "providers",
+        (ScreenId::Daemon, _) => "daemon",
         (ScreenId::Settings, _) => "settings",
         _ => "",
     };
@@ -147,13 +168,22 @@ pub(crate) fn render_cockpit_header(
         }
     };
 
-    let nav_line = Line::from(vec![
+    let mut nav_spans = vec![
         tab_span("1", "Runs", active_tab == "runs"),
         tab_span("2", "Queue", active_tab == "queue"),
-        tab_span("3", "Initiatives", active_tab == "initiatives"),
-        tab_span("t", "Today", active_tab == "today"),
-        tab_span("S", "Settings", active_tab == "settings"),
-    ]);
+        tab_span("3", "Packs", active_tab == "packs"),
+        tab_span("4", "Health", active_tab == "health"),
+    ];
+    if w >= 80 {
+        nav_spans.push(tab_span("5", "Knowledge", active_tab == "knowledge"));
+        nav_spans.push(tab_span("S", "Settings", active_tab == "settings"));
+    }
+    if w >= 108 {
+        nav_spans.push(tab_span("6", "Init", active_tab == "initiatives"));
+        nav_spans.push(tab_span("7", "Prov", active_tab == "providers"));
+        nav_spans.push(tab_span("8", "Daemon", active_tab == "daemon"));
+    }
+    let nav_line = Line::from(nav_spans);
 
     let conn_status = if !app.connection.connected {
         format!("Offline {} showing last update", theme.sep())

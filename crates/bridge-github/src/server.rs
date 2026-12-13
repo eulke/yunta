@@ -1,6 +1,6 @@
 //! Runnable HTTP webhook receiver and `events.since` polling server for `yunta bridge github`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -37,12 +37,17 @@ use crate::{
     verify_github_signature, GitHubBridgeConfig, GITHUB_BRIDGE_MARKER,
 };
 
+/// Maximum number of recent `X-GitHub-Delivery` identifiers cached for replay protection (`4096`).
+const MAX_SEEN_GITHUB_DELIVERIES: usize = 4_096;
+
 struct BridgeState {
     config: GitHubBridgeConfig,
     client: Arc<Mutex<HttpClient>>,
     /// Bidirectional correlation between GitHub issue/PR numbers and Yunta runs.
     issue_to_run: Mutex<BTreeMap<u64, RunId>>,
     run_to_issue: Arc<Mutex<BTreeMap<RunId, u64>>>,
+    /// Processed `X-GitHub-Delivery` identifiers preventing duplicate PR sync replays.
+    seen_deliveries: Mutex<BTreeSet<String>>,
 }
 
 /// Running GitHub bridge server (webhook listener + background `events.since` poller).
@@ -86,6 +91,7 @@ impl GitHubBridgeServer {
             client: Arc::clone(&client_arc),
             issue_to_run: Mutex::new(BTreeMap::new()),
             run_to_issue: Arc::clone(&run_to_issue),
+            seen_deliveries: Mutex::new(BTreeSet::new()),
         });
 
         let app = Router::new()
@@ -712,6 +718,22 @@ async fn dispatch_github_webhook(
             Ok(json!({ "ok": true, "relayed": true, "run_id": run_id }))
         }
         "pull_request_review" | "pull_request" => {
+            if let Some(delivery) = delivery_id {
+                let mut seen = state.seen_deliveries.lock().await;
+                if seen.contains(delivery) {
+                    return Err(ProtocolError::new(
+                        yunta_protocol::error::ErrorCode::Conflict,
+                        Some("duplicate_webhook_delivery"),
+                        format!("GitHub delivery `{delivery}` was already processed"),
+                    ));
+                }
+                if seen.len() >= MAX_SEEN_GITHUB_DELIVERIES {
+                    if let Some(oldest) = seen.iter().next().cloned() {
+                        seen.remove(&oldest);
+                    }
+                }
+                seen.insert(delivery.to_string());
+            }
             let Some(pr) = payload.pull_request else {
                 return Ok(json!({ "ok": true, "ignored": "missing_pull_request" }));
             };

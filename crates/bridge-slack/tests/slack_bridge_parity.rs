@@ -283,12 +283,24 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
 #[tokio::test]
 async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_handles_interactions() {
     use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicI64, Ordering};
     use std::time::Duration;
     use tokio::sync::Mutex;
     use yunta_bridge_slack::{
-        sign_slack_request, SlackApiClient, SlackBridgeConfig, SlackBridgeServer,
+        sign_slack_request, truncate_slack_label, SlackApiClient, SlackBridgeConfig,
+        SlackBridgeServer, SlackClock, SLACK_CONFIRM_LOCK_MS, SLACK_LABEL_MAX_CHARS,
     };
     use yunta_domain::policy::OrgPolicy;
+
+    assert_eq!(
+        truncate_slack_label(
+            "Confirm: approve-with-very-long-option-identifier",
+            SLACK_LABEL_MAX_CHARS
+        )
+        .chars()
+        .count(),
+        SLACK_LABEL_MAX_CHARS
+    );
 
     let (_tmp, disp) = setup_repo();
     let now_ms = std::time::SystemTime::now()
@@ -333,27 +345,48 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         .unwrap();
     let remote_endpoint = remote.local_addr().to_string();
 
-    // Wire-fidelity Slack Web API double capturing `chat.postMessage`.
+    // Wire-fidelity Slack Web API double capturing `chat.postMessage` and `views.open`.
     let posted = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let opened_views = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
     let posted_srv = Arc::clone(&posted);
-    let slack_api_app = axum::Router::new().route(
-        "/api/chat.postMessage",
-        axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
-            let store = Arc::clone(&posted_srv);
-            async move {
-                let mut guard = store.lock().await;
-                let idx = guard.len() + 1;
-                guard.push(body);
-                (
-                    axum::http::StatusCode::OK,
-                    axum::Json(serde_json::json!({
-                        "ok": true,
-                        "ts": format!("1700000000.{idx:06}")
-                    })),
-                )
-            }
-        }),
-    );
+    let views_srv = Arc::clone(&opened_views);
+    let slack_api_app = axum::Router::new()
+        .route(
+            "/api/chat.postMessage",
+            axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let store = Arc::clone(&posted_srv);
+                async move {
+                    let mut guard = store.lock().await;
+                    let idx = guard.len() + 1;
+                    guard.push(body);
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "ts": format!("1700000000.{idx:06}")
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/views.open",
+            axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let store = Arc::clone(&views_srv);
+                async move {
+                    let mut guard = store.lock().await;
+                    let idx = guard.len() + 1;
+                    guard.push(body);
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "view": { "id": format!("V_MODAL_{idx}") }
+                        })),
+                    )
+                }
+            }),
+        );
     let slack_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let slack_addr = slack_listener.local_addr().unwrap();
     let slack_task = tokio::spawn(async move {
@@ -371,7 +404,12 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
     .await
     .unwrap();
     let api = SlackApiClient::new(&format!("http://{slack_addr}/api"), "xoxb-wire-token").unwrap();
-    let bridge_srv = SlackBridgeServer::bind(
+    let clock_ms = Arc::new(AtomicI64::new(jiff::Timestamp::now().as_millisecond()));
+    let clock_fn: SlackClock = {
+        let c = Arc::clone(&clock_ms);
+        Arc::new(move || c.load(Ordering::SeqCst))
+    };
+    let bridge_srv = SlackBridgeServer::bind_with_clock(
         SlackBridgeConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             signing_secret: signing_secret.into(),
@@ -386,12 +424,17 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         },
         client,
         Some(api),
+        clock_fn,
     )
     .await
     .unwrap();
     let bridge_url = format!("http://{}", bridge_srv.local_addr());
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let now_secs = jiff::Timestamp::now().as_second();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let now_secs = clock_ms.load(Ordering::SeqCst) / 1_000;
 
     // 1. Stale timestamp (> 5m skew) rejected 401.
     let challenge_body = br#"{"type":"url_verification","challenge":"hello-slack"}"#;
@@ -471,17 +514,43 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         .iter()
         .find(|el| el["action_id"].as_str().unwrap_or("").ends_with(":approve"))
         .expect("approve button in Block Kit actions");
+    let gate_btn = actions_block["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|el| {
+            el["url"].as_str().is_some_and(|u| {
+                u.contains(&format!("/runs/{run_id_str}/decisions/")) && u.contains("?t=")
+            })
+        })
+        .expect("Slack decision card must include single-use gate_link URL button");
+    for el in actions_block["elements"].as_array().unwrap() {
+        let label = el["text"]["text"].as_str().unwrap_or("");
+        assert!(
+            label.chars().count() <= SLACK_LABEL_MAX_CHARS,
+            "Slack button label `{label}` exceeds 24-char ceiling"
+        );
+    }
+    let gate_url = gate_btn["url"].as_str().unwrap();
     assert!(
-        actions_block["elements"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|el| {
-                el["url"].as_str().is_some_and(|u| {
-                    u.contains(&format!("/runs/{run_id_str}/decisions/")) && u.contains("?t=")
-                })
-            }),
-        "Slack decision card must include single-use gate_link URL button: {actions_block}"
+        gate_url.contains("place=plan"),
+        "Slack GateLink must carry anchor query param: {gate_url}"
+    );
+    // Redeem GateLink against RemoteServer: strips `t`, preserves `?place=plan` on 303, rejects replay 401!
+    let gate_first = http.get(gate_url).send().await.unwrap();
+    assert_eq!(gate_first.status().as_u16(), 303);
+    let gate_loc = gate_first
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        gate_loc.contains("place=plan") && !gate_loc.contains("t="),
+        "GateLink 303 must preserve place query param and strip token: {gate_loc}"
+    );
+    assert_eq!(
+        http.get(gate_url).send().await.unwrap().status().as_u16(),
+        401
     );
 
     // 4. Bot event in thread is ignored (anti-loop).
@@ -511,11 +580,42 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         .unwrap();
     assert_eq!(bot_json["ignored"], "bot");
 
-    // 5. Starter `U_ALICE` clicking Approve on her own run is rejected 403 (`no_self_approval`);
-    //    a distinct mapped approver (`U_BOB`) succeeds with `delegated_actor`!
+    // 5. 2-step confirmation modal, >= 400ms duplicate-click & confirm lock, shared `openedPlaces`,
+    //    stale `reviewRev` invalidation, `no_self_approval`, and single-use replay rejection!
     let action_id = approve_btn["action_id"].as_str().unwrap();
     let action_val = approve_btn["value"].as_str().unwrap();
-    let self_approve_payload = serde_json::to_string(&serde_json::json!({
+    let gate_action_id = gate_btn["action_id"].as_str().unwrap();
+
+    // 5a. Clicking GateLink records `plan` into U_BOB's shared `openedPlaces`.
+    let gate_click_payload = serde_json::to_string(&serde_json::json!({
+        "type": "block_actions",
+        "user": { "id": "U_BOB" },
+        "actions": [{
+            "action_id": gate_action_id,
+            "value": "plan"
+        }]
+    }))
+    .unwrap();
+    let gate_click_form =
+        serde_urlencoded::to_string([("payload", gate_click_payload.as_str())]).unwrap();
+    let gate_click_sig = sign_slack_request(signing_secret, now_secs, gate_click_form.as_bytes());
+    let gate_click_json: serde_json::Value = http
+        .post(format!("{bridge_url}/slack/interactions"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-slack-request-timestamp", now_secs.to_string())
+        .header("x-slack-signature", gate_click_sig)
+        .body(gate_click_form.into_bytes())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(gate_click_json["opened_places_count"], 1);
+
+    // 5b. Starter `U_ALICE` opens modal (`block_actions`) -> NEVER resolves on click ->
+    //     submits modal after >= 400ms -> rejected 403 (`no_self_approval`)!
+    let self_click_payload = serde_json::to_string(&serde_json::json!({
         "type": "block_actions",
         "user": { "id": "U_ALICE" },
         "trigger_id": "trig-click-self",
@@ -526,15 +626,94 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         }]
     }))
     .unwrap();
-    let self_approve_form =
-        serde_urlencoded::to_string([("payload", self_approve_payload.as_str())]).unwrap();
-    let self_sig = sign_slack_request(signing_secret, now_secs, self_approve_form.as_bytes());
-    let self_resp = http
+    let self_click_form =
+        serde_urlencoded::to_string([("payload", self_click_payload.as_str())]).unwrap();
+    let self_sig = sign_slack_request(signing_secret, now_secs, self_click_form.as_bytes());
+    let self_open_resp = http
         .post(format!("{bridge_url}/slack/interactions"))
         .header("content-type", "application/x-www-form-urlencoded")
         .header("x-slack-request-timestamp", now_secs.to_string())
         .header("x-slack-signature", self_sig)
-        .body(self_approve_form.into_bytes())
+        .body(self_click_form.into_bytes())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(self_open_resp.status().as_u16(), 200);
+    let self_open_json: serde_json::Value = self_open_resp.json().await.unwrap();
+    assert_eq!(self_open_json["modal_opened"], true);
+    let self_modal = &self_open_json["modal"];
+    assert!(
+        self_modal["title"]["text"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count()
+            <= SLACK_LABEL_MAX_CHARS,
+        "Slack modal title must obey 24-char ceiling: {self_modal}"
+    );
+    let self_meta = self_modal["private_metadata"].as_str().unwrap().to_string();
+
+    // Duplicate click by U_ALICE within < 400ms (+150ms) is suppressed 409 Conflict!
+    clock_ms.fetch_add(150, Ordering::SeqCst);
+    let dup_secs = clock_ms.load(Ordering::SeqCst) / 1_000;
+    let dup_form = serde_urlencoded::to_string([("payload", self_click_payload.as_str())]).unwrap();
+    let dup_sig = sign_slack_request(signing_secret, dup_secs, dup_form.as_bytes());
+    let dup_resp = http
+        .post(format!("{bridge_url}/slack/interactions"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-slack-request-timestamp", dup_secs.to_string())
+        .header("x-slack-signature", dup_sig)
+        .body(dup_form.into_bytes())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        dup_resp.status().as_u16(),
+        409,
+        "duplicate click within < 400ms must be rejected 409"
+    );
+
+    // Submitting modal before 400ms (+200ms total) is rejected 409 (`confirm_lock_active`)!
+    clock_ms.fetch_add(50, Ordering::SeqCst);
+    let early_secs = clock_ms.load(Ordering::SeqCst) / 1_000;
+    let self_submit_payload = serde_json::to_string(&serde_json::json!({
+        "type": "view_submission",
+        "user": { "id": "U_ALICE" },
+        "view": {
+            "callback_id": "yunta:confirm",
+            "private_metadata": self_meta
+        }
+    }))
+    .unwrap();
+    let self_submit_form =
+        serde_urlencoded::to_string([("payload", self_submit_payload.as_str())]).unwrap();
+    let early_sig = sign_slack_request(signing_secret, early_secs, self_submit_form.as_bytes());
+    let early_resp = http
+        .post(format!("{bridge_url}/slack/interactions"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-slack-request-timestamp", early_secs.to_string())
+        .header("x-slack-signature", early_sig)
+        .body(self_submit_form.as_bytes().to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        early_resp.status().as_u16(),
+        409,
+        "view_submission within < 400ms confirm lock must be rejected 409"
+    );
+
+    // Advance past 400ms lock -> U_ALICE is blocked 403 (`no_self_approval`)!
+    clock_ms.fetch_add(SLACK_CONFIRM_LOCK_MS, Ordering::SeqCst);
+    let after_lock_secs = clock_ms.load(Ordering::SeqCst) / 1_000;
+    let after_sig =
+        sign_slack_request(signing_secret, after_lock_secs, self_submit_form.as_bytes());
+    let self_resp = http
+        .post(format!("{bridge_url}/slack/interactions"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-slack-request-timestamp", after_lock_secs.to_string())
+        .header("x-slack-signature", after_sig)
+        .body(self_submit_form.into_bytes())
         .send()
         .await
         .unwrap();
@@ -544,10 +723,12 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         "run starter U_ALICE must be blocked by no_self_approval"
     );
 
-    let interaction_payload = serde_json::to_string(&serde_json::json!({
+    // 5c. Distinct mapped approver `U_BOB` opens modal showing shared `openedPlaces` (1/1),
+    //     then a live note advances `reviewRev` -> stale modal is rejected 409!
+    let bob_click_payload = serde_json::to_string(&serde_json::json!({
         "type": "block_actions",
         "user": { "id": "U_BOB" },
-        "trigger_id": "trig-click-1",
+        "trigger_id": "trig-click-bob-1",
         "actions": [{
             "action_id": action_id,
             "value": action_val,
@@ -555,21 +736,168 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         }]
     }))
     .unwrap();
-    let interaction_form =
-        serde_urlencoded::to_string([("payload", interaction_payload.as_str())]).unwrap();
-    let inter_sig = sign_slack_request(signing_secret, now_secs, interaction_form.as_bytes());
+    let bob_click_form =
+        serde_urlencoded::to_string([("payload", bob_click_payload.as_str())]).unwrap();
+    let bob_sig1 = sign_slack_request(signing_secret, after_lock_secs, bob_click_form.as_bytes());
+    let bob_open1: serde_json::Value = http
+        .post(format!("{bridge_url}/slack/interactions"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-slack-request-timestamp", after_lock_secs.to_string())
+        .header("x-slack-signature", bob_sig1)
+        .body(bob_click_form.into_bytes())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_open1["opened_places_count"], 1);
+    let bob_modal_text = bob_open1["modal"]["blocks"][0]["text"]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        bob_modal_text.contains("*Reviewed places:* 1/1"),
+        "Slack confirmation modal must disclose shared openedPlaces count: {bob_modal_text}"
+    );
+    assert!(
+        !opened_views.lock().await.is_empty(),
+        "Slack bridge must call views.open for 2-step confirmation modals"
+    );
+    let stale_meta = bob_open1["modal"]["private_metadata"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Add a note on the run to advance `reviewRev` while U_BOB's modal is open!
+    let run_id = yunta_domain::id::RunId::parse(&run_id_str).unwrap();
+    let open_dec_id = disp
+        .engine()
+        .get_run(&run_id)
+        .unwrap()
+        .decisions
+        .iter()
+        .find(|d| d.open)
+        .unwrap()
+        .id
+        .clone();
+    disp.engine()
+        .note_decision(
+            &DecisionNoteParams {
+                run_id: run_id.clone(),
+                decision_id: open_dec_id,
+                part: Part::Plan,
+                passage: None,
+                text: "Advance review revision before confirm".into(),
+                delegated_actor: None,
+            },
+            yunta_domain::event::Actor::person("bob", Surface::Web),
+        )
+        .unwrap();
+
+    clock_ms.fetch_add(SLACK_CONFIRM_LOCK_MS + 50, Ordering::SeqCst);
+    let stale_secs = clock_ms.load(Ordering::SeqCst) / 1_000;
+    let stale_submit_payload = serde_json::to_string(&serde_json::json!({
+        "type": "view_submission",
+        "user": { "id": "U_BOB" },
+        "view": {
+            "callback_id": "yunta:confirm",
+            "private_metadata": stale_meta
+        }
+    }))
+    .unwrap();
+    let stale_submit_form =
+        serde_urlencoded::to_string([("payload", stale_submit_payload.as_str())]).unwrap();
+    let stale_submit_sig =
+        sign_slack_request(signing_secret, stale_secs, stale_submit_form.as_bytes());
+    let stale_submit_resp = http
+        .post(format!("{bridge_url}/slack/interactions"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-slack-request-timestamp", stale_secs.to_string())
+        .header("x-slack-signature", stale_submit_sig)
+        .body(stale_submit_form.into_bytes())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        stale_submit_resp.status().as_u16(),
+        409,
+        "stale reviewRev confirmation modal must be rejected 409"
+    );
+
+    // 5d. U_BOB re-opens modal at the latest `reviewRev`, waits >= 400ms, and commits!
+    let bob_click2_payload = serde_json::to_string(&serde_json::json!({
+        "type": "block_actions",
+        "user": { "id": "U_BOB" },
+        "trigger_id": "trig-click-bob-2",
+        "actions": [{
+            "action_id": action_id,
+            "value": action_val,
+            "action_ts": "1700000002.000002"
+        }]
+    }))
+    .unwrap();
+    let bob_click2_form =
+        serde_urlencoded::to_string([("payload", bob_click2_payload.as_str())]).unwrap();
+    let bob_sig2 = sign_slack_request(signing_secret, stale_secs, bob_click2_form.as_bytes());
+    let bob_open2: serde_json::Value = http
+        .post(format!("{bridge_url}/slack/interactions"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-slack-request-timestamp", stale_secs.to_string())
+        .header("x-slack-signature", bob_sig2)
+        .body(bob_click2_form.into_bytes())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let fresh_meta = bob_open2["modal"]["private_metadata"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    clock_ms.fetch_add(SLACK_CONFIRM_LOCK_MS + 50, Ordering::SeqCst);
+    let commit_secs = clock_ms.load(Ordering::SeqCst) / 1_000;
+    let bob_submit_payload = serde_json::to_string(&serde_json::json!({
+        "type": "view_submission",
+        "user": { "id": "U_BOB" },
+        "view": {
+            "callback_id": "yunta:confirm",
+            "private_metadata": fresh_meta
+        }
+    }))
+    .unwrap();
+    let bob_submit_form =
+        serde_urlencoded::to_string([("payload", bob_submit_payload.as_str())]).unwrap();
+    let bob_submit_sig =
+        sign_slack_request(signing_secret, commit_secs, bob_submit_form.as_bytes());
     let inter_resp = http
         .post(format!("{bridge_url}/slack/interactions"))
         .header("content-type", "application/x-www-form-urlencoded")
-        .header("x-slack-request-timestamp", now_secs.to_string())
-        .header("x-slack-signature", inter_sig)
-        .body(interaction_form.into_bytes())
+        .header("x-slack-request-timestamp", commit_secs.to_string())
+        .header("x-slack-signature", bob_submit_sig.clone())
+        .body(bob_submit_form.as_bytes().to_vec())
         .send()
         .await
         .unwrap();
     assert_eq!(inter_resp.status().as_u16(), 200);
 
-    let run_id = yunta_domain::id::RunId::parse(&run_id_str).unwrap();
+    // Replaying the exact same view_submission is rejected 409 Conflict!
+    let replay_resp = http
+        .post(format!("{bridge_url}/slack/interactions"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-slack-request-timestamp", commit_secs.to_string())
+        .header("x-slack-signature", bob_submit_sig)
+        .body(bob_submit_form.into_bytes())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        replay_resp.status().as_u16(),
+        409,
+        "replayed Slack view_submission must be rejected 409"
+    );
+
     let finished = disp.engine().get_run(&run_id).unwrap();
     assert_eq!(finished.status, yunta_domain::event::RunStatus::Finished);
     let events = disp.engine().events_for_run(&run_id).unwrap();

@@ -112,9 +112,56 @@ pub fn part_lines(
     }
 }
 
-/// Extracts the exact lines addressed by `passage` within `part`, refusing passages on
-/// non-passage parts, passages beyond the end of the part (reporting line count), or
-/// lines absent from a diff view.
+/// Validates that `part` references an actual artifact present in the decision
+/// snapshot (even when `passage` is `None`).
+pub fn validate_part_exists(
+    part: &Part,
+    plan: Option<&TasksDocument>,
+    proof_files: &BTreeMap<String, String>,
+    diff_files: &BTreeMap<String, Vec<(usize, String)>>,
+) -> Result<(), ProtocolError> {
+    match part {
+        Part::Plan
+        | Part::OutOfScope
+        | Part::Risks
+        | Part::Choices
+        | Part::Findings
+        | Part::Finding { .. }
+        | Part::Shown { .. } => Ok(()),
+        Part::Task { task } => {
+            let Some(doc) = plan else {
+                return Err(ProtocolError::not_found("plan", "plan"));
+            };
+            if doc.tasks.iter().any(|t| &t.id == task) {
+                Ok(())
+            } else {
+                Err(ProtocolError::not_found("task", task.as_str()))
+            }
+        }
+        Part::Choice { id } => {
+            let Some(doc) = plan else {
+                return Err(ProtocolError::not_found("plan", "plan"));
+            };
+            if doc.choices.iter().any(|c| &c.id == id) {
+                Ok(())
+            } else {
+                Err(ProtocolError::not_found("choice", id.as_str()))
+            }
+        }
+        Part::Change { .. }
+        | Part::Shape { .. }
+        | Part::Proof { .. }
+        | Part::ProofFile { .. }
+        | Part::ChangedFile { .. } => part_lines(part, plan, proof_files, diff_files).map(|_| ()),
+        Part::QualifiedShown { inner, .. } => {
+            validate_part_exists(inner, plan, proof_files, diff_files)
+        }
+    }
+}
+
+/// Extracts the exact lines addressed by `passage` within `part`, refusing unknown
+/// parts, passages on non-passage parts, passages beyond the end of the part
+/// (reporting line count), or lines absent from a diff view.
 pub fn extract_passage(
     part: &Part,
     passage: Option<Passage>,
@@ -122,6 +169,7 @@ pub fn extract_passage(
     proof_files: &BTreeMap<String, String>,
     diff_files: &BTreeMap<String, Vec<(usize, String)>>,
 ) -> Result<Vec<(usize, String)>, ProtocolError> {
+    validate_part_exists(part, plan, proof_files, diff_files)?;
     let Some(pass) = passage else {
         return Ok(Vec::new());
     };

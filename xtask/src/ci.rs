@@ -202,6 +202,12 @@ pub(crate) const JOBS: &[Job] = &[
                 env: &[],
                 portable: false,
             },
+            Step::Shell {
+                name: "TUI 200-row frame render latency budget",
+                run: "cargo bench -p yunta-tui --bench render_frame --locked",
+                env: &[],
+                portable: false,
+            },
         ],
     },
     Job {
@@ -247,6 +253,12 @@ pub(crate) const JOBS: &[Job] = &[
             Step::Shell {
                 name: "workspace unit, integration, and property tests",
                 run: "cargo test --workspace --locked",
+                env: &[],
+                portable: false,
+            },
+            Step::Shell {
+                name: "TUI 200-row frame render latency budget",
+                run: "cargo bench -p yunta-tui --bench render_frame --locked",
                 env: &[],
                 portable: false,
             },

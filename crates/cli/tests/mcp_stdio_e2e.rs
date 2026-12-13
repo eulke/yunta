@@ -1,0 +1,659 @@
+//! Real stdio Control MCP end-to-end runtime verification gate.
+//!
+//! Spawns the compiled `yunta` binary in `mcp` mode over real OS stdin/stdout
+//! pipes against a live seeded daemon (both local Unix socket and authenticated
+//! remote HTTP/RBAC server) to verify JSON-RPC 2.0 error codes, strict schema
+//! validation, atomic note anchor refusals, 2-step `decision_resolve`
+//! confirmation tokens, `workflow_graph` 1:1 CLI parity, and RBAC refusals.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+#[cfg(unix)]
+mod unix_mcp_stdio_e2e {
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+
+    use serde_json::{json, Value};
+    use tempfile::TempDir;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::process::{Child, ChildStdin, ChildStdout, Command as TokioCommand};
+    use yunta_domain::event::{Actor, Surface};
+    use yunta_domain::id::{RunId, Timestamp};
+    use yunta_engine::engine::{Clock, Engine};
+    use yunta_forge::port::InMemoryForge;
+    use yunta_protocol::methods::{Role, RunRequest, TokenCreateParams, TokenPurpose};
+    use yunta_server::dispatch::Dispatcher;
+    use yunta_server::http::RemoteServer;
+    use yunta_server::socket::LocalDaemon;
+
+    const CFG_YAML: &str = r#"version: 1
+runners:
+  builder:
+    provider: codex
+    model: gpt-5.3-codex
+"#;
+
+    const GATED_WF: &str = r#"version: 1
+description: Gated workflow for real stdio MCP end-to-end verification
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  plan:
+    kind: agent
+    prompt: Draft implementation plan.
+    outputs: { tasks: tasks }
+  plan-gate:
+    kind: gate
+    after: [plan]
+    shows: [nodes.plan.tasks]
+    ask: always
+    options:
+      - { id: approve, label: Approve }
+      - { id: revise, label: Revise, to: plan, max: 2 }
+"#;
+
+    const OTHER_WF: &str = r#"version: 1
+description: Separate workflow for mismatch testing
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  ping:
+    kind: command
+    script: "true"
+"#;
+
+    fn fixed_clock() -> Clock {
+        Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
+    }
+
+    async fn setup_seeded_daemon(base: &Path) -> (LocalDaemon, Arc<Engine>, PathBuf) {
+        let project = base.join("proj");
+        let person = base.join("person");
+        let data = base.join("data");
+        std::fs::create_dir_all(project.join(".yunta/workflows")).unwrap();
+        std::fs::create_dir_all(&person).unwrap();
+        std::fs::write(project.join("README.md"), "mcp-e2e\n").unwrap();
+        std::fs::write(project.join(".yunta/config.yaml"), CFG_YAML).unwrap();
+        std::fs::write(project.join(".yunta/workflows/gated.yaml"), GATED_WF).unwrap();
+        std::fs::write(project.join(".yunta/workflows/other.yaml"), OTHER_WF).unwrap();
+
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.email", "test@yunta.invalid"][..],
+            &["config", "user.name", "Test"][..],
+            &["add", "."][..],
+            &["commit", "-m", "init"][..],
+        ] {
+            let st = Command::new("git")
+                .current_dir(&project)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+
+        let forge = Arc::new(InMemoryForge::new());
+        let engine = Arc::new(
+            Engine::open(
+                project.clone(),
+                person,
+                data.clone(),
+                forge,
+                fixed_clock(),
+                true,
+            )
+            .unwrap(),
+        );
+        engine.set_provider_factory(
+            yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
+        );
+        let sock = data.join("daemon.sock");
+        let dispatcher =
+            Arc::new(Dispatcher::new(Arc::clone(&engine), sock.clone(), "admin".into()).unwrap());
+        let daemon = LocalDaemon::bind(sock, dispatcher).await.unwrap();
+        (daemon, engine, project)
+    }
+
+    struct StdioMcpProcess {
+        child: Child,
+        stdin: ChildStdin,
+        stdout: BufReader<ChildStdout>,
+    }
+
+    impl StdioMcpProcess {
+        async fn spawn(cwd: &Path, args: &[&str]) -> Self {
+            let mut cmd = TokioCommand::new(env!("CARGO_BIN_EXE_yunta"));
+            cmd.current_dir(cwd)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = cmd.spawn().expect("spawn yunta mcp binary");
+            let stdin = child.stdin.take().expect("mcp stdin");
+            let stdout = BufReader::new(child.stdout.take().expect("mcp stdout"));
+            let mut proc = Self {
+                child,
+                stdin,
+                stdout,
+            };
+            proc.handshake().await;
+            proc
+        }
+
+        async fn send(&mut self, msg: &Value) {
+            let mut line = serde_json::to_string(msg).unwrap();
+            line.push('\n');
+            self.stdin.write_all(line.as_bytes()).await.unwrap();
+            self.stdin.flush().await.unwrap();
+        }
+
+        async fn recv(&mut self) -> Value {
+            let mut line = String::new();
+            let n = self.stdout.read_line(&mut line).await.unwrap();
+            assert!(n > 0, "unexpected EOF from real yunta mcp process");
+            serde_json::from_str(line.trim())
+                .unwrap_or_else(|err| panic!("non-JSON-RPC bleed on MCP stdout ({err}): {line:?}"))
+        }
+
+        async fn handshake(&mut self) {
+            self.send(&json!({
+                "jsonrpc": "2.0",
+                "id": "init-1",
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": { "name": "mcp-e2e", "version": "0.1.0" }
+                }
+            }))
+            .await;
+            let init_resp = self.recv().await;
+            assert_eq!(init_resp["id"], "init-1");
+            assert_eq!(init_resp["result"]["serverInfo"]["name"], "yunta");
+            self.send(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }))
+            .await;
+        }
+
+        async fn call_tool(&mut self, id: Value, name: &str, arguments: Value) -> Value {
+            self.send(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": name,
+                    "arguments": arguments
+                }
+            }))
+            .await;
+            let resp = self.recv().await;
+            assert_eq!(
+                resp["id"], id,
+                "MCP response must preserve exact request id"
+            );
+            resp
+        }
+
+        async fn close(mut self) {
+            // best-effort: close stdin to trigger clean EOF exit.
+            let _ = self.stdin.shutdown().await;
+            drop(self.stdin);
+            let status = self.child.wait().await.unwrap();
+            assert!(status.success(), "yunta mcp exited with {status}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mcp_stdio_binary_enforces_error_codes_validation_two_step_confirm_and_graph_parity() {
+        let tmp = TempDir::new().unwrap();
+        let (daemon, engine, proj) = setup_seeded_daemon(tmp.path()).await;
+        let sock = daemon.socket_path().to_str().unwrap().to_string();
+
+        let seeded = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "gated".into(),
+                    request: Some("Seed stdio MCP test".into()),
+                    gates: Default::default(),
+                    inputs: Default::default(),
+                    ask_always: false,
+                    base: None,
+                    with_changes: false,
+                    runners: Default::default(),
+                    idempotency_key: None,
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap();
+        let run_id = seeded.id.as_str().to_string();
+        let dec_id = seeded
+            .decisions
+            .iter()
+            .find(|d| d.open)
+            .expect("open gate")
+            .id
+            .as_str()
+            .to_string();
+
+        let mut mcp = StdioMcpProcess::spawn(&proj, &["--socket", &sock, "mcp"]).await;
+
+        // 1. tools/list advertises hardened schemas (`execute`, `confirmation_token`, `format`).
+        mcp.send(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/list",
+            "params": {}
+        }))
+        .await;
+        let list = mcp.recv().await;
+        assert_eq!(list["id"], 10);
+        let tools = list["result"]["tools"].as_array().unwrap();
+        let prune_tool = tools.iter().find(|t| t["name"] == "run_prune").unwrap();
+        assert_eq!(
+            prune_tool["inputSchema"]["properties"]["execute"]["type"],
+            "boolean"
+        );
+        let resolve_tool = tools
+            .iter()
+            .find(|t| t["name"] == "decision_resolve")
+            .unwrap();
+        assert_eq!(
+            resolve_tool["inputSchema"]["properties"]["confirmation_token"]["type"],
+            "string"
+        );
+        let graph_tool = tools
+            .iter()
+            .find(|t| t["name"] == "workflow_graph")
+            .unwrap();
+        assert!(graph_tool["inputSchema"]["properties"]
+            .get("format")
+            .is_some());
+
+        // 2. Unknown tool -> exact JSON-RPC -32601.
+        let unknown = mcp.call_tool(json!(11), "no_such_tool", json!({})).await;
+        assert_eq!(
+            unknown["error"]["code"],
+            json!(-32601),
+            "unknown tool must return -32601: {unknown}"
+        );
+
+        // 3. Strict validation -> exact JSON-RPC -32602 (never coerces non-bools or partial anchors!).
+        for (id, tool, args, label) in [
+            (
+                json!(12),
+                "run_prune",
+                json!({ "execute": "true" }),
+                "string execute",
+            ),
+            (
+                json!(13),
+                "run_prune",
+                json!({ "execute": true, "dry_run": true }),
+                "conflicting execute+dry_run",
+            ),
+            (
+                json!(14),
+                "decision_note",
+                json!({
+                    "run_id": run_id,
+                    "decision_id": dec_id,
+                    "part": { "kind": "plan" },
+                    "passage": { "start": 1 },
+                    "text": "Partial passage"
+                }),
+                "partial passage missing end",
+            ),
+            (
+                json!(15),
+                "decision_note",
+                json!({
+                    "run_id": run_id,
+                    "decision_id": dec_id,
+                    "part": { "kind": "change", "task": "t1" },
+                    "text": "Partial change part missing path"
+                }),
+                "partial part missing path",
+            ),
+            (
+                json!(16),
+                "decision_note",
+                json!({
+                    "run_id": run_id,
+                    "decision_id": dec_id,
+                    "text": "Missing part must not default"
+                }),
+                "missing part",
+            ),
+            (
+                json!(17),
+                "workflow_graph",
+                json!({ "workflow": "other", "run_id": run_id }),
+                "workflow/run mismatch",
+            ),
+        ] {
+            let resp = mcp.call_tool(id, tool, args).await;
+            assert_eq!(
+                resp["error"]["code"],
+                json!(-32602),
+                "{label} must return -32602: {resp}"
+            );
+        }
+
+        // 4. Anchor & note refusals -> exact JSON-RPC -32001 (zero state mutation!).
+        let rev_before_bad_notes = engine
+            .get_run(&RunId::parse(&run_id).unwrap())
+            .unwrap()
+            .revision;
+        for (id, args, label) in [
+            (
+                json!(20),
+                json!({
+                    "run_id": run_id,
+                    "decision_id": dec_id,
+                    "part": { "kind": "plan" },
+                    "text": "   "
+                }),
+                "empty note text",
+            ),
+            (
+                json!(21),
+                json!({
+                    "run_id": run_id,
+                    "decision_id": dec_id,
+                    "part": { "kind": "plan" },
+                    "passage": { "start": 9, "end": 2 },
+                    "text": "Inverted range"
+                }),
+                "inverted passage",
+            ),
+            (
+                json!(22),
+                json!({
+                    "run_id": run_id,
+                    "decision_id": dec_id,
+                    "part": { "kind": "plan" },
+                    "passage": { "start": 999, "end": 1000 },
+                    "text": "Out of bounds passage"
+                }),
+                "out of bounds passage",
+            ),
+            (
+                json!(23),
+                json!({
+                    "run_id": run_id,
+                    "decision_id": dec_id,
+                    "part": { "kind": "task", "task": "nonexistent-task" },
+                    "text": "Unknown task part"
+                }),
+                "unknown part",
+            ),
+        ] {
+            let resp = mcp.call_tool(id, "decision_note", args).await;
+            assert_eq!(
+                resp["error"]["code"],
+                json!(-32001),
+                "{label} must return -32001: {resp}"
+            );
+        }
+        assert_eq!(
+            engine
+                .get_run(&RunId::parse(&run_id).unwrap())
+                .unwrap()
+                .revision,
+            rev_before_bad_notes,
+            "refused decision_note calls must not mutate run revision"
+        );
+
+        // 5. Missing run -> exact JSON-RPC -32004.
+        let missing = mcp
+            .call_tool(
+                json!(24),
+                "run_get",
+                json!({ "run_id": RunId::example().as_str() }),
+            )
+            .await;
+        assert_eq!(
+            missing["error"]["code"],
+            json!(-32004),
+            "missing run must return -32004: {missing}"
+        );
+
+        // 6. Live `workflow_graph` 1:1 parity with CLI JSON AND Mermaid!
+        let mcp_graph = mcp
+            .call_tool(
+                json!(25),
+                "workflow_graph",
+                json!({ "workflow": "gated", "run_id": run_id, "format": "mermaid" }),
+            )
+            .await;
+        assert_eq!(mcp_graph["result"]["isError"], Value::Bool(false));
+        let mcp_graph_json = &mcp_graph["result"]["structuredContent"];
+        let mcp_graph_mermaid = mcp_graph["result"]["content"][0]["text"]
+            .as_str()
+            .expect("mermaid text");
+
+        let cli_json_out = Command::new(env!("CARGO_BIN_EXE_yunta"))
+            .current_dir(&proj)
+            .args([
+                "--socket", &sock, "--json", "graph", "gated", "--run", &run_id,
+            ])
+            .output()
+            .unwrap();
+        assert!(cli_json_out.status.success());
+        let cli_graph_json: Value = serde_json::from_slice(&cli_json_out.stdout).unwrap();
+        assert_eq!(
+            mcp_graph_json, &cli_graph_json,
+            "MCP workflow_graph structuredContent must match CLI --json graph 1:1"
+        );
+
+        let cli_mermaid_out = Command::new(env!("CARGO_BIN_EXE_yunta"))
+            .current_dir(&proj)
+            .args([
+                "--socket", &sock, "graph", "gated", "--run", &run_id, "--format", "mermaid",
+            ])
+            .output()
+            .unwrap();
+        assert!(cli_mermaid_out.status.success());
+        let cli_graph_mermaid = String::from_utf8_lossy(&cli_mermaid_out.stdout);
+        assert_eq!(
+            mcp_graph_mermaid.trim(),
+            cli_graph_mermaid.trim(),
+            "MCP workflow_graph mermaid output must match CLI --format mermaid 1:1"
+        );
+
+        // 7. 2-step `decision_resolve`: step 1 (-32002) -> stale token invalidation -> valid commit -> closed (-32005).
+        let step1 = mcp
+            .call_tool(
+                json!(30),
+                "decision_resolve",
+                json!({
+                    "run_id": run_id,
+                    "decision_id": dec_id,
+                    "option": "approve"
+                }),
+            )
+            .await;
+        assert_eq!(step1["error"]["code"], json!(-32002));
+        let stale_tok = step1["error"]["data"]["confirmation_token"]
+            .as_str()
+            .expect("step-1 confirmation_token")
+            .to_string();
+        assert!(
+            !step1["error"]["data"]["consequences"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "step-1 -32002 payload must disclose consequences"
+        );
+
+        // Add a valid note advancing `review_rev`, invalidating `stale_tok`.
+        let valid_note = mcp
+            .call_tool(
+                json!(31),
+                "decision_note",
+                json!({
+                    "run_id": run_id,
+                    "decision_id": dec_id,
+                    "part": { "kind": "plan" },
+                    "text": "Advance review revision"
+                }),
+            )
+            .await;
+        assert_eq!(valid_note["result"]["isError"], Value::Bool(false));
+
+        let stale_attempt = mcp
+            .call_tool(
+                json!(32),
+                "decision_resolve",
+                json!({
+                    "run_id": run_id,
+                    "decision_id": dec_id,
+                    "option": "approve",
+                    "confirmation_token": stale_tok
+                }),
+            )
+            .await;
+        assert_eq!(
+            stale_attempt["error"]["code"],
+            json!(-32002),
+            "stale confirmation token must return -32002: {stale_attempt}"
+        );
+        assert_eq!(
+            stale_attempt["error"]["data"]["code"],
+            "stale_confirmation_token"
+        );
+        let fresh_tok = stale_attempt["error"]["data"]["confirmation_token"]
+            .as_str()
+            .expect("fresh confirmation_token")
+            .to_string();
+
+        let committed = mcp
+            .call_tool(
+                json!(33),
+                "decision_resolve",
+                json!({
+                    "run_id": run_id,
+                    "decision_id": dec_id,
+                    "option": "approve",
+                    "confirmation_token": fresh_tok
+                }),
+            )
+            .await;
+        assert_eq!(
+            committed["result"]["isError"],
+            Value::Bool(false),
+            "step-2 commit with fresh token must succeed: {committed}"
+        );
+
+        // Resolving an already-resolved decision returns -32005 (unavailable action).
+        let already_closed = mcp
+            .call_tool(
+                json!(34),
+                "decision_resolve",
+                json!({
+                    "run_id": run_id,
+                    "decision_id": dec_id,
+                    "option": "approve"
+                }),
+            )
+            .await;
+        assert_eq!(
+            already_closed["error"]["code"],
+            json!(-32005),
+            "resolving closed decision must return -32005: {already_closed}"
+        );
+
+        // 8. `run_prune` strict boolean `execute: false` preview vs `execute: true` apply.
+        let preview_prune = mcp
+            .call_tool(
+                json!(40),
+                "run_prune",
+                json!({ "include_finished": true, "execute": false }),
+            )
+            .await;
+        assert_eq!(preview_prune["result"]["isError"], Value::Bool(false));
+        assert_eq!(
+            preview_prune["result"]["structuredContent"]["dry_run"],
+            Value::Bool(true)
+        );
+        assert_eq!(
+            preview_prune["result"]["structuredContent"]["deleted_runs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let exec_prune = mcp
+            .call_tool(
+                json!(41),
+                "run_prune",
+                json!({ "include_finished": true, "execute": true }),
+            )
+            .await;
+        assert_eq!(exec_prune["result"]["isError"], Value::Bool(false));
+        assert_eq!(
+            exec_prune["result"]["structuredContent"]["dry_run"],
+            Value::Bool(false)
+        );
+
+        mcp.close().await;
+
+        // 9. RBAC / policy refusal -> exact JSON-RPC -32003 using Viewer token over remote HTTP!
+        let disp = Arc::new(
+            Dispatcher::new(
+                Arc::clone(&engine),
+                daemon.socket_path().to_path_buf(),
+                "admin".into(),
+            )
+            .unwrap(),
+        );
+        let viewer_tok = disp
+            .tokens()
+            .create(&TokenCreateParams {
+                name: "readonly-viewer".into(),
+                role: Role::Viewer,
+                project: None,
+                purpose: TokenPurpose::Service,
+                expires_at_ms: None,
+            })
+            .unwrap()
+            .token;
+        let remote = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), disp)
+            .await
+            .unwrap();
+        let remote_url = format!("http://{}", remote.local_addr());
+
+        let mut viewer_mcp = StdioMcpProcess::spawn(
+            &proj,
+            &["--server", &remote_url, "--token", &viewer_tok, "mcp"],
+        )
+        .await;
+        let denied = viewer_mcp
+            .call_tool(
+                json!("rbac-1"),
+                "run_prune",
+                json!({ "include_finished": true, "execute": true }),
+            )
+            .await;
+        assert_eq!(
+            denied["error"]["code"],
+            json!(-32003),
+            "Viewer token calling run_prune must fail with -32003: {denied}"
+        );
+        viewer_mcp.close().await;
+
+        remote.stop().await;
+        daemon.stop().await;
+    }
+}

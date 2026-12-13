@@ -25,7 +25,7 @@ use yunta_protocol::methods::{
     RunIdParams, RunResumeParams, SessionMessageParams, TokenCreateParams, TokenCreatedView,
     TokenPurpose,
 };
-use yunta_protocol::views::RunView;
+use yunta_protocol::views::{DecisionView, RunView};
 
 use crate::http::HttpClient;
 
@@ -708,14 +708,66 @@ pub async fn execute_bridge_command(
     }
 }
 
+/// Derives the primary `(place, lines)` deep-link anchor for a decision card or
+/// comment so GateLink handoffs land on the most actionable place in the Desk.
+#[must_use]
+pub fn primary_decision_anchor(decision: &DecisionView) -> (Option<String>, Option<String>) {
+    if let Some(note) = decision.notes.last() {
+        let place = Some(note.part.to_string());
+        let lines = note.passage.map(|p| format!("{}-{}", p.start, p.end));
+        return (place, lines);
+    }
+    if let Some(finding) = decision
+        .findings
+        .iter()
+        .find(|f| !f.settled && f.location.as_deref().is_some_and(|l| !l.trim().is_empty()))
+    {
+        if let Some(loc) = finding.location.as_deref().map(str::trim) {
+            if let Some((path, range)) = loc.rsplit_once(':') {
+                let valid_range =
+                    !range.is_empty() && range.chars().all(|c| c.is_ascii_digit() || c == '-');
+                if valid_range && !path.is_empty() {
+                    return (Some(path.to_string()), Some(range.to_string()));
+                }
+            }
+            return (Some(loc.to_string()), None);
+        }
+    }
+    if decision.plan.is_some() {
+        return (Some("plan".to_string()), None);
+    }
+    if let Some(first_diff) = decision.diff_files.keys().next() {
+        return (Some(first_diff.clone()), None);
+    }
+    if decision.questions.is_some() {
+        return (Some("questions".to_string()), None);
+    }
+    (None, None)
+}
+
 /// Mints a short-lived single-use `gate_link` token (`Role::Viewer`, 15m TTL) and
-/// builds an encoded deep-link URL targeting `run_id` on `public_url`.
+/// builds an encoded deep-link URL targeting `run_id` and `decision_id` on `public_url`.
 pub async fn mint_gate_link(
     client: &mut HttpClient,
     public_url: &str,
     run_id: &RunId,
     decision_id: &DecisionId,
     project: Option<String>,
+) -> Result<String, ProtocolError> {
+    mint_gate_link_with_anchor(client, public_url, run_id, decision_id, project, None, None).await
+}
+
+/// Mints a short-lived single-use `gate_link` token (`Role::Viewer`, 15m TTL) and
+/// builds an encoded deep-link URL targeting `run_id` and `decision_id` while
+/// preserving optional `place` and `lines` deep-link anchor query parameters.
+pub async fn mint_gate_link_with_anchor(
+    client: &mut HttpClient,
+    public_url: &str,
+    run_id: &RunId,
+    decision_id: &DecisionId,
+    project: Option<String>,
+    place: Option<&str>,
+    lines: Option<&str>,
 ) -> Result<String, ProtocolError> {
     let mut url = Url::parse(public_url.trim()).map_err(|e| {
         ProtocolError::invalid(
@@ -747,9 +799,16 @@ pub async fn mint_gate_link(
         decision_id.as_str()
     );
     url.set_path(&next_path);
-    url.query_pairs_mut()
-        .clear()
-        .append_pair("t", &created.token);
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.clear().append_pair("t", &created.token);
+        if let Some(p) = place.map(str::trim).filter(|s| !s.is_empty()) {
+            qp.append_pair("place", p);
+        }
+        if let Some(l) = lines.map(str::trim).filter(|s| !s.is_empty()) {
+            qp.append_pair("lines", l);
+        }
+    }
     Ok(url.to_string())
 }
 

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use surco_core::{
     Block, Document, EdgeKind, EdgeRole, GraphDirection, GraphEdge, GraphGroup, GraphLane,
-    GraphNode, GraphShape, GraphSpec, IconKind, KeyValueRow, TableRow,
+    GraphNode, GraphShape, GraphSpec, IconKind, KeyValueRow, RichText, TableRow, TextRun,
 };
 use surco_tokens::Tone;
 use yunta_domain::document::Receipt;
@@ -198,20 +198,68 @@ pub fn grouped_runs(runs: &[RunView]) -> Vec<Vec<&RunView>> {
     groups
 }
 
-/// Renders a list of runs grouped by attention state (`needs you`, `running`, `stopped`, `finished / closed`).
+/// Minimum trailing suffix length highlighted for unique ULID identification (`4` chars).
+const MIN_UNIQUE_SUFFIX_LEN: usize = 4;
+
+/// Default short display width of a run ID (`6` trailing chars).
+const SHORT_ID_DISPLAY_LEN: usize = 6;
+
+/// Computes the shortest trailing suffix length (`4..=26`) that uniquely identifies
+/// `target` (case-insensitively) within `universe`.
+#[must_use]
+pub fn shortest_unique_suffix_len(target: &str, universe: &[&str]) -> usize {
+    let target_upper = target.to_ascii_uppercase();
+    let max_len = target_upper.len();
+    if max_len <= MIN_UNIQUE_SUFFIX_LEN {
+        return max_len;
+    }
+    let others: Vec<String> = universe
+        .iter()
+        .map(|s| s.to_ascii_uppercase())
+        .filter(|s| s != &target_upper)
+        .collect();
+    for k in MIN_UNIQUE_SUFFIX_LEN..=max_len {
+        let suffix = target_upper
+            .get(max_len.saturating_sub(k)..)
+            .unwrap_or(&target_upper);
+        if !others.iter().any(|o| o.ends_with(suffix)) {
+            return k;
+        }
+    }
+    max_len
+}
+
+/// Renders a list of runs grouped by attention state (`needs you`, `running`, `stopped`, `finished / closed`),
+/// highlighting each run's shortest unique trailing suffix (`4..=6` chars) against the full list.
 #[must_use]
 pub fn render_run_list(runs: &[RunView]) -> Document {
     if runs.is_empty() {
         return titled_doc("Runs").with(prose("No runs recorded."));
     }
+    let universe: Vec<&str> = runs.iter().map(|r| r.id.as_str()).collect();
     let mut needs_you = Vec::new();
     let mut active = Vec::new();
     let mut stopped = Vec::new();
     let mut finalized = Vec::new();
 
     for run in ordered_runs(runs) {
+        let short = run.id.short_id();
+        let k = shortest_unique_suffix_len(run.id.as_str(), &universe);
+        let id_cell = if k <= SHORT_ID_DISPLAY_LEN && short.len() == SHORT_ID_DISPLAY_LEN {
+            let split = SHORT_ID_DISPLAY_LEN.saturating_sub(k);
+            let muted_prefix = short.get(..split).unwrap_or("");
+            let unique_tail = short.get(split..).unwrap_or(short);
+            let mut rt = RichText::default();
+            if !muted_prefix.is_empty() {
+                rt = rt.push_run(TextRun::plain(muted_prefix).tone(Tone::Muted));
+            }
+            rt.push_run(TextRun::plain(unique_tail).tone(Tone::Accent))
+        } else {
+            // Suffix collision exceeds 6 chars: show full ULID so operators copy an unambiguous ref.
+            cell_toned(Tone::Warning, run.id.as_str())
+        };
         let row = TableRow::new(vec![
-            cell_strong(run.id.short_id()),
+            id_cell,
             cell_toned(run_status_tone(run.status), run_status_label(run.status)),
             cell_plain(&run.workflow),
             cell_plain(

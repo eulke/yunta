@@ -6,20 +6,46 @@
 //! view (`structuredContent`) and a Markdown summary rendered through
 //! `yunta-render` and `surco-markdown`.
 
+use std::collections::BTreeMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
+    ErrorCode as JsonRpcErrorCode, Implementation, JsonObject, ListToolsResult,
+    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, ServiceExt};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
-use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::{methods_document, Method, Role};
+use tokio::sync::Mutex;
+use yunta_protocol::error::{ErrorCode as ProtocolErrorCode, ProtocolError};
+use yunta_protocol::methods::{
+    methods_document, DecisionGetParams, DecisionNoteParams, DecisionResolveParams, Method, Role,
+    RunIdParams, WorkflowGraphParams,
+};
+use yunta_protocol::views::{DecisionView, RunView, WorkflowGraphView};
+
+/// JSON-RPC 2.0 application error code for refused note anchors or invalid note payloads (`-32001`).
+pub const JSONRPC_ANCHOR_REFUSED: i32 = -32_001;
+
+/// JSON-RPC 2.0 application error code requiring or rejecting a step-2 confirmation token on `decision_resolve` (`-32002`).
+pub const JSONRPC_CONFIRMATION_REQUIRED: i32 = -32_002;
+
+/// JSON-RPC 2.0 application error code for policy, RBAC, or authentication refusals (`-32003`).
+pub const JSONRPC_POLICY_OR_AUTH_REFUSED: i32 = -32_003;
+
+/// JSON-RPC 2.0 application error code for missing runs, decisions, workflows, or files (`-32004`).
+pub const JSONRPC_NOT_FOUND: i32 = -32_004;
+
+/// JSON-RPC 2.0 application error code for unavailable or conflicting live daemon actions (`-32005`).
+pub const JSONRPC_UNAVAILABLE_ACTION: i32 = -32_005;
+
+/// Maximum number of pending MCP decision confirmation tokens retained per session (`256`).
+const MAX_PENDING_MCP_CONFIRMS: usize = 256;
 
 /// Async transport adapter connecting [`McpServer`] to any Yunta daemon client.
 pub trait McpTransport: Send + Sync {
@@ -84,10 +110,48 @@ pub fn mcp_tools() -> Vec<Tool> {
                     role_label(spec.min_role)
                 ),
             };
-            let input_schema = normalize_mcp_input_schema(spec.params_schema);
+            let mut input_schema = normalize_mcp_input_schema(spec.params_schema);
+            augment_mcp_tool_schema(&name, &mut input_schema);
             Some(Tool::new(name, description, Arc::new(input_schema)))
         })
         .collect()
+}
+
+fn augment_mcp_tool_schema(tool_name: &str, schema: &mut JsonObject) {
+    let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) else {
+        return;
+    };
+    match tool_name {
+        "run_prune" => {
+            props.insert(
+                "execute".to_string(),
+                json!({
+                    "type": "boolean",
+                    "description": "Strict boolean flag: true executes deletion, false previews without mutating."
+                }),
+            );
+        }
+        "decision_resolve" => {
+            props.insert(
+                "confirmation_token".to_string(),
+                json!({
+                    "type": "string",
+                    "description": "Single-use confirmation token returned by the step-1 -32002 response."
+                }),
+            );
+        }
+        "workflow_graph" => {
+            props.insert(
+                "format".to_string(),
+                json!({
+                    "type": "string",
+                    "enum": ["diagram", "mermaid", "json"],
+                    "description": "Optional text output format (`diagram`, `mermaid`, or `json`)."
+                }),
+            );
+        }
+        _ => {}
+    }
 }
 
 /// Builds the MCP `tools/list` descriptor array as JSON values for inspection and tests.
@@ -136,10 +200,22 @@ pub fn render_result_markdown(method: Method, result: &Value) -> String {
     format!("```json\n{pretty}\n```")
 }
 
+#[derive(Debug, Clone)]
+struct PendingMcpConfirm {
+    run_id: String,
+    decision_id: String,
+    option: String,
+    review_rev: u64,
+    note_count: usize,
+}
+
 /// Control MCP server forwarding every exposed tool call through [`McpTransport`].
 pub struct McpServer<T: McpTransport + 'static> {
     transport: Arc<T>,
     tools: Arc<Vec<Tool>>,
+    schemas: Arc<BTreeMap<String, JsonObject>>,
+    pending_confirms: Arc<Mutex<BTreeMap<String, PendingMcpConfirm>>>,
+    confirm_seq: Arc<AtomicU64>,
 }
 
 impl<T: McpTransport + 'static> Clone for McpServer<T> {
@@ -147,6 +223,9 @@ impl<T: McpTransport + 'static> Clone for McpServer<T> {
         Self {
             transport: Arc::clone(&self.transport),
             tools: Arc::clone(&self.tools),
+            schemas: Arc::clone(&self.schemas),
+            pending_confirms: Arc::clone(&self.pending_confirms),
+            confirm_seq: Arc::clone(&self.confirm_seq),
         }
     }
 }
@@ -154,9 +233,17 @@ impl<T: McpTransport + 'static> Clone for McpServer<T> {
 impl<T: McpTransport + 'static> McpServer<T> {
     /// Creates a new MCP server backed by `transport`.
     pub fn new(transport: T) -> Self {
+        let tools = mcp_tools();
+        let schemas: BTreeMap<String, JsonObject> = tools
+            .iter()
+            .map(|t| (t.name.to_string(), (*t.input_schema).clone()))
+            .collect();
         Self {
             transport: Arc::new(transport),
-            tools: Arc::new(mcp_tools()),
+            tools: Arc::new(tools),
+            schemas: Arc::new(schemas),
+            pending_confirms: Arc::new(Mutex::new(BTreeMap::new())),
+            confirm_seq: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -208,31 +295,590 @@ impl<T: McpTransport + 'static> ServerHandler for McpServer<T> {
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<CallToolResponse, McpError>> + Send + '_ {
         let transport = Arc::clone(&self.transport);
+        let schemas = Arc::clone(&self.schemas);
+        let pending_confirms = Arc::clone(&self.pending_confirms);
+        let confirm_seq = Arc::clone(&self.confirm_seq);
         async move {
-            let Some(method) = method_for_tool(request.name.as_ref()) else {
-                return Err(McpError::invalid_params(
-                    format!("unknown tool: {}", request.name),
-                    None,
+            let name = request.name.as_ref();
+            let Some(method) = method_for_tool(name) else {
+                return Err(McpError::new(
+                    JsonRpcErrorCode::METHOD_NOT_FOUND,
+                    format!("unknown tool: {name}"),
+                    Some(json!({ "tool": name })),
                 ));
             };
-            let arguments = Value::Object(request.arguments.unwrap_or_default());
-            let mut result = match transport.invoke(method, arguments).await {
+            let raw_args = request.arguments.unwrap_or_default();
+            if let Some(schema) = schemas.get(name) {
+                validate_schema_types(name, schema, &raw_args)?;
+            }
+
+            let mut graph_format: Option<String> = None;
+            let mut prepared_args = match method {
+                Method::RunPrune => prepare_run_prune_args(&raw_args)?,
+                Method::DecisionNote => prepare_decision_note_args(&raw_args)?,
+                Method::DecisionResolve => {
+                    return handle_decision_resolve_call(
+                        &*transport,
+                        &pending_confirms,
+                        &confirm_seq,
+                        &raw_args,
+                    )
+                    .await;
+                }
+                Method::WorkflowGraph => {
+                    let (fmt, args) = prepare_workflow_graph_args(&raw_args)?;
+                    graph_format = fmt;
+                    args
+                }
+                _ => Value::Object(raw_args),
+            };
+
+            if method == Method::WorkflowGraph {
+                // Ensure canonical object passed to daemon has no MCP-only `format` key.
+                if let Some(obj) = prepared_args.as_object_mut() {
+                    obj.remove("format");
+                }
+            }
+
+            match transport.invoke(method, prepared_args).await {
                 Ok(val) => {
-                    let summary = render_result_markdown(method, &val);
+                    let summary = if method == Method::WorkflowGraph {
+                        render_workflow_graph_text(&val, graph_format.as_deref())
+                    } else {
+                        render_result_markdown(method, &val)
+                    };
                     let mut res = CallToolResult::success(vec![ContentBlock::text(summary)]);
                     res.structured_content = Some(val);
-                    res
+                    res.is_error = Some(false);
+                    Ok(CallToolResponse::Complete(res))
                 }
-                Err(err) => {
-                    let md = surco_markdown::page(&yunta_render::views::render_error(&err));
-                    let mut res = CallToolResult::error(vec![ContentBlock::text(md)]);
-                    res.structured_content = serde_json::to_value(&err).ok();
-                    res
-                }
-            };
-            result.is_error = Some(result.is_error.unwrap_or(false));
-            Ok(CallToolResponse::Complete(result))
+                Err(err) => Err(map_protocol_error(method, &err)),
+            }
         }
+    }
+}
+
+fn map_protocol_error(method: Method, err: &ProtocolError) -> McpError {
+    let data = serde_json::to_value(err).ok();
+    let msg = err.to_string();
+    match err.code {
+        ProtocolErrorCode::Invalid => {
+            let is_anchor_refusal = matches!(
+                err.rule.as_deref(),
+                Some(
+                    "empty_note"
+                        | "unknown_part"
+                        | "passage_out_of_range"
+                        | "passage_invalid"
+                        | "invalid_note_address"
+                        | "anchor_refused"
+                )
+            ) || (method == Method::DecisionNote
+                && err.rule.as_deref().is_some_and(|r| {
+                    r.contains("part") || r.contains("passage") || r.contains("note")
+                }));
+            if is_anchor_refusal {
+                McpError::new(JsonRpcErrorCode(JSONRPC_ANCHOR_REFUSED), msg, data)
+            } else {
+                McpError::invalid_params(msg, data)
+            }
+        }
+        ProtocolErrorCode::Forbidden
+        | ProtocolErrorCode::Refused
+        | ProtocolErrorCode::Unauthenticated => {
+            McpError::new(JsonRpcErrorCode(JSONRPC_POLICY_OR_AUTH_REFUSED), msg, data)
+        }
+        ProtocolErrorCode::NotFound => {
+            let is_part_anchor_not_found = method == Method::DecisionNote
+                && err
+                    .data
+                    .get("entity")
+                    .and_then(Value::as_str)
+                    .is_some_and(|entity| !matches!(entity, "run" | "decision"));
+            if is_part_anchor_not_found {
+                McpError::new(JsonRpcErrorCode(JSONRPC_ANCHOR_REFUSED), msg, data)
+            } else {
+                McpError::new(JsonRpcErrorCode(JSONRPC_NOT_FOUND), msg, data)
+            }
+        }
+        ProtocolErrorCode::Unavailable
+        | ProtocolErrorCode::Conflict
+        | ProtocolErrorCode::Incompatible => {
+            McpError::new(JsonRpcErrorCode(JSONRPC_UNAVAILABLE_ACTION), msg, data)
+        }
+        ProtocolErrorCode::Internal => McpError::internal_error(msg, data),
+    }
+}
+
+fn validate_schema_types(
+    tool_name: &str,
+    schema: &JsonObject,
+    args: &Map<String, Value>,
+) -> Result<(), McpError> {
+    if let Some(required) = schema.get("required").and_then(Value::as_array) {
+        for req in required.iter().filter_map(Value::as_str) {
+            if !args.contains_key(req) || args.get(req).is_some_and(Value::is_null) {
+                return Err(McpError::invalid_params(
+                    format!("`{tool_name}` missing required parameter `{req}`"),
+                    Some(json!({ "tool": tool_name, "parameter": req })),
+                ));
+            }
+        }
+    }
+    let Some(props) = schema.get("properties").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    for (key, value) in args {
+        let Some(prop_schema) = props.get(key).and_then(Value::as_object) else {
+            continue;
+        };
+        if let Some(expected_type) = prop_schema.get("type") {
+            if !json_matches_schema_type(value, expected_type) {
+                return Err(McpError::invalid_params(
+                    format!("`{tool_name}` parameter `{key}` has invalid JSON type"),
+                    Some(json!({
+                        "tool": tool_name,
+                        "parameter": key,
+                        "expected_type": expected_type
+                    })),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn json_matches_schema_type(value: &Value, expected: &Value) -> bool {
+    match expected {
+        Value::String(ty) => json_matches_single_type(value, ty),
+        Value::Array(types) => types
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|ty| json_matches_single_type(value, ty)),
+        _ => true,
+    }
+}
+
+fn json_matches_single_type(value: &Value, ty: &str) -> bool {
+    match ty {
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+        "number" => value.is_number(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        "null" => value.is_null(),
+        _ => true,
+    }
+}
+
+fn reject_unknown_keys(
+    tool_name: &str,
+    args: &Map<String, Value>,
+    allowed: &[&str],
+) -> Result<(), McpError> {
+    for key in args.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(McpError::invalid_params(
+                format!("`{tool_name}` does not accept unknown parameter `{key}`"),
+                Some(json!({ "tool": tool_name, "parameter": key })),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn prepare_run_prune_args(args: &Map<String, Value>) -> Result<Value, McpError> {
+    reject_unknown_keys(
+        "run_prune",
+        args,
+        &["include_finished", "dry_run", "execute"],
+    )?;
+    let include_finished = match args.get("include_finished") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(McpError::invalid_params(
+                "`run_prune` parameter `include_finished` must be a boolean",
+                Some(json!({ "parameter": "include_finished" })),
+            ));
+        }
+    };
+    let execute = match args.get("execute") {
+        None => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => {
+            return Err(McpError::invalid_params(
+                "`run_prune` parameter `execute` must be a strict boolean",
+                Some(json!({ "parameter": "execute" })),
+            ));
+        }
+    };
+    let dry_run = match args.get("dry_run") {
+        None => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => {
+            return Err(McpError::invalid_params(
+                "`run_prune` parameter `dry_run` must be a strict boolean",
+                Some(json!({ "parameter": "dry_run" })),
+            ));
+        }
+    };
+    if let (Some(exec), Some(dr)) = (execute, dry_run) {
+        if exec == dr {
+            return Err(McpError::invalid_params(
+                "`run_prune` received conflicting `execute` and `dry_run` values",
+                Some(json!({ "execute": exec, "dry_run": dr })),
+            ));
+        }
+    }
+    let effective_dry_run = match (execute, dry_run) {
+        (Some(exec), _) => !exec,
+        (None, Some(dr)) => dr,
+        (None, None) => true,
+    };
+    Ok(json!({
+        "include_finished": include_finished,
+        "dry_run": effective_dry_run,
+    }))
+}
+
+fn prepare_decision_note_args(args: &Map<String, Value>) -> Result<Value, McpError> {
+    reject_unknown_keys(
+        "decision_note",
+        args,
+        &[
+            "run_id",
+            "decision_id",
+            "part",
+            "passage",
+            "text",
+            "delegated_actor",
+        ],
+    )?;
+    if !args.get("part").is_some_and(Value::is_object) {
+        return Err(McpError::invalid_params(
+            "`decision_note` requires a structured `part` anchor object",
+            Some(json!({ "parameter": "part" })),
+        ));
+    }
+    if let Some(passage_val) = args.get("passage") {
+        if !passage_val.is_null() {
+            let Some(obj) = passage_val.as_object() else {
+                return Err(McpError::invalid_params(
+                    "`decision_note` parameter `passage` must be an object with `start` and `end`",
+                    Some(json!({ "parameter": "passage" })),
+                ));
+            };
+            reject_unknown_keys("decision_note.passage", obj, &["start", "end"])?;
+            let (Some(start), Some(end)) = (
+                obj.get("start").and_then(Value::as_u64),
+                obj.get("end").and_then(Value::as_u64),
+            ) else {
+                return Err(McpError::invalid_params(
+                    "`decision_note` partial `passage` anchor must supply positive integer `start` and `end`",
+                    Some(json!({ "parameter": "passage" })),
+                ));
+            };
+            if start == 0 || end == 0 || start > end {
+                return Err(McpError::new(
+                    JsonRpcErrorCode(JSONRPC_ANCHOR_REFUSED),
+                    format!("invalid passage line range {start}..{end}"),
+                    Some(json!({ "rule": "passage_invalid", "start": start, "end": end })),
+                ));
+            }
+        }
+    }
+    let Some(text) = args.get("text").and_then(Value::as_str) else {
+        return Err(McpError::invalid_params(
+            "`decision_note` requires string parameter `text`",
+            Some(json!({ "parameter": "text" })),
+        ));
+    };
+    if text.trim().is_empty() {
+        return Err(McpError::new(
+            JsonRpcErrorCode(JSONRPC_ANCHOR_REFUSED),
+            "note text cannot be empty",
+            Some(json!({ "rule": "empty_note" })),
+        ));
+    }
+
+    let val = Value::Object(args.clone());
+    let _: DecisionNoteParams = serde_json::from_value(val.clone()).map_err(|err| {
+        McpError::invalid_params(
+            format!("invalid `decision_note` anchor or parameters: {err}"),
+            Some(json!({ "tool": "decision_note" })),
+        )
+    })?;
+    Ok(val)
+}
+
+fn prepare_workflow_graph_args(
+    args: &Map<String, Value>,
+) -> Result<(Option<String>, Value), McpError> {
+    reject_unknown_keys("workflow_graph", args, &["workflow", "run_id", "format"])?;
+    let format = match args.get("format") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if matches!(s.as_str(), "diagram" | "mermaid" | "json") => {
+            Some(s.clone())
+        }
+        Some(_) => {
+            return Err(McpError::invalid_params(
+                "`workflow_graph` parameter `format` must be one of `diagram`, `mermaid`, or `json`",
+                Some(json!({ "parameter": "format" })),
+            ));
+        }
+    };
+    let has_workflow = args
+        .get("workflow")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_run_id = args
+        .get("run_id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_workflow && !has_run_id {
+        return Err(McpError::invalid_params(
+            "`workflow_graph` requires at least one of `workflow` or `run_id`",
+            Some(json!({ "tool": "workflow_graph" })),
+        ));
+    }
+    let mut cleaned = args.clone();
+    cleaned.remove("format");
+    let val = Value::Object(cleaned);
+    let _: WorkflowGraphParams = serde_json::from_value(val.clone()).map_err(|err| {
+        McpError::invalid_params(
+            format!("invalid `workflow_graph` parameters: {err}"),
+            Some(json!({ "tool": "workflow_graph" })),
+        )
+    })?;
+    Ok((format, val))
+}
+
+fn render_workflow_graph_text(val: &Value, format: Option<&str>) -> String {
+    if let Ok(graph) = serde_json::from_value::<WorkflowGraphView>(val.clone()) {
+        match format {
+            Some("mermaid") => return yunta_render::views::format_graph_mermaid(&graph),
+            Some("json") => {
+                return serde_json::to_string_pretty(&graph).unwrap_or_else(|_| val.to_string());
+            }
+            _ => {}
+        }
+    }
+    render_result_markdown(Method::WorkflowGraph, val)
+}
+
+async fn handle_decision_resolve_call<T: McpTransport>(
+    transport: &T,
+    pending_confirms: &Mutex<BTreeMap<String, PendingMcpConfirm>>,
+    confirm_seq: &AtomicU64,
+    raw_args: &Map<String, Value>,
+) -> Result<CallToolResponse, McpError> {
+    reject_unknown_keys(
+        "decision_resolve",
+        raw_args,
+        &[
+            "run_id",
+            "decision_id",
+            "option",
+            "text",
+            "answers",
+            "delegated_actor",
+            "confirmation_token",
+        ],
+    )?;
+
+    let confirmation_token = match raw_args.get("confirmation_token") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        Some(_) => {
+            return Err(McpError::invalid_params(
+                "`decision_resolve` parameter `confirmation_token` must be a non-empty string",
+                Some(json!({ "parameter": "confirmation_token" })),
+            ));
+        }
+    };
+
+    let mut clean_args = raw_args.clone();
+    clean_args.remove("confirmation_token");
+    let clean_val = Value::Object(clean_args);
+    let params: DecisionResolveParams =
+        serde_json::from_value(clean_val.clone()).map_err(|err| {
+            McpError::invalid_params(
+                format!("invalid `decision_resolve` parameters: {err}"),
+                Some(json!({ "tool": "decision_resolve" })),
+            )
+        })?;
+
+    // Fetch live run & decision state for 2-step consequence disclosure and reviewRev binding.
+    let run_val = transport
+        .invoke(
+            Method::RunGet,
+            serde_json::to_value(RunIdParams {
+                run_id: params.run_id.clone(),
+            })
+            .unwrap_or_else(|_| json!({})),
+        )
+        .await
+        .map_err(|err| map_protocol_error(Method::RunGet, &err))?;
+    let run: RunView = serde_json::from_value(run_val).map_err(|err| {
+        McpError::internal_error(format!("failed to decode live run snapshot: {err}"), None)
+    })?;
+
+    let dec_val = transport
+        .invoke(
+            Method::DecisionGet,
+            serde_json::to_value(DecisionGetParams {
+                run_id: params.run_id.clone(),
+                decision_id: params.decision_id.clone(),
+            })
+            .unwrap_or_else(|_| json!({})),
+        )
+        .await
+        .map_err(|err| map_protocol_error(Method::DecisionGet, &err))?;
+    let dec: DecisionView = serde_json::from_value(dec_val).map_err(|err| {
+        McpError::internal_error(
+            format!("failed to decode live decision snapshot: {err}"),
+            None,
+        )
+    })?;
+
+    if !dec.open {
+        return Err(McpError::new(
+            JsonRpcErrorCode(JSONRPC_UNAVAILABLE_ACTION),
+            format!("decision `{}` is already resolved", params.decision_id),
+            Some(json!({ "rule": "decision_already_resolved" })),
+        ));
+    }
+    let Some((ordinal, entry)) = dec
+        .menu
+        .iter()
+        .enumerate()
+        .find(|(_, e)| e.offered && e.option == params.option)
+    else {
+        return Err(McpError::invalid_params(
+            format!(
+                "option `{}` is not offered for decision `{}`",
+                params.option, params.decision_id
+            ),
+            Some(json!({ "rule": "option_not_offered", "option": params.option })),
+        ));
+    };
+
+    let consequences =
+        yunta_render::plan::format_confirm_consequences(ordinal + 1, entry, &dec, &[]);
+
+    let mint_token = |guard: &mut BTreeMap<String, PendingMcpConfirm>| -> String {
+        if guard.len() >= MAX_PENDING_MCP_CONFIRMS {
+            if let Some(oldest) = guard.keys().next().cloned() {
+                guard.remove(&oldest);
+            }
+        }
+        let seq = confirm_seq.fetch_add(1, Ordering::Relaxed);
+        let tok = format!("mcp-confirm-{seq}-r{}", run.revision);
+        guard.insert(
+            tok.clone(),
+            PendingMcpConfirm {
+                run_id: params.run_id.as_str().to_string(),
+                decision_id: params.decision_id.as_str().to_string(),
+                option: params.option.as_str().to_string(),
+                review_rev: run.revision,
+                note_count: dec.notes.len(),
+            },
+        );
+        tok
+    };
+
+    let Some(token) = confirmation_token else {
+        let mut guard = pending_confirms.lock().await;
+        let fresh_token = mint_token(&mut guard);
+        return Err(McpError::new(
+            JsonRpcErrorCode(JSONRPC_CONFIRMATION_REQUIRED),
+            format!(
+                "step-2 confirmation required before committing `{}` on decision `{}` (review r{})",
+                params.option, params.decision_id, run.revision
+            ),
+            Some(json!({
+                "code": "confirmation_required",
+                "confirmation_token": fresh_token,
+                "run_id": params.run_id,
+                "decision_id": params.decision_id,
+                "option": params.option,
+                "review_rev": run.revision,
+                "note_count": dec.notes.len(),
+                "consequences": consequences,
+            })),
+        ));
+    };
+
+    {
+        let mut guard = pending_confirms.lock().await;
+        let Some(pending) = guard.get(&token).cloned() else {
+            let fresh_token = mint_token(&mut guard);
+            return Err(McpError::new(
+                JsonRpcErrorCode(JSONRPC_CONFIRMATION_REQUIRED),
+                "unknown, expired, or already-used confirmation_token; re-confirm with the fresh token",
+                Some(json!({
+                    "code": "invalid_confirmation_token",
+                    "confirmation_token": fresh_token,
+                    "run_id": params.run_id,
+                    "decision_id": params.decision_id,
+                    "option": params.option,
+                    "review_rev": run.revision,
+                    "note_count": dec.notes.len(),
+                    "consequences": consequences,
+                })),
+            ));
+        };
+        if pending.run_id != params.run_id.as_str()
+            || pending.decision_id != params.decision_id.as_str()
+            || pending.option != params.option.as_str()
+        {
+            return Err(McpError::new(
+                JsonRpcErrorCode(JSONRPC_CONFIRMATION_REQUIRED),
+                "confirmation_token does not match requested run_id, decision_id, and option",
+                Some(json!({
+                    "code": "confirmation_token_mismatch",
+                    "run_id": params.run_id,
+                    "decision_id": params.decision_id,
+                    "option": params.option,
+                })),
+            ));
+        }
+        if pending.review_rev != run.revision || pending.note_count != dec.notes.len() {
+            guard.remove(&token);
+            let fresh_token = mint_token(&mut guard);
+            return Err(McpError::new(
+                JsonRpcErrorCode(JSONRPC_CONFIRMATION_REQUIRED),
+                format!(
+                    "confirmation_token is stale (token r{}, live r{}); review updated consequences and re-confirm",
+                    pending.review_rev, run.revision
+                ),
+                Some(json!({
+                    "code": "stale_confirmation_token",
+                    "confirmation_token": fresh_token,
+                    "run_id": params.run_id,
+                    "decision_id": params.decision_id,
+                    "option": params.option,
+                    "review_rev": run.revision,
+                    "note_count": dec.notes.len(),
+                    "consequences": consequences,
+                })),
+            ));
+        }
+        // Single-use consume before invoking mutation.
+        guard.remove(&token);
+    }
+
+    match transport.invoke(Method::DecisionResolve, clean_val).await {
+        Ok(val) => {
+            let summary = render_result_markdown(Method::DecisionResolve, &val);
+            let mut res = CallToolResult::success(vec![ContentBlock::text(summary)]);
+            res.structured_content = Some(val);
+            res.is_error = Some(false);
+            Ok(CallToolResponse::Complete(res))
+        }
+        Err(err) => Err(map_protocol_error(Method::DecisionResolve, &err)),
     }
 }
 

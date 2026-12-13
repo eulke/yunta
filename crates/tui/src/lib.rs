@@ -14,20 +14,26 @@
 //!   note drafts, per-criterion proof targets, and reflow-safe 2-step `CONFIRM` gating.
 //! - [`state`]: deterministic [`TuiApp`] state machine testable headlessly against
 //!   `ratatui::backend::TestBackend`.
+//! - [`editor`]: foreground `$VISUAL`/`$EDITOR` controller with span-accurate YAML diagnostics.
+//! - [`secondary_state`]: state models for Health, Knowledge, command palette, and editor recovery.
 //! - [`views`]: Ratatui screen renderers (`Today`, `Work`, `RunMap`, `LiveSession`,
-//!   `PlanReview`, `StartForm`, `Settings`).
+//!   `PlanReview`, `StartForm`, `Health`, `Knowledge`, `Packs`, `Providers`, `Daemon`,
+//!   `Settings`, `EditorDiagnostics`, plus `:` palette and `?` keymap overlays).
 //! - [`runtime`]: live terminal host (`run_tui`, `run_tui_with_initial_view`) and
 //!   [`DaemonPerformer`] subscription pump.
 
 pub mod backend;
+pub mod editor;
 pub mod geometry;
 pub mod intent;
 pub mod plan_review_state;
 pub mod runtime;
+pub mod secondary_state;
 pub mod state;
 pub mod theme;
 pub mod views;
 
+pub use editor::{EditorOutcome, EditorRequest, EditorSpanDiagnostic, EditorTarget};
 pub use intent::{
     decode_push_notification, Effect, News, NoteAnchorKey, PushOutcome, SettingsScope,
 };
@@ -35,6 +41,10 @@ pub use plan_review_state::{ConfirmState, PlanPlace, PlanPlaceKind, PlanReviewSt
 pub use runtime::{
     execute_effect, run_tui, run_tui_with_initial_view, DaemonPerformer, TransportEvent, TuiError,
     TuiTransport,
+};
+pub use secondary_state::{
+    EditorRecoveryState, HealthMetricRow, HealthState, KnowledgeState, KnowledgeTab, PaletteAction,
+    PaletteItem, PaletteState,
 };
 pub use state::{seeded_app, InitialView, RunDetailTab, ScreenId, TuiApp, TuiExit, WorkTab};
 pub use theme::TuiTheme;
@@ -94,9 +104,12 @@ mod tests {
             app.handle_key(KeyEvent::plain(KeyCode::Char('2')), false);
             assert_exact_grid_geometry(&mut app, cols, rows, &theme);
 
-            // Work -> Initiatives
-            app.handle_key(KeyEvent::plain(KeyCode::Char('3')), false);
-            assert_exact_grid_geometry(&mut app, cols, rows, &theme);
+            // Packs (3), Health (4), Knowledge (5), Initiatives (6), Providers (7), Daemon (8)
+            for key in ['3', '4', '5', '6', '7', '8'] {
+                app.handle_key(KeyEvent::plain(KeyCode::Char(key)), false);
+                assert_exact_grid_geometry(&mut app, cols, rows, &theme);
+            }
+            app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
 
             // Today
             app.handle_key(KeyEvent::plain(KeyCode::Char('t')), false);
@@ -147,7 +160,13 @@ mod tests {
             ScreenId::RunMap,
             ScreenId::LiveSession,
             ScreenId::PlanReview,
+            ScreenId::Health,
+            ScreenId::Knowledge,
+            ScreenId::Packs,
+            ScreenId::Providers,
+            ScreenId::Daemon,
             ScreenId::Settings,
+            ScreenId::EditorDiagnostics,
         ] {
             app.screen = screen;
             let txt = assert_exact_grid_geometry(&mut app, 80, 24, &ascii_theme);
@@ -561,6 +580,191 @@ mod tests {
         assert!(
             rendered.contains("wf-row-25"),
             "jumping to bottom with G must scroll Runs list so the focused final row is visible:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn health_view_renders_braille_ascii_inspector_and_policy_disabled_cleanly() {
+        use yunta_domain::metrics::{
+            EconomicsMetrics, FlowMetrics, HarnessHealthMetrics, MetricsSummaryView,
+            QualityReworkMetrics,
+        };
+
+        let mut app = seeded_app();
+        app.handle_key(KeyEvent::plain(KeyCode::Char('4')), false);
+        assert_eq!(app.screen, ScreenId::Health);
+        let _ = app.apply_news(News::MetricsSummaryLoaded(Box::new(MetricsSummaryView {
+            flow: Some(FlowMetrics {
+                total_runs: 12,
+                running_runs: 2,
+                waiting_runs: 1,
+                finished_runs: 9,
+                delivered_runs: 8,
+                median_duration_ms: 14_200,
+            }),
+            quality_rework: Some(QualityReworkMetrics {
+                total_reroutes: 1,
+                open_findings: 2,
+                quarantined_flaky_tests: 1,
+                clean_delivery_rate_bps: 9450,
+            }),
+            harness_health: Some(HarnessHealthMetrics {
+                confined_runs: 12,
+                untrusted_gated_runs: 1,
+                policy_refusals: 0,
+                engine_faults: 0,
+            }),
+            economics: Some(EconomicsMetrics {
+                total_weighted_tokens: 180_000,
+                total_cache_read_tokens: 112_000,
+                avg_weighted_tokens_per_run: 15_000,
+                estimated_cost_cents: 42,
+            }),
+        })));
+
+        let uni = TuiTheme::plain_unicode();
+        let grid_uni = assert_exact_grid_geometry(&mut app, 80, 24, &uni);
+        assert!(
+            grid_uni
+                .chars()
+                .any(|c| ('\u{2800}'..='\u{28FF}').contains(&c)),
+            "expected Braille sparkline characters in Unicode Health view:\n{grid_uni}"
+        );
+
+        // `j` moves selection and `Enter` opens raw bucket inspector showing sample/gap counts.
+        app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
+        app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        let inspected = assert_exact_grid_geometry(&mut app, 80, 24, &uni);
+        assert!(inspected.contains("waiting gates"));
+        assert!(inspected.contains("gaps"));
+
+        // ASCII theme keeps Health 100% ASCII with zero Braille leak.
+        let asc = TuiTheme::plain_ascii();
+        let grid_asc = assert_exact_grid_geometry(&mut app, 60, 24, &asc);
+        assert!(
+            grid_asc.is_ascii(),
+            "Health ASCII view leaked non-ASCII:\n{grid_asc}"
+        );
+
+        // Policy-disabled state displays calm explanation without fabricated numbers.
+        let _ = app.apply_news(News::MetricsPolicyDisabled(
+            "Organization policy disables telemetry collection.".into(),
+        ));
+        let disabled = assert_exact_grid_geometry(&mut app, 80, 24, &uni);
+        assert!(disabled.contains("disabled by policy"));
+        assert!(!disabled.contains("94.5%"));
+    }
+
+    #[test]
+    fn command_palette_and_keymap_overlay_rank_fuzzy_and_suppress_while_typing() {
+        let mut app = seeded_app();
+        // Open filter (typing mode): `:` and `?` must type into filter instead of opening overlays!
+        app.handle_key(KeyEvent::plain(KeyCode::Char('/')), false);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('?')), false);
+        app.handle_key(KeyEvent::plain(KeyCode::Char(':')), false);
+        assert!(!app.show_help);
+        assert!(!app.palette.open);
+        assert_eq!(app.run_filter.as_str(), "?:");
+        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+
+        // Normal mode: `?` opens contextual keymap overlay cleanly at 60x24 and 80x24.
+        app.handle_key(KeyEvent::plain(KeyCode::Char('?')), false);
+        assert!(app.show_help);
+        let theme = TuiTheme::plain_unicode();
+        let help_txt = assert_exact_grid_geometry(&mut app, 80, 24, &theme);
+        assert!(help_txt.contains("Keymap"));
+        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        assert!(!app.show_help);
+
+        // Normal mode: `:` opens `nucleo-matcher` palette, ranks "health", jumps on Enter.
+        app.handle_key(KeyEvent::plain(KeyCode::Char(':')), false);
+        assert!(app.palette.open);
+        for ch in "health".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(ch)), false);
+        }
+        let pal_txt = assert_exact_grid_geometry(&mut app, 80, 24, &theme);
+        assert!(pal_txt.contains("Command Palette"));
+        assert!(pal_txt.contains("Health"));
+        app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert!(!app.palette.open);
+        assert_eq!(app.screen, ScreenId::Health);
+    }
+
+    #[test]
+    fn editor_outcome_shows_span_diagnostics_and_preserves_buffer_on_cas_conflict() {
+        let mut app = seeded_app();
+        let bad_yaml = "\
+version: 1
+description: broken kind
+nodes:
+  plan-gate:
+    kind: gta
+    options:
+      approve:
+        label: Approve
+";
+        let local_diags = crate::editor::extract_workflow_span_diagnostics(bad_yaml);
+        assert_eq!(local_diags.len(), 1);
+        let effects = app.apply_editor_outcome(EditorOutcome::Edited {
+            target: EditorTarget::Workflow {
+                name: "demo".into(),
+                place: yunta_protocol::views::WorkflowPlace::Project,
+            },
+            label: "demo.yaml".into(),
+            source: bad_yaml.into(),
+            expected_revision: Some("rev-1".into()),
+            local_diagnostics: local_diags,
+        });
+        assert!(effects.is_empty());
+        assert_eq!(app.screen, ScreenId::EditorDiagnostics);
+
+        let theme = TuiTheme::plain_unicode();
+        let diag_txt = assert_exact_grid_geometry(&mut app, 80, 24, &theme);
+        assert!(diag_txt.contains("unknown-node-kind"));
+        assert!(diag_txt.contains("line 5"));
+
+        // Pressing `e` queues reopen at exact line 5 preserving user's edited source.
+        app.handle_key(KeyEvent::plain(KeyCode::Char('e')), false);
+        let req = app.take_pending_editor_request().expect("reopen request");
+        assert_eq!(req.jump_line, Some(5));
+        assert_eq!(req.initial_source, bad_yaml);
+
+        // Valid edit -> CheckWorkflow -> WorkflowChecked(ok) -> SaveWorkflow -> 409 Conflict preserves buffer.
+        let good_yaml = "# keep comment\nversion: 1\ndescription: ok\nnodes:\n  step:\n    kind: command\n    script: echo ok\n";
+        let check_effects = app.apply_editor_outcome(EditorOutcome::Edited {
+            target: EditorTarget::Workflow {
+                name: "demo".into(),
+                place: yunta_protocol::views::WorkflowPlace::Project,
+            },
+            label: "demo.yaml".into(),
+            source: good_yaml.into(),
+            expected_revision: Some("rev-1".into()),
+            local_diagnostics: Vec::new(),
+        });
+        assert!(matches!(
+            check_effects.as_slice(),
+            [Effect::CheckWorkflow { name, .. }] if name == "demo"
+        ));
+        let save_effects = app.apply_news(News::WorkflowChecked {
+            name: "demo".into(),
+            source: good_yaml.into(),
+            report: yunta_protocol::views::WorkflowCheckView {
+                ok: true,
+                diagnostics: Vec::new(),
+            },
+        });
+        assert!(matches!(
+            save_effects.as_slice(),
+            [Effect::SaveWorkflow { name, .. }] if name == "demo"
+        ));
+        let _ = app.apply_news(News::WorkflowSaveConflict {
+            name: "demo".into(),
+            message: "expected rev-1, found rev-2".into(),
+        });
+        assert_eq!(app.screen, ScreenId::EditorDiagnostics);
+        assert_eq!(
+            app.editor_recovery.as_ref().map(|r| r.source.as_str()),
+            Some(good_yaml)
         );
     }
 }

@@ -53,6 +53,7 @@ pub enum GraphFormat {
     Diagram,
     Mermaid,
     Dot,
+    Json,
 }
 
 /// Static check profile for `yunta check`.

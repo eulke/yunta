@@ -24,7 +24,7 @@ const SLACK_API_RETRY_MIN_MS: u64 = 200;
 /// Maximum backoff delay between Slack Web API retries (`4` seconds).
 const SLACK_API_RETRY_MAX_SECS: u64 = 4;
 
-/// Real Slack Web API client (`chat.postMessage`).
+/// Real Slack Web API client (`chat.postMessage`, `views.open`).
 #[derive(Clone)]
 pub struct SlackApiClient {
     base_url: Url,
@@ -71,25 +71,58 @@ impl SlackApiClient {
         plain_fallback: &str,
         blocks: &[Block<'_>],
     ) -> Result<String, ProtocolError> {
+        let payload = {
+            let mut body = json!({
+                "channel": channel,
+                "text": plain_fallback,
+                "blocks": blocks,
+            });
+            if let Some(ts) = thread_ts.filter(|s| !s.trim().is_empty()) {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("thread_ts".to_string(), json!(ts));
+                }
+            }
+            body
+        };
+        let body = self.post_api_json("chat.postMessage", &payload).await?;
+        Ok(body
+            .get("ts")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string())
+    }
+
+    /// Opens a Block Kit confirmation modal via `views.open` and returns the
+    /// created Slack view identifier when supplied by Slack.
+    pub async fn open_view(&self, trigger_id: &str, view: &Value) -> Result<String, ProtocolError> {
+        if trigger_id.trim().is_empty() {
+            return Err(ProtocolError::invalid(
+                "missing_slack_trigger_id",
+                "Slack views.open requires a non-empty trigger_id",
+            ));
+        }
+        let payload = json!({
+            "trigger_id": trigger_id,
+            "view": view,
+        });
+        let body = self.post_api_json("views.open", &payload).await?;
+        Ok(body
+            .get("view")
+            .and_then(|v| v.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string())
+    }
+
+    async fn post_api_json(&self, endpoint: &str, payload: &Value) -> Result<Value, ProtocolError> {
         let mut base = self.base_url.clone();
         if !base.path().ends_with('/') {
             let p = format!("{}/", base.path());
             base.set_path(&p);
         }
         let url = base
-            .join("chat.postMessage")
+            .join(endpoint)
             .map_err(|e| ProtocolError::invalid("invalid_slack_api_url", e.to_string()))?;
-
-        let mut payload = json!({
-            "channel": channel,
-            "text": plain_fallback,
-            "blocks": blocks,
-        });
-        if let Some(ts) = thread_ts.filter(|s| !s.trim().is_empty()) {
-            if let Some(obj) = payload.as_object_mut() {
-                obj.insert("thread_ts".to_string(), json!(ts));
-            }
-        }
 
         let mut backoff = ExponentialBuilder::default()
             .with_min_delay(Duration::from_millis(SLACK_API_RETRY_MIN_MS))
@@ -103,7 +136,7 @@ impl SlackApiClient {
                 .http
                 .post(url.clone())
                 .bearer_auth(&self.bot_token)
-                .json(&payload)
+                .json(payload)
                 .send()
                 .await;
 
@@ -118,15 +151,10 @@ impl SlackApiClient {
                             .and_then(Value::as_str)
                             .unwrap_or("unknown_error");
                         return Err(ProtocolError::internal(format!(
-                            "Slack chat.postMessage returned ok=false: {err_code}"
+                            "Slack {endpoint} returned ok=false: {err_code}"
                         )));
                     }
-                    let ts = body
-                        .get("ts")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    return Ok(ts);
+                    return Ok(body);
                 }
                 Ok(r)
                     if r.status() == StatusCode::TOO_MANY_REQUESTS

@@ -223,8 +223,8 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
         .unwrap();
     let comment_md = format_decision_comment(&dec_view_b, GITHUB_COMMENT_LIMIT);
     assert!(
-        comment_md.contains("approve"),
-        "expected option `approve` in comment markdown:\n{comment_md}"
+        comment_md.contains("approve") && comment_md.contains("/yunta note"),
+        "expected host-native GitHub options and /yunta note hint:\n{comment_md}"
     );
 
     let mut bridge = GitHubBridge::connect(
@@ -579,10 +579,55 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         "outbound GitHub comment must carry anti-loop marker: {first_comment}"
     );
     assert!(
+        first_comment.contains("Required checks:") && first_comment.contains("/yunta note"),
+        "outbound GitHub decision comment must use host-native checks summary and /yunta note hint: {first_comment}"
+    );
+    assert!(
         first_comment.contains(&format!(
             "http://{remote_endpoint}/runs/{run_id_str}/decisions/"
         )) && first_comment.contains("?t="),
         "outbound GitHub comment must include single-use decision gate_link URL: {first_comment}"
+    );
+
+    // Redeem an anchored GateLink URL (`?t=...&place=task:auth&lines=12-24`) against remote HTTP server:
+    // strips `t`, preserves `?place=&lines=` across 303 See Other, and rejects second use with 401!
+    let anchored_url = yunta_client::bridge::mint_gate_link_with_anchor(
+        &mut raw_relay,
+        &format!("http://{remote_endpoint}"),
+        &yunta_domain::id::RunId::parse(&run_id_str).unwrap(),
+        &disp
+            .engine()
+            .get_run(&yunta_domain::id::RunId::parse(&run_id_str).unwrap())
+            .unwrap()
+            .decisions[0]
+            .id,
+        Some("default".into()),
+        Some("task:auth"),
+        Some("12-24"),
+    )
+    .await
+    .unwrap();
+    let anchored_first = http.get(&anchored_url).send().await.unwrap();
+    assert_eq!(anchored_first.status().as_u16(), 303);
+    let anchored_loc = anchored_first
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        anchored_loc.contains("place=task%3Aauth")
+            && anchored_loc.contains("lines=12-24")
+            && !anchored_loc.contains("t="),
+        "GateLink 303 must preserve place and lines query params while stripping token: {anchored_loc}"
+    );
+    assert_eq!(
+        http.get(&anchored_url)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
     );
 
     // Redeem the single-use gate_link URL against remote HTTP server: first succeeds 303, second 401.
@@ -784,6 +829,45 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         spoof_resp.status().as_u16(),
         404,
         "spoofed HTML run marker on unrelated issue must not resolve victim run"
+    );
+
+    // 7. Replayed `pull_request` webhook with the same X-GitHub-Delivery is rejected 409 Conflict!
+    let pr_sync_payload = serde_json::to_vec(&serde_json::json!({
+        "action": "synchronize",
+        "repository": { "full_name": "acme/app" },
+        "sender": { "id": 99, "login": "octocat", "type": "User" },
+        "pull_request": {
+            "number": 555,
+            "body": "Regular PR update",
+            "head": { "repo": { "full_name": "acme/app", "fork": false } },
+            "base": { "repo": { "full_name": "acme/app", "fork": false } }
+        }
+    }))
+    .unwrap();
+    let pr_sync_sig = sign_github_webhook(secret, &pr_sync_payload);
+    let pr_first = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-github-event", "pull_request")
+        .header("x-github-delivery", "del-pr-sync-1")
+        .header("x-hub-signature-256", pr_sync_sig.clone())
+        .body(pr_sync_payload.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pr_first.status().as_u16(), 200);
+    let pr_replay = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-github-event", "pull_request")
+        .header("x-github-delivery", "del-pr-sync-1")
+        .header("x-hub-signature-256", pr_sync_sig)
+        .body(pr_sync_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        pr_replay.status().as_u16(),
+        409,
+        "replayed GitHub pull_request delivery must be rejected 409 Conflict"
     );
 
     bridge_srv.stop().await;

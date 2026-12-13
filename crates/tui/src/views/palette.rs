@@ -1,0 +1,276 @@
+//! Centered overlays for the `nucleo-matcher` fuzzy command palette (`:` / `Ctrl+K`)
+//! and the contextual `?` keymap cheat-sheet.
+
+use ratatui::layout::Rect;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::Frame;
+use surco_tokens::Tone;
+
+use crate::geometry::{pad_to_width, truncate_to_width};
+use crate::state::{ScreenId, TuiApp};
+use crate::theme::TuiTheme;
+use crate::views::runs::compute_cursor_span;
+
+/// Maximum width in cells for the centered fuzzy command palette overlay.
+const PALETTE_MAX_WIDTH: u16 = 68;
+
+/// Maximum height in rows for the centered fuzzy command palette overlay.
+const PALETTE_MAX_HEIGHT: u16 = 16;
+
+/// Maximum width in cells for the centered contextual `?` keymap overlay.
+const HELP_MAX_WIDTH: u16 = 68;
+
+/// Maximum height in rows for the centered contextual `?` keymap overlay.
+const HELP_MAX_HEIGHT: u16 = 18;
+
+/// Renders the `:` / `Ctrl+K` `nucleo-matcher` fuzzy command palette centered inside `area`.
+pub(crate) fn render_command_palette(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &TuiApp,
+    theme: &TuiTheme,
+) {
+    let items = app.palette_candidates();
+    let modal_w = PALETTE_MAX_WIDTH.min(area.width.saturating_sub(2)).max(24);
+    let modal_h = PALETTE_MAX_HEIGHT.min(area.height.saturating_sub(2)).max(7);
+    let x = area.x + (area.width.saturating_sub(modal_w)) / 2;
+    let y = area.y + (area.height.saturating_sub(modal_h)) / 2;
+    let rect = Rect::new(x, y, modal_w, modal_h);
+
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .title(" Command Palette ")
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.border(true))
+        .style(theme.overlay());
+    let inner = block.inner(rect);
+    let w = usize::from(inner.width).max(1);
+    let h = usize::from(inner.height).max(1);
+
+    let (before, after) = app.palette.query.split_at_cursor();
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(h);
+    lines.push(Line::from(Span::styled(
+        truncate_to_width(&format!(": {before}|{after}"), w, theme.ellipsis()),
+        theme.tone(Tone::Accent),
+    )));
+    lines.push(Line::from(Span::styled(
+        truncate_to_width(
+            &format!("{} matches  Enter run  Esc close", items.len()),
+            w,
+            theme.ellipsis(),
+        ),
+        theme.muted(),
+    )));
+
+    let list_h = h.saturating_sub(2).max(1);
+    if items.is_empty() {
+        lines.push(Line::from(Span::styled(
+            truncate_to_width("No matching commands or views.", w, theme.ellipsis()),
+            theme.muted(),
+        )));
+    } else {
+        let sel = app.palette.selected.min(items.len().saturating_sub(1));
+        let (start, end) = compute_cursor_span(items.len(), sel, list_h);
+        for (idx, item) in items
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(end.saturating_sub(start))
+        {
+            let is_sel = idx == sel;
+            let cursor = if is_sel { theme.cursor_glyph() } else { " " };
+            let row = if item.hint.is_empty() {
+                format!("{cursor} [{}] {}", item.category, item.label)
+            } else {
+                format!(
+                    "{cursor} [{}] {} ({})",
+                    item.category, item.label, item.hint
+                )
+            };
+            lines.push(Line::from(Span::styled(
+                pad_to_width(&row, w, theme.ellipsis()),
+                if is_sel {
+                    theme.selected()
+                } else {
+                    theme.body()
+                },
+            )));
+        }
+    }
+
+    frame.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+/// Renders the contextual `?` keymap cheat-sheet overlay centered inside `area`.
+pub(crate) fn render_keymap_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &TuiApp,
+    theme: &TuiTheme,
+) {
+    let entries = contextual_keymap_entries(app.screen);
+    let modal_w = HELP_MAX_WIDTH.min(area.width.saturating_sub(2)).max(28);
+    let modal_h = HELP_MAX_HEIGHT.min(area.height.saturating_sub(2)).max(8);
+    let x = area.x + (area.width.saturating_sub(modal_w)) / 2;
+    let y = area.y + (area.height.saturating_sub(modal_h)) / 2;
+    let rect = Rect::new(x, y, modal_w, modal_h);
+
+    frame.render_widget(Clear, rect);
+    let title = format!(" Keymap {} {} ", theme.sep(), screen_label(app.screen));
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.border(true))
+        .style(theme.overlay());
+    let inner = block.inner(rect);
+    let w = usize::from(inner.width).max(1);
+    let h = usize::from(inner.height).max(1);
+
+    let max_scroll = entries.len().saturating_sub(h);
+    let offset = app.help_scroll.min(max_scroll);
+    let lines: Vec<Line<'static>> = entries
+        .into_iter()
+        .skip(offset)
+        .take(h)
+        .map(|(keys, desc)| {
+            if keys.is_empty() {
+                Line::from(Span::styled(
+                    truncate_to_width(desc, w, theme.ellipsis()),
+                    theme.primary(),
+                ))
+            } else {
+                let row = format!("  {keys:<14} {desc}");
+                Line::from(Span::styled(
+                    truncate_to_width(&row, w, theme.ellipsis()),
+                    theme.body(),
+                ))
+            }
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+fn screen_label(screen: ScreenId) -> &'static str {
+    match screen {
+        ScreenId::Today => "Today",
+        ScreenId::Runs => "Runs",
+        ScreenId::StartForm => "Start Form",
+        ScreenId::RunMap => "Run Map",
+        ScreenId::LiveSession => "Live Voice",
+        ScreenId::PlanReview => "Plan Review",
+        ScreenId::Health => "Health",
+        ScreenId::Knowledge => "Knowledge",
+        ScreenId::Packs => "Packs",
+        ScreenId::Providers => "Providers",
+        ScreenId::Daemon => "Daemon",
+        ScreenId::Settings => "Settings",
+        ScreenId::EditorDiagnostics => "Editor Recovery",
+    }
+}
+
+fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, &'static str)> {
+    let mut rows: Vec<(&'static str, &'static str)> = vec![
+        ("", "Global"),
+        (": / Ctrl+K", "Open fuzzy command palette"),
+        ("?", "Toggle contextual keymap"),
+        (
+            "1..8",
+            "Runs, Queue, Packs, Health, Knowledge, Init, Providers, Daemon",
+        ),
+        ("t / S", "Today overview / Settings"),
+        ("Ctrl+Z", "Suspend to parent shell (SIGTSTP)"),
+        ("Ctrl+C", "Close overlay or exit (code 130)"),
+        ("j/k, gg/G", "Move cursor / jump top or bottom"),
+        ("Ctrl+D / U", "Scroll half page down / up"),
+        ("", "Current View"),
+    ];
+
+    match screen {
+        ScreenId::Runs | ScreenId::Today => {
+            rows.extend([
+                ("/", "Live fuzzy filter runs"),
+                ("a", "Toggle Active / All runs"),
+                ("Enter", "Open selected run map"),
+                ("d", "Open Plan Review on waiting run"),
+                ("s", "Start new workflow run"),
+                ("x / u / y", "Stop / Resume / Sync run"),
+                ("c / D", "Close / Delete run (2-step confirm)"),
+                ("Space / .", "Contextual command chord (m/v/p/g/P)"),
+            ]);
+        }
+        ScreenId::RunMap | ScreenId::LiveSession => {
+            rows.extend([
+                ("Tab", "Cycle DAG / Voice / Receipt / Events"),
+                ("d", "Open Plan Review on waiting decision"),
+                ("v / m / !", "Live voice / Steer session / Interrupt"),
+                ("e", "Edit workflow YAML in $EDITOR"),
+                ("o / u / g", "Cycle runner / Resume / Grant tokens"),
+                ("y / x / c / D", "Sync / Stop / Close / Delete run"),
+                ("q / Esc", "Back to Runs"),
+            ]);
+        }
+        ScreenId::PlanReview => {
+            rows.extend([
+                ("[ / ] / Tab", "Previous / Next review place"),
+                ("b / f", "Jump to The Change / Findings"),
+                ("p", "Fold / unfold task proof"),
+                ("h / l / 0", "Pan long code lines left / right / reset"),
+                ("v / n", "Visual passage range / Compose note"),
+                ("y / n / 1-9", "Answer questions or arm decision option"),
+                ("d", "Toggle digits between choices and decisions"),
+                ("Enter / Esc", "Commit armed CONFIRM / Disarm or back"),
+            ]);
+        }
+        ScreenId::StartForm => {
+            rows.extend([
+                ("Tab / S-Tab", "Cycle workflow, request, gates, inputs"),
+                ("i", "Type request or input value"),
+                ("g", "Cycle gate override"),
+                ("e", "Edit selected workflow YAML in $EDITOR"),
+                ("Enter", "Start workflow run"),
+            ]);
+        }
+        ScreenId::Health => {
+            rows.extend([
+                ("j / k", "Select metric across 4 quadrants"),
+                ("Enter", "Inspect raw numeric buckets and gaps"),
+                ("b", "Toggle Braille / block sparkline style"),
+                ("r", "Refresh metrics summary and flaky tests"),
+            ]);
+        }
+        ScreenId::Knowledge => {
+            rows.extend([
+                ("Tab", "Cycle Sources / Search / Proposals"),
+                ("/", "Search RBAC-authorized knowledge"),
+                ("s", "Sync configured knowledge sources"),
+                ("x", "Dismiss selected learning proposal"),
+            ]);
+        }
+        ScreenId::Settings => {
+            rows.extend([
+                ("Tab", "Cycle Person / Project / Organization"),
+                ("e", "Edit config YAML in $EDITOR (CAS save)"),
+                ("i / w", "Append inline YAML line / Save CAS"),
+                ("r", "Reload active scope"),
+            ]);
+        }
+        ScreenId::EditorDiagnostics => {
+            rows.extend([
+                ("e", "Reopen recovery buffer in $EDITOR at error line"),
+                ("r", "Reload latest daemon revision (on conflict)"),
+                ("q", "Prompt to discard unsaved edits"),
+            ]);
+        }
+        ScreenId::Packs | ScreenId::Providers | ScreenId::Daemon => {
+            rows.extend([
+                ("j / k", "Select entry"),
+                ("r", "Refresh from daemon"),
+                ("q / Esc", "Back to Runs"),
+            ]);
+        }
+    }
+    rows
+}

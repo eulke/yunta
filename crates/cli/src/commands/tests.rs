@@ -534,6 +534,7 @@ fn draw_doc_emits_ansi_on_tty_and_plain_when_piped() {
     }]);
     let auto_flags = GlobalFlags {
         json: false,
+        tsv: false,
         color: ColorWhen::Auto,
         socket: None,
         server: None,

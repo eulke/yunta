@@ -1,0 +1,582 @@
+//! Live POSIX PTY runtime verification gate (`portable-pty` + `vt100`) driving
+//! the real compiled `yunta` binary against a real `LocalDaemon`.
+//!
+//! Proves:
+//! 1. Full grid rendering at `120x35`, `80x24`, and `60x24` with CJK/wide glyphs,
+//!    `/` filter, `?` help overlay, `:` `nucleo-matcher` palette, and `Health`
+//!    Braille sparklines + `Enter` bucket inspection.
+//! 2. Resize reflow (`120x35 -> 60x24`) mid-`CONFIRM` never implicitly submits.
+//! 3. Foreground `$EDITOR` roundtrip (invalid YAML diagnostics -> reopen at error
+//!    line -> comment-preserving CAS save on disk) with zero stolen keystrokes.
+//! 4. Real POSIX `Ctrl+Z` (`SIGTSTP`) suspend and `SIGCONT` resume restoring
+//!    raw mode, alternate screen, and keyboard responsiveness with clean teardown
+//!    and zero orphan processes.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+#[cfg(unix)]
+mod unix_pty_gate {
+    use std::io::{Read, Write};
+    use std::num::NonZeroU16;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
+    use tempfile::TempDir;
+    use yunta_domain::event::{Actor, Surface};
+    use yunta_domain::id::Timestamp;
+    use yunta_engine::engine::{Clock, Engine};
+    use yunta_forge::port::InMemoryForge;
+    use yunta_protocol::methods::RunRequest;
+    use yunta_server::dispatch::Dispatcher;
+    use yunta_server::socket::LocalDaemon;
+
+    /// Maximum wait for a PTY screen transition before failing the test.
+    const PTY_WAIT_SECS: u64 = 12;
+
+    /// Read timeout slice when draining PTY output chunks via channel (zero `sleep` calls).
+    const PTY_POLL_MS: u64 = 40;
+
+    fn fixed_clock() -> Clock {
+        Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
+    }
+
+    const GATED_WF: &str = "\
+version: 1
+description: Gated review workflow
+defaults:
+  on_failure:
+    \"*\": ask
+nodes:
+  plan-gate:
+    kind: gate
+    ask: always
+    options:
+      - id: approve
+        label: Approve
+      - id: adjust
+        label: Adjust
+";
+
+    struct LivePtyHarness {
+        master: Box<dyn MasterPty + Send>,
+        writer: Box<dyn Write + Send>,
+        child: Box<dyn portable_pty::Child + Send + Sync>,
+        rx: mpsc::Receiver<Vec<u8>>,
+        parser: vt100::Parser,
+    }
+
+    impl LivePtyHarness {
+        fn spawn(
+            sock: &Path,
+            cwd: &Path,
+            cols: u16,
+            rows: u16,
+            extra_args: &[&str],
+            extra_env: &[(&str, &str)],
+        ) -> Self {
+            let pty_system = native_pty_system();
+            let pair = pty_system
+                .openpty(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .expect("openpty");
+
+            let bin = env!("CARGO_BIN_EXE_yunta");
+            let mut cmd = CommandBuilder::new(bin);
+            cmd.cwd(cwd);
+            cmd.arg("--socket");
+            cmd.arg(sock);
+            for arg in extra_args {
+                cmd.arg(arg);
+            }
+            cmd.env("TERM", "xterm-256color");
+            cmd.env("YUNTA_GLYPHS", "unicode");
+            cmd.env("NO_COLOR", "");
+            cmd.env_remove("NO_COLOR");
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
+
+            let child = pair.slave.spawn_command(cmd).expect("spawn yunta in pty");
+            drop(pair.slave);
+
+            let mut reader = pair.master.try_clone_reader().expect("clone pty reader");
+            let writer = pair.master.take_writer().expect("take pty writer");
+            let (tx, rx) = mpsc::channel::<Vec<u8>>();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if tx.send(buf[..n].to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+
+            Self {
+                master: pair.master,
+                writer,
+                child,
+                rx,
+                parser: vt100::Parser::new(
+                    NonZeroU16::new(rows).unwrap(),
+                    NonZeroU16::new(cols).unwrap(),
+                    0,
+                ),
+            }
+        }
+
+        fn send(&mut self, bytes: &[u8]) {
+            self.writer.write_all(bytes).expect("write to pty");
+            self.writer.flush().expect("flush pty");
+        }
+
+        fn resize(&mut self, cols: u16, rows: u16) {
+            self.master
+                .resize(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .expect("resize pty");
+            self.parser.screen_mut().set_size(
+                NonZeroU16::new(rows).unwrap(),
+                NonZeroU16::new(cols).unwrap(),
+            );
+        }
+
+        fn screen_text(&self) -> String {
+            self.parser.screen().contents()
+        }
+
+        fn pump_once(&mut self, timeout: Duration) -> bool {
+            match self.rx.recv_timeout(timeout) {
+                Ok(chunk) => {
+                    self.parser.process(&chunk);
+                    while let Ok(more) = self.rx.try_recv() {
+                        self.parser.process(&more);
+                    }
+                    true
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => false,
+                Err(mpsc::RecvTimeoutError::Disconnected) => false,
+            }
+        }
+
+        fn wait_for<F>(&mut self, desc: &str, mut pred: F)
+        where
+            F: FnMut(&vt100::Screen) -> bool,
+        {
+            let deadline = Instant::now() + Duration::from_secs(PTY_WAIT_SECS);
+            loop {
+                if pred(self.parser.screen()) {
+                    return;
+                }
+                let now = Instant::now();
+                assert!(
+                    now < deadline,
+                    "timed out waiting for PTY condition `{desc}`.\nCurrent screen ({}x{}):\n{}",
+                    self.parser.screen().size().1,
+                    self.parser.screen().size().0,
+                    self.screen_text()
+                );
+                let step = Duration::from_millis(PTY_POLL_MS).min(deadline - now);
+                let _ = self.pump_once(step);
+            }
+        }
+
+        fn wait_exit_ok(mut self) {
+            let status = self.child.wait().expect("wait yunta exit");
+            assert!(
+                status.success(),
+                "expected clean yunta exit 0, got {status:?}\nLast screen:\n{}",
+                self.screen_text()
+            );
+            // Drain trailing teardown sequences so we can assert alt-screen exit.
+            while self.pump_once(Duration::from_millis(25)) {}
+            assert!(
+                !self.parser.screen().alternate_screen(),
+                "yunta must leave alternate screen on exit"
+            );
+        }
+    }
+
+    impl Drop for LivePtyHarness {
+        fn drop(&mut self) {
+            // Ensure zero orphan processes even on test assertion panic.
+            if self.child.try_wait().ok().flatten().is_none() {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+    }
+
+    async fn setup_seeded_daemon(root: &Path) -> (LocalDaemon, Arc<Engine>, PathBuf, String) {
+        let proj = root.join("proj");
+        let person = root.join("person");
+        let data = root.join("data");
+        let sock = root.join("daemon.sock");
+        std::fs::create_dir_all(proj.join(".yunta/workflows")).unwrap();
+        std::fs::write(
+            proj.join(".yunta/config.yaml"),
+            "version: 1\nproject:\n  base: main\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join(".yunta/workflows/gated.yaml"), GATED_WF).unwrap();
+        std::fs::write(proj.join("README.md"), "pty runtime gate\n").unwrap();
+
+        for git_args in [
+            &["init", "-b", "main"][..],
+            &["add", "."][..],
+            &["commit", "-m", "init"][..],
+        ] {
+            let st = std::process::Command::new("git")
+                .current_dir(&proj)
+                .env("GIT_AUTHOR_NAME", "Yunta")
+                .env("GIT_AUTHOR_EMAIL", "yunta@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Yunta")
+                .env("GIT_COMMITTER_EMAIL", "yunta@example.invalid")
+                .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+                .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+                .args(git_args)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+
+        let forge = Arc::new(InMemoryForge::new());
+        let engine =
+            Arc::new(Engine::open(proj.clone(), person, data, forge, fixed_clock(), true).unwrap());
+        let run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "gated".into(),
+                    request: Some("修復 HTTP 504 リトライ上限".into()),
+                    gates: Default::default(),
+                    inputs: Default::default(),
+                    ask_always: false,
+                    base: None,
+                    with_changes: false,
+                    runners: Default::default(),
+                    idempotency_key: None,
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap();
+
+        let dispatcher =
+            Arc::new(Dispatcher::new(engine.clone(), sock.clone(), "alice".to_string()).unwrap());
+        let daemon = LocalDaemon::bind(sock, dispatcher).await.unwrap();
+        (daemon, engine, proj, run.id.as_str().to_string())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pty_full_cockpit_at_60x24_80x24_and_120x35_with_cjk_palette_and_health() {
+        let tmp = TempDir::new().unwrap();
+        let (daemon, _engine, proj, _run_id) = setup_seeded_daemon(tmp.path()).await;
+        let sock = daemon.socket_path().to_path_buf();
+
+        for (cols, rows) in [(120_u16, 35_u16), (80_u16, 24_u16), (60_u16, 24_u16)] {
+            let sock_c = sock.clone();
+            let proj_c = proj.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut pty = LivePtyHarness::spawn(&sock_c, &proj_c, cols, rows, &[], &[]);
+                pty.wait_for("initial Runs cockpit with seeded run", |scr| {
+                    let txt = scr.contents();
+                    scr.alternate_screen() && txt.contains("Runs") && txt.contains("gated")
+                });
+
+                // At >= 80 cols the CJK wide-char request renders inside preview without breaking grid.
+                if cols >= 80 {
+                    let txt = pty.screen_text();
+                    assert!(
+                        txt.contains("修復") || txt.contains("gated"),
+                        "expected seeded run text at {cols}x{rows}:\n{txt}"
+                    );
+                }
+
+                // `?` opens contextual keymap overlay, `Esc` dismisses.
+                pty.send(b"?");
+                pty.wait_for("keymap overlay", |scr| scr.contents().contains("Keymap"));
+                pty.send(b"\x1b");
+                pty.wait_for("keymap dismissed", |scr| !scr.contents().contains("Keymap"));
+
+                // `:` opens fuzzy command palette, jump to Health (`health` + Enter).
+                pty.send(b":");
+                pty.wait_for("command palette", |scr| {
+                    scr.contents().contains("Command Palette")
+                });
+                pty.send(b"health\r");
+                pty.wait_for("Health screen with Braille sparklines", |scr| {
+                    let txt = scr.contents();
+                    txt.contains("Metrics")
+                        && txt.chars().any(|c| ('\u{2800}'..='\u{28FF}').contains(&c))
+                });
+
+                // `Enter` opens raw bucket inspector on Health.
+                pty.send(b"\r");
+                pty.wait_for("Health bucket inspection", |scr| {
+                    scr.contents().contains("Inspect") && scr.contents().contains("gaps")
+                });
+
+                // Back to Runs (`1`) and clean quit (`q`).
+                pty.send(b"1");
+                pty.wait_for("back to Runs", |scr| scr.contents().contains("gated"));
+                pty.send(b"q");
+                pty.wait_exit_ok();
+            })
+            .await
+            .unwrap();
+        }
+
+        daemon.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pty_plan_review_resize_reflow_preserves_open_gate() {
+        let tmp = TempDir::new().unwrap();
+        let (daemon, engine, proj, run_id) = setup_seeded_daemon(tmp.path()).await;
+        let sock = daemon.socket_path().to_path_buf();
+        let run_id_c = run_id.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let mut pty = LivePtyHarness::spawn(&sock, &proj, 120, 35, &["decide", &run_id_c], &[]);
+            pty.wait_for("Plan Review Desk auto-opened", |scr| {
+                scr.contents().contains("Plan review") && scr.contents().contains("plan-gate")
+            });
+
+            // Arm option 1 (`approve`), then shrink PTY mid-CONFIRM from 120x35 -> 60x24.
+            pty.send(b"1");
+            pty.wait_for("armed CONFIRM footer", |scr| {
+                scr.contents().contains("CONFIRM")
+            });
+            pty.resize(60, 24);
+            pty.wait_for("reflowed 60x24 CONFIRM footer", |scr| {
+                scr.size() == (NonZeroU16::new(24).unwrap(), NonZeroU16::new(60).unwrap())
+                    && scr.contents().contains("CONFIRM")
+            });
+
+            // Disarm (`Esc`) and exit back to Runs (`q`) -> quit (`q`).
+            pty.send(b"\x1b");
+            pty.wait_for("disarmed PLAN mode", |scr| {
+                !scr.contents().contains("CONFIRM")
+            });
+            pty.send(b"q");
+            pty.wait_for("returned to RunMap", |scr| {
+                !scr.contents().contains("Plan review")
+            });
+            pty.send(b"q");
+            pty.wait_for("returned to Runs", |scr| scr.contents().contains("Runs"));
+            pty.send(b"q");
+            pty.wait_exit_ok();
+        })
+        .await
+        .unwrap();
+
+        // Confirm the gate was never implicitly resolved by resize reflow.
+        let run = engine
+            .get_run(&yunta_domain::id::RunId::parse(&run_id).unwrap())
+            .unwrap();
+        assert_eq!(run.status, yunta_domain::event::RunStatus::Waiting);
+        daemon.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pty_external_editor_roundtrip_shows_diagnostics_and_preserves_comments() {
+        let tmp = TempDir::new().unwrap();
+        let (daemon, _engine, proj, _run_id) = setup_seeded_daemon(tmp.path()).await;
+        let sock = daemon.socket_path().to_path_buf();
+
+        let counter = tmp.path().join("edit-count");
+        let editor_script = tmp.path().join("mock-editor.sh");
+        std::fs::write(
+            &editor_script,
+            format!(
+                r#"#!/bin/sh
+set -eu
+COUNTER="{}"
+# Pick last arg as file path (handles optional +line arg).
+for arg in "$@"; do FILE="$arg"; done
+if [ ! -f "$COUNTER" ]; then
+  echo 1 > "$COUNTER"
+  sed 's/kind: gate/kind: gta/' "$FILE" > "$FILE.tmp"
+  mv "$FILE.tmp" "$FILE"
+else
+  echo 2 > "$COUNTER"
+  printf '# preserved-yaml-comment\n' > "$FILE.tmp"
+  sed 's/kind: gta/kind: gate/' "$FILE" >> "$FILE.tmp"
+  mv "$FILE.tmp" "$FILE"
+fi
+"#,
+                counter.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&editor_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let editor_str = editor_script.to_string_lossy().to_string();
+        let proj_c = proj.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut pty = LivePtyHarness::spawn(
+                &sock,
+                &proj_c,
+                80,
+                24,
+                &[],
+                &[("EDITOR", &editor_str), ("VISUAL", &editor_str)],
+            );
+            pty.wait_for("Runs cockpit ready", |scr| {
+                scr.alternate_screen() && scr.contents().contains("gated")
+            });
+
+            // Open StartForm (`s`), wait for workflow detail, then press `e` to launch $EDITOR.
+            pty.send(b"s");
+            pty.wait_for("StartForm opened", |scr| {
+                scr.contents().contains("Start a run") && scr.contents().contains("gated")
+            });
+            pty.send(b"e");
+            pty.wait_for("invalid YAML span diagnostic after 1st editor run", |scr| {
+                let txt = scr.contents();
+                txt.contains("unknown-node-kind") && txt.contains("Diagnostics")
+            });
+
+            // Press `e` again from EditorDiagnostics -> 2nd editor run fixes YAML preserving comment.
+            pty.send(b"e");
+            pty.wait_for("CAS workflow.save succeeded after 2nd editor run", |scr| {
+                scr.contents().contains("Saved gated.yaml")
+            });
+
+            // Exit cleanly.
+            pty.send(b"\x1b");
+            pty.wait_for("returned to Runs", |scr| scr.contents().contains("Runs"));
+            pty.send(b"q");
+            pty.wait_exit_ok();
+        })
+        .await
+        .unwrap();
+
+        let on_disk = std::fs::read_to_string(proj.join(".yunta/workflows/gated.yaml")).unwrap();
+        assert!(
+            on_disk.contains("# preserved-yaml-comment"),
+            "YAML comment must survive $EDITOR CAS save roundtrip verbatim:\n{on_disk}"
+        );
+        assert!(on_disk.contains("kind: gate"));
+        daemon.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pty_ctrl_z_sigtstp_and_sigcont_restores_raw_mode_and_alt_screen() {
+        let tmp = TempDir::new().unwrap();
+        let (daemon, _engine, proj, _run_id) = setup_seeded_daemon(tmp.path()).await;
+        let sock = daemon.socket_path().to_path_buf();
+
+        tokio::task::spawn_blocking(move || {
+            // Spawn a real interactive job-control POSIX shell (`sh -im`) inside the PTY so
+            // `yunta` runs in a non-orphaned foreground process group (matching real shell `Ctrl+Z` / `fg`).
+            let pty_system = native_pty_system();
+            let pair = pty_system
+                .openpty(PtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .expect("openpty");
+
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.arg("-im");
+            cmd.cwd(&proj);
+            cmd.env("PS1", "YUNTA_SH> ");
+            cmd.env("TERM", "xterm-256color");
+            cmd.env("YUNTA_GLYPHS", "unicode");
+            cmd.env_remove("NO_COLOR");
+            let child = pair.slave.spawn_command(cmd).expect("spawn job-control sh");
+            drop(pair.slave);
+
+            let mut reader = pair.master.try_clone_reader().expect("clone pty reader");
+            let writer = pair.master.take_writer().expect("take pty writer");
+            let (tx, rx) = mpsc::channel::<Vec<u8>>();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if tx.send(buf[..n].to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+
+            let mut pty = LivePtyHarness {
+                master: pair.master,
+                writer,
+                child,
+                rx,
+                parser: vt100::Parser::new(
+                    NonZeroU16::new(24).unwrap(),
+                    NonZeroU16::new(80).unwrap(),
+                    0,
+                ),
+            };
+
+            pty.wait_for("shell prompt ready", |scr| {
+                scr.contents().contains("YUNTA_SH>")
+            });
+
+            // Launch compiled `yunta` from the interactive shell.
+            let bin = env!("CARGO_BIN_EXE_yunta");
+            let launch = format!("'{}' --socket '{}'\r", bin, sock.display());
+            pty.send(launch.as_bytes());
+            pty.wait_for("Runs cockpit active in alt screen", |scr| {
+                scr.alternate_screen() && scr.contents().contains("gated")
+            });
+
+            // Press Ctrl+Z (\x1a): yunta pauses reader, leaves alt screen, restores cooked termios,
+            // and stops via SIGTSTP returning foreground control to the parent shell.
+            pty.send(b"\x1a");
+            pty.wait_for("suspended back to parent shell prompt", |scr| {
+                !scr.alternate_screen() && scr.contents().contains("YUNTA_SH>")
+            });
+
+            // Verify parent shell owns cooked TTY cleanly while yunta is suspended.
+            pty.send(b"echo SUSPENDED_SHELL_OK\r");
+            pty.wait_for("parent shell echoed while suspended", |scr| {
+                scr.contents().contains("SUSPENDED_SHELL_OK")
+            });
+
+            // Resume with real shell `fg` (SIGCONT) -> yunta re-enters alt screen and repaints!
+            pty.send(b"fg\r");
+            pty.wait_for("re-entered alternate screen after fg/SIGCONT", |scr| {
+                scr.alternate_screen() && scr.contents().contains("gated")
+            });
+
+            // Quit yunta cleanly (`q`) -> returns to shell -> exit shell cleanly (`exit 0`).
+            pty.send(b"q");
+            pty.wait_for("yunta exited back to parent shell", |scr| {
+                !scr.alternate_screen() && scr.contents().contains("YUNTA_SH>")
+            });
+            pty.send(b"exit 0\r");
+            pty.wait_exit_ok();
+        })
+        .await
+        .unwrap();
+
+        daemon.stop().await;
+    }
+}

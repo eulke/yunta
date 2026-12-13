@@ -259,13 +259,7 @@ async fn run_client_command(cli: Cli, stream: StreamContext) -> ExitCode {
     if let Some((endpoint, token)) = resolve_remote_target(&flags) {
         let transport = HttpRpcTransport::new(endpoint, token, yunta_domain::event::Surface::Cli);
         let out = execute_parsed(cli, &transport, stream).await;
-        if !out.stdout.is_empty() {
-            print!("{}", out.stdout);
-        }
-        if !out.stderr.is_empty() {
-            eprint!("{}", out.stderr);
-        }
-        return ExitCode::from(out.exit_code);
+        return emit_cli_output(&out);
     }
 
     let socket = flags
@@ -284,16 +278,10 @@ async fn run_client_command(cli: Cli, stream: StreamContext) -> ExitCode {
         );
         let transport =
             yunta::SocketRpcTransport::new(socket, yunta_domain::event::Surface::Cli, !is_stop)
-                .with_quiet_notices(flags.json)
+                .with_quiet_notices(flags.json || flags.tsv)
                 .with_skip_upgrade_check(is_stop);
         let out = execute_parsed(cli, &transport, stream).await;
-        if !out.stdout.is_empty() {
-            print!("{}", out.stdout);
-        }
-        if !out.stderr.is_empty() {
-            eprint!("{}", out.stderr);
-        }
-        ExitCode::from(out.exit_code)
+        emit_cli_output(&out)
     }
 
     #[cfg(not(unix))]
@@ -304,6 +292,26 @@ async fn run_client_command(cli: Cli, stream: StreamContext) -> ExitCode {
         );
         ExitCode::from(1)
     }
+}
+
+/// Writes `out.stdout` and `out.stderr` directly, treating `SIGPIPE`/`BrokenPipe`
+/// on a closed downstream pipe as clean cancellation rather than panicking.
+fn emit_cli_output(out: &yunta::commands::CliOutput) -> ExitCode {
+    use std::io::Write;
+    if !out.stdout.is_empty() {
+        let mut stdout = std::io::stdout().lock();
+        if let Err(err) = stdout.write_all(out.stdout.as_bytes()) {
+            if err.kind() == std::io::ErrorKind::BrokenPipe {
+                return ExitCode::SUCCESS;
+            }
+        }
+    }
+    if !out.stderr.is_empty() {
+        let mut stderr = std::io::stderr().lock();
+        // best-effort: ignore BrokenPipe on stderr during shutdown.
+        let _ = stderr.write_all(out.stderr.as_bytes());
+    }
+    ExitCode::from(out.exit_code)
 }
 
 async fn run_mcp_stdio(flags: &GlobalFlags) -> ExitCode {
