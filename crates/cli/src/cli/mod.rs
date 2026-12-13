@@ -133,8 +133,9 @@ pub enum Command {
 
     /// Show a workflow's dependency graph.
     Graph {
-        /// Workflow name to graph.
-        workflow: String,
+        /// Workflow name to graph (optional when `--run` is specified).
+        #[arg(required_unless_present = "run")]
+        workflow: Option<String>,
         /// Paint the graph with a run's live node states.
         #[arg(long, value_name = "RUN")]
         run: Option<String>,
@@ -158,7 +159,7 @@ pub enum Command {
 
     /// Show where a run stands.
     Status {
-        /// Run id or prefix.
+        /// Run id or unique suffix.
         run: String,
         /// Follow run updates until completion.
         #[arg(short, long)]
@@ -173,7 +174,7 @@ pub enum Command {
 
     /// Steer or interrupt a live session.
     Say {
-        /// Run id.
+        /// Run id or unique suffix.
         run: String,
         /// Interrupt the active session turn.
         #[arg(long)]
@@ -188,13 +189,13 @@ pub enum Command {
 
     /// Stop a running or waiting run.
     Stop {
-        /// Run id.
+        /// Run id or unique suffix.
         run: String,
     },
 
     /// Resume a stopped run.
     Resume {
-        /// Run id.
+        /// Run id or unique suffix.
         run: String,
         /// Grant additional cap units before resuming.
         #[arg(long, value_name = "AMOUNT")]
@@ -209,7 +210,7 @@ pub enum Command {
 
     /// Raise a cap on a live or stopped run.
     Grant {
-        /// Run id.
+        /// Run id or unique suffix.
         run: String,
         /// Additional cap units to grant.
         amount: u64,
@@ -220,19 +221,38 @@ pub enum Command {
 
     /// Close a run without finishing.
     Close {
-        /// Run id.
+        /// Run id or unique suffix.
         run: String,
+    },
+
+    /// Permanently delete a run and its data.
+    Delete {
+        /// Run id or unique suffix.
+        run: String,
+        /// Force deletion of a stopped run and discard its worktree.
+        #[arg(short, long)]
+        force: bool,
+    },
+
+    /// Delete closed runs and reclaim disk space.
+    Prune {
+        /// Also delete finished runs in addition to closed runs.
+        #[arg(long)]
+        finished: bool,
+        /// Preview what would be deleted without modifying state.
+        #[arg(long)]
+        dry_run: bool,
     },
 
     /// Query the forge now for a run's pull request.
     Sync {
-        /// Run id.
+        /// Run id or unique suffix.
         run: String,
     },
 
     /// Show the receipt of a run.
     Receipt {
-        /// Run id.
+        /// Run id or unique suffix.
         run: String,
     },
 

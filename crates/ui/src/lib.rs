@@ -649,9 +649,9 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        assert!(selected_text(&app).contains("01ARZ3NDEKTSV4RRFFQ69G5FAV"));
+        assert!(selected_text(&app).contains("9G5FAV"));
         assert!(app.update(Input::Key(Stroke::Down)).handled);
-        assert!(selected_text(&app).contains("01ARZ3NDEKTSV4RRFFQ69G5FAW"));
+        assert!(selected_text(&app).contains("9G5FAW"));
         let opened = app.update(Input::Key(Stroke::Enter));
         assert_eq!(opened.effects, vec![Effect::GetRun { run_id: run2.id }]);
     }

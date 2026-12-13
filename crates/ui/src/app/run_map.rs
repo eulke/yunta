@@ -32,6 +32,8 @@ impl YuntaApp {
     pub(super) fn handle_run_map_key(&mut self, stroke: Stroke) -> Step<Effect> {
         match stroke {
             Stroke::Decline => {
+                self.pending_open_run = None;
+                self.pending_open_decision_run = None;
                 self.screen = ScreenId::Runs;
                 Step::handled()
             }
@@ -215,6 +217,8 @@ impl YuntaApp {
     pub(super) fn handle_daemon_status_key(&mut self, stroke: Stroke) -> Step<Effect> {
         match stroke {
             Stroke::Decline => {
+                self.pending_open_run = None;
+                self.pending_open_decision_run = None;
                 self.screen = ScreenId::Runs;
                 Step::handled()
             }

@@ -15,7 +15,7 @@ Every event recorded by the daemon carries the originating `surface` in `actor.v
 | Transport (internal) | `initialize`, `subscribe`, `unsubscribe`, `worker.register`, `worker.claim`, `worker.heartbeat`, `worker.append_events`, `worker.voice_stream`, `worker.control_stream`, `worker.release`, `blob.presign_put`, `blob.presign_get` |
 | Project | `project.init`, `project.list`, `project.add`, `project.remove`, `project.get` |
 | Workflows & Schemas | `workflow.list`, `workflow.get`, `workflow.check`, `workflow.graph`, `workflow.save`, `document.shape` |
-| Runs | `run.preflight`, `run.start`, `run.get`, `run.list`, `run.stop`, `run.resume`, `run.close`, `run.grant`, `run.sync`, `run.events`, `run.receipt`, `run.stats`, `run.verify` |
+| Runs | `run.preflight`, `run.start`, `run.get`, `run.list`, `run.stop`, `run.resume`, `run.close`, `run.delete`, `run.prune`, `run.grant`, `run.sync`, `run.events`, `run.receipt`, `run.stats`, `run.verify` |
 | Decisions & Notes | `decision.list`, `decision.get`, `decision.note`, `decision.resolve` |
 | Sessions | `session.steer`, `session.interrupt` |
 | Packs | `pack.add`, `pack.update`, `pack.remove`, `pack.list`, `pack.audit`, `pack.new` |

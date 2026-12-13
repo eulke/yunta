@@ -235,6 +235,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.receipt = Some(receipt.clone());
             state.open_decisions.clear();
             state.deadlines.clear();
+            state.active_sessions.clear();
             state.writer_lease_held_by = None;
         }
         EventBody::RunClosed => {
@@ -242,6 +243,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.open_decisions.clear();
             state.deadlines.clear();
             state.active_leases.clear();
+            state.active_sessions.clear();
             state.writer_lease_held_by = None;
         }
         EventBody::GrantRecorded { cap, amount } => {

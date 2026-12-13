@@ -17,7 +17,7 @@ Rewrite in place and delete what became false; git keeps history. Personal memor
 ## Commands
 
 - Before editing a file, run `cargo xtask docs --about <files>`. It prints the module chain down to each file, whose `//!` you read first, plus every rule, trap, open item, and test recorded for those paths.
-- Keep `RUSTC_WRAPPER=sccache` enabled and build incrementally. Never run blanket `cargo clean` between tasks; prune stale artifacts selectively with `cargo sweep --time 3` if disk space is tight.
+- Keep `RUSTC_WRAPPER=sccache` enabled and build incrementally. Never run blanket `cargo clean` mid-task; after merging a PR or when disk space is tight, reclaim workspace artifacts with `cargo clean --workspace` (and `cargo clean --manifest-path crates/desktop/Cargo.toml --workspace` when present) so third-party dependencies stay cached.
 - Inner loop: `cargo nextest run -p <package> -E '<filter>'` (or `cargo test -p <package>`).
 - Diff-aware subgraph check: `cargo xtask quick` runs `deps --check`, `nextest`, scoped `clippy`, and doc/smell checks over affected crates only.
 - Stage verification: `cargo xtask phase <stage>` runs stage-scoped checks without clearing build caches.

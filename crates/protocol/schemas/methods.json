@@ -933,12 +933,13 @@
             "default": null
           },
           "workflow": {
-            "type": "string"
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
-        "required": [
-          "workflow"
-        ],
         "title": "WorkflowGraphParams",
         "type": "object"
       },
@@ -8604,6 +8605,177 @@
           "delivery"
         ],
         "title": "RunView",
+        "type": "object"
+      }
+    },
+    {
+      "method": "run.delete",
+      "mcp_tool": "run_delete",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$defs": {
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `run.delete`.",
+        "properties": {
+          "force": {
+            "default": false,
+            "description": "Allow permanently deleting a `stopped` run and discarding its worktree.",
+            "type": "boolean"
+          },
+          "run_id": {
+            "$ref": "#/$defs/RunId"
+          }
+        },
+        "required": [
+          "run_id"
+        ],
+        "title": "RunDeleteParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `run.delete`.",
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          },
+          "reclaimed_bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "removed_blobs": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "removed_branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "removed_trees": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "run_id": {
+            "$ref": "#/$defs/RunId"
+          }
+        },
+        "required": [
+          "deleted",
+          "run_id",
+          "removed_blobs",
+          "reclaimed_bytes"
+        ],
+        "title": "RunDeleteResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "run.prune",
+      "mcp_tool": "run_prune",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `run.prune`.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "Report what would be removed without mutating storage or worktrees.",
+            "type": "boolean"
+          },
+          "include_finished": {
+            "default": false,
+            "description": "Also delete `finished` runs in addition to `closed` runs.",
+            "type": "boolean"
+          }
+        },
+        "title": "RunPruneParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `run.prune`.",
+        "properties": {
+          "deleted_runs": {
+            "items": {
+              "$ref": "#/$defs/RunId"
+            },
+            "type": "array"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "reclaimed_bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "removed_blobs": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "removed_branches": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "removed_trees": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "dry_run",
+          "deleted_runs",
+          "removed_trees",
+          "removed_branches",
+          "removed_blobs",
+          "reclaimed_bytes"
+        ],
+        "title": "RunPruneResult",
         "type": "object"
       }
     },
@@ -23066,6 +23238,10 @@
                 },
                 "type": "array"
               },
+              "immutable_run_retention": {
+                "description": "When `true`, refuses permanent run deletion or pruning (`run.delete`, `run.prune`).",
+                "type": "boolean"
+              },
               "learning_allowed": {
                 "default": true,
                 "description": "Governs the learning loop independently from metrics.",
@@ -23445,6 +23621,10 @@
                 },
                 "type": "array"
               },
+              "immutable_run_retention": {
+                "description": "When `true`, refuses permanent run deletion or pruning (`run.delete`, `run.prune`).",
+                "type": "boolean"
+              },
               "learning_allowed": {
                 "default": true,
                 "description": "Governs the learning loop independently from metrics.",
@@ -23751,6 +23931,10 @@
                   "type": "string"
                 },
                 "type": "array"
+              },
+              "immutable_run_retention": {
+                "description": "When `true`, refuses permanent run deletion or pruning (`run.delete`, `run.prune`).",
+                "type": "boolean"
               },
               "learning_allowed": {
                 "default": true,

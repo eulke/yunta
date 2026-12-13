@@ -57,6 +57,18 @@ pub use runs::{StartFormFocus, StartFormState};
 /// Maximum ephemeral voice lines retained in memory for the live session view.
 const MAX_VOICE_LINES: usize = 200;
 
+/// Starting screen requested when launching the interactive terminal UI.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum InitialView {
+    /// Default runs list overview (`yunta`).
+    #[default]
+    Runs,
+    /// Open directly on a specific run's route map (`yunta status <run>`).
+    Run(RunId),
+    /// Open directly on a specific run's open decision (`yunta decide <run>`).
+    Decide(RunId),
+}
+
 /// Active screen in [`YuntaApp`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScreenId {
@@ -135,6 +147,7 @@ pub struct YuntaApp {
     pub pushed_open_decisions: BTreeMap<DecisionId, RunId>,
     desktop_session_views: BTreeMap<String, DesktopSessionViewSnapshot>,
     pub(super) pending_open_run: Option<RunId>,
+    pub(super) pending_open_decision_run: Option<RunId>,
     pub last_error: Option<ProtocolError>,
     pub notice: Option<String>,
 }
@@ -208,9 +221,31 @@ impl YuntaApp {
             pushed_open_decisions: BTreeMap::new(),
             desktop_session_views: BTreeMap::new(),
             pending_open_run: None,
+            pending_open_decision_run: None,
             last_error: None,
             notice: None,
         }
+    }
+
+    /// Creates a new terminal application opening directly on `initial`.
+    #[must_use]
+    pub fn with_initial_view(initial: InitialView) -> Self {
+        let mut app = Self::new();
+        match initial {
+            InitialView::Runs => {}
+            InitialView::Run(run_id) => {
+                app.screen = ScreenId::RunMap;
+                app.current_route = format!("/runs/{run_id}");
+                app.pending_open_run = Some(run_id);
+            }
+            InitialView::Decide(run_id) => {
+                app.screen = ScreenId::RunMap;
+                app.current_route = format!("/runs/{run_id}");
+                app.pending_open_run = Some(run_id.clone());
+                app.pending_open_decision_run = Some(run_id);
+            }
+        }
+        app
     }
 
     /// Creates a new application configured for browser [`Posture::Web`] starting on `Today`.
@@ -241,10 +276,12 @@ impl YuntaApp {
         match parsed {
             crate::router::AppRoute::Today => {
                 self.pending_open_run = None;
+                self.pending_open_decision_run = None;
                 self.screen = ScreenId::Today;
             }
             crate::router::AppRoute::Work { filter } => {
                 self.pending_open_run = None;
+                self.pending_open_decision_run = None;
                 if let Some(f) = filter {
                     self.work_filter = f;
                 }
@@ -252,10 +289,12 @@ impl YuntaApp {
             }
             crate::router::AppRoute::Health => {
                 self.pending_open_run = None;
+                self.pending_open_decision_run = None;
                 self.screen = ScreenId::Health;
             }
             crate::router::AppRoute::Knowledge { query } => {
                 self.pending_open_run = None;
+                self.pending_open_decision_run = None;
                 if let Some(q) = query {
                     self.knowledge_query = q;
                 }
@@ -263,6 +302,7 @@ impl YuntaApp {
             }
             crate::router::AppRoute::Settings { scope } => {
                 self.pending_open_run = None;
+                self.pending_open_decision_run = None;
                 if let Some(s) = scope {
                     self.settings_scope = s;
                 }
@@ -270,15 +310,18 @@ impl YuntaApp {
             }
             crate::router::AppRoute::Editor => {
                 self.pending_open_run = None;
+                self.pending_open_decision_run = None;
                 drop(self.open_workflow_editor());
             }
             crate::router::AppRoute::Daemon => {
                 self.pending_open_run = None;
+                self.pending_open_decision_run = None;
                 self.screen = ScreenId::DaemonStatus;
             }
             crate::router::AppRoute::Run(_) => self.screen = ScreenId::RunMap,
             crate::router::AppRoute::Decision(_) => {
                 self.pending_open_run = None;
+                self.pending_open_decision_run = None;
                 self.screen = if self.plan_review.is_some() {
                     ScreenId::PlanReview
                 } else {
@@ -287,6 +330,7 @@ impl YuntaApp {
             }
             crate::router::AppRoute::Runs => {
                 self.pending_open_run = None;
+                self.pending_open_decision_run = None;
                 self.screen = ScreenId::Runs;
             }
         }
@@ -415,6 +459,7 @@ impl YuntaApp {
                 }
                 let run_id = run.id.clone();
                 self.pending_open_run = None;
+                self.pending_open_decision_run = None;
                 self.upsert_run(run, true);
                 if let Some(active) = &self.active_run {
                     if self.selected_node >= active.route.nodes.len()
@@ -487,7 +532,13 @@ impl YuntaApp {
                             run_id,
                             decision_id,
                         }));
+                    } else if self.pending_open_decision_run.as_ref() == Some(&run_id) {
+                        self.pending_open_decision_run = None;
+                        self.screen = ScreenId::PlanReview;
                     }
+                } else if self.pending_open_decision_run.as_ref() == Some(&run_id) {
+                    self.pending_open_decision_run = None;
+                    self.notice = Some("No open decision on this run.".into());
                 }
                 self.sync_desktop_pending_and_notify(step)
             }
@@ -523,6 +574,12 @@ impl YuntaApp {
                 }
                 if self.active_run.is_none() {
                     self.active_run = self.runs.iter().find(|r| r.id == dec.run).cloned();
+                }
+                let auto_open = self.pending_open_decision_run.as_ref() == Some(&dec.run);
+                if auto_open {
+                    self.pending_open_decision_run = None;
+                    self.current_route = format!("/decisions/{}", dec.id);
+                    self.screen = ScreenId::PlanReview;
                 }
                 if let Some(pr) = self.plan_review.as_mut() {
                     if pr.decision.id == dec.id {
@@ -756,6 +813,7 @@ impl YuntaApp {
                 self.pushed_open_decisions.clear();
                 self.desktop_session_views.clear();
                 self.pending_open_run = None;
+                self.pending_open_decision_run = None;
                 self.notice = Some(format!("Switched daemon target to `{target_id}`."));
                 let mut step = Step::handled();
                 for eff in Self::initial_effects() {
@@ -775,6 +833,8 @@ impl YuntaApp {
                 Step::handled()
             }
             News::Error(err) => {
+                self.pending_open_run = None;
+                self.pending_open_decision_run = None;
                 if err.code == yunta_protocol::error::ErrorCode::Conflict {
                     let found = err
                         .data
@@ -1146,6 +1206,9 @@ impl App for YuntaApp {
                     let mut step = Step::handled();
                     for eff in Self::initial_effects() {
                         step = step.with_effect(eff);
+                    }
+                    if let Some(run_id) = self.pending_open_run.clone() {
+                        step = step.with_effect(Effect::GetRun { run_id });
                     }
                     if p != Posture::Terminal {
                         step = step

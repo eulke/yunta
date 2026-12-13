@@ -17,8 +17,8 @@ use yunta_domain::event::{
 };
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{
-    DecisionId, Digest, LeaseId, NodeId, NodePath, OptionId, ProjectId, RunId, Seq, SessionId,
-    Timestamp, WorkflowName,
+    DecisionId, Digest, LeaseId, NodeId, NodePath, OptionId, ProjectId, RunId, RunRef, RunRefMatch,
+    Seq, SessionId, Timestamp, WorkflowName,
 };
 use yunta_domain::ingestion::{
     effective_adoption_level, AdoptionLevel, ContentTrust, UntrustedMode,
@@ -45,7 +45,8 @@ use yunta_protocol::methods::{
     KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSyncParams, KnowledgeSyncResult,
     LearningDismissParams, LearningProposalsResult, LearningSignalsParams, LearningSignalsResult,
     LearningTriggerParams, LearningTriggerResult, MetricsExportResult, MetricsFlakyResult,
-    RunGrantParams, RunRequest, RunResumeParams, SessionMessageParams, WorkspacePreviewParams,
+    RunDeleteParams, RunDeleteResult, RunGrantParams, RunPruneParams, RunPruneResult, RunRequest,
+    RunResumeParams, SessionMessageParams, WorkspacePreviewParams,
 };
 use yunta_protocol::views::{
     DecisionView, PreflightReport, ProviderStatusView, RunView, StatsView, VerifyReport,
@@ -268,7 +269,7 @@ pub struct Engine {
     store: Arc<ControlStore>,
     run_counts: Arc<RunStatusCounts>,
     blobs: Arc<BlobBackend>,
-    gc_backup_lock: Mutex<()>,
+    gc_backup_lock: Arc<Mutex<()>>,
     active_policy: Arc<Mutex<Option<OrgPolicy>>>,
     config_cache: Mutex<Option<CachedConfig>>,
     checked_wf_cache: Mutex<CheckedWfCache>,
@@ -295,7 +296,7 @@ pub struct Engine {
     run_workflow_paths: Mutex<BTreeMap<RunId, PathBuf>>,
     run_worktrees: Mutex<BTreeMap<RunId, (PathBuf, String)>>,
     active_leases: Mutex<BTreeMap<(RunId, LeaseId), (TreeLease, bool)>>,
-    live_sessions: Mutex<BTreeMap<SessionId, LiveSessionHandle>>,
+    live_sessions: Arc<Mutex<BTreeMap<SessionId, LiveSessionHandle>>>,
     provider_factory: Mutex<ProviderFactory>,
     voice_sink: Mutex<Option<VoiceSink>>,
     run_event_sink: Arc<Mutex<Option<RunEventSink>>>,
@@ -379,7 +380,7 @@ impl Engine {
             store: Arc::new(store),
             run_counts,
             blobs,
-            gc_backup_lock: Mutex::new(()),
+            gc_backup_lock: Arc::new(Mutex::new(())),
             active_policy: Arc::new(Mutex::new(None)),
             config_cache: Mutex::new(None),
             checked_wf_cache: Mutex::new(CheckedWfCache::default()),
@@ -405,7 +406,7 @@ impl Engine {
             run_workflow_paths: Mutex::new(BTreeMap::new()),
             run_worktrees: Mutex::new(BTreeMap::new()),
             active_leases: Mutex::new(BTreeMap::new()),
-            live_sessions: Mutex::new(BTreeMap::new()),
+            live_sessions: Arc::new(Mutex::new(BTreeMap::new())),
             provider_factory: Mutex::new(default_provider_factory()),
             voice_sink: Mutex::new(None),
             run_event_sink: Arc::new(Mutex::new(None)),
@@ -447,7 +448,7 @@ impl Engine {
             store: Arc::clone(&self.store),
             run_counts: Arc::clone(&self.run_counts),
             blobs: Arc::clone(&self.blobs),
-            gc_backup_lock: Mutex::new(()),
+            gc_backup_lock: Arc::clone(&self.gc_backup_lock),
             active_policy: Arc::clone(&self.active_policy),
             config_cache: Mutex::new(None),
             checked_wf_cache: Mutex::new(CheckedWfCache::default()),
@@ -461,10 +462,8 @@ impl Engine {
             knowledge,
             rag: Arc::clone(&self.rag),
             compose_envs: self.compose_envs.clone(),
-            k8s_envs: crate::cluster::K8sEnvManager::new(
-                yunta_domain::config::DEFAULT_PARALLEL_ENVIRONMENTS,
-            ),
-            run_environments: Arc::new(Mutex::new(BTreeMap::new())),
+            k8s_envs: self.k8s_envs.clone(),
+            run_environments: Arc::clone(&self.run_environments),
             merge_queue_config: Mutex::new(mq_override),
             forge: Arc::clone(&self.forge),
             clock: Arc::clone(&self.clock),
@@ -475,7 +474,7 @@ impl Engine {
             run_workflow_paths: Mutex::new(BTreeMap::new()),
             run_worktrees: Mutex::new(BTreeMap::new()),
             active_leases: Mutex::new(BTreeMap::new()),
-            live_sessions: Mutex::new(BTreeMap::new()),
+            live_sessions: Arc::clone(&self.live_sessions),
             provider_factory: Mutex::new(provider_factory),
             voice_sink: Mutex::new(voice_sink),
             run_event_sink: Arc::clone(&self.run_event_sink),
@@ -3337,29 +3336,269 @@ impl Engine {
         self.get_run(run_id)
     }
 
-    /// Stops an active run (resumable).
-    pub fn stop_run(&self, run_id: &RunId, actor: Actor) -> Result<RunView, ProtocolError> {
-        self.release_all_leases_for_run(run_id);
-        for (env_name, prov) in self.take_all_run_environments(run_id) {
-            // best-effort: release active ephemeral environments on run stop/close.
-            let _ = self.compose_envs.release(&prov.stack_id);
-            // best-effort: append environment_released audit event when run log is open.
-            let _ = self.append_next(
-                run_id,
-                Actor::engine(),
-                EventBody::EnvironmentReleased {
-                    env_name,
-                    reason: "run_stopped".to_string(),
-                },
-            );
+    /// Resolves a user-facing [`RunRef`] (full 26-character ULID or 4–25 character trailing
+    /// suffix) to a unique [`RunId`], failing closed with `ambiguous_run_id` listing every
+    /// matching full ULID whenever more than one run matches.
+    pub fn resolve_run_ref(&self, run_ref: &RunRef) -> Result<RunId, ProtocolError> {
+        if let Some(full) = run_ref.as_full_run_id() {
+            return Ok(full);
         }
-        self.append_next(
+        let candidates = self
+            .store
+            .find_run_ids_by_suffix(run_ref)
+            .map_err(store_err)?;
+        match run_ref.resolve_unique(candidates) {
+            RunRefMatch::Unique(id) => Ok(id),
+            RunRefMatch::NotFound => Err(ProtocolError::not_found("run", run_ref.as_str())),
+            RunRefMatch::Ambiguous(matches) => {
+                let ids: Vec<String> = matches.iter().map(|id| id.as_str().to_string()).collect();
+                Err(ProtocolError::invalid(
+                    "ambiguous_run_id",
+                    format!(
+                        "run reference `{run_ref}` matches {} runs ({}); specify a longer unique suffix or full run ID",
+                        ids.len(),
+                        ids.join(", ")
+                    ),
+                )
+                .with_data(serde_json::json!({
+                    "run_ref": run_ref.as_str(),
+                    "matches": ids,
+                })))
+            }
+        }
+    }
+
+    async fn terminate_live_sessions_for_run(&self, run_id: &RunId, state: &RunState) {
+        let handles: Vec<LiveSessionHandle> = {
+            let Ok(mut map) = self.live_sessions.lock() else {
+                return;
+            };
+            let keys: Vec<SessionId> = map
+                .iter()
+                .filter(|(sid, h)| &h.run_id == run_id || state.active_sessions.contains_key(*sid))
+                .map(|(sid, _)| sid.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|sid| map.remove(&sid))
+                .collect()
+        };
+        for handle in handles {
+            // best-effort: interrupt any in-flight provider turn before closing the session.
+            let _ = handle.control.interrupt().await;
+            // best-effort: shut down the provider process and release its handle.
+            let _ = handle.control.close().await;
+        }
+    }
+
+    fn release_worker_lease_for_run(
+        &self,
+        run_id: &RunId,
+        reason: yunta_domain::event::WorkerReleaseReason,
+        record_event: bool,
+    ) {
+        if let Ok(Some(meta)) = self.store.get_worker_lease_with_meta(run_id.as_str()) {
+            // best-effort: fence active remote worker lease so late writes fail cleanly.
+            let _ = self
+                .store
+                .force_release_worker_lease(run_id.as_str(), meta.lease_epoch);
+            self.worker_queue_control_signal(
+                run_id,
+                yunta_domain::cluster::WorkerControlSignal::Interrupt,
+            );
+            if record_event {
+                if let Ok(worker_id) = yunta_domain::id::WorkerId::parse(&meta.worker_id) {
+                    // best-effort: record durable worker release while run log is open.
+                    let _ = self.append_next(
+                        run_id,
+                        Actor::engine(),
+                        EventBody::WorkerReleased {
+                            worker_id,
+                            lease_epoch: yunta_domain::id::LeaseEpoch(meta.lease_epoch),
+                            reason,
+                        },
+                    );
+                }
+            }
+        }
+        // best-effort: ensure stopped/closed/deleted run is not left queued for workers.
+        let _ = self.store.remove_worker_queue_run(run_id.as_str());
+    }
+
+    async fn release_all_environments_for_run(
+        &self,
+        run_id: &RunId,
+        reason: &str,
+        record_events: bool,
+    ) {
+        for (env_name, prov) in self.take_all_run_environments(run_id) {
+            // best-effort: release active Compose ephemeral environments.
+            let _ = self.compose_envs.release(&prov.stack_id);
+            if record_events {
+                // best-effort: append environment_released audit event when run log is open.
+                let _ = self.append_next(
+                    run_id,
+                    Actor::engine(),
+                    EventBody::EnvironmentReleased {
+                        env_name,
+                        reason: reason.to_string(),
+                    },
+                );
+            }
+        }
+        for env_name_raw in self.k8s_envs.release_all_for_run(run_id.as_str()).await {
+            if record_events {
+                if let Ok(env_name) = yunta_domain::id::EnvName::parse(&env_name_raw) {
+                    // best-effort: append environment_released audit event for K8s env.
+                    let _ = self.append_next(
+                        run_id,
+                        Actor::engine(),
+                        EventBody::EnvironmentReleased {
+                            env_name,
+                            reason: reason.to_string(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn collect_run_worktrees(&self, run_id: &RunId) -> Vec<PathBuf> {
+        let wt_root = self.workspace.worktrees_root();
+        let mut raw_paths = BTreeSet::new();
+        if let Ok(map) = self.run_worktrees.lock() {
+            if let Some((path, _)) = map.get(run_id) {
+                raw_paths.insert(path.clone());
+            }
+        }
+        if let Ok(leased) = self.store.leased_trees_for_run(run_id) {
+            for raw in leased {
+                raw_paths.insert(PathBuf::from(raw));
+            }
+        }
+        if let Ok(active) = self.store.active_worktrees_for_run(run_id) {
+            for rel in active {
+                let p = PathBuf::from(&rel);
+                if p.is_absolute() {
+                    raw_paths.insert(p);
+                } else {
+                    raw_paths.insert(wt_root.join(rel));
+                }
+            }
+        }
+        raw_paths.insert(
+            wt_root
+                .join("r")
+                .join(crate::exec_loop::short_run_id(run_id)),
+        );
+        raw_paths.insert(wt_root.join(format!("run-{run_id}")));
+        raw_paths
+            .into_iter()
+            .filter_map(|p| self.workspace.confine_existing_run_tree(&p))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    fn remove_run_runtime_dirs(&self, run_id: &RunId) {
+        let candidates = [
+            self.data_dir.join("runs").join(run_id.as_str()),
+            self.data_dir
+                .join("r")
+                .join(crate::exec_loop::short_run_id(run_id)),
+        ];
+        for dir in candidates {
+            if dir.exists() {
+                // best-effort: remove ephemeral run session sockets and read-only mounts.
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    fn kept_branches_excluding(
+        &self,
+        summaries: &[yunta_store::traits::RunSummary],
+        excluded: &BTreeSet<&RunId>,
+    ) -> BTreeSet<String> {
+        let mut kept = BTreeSet::new();
+        for s in summaries {
+            if excluded.contains(&s.run) || s.status == RunStatus::Closed {
+                continue;
+            }
+            if let Some(branch) = self.run_branch_name(&s.run) {
+                kept.insert(branch);
+            }
+        }
+        kept
+    }
+
+    fn evict_run_in_memory_state(&self, run_id: &RunId) {
+        self.release_all_leases_for_run(run_id);
+        if let Ok(mut m) = self.requests.lock() {
+            m.remove(run_id);
+        }
+        if let Ok(mut m) = self.run_workflows.lock() {
+            m.remove(run_id);
+        }
+        if let Ok(mut m) = self.run_workflow_paths.lock() {
+            m.remove(run_id);
+        }
+        if let Ok(mut m) = self.run_worktrees.lock() {
+            m.remove(run_id);
+        }
+        if let Ok(mut m) = self.run_prs.lock() {
+            m.remove(run_id);
+        }
+        if let Ok(mut m) = self.worker_control_signals.lock() {
+            m.remove(run_id);
+        }
+        if let Ok(mut m) = self.idempotency.lock() {
+            m.retain(|_, v| v != run_id);
+        }
+        if let Ok(mut cache) = self.checked_wf_cache.lock() {
+            cache.invalidate();
+        }
+    }
+
+    fn load_existing_run_state(&self, run_id: &RunId) -> Result<RunState, ProtocolError> {
+        let state = self.fold_run_state(run_id)?;
+        if state.last_seq == 0 {
+            return Err(ProtocolError::not_found("run", run_id.as_str()));
+        }
+        Ok(state)
+    }
+
+    /// Stops an active run cleanly (terminating live sessions, releasing worker leases
+    /// and ephemeral environments, while keeping the worktree, local branch, and Handover
+    /// Digest intact for later resumption). Refuses runs already in a final state.
+    pub async fn stop_run(&self, run_id: &RunId, actor: Actor) -> Result<RunView, ProtocolError> {
+        let state = self.load_existing_run_state(run_id)?;
+        if state.status.is_final() {
+            return Err(ProtocolError::refused(
+                "run_already_final",
+                format!(
+                    "run `{run_id}` is already `{}` and cannot be stopped",
+                    state.status.as_str()
+                ),
+            ));
+        }
+        self.release_worker_lease_for_run(
             run_id,
-            actor,
-            EventBody::RunStopped {
-                reason: StopReason::Person,
-            },
-        )?;
+            yunta_domain::event::WorkerReleaseReason::Parked,
+            true,
+        );
+        self.release_all_environments_for_run(run_id, "run_stopped", true)
+            .await;
+        if state.status != RunStatus::Stopped {
+            self.append_next(
+                run_id,
+                actor,
+                EventBody::RunStopped {
+                    reason: StopReason::Person,
+                },
+            )?;
+        }
+        self.terminate_live_sessions_for_run(run_id, &state).await;
+        self.release_all_leases_for_run(run_id);
         self.get_run(run_id)
     }
 
@@ -3449,27 +3688,445 @@ impl Engine {
         Ok(())
     }
 
-    /// Closes a run permanently without finishing.
-    pub fn close_run(&self, run_id: &RunId, actor: Actor) -> Result<RunView, ProtocolError> {
-        for (env_name, prov) in self.take_all_run_environments(run_id) {
-            // best-effort: release active ephemeral environments on run stop/close.
-            let _ = self.compose_envs.release(&prov.stack_id);
-            // best-effort: append environment_released audit event when run log is open.
-            let _ = self.append_next(
-                run_id,
-                Actor::engine(),
-                EventBody::EnvironmentReleased {
-                    env_name,
-                    reason: "run_closed".to_string(),
-                },
-            );
+    /// Closes a run permanently without finishing, terminating live sessions, releasing
+    /// leases and ephemeral environments, and removing its run worktree and local git branch.
+    /// Refuses runs already in a final state.
+    pub async fn close_run(&self, run_id: &RunId, actor: Actor) -> Result<RunView, ProtocolError> {
+        let state = self.load_existing_run_state(run_id)?;
+        if state.status.is_final() {
+            return Err(ProtocolError::refused(
+                "run_already_final",
+                format!(
+                    "run `{run_id}` is already `{}` and cannot be closed",
+                    state.status.as_str()
+                ),
+            ));
         }
+        let worktrees = self.collect_run_worktrees(run_id);
+        let bound_branch = state
+            .bound_branch
+            .clone()
+            .or_else(|| self.run_branch_name(run_id));
+
+        self.release_worker_lease_for_run(
+            run_id,
+            yunta_domain::event::WorkerReleaseReason::Preempted,
+            true,
+        );
+        self.release_all_environments_for_run(run_id, "run_closed", true)
+            .await;
         self.append_next(run_id, actor, EventBody::RunClosed)?;
-        if let Ok(state) = self.fold_run_state(run_id) {
-            crate::learning::capture_run_completed_signal(self, run_id, &state, None);
+        self.terminate_live_sessions_for_run(run_id, &state).await;
+        if let Ok(closed_state) = self.fold_run_state(run_id) {
+            crate::learning::capture_run_completed_signal(self, run_id, &closed_state, None);
         }
         self.release_all_leases_for_run(run_id);
+        if let Ok(mut map) = self.run_worktrees.lock() {
+            map.remove(run_id);
+        }
+        for tree in &worktrees {
+            // best-effort: remove closed run worktree under worktrees_root.
+            let _ = self.workspace.remove_run_tree(tree);
+        }
+        self.remove_run_runtime_dirs(run_id);
+        if let Some(branch) = bound_branch {
+            let summaries = self.store.list_runs().unwrap_or_default();
+            let excluded = BTreeSet::from([run_id]);
+            let kept_branches = self.kept_branches_excluding(&summaries, &excluded);
+            if !kept_branches.contains(&branch) {
+                // best-effort: remove local branch belonging exclusively to the closed run.
+                let _ = self.workspace.delete_local_branch(&branch);
+            }
+        }
         self.get_run(run_id)
+    }
+
+    /// Permanently deletes a `finished` or `closed` run (or a `stopped` run when
+    /// `params.force` is `true`) along with its database records, residual worktree,
+    /// local git branch, and newly unreferenced blobs under the shared GC/backup lock.
+    pub async fn delete_run(
+        &self,
+        params: &RunDeleteParams,
+    ) -> Result<RunDeleteResult, ProtocolError> {
+        let run_id = &params.run_id;
+        // Pre-check status before taking the synchronous GC lock so any lingering
+        // ephemeral environment can be released asynchronously first without holding a MutexGuard.
+        let initial_state = self.load_existing_run_state(run_id)?;
+        Self::ensure_deletable_status(run_id, initial_state.status, params.force)?;
+        self.terminate_live_sessions_for_run(run_id, &initial_state)
+            .await;
+        self.release_all_environments_for_run(run_id, "run_deleted", false)
+            .await;
+
+        let _gc_guard = self.gc_backup_lock.lock().map_err(|_| lock_err())?;
+        let state = self.load_existing_run_state(run_id)?;
+        Self::ensure_deletable_status(run_id, state.status, params.force)?;
+
+        let candidate_trees = self.collect_run_worktrees(run_id);
+        let bound_branch = state
+            .bound_branch
+            .clone()
+            .or_else(|| self.run_branch_name(run_id));
+        let owned_digests = self.store.list_run_object_refs(run_id).map_err(store_err)?;
+        let summaries = self.store.list_runs().map_err(store_err)?;
+        let has_active_running = summaries
+            .iter()
+            .any(|s| &s.run != run_id && s.status == RunStatus::Running);
+        let excluded_for_branches = BTreeSet::from([run_id]);
+        let kept_branches = self.kept_branches_excluding(&summaries, &excluded_for_branches);
+
+        self.release_worker_lease_for_run(
+            run_id,
+            yunta_domain::event::WorkerReleaseReason::Preempted,
+            false,
+        );
+        let deleted = self
+            .store
+            .delete_runs_records(std::slice::from_ref(run_id))
+            .map_err(store_err)?;
+        if deleted.is_empty() {
+            return Err(ProtocolError::not_found("run", run_id.as_str()));
+        }
+        self.evict_run_in_memory_state(run_id);
+
+        let mut removed_trees = Vec::new();
+        for tree in &candidate_trees {
+            if self.workspace.remove_run_tree(tree).map_err(ws_err)? {
+                removed_trees.push(tree.display().to_string());
+            }
+        }
+        self.remove_run_runtime_dirs(run_id);
+
+        let removed_branch = match bound_branch {
+            Some(branch)
+                if !kept_branches.contains(&branch)
+                    && self.workspace.delete_local_branch(&branch).unwrap_or(false) =>
+            {
+                Some(branch)
+            }
+            _ => None,
+        };
+
+        let still_referenced: BTreeSet<Digest> = self
+            .store
+            .referenced_objects()
+            .map_err(store_err)?
+            .into_iter()
+            .collect();
+        let grace = Duration::from_secs(INFLIGHT_BLOB_GC_GRACE_SECS);
+        let mut removed_blobs = 0usize;
+        let mut reclaimed_bytes = 0u64;
+        for digest in owned_digests {
+            if still_referenced.contains(&digest) {
+                continue;
+            }
+            if has_active_running
+                && self
+                    .blobs
+                    .modified_age(&digest)
+                    .is_none_or(|age| age < grace)
+            {
+                continue;
+            }
+            let size = self.blobs.size(&digest).unwrap_or(0);
+            if self.blobs.delete(&digest).map_err(store_err)? {
+                removed_blobs = removed_blobs.saturating_add(1);
+                reclaimed_bytes = reclaimed_bytes.saturating_add(size);
+            }
+        }
+        if let Ok(mut cache) = self.checked_wf_cache.lock() {
+            cache.invalidate();
+        }
+        Ok(RunDeleteResult {
+            deleted: true,
+            run_id: run_id.clone(),
+            removed_trees,
+            removed_branch,
+            removed_blobs,
+            reclaimed_bytes,
+        })
+    }
+
+    fn ensure_deletable_status(
+        run_id: &RunId,
+        status: RunStatus,
+        force: bool,
+    ) -> Result<(), ProtocolError> {
+        match status {
+            RunStatus::Running | RunStatus::Waiting => Err(ProtocolError::refused(
+                "run_active",
+                format!(
+                    "run `{run_id}` is `{}` and cannot be deleted while active; stop or close it first",
+                    status.as_str()
+                ),
+            )),
+            RunStatus::Stopped if !force => Err(ProtocolError::refused(
+                "run_stopped_requires_force",
+                format!(
+                    "run `{run_id}` is stopped and retains its worktree; pass `--force` to delete it permanently"
+                ),
+            )),
+            RunStatus::Finished | RunStatus::Closed | RunStatus::Stopped => Ok(()),
+        }
+    }
+
+    /// Bulk-deletes all `closed` runs (plus `finished` runs when `params.include_finished`
+    /// is `true`) and reclaims orphaned worktrees, local branches, and unreferenced blobs in
+    /// one atomic lock-guarded pass. When `params.dry_run` is `true`, returns the exact
+    /// preview without mutating state.
+    pub fn prune_runs(&self, params: &RunPruneParams) -> Result<RunPruneResult, ProtocolError> {
+        self.prune_runs_inner(params, |_| None)
+    }
+
+    /// Multi-project variant of [`Self::prune_runs`] that resolves each run's owning
+    /// [`Engine`] (sharing the same store and GC lock) so worktrees, local git branches,
+    /// and in-memory caches across registered repositories are pruned atomically under
+    /// one GC lock critical section.
+    pub fn prune_runs_with_resolver<F>(
+        &self,
+        params: &RunPruneParams,
+        resolve_owner: F,
+    ) -> Result<RunPruneResult, ProtocolError>
+    where
+        F: Fn(&RunId) -> Arc<Engine>,
+    {
+        self.prune_runs_inner(params, |rid| Some(resolve_owner(rid)))
+    }
+
+    fn prune_runs_inner<F>(
+        &self,
+        params: &RunPruneParams,
+        resolve_owner: F,
+    ) -> Result<RunPruneResult, ProtocolError>
+    where
+        F: Fn(&RunId) -> Option<Arc<Engine>>,
+    {
+        struct RepoPrunePlan {
+            owner: Option<Arc<Engine>>,
+            kept_branches: BTreeSet<String>,
+            candidate_runs: Vec<RunId>,
+            target_trees: BTreeSet<PathBuf>,
+            target_branches: BTreeSet<String>,
+        }
+
+        let _gc_guard = self.gc_backup_lock.lock().map_err(|_| lock_err())?;
+        let summaries = self.store.list_runs().map_err(store_err)?;
+        let mut candidates: Vec<RunId> = summaries
+            .iter()
+            .filter(|s| {
+                s.status == RunStatus::Closed
+                    || (params.include_finished && s.status == RunStatus::Finished)
+            })
+            .map(|s| s.run.clone())
+            .collect();
+        candidates.sort();
+
+        let candidate_set: BTreeSet<&RunId> = candidates.iter().collect();
+        let has_active_running = summaries
+            .iter()
+            .any(|s| !candidate_set.contains(&s.run) && s.status == RunStatus::Running);
+        let keep_runs: BTreeSet<String> = summaries
+            .iter()
+            .filter(|s| !candidate_set.contains(&s.run) && !s.status.is_final())
+            .map(|s| s.run.to_string())
+            .collect();
+
+        let self_root_key =
+            std::fs::canonicalize(&self.project_root).unwrap_or_else(|_| self.project_root.clone());
+        let mut repo_plans: BTreeMap<PathBuf, RepoPrunePlan> = BTreeMap::new();
+        repo_plans.insert(
+            self_root_key.clone(),
+            RepoPrunePlan {
+                owner: None,
+                kept_branches: BTreeSet::new(),
+                candidate_runs: Vec::new(),
+                target_trees: BTreeSet::new(),
+                target_branches: BTreeSet::new(),
+            },
+        );
+
+        for s in &summaries {
+            let resolved = resolve_owner(&s.run);
+            let owner_opt = resolved.filter(|arc| !std::ptr::eq(Arc::as_ptr(arc), self));
+            let key = {
+                let eng: &Engine = owner_opt.as_deref().unwrap_or(self);
+                std::fs::canonicalize(&eng.project_root)
+                    .unwrap_or_else(|_| eng.project_root.clone())
+            };
+            let plan = repo_plans.entry(key).or_insert_with(|| RepoPrunePlan {
+                owner: owner_opt,
+                kept_branches: BTreeSet::new(),
+                candidate_runs: Vec::new(),
+                target_trees: BTreeSet::new(),
+                target_branches: BTreeSet::new(),
+            });
+            if candidate_set.contains(&s.run) {
+                plan.candidate_runs.push(s.run.clone());
+            } else if s.status != RunStatus::Closed {
+                let eng: &Engine = plan.owner.as_deref().unwrap_or(self);
+                if let Some(branch) = eng.run_branch_name(&s.run) {
+                    plan.kept_branches.insert(branch);
+                }
+            }
+        }
+
+        let mut claimed_trees: BTreeSet<PathBuf> = BTreeSet::new();
+        for plan in repo_plans.values_mut() {
+            plan.candidate_runs.sort();
+            let eng: &Engine = plan.owner.as_deref().unwrap_or(self);
+            for rid in &plan.candidate_runs {
+                for tree in eng.collect_run_worktrees(rid) {
+                    if claimed_trees.insert(tree.clone()) {
+                        plan.target_trees.insert(tree);
+                    }
+                }
+            }
+        }
+
+        let orphan_scan = self.workspace.gc(&keep_runs, true).map_err(ws_err)?;
+        if let Some(self_plan) = repo_plans.get_mut(&self_root_key) {
+            for tree in orphan_scan.removed_trees {
+                if let Some(canon) = self.workspace.confine_existing_run_tree(&tree) {
+                    if claimed_trees.insert(canon.clone()) {
+                        self_plan.target_trees.insert(canon);
+                    }
+                }
+            }
+        }
+
+        for plan in repo_plans.values_mut() {
+            let eng: &Engine = plan.owner.as_deref().unwrap_or(self);
+            for rid in &plan.candidate_runs {
+                if let Some(branch) = eng.run_branch_name(rid) {
+                    if !plan.kept_branches.contains(&branch)
+                        && eng.workspace.is_deletable_local_branch_ignoring_worktrees(
+                            &branch,
+                            &plan.target_trees,
+                        )
+                    {
+                        plan.target_branches.insert(branch);
+                    }
+                }
+            }
+        }
+
+        let stored = self.blobs.list().map_err(store_err)?;
+        let still_referenced = self
+            .store
+            .referenced_objects_excluding_runs(&candidates)
+            .map_err(store_err)?;
+        let grace = Duration::from_secs(INFLIGHT_BLOB_GC_GRACE_SECS);
+        let mut candidate_blobs: Vec<(Digest, u64)> = Vec::new();
+        for digest in stored {
+            if still_referenced.contains(&digest) {
+                continue;
+            }
+            if has_active_running
+                && self
+                    .blobs
+                    .modified_age(&digest)
+                    .is_none_or(|age| age < grace)
+            {
+                continue;
+            }
+            let size = self.blobs.size(&digest).unwrap_or(0);
+            candidate_blobs.push((digest, size));
+        }
+
+        if params.dry_run {
+            let mut removed_trees: Vec<String> = repo_plans
+                .values()
+                .flat_map(|p| p.target_trees.iter().map(|t| t.display().to_string()))
+                .collect();
+            removed_trees.sort();
+            let mut removed_branches: Vec<String> = repo_plans
+                .values()
+                .flat_map(|p| p.target_branches.iter().cloned())
+                .collect();
+            removed_branches.sort();
+            let reclaimed_bytes = candidate_blobs
+                .iter()
+                .fold(0u64, |acc, (_, sz)| acc.saturating_add(*sz));
+            return Ok(RunPruneResult {
+                dry_run: true,
+                deleted_runs: candidates,
+                removed_trees,
+                removed_branches,
+                removed_blobs: candidate_blobs.len(),
+                reclaimed_bytes,
+            });
+        }
+
+        let deleted_runs = self
+            .store
+            .delete_runs_records(&candidates)
+            .map_err(store_err)?;
+        let deleted_set: BTreeSet<&RunId> = deleted_runs.iter().collect();
+
+        for plan in repo_plans.values() {
+            let eng: &Engine = plan.owner.as_deref().unwrap_or(self);
+            for rid in &plan.candidate_runs {
+                if !deleted_set.contains(rid) {
+                    continue;
+                }
+                for (_, prov) in eng.take_all_run_environments(rid) {
+                    // best-effort: ensure no lingering Compose env survives run prune.
+                    let _ = eng.compose_envs.release(&prov.stack_id);
+                }
+                eng.evict_run_in_memory_state(rid);
+                if plan.owner.is_some() {
+                    self.evict_run_in_memory_state(rid);
+                }
+                eng.remove_run_runtime_dirs(rid);
+            }
+        }
+
+        let mut removed_trees = Vec::new();
+        let mut removed_branches = Vec::new();
+        for plan in repo_plans.values() {
+            let eng: &Engine = plan.owner.as_deref().unwrap_or(self);
+            for tree in &plan.target_trees {
+                if eng.workspace.remove_run_tree(tree).map_err(ws_err)? {
+                    removed_trees.push(tree.display().to_string());
+                }
+            }
+            for branch in &plan.target_branches {
+                if eng.workspace.delete_local_branch(branch).unwrap_or(false) {
+                    removed_branches.push(branch.clone());
+                }
+            }
+            if let Ok(mut cache) = eng.checked_wf_cache.lock() {
+                cache.invalidate();
+            }
+        }
+        removed_trees.sort();
+        removed_branches.sort();
+
+        let live_referenced: BTreeSet<Digest> = self
+            .store
+            .referenced_objects()
+            .map_err(store_err)?
+            .into_iter()
+            .collect();
+        let mut removed_blobs = 0usize;
+        let mut reclaimed_bytes = 0u64;
+        for (digest, size) in candidate_blobs {
+            if live_referenced.contains(&digest) {
+                continue;
+            }
+            if self.blobs.delete(&digest).map_err(store_err)? {
+                removed_blobs = removed_blobs.saturating_add(1);
+                reclaimed_bytes = reclaimed_bytes.saturating_add(size);
+            }
+        }
+        Ok(RunPruneResult {
+            dry_run: false,
+            deleted_runs,
+            removed_trees,
+            removed_branches,
+            removed_blobs,
+            reclaimed_bytes,
+        })
     }
 
     /// Records a durable steer or interrupt message for a session and delivers it

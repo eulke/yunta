@@ -425,6 +425,20 @@ impl PolicyManager {
         Ok(())
     }
 
+    /// Refuses permanent run deletion or pruning when an active organization policy
+    /// enforces `immutable_run_retention: true`.
+    pub fn check_run_deletion_allowed(&self) -> Result<(), ProtocolError> {
+        if let Some(policy) = self.active_policy() {
+            if policy.immutable_run_retention {
+                return Err(ProtocolError::refused(
+                    "policy_immutable_run_retention",
+                    "organization policy enforces immutable run retention; disable `immutable_run_retention` as an admin to authorize deletion",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Evaluates active organization policy ceilings for `project_id` before starting a run (zero network calls).
     pub fn check_run_start_for_project(
         &self,

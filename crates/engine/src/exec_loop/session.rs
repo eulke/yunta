@@ -580,6 +580,14 @@ impl OpenTaskSession {
         let mut local_attempts = 0u32;
 
         loop {
+            // Stop immediately if the run was externally stopped, finished, or closed.
+            if let Ok(latest) = engine.fold_run_state(&self.inv.run_id) {
+                if latest.status == yunta_domain::event::RunStatus::Stopped
+                    || latest.status.is_final()
+                {
+                    return Ok((None, Some(VisitOutcome::Parked)));
+                }
+            }
             let project_id = self
                 .inv
                 .state
@@ -758,6 +766,44 @@ impl OpenTaskSession {
                         }
                         break;
                     }
+                }
+            }
+
+            // Re-check run status right after the turn stream ends so an external
+            // `run.close` or `run.stop` never hits `RunFinalized` on `TurnFinished`,
+            // never loops on `ProviderStopReason::Interrupted`, and never runs closing judgment.
+            if let Ok(latest) = engine.fold_run_state(&self.inv.run_id) {
+                if latest.status.is_final() {
+                    return Ok((None, Some(VisitOutcome::Parked)));
+                }
+                if latest.status == yunta_domain::event::RunStatus::Stopped {
+                    let stop_str = match &turn_stop {
+                        Some(ProviderStopReason::EndTurn) => "end_turn".to_string(),
+                        Some(ProviderStopReason::Interrupted) => "interrupted".to_string(),
+                        Some(ProviderStopReason::MaxTokens) => "max_tokens".to_string(),
+                        Some(ProviderStopReason::Error { message }) => format!("error: {message}"),
+                        None => "ended".to_string(),
+                    };
+                    // best-effort: record final turn usage while run log is still non-final.
+                    let _ = engine.append_next_event(
+                        &self.inv.run_id,
+                        Actor::engine(),
+                        EventBody::TurnFinished {
+                            session: self.session_id.clone(),
+                            usage: turn_usage.to_token_totals(),
+                            stop_reason: stop_str,
+                        },
+                    );
+                    engine.record_turn_spend(
+                        &self.inv.run_id,
+                        self.inv
+                            .state
+                            .project
+                            .as_ref()
+                            .map_or("default", yunta_domain::id::ProjectId::as_str),
+                        turn_usage.weighted_tokens,
+                    );
+                    return Ok((None, Some(VisitOutcome::Parked)));
                 }
             }
 
@@ -1000,6 +1046,18 @@ impl OpenTaskSession {
     /// `EventBody::SessionClosed`.
     pub(crate) async fn close(self, engine: &Engine) -> Result<(), ProtocolError> {
         self.close_with_reason(engine, "completed").await
+    }
+
+    /// Releases local provider handle, egress proxy, and tool server without
+    /// appending any event (used when the run has already been finalized externally).
+    pub(crate) async fn teardown_without_event(mut self, engine: &Engine) {
+        engine.unregister_live_session(&self.session_id);
+        // best-effort: close provider session process during cleanup.
+        let _ = self.session.control.close().await;
+        if let Some(p) = self.proxy.take() {
+            p.close().await;
+        }
+        drop(self._tool_server);
     }
 
     /// Terminates the live provider session with an explicit close `reason`,
@@ -1800,6 +1858,7 @@ pub(crate) async fn run_confined_session(
             engine.register_live_session(
                 session_id.clone(),
                 LiveSessionHandle {
+                    run_id: inv.run_id.clone(),
                     control: Arc::clone(&session.control),
                     steer_inbox: Arc::clone(&steer_inbox),
                 },
@@ -1838,6 +1897,20 @@ pub(crate) async fn run_confined_session(
             let (fallback_cause, session_result) = open
                 .drive_turns(engine, initial_prompt, inv.max_attempts)
                 .await?;
+
+            // If an operator stopped or closed the run while this session was live,
+            // exit cleanly without triggering native-resume retry or fallback runners.
+            if let Ok(latest) = engine.fold_run_state(&inv.run_id) {
+                if latest.status.is_final() {
+                    open.teardown_without_event(engine).await;
+                    return Ok(VisitOutcome::Parked);
+                }
+                if latest.status == yunta_domain::event::RunStatus::Stopped {
+                    // best-effort: release proxy, tool server, and provider handle after external stop.
+                    let _ = open.close_with_reason(engine, "run_stopped").await;
+                    return Ok(VisitOutcome::Parked);
+                }
+            }
 
             // If native resume failed immediately on turn 1 before any progress (for example,
             // a CLI rejected `--resume <handle>`), degrade cleanly and retry as a fresh session

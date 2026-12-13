@@ -43,7 +43,7 @@ pub fn render_run_status_selected(run: &RunView, selected_node: Option<usize>) -
         .count();
     let total_nodes = run.route.nodes.len();
     let mut doc = Doc::new().with(Ribbon {
-        title: format!("run {} ({})", run.id.as_str(), run.workflow),
+        title: format!("run {} ({})", run.id.short_id(), run.workflow),
         state: run_status_label(run.status).to_string(),
         tone: status_tone,
         edge: format!("{done_nodes}/{total_nodes}"),
@@ -54,6 +54,7 @@ pub fn render_run_status_selected(run: &RunView, selected_node: Option<usize>) -
     }
 
     let mut facts = Fields::new()
+        .push_if("id", run.id.as_str())
         .push_if("base", &run.base_sha)
         .push_if("head", &run.head_commit)
         .push_if("revision", run.revision.to_string())
@@ -149,15 +150,16 @@ pub fn render_run_status_selected(run: &RunView, selected_node: Option<usize>) -
     doc
 }
 
-/// Returns `runs` in the canonical visual grouping order (`needs you`, `running`, `finished`).
+/// Returns `runs` in the canonical visual grouping order (`needs you`, `running`, `stopped`, `finished / closed`).
 #[must_use]
 pub fn ordered_runs(runs: &[RunView]) -> Vec<&RunView> {
     let mut out = Vec::with_capacity(runs.len());
     out.extend(runs.iter().filter(|r| r.status == RunStatus::Waiting));
     out.extend(runs.iter().filter(|r| r.status == RunStatus::Running));
+    out.extend(runs.iter().filter(|r| r.status == RunStatus::Stopped));
     out.extend(
         runs.iter()
-            .filter(|r| !matches!(r.status, RunStatus::Waiting | RunStatus::Running)),
+            .filter(|r| matches!(r.status, RunStatus::Finished | RunStatus::Closed)),
     );
     out
 }
@@ -167,12 +169,14 @@ pub fn ordered_runs(runs: &[RunView]) -> Vec<&RunView> {
 pub fn grouped_runs(runs: &[RunView]) -> Vec<Vec<&RunView>> {
     let mut needs_you = Vec::new();
     let mut active = Vec::new();
-    let mut closed = Vec::new();
+    let mut stopped = Vec::new();
+    let mut finalized = Vec::new();
     for run in ordered_runs(runs) {
         match run.status {
             RunStatus::Waiting => needs_you.push(run),
             RunStatus::Running => active.push(run),
-            _ => closed.push(run),
+            RunStatus::Stopped => stopped.push(run),
+            RunStatus::Finished | RunStatus::Closed => finalized.push(run),
         }
     }
     let mut groups = Vec::new();
@@ -182,8 +186,11 @@ pub fn grouped_runs(runs: &[RunView]) -> Vec<Vec<&RunView>> {
     if !active.is_empty() {
         groups.push(active);
     }
-    if !closed.is_empty() {
-        groups.push(closed);
+    if !stopped.is_empty() {
+        groups.push(stopped);
+    }
+    if !finalized.is_empty() {
+        groups.push(finalized);
     }
     groups
 }
@@ -203,11 +210,12 @@ pub fn render_run_list_selected(runs: &[RunView], selected_id: Option<&RunId>) -
     }
     let mut needs_you = Vec::new();
     let mut active = Vec::new();
-    let mut closed = Vec::new();
+    let mut stopped = Vec::new();
+    let mut finalized = Vec::new();
 
     for run in ordered_runs(runs) {
         let entry = RunEntry {
-            handle: run.id.as_str().to_string(),
+            handle: run.id.short_id().to_string(),
             mode: run.workflow.clone(),
             furrow: run
                 .route
@@ -234,7 +242,8 @@ pub fn render_run_list_selected(runs: &[RunView], selected_id: Option<&RunId>) -
         match run.status {
             RunStatus::Waiting => needs_you.push(entry),
             RunStatus::Running => active.push(entry),
-            _ => closed.push(entry),
+            RunStatus::Stopped => stopped.push(entry),
+            RunStatus::Finished | RunStatus::Closed => finalized.push(entry),
         }
     }
 
@@ -245,8 +254,11 @@ pub fn render_run_list_selected(runs: &[RunView], selected_id: Option<&RunId>) -
     if !active.is_empty() {
         groups.push(("running".to_string(), active));
     }
-    if !closed.is_empty() {
-        groups.push(("finished".to_string(), closed));
+    if !stopped.is_empty() {
+        groups.push(("stopped".to_string(), stopped));
+    }
+    if !finalized.is_empty() {
+        groups.push(("finished / closed".to_string(), finalized));
     }
     Doc::new().with(Runs { groups })
 }
@@ -725,7 +737,8 @@ fn status_tone(status: RunStatus) -> Tone {
         RunStatus::Finished => Tone::Done,
         RunStatus::Running => Tone::Running,
         RunStatus::Waiting => Tone::NeedsYou,
-        RunStatus::Stopped | RunStatus::Closed => Tone::Failed,
+        RunStatus::Stopped => Tone::Caution,
+        RunStatus::Closed => Tone::Failed,
     }
 }
 

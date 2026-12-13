@@ -24,8 +24,9 @@ use yunta_protocol::methods::{
     InitiativeCheckResult, InitiativeListResult, KnowledgeGetResult, KnowledgeResolveResult,
     KnowledgeSearchResult, KnowledgeSourcesResult, KnowledgeSyncResult, LearningProposalsResult,
     LearningSignalsResult, LearningTriggerResult, MergeQueueStatusView, MergeQueueVerifyResult,
-    Method, MetricsExportResult, MetricsFlakyResult, PolicyStatusView, ScheduleEntry,
-    ScheduleFireResult, TokenCreatedView, TokenView, WebhookEntry, WorkflowSaveResult,
+    Method, MetricsExportResult, MetricsFlakyResult, PolicyStatusView, RunDeleteResult,
+    RunPruneResult, ScheduleEntry, ScheduleFireResult, TokenCreatedView, TokenView, WebhookEntry,
+    WorkflowSaveResult,
 };
 use yunta_protocol::views::{
     DaemonStatusView, DecisionSummaryView, DecisionView, PackSummary, Page, PreflightReport,
@@ -43,8 +44,8 @@ use crate::views::{
 
 pub use self::core::{
     render_config_value, render_decision_list, render_doctor_report, render_document_shape,
-    render_project_list, render_provider_models, render_run_events, render_run_node_status,
-    render_workflow_save,
+    render_project_list, render_provider_models, render_run_delete, render_run_events,
+    render_run_node_status, render_run_prune, render_workflow_save,
 };
 pub(crate) use self::labels::workflow_place_label;
 pub use self::ops::{
@@ -107,6 +108,12 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Doc> {
         | Method::DecisionResolve => serde_json::from_value::<RunView>(val.clone())
             .ok()
             .map(|r| render_run_status(&r)),
+        Method::RunDelete => serde_json::from_value::<RunDeleteResult>(val.clone())
+            .ok()
+            .map(|r| render_run_delete(&r)),
+        Method::RunPrune => serde_json::from_value::<RunPruneResult>(val.clone())
+            .ok()
+            .map(|r| render_run_prune(&r)),
         Method::RunList => serde_json::from_value::<Page<RunView>>(val.clone())
             .ok()
             .map(|p| render_run_list(&p.items)),

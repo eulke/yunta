@@ -445,6 +445,24 @@ pub(super) async fn handle_events(ctx: &CommandCtx<'_>, args: EventsArgs) -> Cli
 }
 
 pub(super) async fn handle_open(ctx: &CommandCtx<'_>, run: Option<&str>) -> CliOutput {
+    let resolved_run: Option<String> = match run {
+        Some(raw) => {
+            if yunta_domain::id::RunId::parse(raw).is_ok() {
+                Some(raw.to_string())
+            } else {
+                match ctx.invoke(Method::RunGet, json!({ "run_id": raw })).await {
+                    Ok(val) => match serde_json::from_value::<RunView>(val) {
+                        Ok(view) => Some(view.id.as_str().to_string()),
+                        Err(_) => Some(raw.to_string()),
+                    },
+                    Err(err) => return ctx.render_error(&err),
+                }
+            }
+        }
+        None => None,
+    };
+    let run = resolved_run.as_deref();
+
     if let Some(server) = ctx.flags.server.as_deref() {
         let candidate = if server.contains("://") {
             server.trim().to_string()

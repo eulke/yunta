@@ -10,7 +10,8 @@ use yunta::cli::{Cli, Command};
 #[cfg(unix)]
 use yunta::cli::{DaemonAction, DaemonStartArgs};
 use yunta::commands::{
-    completions_script, execute_parsed, prescan_color_when, GlobalFlags, StreamContext,
+    completions_script, determine_auto_open_tui, execute_parsed, prescan_color_when,
+    render_error_output, AutoOpenTarget, GlobalFlags, StreamContext,
 };
 #[cfg(unix)]
 use yunta::commands::{daemon_install_manifest, DAEMON_SERVICE_LABEL};
@@ -93,7 +94,7 @@ async fn main() -> ExitCode {
             return run_bridge_cmd(&flags, target).await;
         }
         Some(Command::Mcp) => return run_mcp_stdio(&flags).await,
-        Some(Command::Tui) => return run_tui_cmd(&flags).await,
+        Some(Command::Tui) => return run_tui_target(&flags, AutoOpenTarget::Runs, stream).await,
         Some(Command::Login {
             issuer,
             client_id,
@@ -123,10 +124,17 @@ async fn main() -> ExitCode {
                 }
             };
         }
-        None if !cli.json && std::io::stdout().is_terminal() && std::io::stdin().is_terminal() => {
-            return run_tui_cmd(&flags).await;
-        }
         _ => {}
+    }
+
+    let auto_open = determine_auto_open_tui(
+        &cli,
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+        |k| std::env::var(k).ok(),
+    );
+    if auto_open != AutoOpenTarget::None {
+        return run_tui_target(&flags, auto_open, stream).await;
     }
 
     run_client_command(cli, stream).await
@@ -342,17 +350,68 @@ async fn run_mcp_stdio(flags: &GlobalFlags) -> ExitCode {
     }
 }
 
-async fn run_tui_cmd(flags: &GlobalFlags) -> ExitCode {
+async fn resolve_initial_tui_view<T: yunta_tui::TuiTransport>(
+    transport: &T,
+    target: AutoOpenTarget,
+    flags: &GlobalFlags,
+    stream: StreamContext,
+) -> Result<yunta_tui::InitialView, ExitCode> {
+    match target {
+        AutoOpenTarget::None | AutoOpenTarget::Runs => Ok(yunta_tui::InitialView::Runs),
+        AutoOpenTarget::Run(ref raw) | AutoOpenTarget::Decide(ref raw) => {
+            let is_decide = matches!(target, AutoOpenTarget::Decide(_));
+            match transport
+                .invoke(
+                    yunta_protocol::methods::Method::RunGet,
+                    serde_json::json!({ "run_id": raw }),
+                )
+                .await
+            {
+                Ok(val) => match serde_json::from_value::<yunta_protocol::views::RunView>(val) {
+                    Ok(view) => Ok(if is_decide {
+                        yunta_tui::InitialView::Decide(view.id)
+                    } else {
+                        yunta_tui::InitialView::Run(view.id)
+                    }),
+                    Err(err) => {
+                        eprintln!("yunta: invalid run payload: {err}");
+                        Err(ExitCode::from(1))
+                    }
+                },
+                Err(err) => {
+                    let out = render_error_output(&err, flags, stream);
+                    if !out.stderr.is_empty() {
+                        eprint!("{}", out.stderr);
+                    }
+                    Err(ExitCode::from(out.exit_code))
+                }
+            }
+        }
+    }
+}
+
+async fn run_tui_target(
+    flags: &GlobalFlags,
+    target: AutoOpenTarget,
+    stream: StreamContext,
+) -> ExitCode {
     if let Some((endpoint, token)) = resolve_remote_target(flags) {
         let transport = std::sync::Arc::new(HttpRpcTransport::new(
             endpoint,
             token,
             yunta_domain::event::Surface::Tui,
         ));
+        let initial =
+            match resolve_initial_tui_view(transport.as_ref(), target, flags, stream).await {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
         let handle = tokio::runtime::Handle::current();
         let color = flags.color;
-        let res =
-            tokio::task::spawn_blocking(move || yunta_tui::run_tui(transport, handle, color)).await;
+        let res = tokio::task::spawn_blocking(move || {
+            yunta_tui::run_tui_with_initial_view(transport, handle, color, initial)
+        })
+        .await;
         return match res {
             Ok(Ok(_)) => ExitCode::SUCCESS,
             Ok(Err(err)) => {
@@ -378,10 +437,17 @@ async fn run_tui_cmd(flags: &GlobalFlags) -> ExitCode {
             yunta::SocketRpcTransport::new(socket, yunta_domain::event::Surface::Tui, true)
                 .with_quiet_notices(true),
         );
+        let initial =
+            match resolve_initial_tui_view(transport.as_ref(), target, flags, stream).await {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
         let handle = tokio::runtime::Handle::current();
         let color = flags.color;
-        let res =
-            tokio::task::spawn_blocking(move || yunta_tui::run_tui(transport, handle, color)).await;
+        let res = tokio::task::spawn_blocking(move || {
+            yunta_tui::run_tui_with_initial_view(transport, handle, color, initial)
+        })
+        .await;
         match res {
             Ok(Ok(_)) => ExitCode::SUCCESS,
             Ok(Err(err)) => {
@@ -397,7 +463,7 @@ async fn run_tui_cmd(flags: &GlobalFlags) -> ExitCode {
 
     #[cfg(not(unix))]
     {
-        drop((socket, flags));
+        drop((socket, flags, target, stream));
         eprintln!(
             "yunta tui: specify `--server <host:port>` (or `YUNTA_SERVER`) to connect from Windows"
         );

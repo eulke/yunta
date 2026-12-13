@@ -47,6 +47,12 @@ impl LocalBlobStore {
         let modified = meta.modified().ok()?;
         SystemTime::now().duration_since(modified).ok()
     }
+
+    /// Returns the stored size in bytes for `digest`, or `None` if absent.
+    #[must_use]
+    pub fn size(&self, digest: &Digest) -> Option<u64> {
+        fs::metadata(self.path_for(digest)).ok().map(|m| m.len())
+    }
 }
 
 impl BlobStore for LocalBlobStore {

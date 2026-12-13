@@ -358,6 +358,17 @@ impl RunId {
     }
 }
 
+/// Result of resolving a [`RunRef`] against candidate [`RunId`] values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunRefMatch {
+    /// Exactly one run matched the reference.
+    Unique(RunId),
+    /// No run matched the reference.
+    NotFound,
+    /// Two or more runs matched the suffix (sorted in canonical ULID order).
+    Ambiguous(Vec<RunId>),
+}
+
 /// User-facing run reference: either a full 26-character [`RunId`] or a suffix of 4+ Base32 characters.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, JsonSchema)]
 #[schemars(transparent)]
@@ -388,9 +399,41 @@ impl RunRef {
         Ok(Self(s))
     }
 
+    /// Returns whether this reference is already a complete 26-character [`RunId`].
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.0.len() == ULID_LEN
+    }
+
+    /// Converts this reference directly into a [`RunId`] when it is a full 26-character ULID.
+    #[must_use]
+    pub fn as_full_run_id(&self) -> Option<RunId> {
+        if self.is_full() {
+            RunId::parse(&self.0).ok()
+        } else {
+            None
+        }
+    }
+
     /// Returns whether `run_id` matches this reference (exact match or suffix match).
     pub fn matches(&self, run_id: &RunId) -> bool {
         run_id.as_str().ends_with(&self.0)
+    }
+
+    /// Resolves this reference against `candidates`, failing closed whenever more than one run matches.
+    #[must_use]
+    pub fn resolve_unique(&self, candidates: impl IntoIterator<Item = RunId>) -> RunRefMatch {
+        let mut matched: Vec<RunId> = candidates
+            .into_iter()
+            .filter(|id| self.matches(id))
+            .collect();
+        matched.sort();
+        matched.dedup();
+        match matched.len() {
+            0 => RunRefMatch::NotFound,
+            1 => RunRefMatch::Unique(matched.remove(0)),
+            _ => RunRefMatch::Ambiguous(matched),
+        }
     }
 
     /// Returns the normalized uppercase reference string.
@@ -401,6 +444,26 @@ impl RunRef {
     /// Returns a valid example reference.
     pub fn example() -> Self {
         Self("VWXY01".to_string())
+    }
+}
+
+impl FromStr for RunRef {
+    type Err = IdError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl From<RunId> for RunRef {
+    fn from(id: RunId) -> Self {
+        Self(id.0)
+    }
+}
+
+impl From<&RunId> for RunRef {
+    fn from(id: &RunId) -> Self {
+        Self(id.0.clone())
     }
 }
 
@@ -1293,9 +1356,37 @@ mod tests {
 
         let run = RunId::from_parts(1_767_225_600_000, 42);
         assert_eq!(run.as_str().len(), 26);
+        assert_eq!(run.short_id().len(), 6);
+        assert!(run.as_str().ends_with(run.short_id()));
         let rref = RunRef::parse(run.short_id()).unwrap();
         assert!(rref.matches(&run));
+        assert!(!rref.is_full());
+        assert_eq!(rref.as_full_run_id(), None);
+        assert_eq!(RunRef::from(&run).as_full_run_id().as_ref(), Some(&run));
         assert!(RunRef::parse("abc").is_err());
+
+        // Same timestamp prefix -> different trailing suffixes resolve uniquely.
+        let run_a = RunId::from_parts(1_767_225_600_000, 1);
+        let run_b = RunId::from_parts(1_767_225_600_000, 2);
+        assert_eq!(&run_a.as_str()[..10], &run_b.as_str()[..10]);
+        assert_ne!(run_a.short_id(), run_b.short_id());
+        let ref_a = RunRef::parse(run_a.short_id().to_ascii_lowercase()).unwrap();
+        assert_eq!(
+            ref_a.resolve_unique([run_a.clone(), run_b.clone()]),
+            RunRefMatch::Unique(run_a.clone())
+        );
+
+        // Two runs sharing the same trailing suffix must fail closed as Ambiguous.
+        let run_c = RunId::from_parts(1_767_225_600_001, 1);
+        assert_eq!(run_a.short_id(), run_c.short_id());
+        assert_eq!(
+            ref_a.resolve_unique([run_c.clone(), run_a.clone()]),
+            RunRefMatch::Ambiguous(vec![run_a, run_c])
+        );
+        assert_eq!(
+            RunRef::parse("ZZZZ99").unwrap().resolve_unique([run_b]),
+            RunRefMatch::NotFound
+        );
 
         assert!(PackRef::parse("yunta/fragua").is_ok());
         assert!(PackRef::parse("fragua").is_err());
