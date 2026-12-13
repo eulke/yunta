@@ -1,0 +1,504 @@
+//! `RunDetail` (`DAG`, `Voice`, `Receipt`, `Events`) and fullscreen `LiveSession` views.
+
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::Frame;
+use surco_tokens::Tone;
+use yunta_protocol::views::RunView;
+use yunta_render::views::{node_status_tone, run_status_label, run_status_tone};
+
+use crate::geometry::{hard_wrap_tokens, pad_to_width, truncate_to_width};
+use crate::state::{RunDetailTab, TuiApp};
+use crate::theme::TuiTheme;
+use crate::views::{render_canonical_dag_lines, render_status_bar};
+
+/// Renders the `RunDetail` / `RunMap` screen with DAG, Voice, Receipt, and Events tabs.
+pub(crate) fn render_run_map(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(5),
+            Constraint::Length(1),
+        ])
+        .split(area);
+    let Some(&header_area) = chunks.first() else {
+        return;
+    };
+    let Some(&body_area) = chunks.get(1) else {
+        return;
+    };
+    let Some(&status_area) = chunks.get(2) else {
+        return;
+    };
+
+    let Some(run) = app.active_run.as_ref() else {
+        let block = Block::default()
+            .title(" Run Detail ")
+            .borders(Borders::ALL)
+            .border_set(theme.border_set())
+            .style(theme.surface());
+        frame.render_widget(Paragraph::new("Loading run...").block(block), body_area);
+        render_status_bar(frame, status_area, "NORMAL", "Run", "Esc back", theme);
+        return;
+    };
+
+    render_run_header(frame, header_area, run, app, theme);
+
+    match app.run_detail_tab {
+        RunDetailTab::Dag => render_dag_tab(frame, body_area, run, app, theme),
+        RunDetailTab::Voice => render_voice_pane(frame, body_area, app, theme),
+        RunDetailTab::Receipt => render_receipt_tab(frame, body_area, run, app, theme),
+        RunDetailTab::Events => render_events_tab(frame, body_area, run, app, theme),
+    }
+
+    let mode = if app.steering { "STEER" } else { "NORMAL" };
+    let hints = if app.steering {
+        "Enter send steering  Esc cancel"
+    } else {
+        "1 DAG 2 Voice 3 Receipt 4 Events  d decide  v live  m steer  ! interrupt  x stop  u resume  c close  Esc back"
+    };
+    render_status_bar(frame, status_area, mode, "RunMap", hints, theme);
+}
+
+/// Renders the fullscreen `LiveSession` voice stream view.
+pub(crate) fn render_live_session(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &TuiApp,
+    theme: &TuiTheme,
+) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(5),
+            Constraint::Length(1),
+        ])
+        .split(area);
+    let Some(&header_area) = chunks.first() else {
+        return;
+    };
+    let Some(&body_area) = chunks.get(1) else {
+        return;
+    };
+    let Some(&status_area) = chunks.get(2) else {
+        return;
+    };
+
+    if let Some(run) = &app.active_run {
+        render_run_header(frame, header_area, run, app, theme);
+    }
+    render_voice_pane(frame, body_area, app, theme);
+
+    let mode = if app.steering { "STEER" } else { "VOICE" };
+    let hints = if app.steering {
+        "Enter send  Esc cancel"
+    } else {
+        "j/k scroll  End tail  m steer  ! interrupt  Esc back"
+    };
+    render_status_bar(frame, status_area, mode, "LiveSession", hints, theme);
+}
+
+fn render_run_header(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    run: &RunView,
+    app: &TuiApp,
+    theme: &TuiTheme,
+) {
+    let w = usize::from(area.width);
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .split(area);
+
+    let title_str = format!(
+        "Run {} {} {} {} {} {} rev {}",
+        run.id.as_str(),
+        theme.sep(),
+        run.workflow,
+        theme.sep(),
+        run_status_label(run.status),
+        theme.sep(),
+        run.revision
+    );
+    let tab_span = |key: &str, label: &str, active: bool| {
+        let s = format!("[{key}] {label}  ");
+        if active {
+            Span::styled(s, theme.selected())
+        } else {
+            Span::styled(s, theme.muted())
+        }
+    };
+    let tab_line = Line::from(vec![
+        tab_span("1", "DAG", app.run_detail_tab == RunDetailTab::Dag),
+        tab_span("2", "Voice", app.run_detail_tab == RunDetailTab::Voice),
+        tab_span("3", "Receipt", app.run_detail_tab == RunDetailTab::Receipt),
+        tab_span("4", "Events", app.run_detail_tab == RunDetailTab::Events),
+        Span::styled(
+            app.runner_override
+                .as_deref()
+                .map(|r| format!("runner:{r}"))
+                .unwrap_or_default(),
+            theme.tone(Tone::Accent),
+        ),
+    ]);
+
+    if let Some(&r0) = rows.first() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                pad_to_width(&title_str, w, theme.ellipsis()),
+                theme.tone(run_status_tone(run.status)),
+            )))
+            .style(theme.subtle()),
+            r0,
+        );
+    }
+    if let Some(&r1) = rows.get(1) {
+        frame.render_widget(Paragraph::new(tab_line).style(theme.canvas()), r1);
+    }
+}
+
+fn render_dag_tab(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    run: &RunView,
+    app: &TuiApp,
+    theme: &TuiTheme,
+) {
+    let mut constraints = Vec::new();
+    let has_recovery = run.worker_recovery.is_some();
+    if has_recovery {
+        constraints.push(Constraint::Length(3));
+    }
+    constraints.push(Constraint::Min(6));
+    let vert = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(area);
+
+    let main_area = if has_recovery {
+        if let (Some(&banner_area), Some(recovery)) = (vert.first(), run.worker_recovery.as_ref()) {
+            let block = Block::default()
+                .title(" Worker Recovery ")
+                .borders(Borders::ALL)
+                .border_set(theme.border_set())
+                .border_style(theme.tone(Tone::Warning))
+                .style(theme.overlay());
+            let msg = format!(
+                "Worker {} lost (resumed {}, checkpoint {}).",
+                recovery.lost_worker, recovery.resumed_worker, recovery.checkpoint_digest
+            );
+            frame.render_widget(
+                Paragraph::new(truncate_to_width(
+                    &msg,
+                    usize::from(banner_area.width.saturating_sub(2)),
+                    theme.ellipsis(),
+                ))
+                .style(theme.tone(Tone::Warning))
+                .block(block),
+                banner_area,
+            );
+        }
+        vert.get(1).copied().unwrap_or(area)
+    } else {
+        vert.first().copied().unwrap_or(area)
+    };
+
+    let (dag_area, nodes_area) = if main_area.width >= 96 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+            .split(main_area);
+        (
+            cols.first().copied().unwrap_or(main_area),
+            cols.get(1).copied().unwrap_or(main_area),
+        )
+    } else {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(main_area);
+        (
+            rows.first().copied().unwrap_or(main_area),
+            rows.get(1).copied().unwrap_or(main_area),
+        )
+    };
+
+    let dag_inner_w = usize::from(dag_area.width.saturating_sub(2)).max(1);
+    let mut dag_lines: Vec<Line<'static>> = Vec::new();
+    if let Some(graph) = app
+        .run_graphs
+        .get(&run.id)
+        .or_else(|| app.workflow_graphs.get(&run.workflow))
+    {
+        for l in render_canonical_dag_lines(graph, dag_area.width.saturating_sub(2), theme) {
+            dag_lines.push(Line::from(Span::styled(l, theme.body())));
+        }
+    } else {
+        for n in &run.route.nodes {
+            let line = format!(
+                "{} {} [{}] {}",
+                theme.node_glyph(&n.status),
+                n.path.as_str(),
+                n.kind,
+                n.status
+            );
+            dag_lines.push(Line::from(Span::styled(
+                truncate_to_width(&line, dag_inner_w, theme.ellipsis()),
+                theme.tone(node_status_tone(&n.status)),
+            )));
+        }
+    }
+    if let Some(req) = &run.request {
+        dag_lines.push(Line::default());
+        for wline in hard_wrap_tokens(req, dag_inner_w) {
+            dag_lines.push(Line::from(Span::styled(wline, theme.muted())));
+        }
+    }
+    let dag_block = Block::default()
+        .title(" Workflow DAG ")
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.border(false))
+        .style(theme.surface());
+    frame.render_widget(Paragraph::new(dag_lines).block(dag_block), dag_area);
+
+    let node_inner_w = usize::from(nodes_area.width.saturating_sub(2)).max(1);
+    let node_inner_h = usize::from(nodes_area.height.saturating_sub(2)).max(1);
+    let mut node_lines: Vec<Line<'static>> = Vec::new();
+    let mut selected_node_line: Option<usize> = None;
+    for (idx, n) in run.route.nodes.iter().enumerate() {
+        let selected = idx == app.selected_node;
+        if selected {
+            selected_node_line = Some(node_lines.len());
+        }
+        let cursor = if selected { theme.cursor_glyph() } else { " " };
+        let row = format!(
+            "{cursor} {} {}  {} (v{})",
+            theme.node_glyph(&n.status),
+            n.path.as_str(),
+            n.status,
+            n.visits
+        );
+        let style = if selected {
+            theme.selected()
+        } else {
+            theme.tone(node_status_tone(&n.status))
+        };
+        node_lines.push(Line::from(Span::styled(
+            pad_to_width(&row, node_inner_w, theme.ellipsis()),
+            style,
+        )));
+    }
+    if node_lines.len() > node_inner_h {
+        let sel = selected_node_line.unwrap_or(0);
+        let start = sel
+            .saturating_sub(node_inner_h / 2)
+            .min(node_lines.len().saturating_sub(node_inner_h));
+        node_lines = node_lines
+            .into_iter()
+            .skip(start)
+            .take(node_inner_h)
+            .collect();
+    }
+    if let Some(pr) = &run.pull_request {
+        node_lines.push(Line::default());
+        node_lines.push(Line::from(Span::styled(
+            truncate_to_width(
+                &format!("PR #{} ({})", pr.number, pr.state),
+                node_inner_w,
+                theme.ellipsis(),
+            ),
+            theme.tone(Tone::Accent),
+        )));
+    }
+    let nodes_block = Block::default()
+        .title(" Nodes ")
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.border(true))
+        .style(theme.surface());
+    frame.render_widget(Paragraph::new(node_lines).block(nodes_block), nodes_area);
+}
+
+fn render_voice_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
+    let (stream_area, steer_area) = if app.steering {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(4), Constraint::Length(3)])
+            .split(area);
+        (rows.first().copied().unwrap_or(area), rows.get(1).copied())
+    } else {
+        (area, None)
+    };
+
+    let inner_w = usize::from(stream_area.width.saturating_sub(2)).max(1);
+    let inner_h = usize::from(stream_area.height.saturating_sub(2)).max(1);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if app.voice.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No live voice messages yet. Press m to steer or ! to interrupt.",
+            theme.muted(),
+        )));
+    } else {
+        let total = app.voice.len();
+        let start = if app.voice_tailing {
+            total.saturating_sub(inner_h)
+        } else {
+            app.voice_scroll.min(total.saturating_sub(1))
+        };
+        for msg in app.voice.iter().skip(start).take(inner_h) {
+            let row = format!("[#{} {}] {}", msg.seq, msg.kind, msg.text);
+            for wline in hard_wrap_tokens(&row, inner_w) {
+                lines.push(Line::from(Span::styled(wline, theme.body())));
+            }
+        }
+    }
+
+    let title = if app.voice_tailing {
+        format!(" Voice {} tailing ", theme.sep())
+    } else if app.voice_unread_below > 0 {
+        format!(
+            " Voice {} +{} new (End to tail) ",
+            theme.sep(),
+            app.voice_unread_below
+        )
+    } else {
+        format!(" Voice {} paused ", theme.sep())
+    };
+    let block = Block::default()
+        .title(truncate_to_width(
+            &title,
+            usize::from(stream_area.width.saturating_sub(2)),
+            theme.ellipsis(),
+        ))
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.border(!app.steering))
+        .style(theme.surface());
+    frame.render_widget(Paragraph::new(lines).block(block), stream_area);
+
+    if let Some(s_area) = steer_area {
+        let s_inner = usize::from(s_area.width.saturating_sub(2)).max(1);
+        let prompt = format!("Steer > {}|", app.steer_input.as_str());
+        let s_block = Block::default()
+            .title(" Steer Live Session ")
+            .borders(Borders::ALL)
+            .border_set(theme.border_set())
+            .border_style(theme.border(true))
+            .style(theme.overlay());
+        frame.render_widget(
+            Paragraph::new(truncate_to_width(&prompt, s_inner, theme.ellipsis()))
+                .style(theme.primary())
+                .block(s_block),
+            s_area,
+        );
+    }
+}
+
+fn render_receipt_tab(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    run: &RunView,
+    app: &TuiApp,
+    theme: &TuiTheme,
+) {
+    let inner_w = usize::from(area.width.saturating_sub(2)).max(1);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    match &app.active_receipt {
+        Some((rid, receipt)) if rid == &run.id => {
+            lines.push(Line::from(Span::styled(
+                truncate_to_width(
+                    &format!(
+                        "Run: {}   Through seq: {}",
+                        receipt.run.as_str(),
+                        receipt.through.get()
+                    ),
+                    inner_w,
+                    theme.ellipsis(),
+                ),
+                theme.primary(),
+            )));
+            lines.push(Line::from(Span::styled(
+                truncate_to_width(
+                    &format!(
+                        "Delivered: {}   Digest: {}",
+                        receipt.delivered_commit.as_deref().unwrap_or("none"),
+                        receipt.log_digest.as_str()
+                    ),
+                    inner_w,
+                    theme.ellipsis(),
+                ),
+                theme.body(),
+            )));
+            lines.push(Line::from(Span::styled(
+                truncate_to_width(
+                    &format!(
+                        "Sessions: {}   Weighted tokens: {}",
+                        receipt.sessions.len(),
+                        receipt.tokens.weighted_tokens
+                    ),
+                    inner_w,
+                    theme.ellipsis(),
+                ),
+                theme.muted(),
+            )));
+        }
+        _ => {
+            lines.push(Line::from(Span::styled(
+                "No receipt sealed yet for this run.",
+                theme.muted(),
+            )));
+        }
+    }
+    let block = Block::default()
+        .title(" Receipt ")
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.border(true))
+        .style(theme.surface());
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn render_events_tab(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    run: &RunView,
+    app: &TuiApp,
+    theme: &TuiTheme,
+) {
+    let inner_w = usize::from(area.width.saturating_sub(2)).max(1);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    match &app.active_events {
+        Some((rid, events)) if rid == &run.id && !events.is_empty() => {
+            for ev in events {
+                let row = format!(
+                    "#{:<4} {:22} {}",
+                    ev.seq.get(),
+                    ev.body.kind_name(),
+                    ev.actor.id.as_str()
+                );
+                lines.push(Line::from(Span::styled(
+                    truncate_to_width(&row, inner_w, theme.ellipsis()),
+                    theme.body(),
+                )));
+            }
+        }
+        _ => {
+            lines.push(Line::from(Span::styled(
+                "No run events loaded yet.",
+                theme.muted(),
+            )));
+        }
+    }
+    let block = Block::default()
+        .title(" Events ")
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.border(true))
+        .style(theme.surface());
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}

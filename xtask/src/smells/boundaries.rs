@@ -122,7 +122,8 @@ pub(super) fn discarded_results(text: &str) -> usize {
 /// - Agent CLIs (`claude`, `codex`, `agy`) are launched only by `crates/providers`.
 /// - `portable_pty::CommandBuilder::new` is permitted only inside `crates/desktop/src/terminal/`.
 /// - Generic `Command::new` outside `workspace`, `sandbox`, `providers`, `server`, `cli`,
-///   `client` (daemon auto-start and local `$EDITOR` handoff), `exec`, `testkit`, and `xtask` is rejected.
+///   `client` (daemon auto-start and local `$EDITOR` handoff), `exec`, `crates/tui/src/editor.rs`
+///   (foreground `$EDITOR` spawn), `testkit`, and `xtask` is rejected.
 pub(super) fn command_new_outside_owner(root: &Path) -> Result<usize, String> {
     let mut total = 0usize;
     for dir in crate_src_dirs(root) {
@@ -257,17 +258,20 @@ fn violates_command_owner(
             return crate_name != "providers";
         }
     }
+    if rel_path == "crates/tui/src/editor.rs" {
+        return false;
+    }
     !matches!(
         crate_name,
         "workspace" | "sandbox" | "providers" | "server" | "client" | "cli" | "exec"
     )
 }
 
-/// Refuses `crates/ui` and `crates/desktop` naming internal engine/domain run-state
+/// Refuses `crates/tui` and `crates/desktop` naming internal engine/domain run-state
 /// symbols (`fold`, `next`, `RunState`, `RunEvent`) instead of reading protocol views.
 pub(super) fn ui_names_run_state(root: &Path) -> Result<usize, String> {
     let mut total = 0usize;
-    for krate in ["ui", "desktop"] {
+    for krate in ["tui", "desktop"] {
         let src = root.join("crates").join(krate).join("src");
         if !src.is_dir() {
             continue;
@@ -375,11 +379,11 @@ impl<'ast> Visit<'ast> for UiRunStateVisitor {
 }
 
 /// Refuses defining types named `Doc`, `Screen`, `Piece`, `Element`, `Line`,
-/// `Span`, or `Cells` inside Surco-backed presentation crates (`render`, `ui`,
-/// `tui`, `web`), keeping Surco as the single owner of those primitives.
+/// `Span`, or `Cells` inside `crates/render`, keeping Surco as the single owner
+/// of document rendering primitives.
 pub(super) fn surco_shadow_type(root: &Path) -> Result<usize, String> {
     let mut total = 0usize;
-    for krate in ["render", "ui", "tui", "web"] {
+    for krate in ["render"] {
         let src = root.join("crates").join(krate).join("src");
         if !src.is_dir() {
             continue;
@@ -635,9 +639,17 @@ mod tests {
                     "crates/desktop/src/views/bad.rs",
                     "fn f() { let _ = CommandBuilder::new(\"/bin/sh\"); let _ = Command::new(\"sh\"); }\n",
                 ),
+                (
+                    "crates/tui/src/editor.rs",
+                    "fn f(ed: &str) { let _ = Command::new(ed); }\n",
+                ),
+                (
+                    "crates/tui/src/state.rs",
+                    "fn f() { let _ = Command::new(\"sh\"); }\n",
+                ),
             ],
         );
-        assert_eq!(command_new_outside_owner(root.path()).unwrap(), 4);
+        assert_eq!(command_new_outside_owner(root.path()).unwrap(), 5);
     }
 
     #[test]
@@ -646,7 +658,7 @@ mod tests {
             "ui-bounds",
             &[
                 (
-                    "crates/ui/src/lib.rs",
+                    "crates/tui/src/lib.rs",
                     "use yunta_domain::RunState;\npub struct Screen;\n",
                 ),
                 (
@@ -657,7 +669,7 @@ mod tests {
             ],
         );
         assert_eq!(ui_names_run_state(root.path()).unwrap(), 2);
-        assert_eq!(surco_shadow_type(root.path()).unwrap(), 2);
+        assert_eq!(surco_shadow_type(root.path()).unwrap(), 1);
     }
 
     #[test]

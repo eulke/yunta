@@ -20,24 +20,23 @@ Yunta separates pure workflow semantics, OS confinement, provider drivers, daemo
 | `yunta-server` | Unix daemon, remote HTTP `/rpc`+`/ws`+`/blobs`+`/healthz`+`/metrics`+gateway, leader/`LISTEN`, RBAC, policy, audit, schedules, outbox | `domain`, `store`, `sandbox`, `providers`, `workspace`, `forge`, `protocol`, `engine` |
 | `yunta-worker` | Continuous Unix worker fenced by `lease_epoch` with presigned checkpoints, zero DB/forge/engine links | `domain`, `sandbox`, `workspace`, `exec`, `protocol`, `client` |
 | `yunta-client` | Transport-free `ClientCore` (`wasm32`), Unix (`socket`), HTTP/WSS and bridge helpers (`https`) | `domain`, `protocol` |
-| `yunta-render` | Single prose glossary, Yunta Surco pieces, proof-file folding, `Stories`, and `Doc` builders (`wasm32`-ready) | `domain`, `protocol` |
-| `yunta-ui` | Host-independent Surco `App` (`YuntaApp`, Plan Desk, workflow editor, `Stories`, `wasm32`) | `domain`, `protocol`, `client`, `render` |
-| `yunta-tui` | Thin terminal host (`surco_tui::run` + `DaemonPerformer`) | `protocol`, `client`, `ui` |
+| `yunta-render` | Single prose glossary, proof-file folding, canonical `GraphSpec` builders, `Stories`, and `Document` builders (`wasm32`) | `domain`, `protocol` |
+| `yunta-tui` | Native Ratatui terminal cockpit over `surco-tty`, `surco-tokens`, `TuiApp`, and `DaemonPerformer` | `domain`, `protocol`, `client`, `render` |
 | `yunta-desktop` | Native GPUI desktop workstation: multi-window, PTY, Unix/WSS push (sub-workspace) | `domain`, `protocol`, `client` |
-| `yunta-mcp` | Control MCP stdio server exposing non-internal methods as `<group>_<action>` with JSON and Markdown | `domain`, `protocol`, `render` |
+| `yunta-mcp` | Control MCP stdio server exposing non-internal methods as `<group>_<action>` with JSON and Markdown | `protocol`, `render` |
 | `yunta-bridge-github` | GitHub webhook/PR bridge (`X-Hub-Signature-256`, `yunta-forge`, `events.since`, `/yunta`) | `domain`, `forge`, `protocol`, `client`, `render` |
 | `yunta-bridge-jira` | Jira webhook/REST bridge (HMAC/Connect JWT `qsh`, ADF, transitions, `/yunta`) | `domain`, `protocol`, `client`, `render` |
 | `yunta-bridge-slack` | Slack Events, Slash Commands, Block Kit, `events.since` bridge (`X-Slack-Signature`, `/yunta`) | `domain`, `protocol`, `client`, `render` |
 | `yunta-testkit` | Compiled doubles (`fake-claude`, `fake-codex`, `fake-acp`), `ProtocolTestProvider`, `DriverContract` | `domain`, `sandbox`, `providers` |
-| `yunta` | CLI binary, TUI/MCP launch, daemon start/restore, Unix bridges, session/sandbox helpers | `domain`, `protocol`, `client`, `render`, `ui`, `tui`, `mcp` |
+| `yunta` | CLI binary, TUI/MCP launch, daemon start/restore, Unix bridges, session/sandbox helpers | `domain`, `protocol`, `client`, `render`, `tui`, `mcp` |
 | `xtask` | `deps`, `smells`, `docs`, `schema`, `sdk`, `tokens`, `web`, `packs`, `quick`, `phase`, `canary`, `ci.yml` | `domain`, `protocol`, `engine`, `sandbox`, `providers`, `testkit` |
 
 ## Architectural boundaries
 
 - `yunta-domain` holds workflow parsing, checking, expressions, events, `fold`, and `next` with zero async/I/O deps (`wasm32`).
-- Presentation crates (`render`, `ui`, `tui`, `desktop`, `mcp`, bridges) talk only via `yunta-client`/`yunta-protocol`.
+- Presentation crates (`render`, `tui`, `desktop`, `mcp`, bridges) talk only via `yunta-client`/`yunta-protocol`.
 - Browser UI lives in `web/` (TypeScript + React + Vite), embeds into `yunta` via `target/web-dist/`, and loads `yunta-domain-wasm` lazily for workflow studio checks and edits.
-- Surco tokens unify visual identity; `yunta-desktop` uses GPUI directly while Surco hosts stay out of core crates.
+- Surco tokens unify visual identity; `yunta-tui` drives Ratatui over `surco-tty`, `yunta-desktop` uses GPUI directly, and CLI/MCP/bridges emit pure `surco-core` documents.
 - Heavy UI hosts stay out of `[workspace].default-members` so routine builds stay fast.
 
 ## Product rules
@@ -50,6 +49,6 @@ Yunta separates pure workflow semantics, OS confinement, provider drivers, daemo
 ## Cross-cutting
 
 - Production code forbids `unsafe`, `unwrap`, `expect`, `panic`, `todo`, `unimplemented`, `indexing_slicing`, `exit`, and `dbg_macro`. [smell let_underscore_in_prod]
-- `yunta-ui` and `yunta-desktop` never name `RunState`/`RunEvent`/`fold`/`next`; Surco hosts never shadow Surco names. [smell ui_names_run_state] [smell surco_shadow_type]
+- `yunta-tui` and `yunta-desktop` never name `RunState`/`RunEvent`/`fold`/`next`; `yunta-render` never shadows Surco names. [smell ui_names_run_state] [smell surco_shadow_type]
 - Fold reducers handle every event variant explicitly without `_ =>`. [smell wildcard_in_fold]
 - Smell counters never rise above `xtask/smells.baseline` or `origin/main`. [smell version_words]

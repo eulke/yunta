@@ -57,6 +57,7 @@ struct WssShared {
     notifications_tx: broadcast::Sender<RpcNotification>,
     closed: AtomicBool,
     connected: AtomicBool,
+    connected_tx: watch::Sender<bool>,
 }
 
 /// Authenticated remote WebSocket client delivering the same live push notification
@@ -146,6 +147,7 @@ impl WssClient {
         let (notifications_tx, _) = broadcast::channel(NOTIFICATION_BUFFER_CAP);
         let (outbound_tx, outbound_rx) = mpsc::channel(OUTBOUND_BUFFER_CAP);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (connected_tx, _) = watch::channel(true);
 
         let shared = Arc::new(WssShared {
             ws_url,
@@ -158,6 +160,7 @@ impl WssClient {
             notifications_tx,
             closed: AtomicBool::new(false),
             connected: AtomicBool::new(true),
+            connected_tx,
         });
 
         let bg_shared = Arc::clone(&shared);
@@ -189,6 +192,12 @@ impl WssClient {
     #[must_use]
     pub fn is_connected(&self) -> bool {
         self.shared.connected.load(Ordering::Acquire)
+    }
+
+    /// Subscribes to remote WebSocket connected/disconnected state transitions.
+    #[must_use]
+    pub fn subscribe_connected(&self) -> watch::Receiver<bool> {
+        self.shared.connected_tx.subscribe()
     }
 
     /// Subscribes to live server-pushed JSON-RPC notifications (`SubscriptionEvent`).
@@ -523,9 +532,13 @@ async fn run_ws_supervisor(
         };
 
         shared.connected.store(true, Ordering::Release);
+        // best-effort: notify transport listeners that remote WSS is connected.
+        let _ = shared.connected_tx.send(true);
         let stop =
             drive_connected_stream(&shared, stream, &mut outbound_rx, &mut shutdown_rx).await;
         shared.connected.store(false, Ordering::Release);
+        // best-effort: notify transport listeners immediately on disconnect.
+        let _ = shared.connected_tx.send(false);
         if stop {
             break;
         }
@@ -533,6 +546,8 @@ async fn run_ws_supervisor(
 
     shared.closed.store(true, Ordering::Release);
     shared.connected.store(false, Ordering::Release);
+    // best-effort: notify transport listeners on permanent supervisor shutdown.
+    let _ = shared.connected_tx.send(false);
 }
 
 async fn replay_subscriptions(

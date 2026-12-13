@@ -79,6 +79,12 @@ impl ClientCore {
         Ok(resp.result.unwrap_or(yunta_protocol::JsonValue::Null))
     }
 
+    /// Returns the highest recorded revision for `run_id`, if any.
+    #[must_use]
+    pub fn last_revision(&self, run_id: &str) -> Option<u64> {
+        self.last_seen_revisions.get(run_id).copied()
+    }
+
     /// Records a received `revision` for `run_id` and returns `true` if a revision gap
     /// was detected (meaning the caller should fetch a fresh `run.get` snapshot).
     pub fn record_revision(&mut self, run_id: &str, revision: u64) -> bool {

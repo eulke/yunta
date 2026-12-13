@@ -1,0 +1,376 @@
+//! Ratatui view renderers for every screen in the native Yunta TUI cockpit.
+
+mod plan_review;
+mod run_map;
+mod runs;
+mod settings;
+mod start_form;
+
+use ratatui::backend::TestBackend;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::{Frame, Terminal};
+use surco_term::render_graph;
+use surco_tokens::Tone;
+use yunta_protocol::views::WorkflowGraphView;
+use yunta_render::views::workflow_graph_to_spec;
+
+use crate::geometry::{display_width, hard_wrap_tokens, pad_to_width, truncate_to_width};
+use crate::plan_review_state::{MIN_FULL_COLS, MIN_FULL_ROWS};
+use crate::state::{ScreenId, TuiApp, WorkTab};
+use crate::theme::TuiTheme;
+
+/// Maximum width of the floating `Space` which-key overlay box.
+const WHICH_KEY_WIDTH: u16 = 34;
+
+/// Renders the entire active screen, overlays, and pinned status chrome into `frame`.
+pub fn render_frame(frame: &mut Frame<'_>, app: &mut TuiApp, theme: &TuiTheme) {
+    let area = frame.area();
+    if app.viewport != (area.width, area.height) {
+        app.on_resize(area.width, area.height);
+    }
+
+    frame.render_widget(Block::default().style(theme.canvas()), area);
+
+    if area.width < MIN_FULL_COLS || area.height < MIN_FULL_ROWS {
+        render_too_small_guard(frame, area, app, theme);
+        return;
+    }
+
+    match app.screen {
+        ScreenId::PlanReview => plan_review::render_plan_review(frame, area, app, theme),
+        ScreenId::StartForm => start_form::render_start_form(frame, area, app, theme),
+        ScreenId::RunMap => run_map::render_run_map(frame, area, app, theme),
+        ScreenId::LiveSession => run_map::render_live_session(frame, area, app, theme),
+        ScreenId::Settings => settings::render_settings(frame, area, app, theme),
+        ScreenId::Today => runs::render_today(frame, area, app, theme),
+        ScreenId::Runs => runs::render_work(frame, area, app, theme),
+    }
+
+    if app.space_chord && app.screen == ScreenId::Runs {
+        render_space_which_key(frame, area, app, theme);
+    }
+    if let Some(confirm) = &app.lifecycle_confirm {
+        render_lifecycle_confirm(frame, area, confirm, theme);
+    }
+}
+
+/// Renders `app` deterministically onto a headless [`TestBackend`] and returns the raw [`Buffer`].
+#[must_use]
+pub fn render_app_to_buffer(app: &mut TuiApp, width: u16, height: u16, theme: &TuiTheme) -> Buffer {
+    let backend = TestBackend::new(width, height);
+    let Ok(mut terminal) = Terminal::new(backend);
+    // best-effort: in-memory TestBackend draw never fails on valid dimensions.
+    let _ = terminal.draw(|frame| render_frame(frame, app, theme));
+    terminal.backend().buffer().clone()
+}
+
+/// Renders `app` deterministically onto a headless [`TestBackend`] and returns plain lines.
+#[must_use]
+pub fn render_app_to_text(app: &mut TuiApp, width: u16, height: u16, theme: &TuiTheme) -> String {
+    let buf = render_app_to_buffer(app, width, height, theme);
+    buffer_to_plain_lines(&buf).join("\n")
+}
+
+/// Extracts exact row strings from a Ratatui [`Buffer`], skipping trailing continuation
+/// cells of East Asian wide glyphs so each row's Unicode display width equals `buf.area.width`.
+#[must_use]
+pub fn buffer_to_plain_lines(buf: &Buffer) -> Vec<String> {
+    let area = buf.area;
+    let mut rows = Vec::with_capacity(usize::from(area.height));
+    for y in area.y..area.y.saturating_add(area.height) {
+        let mut line = String::with_capacity(usize::from(area.width));
+        let mut x = area.x;
+        let end_x = area.x.saturating_add(area.width);
+        while x < end_x {
+            let sym = buf.cell((x, y)).map_or(" ", ratatui::buffer::Cell::symbol);
+            line.push_str(sym);
+            let step = u16::try_from(display_width(sym).max(1)).unwrap_or(1);
+            x = x.saturating_add(step);
+        }
+        rows.push(line);
+    }
+    rows
+}
+
+/// Renders a shared canonical workflow DAG (`surco_term::render_graph`) into display lines
+/// strictly fitting within `max_width` columns.
+#[must_use]
+pub(crate) fn render_canonical_dag_lines(
+    graph: &WorkflowGraphView,
+    max_width: u16,
+    theme: &TuiTheme,
+) -> Vec<String> {
+    if max_width < 8 {
+        return Vec::new();
+    }
+    let spec = workflow_graph_to_spec(graph);
+    let grid = render_graph(
+        &spec,
+        max_width,
+        &theme.surco_theme,
+        theme.depth,
+        theme.glyphs,
+    );
+    grid.to_plain_string()
+        .lines()
+        .map(|l| truncate_to_width(l, usize::from(max_width), theme.ellipsis()))
+        .collect()
+}
+
+/// Renders the shared 2-row top cockpit header (`[1] Runs [2] Queue [3] Initiatives [t] Today`
+/// plus connection / revision / stale-notice line).
+pub(crate) fn render_cockpit_header(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &TuiApp,
+    theme: &TuiTheme,
+) {
+    let w = usize::from(area.width);
+    let active_tab = match (app.screen, app.work_tab) {
+        (ScreenId::Today, _) => "today",
+        (ScreenId::Runs, WorkTab::Runs) => "runs",
+        (ScreenId::Runs, WorkTab::Queue) => "queue",
+        (ScreenId::Runs, WorkTab::Initiatives) => "initiatives",
+        (ScreenId::Settings, _) => "settings",
+        _ => "",
+    };
+
+    let tab_span = |key: &str, label: &str, is_active: bool| -> Span<'static> {
+        let txt = format!("[{key}] {label}  ");
+        if is_active {
+            Span::styled(txt, theme.selected())
+        } else {
+            Span::styled(txt, theme.body())
+        }
+    };
+
+    let nav_line = Line::from(vec![
+        tab_span("1", "Runs", active_tab == "runs"),
+        tab_span("2", "Queue", active_tab == "queue"),
+        tab_span("3", "Initiatives", active_tab == "initiatives"),
+        tab_span("t", "Today", active_tab == "today"),
+        tab_span("S", "Settings", active_tab == "settings"),
+    ]);
+
+    let conn_status = if !app.connection.connected {
+        format!("Offline {} showing last update", theme.sep())
+    } else if app.connection.resyncing {
+        format!(
+            "Resyncing {} rev {}",
+            theme.sep(),
+            app.connection.last_revision
+        )
+    } else {
+        format!(
+            "Connected {} rev {}",
+            theme.sep(),
+            app.connection.last_revision
+        )
+    };
+    let left_info = if let Some(err) = &app.last_error {
+        format!("error: {}", err.fix)
+    } else if let Some(stale) = &app.connection.stale_notice {
+        stale.clone()
+    } else if let Some(notice) = &app.notice {
+        notice.clone()
+    } else if let Some(daemon) = &app.daemon_status {
+        format!(
+            "local {} {} live {} waiting",
+            theme.sep(),
+            daemon.live_runs,
+            daemon.waiting_runs
+        )
+    } else {
+        format!("yunta {} cockpit", theme.sep())
+    };
+
+    let conn_w = display_width(&conn_status);
+    let left_budget = w.saturating_sub(conn_w + 2);
+    let left_str = pad_to_width(&left_info, left_budget, theme.ellipsis());
+    let status_tone = if app.last_error.is_some() || !app.connection.connected {
+        Tone::Danger
+    } else if app.connection.resyncing || app.connection.stale_notice.is_some() {
+        Tone::Warning
+    } else {
+        Tone::Muted
+    };
+    let conn_tone = if !app.connection.connected {
+        Tone::Danger
+    } else if app.connection.resyncing {
+        Tone::Warning
+    } else {
+        Tone::Success
+    };
+
+    let info_line = Line::from(vec![
+        Span::styled(left_str, theme.tone(status_tone)),
+        Span::raw("  "),
+        Span::styled(
+            truncate_to_width(&conn_status, w, theme.ellipsis()),
+            theme.tone(conn_tone),
+        ),
+    ]);
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .split(area);
+    if let Some(&r0) = rows.first() {
+        frame.render_widget(Paragraph::new(nav_line).style(theme.subtle()), r0);
+    }
+    if let Some(&r1) = rows.get(1) {
+        frame.render_widget(Paragraph::new(info_line).style(theme.canvas()), r1);
+    }
+}
+
+/// Renders the single bottom status row with mode badge and contextual key hints.
+pub(crate) fn render_status_bar(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    mode: &str,
+    scope: &str,
+    hints: &str,
+    theme: &TuiTheme,
+) {
+    let w = usize::from(area.width);
+    let full = format!(" {mode}  {scope}  {hints}");
+    let clipped = pad_to_width(&full, w, theme.ellipsis());
+    let mode_tag = format!(" {mode} ");
+    let mode_w = display_width(&mode_tag).min(w);
+    let rest = clipped.get(mode_tag.len()..).unwrap_or("");
+    let line = if mode_w < w && clipped.starts_with(&mode_tag) {
+        Line::from(vec![
+            Span::styled(mode_tag, theme.selected()),
+            Span::styled(rest.to_string(), theme.subtle()),
+        ])
+    } else {
+        Line::from(Span::styled(clipped, theme.subtle()))
+    };
+    frame.render_widget(Paragraph::new(line).style(theme.subtle()), area);
+}
+
+fn render_space_which_key(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
+    let waiting = app
+        .selected_run()
+        .is_some_and(|r| r.status == yunta_domain::event::RunStatus::Waiting);
+    let active = app.selected_run().is_some_and(|r| {
+        matches!(
+            r.status,
+            yunta_domain::event::RunStatus::Running | yunta_domain::event::RunStatus::Waiting
+        )
+    });
+    let grantable = app.selected_run().is_some_and(|r| {
+        !matches!(
+            r.status,
+            yunta_domain::event::RunStatus::Finished | yunta_domain::event::RunStatus::Closed
+        )
+    });
+
+    let mut entries = vec!["m  Run map".to_string()];
+    if active {
+        entries.push("v  Live voice".to_string());
+    }
+    if waiting {
+        entries.push("p  Review waiting plan".to_string());
+    }
+    if grantable {
+        entries.push("g  Grant tokens".to_string());
+    }
+    entries.push("P  Preview prune".to_string());
+
+    let popup_w = WHICH_KEY_WIDTH.min(area.width.saturating_sub(2));
+    let popup_h = u16::try_from(entries.len() + 2)
+        .unwrap_or(7)
+        .min(area.height.saturating_sub(3));
+    let x = area.x + area.width.saturating_sub(popup_w + 1);
+    let y = area.y + area.height.saturating_sub(popup_h + 2);
+    let popup = Rect::new(x, y, popup_w, popup_h);
+
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(" Space ")
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.border(true))
+        .style(theme.overlay());
+    let inner_w = usize::from(popup_w.saturating_sub(2));
+    let lines: Vec<Line<'static>> = entries
+        .into_iter()
+        .map(|entry| {
+            Line::from(Span::styled(
+                pad_to_width(&entry, inner_w, theme.ellipsis()),
+                theme.body(),
+            ))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+fn render_lifecycle_confirm(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    confirm: &crate::state::LifecycleConfirm,
+    theme: &TuiTheme,
+) {
+    let modal_w = area.width.saturating_sub(4).min(64);
+    let inner_w = usize::from(modal_w.saturating_sub(2)).max(16);
+    let wrapped = hard_wrap_tokens(&confirm.consequence, inner_w);
+    let modal_h = u16::try_from(wrapped.len() + 3)
+        .unwrap_or(6)
+        .min(area.height.saturating_sub(2));
+    let x = area.x + (area.width.saturating_sub(modal_w)) / 2;
+    let y = area.y + (area.height.saturating_sub(modal_h)) / 2;
+    let rect = Rect::new(x, y, modal_w, modal_h);
+
+    frame.render_widget(Clear, rect);
+    let title = format!(
+        " {} ",
+        truncate_to_width(&confirm.title, inner_w, theme.ellipsis())
+    );
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.tone(Tone::Warning))
+        .style(theme.overlay());
+    let mut lines: Vec<Line<'static>> = wrapped
+        .into_iter()
+        .map(|l| Line::from(Span::styled(l, theme.body())))
+        .collect();
+    lines.push(Line::from(Span::styled(
+        truncate_to_width("Enter confirm  Esc cancel", inner_w, theme.ellipsis()),
+        theme.tone(Tone::Warning),
+    )));
+    frame.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+fn render_too_small_guard(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
+    let w = usize::from(area.width);
+    let msg = format!(
+        "Terminal too small ({}x{}). Resize to at least {MIN_FULL_COLS}x{MIN_FULL_ROWS}.",
+        area.width, area.height
+    );
+    let mut lines: Vec<Line<'static>> = hard_wrap_tokens(&msg, w.max(1))
+        .into_iter()
+        .map(|l| Line::from(Span::styled(l, theme.tone(Tone::Warning))))
+        .collect();
+    if app.lifecycle_confirm.is_some()
+        || app
+            .plan_review
+            .as_ref()
+            .is_some_and(|p| p.confirm.is_some())
+    {
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(
+                "Confirmation blocked until viewport fits.",
+                w,
+                theme.ellipsis(),
+            ),
+            theme.tone(Tone::Danger),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines).style(theme.canvas()), area);
+}

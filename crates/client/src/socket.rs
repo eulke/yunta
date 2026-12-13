@@ -21,7 +21,7 @@ use tokio::io::AsyncWriteExt;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 #[cfg(unix)]
-use tokio::sync::{broadcast, mpsc, oneshot, Notify};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify};
 #[cfg(unix)]
 use tokio_util::codec::{FramedRead, LinesCodec};
 #[cfg(unix)]
@@ -60,6 +60,7 @@ struct SocketClientInner {
     pending: Arc<Mutex<HashMap<RpcId, oneshot::Sender<RpcResponse>>>>,
     notifications_tx: broadcast::Sender<RpcNotification>,
     closed: Arc<AtomicBool>,
+    closed_tx: watch::Sender<bool>,
     reader_task: tokio::task::JoinHandle<()>,
     writer_task: tokio::task::JoinHandle<()>,
 }
@@ -68,6 +69,8 @@ struct SocketClientInner {
 impl Drop for SocketClientInner {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
+        // best-effort: notify disconnect watchers if any receivers remain.
+        let _ = self.closed_tx.send(true);
         self.reader_task.abort();
         self.writer_task.abort();
     }
@@ -108,9 +111,11 @@ impl UnixSocketClient {
         let pending: Arc<Mutex<HashMap<RpcId, oneshot::Sender<RpcResponse>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
+        let (closed_tx, _) = watch::channel(false);
         let close_notify = Arc::new(Notify::new());
 
         let closed_writer = Arc::clone(&closed);
+        let closed_tx_writer = closed_tx.clone();
         let pending_writer = Arc::clone(&pending);
         let notify_writer = Arc::clone(&close_notify);
         let writer_task = tokio::spawn(async move {
@@ -132,12 +137,15 @@ impl UnixSocketClient {
                 }
             }
             closed_writer.store(true, Ordering::SeqCst);
+            // best-effort: broadcast socket close to lifecycle watchers.
+            let _ = closed_tx_writer.send(true);
             fail_all_pending(&pending_writer, "daemon socket write failed");
         });
 
         let pending_reader = Arc::clone(&pending);
         let notif_reader = notifications_tx.clone();
         let closed_reader = Arc::clone(&closed);
+        let closed_tx_reader = closed_tx.clone();
         let notify_reader = Arc::clone(&close_notify);
         let reader_task = tokio::spawn(async move {
             let mut lines = FramedRead::new(
@@ -168,6 +176,8 @@ impl UnixSocketClient {
                 }
             }
             closed_reader.store(true, Ordering::SeqCst);
+            // best-effort: broadcast socket close to lifecycle watchers immediately on EOF.
+            let _ = closed_tx_reader.send(true);
             fail_all_pending(&pending_reader, "daemon closed connection before replying");
             notify_reader.notify_one();
         });
@@ -191,6 +201,7 @@ impl UnixSocketClient {
                 pending,
                 notifications_tx,
                 closed,
+                closed_tx,
                 reader_task,
                 writer_task,
             }),
@@ -227,6 +238,12 @@ impl UnixSocketClient {
     #[must_use]
     pub fn is_closed(&self) -> bool {
         self.inner.closed.load(Ordering::SeqCst)
+    }
+
+    /// Subscribes to socket close state transitions (`false -> true` on EOF or drop).
+    #[must_use]
+    pub fn subscribe_closed(&self) -> watch::Receiver<bool> {
+        self.inner.closed_tx.subscribe()
     }
 
     /// Subscribes to server-pushed [`RpcNotification`] frames received over this connection.

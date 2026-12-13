@@ -12,17 +12,18 @@
 //! 4. `yunta-client` depends only on `yunta-protocol` unconditionally; every transport
 //!    dependency must be optional and owned by a transport feature (`socket`, `https`).
 //! 5. Process-spawning ownership is enforced by the `command_new_outside_owner` smell.
-//! 6. Browser-capable crates (`domain`, `domain-wasm`, `protocol`, `render`, `client`, `ui`)
-//!    forbid native-only dependencies (`rusqlite`, `rustix`, `nix`, `libproc`).
+//! 6. Browser-capable crates (`domain`, `domain-wasm`, `protocol`, `render`, `client`)
+//!    forbid native-only dependencies (`rusqlite`, `rustix`, `nix`, `libproc`, `sysinfo`).
 //! 7. `yunta` (the CLI binary) pulls `yunta-server` only under `cfg(unix)`; its Windows
 //!    dependency graph never includes `exec`, `engine`, `store`, `sandbox`, `providers`,
 //!    or `workspace`.
-//! 8. Native desktop and browser runtime bindings stay strictly inside their owning
-//!    crates: `gpui`, `gpui_platform`, `portable-pty`, `vt100`, `tray-icon`, and
-//!    `tree-sitter*` are permitted only in `yunta-desktop`; browser bindings
-//!    (`wasm-bindgen`, `wasm-bindgen-futures`, `web-sys`, `js-sys`) are permitted
-//!    only in `yunta-domain-wasm`; `unicode-width`, `ratatui`, and `crossterm`
-//!    remain forbidden outside their owning surface.
+//! 8. Native surface runtime bindings stay strictly inside their owning crates:
+//!    `gpui`, `gpui_platform`, `portable-pty`, `vt100`, `tray-icon`, and `tree-sitter*`
+//!    are permitted only in `yunta-desktop`; browser bindings (`wasm-bindgen`,
+//!    `wasm-bindgen-futures`, `web-sys`, `js-sys`) are permitted only in `yunta-domain-wasm`;
+//!    `ratatui` (strictly without default features or `crossterm`) and `unicode-width` are
+//!    permitted only in `yunta-tui`; `crossterm` is forbidden across all workspace crates;
+//!    `yunta-tui` and `yunta-desktop` never depend on each other or on `yunta-domain-wasm`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -49,7 +50,6 @@ const CORE_CRATES: &[&str] = &[
 
 const PRESENTATION_CRATES: &[&str] = &[
     "yunta-render",
-    "yunta-ui",
     "yunta-tui",
     "yunta-desktop",
     "yunta-mcp",
@@ -79,12 +79,13 @@ const WASM_CRATES: &[&str] = &[
     "yunta-protocol",
     "yunta-render",
     "yunta-client",
-    "yunta-ui",
 ];
 
 const NATIVE_ONLY_DEPS: &[&str] = &["rusqlite", "rustix", "nix", "libproc", "sysinfo"];
 
-const DRAWING_FORBIDDEN_DEPS: &[&str] = &["unicode-width", "ratatui", "crossterm"];
+const TUI_ONLY_DEPS: &[&str] = &["ratatui", "unicode-width"];
+
+const FORBIDDEN_TERMINAL_DEPS: &[&str] = &["crossterm"];
 
 const DESKTOP_ONLY_DEPS: &[&str] = &[
     "gpui",
@@ -277,12 +278,44 @@ pub(crate) fn check_metadata(meta: &Metadata) -> Vec<String> {
             }
         }
 
-        // Rule 8: runtime drawing, desktop-native, and browser bindings stay in their owners.
+        // Rule 8: runtime drawing, TUI, desktop-native, and browser bindings stay in their owners.
         if pkg_name != "xtask" && pkg_name != "yunta-testkit" {
             for dep in &normal_deps {
-                if DRAWING_FORBIDDEN_DEPS.contains(&dep.name.as_str()) {
+                if FORBIDDEN_TERMINAL_DEPS.contains(&dep.name.as_str()) {
                     violations.push(format!(
-                        "[rule 8] `{pkg_name}` depends on `{}`: drawing and terminal bindings stay inside their owning surface",
+                        "[rule 8] `{pkg_name}` depends on `{}`: `surco-tty` is the sole terminal device owner",
+                        dep.name
+                    ));
+                }
+                if TUI_ONLY_DEPS.contains(&dep.name.as_str()) {
+                    if pkg_name != "yunta-tui" {
+                        violations.push(format!(
+                            "[rule 8] `{pkg_name}` depends on `{}`: native TUI drawing dependencies are permitted only in `yunta-tui`",
+                            dep.name
+                        ));
+                    } else if dep.name == "ratatui"
+                        && (dep.uses_default_features
+                            || dep.features.iter().any(|f| f.starts_with("crossterm")))
+                    {
+                        violations.push(
+                            "[rule 8] `yunta-tui` must depend on `ratatui` with `default-features = false` and without `crossterm` features"
+                                .to_string(),
+                        );
+                    }
+                }
+                if pkg_name == "yunta-tui"
+                    && matches!(dep.name.as_str(), "yunta-desktop" | "yunta-domain-wasm")
+                {
+                    violations.push(format!(
+                        "[rule 8] `yunta-tui` depends on `{}`: TUI stays decoupled from desktop and browser bindings",
+                        dep.name
+                    ));
+                }
+                if pkg_name == "yunta-desktop"
+                    && matches!(dep.name.as_str(), "yunta-tui" | "ratatui" | "surco-tty")
+                {
+                    violations.push(format!(
+                        "[rule 8] `yunta-desktop` depends on `{}`: desktop stays decoupled from TUI runtime crates",
                         dep.name
                     ));
                 }
@@ -454,10 +487,10 @@ mod tests {
     }
 
     #[test]
-    fn planted_rule_2_ui_depending_on_engine_fails_while_github_bridge_forge_passes() {
+    fn planted_rule_2_tui_depending_on_engine_fails_while_github_bridge_forge_passes() {
         let m = metadata_from_packages(
             vec![
-                pkg("yunta-ui", vec![dep("yunta-engine")]),
+                pkg("yunta-tui", vec![dep("yunta-engine")]),
                 pkg("yunta-bridge-github", vec![dep("yunta-forge")]),
             ],
             None,
@@ -535,12 +568,52 @@ mod tests {
 
     #[test]
     fn planted_rule_8_drawing_or_browser_bindings_outside_allowed_crates_fail() {
+        let ratatui_clean = json!({
+            "name": "ratatui",
+            "source": null,
+            "req": "*",
+            "kind": null,
+            "rename": null,
+            "optional": false,
+            "uses_default_features": false,
+            "features": ["std", "layout-cache"],
+            "target": null,
+            "registry": null
+        });
+        let ratatui_crossterm = json!({
+            "name": "ratatui",
+            "source": null,
+            "req": "*",
+            "kind": null,
+            "rename": null,
+            "optional": false,
+            "uses_default_features": false,
+            "features": ["crossterm"],
+            "target": null,
+            "registry": null
+        });
         let m = metadata_from_packages(
             vec![
-                pkg("yunta-tui", vec![dep("ratatui"), dep("gpui")]),
+                pkg(
+                    "yunta-tui",
+                    vec![
+                        ratatui_clean,
+                        ratatui_crossterm,
+                        dep("unicode-width"),
+                        dep("crossterm"),
+                        dep("gpui"),
+                        dep("yunta-domain-wasm"),
+                    ],
+                ),
                 pkg(
                     "yunta-render",
-                    vec![dep("wasm-bindgen"), dep("tree-sitter-rust")],
+                    vec![
+                        dep("ratatui"),
+                        dep("unicode-width"),
+                        dep("wasm-bindgen"),
+                        dep("wasm-bindgen-futures"),
+                        dep("tree-sitter-rust"),
+                    ],
                 ),
                 pkg(
                     "yunta-engine",
@@ -557,22 +630,32 @@ mod tests {
                         dep("tray-icon"),
                         dep("tree-sitter"),
                         dep("tree-sitter-rust"),
+                        dep("surco-tty"),
                     ],
                 ),
             ],
             None,
         );
         let v = check_metadata(&m);
-        assert_eq!(v.len(), 7, "{v:?}");
+        assert_eq!(v.len(), 13, "{v:?}");
         assert!(v
             .iter()
-            .any(|s| s.contains("[rule 8]") && s.contains("ratatui")));
+            .any(|s| s.contains("[rule 8]") && s.contains("crossterm")));
+        assert!(v
+            .iter()
+            .any(|s| s.contains("[rule 8]") && s.contains("default-features = false")));
+        assert!(v
+            .iter()
+            .any(|s| s.contains("[rule 8]") && s.contains("yunta-domain-wasm")));
+        assert!(v
+            .iter()
+            .any(|s| s.contains("[rule 8]") && s.contains("surco-tty")));
         assert!(v
             .iter()
             .any(|s| s.contains("[rule 8]") && s.contains("gpui")));
         assert!(v
             .iter()
-            .any(|s| s.contains("[rule 8]") && s.contains("wasm-bindgen")));
+            .any(|s| s.contains("[rule 8]") && s.contains("wasm-bindgen-futures")));
         assert!(v
             .iter()
             .any(|s| s.contains("[rule 8]") && s.contains("tree-sitter-rust")));

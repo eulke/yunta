@@ -248,15 +248,15 @@ mod tests {
             vec![
                 pkg_json("yunta-domain", "crates/domain", vec![], json!({})),
                 pkg_json(
-                    "yunta-ui",
-                    "crates/ui",
+                    "yunta-render",
+                    "crates/render",
                     vec![dep_json("yunta-domain", false, None)],
                     json!({}),
                 ),
                 pkg_json(
                     "yunta-desktop",
                     "crates/desktop",
-                    vec![dep_json("yunta-ui", false, None)],
+                    vec![dep_json("yunta-domain", false, None)],
                     json!({}),
                 ),
                 pkg_json("xtask", "xtask", vec![], json!({})),
@@ -268,7 +268,7 @@ mod tests {
             &meta,
             &["crates/domain/src/lib.rs".to_string()],
         );
-        assert_eq!(affected, vec!["yunta-domain", "yunta-ui"]);
+        assert_eq!(affected, vec!["yunta-domain", "yunta-render"]);
 
         let direct_desktop = affected_crates(
             Path::new("/repo"),

@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::Path;
 
-use surco_tokens_export::export::{
+use surco_tokens::export::{
     export_default_css_bundle, export_default_dtcg_json, export_default_ts_tokens, CssExportOptions,
 };
 

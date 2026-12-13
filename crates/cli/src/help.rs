@@ -4,10 +4,55 @@
 use std::ffi::OsString;
 
 use clap::{Command, CommandFactory, FromArgMatches};
-use surco_cli::{clap_styles, Paint};
-use surco_core::Tone;
+use surco_cli::{clap_styles, ColorDepth};
+use surco_term::{resolve_cell_style, CellStyle};
+use surco_tokens::{Theme, Tone};
+use surco_tty::{sgr_sequence, SGR_RESET};
 
 use crate::cli::Cli;
+
+/// Per-stream color depth and Surco theme applied to CLI help and usage output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HelpStyle {
+    pub theme: Theme,
+    pub depth: ColorDepth,
+}
+
+impl HelpStyle {
+    /// Monochrome plain styling emitting zero ANSI escape sequences.
+    #[must_use]
+    pub const fn plain() -> Self {
+        Self {
+            theme: Theme::dark(),
+            depth: ColorDepth::Plain,
+        }
+    }
+
+    /// Creates a stream style for `theme` quantized at `depth`.
+    #[must_use]
+    pub const fn new(theme: Theme, depth: ColorDepth) -> Self {
+        Self { theme, depth }
+    }
+
+    /// Styles `text` in `tone` for this stream, returning plain text when `depth` is `Plain`.
+    #[must_use]
+    pub fn word(self, tone: Tone, text: &str) -> String {
+        if self.depth == ColorDepth::Plain || text.is_empty() {
+            return text.to_string();
+        }
+        let style = match tone {
+            Tone::Strong => CellStyle::plain().tone(Tone::Strong).bold(),
+            other => CellStyle::plain().tone(other),
+        };
+        let resolved = resolve_cell_style(style, &self.theme, self.depth);
+        let seq = sgr_sequence(resolved, self.depth);
+        if seq.is_empty() {
+            text.to_string()
+        } else {
+            format!("{seq}{text}{SGR_RESET}")
+        }
+    }
+}
 
 /// Leading indentation before each command or example row in root help.
 const HELP_INDENT: &str = "  ";
@@ -81,16 +126,17 @@ pub(crate) const EXAMPLES: [(&str, &str); 4] = [
     ("yunta list --runs", "show this repository's runs"),
 ];
 
-/// Builds the root `clap::Command` styled in `paint` with grouped subcommand help.
+/// Builds the root `clap::Command` styled in `style` with grouped subcommand help.
 #[must_use]
-pub fn build_command(paint: Paint) -> Command {
+pub fn build_command(style: HelpStyle) -> Command {
     let base = Cli::command();
-    let tmpl = root_help_template(&base, paint);
-    base.styles(clap_styles(paint)).help_template(tmpl)
+    let tmpl = root_help_template(&base, style);
+    base.styles(clap_styles(&style.theme, style.depth))
+        .help_template(tmpl)
 }
 
-fn root_help_template(command: &Command, paint: Paint) -> String {
-    let heading = |title: &str| paint.word(Tone::Muted, &format!("{title}:"));
+fn root_help_template(command: &Command, style: HelpStyle) -> String {
+    let heading = |title: &str| style.word(Tone::Muted, &format!("{title}:"));
     let col = GROUPS
         .iter()
         .flat_map(|(_, names)| names.iter())
@@ -107,7 +153,7 @@ fn root_help_template(command: &Command, paint: Paint) -> String {
                 .and_then(Command::get_about)
                 .map(ToString::to_string)
                 .unwrap_or_default();
-            out.push_str(&format_row(name, col, &about, paint));
+            out.push_str(&format_row(name, col, &about, style));
         }
     }
     out.push_str(&format!(
@@ -117,31 +163,31 @@ fn root_help_template(command: &Command, paint: Paint) -> String {
     ));
     let example_col = EXAMPLES.iter().map(|(cmd, _)| cmd.len()).max().unwrap_or(0);
     for (example, desc) in EXAMPLES {
-        out.push_str(&format_row(example, example_col, desc, paint));
+        out.push_str(&format_row(example, example_col, desc, style));
     }
     out
 }
 
-fn format_row(typed: &str, column: usize, desc: &str, paint: Paint) -> String {
+fn format_row(typed: &str, column: usize, desc: &str, style: HelpStyle) -> String {
     let pad = " ".repeat(column.saturating_sub(typed.len()));
     format!(
         "{HELP_INDENT}{}{pad}{HELP_GAP}{desc}\n",
-        paint.word(Tone::Strong, typed)
+        style.word(Tone::Strong, typed)
     )
 }
 
-/// Parses `args` (including `argv[0]`) using `stdout_paint` for help/version and
-/// `stderr_paint` for usage refusals.
+/// Parses `args` (including `argv[0]`) using `stdout_style` for help/version and
+/// `stderr_style` for usage refusals.
 pub fn parse_cli(
     args: &[OsString],
-    stdout_paint: Paint,
-    stderr_paint: Paint,
+    stdout_style: HelpStyle,
+    stderr_style: HelpStyle,
 ) -> Result<Cli, clap::Error> {
-    let matches = build_command(stdout_paint)
+    let matches = build_command(stdout_style)
         .try_get_matches_from(args.iter().cloned())
         .map_err(|err| {
             if err.use_stderr() {
-                build_command(stderr_paint)
+                build_command(stderr_style)
                     .try_get_matches_from(args.iter().cloned())
                     .err()
                     .unwrap_or(err)
@@ -156,7 +202,7 @@ pub fn parse_cli(
 mod tests {
     use super::*;
     use clap::Parser;
-    use surco_core::{Layer, Tone};
+    use surco_tokens::{Theme, Tone};
 
     fn visible_subcommands() -> Vec<String> {
         Cli::command()
@@ -223,11 +269,8 @@ mod tests {
 
     #[test]
     fn refusal_and_help_take_the_paint_of_their_own_stream() {
-        let plain = Paint::Plain;
-        let ansi = Paint::Color {
-            layer: Layer::Ansi16,
-            links: false,
-        };
+        let plain = HelpStyle::plain();
+        let ansi = HelpStyle::new(Theme::dark(), ColorDepth::Ansi16);
         let refused = argv(&["yunta", "--no-such-flag"]);
         let asked = argv(&["yunta", "--help"]);
 

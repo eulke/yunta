@@ -1,0 +1,422 @@
+//! Terminal visual theme adapting [`surco_tokens::Theme`] and
+//! [`surco_term::TermPalette`] directly to [`ratatui::style::Style`].
+//!
+//! Honors `NO_COLOR`, `YUNTA_LOOK`, `YUNTA_GLYPHS`, and `YUNTA_MOTION`, and
+//! ensures monochrome (`Plain`) output remains fully legible through reverse
+//! video, bold weight, and explicit textual markers.
+
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols::border;
+use surco_cli::{ColorWhen, EnvNames, TerminalEnv};
+use surco_term::{Ansi16, ColorDepth, GlyphSet, TermColor, TermPalette};
+use surco_tokens::{Theme, Tone};
+
+/// Environment variable names governing Yunta TUI theme, hyperlinks, glyphs, and motion.
+pub const YUNTA_TUI_ENV_NAMES: EnvNames = EnvNames::new(
+    "YUNTA_LOOK",
+    "YUNTA_HYPERLINKS",
+    "YUNTA_GLYPHS",
+    "YUNTA_MOTION",
+);
+
+/// Resolved Ratatui theme and glyph bundle derived from `surco-tokens`.
+#[derive(Debug, Clone)]
+pub struct TuiTheme {
+    pub surco_theme: Theme,
+    pub palette: TermPalette,
+    pub depth: ColorDepth,
+    pub glyphs: GlyphSet,
+    pub reduced_motion: bool,
+    pub hyperlinks: bool,
+}
+
+impl TuiTheme {
+    /// Detects terminal capabilities from process environment variables and `--color`.
+    #[must_use]
+    pub fn detect(color_when: ColorWhen) -> Self {
+        Self::from_lookup(|k| std::env::var(k).ok(), color_when)
+    }
+
+    /// Detects terminal capabilities from a custom environment lookup closure.
+    #[must_use]
+    pub fn from_lookup<F>(mut lookup: F, color_when: ColorWhen) -> Self
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let look_override = lookup(YUNTA_TUI_ENV_NAMES.look);
+        let env = TerminalEnv::from_lookup(lookup, &YUNTA_TUI_ENV_NAMES, true, true);
+        let surco_theme = resolve_theme_from_look(look_override.as_deref(), env.theme());
+        let depth = env.color_depth(true, color_when);
+        let glyphs = env.glyphs();
+        let reduced_motion = env.reduced_motion();
+        let hyperlinks = env.hyperlinks(true, color_when);
+        Self::new(surco_theme, depth, glyphs, reduced_motion, hyperlinks)
+    }
+
+    /// Constructs a deterministic theme for tests or explicit overrides.
+    #[must_use]
+    pub fn new(
+        surco_theme: Theme,
+        depth: ColorDepth,
+        glyphs: GlyphSet,
+        reduced_motion: bool,
+        hyperlinks: bool,
+    ) -> Self {
+        let palette = TermPalette::from_theme(&surco_theme, depth);
+        Self {
+            surco_theme,
+            palette,
+            depth,
+            glyphs,
+            reduced_motion,
+            hyperlinks,
+        }
+    }
+
+    /// Plain monochrome Unicode theme for deterministic headless tests.
+    #[must_use]
+    pub fn plain_unicode() -> Self {
+        Self::new(
+            Theme::dark(),
+            ColorDepth::Plain,
+            GlyphSet::Unicode,
+            true,
+            false,
+        )
+    }
+
+    /// Plain monochrome ASCII theme for deterministic fallback tests.
+    #[must_use]
+    pub fn plain_ascii() -> Self {
+        Self::new(
+            Theme::dark(),
+            ColorDepth::Plain,
+            GlyphSet::Ascii,
+            true,
+            false,
+        )
+    }
+
+    /// Maps a [`TermColor`] to a [`ratatui::style::Color`].
+    #[must_use]
+    pub fn to_color(&self, tc: TermColor) -> Color {
+        if self.depth == ColorDepth::Plain {
+            return Color::Reset;
+        }
+        match tc {
+            TermColor::Default => Color::Reset,
+            TermColor::Ansi16(code) => ansi16_to_ratatui(code),
+            TermColor::Ansi256(idx) => Color::Indexed(idx),
+            TermColor::Rgb(r, g, b) => Color::Rgb(r, g, b),
+        }
+    }
+
+    /// Base canvas style.
+    #[must_use]
+    pub fn canvas(&self) -> Style {
+        if self.depth == ColorDepth::Plain {
+            Style::default()
+        } else {
+            Style::default()
+                .fg(self.to_color(self.palette.ink.body))
+                .bg(self.to_color(self.palette.surfaces.canvas))
+        }
+    }
+
+    /// Pane interior surface style.
+    #[must_use]
+    pub fn surface(&self) -> Style {
+        if self.depth == ColorDepth::Plain {
+            Style::default()
+        } else {
+            Style::default()
+                .fg(self.to_color(self.palette.ink.body))
+                .bg(self.to_color(self.palette.surfaces.base))
+        }
+    }
+
+    /// Subtle footer / status strip style.
+    #[must_use]
+    pub fn subtle(&self) -> Style {
+        if self.depth == ColorDepth::Plain {
+            Style::default()
+        } else {
+            Style::default()
+                .fg(self.to_color(self.palette.ink.body))
+                .bg(self.to_color(self.palette.surfaces.subtle))
+        }
+    }
+
+    /// Popup / overlay surface style.
+    #[must_use]
+    pub fn overlay(&self) -> Style {
+        if self.depth == ColorDepth::Plain {
+            Style::default()
+        } else {
+            Style::default()
+                .fg(self.to_color(self.palette.ink.primary))
+                .bg(self.to_color(self.palette.surfaces.overlay))
+        }
+    }
+
+    /// Primary prominent text style.
+    #[must_use]
+    pub fn primary(&self) -> Style {
+        Style::default()
+            .fg(self.to_color(self.palette.ink.primary))
+            .add_modifier(Modifier::BOLD)
+    }
+
+    /// Standard body text style.
+    #[must_use]
+    pub fn body(&self) -> Style {
+        Style::default().fg(self.to_color(self.palette.ink.body))
+    }
+
+    /// Muted metadata style.
+    #[must_use]
+    pub fn muted(&self) -> Style {
+        if self.depth == ColorDepth::Plain {
+            Style::default().add_modifier(Modifier::DIM)
+        } else {
+            Style::default().fg(self.to_color(self.palette.ink.muted))
+        }
+    }
+
+    /// Selected list row style, falling back to reverse video in monochrome mode.
+    #[must_use]
+    pub fn selected(&self) -> Style {
+        if self.depth == ColorDepth::Plain {
+            Style::default()
+                .add_modifier(Modifier::REVERSED)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(self.to_color(self.palette.ink.primary))
+                .bg(self.to_color(self.palette.controls.selected))
+                .add_modifier(Modifier::BOLD)
+        }
+    }
+
+    /// Default or focused pane border style.
+    #[must_use]
+    pub fn border(&self, focused: bool) -> Style {
+        if self.depth == ColorDepth::Plain {
+            if focused {
+                Style::default().add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            }
+        } else if focused {
+            Style::default().fg(self.to_color(self.palette.borders.focus))
+        } else {
+            Style::default().fg(self.to_color(self.palette.borders.default))
+        }
+    }
+
+    /// Semantic tone foreground style.
+    #[must_use]
+    pub fn tone(&self, tone: Tone) -> Style {
+        if self.depth == ColorDepth::Plain {
+            return match tone {
+                Tone::Strong | Tone::Danger | Tone::Warning => {
+                    Style::default().add_modifier(Modifier::BOLD)
+                }
+                Tone::Muted => Style::default().add_modifier(Modifier::DIM),
+                _ => Style::default(),
+            };
+        }
+        match tone {
+            Tone::Default => Style::default().fg(self.to_color(self.palette.ink.body)),
+            Tone::Strong => Style::default()
+                .fg(self.to_color(self.palette.ink.primary))
+                .add_modifier(Modifier::BOLD),
+            Tone::Muted => Style::default().fg(self.to_color(self.palette.ink.muted)),
+            Tone::Accent => Style::default().fg(self.to_color(self.palette.tones.accent.fg)),
+            Tone::Success => Style::default().fg(self.to_color(self.palette.tones.success.fg)),
+            Tone::Warning => Style::default().fg(self.to_color(self.palette.tones.warning.fg)),
+            Tone::Danger => Style::default()
+                .fg(self.to_color(self.palette.tones.danger.fg))
+                .add_modifier(Modifier::BOLD),
+            Tone::Info => Style::default().fg(self.to_color(self.palette.tones.info.fg)),
+        }
+    }
+
+    /// Diff added line style.
+    #[must_use]
+    pub fn diff_added(&self, emphasized: bool) -> Style {
+        if self.depth == ColorDepth::Plain {
+            if emphasized {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            }
+        } else {
+            let bg = if emphasized {
+                self.palette.diff.added_emphasis
+            } else {
+                self.palette.diff.added_bg
+            };
+            Style::default()
+                .fg(self.to_color(self.palette.diff.added_fg))
+                .bg(self.to_color(bg))
+        }
+    }
+
+    /// Diff removed line style.
+    #[must_use]
+    pub fn diff_removed(&self, emphasized: bool) -> Style {
+        if self.depth == ColorDepth::Plain {
+            if emphasized {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            }
+        } else {
+            let bg = if emphasized {
+                self.palette.diff.removed_emphasis
+            } else {
+                self.palette.diff.removed_bg
+            };
+            Style::default()
+                .fg(self.to_color(self.palette.diff.removed_fg))
+                .bg(self.to_color(bg))
+        }
+    }
+
+    /// Ratatui border glyph set honoring `GlyphSet`.
+    #[must_use]
+    pub const fn border_set(&self) -> border::Set<'static> {
+        match self.glyphs {
+            GlyphSet::Unicode => border::PLAIN,
+            GlyphSet::Ascii => border::Set {
+                top_left: "+",
+                top_right: "+",
+                bottom_left: "+",
+                bottom_right: "+",
+                vertical_left: "|",
+                vertical_right: "|",
+                horizontal_top: "-",
+                horizontal_bottom: "-",
+            },
+        }
+    }
+
+    /// Row cursor glyph (`▸` or `>`).
+    #[must_use]
+    pub const fn cursor_glyph(&self) -> &'static str {
+        match self.glyphs {
+            GlyphSet::Unicode => "▸",
+            GlyphSet::Ascii => ">",
+        }
+    }
+
+    /// Selected passage bar glyph (`┃` or `#`).
+    #[must_use]
+    pub const fn passage_bar(&self) -> &'static str {
+        match self.glyphs {
+            GlyphSet::Unicode => "┃",
+            GlyphSet::Ascii => "#",
+        }
+    }
+
+    /// Ellipsis token (`…` or `...`).
+    #[must_use]
+    pub const fn ellipsis(&self) -> &'static str {
+        match self.glyphs {
+            GlyphSet::Unicode => "…",
+            GlyphSet::Ascii => "...",
+        }
+    }
+
+    /// Separator middle dot (`·` or `|`).
+    #[must_use]
+    pub const fn sep(&self) -> &'static str {
+        match self.glyphs {
+            GlyphSet::Unicode => "·",
+            GlyphSet::Ascii => "|",
+        }
+    }
+
+    /// Status glyph for a projected node state.
+    #[must_use]
+    pub fn node_glyph(&self, status: &str) -> &'static str {
+        match (self.glyphs, status) {
+            (GlyphSet::Unicode, "done" | "finished") => "✓",
+            (GlyphSet::Unicode, "running") => "●",
+            (GlyphSet::Unicode, "waiting") => "◆",
+            (GlyphSet::Unicode, "failed") => "✕",
+            (GlyphSet::Unicode, "stopped" | "parked") => "‖",
+            (GlyphSet::Unicode, _) => "·",
+            (GlyphSet::Ascii, "done" | "finished") => "+",
+            (GlyphSet::Ascii, "running") => "*",
+            (GlyphSet::Ascii, "waiting") => "?",
+            (GlyphSet::Ascii, "failed") => "x",
+            (GlyphSet::Ascii, "stopped" | "parked") => "=",
+            (GlyphSet::Ascii, _) => ".",
+        }
+    }
+}
+
+fn resolve_theme_from_look(raw: Option<&str>, fallback: Theme) -> Theme {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback;
+    };
+    match val.to_ascii_lowercase().as_str() {
+        "dark" => Theme::dark(),
+        "light" => Theme::light(),
+        "hc-dark" | "high-contrast-dark" | "high_contrast_dark" => Theme::high_contrast_dark(),
+        "hc-light" | "high-contrast-light" | "high_contrast_light" => Theme::high_contrast_light(),
+        _ => fallback,
+    }
+}
+
+fn ansi16_to_ratatui(code: Ansi16) -> Color {
+    match code {
+        Ansi16::Black => Color::Black,
+        Ansi16::Red => Color::Red,
+        Ansi16::Green => Color::Green,
+        Ansi16::Yellow => Color::Yellow,
+        Ansi16::Blue => Color::Blue,
+        Ansi16::Magenta => Color::Magenta,
+        Ansi16::Cyan => Color::Cyan,
+        Ansi16::White => Color::Gray,
+        Ansi16::BrightBlack => Color::DarkGray,
+        Ansi16::BrightRed => Color::LightRed,
+        Ansi16::BrightGreen => Color::LightGreen,
+        Ansi16::BrightYellow => Color::LightYellow,
+        Ansi16::BrightBlue => Color::LightBlue,
+        Ansi16::BrightMagenta => Color::LightMagenta,
+        Ansi16::BrightCyan => Color::LightCyan,
+        Ansi16::BrightWhite => Color::White,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_all_four_surco_themes_and_no_color_monochrome() {
+        let hc_dark = TuiTheme::from_lookup(
+            |k| (k == "YUNTA_LOOK").then(|| "high-contrast-dark".to_string()),
+            ColorWhen::Always,
+        );
+        assert!(hc_dark.surco_theme.high_contrast);
+        assert!(hc_dark.surco_theme.is_dark());
+
+        let hc_light = TuiTheme::from_lookup(
+            |k| (k == "YUNTA_LOOK").then(|| "hc-light".to_string()),
+            ColorWhen::Always,
+        );
+        assert!(hc_light.surco_theme.high_contrast);
+        assert!(!hc_light.surco_theme.is_dark());
+
+        let mono = TuiTheme::from_lookup(
+            |k| (k == "NO_COLOR").then(|| "1".to_string()),
+            ColorWhen::Auto,
+        );
+        assert_eq!(mono.depth, ColorDepth::Plain);
+        assert!(mono.selected().add_modifier.contains(Modifier::REVERSED));
+    }
+}

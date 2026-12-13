@@ -17,8 +17,8 @@ use std::io::IsTerminal;
 use clap::Parser;
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
-use surco_cli::{ColorWhen, EnvNames, Paint, Terminal, TerminalEnv};
-use surco_core::Doc;
+use surco_cli::{ColorWhen, EnvNames, Terminal, TerminalEnv};
+use surco_core::Document;
 use tokio::sync::broadcast;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::Method;
@@ -28,6 +28,7 @@ use yunta_protocol::views::WorkflowGraphView;
 pub use self::runs::open_in_system_browser;
 pub use crate::cli::{completions_script, GlobalFlags};
 use crate::cli::{Cli, ColorArg, Command, MetricsAction, ProviderAction};
+use crate::help::HelpStyle;
 
 /// Environment variable names consulted for Surco terminal policy detection.
 pub const YUNTA_ENV_NAMES: EnvNames = EnvNames::new(
@@ -76,18 +77,19 @@ impl StreamContext {
         }
     }
 
-    /// Computes `(stdout_paint, stderr_paint)` honoring `color` and environment variables.
+    /// Computes `(stdout_style, stderr_style)` honoring `color` and environment variables.
     #[must_use]
-    pub fn stream_paints(self, color: ColorWhen) -> (Paint, Paint) {
+    pub fn stream_paints(self, color: ColorWhen) -> (HelpStyle, HelpStyle) {
         let env = TerminalEnv::from_lookup(
             |k| std::env::var(k).ok(),
             &YUNTA_ENV_NAMES,
             self.stdout_tty,
             self.stderr_tty,
         );
+        let theme = env.theme();
         (
-            env.paint(self.stdout_tty, color),
-            env.paint(self.stderr_tty, color),
+            HelpStyle::new(theme, env.color_depth(self.stdout_tty, color)),
+            HelpStyle::new(theme, env.color_depth(self.stderr_tty, color)),
         )
     }
 }
@@ -189,7 +191,7 @@ impl<'a> CommandCtx<'a> {
         render_error_output(err, self.flags, self.stream)
     }
 
-    pub(crate) fn draw(&self, doc: &Doc, is_stderr: bool) -> String {
+    pub(crate) fn draw(&self, doc: &Document, is_stderr: bool) -> String {
         draw_doc(doc, self.flags, is_stderr, self.stream)
     }
 }
@@ -724,23 +726,35 @@ pub fn render_error_output(
     }
 }
 
-/// Renders a Surco [`Doc`] using real TTY detection, terminal width, and `--color`.
+/// Default terminal row count assumed when only column width is known.
+const DEFAULT_CLI_ROWS: u16 = 24;
+
+/// Renders a Surco [`Document`] using real TTY detection, terminal width, and `--color`.
 #[must_use]
-pub fn draw_doc(doc: &Doc, flags: &GlobalFlags, is_stderr: bool, stream: StreamContext) -> String {
-    let env = TerminalEnv::from_lookup(
+pub fn draw_doc(
+    doc: &Document,
+    flags: &GlobalFlags,
+    is_stderr: bool,
+    stream: StreamContext,
+) -> String {
+    let measured = stream
+        .measured_columns
+        .and_then(|c| u16::try_from(c).ok())
+        .filter(|&c| c > 0)
+        .map(|cols| (cols, DEFAULT_CLI_ROWS));
+    let env = TerminalEnv::from_lookup_with_size(
         |k| std::env::var(k).ok(),
         &YUNTA_ENV_NAMES,
         stream.stdout_tty,
         stream.stderr_tty,
+        measured,
     );
     let tty = if is_stderr {
         stream.stderr_tty
     } else {
         stream.stdout_tty
     };
-    let paint = env.paint(tty, flags.color);
-    let cells = env.cells(stream.measured_columns);
-    let rendered = Terminal::new(cells, paint).draw(doc);
+    let rendered = Terminal::from_env(&env, tty, flags.color).draw(doc);
     if rendered.is_empty() || rendered.ends_with('\n') {
         rendered
     } else {

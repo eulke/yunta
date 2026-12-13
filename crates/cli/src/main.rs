@@ -413,7 +413,8 @@ async fn run_tui_target(
         })
         .await;
         return match res {
-            Ok(Ok(_)) => ExitCode::SUCCESS,
+            Ok(Ok(yunta_tui::TuiExit::Normal)) => ExitCode::SUCCESS,
+            Ok(Ok(yunta_tui::TuiExit::Interrupted)) => ExitCode::from(130),
             Ok(Err(err)) => {
                 eprintln!("yunta tui: {err}");
                 ExitCode::from(1)
@@ -449,7 +450,8 @@ async fn run_tui_target(
         })
         .await;
         match res {
-            Ok(Ok(_)) => ExitCode::SUCCESS,
+            Ok(Ok(yunta_tui::TuiExit::Normal)) => ExitCode::SUCCESS,
+            Ok(Ok(yunta_tui::TuiExit::Interrupted)) => ExitCode::from(130),
             Ok(Err(err)) => {
                 eprintln!("yunta tui: {err}");
                 ExitCode::from(1)
