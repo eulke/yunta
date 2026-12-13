@@ -1053,7 +1053,7 @@ impl Engine {
             ));
         }
         let allow_opt_out = policy.is_none_or(|p| p.metrics_allow_project_opt_out);
-        if allow_opt_out && !self.load_config().metrics_enabled {
+        if allow_opt_out && !self.load_config_arc().metrics_enabled {
             return Err(ProtocolError::refused(
                 "feature_disabled",
                 "metrics are disabled by project configuration (`metrics.enabled: false`)",
@@ -1080,7 +1080,7 @@ impl Engine {
             ));
         }
         let allow_opt_out = policy.is_none_or(|p| p.metrics_allow_project_opt_out);
-        if allow_opt_out && !self.load_config().metrics_enabled {
+        if allow_opt_out && !self.load_config_arc().metrics_enabled {
             return Err(ProtocolError::refused(
                 "feature_disabled",
                 "metrics are disabled by project configuration (`metrics.enabled: false`)",
