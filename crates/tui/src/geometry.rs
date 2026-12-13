@@ -158,9 +158,10 @@ pub fn pad_to_width(text: &str, exact_cols: usize, ellipsis: &str) -> String {
     out
 }
 
-/// Wraps `text` into display lines no wider than `max_cols` cells, hard-wrapping
-/// unbroken tokens (such as long URLs, identifiers, or CJK strings) across lines
-/// so 100% of note and disclosure characters are preserved with zero loss.
+/// Wraps `text` into display lines no wider than `max_cols` cells, preserving
+/// consecutive printable spaces and hard-wrapping unbroken tokens (such as long
+/// URLs, identifiers, or CJK strings) across lines so 100% of note and
+/// disclosure characters are preserved with zero loss.
 #[must_use]
 pub fn hard_wrap_tokens(text: &str, max_cols: usize) -> Vec<String> {
     if max_cols == 0 {
@@ -176,25 +177,43 @@ pub fn hard_wrap_tokens(text: &str, max_cols: usize) -> Vec<String> {
         let mut current = String::new();
         let mut current_w = 0usize;
 
-        for word in split_preserving_words(&clean) {
-            let word_w = display_width(&word);
+        for chunk in split_preserving_runs(&clean) {
+            let chunk_w = display_width(&chunk);
+            let is_spaces = chunk.chars().all(|c| c == ' ');
             if current.is_empty() {
                 push_hard_wrapped_segment(
-                    &word,
+                    &chunk,
                     max_cols,
                     &mut current,
                     &mut current_w,
                     &mut lines,
                 );
-            } else if current_w + 1 + word_w <= max_cols {
-                current.push(' ');
-                current.push_str(&word);
-                current_w += 1 + word_w;
+            } else if current_w + chunk_w <= max_cols {
+                current.push_str(&chunk);
+                current_w += chunk_w;
+            } else if is_spaces {
+                // Keep exact spaces that fit on the current line and wrap any overflow cleanly.
+                let fit = max_cols.saturating_sub(current_w);
+                if fit > 0 {
+                    current.push_str(&" ".repeat(fit));
+                }
+                lines.push(std::mem::take(&mut current));
+                current_w = 0;
+                let rem = chunk_w.saturating_sub(fit);
+                if rem > 0 {
+                    push_hard_wrapped_segment(
+                        &" ".repeat(rem),
+                        max_cols,
+                        &mut current,
+                        &mut current_w,
+                        &mut lines,
+                    );
+                }
             } else {
                 lines.push(std::mem::take(&mut current));
                 current_w = 0;
                 push_hard_wrapped_segment(
-                    &word,
+                    &chunk,
                     max_cols,
                     &mut current,
                     &mut current_w,
@@ -212,22 +231,29 @@ pub fn hard_wrap_tokens(text: &str, max_cols: usize) -> Vec<String> {
     lines
 }
 
-fn split_preserving_words(clean: &str) -> Vec<String> {
-    let mut words = Vec::new();
+fn split_preserving_runs(clean: &str) -> Vec<String> {
+    let mut runs = Vec::new();
     let mut token = String::new();
+    let mut in_spaces: Option<bool> = None;
     for ch in clean.chars() {
-        if ch == ' ' {
-            if !token.is_empty() {
-                words.push(std::mem::take(&mut token));
+        let is_sp = ch == ' ';
+        match in_spaces {
+            Some(prev) if prev == is_sp => token.push(ch),
+            Some(_) => {
+                runs.push(std::mem::take(&mut token));
+                token.push(ch);
+                in_spaces = Some(is_sp);
             }
-        } else {
-            token.push(ch);
+            None => {
+                token.push(ch);
+                in_spaces = Some(is_sp);
+            }
         }
     }
     if !token.is_empty() {
-        words.push(token);
+        runs.push(token);
     }
-    words
+    runs
 }
 
 fn push_hard_wrapped_segment(

@@ -4,7 +4,7 @@
 //! Reads only `yunta-protocol` views and emits protocol-only [`Effect`] values.
 //! Never references internal engine run-state types or folds raw events.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use surco_tty::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseKind};
 use yunta_domain::document::Receipt;
@@ -14,13 +14,21 @@ use yunta_domain::initiative::InitiativeView;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{MergeQueueStatusView, RunPruneResult};
 use yunta_protocol::views::{
-    DaemonStatusView, ProviderStatusView, RunView, VoiceMessage, WorkflowGraphView,
+    DaemonStatusView, PackSummary, ProviderStatusView, RunView, VoiceMessage, WorkflowGraphView,
     WorkflowSourceView, WorkflowSummaryView,
 };
 use yunta_render::views::ordered_runs;
 
+use crate::editor::{
+    enrich_workflow_daemon_diagnostics, extract_config_span_diagnostics, EditorOutcome,
+    EditorRequest, EditorSpanDiagnostic, EditorTarget,
+};
 use crate::intent::{fuzzy_rank, Effect, News, SettingsScope, TextEditBuffer};
 use crate::plan_review_state::{PlanPlaceKind, PlanReviewState, MIN_FULL_COLS, MIN_FULL_ROWS};
+pub use crate::secondary_state::{
+    EditorRecoveryState, HealthMetricRow, HealthState, KnowledgeState, KnowledgeTab, PaletteAction,
+    PaletteItem, PaletteState,
+};
 
 /// Maximum live voice messages retained in memory per run (`200` lines).
 pub const MAX_VOICE_LINES: usize = 200;
@@ -63,7 +71,13 @@ pub enum ScreenId {
     RunMap,
     LiveSession,
     PlanReview,
+    Health,
+    Knowledge,
+    Packs,
+    Providers,
+    Daemon,
     Settings,
+    EditorDiagnostics,
 }
 
 /// Sub-tab inside the Work cockpit (`Runs`, `Queue`, `Initiatives`).
@@ -261,6 +275,7 @@ pub struct TuiApp {
     pub bootstrapped: bool,
     pub viewport: (u16, u16),
     pub terminal_focused: bool,
+    pub focus_explicitly_lost: bool,
     pub connection: ConnectionState,
 
     pub runs: Vec<RunView>,
@@ -275,6 +290,8 @@ pub struct TuiApp {
     pub workflows: Vec<WorkflowSummaryView>,
     pub workflow_graphs: BTreeMap<String, WorkflowGraphView>,
     pub run_graphs: BTreeMap<RunId, WorkflowGraphView>,
+    pub run_graph_revisions: BTreeMap<RunId, u64>,
+    pub in_flight_run_graphs: BTreeSet<RunId>,
     pub start_form: StartFormState,
 
     pub active_run: Option<RunView>,
@@ -296,10 +313,25 @@ pub struct TuiApp {
     pub plan_review: Option<PlanReviewState>,
     pub daemon_status: Option<DaemonStatusView>,
     pub providers: Vec<ProviderStatusView>,
+    pub selected_provider: usize,
+    pub packs: Vec<PackSummary>,
+    pub selected_pack: usize,
+    pub health: HealthState,
+    pub knowledge: KnowledgeState,
     pub merge_queue: Option<MergeQueueStatusView>,
     pub selected_queue_item: usize,
     pub initiatives: Vec<InitiativeView>,
     pub selected_initiative: usize,
+
+    pub palette: PaletteState,
+    pub show_help: bool,
+    pub help_scroll: usize,
+
+    pub pending_editor: Option<EditorRequest>,
+    pub pending_workflow_edit: Option<String>,
+    pub pending_config_edit: Option<SettingsScope>,
+    pub editor_recovery: Option<EditorRecoveryState>,
+    pub previous_screen_before_editor: ScreenId,
 
     pub settings_scope: SettingsScope,
     pub person_config: ScopeConfigState,
@@ -342,7 +374,8 @@ impl TuiApp {
             initial_view: initial,
             bootstrapped: false,
             viewport: (DEFAULT_VIEWPORT_COLS, DEFAULT_VIEWPORT_ROWS),
-            terminal_focused: true,
+            terminal_focused: false,
+            focus_explicitly_lost: false,
             connection: ConnectionState::default(),
             runs: Vec::new(),
             show_all_runs: false,
@@ -355,6 +388,8 @@ impl TuiApp {
             workflows: Vec::new(),
             workflow_graphs: BTreeMap::new(),
             run_graphs: BTreeMap::new(),
+            run_graph_revisions: BTreeMap::new(),
+            in_flight_run_graphs: BTreeSet::new(),
             start_form: StartFormState::default(),
             active_run: None,
             active_receipt: None,
@@ -373,10 +408,23 @@ impl TuiApp {
             plan_review: None,
             daemon_status: None,
             providers: Vec::new(),
+            selected_provider: 0,
+            packs: Vec::new(),
+            selected_pack: 0,
+            health: HealthState::default(),
+            knowledge: KnowledgeState::default(),
             merge_queue: None,
             selected_queue_item: 0,
             initiatives: Vec::new(),
             selected_initiative: 0,
+            palette: PaletteState::default(),
+            show_help: false,
+            help_scroll: 0,
+            pending_editor: None,
+            pending_workflow_edit: None,
+            pending_config_edit: None,
+            editor_recovery: None,
+            previous_screen_before_editor: ScreenId::Runs,
             settings_scope: SettingsScope::Project,
             person_config: ScopeConfigState::default(),
             project_config: ScopeConfigState::default(),
@@ -483,6 +531,7 @@ impl TuiApp {
     /// Updates terminal focus state (used to guard `PlanReview` confirmation commits).
     pub fn on_focus(&mut self, focused: bool) {
         self.terminal_focused = focused;
+        self.focus_explicitly_lost = !focused;
     }
 
     /// Prepares app state for POSIX shell suspension (`Ctrl+Z`): clears pending
@@ -500,6 +549,11 @@ impl TuiApp {
 
     /// Handles bracketed paste events strictly inside active text modes.
     pub fn handle_paste(&mut self, raw: &str) -> UpdateOutcome {
+        if self.palette.open {
+            self.palette.query.insert_paste(raw);
+            self.palette.selected = 0;
+            return UpdateOutcome::handled(Vec::new());
+        }
         if self.screen == ScreenId::PlanReview {
             if let Some(pr) = &mut self.plan_review {
                 if let Some(draft) = &mut pr.note_draft {
@@ -540,6 +594,10 @@ impl TuiApp {
         }
         if self.steering {
             self.steer_input.insert_paste(raw);
+            return UpdateOutcome::handled(Vec::new());
+        }
+        if self.knowledge.searching {
+            self.knowledge.query.insert_paste(raw);
             return UpdateOutcome::handled(Vec::new());
         }
         if self.editing_settings {
@@ -583,6 +641,12 @@ impl TuiApp {
             };
         }
 
+        // Terminals that never send unsolicited initial CSI I still prove focus on
+        // the first deliberate non-Enter keystroke unless FocusLost was observed.
+        if !self.focus_explicitly_lost && !self.terminal_focused && key.code != KeyCode::Enter {
+            self.terminal_focused = true;
+        }
+
         // Lifecycle 2-step confirmation modal intercepts all keys first.
         if let Some(pending) = self.lifecycle_confirm.clone() {
             return match key.code {
@@ -603,10 +667,10 @@ impl TuiApp {
                         );
                         return UpdateOutcome::handled(Vec::new());
                     }
-                    if !self.connection.connected {
+                    if !self.connection.connected || self.connection.resyncing {
                         self.lifecycle_confirm = None;
                         self.notice = Some(
-                            "Daemon offline; confirmation disarmed until connection recovers."
+                            "Daemon offline or resyncing; confirmation disarmed until live state recovers."
                                 .to_string(),
                         );
                         return UpdateOutcome::handled(Vec::new());
@@ -625,12 +689,47 @@ impl TuiApp {
             };
         }
 
+        // Command palette (`:` / `Ctrl+K`) and `?` contextual keymap overlays intercept first.
+        if self.palette.open {
+            return self.handle_palette_key(key);
+        }
+        if self.show_help {
+            return self.handle_help_key(key);
+        }
+
+        // Open palette or contextual help from any non-typing mode (never while typing text or confirming).
+        if !self.is_typing_mode() && self.lifecycle_confirm.is_none() {
+            if key.code == KeyCode::Char('k') && key.modifiers.contains(KeyModifiers::CONTROL)
+                || (key.code == KeyCode::Char(':') && !self.space_chord)
+            {
+                self.space_chord = false;
+                self.pending_g_prefix = false;
+                self.palette.open = true;
+                self.palette.query.clear();
+                self.palette.selected = 0;
+                return UpdateOutcome::handled(Vec::new());
+            }
+            if key.code == KeyCode::Char('?') && !self.space_chord {
+                self.space_chord = false;
+                self.pending_g_prefix = false;
+                self.show_help = true;
+                self.help_scroll = 0;
+                return UpdateOutcome::handled(Vec::new());
+            }
+        }
+
         let outcome = match self.screen {
             ScreenId::PlanReview => self.handle_plan_review_key(key, is_repeat),
             ScreenId::StartForm => self.handle_start_form_key(key),
             ScreenId::RunMap => self.handle_run_map_key(key),
             ScreenId::LiveSession => self.handle_live_session_key(key),
+            ScreenId::Health => self.handle_health_key(key),
+            ScreenId::Knowledge => self.handle_knowledge_key(key),
+            ScreenId::Packs => self.handle_packs_key(key),
+            ScreenId::Providers => self.handle_providers_key(key),
+            ScreenId::Daemon => self.handle_daemon_key(key),
             ScreenId::Settings => self.handle_settings_key(key),
+            ScreenId::EditorDiagnostics => self.handle_editor_diagnostics_key(key, is_repeat),
             ScreenId::Today => self.handle_today_key(key),
             ScreenId::Runs => self.handle_runs_key(key),
         };
@@ -640,7 +739,36 @@ impl TuiApp {
         outcome
     }
 
+    /// Returns `true` when any text input buffer or modal confirmation owns printable keys.
+    #[must_use]
+    pub fn is_typing_mode(&self) -> bool {
+        self.filter_active
+            || self.steering
+            || self.editing_settings
+            || self.knowledge.searching
+            || (self.screen == ScreenId::StartForm && self.start_form.typing)
+            || (self.screen == ScreenId::EditorDiagnostics
+                && self
+                    .editor_recovery
+                    .as_ref()
+                    .is_some_and(|r| r.confirm_discard))
+            || self.plan_review.as_ref().is_some_and(|pr| {
+                self.screen == ScreenId::PlanReview
+                    && (pr.note_draft.is_some()
+                        || pr.typing_question.is_some()
+                        || pr.confirm.is_some())
+            })
+    }
+
     fn cancel_inner_overlay(&mut self) -> bool {
+        if self.palette.open {
+            self.palette.open = false;
+            return true;
+        }
+        if self.show_help {
+            self.show_help = false;
+            return true;
+        }
         if self.lifecycle_confirm.take().is_some() {
             return true;
         }
@@ -650,6 +778,10 @@ impl TuiApp {
         }
         if self.filter_active {
             self.filter_active = false;
+            return true;
+        }
+        if self.knowledge.searching {
+            self.knowledge.searching = false;
             return true;
         }
         if self.steering {
@@ -690,26 +822,9 @@ impl TuiApp {
                 exit: Some(TuiExit::Normal),
                 suspend: false,
             },
-            KeyCode::Char('1') | KeyCode::Esc => {
-                self.screen = ScreenId::Runs;
-                self.work_tab = WorkTab::Runs;
-                UpdateOutcome::handled(Vec::new())
-            }
-            KeyCode::Char('2') => {
-                self.screen = ScreenId::Runs;
-                self.work_tab = WorkTab::Queue;
-                UpdateOutcome::handled(vec![Effect::GetMergeQueueStatus])
-            }
-            KeyCode::Char('3') => {
-                self.screen = ScreenId::Runs;
-                self.work_tab = WorkTab::Initiatives;
-                UpdateOutcome::handled(vec![Effect::ListInitiatives])
-            }
-            KeyCode::Char('S') => {
-                self.navigate_to_settings();
-                UpdateOutcome::handled(vec![
-                    self.fetch_effect_for_settings_scope(self.settings_scope)
-                ])
+            KeyCode::Char('1') | KeyCode::Esc => self.jump_cockpit_screen('1'),
+            KeyCode::Char(c @ ('2' | '3' | '4' | '5' | '6' | '7' | '8' | 'S')) => {
+                self.jump_cockpit_screen(c)
             }
             KeyCode::Char('d') | KeyCode::Enter => {
                 if let Some(run) = self
@@ -841,7 +956,7 @@ impl TuiApp {
                 exit: Some(TuiExit::Normal),
                 suspend: false,
             },
-            KeyCode::Char(' ') => {
+            KeyCode::Char(' ') | KeyCode::Char('.') => {
                 self.space_chord = true;
                 UpdateOutcome::handled(Vec::new())
             }
@@ -849,23 +964,16 @@ impl TuiApp {
                 self.screen = ScreenId::Today;
                 UpdateOutcome::handled(Vec::new())
             }
-            KeyCode::Char('1') => {
-                self.work_tab = WorkTab::Runs;
-                UpdateOutcome::handled(Vec::new())
+            KeyCode::Char(c @ ('1'..='8' | 'S')) => self.jump_cockpit_screen(c),
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let half = isize::try_from((self.viewport.1 / 2).max(4)).unwrap_or(4);
+                self.move_work_cursor(half);
+                UpdateOutcome::handled(self.preview_fetch_effects_for_selected())
             }
-            KeyCode::Char('2') => {
-                self.work_tab = WorkTab::Queue;
-                UpdateOutcome::handled(vec![Effect::GetMergeQueueStatus])
-            }
-            KeyCode::Char('3') => {
-                self.work_tab = WorkTab::Initiatives;
-                UpdateOutcome::handled(vec![Effect::ListInitiatives])
-            }
-            KeyCode::Char('S') => {
-                self.navigate_to_settings();
-                UpdateOutcome::handled(vec![
-                    self.fetch_effect_for_settings_scope(self.settings_scope)
-                ])
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let half = isize::try_from((self.viewport.1 / 2).max(4)).unwrap_or(4);
+                self.move_work_cursor(-half);
+                UpdateOutcome::handled(self.preview_fetch_effects_for_selected())
             }
             KeyCode::Char('/') if self.work_tab == WorkTab::Runs => {
                 self.prior_filter_text = self.run_filter.as_str().to_string();
@@ -1110,6 +1218,8 @@ impl TuiApp {
 
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
+                self.pending_workflow_edit = None;
+                self.pending_config_edit = None;
                 self.screen = ScreenId::Runs;
                 UpdateOutcome::handled(Vec::new())
             }
@@ -1147,6 +1257,7 @@ impl TuiApp {
                 self.start_form.cycle_gate(gate_idx, true);
                 UpdateOutcome::handled(Vec::new())
             }
+            KeyCode::Char('e') => self.request_edit_active_workflow(),
             KeyCode::Char('j') | KeyCode::Down | KeyCode::Right | KeyCode::Char(' ') => {
                 match self.start_form.active_field() {
                     StartField::Workflow => self.step_start_workflow(1),
@@ -1266,6 +1377,47 @@ impl TuiApp {
                 self.selected_node = self.selected_node.saturating_sub(1);
                 UpdateOutcome::handled(Vec::new())
             }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if !run.route.nodes.is_empty() {
+                    let half = usize::from((self.viewport.1 / 2).max(4));
+                    self.selected_node = self
+                        .selected_node
+                        .saturating_add(half)
+                        .min(run.route.nodes.len().saturating_sub(1));
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let half = usize::from((self.viewport.1 / 2).max(4));
+                self.selected_node = self.selected_node.saturating_sub(half);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('e') => self.request_edit_workflow_by_name(&run.workflow),
+            KeyCode::Char('D') => {
+                if matches!(run.status, RunStatus::Running | RunStatus::Waiting) {
+                    self.notice = Some("Stop run before deleting.".to_string());
+                    return UpdateOutcome::handled(Vec::new());
+                }
+                let force = run.status == RunStatus::Stopped;
+                let warn = if force {
+                    " Stopped run requires force deletion."
+                } else {
+                    ""
+                };
+                self.lifecycle_confirm = Some(LifecycleConfirm {
+                    title: format!("Delete run {}", run.id.short_id()),
+                    consequence: format!(
+                        "Permanently deletes {} ({}).{warn} Enter confirms, Esc cancels.",
+                        run.id.as_str(),
+                        run.workflow
+                    ),
+                    effect: Effect::DeleteRun {
+                        run_id: run.id,
+                        force,
+                    },
+                });
+                UpdateOutcome::handled(Vec::new())
+            }
             KeyCode::Char('d') => self.open_decision_for_run(&run),
             KeyCode::Char('v') => {
                 self.screen = ScreenId::LiveSession;
@@ -1346,15 +1498,15 @@ impl TuiApp {
                 }
                 UpdateOutcome::handled(Vec::new())
             }
-            KeyCode::Char('r') => UpdateOutcome::handled(vec![
-                Effect::GetRun {
+            KeyCode::Char('r') => {
+                let mut effects = vec![Effect::GetRun {
                     run_id: run.id.clone(),
-                },
-                Effect::GetWorkflowGraph {
-                    workflow: run.workflow.clone(),
-                    run_id: Some(run.id),
-                },
-            ]),
+                }];
+                if let Some(eff) = self.request_run_graph_if_idle(&run.workflow, &run.id) {
+                    effects.push(eff);
+                }
+                UpdateOutcome::handled(effects)
+            }
             _ => UpdateOutcome::ignored(),
         }
     }
@@ -1441,7 +1593,7 @@ impl TuiApp {
 
     fn handle_plan_review_key(&mut self, key: KeyEvent, is_repeat: bool) -> UpdateOutcome {
         let terminal_focused = self.terminal_focused;
-        let connected = self.connection.connected;
+        let connected = self.connection.connected && !self.connection.resyncing;
 
         let Some(pr) = &mut self.plan_review else {
             self.screen = ScreenId::RunMap;
@@ -1776,6 +1928,8 @@ impl TuiApp {
 
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
+                self.pending_workflow_edit = None;
+                self.pending_config_edit = None;
                 self.screen = ScreenId::Runs;
                 UpdateOutcome::handled(Vec::new())
             }
@@ -1789,6 +1943,7 @@ impl TuiApp {
                 };
                 UpdateOutcome::handled(effects)
             }
+            KeyCode::Char('e') => self.request_edit_settings(),
             KeyCode::Char('i') => {
                 let scope = self.settings_scope;
                 if scope == SettingsScope::Organization {
@@ -1840,7 +1995,6 @@ impl TuiApp {
         match news {
             News::RunsLoaded(runs) => {
                 self.connection.connected = true;
-                self.connection.resyncing = false;
                 self.last_error = None;
                 let mut existing_by_id: BTreeMap<RunId, RunView> =
                     self.runs.drain(..).map(|r| (r.id.clone(), r)).collect();
@@ -1869,11 +2023,78 @@ impl TuiApp {
                 }
             }
             News::WorkflowLoaded(wf) => {
-                self.start_form.workflow_detail = Some(wf);
+                if let Some(recovery) = &mut self.editor_recovery {
+                    if matches!(&recovery.target, EditorTarget::Workflow { name, .. } if name == &wf.name)
+                        && recovery.conflict_notice.is_some()
+                    {
+                        recovery.expected_revision = Some(wf.revision.clone());
+                        recovery.conflict_notice = None;
+                        recovery.editor_error = None;
+                        recovery.ready_to_save = true;
+                        self.notice = Some(format!(
+                            "Refreshed revision for {}.yaml (unsaved edits preserved; press w to save or e to review).",
+                            wf.name
+                        ));
+                    }
+                }
+                let edit_requested = self
+                    .pending_workflow_edit
+                    .as_deref()
+                    .is_some_and(|n| n == wf.name);
+                if edit_requested {
+                    self.pending_workflow_edit = None;
+                    self.previous_screen_before_editor = self.screen;
+                    self.pending_editor = Some(EditorRequest {
+                        target: EditorTarget::Workflow {
+                            name: wf.name.clone(),
+                            place: wf.place.clone(),
+                        },
+                        label: format!("{}.yaml", wf.name),
+                        initial_source: wf.source.clone(),
+                        expected_revision: Some(wf.revision.clone()),
+                        jump_line: None,
+                        save_unchanged: false,
+                    });
+                }
+                let matches_selected = self
+                    .workflows
+                    .get(self.start_form.selected_workflow)
+                    .is_none_or(|w| w.name == wf.name);
+                if matches_selected {
+                    self.start_form.workflow_detail = Some(wf);
+                }
             }
-            News::WorkflowGraphLoaded { run_id, graph } => {
+            News::WorkflowGraphLoaded {
+                run_id,
+                graph,
+                revision,
+            } => {
                 if let Some(rid) = run_id {
-                    self.run_graphs.insert(rid, graph);
+                    self.in_flight_run_graphs.remove(&rid);
+                    let live_rev = self.run_revision_for(&rid);
+                    if let (Some(snap_rev), Some(live)) = (revision, live_rev) {
+                        // Display the newest received snapshot instead of blanking out while
+                        // fast updates arrive, and keep at most one follow-up refresh in flight.
+                        let wf_name = graph.workflow.clone();
+                        if self
+                            .run_graph_revisions
+                            .get(&rid)
+                            .is_none_or(|&prev| snap_rev >= prev)
+                        {
+                            self.run_graph_revisions.insert(rid.clone(), snap_rev);
+                            self.run_graphs.insert(rid.clone(), graph);
+                        }
+                        if snap_rev < live {
+                            if let Some(eff) = self.request_run_graph_if_idle(&wf_name, &rid) {
+                                effects.push(eff);
+                            }
+                        }
+                    } else {
+                        if let Some(rev) = revision.or(live_rev) {
+                            self.run_graph_revisions.insert(rid.clone(), rev);
+                        }
+                        self.run_graphs.insert(rid, graph);
+                    }
                 } else {
                     self.workflow_graphs.insert(graph.workflow.clone(), graph);
                 }
@@ -1888,13 +2109,13 @@ impl TuiApp {
                 self.voice_scroll = 0;
                 self.voice_tailing = true;
                 self.voice_unread_below = 0;
-                effects.push(Effect::GetWorkflowGraph {
-                    workflow: run.workflow.clone(),
-                    run_id: Some(run.id),
-                });
+                if let Some(eff) = self.request_run_graph_if_idle(&run.workflow, &run.id) {
+                    effects.push(eff);
+                }
             }
             News::RunLoaded(run) => {
                 let run_id = run.id.clone();
+                let rev = run.revision;
                 self.upsert_run(run.clone());
                 if self.pending_open_run.as_ref() == Some(&run_id) {
                     self.pending_open_run = None;
@@ -1902,15 +2123,15 @@ impl TuiApp {
                     self.screen = ScreenId::RunMap;
                     self.selected_node = 0;
                     self.voice.clear();
-                    effects.push(Effect::GetWorkflowGraph {
-                        workflow: run.workflow.clone(),
-                        run_id: Some(run_id.clone()),
-                    });
+                    if let Some(eff) = self.request_run_graph_if_idle(&run.workflow, &run_id) {
+                        effects.push(eff);
+                    }
                 } else if self.active_run.as_ref().is_some_and(|r| r.id == run_id) {
                     self.active_run = Some(run.clone());
                     self.clamp_selected_node();
                 }
 
+                let mut decision_requested = false;
                 if self.pending_open_decision_run.as_ref() == Some(&run_id) {
                     self.pending_open_decision_run = None;
                     if let Some(dec) = run.decisions.iter().find(|d| d.open) {
@@ -1919,8 +2140,31 @@ impl TuiApp {
                             run_id: run_id.clone(),
                             decision_id: dec.id.clone(),
                         });
+                        decision_requested = true;
                     } else {
                         self.notice = Some("No open decision on this run.".to_string());
+                    }
+                }
+                if !decision_requested {
+                    if let Some(pr) = &mut self.plan_review {
+                        if pr.decision.run == run_id {
+                            let same_open = run
+                                .decisions
+                                .iter()
+                                .any(|d| d.id == pr.decision.id && d.open);
+                            if !same_open || rev > pr.review_rev {
+                                if pr.confirm.is_some() {
+                                    pr.disarm_confirm(Some(
+                                        "Review changed since confirmation was armed; review again before confirming."
+                                            .to_string(),
+                                    ));
+                                }
+                                effects.push(Effect::GetDecision {
+                                    run_id: run_id.clone(),
+                                    decision_id: pr.decision.id.clone(),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -1928,13 +2172,21 @@ impl TuiApp {
                 let run_id = run.id.clone();
                 let rev = run.revision;
                 if self.upsert_run(run.clone()) {
-                    if self.active_run.as_ref().is_some_and(|r| r.id == run_id) {
+                    let is_active = self.active_run.as_ref().is_some_and(|r| r.id == run_id);
+                    if is_active {
                         self.active_run = Some(run.clone());
                         self.clamp_selected_node();
-                        effects.push(Effect::GetWorkflowGraph {
-                            workflow: run.workflow.clone(),
-                            run_id: Some(run_id.clone()),
-                        });
+                    }
+                    let is_selected = self.work_tab == WorkTab::Runs
+                        && self.selected_run_id.as_ref() == Some(&run_id);
+                    // Keep the previous graph rendered while refreshing, and cap to one
+                    // in-flight graph fetch per run so fast updates never pile up requests.
+                    if (is_active || is_selected)
+                        && self.run_graph_revisions.get(&run_id) != Some(&rev)
+                    {
+                        if let Some(eff) = self.request_run_graph_if_idle(&run.workflow, &run_id) {
+                            effects.push(eff);
+                        }
                     }
                     // Immediately disarm any armed CONFIRM whenever the run's review revision advances
                     // or the open decision changes, while keeping passage-keyed note drafts intact.
@@ -1963,6 +2215,8 @@ impl TuiApp {
             News::RunDeleted(run_id) => {
                 self.runs.retain(|r| r.id != run_id);
                 self.run_graphs.remove(&run_id);
+                self.run_graph_revisions.remove(&run_id);
+                self.in_flight_run_graphs.remove(&run_id);
                 if self.active_run.as_ref().is_some_and(|r| r.id == run_id) {
                     self.active_run = None;
                     if matches!(
@@ -2005,8 +2259,15 @@ impl TuiApp {
             News::RunEventsLoaded { run_id, events } => {
                 self.active_events = Some((run_id, events));
             }
-            News::DecisionLoaded(dec) => {
-                let run_rev = self.run_revision_for(&dec.run);
+            News::DecisionLoaded {
+                decision: dec,
+                revision,
+            } => {
+                let live_run_rev = self.run_revision_for(&dec.run);
+                // Bind to the response's own snapshot revision when provided; NEVER over-stamp
+                // an older decision payload with a newer run cache revision.
+                let stamped_rev = revision.or(live_run_rev).unwrap_or(1);
+                let stale_against_live = live_run_rev.is_some_and(|live| live > stamped_rev);
                 let explicitly_requested = self.pending_open_decision.as_ref() == Some(&dec.id);
                 if explicitly_requested {
                     self.pending_open_decision = None;
@@ -2021,8 +2282,25 @@ impl TuiApp {
                         return effects;
                     }
                     if existing.decision.id == dec.id {
-                        let rev = run_rev.unwrap_or(existing.review_rev);
-                        existing.refresh_preserving_draft(dec, rev);
+                        if stamped_rev < existing.review_rev {
+                            // Out-of-order older reply: ignore and refresh if needed.
+                            effects.push(Effect::GetDecision {
+                                run_id: dec.run,
+                                decision_id: dec.id,
+                            });
+                            return effects;
+                        }
+                        existing.refresh_preserving_draft(dec.clone(), stamped_rev);
+                        if stale_against_live {
+                            existing.disarm_confirm(Some(
+                                "Review snapshot lags live run; refreshing latest decision."
+                                    .to_string(),
+                            ));
+                            effects.push(Effect::GetDecision {
+                                run_id: dec.run,
+                                decision_id: dec.id,
+                            });
+                        }
                         if explicitly_requested {
                             self.screen = ScreenId::PlanReview;
                         }
@@ -2037,22 +2315,44 @@ impl TuiApp {
                         self.active_run = Some(found);
                     }
                 }
-                let rev = run_rev.unwrap_or(1);
-                self.plan_review = Some(PlanReviewState::new(dec, rev, self.viewport));
+                let run_id = dec.run.clone();
+                let dec_id = dec.id.clone();
+                self.plan_review = Some(PlanReviewState::new(dec, stamped_rev, self.viewport));
                 self.screen = ScreenId::PlanReview;
+                if stale_against_live {
+                    effects.push(Effect::GetDecision {
+                        run_id,
+                        decision_id: dec_id,
+                    });
+                }
             }
-            News::NoteSaved(dec) => {
-                let run_rev = self.run_revision_for(&dec.run);
+            News::NoteSaved {
+                decision: dec,
+                revision,
+                submission_id,
+            } => {
+                let run_id = dec.run.clone();
+                let live_run_rev = self.run_revision_for(&run_id);
+                effects.push(Effect::GetRun {
+                    run_id: run_id.clone(),
+                });
                 if let Some(pr) = &mut self.plan_review {
                     if pr.decision.id == dec.id {
-                        let rev = run_rev.unwrap_or(pr.review_rev);
-                        pr.apply_note_saved(dec, rev);
+                        let stamped_rev = revision.unwrap_or(pr.review_rev);
+                        pr.apply_note_saved(dec.clone(), stamped_rev, submission_id);
                         self.notice = Some("Note saved.".to_string());
+                        if live_run_rev.is_some_and(|live| live > stamped_rev) {
+                            effects.push(Effect::GetDecision {
+                                run_id,
+                                decision_id: dec.id,
+                            });
+                        }
                         return effects;
                     }
                 }
-                let rev = run_rev.unwrap_or(1);
-                self.plan_review = Some(PlanReviewState::new(dec, rev, self.viewport));
+                // Late NoteSaved for a decision that is no longer active must NEVER replace
+                // the currently open PlanReview or its draft composer.
+                self.notice = Some("Note saved.".to_string());
             }
             News::DecisionResolved(run) => {
                 self.last_error = None;
@@ -2151,11 +2451,45 @@ impl TuiApp {
                 revision,
             } => {
                 let target_scope = scope.unwrap_or(self.settings_scope);
-                let cfg = self.config_state_mut(target_scope);
-                cfg.loaded = true;
-                cfg.revision = revision;
-                if !cfg.dirty {
-                    cfg.source = source;
+                {
+                    let cfg = self.config_state_mut(target_scope);
+                    cfg.loaded = true;
+                    cfg.revision = revision.clone();
+                    if !cfg.dirty {
+                        cfg.source = source.clone();
+                    }
+                }
+                if let Some(recovery) = &mut self.editor_recovery {
+                    if matches!(recovery.target, EditorTarget::Config { scope: s } if s == target_scope)
+                        && recovery.conflict_notice.is_some()
+                    {
+                        recovery.expected_revision = revision.clone();
+                        recovery.conflict_notice = None;
+                        recovery.editor_error = None;
+                        recovery.ready_to_save = true;
+                        self.notice = Some(format!(
+                            "Refreshed revision for {} config (unsaved edits preserved; press w to save or e to review).",
+                            target_scope.as_str()
+                        ));
+                    }
+                }
+                if self.pending_config_edit == Some(target_scope) {
+                    self.pending_config_edit = None;
+                    self.previous_screen_before_editor = ScreenId::Settings;
+                    self.pending_editor = Some(EditorRequest {
+                        target: EditorTarget::Config {
+                            scope: target_scope,
+                        },
+                        label: format!("{}.config.yaml", target_scope.as_str()),
+                        initial_source: if source.is_empty() {
+                            "version: 1\n".to_string()
+                        } else {
+                            source
+                        },
+                        expected_revision: revision,
+                        jump_line: None,
+                        save_unchanged: false,
+                    });
                 }
             }
             News::PolicyStatusLoaded(policy_status) => {
@@ -2170,10 +2504,234 @@ impl TuiApp {
                 self.last_error = None;
                 let cfg = self.config_state_mut(scope);
                 cfg.dirty = false;
+                if self.screen == ScreenId::EditorDiagnostics {
+                    self.editor_recovery = None;
+                    self.screen = self.previous_screen_before_editor;
+                }
                 self.notice = Some(format!("Saved {} configuration.", scope.as_str()));
                 effects.push(Effect::GetConfig {
                     scope: Some(scope.as_str().to_string()),
                 });
+            }
+            News::ConfigChecked {
+                scope,
+                source,
+                expected_revision,
+                report,
+            } => {
+                if report.ok {
+                    effects.push(Effect::SaveConfig {
+                        scope,
+                        source,
+                        expected_revision,
+                    });
+                } else {
+                    let mut diags = extract_config_span_diagnostics(&source, scope);
+                    if diags.is_empty() {
+                        diags = report
+                            .diagnostics
+                            .into_iter()
+                            .map(|d| EditorSpanDiagnostic {
+                                rule: d.rule,
+                                message: d.message,
+                                fix: d.fix,
+                                line: 1,
+                                column: 1,
+                                length: 1,
+                            })
+                            .collect();
+                    }
+                    self.editor_recovery = Some(EditorRecoveryState {
+                        target: EditorTarget::Config { scope },
+                        label: format!("{}.config.yaml", scope.as_str()),
+                        source,
+                        expected_revision,
+                        diagnostics: diags,
+                        editor_error: None,
+                        conflict_notice: None,
+                        ready_to_save: false,
+                        confirm_discard: false,
+                        scroll: 0,
+                    });
+                    self.screen = ScreenId::EditorDiagnostics;
+                }
+            }
+            News::ConfigSaveConflict { scope, message } => {
+                self.last_error = Some(ProtocolError::new(
+                    yunta_protocol::error::ErrorCode::Conflict,
+                    Some("revision_conflict"),
+                    message.clone(),
+                ));
+                if let Some(existing) = self.editor_recovery.clone() {
+                    self.editor_recovery = Some(EditorRecoveryState {
+                        target: EditorTarget::Config { scope },
+                        label: format!("{}.config.yaml", scope.as_str()),
+                        source: existing.source,
+                        expected_revision: existing.expected_revision,
+                        diagnostics: Vec::new(),
+                        editor_error: None,
+                        conflict_notice: Some(format!(
+                            "Save conflict (409) on {} config: {message}",
+                            scope.as_str()
+                        )),
+                        ready_to_save: false,
+                        confirm_discard: false,
+                        scroll: 0,
+                    });
+                    self.screen = ScreenId::EditorDiagnostics;
+                }
+            }
+            News::WorkflowChecked {
+                name,
+                place,
+                source,
+                expected_revision,
+                report,
+            } => {
+                if report.ok {
+                    effects.push(Effect::SaveWorkflow {
+                        name,
+                        place,
+                        source,
+                        expected_revision,
+                    });
+                } else {
+                    let diags = enrich_workflow_daemon_diagnostics(&source, &report.diagnostics);
+                    self.editor_recovery = Some(EditorRecoveryState {
+                        target: EditorTarget::Workflow {
+                            name: name.clone(),
+                            place,
+                        },
+                        label: format!("{name}.yaml"),
+                        source,
+                        expected_revision,
+                        diagnostics: diags,
+                        editor_error: None,
+                        conflict_notice: None,
+                        ready_to_save: false,
+                        confirm_discard: false,
+                        scroll: 0,
+                    });
+                    self.screen = ScreenId::EditorDiagnostics;
+                }
+            }
+            News::WorkflowSaved(saved) => {
+                self.last_error = None;
+                self.editor_recovery = None;
+                if self.screen == ScreenId::EditorDiagnostics {
+                    self.screen = self.previous_screen_before_editor;
+                }
+                self.notice = Some(format!(
+                    "Saved {}.yaml (rev {}).",
+                    saved.name,
+                    saved.revision.get(..8).unwrap_or(&saved.revision)
+                ));
+                effects.push(Effect::GetWorkflow {
+                    name: saved.name.clone(),
+                });
+                effects.push(Effect::GetWorkflowGraph {
+                    workflow: saved.name,
+                    run_id: None,
+                });
+            }
+            News::WorkflowSaveConflict { name, message } => {
+                self.last_error = Some(ProtocolError::new(
+                    yunta_protocol::error::ErrorCode::Conflict,
+                    Some("revision_conflict"),
+                    message.clone(),
+                ));
+                let (place, source, expected_revision) = self
+                    .editor_recovery
+                    .as_ref()
+                    .map(|r| {
+                        let p = match &r.target {
+                            EditorTarget::Workflow { place, .. } => place.clone(),
+                            EditorTarget::Config { .. } => {
+                                yunta_protocol::views::WorkflowPlace::Project
+                            }
+                        };
+                        (p, r.source.clone(), r.expected_revision.clone())
+                    })
+                    .unwrap_or_else(|| {
+                        let wf = self.start_form.workflow_detail.as_ref();
+                        (
+                            wf.map_or(yunta_protocol::views::WorkflowPlace::Project, |w| {
+                                w.place.clone()
+                            }),
+                            wf.map(|w| w.source.clone()).unwrap_or_default(),
+                            wf.map(|w| w.revision.clone()),
+                        )
+                    });
+                self.editor_recovery = Some(EditorRecoveryState {
+                    target: EditorTarget::Workflow {
+                        name: name.clone(),
+                        place,
+                    },
+                    label: format!("{name}.yaml"),
+                    source,
+                    expected_revision,
+                    diagnostics: Vec::new(),
+                    editor_error: None,
+                    conflict_notice: Some(format!("Save conflict (409) on {name}.yaml: {message}")),
+                    ready_to_save: false,
+                    confirm_discard: false,
+                    scroll: 0,
+                });
+                self.screen = ScreenId::EditorDiagnostics;
+            }
+            News::MetricsSummaryLoaded(summary) => {
+                self.health.policy_disabled = None;
+                self.health.summary = Some(*summary);
+            }
+            News::MetricsPolicyDisabled(reason) => {
+                self.health.summary = None;
+                self.health.policy_disabled = Some(reason);
+            }
+            News::MetricsFlakyLoaded(tests) => {
+                self.health.flaky = tests;
+            }
+            News::KnowledgeSourcesLoaded(sources) => {
+                self.knowledge.sources = sources;
+                if !self.knowledge.sources.is_empty() {
+                    self.knowledge.selected_source = self
+                        .knowledge
+                        .selected_source
+                        .min(self.knowledge.sources.len() - 1);
+                } else {
+                    self.knowledge.selected_source = 0;
+                }
+            }
+            News::KnowledgeSearchLoaded { hits, .. } => {
+                self.knowledge.hits = hits;
+                self.knowledge.selected_hit = 0;
+            }
+            News::KnowledgeSynced(count) => {
+                let noun = if count == 1 { "pin" } else { "pins" };
+                self.notice = Some(format!("Synced {count} knowledge {noun}."));
+                effects.push(Effect::ListKnowledgeSources);
+            }
+            News::LearningProposalsLoaded(proposals) => {
+                self.knowledge.proposals = proposals;
+                if !self.knowledge.proposals.is_empty() {
+                    self.knowledge.selected_proposal = self
+                        .knowledge
+                        .selected_proposal
+                        .min(self.knowledge.proposals.len() - 1);
+                } else {
+                    self.knowledge.selected_proposal = 0;
+                }
+            }
+            News::LearningProposalDismissed(id) => {
+                self.notice = Some(format!("Dismissed proposal {id}."));
+                effects.push(Effect::ListLearningProposals);
+            }
+            News::PacksLoaded(packs) => {
+                self.packs = packs;
+                if !self.packs.is_empty() {
+                    self.selected_pack = self.selected_pack.min(self.packs.len() - 1);
+                } else {
+                    self.selected_pack = 0;
+                }
             }
             News::ConnectionChanged {
                 connected,
@@ -2183,12 +2741,16 @@ impl TuiApp {
                 self.connection.connected = connected;
                 self.connection.resyncing = resyncing;
                 self.connection.detail = detail;
-                if !connected {
+                if !connected || resyncing {
                     self.lifecycle_confirm = None;
+                    self.in_flight_run_graphs.clear();
                     if let Some(pr) = &mut self.plan_review {
-                        pr.disarm_confirm(Some(
-                            "Daemon disconnected; confirmation disarmed.".to_string(),
-                        ));
+                        let reason = if !connected {
+                            "Daemon disconnected; confirmation disarmed."
+                        } else {
+                            "Resyncing live stream; confirmation disarmed until snapshot catches up."
+                        };
+                        pr.disarm_confirm(Some(reason.to_string()));
                     }
                 }
             }
@@ -2202,7 +2764,20 @@ impl TuiApp {
                     run_id.short_id()
                 ));
             }
+            News::EditorSaveFailed { label, error } => {
+                self.pending_workflow_edit = None;
+                self.pending_config_edit = None;
+                self.last_error = Some(error.clone());
+                if let Some(recovery) = &mut self.editor_recovery {
+                    recovery.editor_error = Some(format!("Save failed for {label}: {}", error.fix));
+                    recovery.ready_to_save = true;
+                    self.screen = ScreenId::EditorDiagnostics;
+                }
+            }
             News::Error(err) => {
+                self.pending_workflow_edit = None;
+                self.pending_config_edit = None;
+                self.in_flight_run_graphs.clear();
                 self.last_error = Some(err);
             }
         }
@@ -2333,20 +2908,35 @@ impl TuiApp {
         }
     }
 
-    fn preview_fetch_effects_for_selected(&self) -> Vec<Effect> {
+    fn request_run_graph_if_idle(&mut self, workflow: &str, run_id: &RunId) -> Option<Effect> {
+        if self.in_flight_run_graphs.insert(run_id.clone()) {
+            Some(Effect::GetWorkflowGraph {
+                workflow: workflow.to_string(),
+                run_id: Some(run_id.clone()),
+            })
+        } else {
+            None
+        }
+    }
+
+    fn preview_fetch_effects_for_selected(&mut self) -> Vec<Effect> {
         if self.work_tab != WorkTab::Runs {
             return Vec::new();
         }
-        let Some(run) = self.selected_run() else {
+        let Some((run_id, workflow, revision)) = self
+            .selected_run()
+            .map(|r| (r.id.clone(), r.workflow.clone(), r.revision))
+        else {
             return Vec::new();
         };
-        if self.run_graphs.contains_key(&run.id) {
+        if self.run_graphs.contains_key(&run_id)
+            && self.run_graph_revisions.get(&run_id) == Some(&revision)
+        {
             return Vec::new();
         }
-        vec![Effect::GetWorkflowGraph {
-            workflow: run.workflow.clone(),
-            run_id: Some(run.id.clone()),
-        }]
+        self.request_run_graph_if_idle(&workflow, &run_id)
+            .into_iter()
+            .collect()
     }
 
     fn open_selected_run_map(&mut self) -> UpdateOutcome {
@@ -2362,15 +2952,13 @@ impl TuiApp {
         self.voice_scroll = 0;
         self.voice_tailing = true;
         self.voice_unread_below = 0;
-        UpdateOutcome::handled(vec![
-            Effect::GetRun {
-                run_id: run.id.clone(),
-            },
-            Effect::GetWorkflowGraph {
-                workflow: run.workflow,
-                run_id: Some(run.id),
-            },
-        ])
+        let mut effects = vec![Effect::GetRun {
+            run_id: run.id.clone(),
+        }];
+        if let Some(eff) = self.request_run_graph_if_idle(&run.workflow, &run.id) {
+            effects.push(eff);
+        }
+        UpdateOutcome::handled(effects)
     }
 
     fn open_decision_for_run(&mut self, run: &RunView) -> UpdateOutcome {
@@ -2425,6 +3013,7 @@ impl TuiApp {
             self.start_form.selected_workflow - 1
         };
         self.start_form.selected_workflow = next;
+        self.start_form.workflow_detail = None;
         self.start_form.selected_gates.clear();
         self.start_form.inputs.clear();
         self.start_form.focus = Some(StartField::Workflow);
@@ -2452,12 +3041,12 @@ impl TuiApp {
         fields
     }
 
-    fn fetch_effects_for_run_detail_tab(&self, run: &RunView) -> Vec<Effect> {
+    fn fetch_effects_for_run_detail_tab(&mut self, run: &RunView) -> Vec<Effect> {
         match self.run_detail_tab {
-            RunDetailTab::Dag => vec![Effect::GetWorkflowGraph {
-                workflow: run.workflow.clone(),
-                run_id: Some(run.id.clone()),
-            }],
+            RunDetailTab::Dag => self
+                .request_run_graph_if_idle(&run.workflow, &run.id)
+                .into_iter()
+                .collect(),
             RunDetailTab::Voice => Vec::new(),
             RunDetailTab::Receipt => vec![Effect::GetRunReceipt {
                 run_id: run.id.clone(),
@@ -2533,6 +3122,837 @@ impl TuiApp {
             } else {
                 self.selected_node = self.selected_node.min(run.route.nodes.len() - 1);
             }
+        }
+    }
+
+    /// Takes any pending external `$EDITOR` request queued by an operator action.
+    pub fn take_pending_editor_request(&mut self) -> Option<EditorRequest> {
+        self.pending_editor.take()
+    }
+
+    /// Processes the outcome of a foreground `$VISUAL`/`$EDITOR` session, either
+    /// returning cleanly if untouched, presenting span diagnostics on invalid YAML
+    /// or non-zero exit, or dispatching `workflow.check` / `config.check` before CAS save.
+    pub fn apply_editor_outcome(&mut self, outcome: EditorOutcome) -> Vec<Effect> {
+        match outcome {
+            EditorOutcome::Unchanged { label } => {
+                self.notice = Some(format!("No changes made to {label}."));
+                Vec::new()
+            }
+            EditorOutcome::Failed {
+                target,
+                label,
+                source,
+                expected_revision,
+                message,
+            } => {
+                self.editor_recovery = Some(EditorRecoveryState {
+                    target,
+                    label,
+                    source,
+                    expected_revision,
+                    diagnostics: Vec::new(),
+                    editor_error: Some(message),
+                    conflict_notice: None,
+                    ready_to_save: true,
+                    confirm_discard: false,
+                    scroll: 0,
+                });
+                self.screen = ScreenId::EditorDiagnostics;
+                Vec::new()
+            }
+            EditorOutcome::Edited {
+                target,
+                label,
+                source,
+                expected_revision,
+                local_diagnostics,
+            } => {
+                if !local_diagnostics.is_empty() {
+                    self.editor_recovery = Some(EditorRecoveryState {
+                        target,
+                        label,
+                        source,
+                        expected_revision,
+                        diagnostics: local_diagnostics,
+                        editor_error: None,
+                        conflict_notice: None,
+                        ready_to_save: false,
+                        confirm_discard: false,
+                        scroll: 0,
+                    });
+                    self.screen = ScreenId::EditorDiagnostics;
+                    return Vec::new();
+                }
+                // Retain recovery buffer while daemon checks and performs CAS save so 409 conflicts
+                // and transient RPC failures never lose edits.
+                self.editor_recovery = Some(EditorRecoveryState {
+                    target: target.clone(),
+                    label,
+                    source: source.clone(),
+                    expected_revision: expected_revision.clone(),
+                    diagnostics: Vec::new(),
+                    editor_error: None,
+                    conflict_notice: None,
+                    ready_to_save: false,
+                    confirm_discard: false,
+                    scroll: 0,
+                });
+                match target {
+                    EditorTarget::Workflow { name, place } => {
+                        vec![Effect::CheckWorkflow {
+                            name,
+                            place,
+                            source,
+                            expected_revision,
+                        }]
+                    }
+                    EditorTarget::Config { scope } => {
+                        vec![Effect::CheckConfig {
+                            scope,
+                            source,
+                            expected_revision,
+                        }]
+                    }
+                }
+            }
+        }
+    }
+
+    /// Computes the four-quadrant Health metric rows backed by one unified numeric bucket array per row.
+    #[must_use]
+    pub fn health_metric_rows(&self) -> Vec<HealthMetricRow> {
+        self.health.build_rows(&self.runs)
+    }
+
+    /// Computes `nucleo-matcher` ranked command palette items for the current query.
+    #[must_use]
+    pub fn palette_candidates(&self) -> Vec<PaletteItem> {
+        let mut all = vec![
+            PaletteItem {
+                category: "view",
+                label: "Runs".to_string(),
+                hint: "1".to_string(),
+                action: PaletteAction::OpenRuns,
+            },
+            PaletteItem {
+                category: "view",
+                label: "Merge Queue".to_string(),
+                hint: "2".to_string(),
+                action: PaletteAction::OpenQueue,
+            },
+            PaletteItem {
+                category: "view",
+                label: "Packs".to_string(),
+                hint: "3".to_string(),
+                action: PaletteAction::OpenPacks,
+            },
+            PaletteItem {
+                category: "view",
+                label: "Health".to_string(),
+                hint: "4".to_string(),
+                action: PaletteAction::OpenHealth,
+            },
+            PaletteItem {
+                category: "view",
+                label: "Knowledge".to_string(),
+                hint: "5".to_string(),
+                action: PaletteAction::OpenKnowledge,
+            },
+            PaletteItem {
+                category: "view",
+                label: "Initiatives".to_string(),
+                hint: "6".to_string(),
+                action: PaletteAction::OpenInitiatives,
+            },
+            PaletteItem {
+                category: "view",
+                label: "Providers".to_string(),
+                hint: "7".to_string(),
+                action: PaletteAction::OpenProviders,
+            },
+            PaletteItem {
+                category: "view",
+                label: "Daemon Status".to_string(),
+                hint: "8".to_string(),
+                action: PaletteAction::OpenDaemon,
+            },
+            PaletteItem {
+                category: "view",
+                label: "Settings".to_string(),
+                hint: "S".to_string(),
+                action: PaletteAction::OpenSettings,
+            },
+            PaletteItem {
+                category: "view",
+                label: "Today".to_string(),
+                hint: "t".to_string(),
+                action: PaletteAction::OpenToday,
+            },
+            PaletteItem {
+                category: "action",
+                label: "Start workflow run".to_string(),
+                hint: "s".to_string(),
+                action: PaletteAction::OpenStartForm,
+            },
+            PaletteItem {
+                category: "action",
+                label: "Edit workflow YAML in $EDITOR".to_string(),
+                hint: "e".to_string(),
+                action: PaletteAction::EditActiveWorkflow,
+            },
+            PaletteItem {
+                category: "action",
+                label: "Edit config YAML in $EDITOR".to_string(),
+                hint: "e".to_string(),
+                action: PaletteAction::EditActiveConfig,
+            },
+            PaletteItem {
+                category: "action",
+                label: "Preview prune closed runs".to_string(),
+                hint: "Space P".to_string(),
+                action: PaletteAction::PreviewPrune,
+            },
+            PaletteItem {
+                category: "action",
+                label: "Sync knowledge sources".to_string(),
+                hint: "s".to_string(),
+                action: PaletteAction::SyncKnowledge,
+            },
+            PaletteItem {
+                category: "action",
+                label: "Toggle Active / All runs".to_string(),
+                hint: "a".to_string(),
+                action: PaletteAction::ToggleAllRuns,
+            },
+            PaletteItem {
+                category: "action",
+                label: "Refresh daemon snapshots".to_string(),
+                hint: "r".to_string(),
+                action: PaletteAction::RefreshAll,
+            },
+        ];
+        for run in &self.runs {
+            if run.status == RunStatus::Waiting {
+                all.push(PaletteItem {
+                    category: "decide",
+                    label: format!("Review {} ({})", run.id.short_id(), run.workflow),
+                    hint: "waiting".to_string(),
+                    action: PaletteAction::OpenWaitingDecision(run.id.clone()),
+                });
+            }
+            all.push(PaletteItem {
+                category: "run",
+                label: format!(
+                    "{} {} ({})",
+                    run.id.short_id(),
+                    run.workflow,
+                    yunta_render::views::run_status_label(run.status)
+                ),
+                hint: run.id.short_id().to_string(),
+                action: PaletteAction::OpenRun(run.id.clone()),
+            });
+        }
+        let order = fuzzy_rank(self.palette.query.as_str(), &all, |item| {
+            format!("{} {} {}", item.category, item.label, item.hint)
+        });
+        order
+            .into_iter()
+            .filter_map(|idx| all.get(idx).cloned())
+            .collect()
+    }
+
+    fn jump_cockpit_screen(&mut self, key: char) -> UpdateOutcome {
+        self.pending_open_run = None;
+        self.pending_open_decision_run = None;
+        self.pending_open_decision = None;
+        self.pending_workflow_edit = None;
+        self.pending_config_edit = None;
+        match key {
+            '1' => {
+                self.screen = ScreenId::Runs;
+                self.work_tab = WorkTab::Runs;
+                UpdateOutcome::handled(Vec::new())
+            }
+            '2' => {
+                self.screen = ScreenId::Runs;
+                self.work_tab = WorkTab::Queue;
+                UpdateOutcome::handled(vec![Effect::GetMergeQueueStatus])
+            }
+            '3' => {
+                self.screen = ScreenId::Packs;
+                UpdateOutcome::handled(vec![Effect::ListPacks])
+            }
+            '4' => {
+                self.screen = ScreenId::Health;
+                UpdateOutcome::handled(vec![Effect::GetMetricsSummary, Effect::GetMetricsFlaky])
+            }
+            '5' => {
+                self.screen = ScreenId::Knowledge;
+                UpdateOutcome::handled(vec![
+                    Effect::ListKnowledgeSources,
+                    Effect::ListLearningProposals,
+                ])
+            }
+            '6' => {
+                self.screen = ScreenId::Runs;
+                self.work_tab = WorkTab::Initiatives;
+                UpdateOutcome::handled(vec![Effect::ListInitiatives])
+            }
+            '7' => {
+                self.screen = ScreenId::Providers;
+                UpdateOutcome::handled(vec![Effect::GetProviderStatus])
+            }
+            '8' => {
+                self.screen = ScreenId::Daemon;
+                UpdateOutcome::handled(vec![Effect::GetDaemonStatus])
+            }
+            'S' => {
+                self.navigate_to_settings();
+                UpdateOutcome::handled(vec![
+                    self.fetch_effect_for_settings_scope(self.settings_scope)
+                ])
+            }
+            _ => UpdateOutcome::ignored(),
+        }
+    }
+
+    fn request_edit_active_workflow(&mut self) -> UpdateOutcome {
+        if let Some(wf) = self
+            .workflows
+            .get(self.start_form.selected_workflow)
+            .cloned()
+        {
+            return self.request_edit_workflow_by_name(&wf.name);
+        }
+        if let Some(detail) = &self.start_form.workflow_detail {
+            self.previous_screen_before_editor = self.screen;
+            self.pending_editor = Some(EditorRequest {
+                target: EditorTarget::Workflow {
+                    name: detail.name.clone(),
+                    place: detail.place.clone(),
+                },
+                label: format!("{}.yaml", detail.name),
+                initial_source: detail.source.clone(),
+                expected_revision: Some(detail.revision.clone()),
+                jump_line: None,
+                save_unchanged: false,
+            });
+            return UpdateOutcome::handled(Vec::new());
+        }
+        self.notice = Some("No workflow available to edit.".to_string());
+        UpdateOutcome::handled(Vec::new())
+    }
+
+    fn request_edit_workflow_by_name(&mut self, name: &str) -> UpdateOutcome {
+        if let Some(detail) = self
+            .start_form
+            .workflow_detail
+            .as_ref()
+            .filter(|w| w.name == name)
+        {
+            self.previous_screen_before_editor = self.screen;
+            self.pending_editor = Some(EditorRequest {
+                target: EditorTarget::Workflow {
+                    name: detail.name.clone(),
+                    place: detail.place.clone(),
+                },
+                label: format!("{}.yaml", detail.name),
+                initial_source: detail.source.clone(),
+                expected_revision: Some(detail.revision.clone()),
+                jump_line: None,
+                save_unchanged: false,
+            });
+            return UpdateOutcome::handled(Vec::new());
+        }
+        self.pending_workflow_edit = Some(name.to_string());
+        UpdateOutcome::handled(vec![Effect::GetWorkflow {
+            name: name.to_string(),
+        }])
+    }
+
+    fn request_edit_settings(&mut self) -> UpdateOutcome {
+        let scope = self.settings_scope;
+        if scope == SettingsScope::Organization {
+            self.notice = Some("Organization policy is read-only in Settings.".to_string());
+            return UpdateOutcome::handled(Vec::new());
+        }
+        let cfg = self.config_state(scope).clone();
+        if !cfg.loaded {
+            self.pending_config_edit = Some(scope);
+            return UpdateOutcome::handled(vec![self.fetch_effect_for_settings_scope(scope)]);
+        }
+        self.previous_screen_before_editor = ScreenId::Settings;
+        self.pending_editor = Some(EditorRequest {
+            target: EditorTarget::Config { scope },
+            label: format!("{}.config.yaml", scope.as_str()),
+            initial_source: if cfg.source.is_empty() {
+                "version: 1\n".to_string()
+            } else {
+                cfg.source
+            },
+            expected_revision: cfg.revision,
+            jump_line: None,
+            save_unchanged: false,
+        });
+        UpdateOutcome::handled(Vec::new())
+    }
+
+    fn handle_palette_key(&mut self, key: KeyEvent) -> UpdateOutcome {
+        let candidates = self.palette_candidates();
+        match key.code {
+            KeyCode::Esc => {
+                self.palette.open = false;
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Down => {
+                if !candidates.is_empty() {
+                    self.palette.selected =
+                        (self.palette.selected + 1).min(candidates.len().saturating_sub(1));
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Up => {
+                self.palette.selected = self.palette.selected.saturating_sub(1);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if !candidates.is_empty() {
+                    self.palette.selected =
+                        (self.palette.selected + 1).min(candidates.len().saturating_sub(1));
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.palette.selected = self.palette.selected.saturating_sub(1);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.palette.query.clear();
+                self.palette.selected = 0;
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Backspace => {
+                self.palette.query.backspace();
+                self.palette.selected = 0;
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Left => {
+                self.palette.query.move_left();
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Right => {
+                self.palette.query.move_right();
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Enter => {
+                self.palette.open = false;
+                let Some(item) = candidates.get(self.palette.selected).cloned() else {
+                    return UpdateOutcome::handled(Vec::new());
+                };
+                self.execute_palette_action(item.action)
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.palette.query.insert_char(c);
+                self.palette.selected = 0;
+                UpdateOutcome::handled(Vec::new())
+            }
+            _ => UpdateOutcome::handled(Vec::new()),
+        }
+    }
+
+    fn execute_palette_action(&mut self, action: PaletteAction) -> UpdateOutcome {
+        match action {
+            PaletteAction::OpenRuns => self.jump_cockpit_screen('1'),
+            PaletteAction::OpenQueue => self.jump_cockpit_screen('2'),
+            PaletteAction::OpenPacks => self.jump_cockpit_screen('3'),
+            PaletteAction::OpenHealth => self.jump_cockpit_screen('4'),
+            PaletteAction::OpenKnowledge => self.jump_cockpit_screen('5'),
+            PaletteAction::OpenInitiatives => self.jump_cockpit_screen('6'),
+            PaletteAction::OpenProviders => self.jump_cockpit_screen('7'),
+            PaletteAction::OpenDaemon => self.jump_cockpit_screen('8'),
+            PaletteAction::OpenSettings => self.jump_cockpit_screen('S'),
+            PaletteAction::OpenToday => {
+                self.screen = ScreenId::Today;
+                UpdateOutcome::handled(Vec::new())
+            }
+            PaletteAction::OpenStartForm => self.open_start_form(),
+            PaletteAction::OpenRun(run_id) => {
+                self.pending_open_run = Some(run_id.clone());
+                self.screen = ScreenId::RunMap;
+                UpdateOutcome::handled(vec![Effect::GetRun { run_id }])
+            }
+            PaletteAction::OpenWaitingDecision(run_id) => {
+                if let Some(run) = self.runs.iter().find(|r| r.id == run_id).cloned() {
+                    return self.open_decision_for_run(&run);
+                }
+                self.pending_open_decision_run = Some(run_id.clone());
+                UpdateOutcome::handled(vec![Effect::GetRun { run_id }])
+            }
+            PaletteAction::ToggleAllRuns => {
+                self.show_all_runs = !self.show_all_runs;
+                self.sync_selected_run_after_filter();
+                UpdateOutcome::handled(Vec::new())
+            }
+            PaletteAction::PreviewPrune => UpdateOutcome::handled(vec![Effect::PruneRuns {
+                include_finished: false,
+                dry_run: true,
+            }]),
+            PaletteAction::SyncKnowledge => {
+                UpdateOutcome::handled(vec![Effect::SyncKnowledge { source_id: None }])
+            }
+            PaletteAction::EditActiveWorkflow => self.request_edit_active_workflow(),
+            PaletteAction::EditActiveConfig => self.request_edit_settings(),
+            PaletteAction::RefreshAll => UpdateOutcome::handled(vec![
+                Effect::ListRuns { all: true },
+                Effect::ListWorkflows,
+                Effect::GetDaemonStatus,
+                Effect::GetProviderStatus,
+                Effect::GetMergeQueueStatus,
+                Effect::ListInitiatives,
+            ]),
+        }
+    }
+
+    fn handle_help_key(&mut self, key: KeyEvent) -> UpdateOutcome {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('?' | 'q') => {
+                self.show_help = false;
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.help_scroll = self.help_scroll.saturating_add(1);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.help_scroll = self.help_scroll.saturating_sub(1);
+                UpdateOutcome::handled(Vec::new())
+            }
+            _ => UpdateOutcome::handled(Vec::new()),
+        }
+    }
+
+    fn handle_health_key(&mut self, key: KeyEvent) -> UpdateOutcome {
+        let total = self.health_metric_rows().len();
+        match key.code {
+            KeyCode::Esc if self.health.inspecting => {
+                self.health.inspecting = false;
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Esc | KeyCode::Char('q') => self.jump_cockpit_screen('1'),
+            KeyCode::Char(c @ ('1'..='8' | 'S')) => self.jump_cockpit_screen(c),
+            KeyCode::Char('t') => {
+                self.screen = ScreenId::Today;
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if total > 0 {
+                    self.health.selected_metric =
+                        (self.health.selected_metric + 1).min(total.saturating_sub(1));
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.health.selected_metric = self.health.selected_metric.saturating_sub(1);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Enter => {
+                self.health.inspecting = !self.health.inspecting;
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('b') => {
+                self.health.use_block_fallback = !self.health.use_block_fallback;
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('r') => {
+                UpdateOutcome::handled(vec![Effect::GetMetricsSummary, Effect::GetMetricsFlaky])
+            }
+            _ => UpdateOutcome::ignored(),
+        }
+    }
+
+    fn handle_knowledge_key(&mut self, key: KeyEvent) -> UpdateOutcome {
+        if self.knowledge.searching {
+            return match key.code {
+                KeyCode::Esc => {
+                    self.knowledge.searching = false;
+                    UpdateOutcome::handled(Vec::new())
+                }
+                KeyCode::Enter => {
+                    self.knowledge.searching = false;
+                    let q = self.knowledge.query.as_str().trim().to_string();
+                    if q.is_empty() {
+                        return UpdateOutcome::handled(Vec::new());
+                    }
+                    self.knowledge.tab = KnowledgeTab::Search;
+                    UpdateOutcome::handled(vec![Effect::SearchKnowledge { query: q }])
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.knowledge.query.clear();
+                    UpdateOutcome::handled(Vec::new())
+                }
+                KeyCode::Backspace => {
+                    self.knowledge.query.backspace();
+                    UpdateOutcome::handled(Vec::new())
+                }
+                KeyCode::Left => {
+                    self.knowledge.query.move_left();
+                    UpdateOutcome::handled(Vec::new())
+                }
+                KeyCode::Right => {
+                    self.knowledge.query.move_right();
+                    UpdateOutcome::handled(Vec::new())
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.knowledge.query.insert_char(c);
+                    UpdateOutcome::handled(Vec::new())
+                }
+                _ => UpdateOutcome::handled(Vec::new()),
+            };
+        }
+
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.jump_cockpit_screen('1'),
+            KeyCode::Char(c @ ('1'..='8' | 'S')) => self.jump_cockpit_screen(c),
+            KeyCode::Char('t') => {
+                self.screen = ScreenId::Today;
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Tab => {
+                self.knowledge.tab = self.knowledge.tab.next();
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('/') => {
+                self.knowledge.tab = KnowledgeTab::Search;
+                self.knowledge.searching = true;
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                match self.knowledge.tab {
+                    KnowledgeTab::Sources if !self.knowledge.sources.is_empty() => {
+                        self.knowledge.selected_source = (self.knowledge.selected_source + 1)
+                            .min(self.knowledge.sources.len() - 1);
+                    }
+                    KnowledgeTab::Search if !self.knowledge.hits.is_empty() => {
+                        self.knowledge.selected_hit =
+                            (self.knowledge.selected_hit + 1).min(self.knowledge.hits.len() - 1);
+                    }
+                    KnowledgeTab::Proposals if !self.knowledge.proposals.is_empty() => {
+                        self.knowledge.selected_proposal = (self.knowledge.selected_proposal + 1)
+                            .min(self.knowledge.proposals.len() - 1);
+                    }
+                    _ => {}
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                match self.knowledge.tab {
+                    KnowledgeTab::Sources => {
+                        self.knowledge.selected_source =
+                            self.knowledge.selected_source.saturating_sub(1);
+                    }
+                    KnowledgeTab::Search => {
+                        self.knowledge.selected_hit = self.knowledge.selected_hit.saturating_sub(1);
+                    }
+                    KnowledgeTab::Proposals => {
+                        self.knowledge.selected_proposal =
+                            self.knowledge.selected_proposal.saturating_sub(1);
+                    }
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('s') if self.knowledge.tab == KnowledgeTab::Sources => {
+                let source_id = self
+                    .knowledge
+                    .sources
+                    .get(self.knowledge.selected_source)
+                    .map(|s| s.source_id.clone());
+                UpdateOutcome::handled(vec![Effect::SyncKnowledge { source_id }])
+            }
+            KeyCode::Char('x') if self.knowledge.tab == KnowledgeTab::Proposals => {
+                if let Some(prop) = self
+                    .knowledge
+                    .proposals
+                    .get(self.knowledge.selected_proposal)
+                {
+                    return UpdateOutcome::handled(vec![Effect::DismissLearningProposal {
+                        proposal_id: prop.proposal_id.clone(),
+                    }]);
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('r') => UpdateOutcome::handled(vec![
+                Effect::ListKnowledgeSources,
+                Effect::ListLearningProposals,
+            ]),
+            _ => UpdateOutcome::ignored(),
+        }
+    }
+
+    fn handle_packs_key(&mut self, key: KeyEvent) -> UpdateOutcome {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.jump_cockpit_screen('1'),
+            KeyCode::Char(c @ ('1'..='8' | 'S')) => self.jump_cockpit_screen(c),
+            KeyCode::Char('t') => {
+                self.screen = ScreenId::Today;
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if !self.packs.is_empty() {
+                    self.selected_pack = (self.selected_pack + 1).min(self.packs.len() - 1);
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.selected_pack = self.selected_pack.saturating_sub(1);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('r') => UpdateOutcome::handled(vec![Effect::ListPacks]),
+            _ => UpdateOutcome::ignored(),
+        }
+    }
+
+    fn handle_providers_key(&mut self, key: KeyEvent) -> UpdateOutcome {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.jump_cockpit_screen('1'),
+            KeyCode::Char(c @ ('1'..='8' | 'S')) => self.jump_cockpit_screen(c),
+            KeyCode::Char('t') => {
+                self.screen = ScreenId::Today;
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if !self.providers.is_empty() {
+                    self.selected_provider =
+                        (self.selected_provider + 1).min(self.providers.len() - 1);
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.selected_provider = self.selected_provider.saturating_sub(1);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('r') => UpdateOutcome::handled(vec![Effect::GetProviderStatus]),
+            _ => UpdateOutcome::ignored(),
+        }
+    }
+
+    fn handle_daemon_key(&mut self, key: KeyEvent) -> UpdateOutcome {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.jump_cockpit_screen('1'),
+            KeyCode::Char(c @ ('1'..='8' | 'S')) => self.jump_cockpit_screen(c),
+            KeyCode::Char('t') => {
+                self.screen = ScreenId::Today;
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('r') => UpdateOutcome::handled(vec![Effect::GetDaemonStatus]),
+            _ => UpdateOutcome::ignored(),
+        }
+    }
+
+    fn handle_editor_diagnostics_key(&mut self, key: KeyEvent, is_repeat: bool) -> UpdateOutcome {
+        let Some(recovery) = self.editor_recovery.clone() else {
+            self.screen = self.previous_screen_before_editor;
+            return UpdateOutcome::handled(Vec::new());
+        };
+        if recovery.confirm_discard {
+            return match key.code {
+                KeyCode::Enter => {
+                    if is_repeat {
+                        return UpdateOutcome::handled(Vec::new());
+                    }
+                    if !self.terminal_focused {
+                        self.notice = Some(
+                            "Terminal unfocused; focus the window before confirming discard."
+                                .to_string(),
+                        );
+                        return UpdateOutcome::handled(Vec::new());
+                    }
+                    if self.viewport.0 < MIN_FULL_COLS || self.viewport.1 < MIN_FULL_ROWS {
+                        self.notice = Some(
+                            "Terminal too small; resize to at least 60x24 before confirming discard."
+                                .to_string(),
+                        );
+                        return UpdateOutcome::handled(Vec::new());
+                    }
+                    self.editor_recovery = None;
+                    self.screen = self.previous_screen_before_editor;
+                    self.notice = Some("Discarded unsaved edits.".to_string());
+                    UpdateOutcome::handled(Vec::new())
+                }
+                KeyCode::Esc | KeyCode::Char('n') => {
+                    if let Some(r) = &mut self.editor_recovery {
+                        r.confirm_discard = false;
+                    }
+                    UpdateOutcome::handled(Vec::new())
+                }
+                _ => UpdateOutcome::handled(Vec::new()),
+            };
+        }
+        match key.code {
+            KeyCode::Char('e') => {
+                let jump_line = recovery.first_error_line();
+                self.pending_editor = Some(EditorRequest {
+                    target: recovery.target,
+                    label: recovery.label,
+                    initial_source: recovery.source,
+                    expected_revision: recovery.expected_revision,
+                    jump_line,
+                    save_unchanged: recovery.ready_to_save || recovery.editor_error.is_some(),
+                });
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('w') if recovery.ready_to_save || recovery.editor_error.is_some() => {
+                let local_diagnostics = match &recovery.target {
+                    EditorTarget::Workflow { .. } => {
+                        crate::editor::extract_workflow_syntax_diagnostics(&recovery.source)
+                    }
+                    EditorTarget::Config { scope } => {
+                        crate::editor::extract_config_span_diagnostics(&recovery.source, *scope)
+                    }
+                };
+                let effects = self.apply_editor_outcome(EditorOutcome::Edited {
+                    target: recovery.target,
+                    label: recovery.label,
+                    source: recovery.source,
+                    expected_revision: recovery.expected_revision,
+                    local_diagnostics,
+                });
+                UpdateOutcome::handled(effects)
+            }
+            KeyCode::Char('r') if recovery.conflict_notice.is_some() => match recovery.target {
+                EditorTarget::Workflow { name, .. } => {
+                    self.notice = Some(format!(
+                        "Reloading latest revision for {name}.yaml (unsaved edits preserved)..."
+                    ));
+                    UpdateOutcome::handled(vec![Effect::GetWorkflow { name }])
+                }
+                EditorTarget::Config { scope } => {
+                    self.notice = Some(format!(
+                        "Reloading latest revision for {} config (unsaved edits preserved)...",
+                        scope.as_str()
+                    ));
+                    UpdateOutcome::handled(vec![self.fetch_effect_for_settings_scope(scope)])
+                }
+            },
+            KeyCode::Char('q') | KeyCode::Esc => {
+                if let Some(r) = &mut self.editor_recovery {
+                    r.confirm_discard = true;
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if let Some(r) = &mut self.editor_recovery {
+                    r.scroll = r.scroll.saturating_add(1);
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if let Some(r) = &mut self.editor_recovery {
+                    r.scroll = r.scroll.saturating_sub(1);
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            _ => UpdateOutcome::ignored(),
         }
     }
 }
@@ -2758,6 +4178,7 @@ pub fn seeded_app() -> TuiApp {
         gates,
     });
     app.workflow_graphs.insert("fragua".into(), graph.clone());
+    app.run_graph_revisions.insert(run_waiting_id.clone(), 4);
     app.run_graphs.insert(run_waiting_id, graph);
     app.plan_review = Some(PlanReviewState::new(
         dec_seeded,

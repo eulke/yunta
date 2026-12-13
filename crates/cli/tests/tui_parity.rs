@@ -163,8 +163,8 @@ nodes:
             run_cli_with_transport(&argv(&["--json", "run", "parity", "Ship parity"]), &cli_tx)
                 .await;
         assert_eq!(
-            cli_start.exit_code, 0,
-            "cli run failed: {}",
+            cli_start.exit_code, 3,
+            "attached run settling on waiting gate must exit 3: {}",
             cli_start.stderr
         );
         let cli_run: Value = serde_json::from_str(&cli_start.stdout).unwrap();

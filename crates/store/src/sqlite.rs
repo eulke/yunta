@@ -339,8 +339,20 @@ impl SqliteStore {
     /// transaction while preserving global `audit`, `public_events`, and non-run `object_refs`,
     /// then refreshes lock-free [`RunStatusCounts`].
     pub fn delete_runs_records(&self, run_ids: &[RunId]) -> Result<Vec<RunId>, StoreError> {
-        if run_ids.is_empty() {
-            return Ok(Vec::new());
+        self.delete_runs_records_with_public_event(run_ids, None)
+            .map(|(deleted, _)| deleted)
+    }
+
+    /// Atomically removes all database records belonging to `run_ids` AND (when `event_meta`
+    /// is provided) appends the corresponding `public_events` + `outbox` rows inside the exact
+    /// same immediate transaction so run deletions can never commit without their audit event.
+    pub fn delete_runs_records_with_public_event(
+        &self,
+        run_ids: &[RunId],
+        event_meta: Option<(i64, &str, serde_json::Value)>,
+    ) -> Result<(Vec<RunId>, Option<u64>), StoreError> {
+        if run_ids.is_empty() && event_meta.is_none() {
+            return Ok((Vec::new(), None));
         }
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -390,10 +402,27 @@ impl SqliteStore {
                 .execute([rid])?;
             deleted.push(run_id.clone());
         }
+        let public_pos = if let Some((at_ms, kind, mut payload)) = event_meta {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("deleted_runs".to_string(), serde_json::json!(deleted));
+            }
+            crate::server_state::mirror_decision_id_field(&mut payload);
+            let payload_json = serde_json::to_string(&payload)?;
+            let primary_run = deleted.first().cloned().unwrap_or_else(RunId::example);
+            Some(crate::server_state::append_public_event_in_tx(
+                &tx,
+                at_ms,
+                kind,
+                primary_run.as_str(),
+                &payload_json,
+            )?)
+        } else {
+            None
+        };
         let counts = count_live_and_waiting_on_conn(&tx)?;
         tx.commit()?;
         self.run_counts.store(counts.0, counts.1);
-        Ok(deleted)
+        Ok((deleted, public_pos))
     }
 
     /// Upserts one indexed document row into `knowledge_index`.
@@ -568,6 +597,29 @@ impl SqliteStore {
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
+        self.append_batch_internal(run, None, at, items)
+    }
+
+    /// Atomically verifies that `run`'s latest sequence equals `expected_last_seq` and
+    /// appends `items` inside the same immediate transaction. Returns `StoreError::SequenceMismatch`
+    /// if any concurrent event landed since `expected_last_seq`.
+    pub fn append_checked_batch(
+        &self,
+        run: &RunId,
+        expected_last_seq: u64,
+        at: Timestamp,
+        items: Vec<(Actor, EventBody)>,
+    ) -> Result<Option<Vec<Event>>, StoreError> {
+        self.append_batch_internal(run, Some(expected_last_seq), at, items)
+    }
+
+    fn append_batch_internal(
+        &self,
+        run: &RunId,
+        expected_last_seq: Option<u64>,
+        at: Timestamp,
+        items: Vec<(Actor, EventBody)>,
+    ) -> Result<Option<Vec<Event>>, StoreError> {
         if items.is_empty() {
             return Ok(Some(Vec::new()));
         }
@@ -583,7 +635,17 @@ impl SqliteStore {
         if status_s == "finished" || status_s == "closed" {
             return Err(StoreError::RunFinalized { run: run.clone() });
         }
-        let mut next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
+        let current_last_seq = u64::try_from(last_seq_i).unwrap_or(0);
+        if let Some(expected_seq) = expected_last_seq {
+            if current_last_seq != expected_seq {
+                return Err(StoreError::SequenceMismatch {
+                    run: run.clone(),
+                    expected: current_last_seq.saturating_add(1),
+                    got: expected_seq.saturating_add(1),
+                });
+            }
+        }
+        let mut next_seq = current_last_seq.saturating_add(1);
         let mut finalized = false;
         let mut appended = Vec::with_capacity(items.len());
         for (actor, body) in items {

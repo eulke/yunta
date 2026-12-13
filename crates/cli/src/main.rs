@@ -11,7 +11,8 @@ use yunta::cli::{Cli, Command};
 use yunta::cli::{DaemonAction, DaemonStartArgs};
 use yunta::commands::{
     completions_script, determine_auto_open_tui, execute_parsed, prescan_color_when,
-    render_error_output, AutoOpenTarget, GlobalFlags, StreamContext,
+    prescan_json_flag, render_clap_error_output, render_error_output, AutoOpenTarget, GlobalFlags,
+    StreamContext,
 };
 #[cfg(unix)]
 use yunta::commands::{daemon_install_manifest, DAEMON_SERVICE_LABEL};
@@ -30,14 +31,8 @@ async fn main() -> ExitCode {
     let cli = match parse_cli(&raw_args, stdout_paint, stderr_paint) {
         Ok(parsed) => parsed,
         Err(err) => {
-            let rendered = err.render().ansi().to_string();
-            let code = u8::try_from(err.exit_code()).unwrap_or(2);
-            if err.use_stderr() {
-                eprint!("{rendered}");
-            } else {
-                print!("{rendered}");
-            }
-            return ExitCode::from(code);
+            let out = render_clap_error_output(&err, prescan_json_flag(&raw_args));
+            return emit_cli_output(&out);
         }
     };
 
@@ -114,10 +109,11 @@ async fn main() -> ExitCode {
         }
         Some(Command::Completions { shell }) => {
             return match completions_script(*shell) {
-                Ok(script) => {
-                    print!("{script}");
-                    ExitCode::SUCCESS
-                }
+                Ok(script) => emit_cli_output(&yunta::commands::CliOutput {
+                    stdout: script,
+                    stderr: String::new(),
+                    exit_code: 0,
+                }),
                 Err(err) => {
                     eprintln!("{err}");
                     ExitCode::from(2)
@@ -259,13 +255,7 @@ async fn run_client_command(cli: Cli, stream: StreamContext) -> ExitCode {
     if let Some((endpoint, token)) = resolve_remote_target(&flags) {
         let transport = HttpRpcTransport::new(endpoint, token, yunta_domain::event::Surface::Cli);
         let out = execute_parsed(cli, &transport, stream).await;
-        if !out.stdout.is_empty() {
-            print!("{}", out.stdout);
-        }
-        if !out.stderr.is_empty() {
-            eprint!("{}", out.stderr);
-        }
-        return ExitCode::from(out.exit_code);
+        return emit_cli_output(&out);
     }
 
     let socket = flags
@@ -284,16 +274,10 @@ async fn run_client_command(cli: Cli, stream: StreamContext) -> ExitCode {
         );
         let transport =
             yunta::SocketRpcTransport::new(socket, yunta_domain::event::Surface::Cli, !is_stop)
-                .with_quiet_notices(flags.json)
+                .with_quiet_notices(flags.json || flags.tsv)
                 .with_skip_upgrade_check(is_stop);
         let out = execute_parsed(cli, &transport, stream).await;
-        if !out.stdout.is_empty() {
-            print!("{}", out.stdout);
-        }
-        if !out.stderr.is_empty() {
-            eprint!("{}", out.stderr);
-        }
-        ExitCode::from(out.exit_code)
+        emit_cli_output(&out)
     }
 
     #[cfg(not(unix))]
@@ -304,6 +288,26 @@ async fn run_client_command(cli: Cli, stream: StreamContext) -> ExitCode {
         );
         ExitCode::from(1)
     }
+}
+
+/// Writes `out.stdout` and `out.stderr` directly, treating `SIGPIPE`/`BrokenPipe`
+/// on a closed downstream pipe as clean cancellation rather than panicking.
+fn emit_cli_output(out: &yunta::commands::CliOutput) -> ExitCode {
+    use std::io::Write;
+    if !out.stdout.is_empty() {
+        let mut stdout = std::io::stdout().lock();
+        if let Err(err) = stdout.write_all(out.stdout.as_bytes()) {
+            if err.kind() == std::io::ErrorKind::BrokenPipe {
+                return ExitCode::SUCCESS;
+            }
+        }
+    }
+    if !out.stderr.is_empty() {
+        let mut stderr = std::io::stderr().lock();
+        // best-effort: ignore BrokenPipe on stderr during shutdown.
+        let _ = stderr.write_all(out.stderr.as_bytes());
+    }
+    ExitCode::from(out.exit_code)
 }
 
 async fn run_mcp_stdio(flags: &GlobalFlags) -> ExitCode {
@@ -408,8 +412,9 @@ async fn run_tui_target(
             };
         let handle = tokio::runtime::Handle::current();
         let color = flags.color;
+        let glyphs = flags.glyphs;
         let res = tokio::task::spawn_blocking(move || {
-            yunta_tui::run_tui_with_initial_view(transport, handle, color, initial)
+            yunta_tui::run_tui_with_options(transport, handle, color, glyphs, initial)
         })
         .await;
         return match res {
@@ -445,8 +450,9 @@ async fn run_tui_target(
             };
         let handle = tokio::runtime::Handle::current();
         let color = flags.color;
+        let glyphs = flags.glyphs;
         let res = tokio::task::spawn_blocking(move || {
-            yunta_tui::run_tui_with_initial_view(transport, handle, color, initial)
+            yunta_tui::run_tui_with_options(transport, handle, color, glyphs, initial)
         })
         .await;
         match res {
@@ -638,6 +644,7 @@ async fn run_bridge_cmd(flags: &GlobalFlags, target: &yunta::cli::BridgeTarget) 
                     .filter(|s| !s.trim().is_empty())
                     .or_else(|| env_non_empty("YUNTA_PUBLIC_URL")),
                 poll_interval: Duration::from_millis((*poll_interval_ms).max(50)),
+                replay_store_path: Some(default_data_dir().join("github-bridge-deliveries.log")),
             };
             match yunta_bridge_github::run_github_bridge_server(cfg, client, forge, shutdown_rx)
                 .await

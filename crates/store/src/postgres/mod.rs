@@ -556,12 +556,25 @@ impl PostgresStore {
     /// transaction while preserving global `audit`, `public_events`, and non-run `object_refs`,
     /// then refreshes lock-free [`RunStatusCounts`].
     pub fn delete_runs_records(&self, run_ids: &[RunId]) -> Result<Vec<RunId>, StoreError> {
-        if run_ids.is_empty() {
-            return Ok(Vec::new());
+        self.delete_runs_records_with_public_event(run_ids, None)
+            .map(|(deleted, _)| deleted)
+    }
+
+    /// Atomically removes all database records belonging to `run_ids` AND (when `event_meta`
+    /// is provided) appends the corresponding `public_events` + `outbox` rows inside the exact
+    /// same PostgreSQL transaction so run deletions can never commit without their audit event.
+    pub fn delete_runs_records_with_public_event(
+        &self,
+        run_ids: &[RunId],
+        event_meta: Option<(i64, &str, serde_json::Value)>,
+    ) -> Result<(Vec<RunId>, Option<u64>), StoreError> {
+        if run_ids.is_empty() && event_meta.is_none() {
+            return Ok((Vec::new(), None));
         }
         let pool = self.pool.clone();
         let run_counts = Arc::clone(&self.run_counts);
         let ids: Vec<RunId> = run_ids.to_vec();
+        let owned_event = event_meta.map(|(at_ms, kind, val)| (at_ms, kind.to_string(), val));
         self.block_on(async move {
             let mut client = get_client(&pool).await?;
             let tx = client.transaction().await.map_err(pg_err)?;
@@ -630,10 +643,28 @@ impl PostgresStore {
                 .map_err(pg_err)?;
                 deleted.push(run_id.clone());
             }
+            let public_pos = if let Some((at_ms, kind, mut payload)) = owned_event {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("deleted_runs".to_string(), serde_json::json!(deleted));
+                }
+                let primary_run = deleted.first().cloned().unwrap_or_else(RunId::example);
+                Some(
+                    server_state::append_public_event_in_pg_tx(
+                        &tx,
+                        at_ms,
+                        &kind,
+                        primary_run.as_str(),
+                        payload,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
             let counts = count_live_and_waiting_on_tx(&tx).await?;
             tx.commit().await.map_err(pg_err)?;
             run_counts.store(counts.0, counts.1);
-            Ok(deleted)
+            Ok((deleted, public_pos))
         })
     }
 
@@ -741,6 +772,28 @@ impl PostgresStore {
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
+        self.append_batch_internal(run, None, at, items)
+    }
+
+    /// Atomically verifies that `run`'s latest sequence equals `expected_last_seq` and
+    /// appends `items` inside the same per-`run_id` locked PostgreSQL transaction.
+    pub fn append_checked_batch(
+        &self,
+        run: &RunId,
+        expected_last_seq: u64,
+        at: Timestamp,
+        items: Vec<(Actor, EventBody)>,
+    ) -> Result<Option<Vec<Event>>, StoreError> {
+        self.append_batch_internal(run, Some(expected_last_seq), at, items)
+    }
+
+    fn append_batch_internal(
+        &self,
+        run: &RunId,
+        expected_last_seq: Option<u64>,
+        at: Timestamp,
+        items: Vec<(Actor, EventBody)>,
+    ) -> Result<Option<Vec<Event>>, StoreError> {
         if items.is_empty() {
             return Ok(Some(Vec::new()));
         }
@@ -766,7 +819,17 @@ impl PostgresStore {
             if status_s == "finished" || status_s == "closed" {
                 return Err(StoreError::RunFinalized { run: run_clone });
             }
-            let mut next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
+            let current_last_seq = u64::try_from(last_seq_i).unwrap_or(0);
+            if let Some(expected_seq) = expected_last_seq {
+                if current_last_seq != expected_seq {
+                    return Err(StoreError::SequenceMismatch {
+                        run: run_clone,
+                        expected: current_last_seq.saturating_add(1),
+                        got: expected_seq.saturating_add(1),
+                    });
+                }
+            }
+            let mut next_seq = current_last_seq.saturating_add(1);
             let mut finalized = false;
             let mut appended = Vec::with_capacity(items.len());
             for (actor, body) in items {

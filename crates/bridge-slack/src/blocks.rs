@@ -5,6 +5,9 @@
 //! buttons + optional single-use `gate_link` URL button) alongside stripped plain-text
 //! fallback strings for Slack notifications and screen readers.
 
+use std::collections::BTreeSet;
+
+use serde_json::{json, Value};
 use slack_blocks::blocks::{Actions, Section};
 use slack_blocks::compose::text::Mrkdwn;
 use slack_blocks::elems::Button;
@@ -12,16 +15,78 @@ use slack_blocks::Block;
 use surco_markdown::{Limits, Message};
 use url::Url;
 use yunta_domain::document::Receipt;
+use yunta_domain::id::OptionId;
 use yunta_protocol::views::{DecisionView, RunView};
 
-use crate::{SlackButton, SlackDecisionCard};
+use crate::{SlackButton, SlackDecisionCard, SLACK_TEXT_LIMIT};
 
 /// Maximum number of action buttons placed in one Slack `actions` block (`5` per Slack Block Kit spec).
 const MAX_SLACK_BUTTONS_PER_ACTIONS_BLOCK: usize = 5;
 
+/// Strict character ceiling for Slack modal titles and action button labels (`24` characters per Slack Block Kit modal title budget).
+pub const SLACK_LABEL_MAX_CHARS: usize = 24;
+
+/// Length of the ASCII ellipsis suffix (`"..."`) used when truncating Slack labels.
+const SLACK_ELLIPSIS_CHARS: usize = 3;
+
+/// Truncates a Slack modal title or button label to at most `max_chars` Unicode characters,
+/// collapsing internal whitespace so Block Kit payload validation always succeeds.
+#[must_use]
+pub fn truncate_slack_label(raw: &str, max_chars: usize) -> String {
+    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = normalized.chars().count();
+    if count <= max_chars {
+        return normalized;
+    }
+    if max_chars <= SLACK_ELLIPSIS_CHARS {
+        return normalized.chars().take(max_chars).collect();
+    }
+    let keep = max_chars - SLACK_ELLIPSIS_CHARS;
+    let mut out: String = normalized.chars().take(keep).collect();
+    out.push_str("...");
+    out
+}
+
+/// Returns the ordered list of canonical Web Desk review place keys for a
+/// [`DecisionView`] (`overview`, `task:<id>`, `choices`, `out_of_scope`, `risks`,
+/// `file:<path>`, `questions`, `findings`) used to track shared actor `openedPlaces`
+/// progress across Web and Slack.
+#[must_use]
+pub fn decision_review_places(decision: &DecisionView) -> Vec<String> {
+    let mut places = vec!["overview".to_string()];
+    if let Some(plan) = &decision.plan {
+        for task in &plan.tasks {
+            places.push(format!("task:{}", task.id.as_str()));
+        }
+        if !plan.choices.is_empty() {
+            places.push("choices".to_string());
+        }
+        if !plan.out_of_scope.is_empty() {
+            places.push("out_of_scope".to_string());
+        }
+        if !plan.risks.is_empty() {
+            places.push("risks".to_string());
+        }
+    }
+    for path in decision.diff_files.keys() {
+        places.push(format!("file:{path}"));
+    }
+    if decision
+        .questions
+        .as_ref()
+        .is_some_and(|q| !q.questions.is_empty())
+    {
+        places.push("questions".to_string());
+    }
+    if !decision.findings.is_empty() {
+        places.push("findings".to_string());
+    }
+    places
+}
+
 /// Formats a [`DecisionView`] as a [`SlackDecisionCard`] with validated `slack-blocks`
-/// Block Kit blocks, option buttons, optional single-use `gate_link` URL button, and
-/// plain-text notification fallback.
+/// Block Kit blocks, option buttons (bounded to 24 characters), optional single-use
+/// `gate_link` URL button, and plain-text notification fallback.
 #[must_use]
 pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> SlackDecisionCard {
     let doc = yunta_render::plan::render_decision(decision);
@@ -55,7 +120,7 @@ pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> 
         .filter(|entry| entry.offered)
         .map(|entry| SlackButton {
             action_id: format!("yunta:decide:{}:{}", decision.id, entry.option),
-            label: entry.option.to_string(),
+            label: truncate_slack_label(&entry.option.to_string(), SLACK_LABEL_MAX_CHARS),
             value: format!("{}:{}:{}", decision.run, decision.id, entry.option),
         })
         .collect();
@@ -72,10 +137,16 @@ pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> 
         .collect();
 
     if let Some(link) = gate_link.and_then(|raw| Url::parse(raw).ok()) {
+        let anchor_value = link
+            .query_pairs()
+            .find(|(k, _)| k == "place")
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_else(|| "overview".to_string());
         action_buttons.push(
             Button::builder()
-                .text("Open in Yunta")
+                .text(truncate_slack_label("Open in Yunta", SLACK_LABEL_MAX_CHARS))
                 .action_id(format!("yunta:gate_link:{}", decision.id))
+                .value(anchor_value)
                 .url(link.to_string())
                 .build(),
         );
@@ -99,6 +170,148 @@ pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> 
         messages,
         buttons,
         blocks,
+    }
+}
+
+/// Builds the 2-step Slack Block Kit confirmation modal for `option`, obeying
+/// the strict 24-character title budget and disclosing consequence routing,
+/// accepted major/blocking findings, note destinations, `reviewRev`, and
+/// shared actor `openedPlaces` progress.
+#[must_use]
+pub fn build_confirmation_modal(
+    decision: &DecisionView,
+    option: &OptionId,
+    review_rev: u64,
+    opened_places: &BTreeSet<String>,
+    private_metadata: &str,
+) -> Value {
+    let all_places = decision_review_places(decision);
+    let unopened_places: Vec<String> = all_places
+        .iter()
+        .filter(|place| !opened_places.contains(place.as_str()))
+        .cloned()
+        .collect();
+    let opened_count = all_places.len().saturating_sub(unopened_places.len());
+    let total_places = all_places.len();
+
+    let consequences = decision
+        .menu
+        .iter()
+        .enumerate()
+        .find(|(_, entry)| &entry.option == option)
+        .map(|(idx, entry)| {
+            yunta_render::plan::format_confirm_consequences(
+                idx + 1,
+                entry,
+                decision,
+                &unopened_places,
+            )
+        })
+        .unwrap_or_else(|| vec![format!("Select option `{option}`.")]);
+
+    let note_count = decision.notes.len();
+    let note_noun = if note_count == 1 { "note" } else { "notes" };
+    let summary_text = format!(
+        "*Decision:* `{}` · *Option:* `{option}`\n*Reviewed places:* {opened_count}/{total_places} · *Review revision:* r{review_rev} ({note_count} {note_noun})",
+        decision.node,
+    );
+
+    // Split mandatory disclosures (routing, accepted major/blocking findings, unopened places)
+    // from verbose note-destination lines into separate bounded blocks so note routing can
+    // never truncate away mandatory risk disclosures.
+    let mut mandatory_lines = Vec::new();
+    let mut note_routing_lines = Vec::new();
+    for line in &consequences {
+        let lower = line.to_ascii_lowercase();
+        let trimmed = lower.trim_start();
+        if (trimmed.starts_with("note ") && line.contains("->"))
+            || lower.contains("note #")
+            || lower.contains("notes go to")
+            || lower.contains("note goes to")
+        {
+            note_routing_lines.push(line.as_str());
+        } else {
+            mandatory_lines.push(line.as_str());
+        }
+    }
+    if mandatory_lines.is_empty() {
+        mandatory_lines.push("Confirming records this decision immediately.");
+    }
+
+    let mut mandatory_md = String::from("*Consequences before commit:*\n");
+    for line in mandatory_lines {
+        mandatory_md.push_str("• ");
+        mandatory_md.push_str(line);
+        mandatory_md.push('\n');
+    }
+    truncate_mrkdwn_block(&mut mandatory_md);
+
+    let mut modal_blocks = vec![
+        json!({
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": summary_text,
+            }
+        }),
+        json!({
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": mandatory_md,
+            }
+        }),
+    ];
+
+    if !note_routing_lines.is_empty() {
+        let mut notes_md = String::from("*Note routing:*\n");
+        for line in note_routing_lines {
+            notes_md.push_str("• ");
+            notes_md.push_str(line);
+            notes_md.push('\n');
+        }
+        truncate_mrkdwn_block(&mut notes_md);
+        modal_blocks.push(json!({
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": notes_md,
+            }
+        }));
+    }
+
+    let title_text = truncate_slack_label(&format!("Confirm: {option}"), SLACK_LABEL_MAX_CHARS);
+    let submit_text = truncate_slack_label("Confirm decision", SLACK_LABEL_MAX_CHARS);
+    let close_text = truncate_slack_label("Cancel", SLACK_LABEL_MAX_CHARS);
+
+    json!({
+        "type": "modal",
+        "callback_id": "yunta:confirm",
+        "title": {
+            "type": "plain_text",
+            "text": title_text,
+        },
+        "submit": {
+            "type": "plain_text",
+            "text": submit_text,
+        },
+        "close": {
+            "type": "plain_text",
+            "text": close_text,
+        },
+        "private_metadata": private_metadata,
+        "blocks": modal_blocks,
+    })
+}
+
+fn truncate_mrkdwn_block(md: &mut String) {
+    if md.len() > SLACK_TEXT_LIMIT {
+        let mut end = SLACK_TEXT_LIMIT.saturating_sub(SLACK_ELLIPSIS_CHARS);
+        while end > 0 && !md.is_char_boundary(end) {
+            end -= 1;
+        }
+        md.truncate(end);
+        md.push_str("...");
     }
 }
 
@@ -138,4 +351,126 @@ fn messages_to_blocks(rendered: Vec<Message>) -> (String, Vec<Block<'static>>) {
         .map(|m| markdown_section_block(m.markdown))
         .collect();
     (plain, blocks)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use yunta_domain::document::{FindingSeverity, Part};
+    use yunta_domain::event::DecisionKind;
+    use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId};
+    use yunta_protocol::views::{
+        DecisionMenuEntry, DecisionView, FindingView, NoteDestination, NoteState, NoteView,
+    };
+
+    use super::*;
+
+    #[test]
+    fn confirmation_modal_separates_note_routing_so_mandatory_disclosures_never_truncate() {
+        let mut notes = Vec::new();
+        let mut note_routing = Vec::new();
+        for idx in 0..30 {
+            let part = Part::ChangedFile {
+                path: format!("src/deeply/nested/module_{idx}/implementation_file.rs"),
+            };
+            notes.push(NoteView {
+                index: idx + 1,
+                author: "alice".to_string(),
+                part: part.clone(),
+                passage: None,
+                quoted_lines: Vec::new(),
+                text: "Ensure careful review".to_string(),
+                state: NoteState::Pending,
+                answers: Vec::new(),
+                passage_status: None,
+            });
+            note_routing.push(NoteDestination {
+                part,
+                passage: None,
+                target_kind: "node".to_string(),
+                target_name: Some("plan".to_string()),
+                builder_cannot_edit_proof: false,
+            });
+        }
+        let mut diff_files = BTreeMap::new();
+        diff_files.insert(
+            "src/lib.rs".to_string(),
+            vec![(1, "pub fn x() {}".to_string())],
+        );
+        let mut settles_findings = BTreeMap::new();
+        settles_findings.insert("major".to_string(), 1);
+        let decision = DecisionView {
+            id: DecisionId::example(),
+            run: RunId::example(),
+            kind: DecisionKind::Gate,
+            node: NodePath::parse("approve").expect("node"),
+            open: true,
+            question: "Approve?".into(),
+            menu: vec![DecisionMenuEntry {
+                option: OptionId::parse("approve").expect("opt"),
+                offered: true,
+                not_offered_reason: None,
+                to_node: None,
+                next_round: None,
+                max_rounds: None,
+                next_nodes: Vec::new(),
+                next_task_count: None,
+                settles_findings,
+                note_routing,
+                recommended: false,
+            }],
+            recommendation: None,
+            plan: None,
+            questions: None,
+            document_deliverers: BTreeMap::new(),
+            base_criteria: Vec::new(),
+            proof_files: BTreeMap::new(),
+            diff_files,
+            findings: vec![FindingView {
+                id: "F-1".into(),
+                severity: FindingSeverity::Major,
+                summary: "Unverified TLS certificate pinning".into(),
+                location: Some("src/lib.rs:1".into()),
+                settled: false,
+                proposed_criterion: None,
+                answer: None,
+            }],
+            notes,
+            previous_round: None,
+            resolved_option: None,
+            resolved_text: None,
+        };
+        let places = decision_review_places(&decision);
+        assert_eq!(places.first().map(String::as_str), Some("overview"));
+        assert!(places.iter().any(|p| p == "file:src/lib.rs"));
+        assert!(places.iter().any(|p| p == "findings"));
+
+        let modal = build_confirmation_modal(
+            &decision,
+            &OptionId::parse("approve").expect("opt"),
+            7,
+            &BTreeSet::new(),
+            "{}",
+        );
+        let blocks = modal["blocks"].as_array().expect("blocks array");
+        assert!(
+            blocks.len() >= 3,
+            "expected summary + mandatory disclosures + separate note-routing block, got {blocks:?}"
+        );
+        let mandatory_text = blocks[1]["text"]["text"].as_str().expect("mandatory text");
+        let routing_text = blocks[2]["text"]["text"].as_str().expect("routing text");
+        assert!(
+            mandatory_text.contains("major") || mandatory_text.contains("findings"),
+            "mandatory block must retain major findings despite 30 long notes: {mandatory_text}"
+        );
+        assert!(
+            mandatory_text.contains("unopened") || mandatory_text.contains("overview"),
+            "mandatory block must retain unopened places despite 30 long notes: {mandatory_text}"
+        );
+        assert!(
+            routing_text.contains("Note routing:"),
+            "note routing must live in separate block: {routing_text}"
+        );
+    }
 }

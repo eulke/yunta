@@ -180,6 +180,12 @@ impl OutboxHub {
             .map_or_else(SecretRedactor::default, |f| f())
     }
 
+    /// Returns `true` when this outbox persists events to a durable [`ControlStore`].
+    #[must_use]
+    pub fn is_persistent(&self) -> bool {
+        self.store.is_some()
+    }
+
     /// Wakes the background HTTP webhook delivery worker immediately.
     pub fn notify_deliveries(&self) {
         self.notify.notify_one();
@@ -187,10 +193,27 @@ impl OutboxHub {
 
     /// Appends one outward public event, atomically enqueues pending webhook deliveries,
     /// wakes any background worker, and returns the monotonic global `position`.
-    pub fn record(&self, kind: &str, run_id: RunId, mut payload: serde_json::Value) -> u64 {
+    pub fn record(&self, kind: &str, run_id: RunId, payload: serde_json::Value) -> u64 {
+        self.record_checked(kind, run_id, payload).unwrap_or(0)
+    }
+
+    /// Appends one outward public event, atomically enqueues pending webhook deliveries,
+    /// wakes any background worker, and returns an error if persistence fails.
+    pub fn record_checked(
+        &self,
+        kind: &str,
+        run_id: RunId,
+        mut payload: serde_json::Value,
+    ) -> Result<u64, ProtocolError> {
         mirror_decision_id_field(&mut payload);
         if let Some(ref db) = self.store {
-            let payload_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+            let payload_json = serde_json::to_string(&payload).map_err(|e| {
+                ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("outbox_serialize"),
+                    format!("failed to serialize outbox payload: {e}"),
+                )
+            })?;
             let pos = db
                 .append_public_event_and_enqueue_webhooks(
                     current_epoch_ms(),
@@ -198,13 +221,17 @@ impl OutboxHub {
                     run_id.as_str(),
                     &payload_json,
                 )
-                .unwrap_or(0);
+                .map_err(store_err)?;
             self.notify_deliveries();
-            return pos;
+            return Ok(pos);
         }
-        let Ok(mut guard) = self.inner.lock() else {
-            return 0;
-        };
+        let mut guard = self.inner.lock().map_err(|_| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("outbox_lock"),
+                "outbox mutex poisoned",
+            )
+        })?;
         guard.next_position = guard.next_position.saturating_add(1);
         let pos = guard.next_position;
         guard.events.push(PublicEventRecord {
@@ -215,7 +242,7 @@ impl OutboxHub {
         });
         drop(guard);
         self.notify_deliveries();
-        pos
+        Ok(pos)
     }
 
     /// Reads a page of public events after `params.since` or the cursor saved for `params.reader`.

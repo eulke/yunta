@@ -191,6 +191,22 @@ impl<'a> CommandCtx<'a> {
         render_error_output(err, self.flags, self.stream)
     }
 
+    pub(crate) fn render_usage_error(
+        &self,
+        rule: &str,
+        human_stderr: &str,
+        exit_code: u8,
+    ) -> CliOutput {
+        if self.flags.json {
+            let err = ProtocolError::invalid(rule, human_stderr.trim());
+            let mut out = render_error_output(&err, self.flags, self.stream);
+            out.exit_code = exit_code;
+            out
+        } else {
+            CliOutput::err(human_stderr.to_string(), exit_code)
+        }
+    }
+
     pub(crate) fn draw(&self, doc: &Document, is_stderr: bool) -> String {
         draw_doc(doc, self.flags, is_stderr, self.stream)
     }
@@ -230,6 +246,7 @@ pub fn determine_auto_open_tui(
     env: impl Fn(&str) -> Option<String>,
 ) -> AutoOpenTarget {
     if cli.json
+        || cli.tsv
         || !stdin_tty
         || !stdout_tty
         || env("TERM").as_deref() == Some("dumb")
@@ -419,6 +436,30 @@ pub fn prescan_color_when(args: &[OsString]) -> ColorWhen {
         .map_or(ColorWhen::Auto, ColorWhen::from)
 }
 
+/// Pre-scans argv before `--` to detect whether `--json` was requested even when
+/// full `clap` argument parsing fails.
+#[must_use]
+pub fn prescan_json_flag(args: &[OsString]) -> bool {
+    let before_terminator = args.split(|arg| arg == "--").next().unwrap_or(args);
+    before_terminator.iter().skip(1).any(|arg| arg == "--json")
+}
+
+/// Renders a `clap::Error` respecting `--json` (emitting pure JSON on stderr with exit `2`
+/// for parse failures while keeping help/version on stdout with exit `0`).
+#[must_use]
+pub fn render_clap_error_output(err: &clap::Error, json_mode: bool) -> CliOutput {
+    let code = u8::try_from(err.exit_code()).unwrap_or(2);
+    if !err.use_stderr() {
+        return CliOutput::ok(err.render().ansi().to_string());
+    }
+    if json_mode {
+        let proto = ProtocolError::invalid("cli_usage", err.render().to_string().trim());
+        let pretty = serde_json::to_string_pretty(&proto).unwrap_or_else(|_| proto.to_string());
+        return CliOutput::err(format!("{pretty}\n"), code.max(2));
+    }
+    CliOutput::err(err.render().ansi().to_string(), code)
+}
+
 /// Parses a `--note` address such as `task:global-flag` or
 /// `4-6@task:global-flag:crates/cli/src/pack.rs` into `(Part, Option<Passage>)`.
 pub use yunta_client::bridge::parse_note_address;
@@ -447,16 +488,42 @@ pub async fn run_cli_with_context(
     let (stdout_paint, stderr_paint) = stream.stream_paints(color);
     match crate::help::parse_cli(&argv, stdout_paint, stderr_paint) {
         Ok(cli) => execute_parsed(cli, transport, stream).await,
-        Err(err) => {
-            let rendered = err.render().ansi().to_string();
-            let code = u8::try_from(err.exit_code()).unwrap_or(2);
-            if err.use_stderr() {
-                CliOutput::err(rendered, code)
-            } else {
-                CliOutput::ok(rendered)
+        Err(err) => render_clap_error_output(&err, prescan_json_flag(&argv)),
+    }
+}
+
+async fn handle_list_runs(ctx: &CommandCtx<'_>, all: bool) -> CliOutput {
+    let val = match ctx.invoke(Method::RunList, json!({ "all": all })).await {
+        Ok(v) => v,
+        Err(err) => return ctx.render_error(&err),
+    };
+    if !all && !ctx.flags.json && !ctx.flags.tsv {
+        if let Ok(page) = serde_json::from_value::<
+            yunta_protocol::views::Page<yunta_protocol::views::RunView>,
+        >(val.clone())
+        {
+            if !page.items.is_empty() {
+                let all_val = match ctx.invoke(Method::RunList, json!({ "all": true })).await {
+                    Ok(v) => v,
+                    Err(err) => return ctx.render_error(&err),
+                };
+                let all_ids: Vec<yunta_domain::id::RunId> = match serde_json::from_value::<
+                    yunta_protocol::views::Page<yunta_protocol::views::RunView>,
+                >(all_val)
+                {
+                    Ok(p) => p.items.into_iter().map(|r| r.id).collect(),
+                    Err(err) => {
+                        return ctx.render_error(&ProtocolError::internal(format!(
+                            "failed to decode full run list for suffix disambiguation: {err}"
+                        )));
+                    }
+                };
+                let doc = yunta_render::views::render_run_list_with_all_ids(&page.items, &all_ids);
+                return CliOutput::ok(ctx.draw(&doc, false));
             }
         }
     }
+    ctx.format_output(Method::RunList, &val, None)
 }
 
 /// Executes an already-parsed [`Cli`] command against `transport`.
@@ -473,7 +540,7 @@ pub async fn execute_parsed(
     };
 
     let Some(command) = cli.command else {
-        return ctx.exec(Method::RunList, json!({ "all": false })).await;
+        return handle_list_runs(&ctx, false).await;
     };
 
     match command {
@@ -499,7 +566,7 @@ pub async fn execute_parsed(
         } => workflows::handle_graph(&ctx, workflow, run, format).await,
         Command::List { runs, all } => {
             if runs {
-                ctx.exec(Method::RunList, json!({ "all": all })).await
+                handle_list_runs(&ctx, all).await
             } else {
                 ctx.exec(Method::WorkflowList, json!({})).await
             }
@@ -532,7 +599,18 @@ pub async fn execute_parsed(
             ctx.exec(Method::RunDelete, json!({ "run_id": run, "force": force }))
                 .await
         }
-        Command::Prune { finished, dry_run } => {
+        Command::Prune {
+            finished,
+            dry_run,
+            apply,
+        } => {
+            if !dry_run && !apply {
+                return ctx.render_usage_error(
+                    "missing_prune_mode",
+                    "yunta prune: specify `--dry-run` to preview or `--apply` to delete eligible runs\n",
+                    2,
+                );
+            }
             ctx.exec(
                 Method::RunPrune,
                 json!({ "include_finished": finished, "dry_run": dry_run }),
@@ -549,7 +627,11 @@ pub async fn execute_parsed(
                 ctx.exec(Method::RunVerify, json!({ "run_id": run_id }))
                     .await
             } else {
-                CliOutput::err("yunta verify: specify `<run>` or `--queue-item <id>`\n".into(), 2)
+                ctx.render_usage_error(
+                    "missing_verify_target",
+                    "yunta verify: specify `<run>` or `--queue-item <id>`\n",
+                    2,
+                )
             }
         }
         Command::Stats { run, workflow } => {
@@ -648,22 +730,61 @@ pub fn format_method_output(
     stream: StreamContext,
     graph_format: Option<&str>,
 ) -> CliOutput {
+    let validation_failed = matches!(method, Method::WorkflowCheck | Method::ConfigCheck)
+        && val.get("ok").and_then(Value::as_bool) == Some(false);
     let check_failed = matches!(
         method,
-        Method::WorkflowCheck
-            | Method::ConfigCheck
-            | Method::RunVerify
-            | Method::MergeQueueVerify
-            | Method::InitiativeCheck
-            | Method::PackAudit
+        Method::RunVerify | Method::MergeQueueVerify | Method::InitiativeCheck | Method::PackAudit
     ) && val.get("ok").and_then(Value::as_bool) == Some(false);
+    let exit_code = if validation_failed {
+        2
+    } else if check_failed {
+        1
+    } else {
+        0
+    };
+
+    if method == Method::WorkflowGraph {
+        if matches!(graph_format, Some("mermaid" | "dot")) && (flags.json || flags.tsv) {
+            if flags.json {
+                let err = ProtocolError::invalid(
+                    "conflicting_output_format",
+                    "`--format mermaid|dot` cannot be combined with `--json` or `--tsv`",
+                );
+                let mut out = render_error_output(&err, flags, stream);
+                out.exit_code = 2;
+                return out;
+            }
+            return CliOutput::err(
+                "yunta graph: `--format mermaid|dot` cannot be combined with `--json` or `--tsv`\n"
+                    .into(),
+                2,
+            );
+        }
+        if graph_format == Some("json") {
+            let pretty = serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string());
+            return CliOutput::ok(format!("{pretty}\n"));
+        }
+    }
 
     if flags.json {
         let pretty = serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string());
         return CliOutput {
             stdout: format!("{pretty}\n"),
             stderr: String::new(),
-            exit_code: u8::from(check_failed),
+            exit_code,
+        };
+    }
+
+    if flags.tsv {
+        let tsv = format_tsv_output(method, val).unwrap_or_else(|| {
+            let compact = serde_json::to_string(val).unwrap_or_else(|_| val.to_string());
+            tsv_line(&[compact])
+        });
+        return CliOutput {
+            stdout: tsv,
+            stderr: String::new(),
+            exit_code,
         };
     }
 
@@ -695,15 +816,168 @@ pub fn format_method_output(
     }
 
     if let Some(doc) = yunta_render::views::render_method_result(method, val) {
-        let rendered = draw_doc(&doc, flags, check_failed, stream);
-        if check_failed {
-            return CliOutput::err(rendered, 1);
+        let is_err = exit_code != 0;
+        let rendered = draw_doc(&doc, flags, is_err, stream);
+        if is_err {
+            return CliOutput::err(rendered, exit_code);
         }
         return CliOutput::ok(rendered);
     }
 
     let pretty = serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string());
-    CliOutput::ok(format!("{pretty}\n"))
+    CliOutput {
+        stdout: format!("{pretty}\n"),
+        stderr: String::new(),
+        exit_code,
+    }
+}
+
+/// Escapes one TSV field (`\\`, `\t`, `\n`, `\r`, and control characters) so records
+/// are strictly pipe-safe with literal `\t` column separators and trailing `\n`.
+fn escape_tsv_field(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub(super) fn tsv_line(fields: &[String]) -> String {
+    let escaped: Vec<String> = fields.iter().map(|f| escape_tsv_field(f)).collect();
+    format!("{}\n", escaped.join("\t"))
+}
+
+/// Formats protocol payloads into deterministic headerless TSV for `--tsv` pipelines.
+fn format_tsv_output(method: Method, val: &Value) -> Option<String> {
+    match method {
+        Method::RunGet
+        | Method::RunStart
+        | Method::RunStop
+        | Method::RunResume
+        | Method::RunGrant
+        | Method::RunClose
+        | Method::RunSync
+        | Method::DecisionResolve => {
+            let run = serde_json::from_value::<yunta_protocol::views::RunView>(val.clone()).ok()?;
+            let status = yunta_render::views::run_status_label(run.status).to_string();
+            let req = run.request.as_deref().unwrap_or("");
+            Some(tsv_line(&[
+                run.id.as_str().to_string(),
+                status,
+                run.workflow,
+                run.revision.to_string(),
+                req.to_string(),
+            ]))
+        }
+        Method::RunList => {
+            let page = serde_json::from_value::<
+                yunta_protocol::views::Page<yunta_protocol::views::RunView>,
+            >(val.clone())
+            .ok()?;
+            let mut out = String::new();
+            for run in yunta_render::views::ordered_runs(&page.items) {
+                let status = yunta_render::views::run_status_label(run.status).to_string();
+                let req = run.request.as_deref().unwrap_or("");
+                out.push_str(&tsv_line(&[
+                    run.id.as_str().to_string(),
+                    status,
+                    run.workflow.clone(),
+                    run.revision.to_string(),
+                    req.to_string(),
+                ]));
+            }
+            Some(out)
+        }
+        Method::WorkflowList => {
+            let page = serde_json::from_value::<
+                yunta_protocol::views::Page<yunta_protocol::views::WorkflowSummaryView>,
+            >(val.clone())
+            .ok()?;
+            let mut out = String::new();
+            for wf in page.items {
+                let place = match wf.place {
+                    yunta_protocol::views::WorkflowPlace::Project => "project".to_string(),
+                    yunta_protocol::views::WorkflowPlace::Person => "person".to_string(),
+                    yunta_protocol::views::WorkflowPlace::OtherProject { project } => {
+                        format!("project:{project}")
+                    }
+                };
+                out.push_str(&tsv_line(&[
+                    wf.name,
+                    place,
+                    wf.node_count.to_string(),
+                    wf.description,
+                ]));
+            }
+            Some(out)
+        }
+        Method::WorkflowGraph => {
+            let graph = serde_json::from_value::<WorkflowGraphView>(val.clone()).ok()?;
+            let mut out = String::new();
+            for n in graph.nodes {
+                out.push_str(&tsv_line(&[
+                    "node".to_string(),
+                    n.id,
+                    n.kind,
+                    n.status.unwrap_or_default(),
+                    n.standby.to_string(),
+                ]));
+            }
+            for e in graph.edges {
+                out.push_str(&tsv_line(&[
+                    "edge".to_string(),
+                    e.from,
+                    e.to,
+                    e.kind,
+                    e.label,
+                ]));
+            }
+            Some(out)
+        }
+        Method::RunPrune => {
+            let res =
+                serde_json::from_value::<yunta_protocol::methods::RunPruneResult>(val.clone())
+                    .ok()?;
+            let action = if res.dry_run { "preview" } else { "pruned" };
+            let mut out = String::new();
+            for id in res.deleted_runs {
+                out.push_str(&tsv_line(&[
+                    action.to_string(),
+                    id.as_str().to_string(),
+                    res.removed_trees.len().to_string(),
+                    res.reclaimed_bytes.to_string(),
+                ]));
+            }
+            Some(out)
+        }
+        Method::DecisionNote => {
+            let dec =
+                serde_json::from_value::<yunta_protocol::views::DecisionView>(val.clone()).ok()?;
+            let mut out = String::new();
+            if let Some(last) = dec.notes.last() {
+                let (p_start, p_end) = last.passage.map_or((String::new(), String::new()), |p| {
+                    (p.start.to_string(), p.end.to_string())
+                });
+                out.push_str(&tsv_line(&[
+                    dec.run.as_str().to_string(),
+                    dec.id.as_str().to_string(),
+                    last.part.to_string(),
+                    p_start,
+                    p_end,
+                    last.text.clone(),
+                ]));
+            }
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
 /// Renders a [`ProtocolError`] to [`CliOutput`] honoring `--json`, color, and TTY width.
@@ -742,8 +1016,19 @@ pub fn draw_doc(
         .and_then(|c| u16::try_from(c).ok())
         .filter(|&c| c > 0)
         .map(|cols| (cols, DEFAULT_CLI_ROWS));
+    let glyphs_override = flags.glyphs;
     let env = TerminalEnv::from_lookup_with_size(
-        |k| std::env::var(k).ok(),
+        |k| {
+            if k == YUNTA_ENV_NAMES.glyphs {
+                if let Some(g) = glyphs_override {
+                    return Some(match g {
+                        surco_term::GlyphSet::Ascii => "ascii".to_string(),
+                        surco_term::GlyphSet::Unicode => "unicode".to_string(),
+                    });
+                }
+            }
+            std::env::var(k).ok()
+        },
         &YUNTA_ENV_NAMES,
         stream.stdout_tty,
         stream.stderr_tty,

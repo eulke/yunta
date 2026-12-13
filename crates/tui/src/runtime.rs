@@ -20,12 +20,13 @@ use surco_cli::ColorWhen;
 use surco_tty::{KeyCode, RawOptions, RawTerminal, Reader, TtyEvent};
 use tokio::sync::{broadcast, mpsc};
 use yunta_client::core::ClientCore;
-use yunta_protocol::error::ProtocolError;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::Method;
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{RunView, RunViewSurface};
 
 use crate::backend::SurcoTtyBackend;
+use crate::editor::run_external_editor;
 use crate::intent::{decode_push_notification, Effect, News, PushOutcome};
 use crate::state::{InitialView, TuiApp, TuiExit};
 use crate::theme::TuiTheme;
@@ -35,8 +36,9 @@ use crate::views::render_frame;
 const PUSH_REDRAW_COALESCE_MS: u64 = 60;
 
 /// Minimum interval in milliseconds between consecutive `Enter` keystrokes before treating
-/// the second press as an OS auto-repeat burst on an armed confirmation (`60..150 ms` repeat rates).
-const ENTER_REPEAT_GUARD_MS: u64 = 180;
+/// the second press as an OS auto-repeat burst on an armed confirmation (`250..500 ms` initial
+/// OS repeat delay + `33..80 ms` repeat cadence).
+const ENTER_REPEAT_GUARD_MS: u64 = 600;
 
 /// Connection lifecycle and push notification events delivered by a [`TuiTransport`].
 #[derive(Debug, Clone)]
@@ -355,11 +357,33 @@ async fn resync_after_lag(
             .await
         {
             if let Ok(run) = serde_json::from_value::<RunView>(val) {
-                // best-effort: refresh active_run and open plan_review after lag recovery.
+                let open_dec_id = run.decisions.iter().find(|d| d.open).map(|d| d.id.clone());
+                let rid = run.id.clone();
+                // best-effort: refresh active_run after lag recovery.
                 let _ = mail.send(News::RunUpdated(run));
+                if let Some(dec_id) = open_dec_id {
+                    let dec_news = execute_effect(
+                        tx,
+                        Effect::GetDecision {
+                            run_id: rid,
+                            decision_id: dec_id,
+                        },
+                    )
+                    .await;
+                    // best-effort: refresh open plan_review BEFORE clearing resyncing guard.
+                    let _ = mail.send(dec_news);
+                }
             }
         }
     }
+    // Clear `resyncing` ONLY AFTER run list, merge queue, watched run, and open decision
+    // snapshots have all been enqueued on the ordered FIFO channel.
+    // best-effort: receiver may close during shutdown.
+    let _ = mail.send(News::ConnectionChanged {
+        connected: true,
+        resyncing: false,
+        detail: None,
+    });
 }
 
 async fn forward_notification(
@@ -396,14 +420,156 @@ async fn forward_notification(
     }
 }
 
+async fn fetch_run_revision(
+    transport: &dyn TuiTransport,
+    run_id: &yunta_domain::id::RunId,
+) -> Option<u64> {
+    transport
+        .invoke(Method::RunGet, json!({ "run_id": run_id.as_str() }))
+        .await
+        .ok()
+        .and_then(|v| serde_json::from_value::<RunView>(v).ok())
+        .map(|r| r.revision)
+}
+
+/// Maximum snapshot-consistency retries when reading a decision alongside its run revision.
+const MAX_DECISION_SNAPSHOT_ATTEMPTS: usize = 2;
+
 /// Executes one [`Effect`] asynchronously against `transport` and decodes its
 /// protocol response into [`News`].
 pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> News {
+    // Snapshot-bound revision fetches guarantee out-of-order replies can never be stamped
+    // with a newer run revision than the payload they actually contain.
+    match &effect {
+        Effect::GetDecision {
+            run_id,
+            decision_id,
+        } => {
+            let params = effect.to_rpc_params();
+            let mut last_dec: Option<(yunta_protocol::views::DecisionView, Option<u64>)> = None;
+            for _ in 0..MAX_DECISION_SNAPSHOT_ATTEMPTS {
+                let rev_before = fetch_run_revision(transport, run_id).await;
+                let val = match transport.invoke(Method::DecisionGet, params.clone()).await {
+                    Ok(v) => v,
+                    Err(err) => return News::Error(err),
+                };
+                let dec: yunta_protocol::views::DecisionView = match serde_json::from_value(val) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        return News::Error(ProtocolError::new(
+                            ErrorCode::Internal,
+                            Some("decode_response"),
+                            format!("failed to decode decision `{decision_id}`: {err}"),
+                        ));
+                    }
+                };
+                let rev_after = fetch_run_revision(transport, run_id).await;
+                if rev_before.is_some() && rev_before == rev_after {
+                    return News::DecisionLoaded {
+                        decision: dec,
+                        revision: rev_before,
+                    };
+                }
+                // Fail-closed lower bound: never stamp with rev_after when revision moved mid-read.
+                last_dec = Some((dec, rev_before));
+            }
+            if let Some((decision, revision)) = last_dec {
+                return News::DecisionLoaded { decision, revision };
+            }
+        }
+        Effect::AddNote {
+            run_id,
+            submission_id,
+            ..
+        } => {
+            let rev_before = fetch_run_revision(transport, run_id).await;
+            let params = effect.to_rpc_params();
+            let val = match transport.invoke(Method::DecisionNote, params).await {
+                Ok(v) => v,
+                Err(err) => return News::Error(err),
+            };
+            let dec: yunta_protocol::views::DecisionView = match serde_json::from_value(val) {
+                Ok(d) => d,
+                Err(err) => {
+                    return News::Error(ProtocolError::new(
+                        ErrorCode::Internal,
+                        Some("decode_response"),
+                        format!("failed to decode saved note decision: {err}"),
+                    ));
+                }
+            };
+            let rev_after = fetch_run_revision(transport, run_id).await;
+            // Only advance the stamped review revision directly when exactly one event
+            // (our own note) landed; otherwise keep fail-closed `rev_before` (or `None`
+            // if the pre-note read failed) so TUI refreshes rather than stamping an
+            // unchecked post-note revision.
+            let revision = match (rev_before, rev_after) {
+                (Some(before), Some(after)) if after == before.saturating_add(1) => Some(after),
+                (Some(before), _) => Some(before),
+                (None, _) => None,
+            };
+            return News::NoteSaved {
+                decision: dec,
+                revision,
+                submission_id: *submission_id,
+            };
+        }
+        Effect::GetWorkflowGraph {
+            run_id: Some(rid), ..
+        } => {
+            let rev_before = fetch_run_revision(transport, rid).await;
+            let params = effect.to_rpc_params();
+            return match transport.invoke(Method::WorkflowGraph, params).await {
+                Ok(val) => match serde_json::from_value(val) {
+                    Ok(graph) => News::WorkflowGraphLoaded {
+                        run_id: Some(rid.clone()),
+                        graph,
+                        revision: rev_before,
+                    },
+                    Err(err) => News::Error(ProtocolError::new(
+                        ErrorCode::Internal,
+                        Some("decode_response"),
+                        format!("failed to decode workflow graph: {err}"),
+                    )),
+                },
+                Err(err) => News::Error(err),
+            };
+        }
+        _ => {}
+    }
+
     let method = effect.method();
     let params = effect.to_rpc_params();
     match transport.invoke(method, params).await {
         Ok(val) => effect.decode_response(val),
-        Err(err) => News::Error(err),
+        Err(err) => match (&effect, err.code) {
+            (Effect::GetMetricsSummary, ErrorCode::Forbidden | ErrorCode::Refused) => {
+                News::MetricsPolicyDisabled(err.fix)
+            }
+            (Effect::SaveWorkflow { name, .. }, ErrorCode::Conflict) => {
+                News::WorkflowSaveConflict {
+                    name: name.clone(),
+                    message: err.fix,
+                }
+            }
+            (Effect::SaveConfig { scope, .. }, ErrorCode::Conflict) => News::ConfigSaveConflict {
+                scope: *scope,
+                message: err.fix,
+            },
+            (Effect::CheckWorkflow { name, .. } | Effect::SaveWorkflow { name, .. }, _) => {
+                News::EditorSaveFailed {
+                    label: format!("{name}.yaml"),
+                    error: err,
+                }
+            }
+            (Effect::CheckConfig { scope, .. } | Effect::SaveConfig { scope, .. }, _) => {
+                News::EditorSaveFailed {
+                    label: format!("{}.config.yaml", scope.as_str()),
+                    error: err,
+                }
+            }
+            _ => News::Error(err),
+        },
     }
 }
 
@@ -423,7 +589,21 @@ pub fn run_tui_with_initial_view<T: TuiTransport + 'static>(
     color: ColorWhen,
     initial: InitialView,
 ) -> Result<TuiExit, TuiError> {
-    let theme = TuiTheme::detect(color);
+    run_tui_with_options(transport, runtime, color, None, initial)
+}
+
+/// Runs [`TuiApp`] full-screen with an optional explicit glyph-set override (`--glyphs`).
+pub fn run_tui_with_options<T: TuiTransport + 'static>(
+    transport: Arc<T>,
+    runtime: tokio::runtime::Handle,
+    color: ColorWhen,
+    glyph_override: Option<surco_term::GlyphSet>,
+    initial: InitialView,
+) -> Result<TuiExit, TuiError> {
+    let mut theme = TuiTheme::detect(color);
+    if let Some(g) = glyph_override {
+        theme.glyphs = g;
+    }
     let options = RawOptions::default()
         .alt_screen(true)
         .bracketed_paste(true)
@@ -512,6 +692,10 @@ async fn event_loop<T: TuiTransport + 'static>(
                     if let Some(news) = maybe_news {
                         let follow_up = app.apply_news(news);
                         performer.dispatch_all(follow_up, news_tx);
+                        if run_pending_editor(terminal, reader, app, performer, news_tx)? {
+                            pending_redraw_deadline = None;
+                            terminal.draw(|frame| render_frame(frame, app, theme))?;
+                        }
                     }
                 }
             }
@@ -533,7 +717,11 @@ async fn event_loop<T: TuiTransport + 'static>(
                     if let Some(news) = maybe_news {
                         let follow_up = app.apply_news(news);
                         performer.dispatch_all(follow_up, news_tx);
-                        pending_redraw_deadline = Some(tokio::time::Instant::now() + coalesce);
+                        if run_pending_editor(terminal, reader, app, performer, news_tx)? {
+                            terminal.draw(|frame| render_frame(frame, app, theme))?;
+                        } else {
+                            pending_redraw_deadline = Some(tokio::time::Instant::now() + coalesce);
+                        }
                     }
                 }
             }
@@ -569,6 +757,10 @@ fn handle_tty_event<T: TuiTransport + 'static>(
                 suspend_and_recover(terminal, reader, app)?;
                 return Ok(None);
             }
+            let ran_editor = run_pending_editor(terminal, reader, app, performer, news_tx)?;
+            if ran_editor {
+                return Ok(None);
+            }
             Ok(outcome.exit)
         }
         TtyEvent::Paste(raw) => {
@@ -602,18 +794,65 @@ fn handle_tty_event<T: TuiTransport + 'static>(
     }
 }
 
+fn run_pending_editor<T: TuiTransport + 'static>(
+    terminal: &mut Terminal<SurcoTtyBackend<&mut RawTerminal>>,
+    reader: &Reader,
+    app: &mut TuiApp,
+    performer: &DaemonPerformer<T>,
+    news_tx: &mpsc::UnboundedSender<News>,
+) -> Result<bool, TuiError> {
+    let Some(req) = app.take_pending_editor_request() else {
+        return Ok(false);
+    };
+    let outcome = terminal
+        .backend_mut()
+        .sink_mut()
+        .with_released_terminal(Some(reader), || run_external_editor(&req))?;
+    if let Ok(sz) = terminal.size() {
+        app.on_resize(sz.width, sz.height);
+    }
+    terminal.clear()?;
+    let follow_up = app.apply_editor_outcome(outcome);
+    performer.dispatch_all(follow_up, news_tx);
+    Ok(true)
+}
+
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn suspend_and_recover(
     terminal: &mut Terminal<SurcoTtyBackend<&mut RawTerminal>>,
     reader: &Reader,
     app: &mut TuiApp,
 ) -> Result<(), TuiError> {
-    terminal
+    #[cfg(unix)]
+    let res = terminal
         .backend_mut()
         .sink_mut()
-        .suspend_with_reader(Some(reader))?;
-    if let Ok(sz) = terminal.size() {
-        app.on_resize(sz.width, sz.height);
+        .with_released_terminal(Some(reader), || {
+            // Use `raise(SIGTSTP)` (thread-directed `pthread_kill`/`tgkill`) rather than
+            // process-directed `kill(getpid(), SIGTSTP)` so a multi-threaded Linux process
+            // cannot return from the syscall and race into `reenter()` before `SIGTSTP`
+            // stops all threads.
+            nix::sys::signal::raise(nix::sys::signal::Signal::SIGTSTP).map_err(io::Error::from)
+        })
+        .and_then(|inner| inner);
+    #[cfg(not(unix))]
+    let res: io::Result<()> = Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "shell suspend is only supported on Unix terminals",
+    ));
+
+    match res {
+        Ok(()) => {
+            if let Ok(sz) = terminal.size() {
+                app.on_resize(sz.width, sz.height);
+            }
+            terminal.clear()?;
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+            app.notice = Some("Shell suspend unavailable on this terminal.".to_string());
+            Ok(())
+        }
+        Err(err) => Err(TuiError::Io(err)),
     }
-    terminal.clear()?;
-    Ok(())
 }

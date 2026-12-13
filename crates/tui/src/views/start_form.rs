@@ -40,18 +40,24 @@ pub(crate) fn render_start_form(frame: &mut Frame<'_>, area: Rect, app: &TuiApp,
     };
 
     let w = usize::from(header_area.width);
+    let (subtitle, sub_style) = if let Some(err) = &app.last_error {
+        (format!("error: {}", err.fix), theme.tone(Tone::Danger))
+    } else if let Some(notice) = &app.notice {
+        (notice.clone(), theme.tone(Tone::Success))
+    } else {
+        (
+            "Pick a workflow, set gates or inputs, and press Enter to launch.".to_string(),
+            theme.muted(),
+        )
+    };
     let header_lines = vec![
         Line::from(Span::styled(
             truncate_to_width("Start a run", w, theme.ellipsis()),
             theme.primary(),
         )),
         Line::from(Span::styled(
-            truncate_to_width(
-                "Pick a workflow, set gates or inputs, and press Enter to launch.",
-                w,
-                theme.ellipsis(),
-            ),
-            theme.muted(),
+            truncate_to_width(&subtitle, w, theme.ellipsis()),
+            sub_style,
         )),
     ];
     frame.render_widget(
@@ -85,7 +91,7 @@ pub(crate) fn render_start_form(frame: &mut Frame<'_>, area: Rect, app: &TuiApp,
     let hints = if app.start_form.typing {
         "Type text | Enter/Esc finish field"
     } else {
-        "Tab next field | j/k cycle | i edit request | g cycle gate | Enter start | Esc back"
+        "Tab field | j/k cycle | i request | g gate | e $EDITOR | Enter start | Esc back"
     };
     render_status_bar(frame, status_area, mode, "Start a run", hints, theme);
 }

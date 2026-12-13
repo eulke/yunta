@@ -141,7 +141,7 @@ pub(crate) fn render_today(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, them
         status_area,
         "NORMAL",
         "Today",
-        "d decide  s start  1 Runs  2 Queue  3 Initiatives  r refresh  q quit",
+        "d decide  s start  1 Runs  2 Queue  3 Packs  4 Health  6 Initiatives  r refresh  q quit",
         theme,
     );
 }
@@ -197,7 +197,7 @@ pub(crate) fn render_work(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme
                 status_area,
                 "NORMAL",
                 "Queue",
-                "j/k move  p pause  u resume  e evict  Enter open run  1 Runs  3 Initiatives  q quit",
+                "j/k move  p pause  u resume  e evict  Enter open run  1 Runs  3 Packs  6 Initiatives  q quit",
                 theme,
             );
         }
@@ -583,7 +583,7 @@ fn render_initiatives(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &T
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn compute_cursor_window(total: usize, selected: Option<usize>, height: usize) -> usize {
+pub(crate) fn compute_cursor_window(total: usize, selected: Option<usize>, height: usize) -> usize {
     if height == 0 || total <= height {
         return 0;
     }
@@ -594,4 +594,9 @@ fn compute_cursor_window(total: usize, selected: Option<usize>, height: usize) -
     clamped
         .saturating_sub(height / 2)
         .min(total.saturating_sub(height))
+}
+
+pub(crate) fn compute_cursor_span(total: usize, selected: usize, height: usize) -> (usize, usize) {
+    let start = compute_cursor_window(total, Some(selected), height);
+    (start, start.saturating_add(height).min(total))
 }

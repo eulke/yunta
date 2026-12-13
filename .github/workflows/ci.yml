@@ -78,7 +78,7 @@ jobs:
         .github
   test-linux:
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -97,6 +97,10 @@ jobs:
       run: cargo build --bin yunta --locked
     - name: workspace unit, integration, and property tests
       run: cargo test --workspace --locked
+    - name: TUI 200-row frame render latency budget
+      run: cargo bench -p yunta-tui --bench render_frame --locked
+    - name: Live POSIX PTY TUI verification gate (release)
+      run: cargo test --release --locked -p yunta --test tui_pty_gate
   test-linux-container:
     runs-on: ubuntu-26.04
     timeout-minutes: 15
@@ -172,7 +176,7 @@ jobs:
         '
   test-macos:
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -187,6 +191,10 @@ jobs:
       run: cargo build --bin yunta --locked
     - name: workspace unit, integration, and property tests
       run: cargo test --workspace --locked
+    - name: TUI 200-row frame render latency budget
+      run: cargo bench -p yunta-tui --bench render_frame --locked
+    - name: Live POSIX PTY TUI verification gate (release)
+      run: cargo test --release --locked -p yunta --test tui_pty_gate
   web:
     runs-on: ubuntu-26.04
     timeout-minutes: 20

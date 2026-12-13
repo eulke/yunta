@@ -197,12 +197,34 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(1_700_000_000);
-    let marker_jwt = sign_jira_jwt(
+    // A Jira Connect JWT omitting `sub` MUST fail closed (403 missing_jira_jwt_sub) so actors cannot be spoofed.
+    let no_sub_jwt = sign_jira_jwt(
         secret,
         &JiraJwtClaims {
             iss: Some("jira".into()),
             aud: None,
             sub: None,
+            qsh: Some(compute_jira_qsh("POST", DEFAULT_JIRA_WEBHOOK_URI)),
+            iat: Some(now_secs),
+            nbf: None,
+            exp: now_secs + 300,
+        },
+    )
+    .unwrap();
+    let no_sub_err = bridge
+        .handle_webhook(&marker_raw, None, Some(&no_sub_jwt))
+        .await
+        .unwrap_err();
+    assert_eq!(no_sub_err.code, yunta_protocol::error::ErrorCode::Forbidden);
+    assert_eq!(no_sub_err.rule.as_deref(), Some("missing_jira_jwt_sub"));
+
+    // Matching `sub` binds actor cleanly and lets anti-loop marker handling succeed.
+    let marker_jwt = sign_jira_jwt(
+        secret,
+        &JiraJwtClaims {
+            iss: Some("jira".into()),
+            aud: None,
+            sub: Some("acct-bob".into()),
             qsh: Some(compute_jira_qsh("POST", DEFAULT_JIRA_WEBHOOK_URI)),
             iat: Some(now_secs),
             nbf: None,
@@ -216,6 +238,19 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
             .await
             .unwrap(),
         JiraWebhookOutcome::IgnoredLoop
+    );
+
+    // Long decision summary must reserve GateLink footer length before truncating body.
+    let mut long_dec = yunta_render::stories::sample_plan_review_decision();
+    long_dec.question = "X".repeat(yunta_bridge_jira::JIRA_COMMENT_LIMIT + 500);
+    let long_md = yunta_bridge_jira::format_jira_decision_markdown(
+        &long_dec,
+        Some("https://yunta.example/runs/r1/decisions/d1?t=abc&place=overview"),
+    );
+    assert!(long_md.len() <= yunta_bridge_jira::JIRA_COMMENT_LIMIT);
+    assert!(
+        long_md.contains("[Review and decide in Yunta](https://yunta.example/runs/r1/decisions/d1?t=abc&place=overview)"),
+        "GateLink footer must survive body truncation"
     );
 
     // 3. External untrusted customer labels `ai-ready` -> creates 1 gated run; duplicate deduplicates!
@@ -714,8 +749,100 @@ async fn jira_bridge_http_server_validates_jwt_qsh_delivers_adf_and_transitions_
         k == "PAY-77" && b["object"]["url"] == "https://github.com/acme/app/pull/55"
     }));
 
+    // 7. Atlassian Connect JWT subject mismatch (`sub` != payload `actor_account_id`) is rejected 403 Forbidden!
+    let spoof_jwt = sign_jira_jwt(
+        secret,
+        &JiraJwtClaims {
+            iss: Some("jira-cloud".into()),
+            aud: Some("yunta-bridge".into()),
+            sub: Some("acct-attacker".into()),
+            qsh: Some(compute_jira_qsh("POST", "/webhook?issue=PAY-79")),
+            iat: Some(now),
+            nbf: Some(now.saturating_sub(5)),
+            exp: now + 300,
+        },
+    )
+    .unwrap();
+    let spoof_payload = serde_json::json!({
+        "webhookEvent": "jira:issue_updated",
+        "timestamp": 1700000105u64,
+        "user": { "accountId": "acct-bob", "accountType": "atlassian" },
+        "issue": {
+            "key": "PAY-79",
+            "fields": {
+                "summary": "Impersonated Jira actor",
+                "labels": ["ai-ready"]
+            }
+        }
+    });
+    let spoof_resp = http
+        .post(format!("{bridge_url}/webhook?issue=PAY-79"))
+        .header("authorization", format!("JWT {spoof_jwt}"))
+        .json(&spoof_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        spoof_resp.status().as_u16(),
+        403,
+        "Jira Connect JWT subject mismatch must fail closed with 403 Forbidden"
+    );
+
     let _ = dispatcher;
     bridge_srv.stop().await;
     jira_task.abort();
     server.stop().await;
+}
+
+#[test]
+fn jira_truncation_closes_open_code_fence_so_adf_preserves_clickable_gatelink() {
+    use std::collections::BTreeMap;
+    use yunta_bridge_jira::{format_jira_decision_markdown, markdown_to_adf, JIRA_COMMENT_LIMIT};
+    use yunta_domain::event::DecisionKind;
+    use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId};
+    use yunta_protocol::views::{DecisionMenuEntry, DecisionView};
+
+    let huge_code_block = format!("```rust\n{}\n```", "let x = 1;\n".repeat(4_000));
+    let dec = DecisionView {
+        id: DecisionId::example(),
+        run: RunId::example(),
+        kind: DecisionKind::Gate,
+        node: NodePath::parse("approve").unwrap(),
+        open: true,
+        question: huge_code_block,
+        menu: vec![DecisionMenuEntry {
+            option: OptionId::parse("approve").unwrap(),
+            offered: true,
+            not_offered_reason: None,
+            to_node: None,
+            next_round: None,
+            max_rounds: None,
+            next_nodes: Vec::new(),
+            next_task_count: None,
+            settles_findings: BTreeMap::new(),
+            note_routing: Vec::new(),
+            recommended: false,
+        }],
+        recommendation: None,
+        plan: None,
+        questions: None,
+        document_deliverers: BTreeMap::new(),
+        base_criteria: Vec::new(),
+        proof_files: BTreeMap::new(),
+        diff_files: BTreeMap::new(),
+        findings: Vec::new(),
+        notes: Vec::new(),
+        previous_round: None,
+        resolved_option: None,
+        resolved_text: None,
+    };
+    let gate_url = "https://yunta.example/runs/run-01/decisions/dec-01?t=secret123&place=overview";
+    let md = format_jira_decision_markdown(&dec, Some(gate_url));
+    assert!(md.len() <= JIRA_COMMENT_LIMIT);
+    let adf = markdown_to_adf(&md);
+    let adf_json = serde_json::to_string(&adf).unwrap();
+    assert!(
+        adf_json.contains("\"type\":\"link\"") && adf_json.contains(gate_url),
+        "ADF output must preserve GateLink as a clickable link node after code-fence truncation: {adf_json}"
+    );
 }

@@ -23,7 +23,7 @@ Yunta separates pure workflow semantics, OS confinement, provider drivers, daemo
 | `yunta-render` | Single prose glossary, proof-file folding, canonical `GraphSpec` builders, `Stories`, and `Document` builders (`wasm32`) | `domain`, `protocol` |
 | `yunta-tui` | Native Ratatui terminal cockpit over `surco-tty`, `surco-tokens`, `TuiApp`, and `DaemonPerformer` | `domain`, `protocol`, `client`, `render` |
 | `yunta-desktop` | Native GPUI desktop workstation: multi-window, PTY, Unix/WSS push (sub-workspace) | `domain`, `protocol`, `client` |
-| `yunta-mcp` | Control MCP stdio server exposing non-internal methods as `<group>_<action>` with JSON and Markdown | `protocol`, `render` |
+| `yunta-mcp` | Control MCP stdio server exposing non-internal methods as `<group>_<action>` with JSON and Markdown | `domain`, `protocol`, `render` |
 | `yunta-bridge-github` | GitHub webhook/PR bridge (`X-Hub-Signature-256`, `yunta-forge`, `events.since`, `/yunta`) | `domain`, `forge`, `protocol`, `client`, `render` |
 | `yunta-bridge-jira` | Jira webhook/REST bridge (HMAC/Connect JWT `qsh`, ADF, transitions, `/yunta`) | `domain`, `protocol`, `client`, `render` |
 | `yunta-bridge-slack` | Slack Events, Slash Commands, Block Kit, `events.since` bridge (`X-Slack-Signature`, `/yunta`) | `domain`, `protocol`, `client`, `render` |

@@ -36,8 +36,9 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use yunta_client::bridge::{
-    execute_bridge_command, http_status_for_error, mint_gate_link, parse_bridge_command,
-    run_event_poller, BridgeCommand, DEFAULT_BRIDGE_POLL_LIMIT, MAX_BRIDGE_WEBHOOK_BODY_BYTES,
+    execute_bridge_command, http_status_for_error, mint_gate_link_with_anchor,
+    parse_bridge_command, primary_decision_anchor, run_event_poller, BridgeCommand,
+    DEFAULT_BRIDGE_POLL_LIMIT, MAX_BRIDGE_WEBHOOK_BODY_BYTES,
 };
 use yunta_client::http::HttpClient;
 use yunta_domain::document::Receipt;
@@ -183,16 +184,69 @@ pub enum JiraWebhookOutcome {
     CommandRelayed { verb: String },
 }
 
-/// Formats a [`DecisionView`] as Jira Markdown (converted via [`markdown_to_adf`]).
+/// Formats a [`DecisionView`] as clean stacked Jira Markdown (converted via [`markdown_to_adf`])
+/// with concise gate metadata, offered options, and an optional GateLink handoff.
 #[must_use]
 pub fn format_jira_decision_markdown(decision: &DecisionView, gate_link: Option<&str>) -> String {
-    let doc = yunta_render::plan::render_decision(decision);
-    let mut md = surco_markdown::description(&doc, JIRA_COMMENT_LIMIT);
-    if let Some(link) = gate_link {
-        md.push_str("\n\n[Review and decide in Yunta](");
-        md.push_str(link);
-        md.push(')');
+    let mut md = format!(
+        "### Yunta gate waiting: {}\n\n- **Run:** `{}`\n- **Gate:** `{}`\n",
+        decision.node,
+        decision.run.short_id(),
+        decision.id
+    );
+    let open_findings = decision.findings.iter().filter(|f| !f.settled).count();
+    if open_findings > 0 {
+        md.push_str(&format!("- **Open findings:** {open_findings}\n"));
     }
+    if !decision.notes.is_empty() {
+        md.push_str(&format!("- **Notes recorded:** {}\n", decision.notes.len()));
+    }
+    if !decision.question.trim().is_empty() {
+        md.push_str(&format!("\n{}\n", decision.question.trim()));
+    }
+    md.push_str("\n**Options:**\n");
+    for entry in decision.menu.iter().filter(|e| e.offered) {
+        let route = match &entry.to_node {
+            Some(node) => format!(" (routes to `{node}`)"),
+            None => " (advances run)".to_string(),
+        };
+        md.push_str(&format!("- `{}`{route}\n", entry.option));
+    }
+    md.push_str("\nReply with `/yunta decide <option>` or `/yunta note <anchor> <text>`.");
+    let footer = gate_link
+        .map(|link| format!("\n\n[Review and decide in Yunta]({link})"))
+        .unwrap_or_default();
+    const FENCE_CLOSE: &str = "\n```";
+    let max_body = JIRA_COMMENT_LIMIT.saturating_sub(footer.len());
+    if md.len() > max_body {
+        let mut end = max_body;
+        while end > 0 && !md.is_char_boundary(end) {
+            end -= 1;
+        }
+        md.truncate(end);
+        // If truncation cut inside an open Markdown code fence, close it so ADF renders
+        // the appended GateLink footer as a clickable link rather than literal code text.
+        let open_fence = md
+            .lines()
+            .filter(|line| line.trim_start().starts_with("```"))
+            .count()
+            % 2
+            == 1;
+        if open_fence {
+            let max_with_fence = JIRA_COMMENT_LIMIT
+                .saturating_sub(footer.len())
+                .saturating_sub(FENCE_CLOSE.len());
+            if md.len() > max_with_fence {
+                let mut fenced_end = max_with_fence;
+                while fenced_end > 0 && !md.is_char_boundary(fenced_end) {
+                    fenced_end -= 1;
+                }
+                md.truncate(fenced_end);
+            }
+            md.push_str(FENCE_CLOSE);
+        }
+    }
+    md.push_str(&footer);
     md
 }
 
@@ -443,7 +497,7 @@ impl JiraBridge {
         hmac_signature_header: Option<&str>,
         jwt_token: Option<&str>,
     ) -> Result<JiraWebhookOutcome, ProtocolError> {
-        authenticate_jira_request(
+        let auth = authenticate_jira_request(
             &self.config,
             method,
             request_uri,
@@ -451,7 +505,8 @@ impl JiraBridge {
             hmac_signature_header,
             jwt_token,
         )?;
-        let ev = parse_jira_webhook_payload(raw_body)?;
+        let mut ev = parse_jira_webhook_payload(raw_body)?;
+        bind_verified_jwt_actor(&mut ev, &auth)?;
         dispatch_jira_event(
             &mut self.client,
             &self.config,
@@ -519,6 +574,11 @@ impl JiraBridge {
     }
 }
 
+enum JiraAuth {
+    Hmac,
+    Jwt { sub: Option<String> },
+}
+
 fn authenticate_jira_request(
     config: &JiraBridgeConfig,
     method: &str,
@@ -526,7 +586,7 @@ fn authenticate_jira_request(
     raw_body: &[u8],
     hmac_signature_header: Option<&str>,
     jwt_token: Option<&str>,
-) -> Result<(), ProtocolError> {
+) -> Result<JiraAuth, ProtocolError> {
     if config.webhook_secret.trim().is_empty() {
         return Err(ProtocolError::new(
             ErrorCode::Unauthenticated,
@@ -537,10 +597,10 @@ fn authenticate_jira_request(
     let sig_ok = hmac_signature_header
         .is_some_and(|sig| verify_jira_signature(&config.webhook_secret, raw_body, sig));
     if sig_ok {
-        return Ok(());
+        return Ok(JiraAuth::Hmac);
     }
     if let Some(jwt) = jwt_token {
-        verify_jira_jwt(
+        let claims = verify_jira_jwt(
             &config.webhook_secret,
             jwt,
             method,
@@ -548,13 +608,48 @@ fn authenticate_jira_request(
             config.expected_jwt_iss.as_deref(),
             config.expected_jwt_aud.as_deref(),
         )?;
-        return Ok(());
+        let sub = claims
+            .sub
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        return Ok(JiraAuth::Jwt { sub });
     }
     Err(ProtocolError::new(
         ErrorCode::Unauthenticated,
         Some("invalid_jira_webhook_auth"),
         "Jira webhook failed HMAC-SHA256 / Atlassian Connect JWT authentication",
     ))
+}
+
+fn bind_verified_jwt_actor(
+    ev: &mut JiraWebhookEvent,
+    auth: &JiraAuth,
+) -> Result<(), ProtocolError> {
+    let JiraAuth::Jwt { sub } = auth else {
+        return Ok(());
+    };
+    let Some(sub) = sub.as_deref() else {
+        return Err(ProtocolError::new(
+            ErrorCode::Forbidden,
+            Some("missing_jira_jwt_sub"),
+            "Jira Connect JWT must carry a non-empty `sub` claim to attribute webhook actors",
+        ));
+    };
+    let payload_actor = ev.actor_account_id.trim();
+    if payload_actor.is_empty() || payload_actor == "unknown" {
+        ev.actor_account_id = sub.to_string();
+        return Ok(());
+    }
+    if payload_actor != sub {
+        return Err(ProtocolError::new(
+            ErrorCode::Forbidden,
+            Some("jira_actor_mismatch"),
+            format!(
+                "Jira Connect JWT subject `{sub}` does not match webhook actor `{payload_actor}`"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn classify_jira_trust(config: &JiraBridgeConfig, ev: &JiraWebhookEvent) -> ContentTrust {
@@ -774,13 +869,16 @@ async fn build_jira_outbound_action(
                         },
                     )
                     .await?;
+                let (anchor_place, anchor_lines) = primary_decision_anchor(&dec);
                 let gate_link = match config.public_url.as_deref() {
-                    Some(base) if !base.trim().is_empty() => mint_gate_link(
+                    Some(base) if !base.trim().is_empty() => mint_gate_link_with_anchor(
                         client,
                         base,
                         &ev.run_id,
                         &did,
                         Some(config.default_project_id.clone()),
+                        anchor_place.as_deref(),
+                        anchor_lines.as_deref(),
                     )
                     .await
                     .ok(),
@@ -1076,7 +1174,7 @@ async fn handle_jira_http_webhook(
         axum::http::uri::PathAndQuery::as_str,
     );
 
-    if let Err(err) = authenticate_jira_request(
+    let auth = match authenticate_jira_request(
         &state.config,
         method.as_str(),
         request_uri,
@@ -1084,15 +1182,25 @@ async fn handle_jira_http_webhook(
         sig_header,
         jwt_token,
     ) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": err }))).into_response();
-    }
+        Ok(auth) => auth,
+        Err(err) => {
+            return (StatusCode::UNAUTHORIZED, Json(json!({ "error": err }))).into_response();
+        }
+    };
 
-    let ev = match parse_jira_webhook_payload(&body) {
+    let mut ev = match parse_jira_webhook_payload(&body) {
         Ok(ev) => ev,
         Err(err) => {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response();
         }
     };
+    if let Err(err) = bind_verified_jwt_actor(&mut ev, &auth) {
+        return (
+            http_status_for_error(err.code),
+            Json(json!({ "error": err })),
+        )
+            .into_response();
+    }
 
     let outcome = {
         let mut client = state.client.lock().await;

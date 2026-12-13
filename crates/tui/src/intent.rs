@@ -17,19 +17,25 @@ use yunta_domain::document::{Part, Passage, Receipt};
 use yunta_domain::event::Event;
 use yunta_domain::id::{DecisionId, OptionId, RunId};
 use yunta_domain::initiative::InitiativeView;
+use yunta_domain::knowledge::KnowledgeSourceSpec;
+use yunta_domain::learning::LearningProposal;
+use yunta_domain::metrics::{FlakyTestRecord, MetricsSummaryView};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    ConfigSaveParams, DecisionGetParams, DecisionNoteParams, DecisionResolveParams,
-    InitiativeIdParams, InitiativeListResult, MergeQueueEvictParams, MergeQueueItemIdParams,
-    MergeQueueStatusView, Method, PolicyStatusView, RunDeleteParams, RunGrantParams, RunListParams,
-    RunPruneParams, RunPruneResult, RunResumeParams, SessionMessageParams, WorkflowGetParams,
-    WorkflowGraphParams,
+    ConfigCheckParams, ConfigSaveParams, DecisionGetParams, DecisionNoteParams,
+    DecisionResolveParams, InitiativeIdParams, InitiativeListResult, KnowledgeSearchHit,
+    KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSourcesResult, KnowledgeSyncParams,
+    KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult, MergeQueueEvictParams,
+    MergeQueueItemIdParams, MergeQueueStatusView, Method, MetricsFlakyResult, PackParams,
+    PolicyStatusView, RunDeleteParams, RunGrantParams, RunListParams, RunPruneParams,
+    RunPruneResult, RunResumeParams, SessionMessageParams, WorkflowCheckParams, WorkflowGetParams,
+    WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
-    ConfigSourceView, DaemonStatusView, DecisionView, ExpectedRevision, Page, ProviderStatusView,
-    RunView, SubscriptionEvent, VoiceMessage, WorkflowGraphView, WorkflowSourceView,
-    WorkflowSummaryView,
+    ConfigSourceView, DaemonStatusView, DecisionView, ExpectedRevision, PackSummary, Page,
+    ProviderStatusView, RunView, SubscriptionEvent, VoiceMessage, WorkflowCheckView,
+    WorkflowGraphView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
 
 /// Configuration layer edited in the TUI Settings view.
@@ -149,6 +155,7 @@ pub enum Effect {
         part: Part,
         passage: Option<Passage>,
         text: String,
+        submission_id: u64,
     },
     ResolveDecision {
         run_id: RunId,
@@ -156,6 +163,7 @@ pub enum Effect {
         option: OptionId,
         text: Option<String>,
         answers: Option<BTreeMap<String, Value>>,
+        expected_revision: Option<u64>,
     },
     SteerSession {
         run_id: RunId,
@@ -187,11 +195,42 @@ pub enum Effect {
         scope: Option<String>,
     },
     GetPolicyStatus,
+    CheckConfig {
+        scope: SettingsScope,
+        source: String,
+        expected_revision: Option<String>,
+    },
     SaveConfig {
         scope: SettingsScope,
         source: String,
         expected_revision: Option<String>,
     },
+    CheckWorkflow {
+        name: String,
+        place: WorkflowPlace,
+        source: String,
+        expected_revision: Option<String>,
+    },
+    SaveWorkflow {
+        name: String,
+        place: WorkflowPlace,
+        source: String,
+        expected_revision: Option<String>,
+    },
+    GetMetricsSummary,
+    GetMetricsFlaky,
+    ListKnowledgeSources,
+    SearchKnowledge {
+        query: String,
+    },
+    SyncKnowledge {
+        source_id: Option<String>,
+    },
+    ListLearningProposals,
+    DismissLearningProposal {
+        proposal_id: String,
+    },
+    ListPacks,
 }
 
 impl Effect {
@@ -230,7 +269,18 @@ impl Effect {
             Self::InitiativeResume { .. } => Method::InitiativeResume,
             Self::GetConfig { .. } => Method::ConfigGet,
             Self::GetPolicyStatus => Method::PolicyStatus,
+            Self::CheckConfig { .. } => Method::ConfigCheck,
             Self::SaveConfig { .. } => Method::ConfigSave,
+            Self::CheckWorkflow { .. } => Method::WorkflowCheck,
+            Self::SaveWorkflow { .. } => Method::WorkflowSave,
+            Self::GetMetricsSummary => Method::MetricsSummary,
+            Self::GetMetricsFlaky => Method::MetricsFlaky,
+            Self::ListKnowledgeSources => Method::KnowledgeSources,
+            Self::SearchKnowledge { .. } => Method::KnowledgeSearch,
+            Self::SyncKnowledge { .. } => Method::KnowledgeSync,
+            Self::ListLearningProposals => Method::LearningProposals,
+            Self::DismissLearningProposal { .. } => Method::LearningDismiss,
+            Self::ListPacks => Method::PackList,
         }
     }
 
@@ -339,6 +389,7 @@ impl Effect {
                 part,
                 passage,
                 text,
+                ..
             } => to_json(DecisionNoteParams {
                 run_id: run_id.clone(),
                 decision_id: decision_id.clone(),
@@ -353,14 +404,21 @@ impl Effect {
                 option,
                 text,
                 answers,
-            } => to_json(DecisionResolveParams {
-                run_id: run_id.clone(),
-                decision_id: decision_id.clone(),
-                option: option.clone(),
-                text: text.clone(),
-                answers: answers.clone().unwrap_or_default(),
-                delegated_actor: None,
-            }),
+                expected_revision,
+            } => {
+                let mut val = to_json(DecisionResolveParams {
+                    run_id: run_id.clone(),
+                    decision_id: decision_id.clone(),
+                    option: option.clone(),
+                    text: text.clone(),
+                    answers: answers.clone().unwrap_or_default(),
+                    delegated_actor: None,
+                });
+                if let (Some(rev), Some(obj)) = (expected_revision, val.as_object_mut()) {
+                    obj.insert("expected_revision".to_string(), json!(rev));
+                }
+                val
+            }
             Self::SteerSession { run_id, text } => to_json(SessionMessageParams {
                 run_id: run_id.clone(),
                 session_id: None,
@@ -371,7 +429,26 @@ impl Effect {
             | Self::GetProviderStatus
             | Self::GetMergeQueueStatus
             | Self::ListInitiatives
-            | Self::GetPolicyStatus => json!({}),
+            | Self::GetPolicyStatus
+            | Self::GetMetricsSummary
+            | Self::GetMetricsFlaky
+            | Self::ListKnowledgeSources
+            | Self::ListLearningProposals => json!({}),
+            Self::SearchKnowledge { query } => to_json(KnowledgeSearchParams {
+                query: query.clone(),
+                project_id: None,
+                actor_groups: Vec::new(),
+                source_id: None,
+                limit: Some(50),
+            }),
+            Self::SyncKnowledge { source_id } => to_json(KnowledgeSyncParams {
+                source_id: source_id.clone(),
+            }),
+            Self::DismissLearningProposal { proposal_id } => to_json(LearningDismissParams {
+                proposal_id: proposal_id.clone(),
+                cooldown_ms: None,
+            }),
+            Self::ListPacks => to_json(PackParams::default()),
             Self::MergeQueuePause { item_id } | Self::MergeQueueResume { item_id } => {
                 to_json(MergeQueueItemIdParams {
                     item_id: item_id.clone(),
@@ -385,12 +462,38 @@ impl Effect {
                 to_json(InitiativeIdParams { id: id.clone() })
             }
             Self::GetConfig { scope } => json!({ "scope": scope }),
+            Self::CheckConfig { scope, source, .. } => to_json(ConfigCheckParams {
+                path: None,
+                source: Some(source.clone()),
+                scope: Some(scope.as_str().to_string()),
+            }),
             Self::SaveConfig {
                 scope,
                 source,
                 expected_revision,
             } => to_json(ConfigSaveParams {
                 scope: scope.as_str().to_string(),
+                source: source.clone(),
+                expected: match expected_revision {
+                    Some(sha256) => ExpectedRevision::Revision {
+                        sha256: sha256.clone(),
+                    },
+                    None => ExpectedRevision::Absent,
+                },
+            }),
+            Self::CheckWorkflow { name, source, .. } => to_json(WorkflowCheckParams {
+                name: Some(name.clone()),
+                source: Some(source.clone()),
+                profile: None,
+            }),
+            Self::SaveWorkflow {
+                name,
+                place,
+                source,
+                expected_revision,
+            } => to_json(WorkflowSaveParams {
+                name: name.clone(),
+                place: place.clone(),
                 source: source.clone(),
                 expected: match expected_revision {
                     Some(sha256) => ExpectedRevision::Revision {
@@ -420,6 +523,7 @@ impl Effect {
                 decode_or_err::<WorkflowGraphView>(val, |graph| News::WorkflowGraphLoaded {
                     run_id: rid,
                     graph,
+                    revision: None,
                 })
             }
             Self::GetRun { .. } => decode_or_err::<RunView>(val, News::RunLoaded),
@@ -445,8 +549,20 @@ impl Effect {
             | Self::SyncRun { .. } => decode_or_err::<RunView>(val, News::RunUpdated),
             Self::DeleteRun { run_id, .. } => News::RunDeleted(run_id.clone()),
             Self::PruneRuns { .. } => decode_or_err::<RunPruneResult>(val, News::PruneCompleted),
-            Self::GetDecision { .. } => decode_or_err::<DecisionView>(val, News::DecisionLoaded),
-            Self::AddNote { .. } => decode_or_err::<DecisionView>(val, News::NoteSaved),
+            Self::GetDecision { .. } => {
+                decode_or_err::<DecisionView>(val, |decision| News::DecisionLoaded {
+                    decision,
+                    revision: None,
+                })
+            }
+            Self::AddNote { submission_id, .. } => {
+                let sub_id = *submission_id;
+                decode_or_err::<DecisionView>(val, |decision| News::NoteSaved {
+                    decision,
+                    revision: None,
+                    submission_id: sub_id,
+                })
+            }
             Self::ResolveDecision { .. } => decode_or_err::<RunView>(val, News::DecisionResolved),
             Self::SteerSession { .. } => News::SessionSteered,
             Self::InterruptSession { .. } => News::SessionInterrupted,
@@ -494,7 +610,71 @@ impl Effect {
             Self::GetPolicyStatus => {
                 decode_or_err::<PolicyStatusView>(val, |p| News::PolicyStatusLoaded(Box::new(p)))
             }
+            Self::CheckConfig {
+                scope,
+                source,
+                expected_revision,
+            } => {
+                let s = *scope;
+                let src = source.clone();
+                let exp = expected_revision.clone();
+                decode_or_err::<WorkflowCheckView>(val, |report| News::ConfigChecked {
+                    scope: s,
+                    source: src,
+                    expected_revision: exp,
+                    report,
+                })
+            }
             Self::SaveConfig { scope, .. } => News::ConfigSaved { scope: *scope },
+            Self::CheckWorkflow {
+                name,
+                place,
+                source,
+                expected_revision,
+            } => {
+                let n = name.clone();
+                let pl = place.clone();
+                let src = source.clone();
+                let exp = expected_revision.clone();
+                decode_or_err::<WorkflowCheckView>(val, |report| News::WorkflowChecked {
+                    name: n,
+                    place: pl,
+                    source: src,
+                    expected_revision: exp,
+                    report,
+                })
+            }
+            Self::SaveWorkflow { .. } => {
+                decode_or_err::<WorkflowSaveResult>(val, News::WorkflowSaved)
+            }
+            Self::GetMetricsSummary => decode_or_err::<MetricsSummaryView>(val, |m| {
+                News::MetricsSummaryLoaded(Box::new(m))
+            }),
+            Self::GetMetricsFlaky => {
+                decode_or_err::<MetricsFlakyResult>(val, |r| News::MetricsFlakyLoaded(r.tests))
+            }
+            Self::ListKnowledgeSources => decode_or_err::<KnowledgeSourcesResult>(val, |r| {
+                News::KnowledgeSourcesLoaded(r.sources)
+            }),
+            Self::SearchKnowledge { query } => {
+                let q = query.clone();
+                decode_or_err::<KnowledgeSearchResult>(val, |r| News::KnowledgeSearchLoaded {
+                    query: q,
+                    hits: r.hits,
+                })
+            }
+            Self::SyncKnowledge { .. } => {
+                decode_or_err::<KnowledgeSyncResult>(val, |r| News::KnowledgeSynced(r.synced.len()))
+            }
+            Self::ListLearningProposals => decode_or_err::<LearningProposalsResult>(val, |r| {
+                News::LearningProposalsLoaded(r.proposals)
+            }),
+            Self::DismissLearningProposal { proposal_id } => {
+                News::LearningProposalDismissed(proposal_id.clone())
+            }
+            Self::ListPacks => {
+                decode_or_err::<Page<PackSummary>>(val, |p| News::PacksLoaded(p.items))
+            }
         }
     }
 }
@@ -526,6 +706,7 @@ pub enum News {
     WorkflowGraphLoaded {
         run_id: Option<RunId>,
         graph: WorkflowGraphView,
+        revision: Option<u64>,
     },
     RunStarted(RunView),
     RunLoaded(RunView),
@@ -540,8 +721,19 @@ pub enum News {
         run_id: RunId,
         events: Vec<Event>,
     },
-    DecisionLoaded(DecisionView),
-    NoteSaved(DecisionView),
+    DecisionLoaded {
+        decision: DecisionView,
+        revision: Option<u64>,
+    },
+    NoteSaved {
+        decision: DecisionView,
+        revision: Option<u64>,
+        submission_id: u64,
+    },
+    EditorSaveFailed {
+        label: String,
+        error: ProtocolError,
+    },
     DecisionResolved(RunView),
     DecisionRequested {
         run_id: RunId,
@@ -564,9 +756,43 @@ pub enum News {
         revision: Option<String>,
     },
     PolicyStatusLoaded(Box<PolicyStatusView>),
+    ConfigChecked {
+        scope: SettingsScope,
+        source: String,
+        expected_revision: Option<String>,
+        report: WorkflowCheckView,
+    },
     ConfigSaved {
         scope: SettingsScope,
     },
+    ConfigSaveConflict {
+        scope: SettingsScope,
+        message: String,
+    },
+    WorkflowChecked {
+        name: String,
+        place: WorkflowPlace,
+        source: String,
+        expected_revision: Option<String>,
+        report: WorkflowCheckView,
+    },
+    WorkflowSaved(WorkflowSaveResult),
+    WorkflowSaveConflict {
+        name: String,
+        message: String,
+    },
+    MetricsSummaryLoaded(Box<MetricsSummaryView>),
+    MetricsPolicyDisabled(String),
+    MetricsFlakyLoaded(Vec<FlakyTestRecord>),
+    KnowledgeSourcesLoaded(Vec<KnowledgeSourceSpec>),
+    KnowledgeSearchLoaded {
+        query: String,
+        hits: Vec<KnowledgeSearchHit>,
+    },
+    KnowledgeSynced(usize),
+    LearningProposalsLoaded(Vec<LearningProposal>),
+    LearningProposalDismissed(String),
+    PacksLoaded(Vec<PackSummary>),
     ConnectionChanged {
         connected: bool,
         resyncing: bool,

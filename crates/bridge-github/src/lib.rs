@@ -19,8 +19,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use yunta_client::bridge::{
-    compute_hmac_sha256_hex, execute_bridge_command, mint_gate_link, parse_bridge_command,
-    verify_prefixed_hmac_sha256, BridgeCommand, DEFAULT_BRIDGE_POLL_LIMIT,
+    compute_hmac_sha256_hex, execute_bridge_command, mint_gate_link_with_anchor,
+    parse_bridge_command, primary_decision_anchor, verify_prefixed_hmac_sha256, BridgeCommand,
+    DEFAULT_BRIDGE_POLL_LIMIT,
 };
 use yunta_client::http::HttpClient;
 use yunta_domain::document::Receipt;
@@ -62,6 +63,8 @@ pub struct GitHubBridgeConfig {
     pub default_workflow: String,
     pub public_url: Option<String>,
     pub poll_interval: Duration,
+    /// Optional durable file path persisting processed `X-GitHub-Delivery` IDs across restarts.
+    pub replay_store_path: Option<std::path::PathBuf>,
 }
 
 impl Default for GitHubBridgeConfig {
@@ -76,6 +79,7 @@ impl Default for GitHubBridgeConfig {
             default_workflow: "yunta/bugfix-repro".to_string(),
             public_url: None,
             poll_interval: Duration::from_secs(DEFAULT_POLL_INTERVAL_SECS),
+            replay_store_path: None,
         }
     }
 }
@@ -106,12 +110,81 @@ pub enum GitHubInboundEvent {
     },
 }
 
-/// Formats a [`DecisionView`] as a GitHub Markdown comment staying within `limit_chars`
-/// via [`surco_markdown::description`].
+/// Formats a [`DecisionView`] as a compact, host-native GitHub Markdown comment
+/// staying within `limit_chars` without simulating the full review desk inside a PR thread.
 #[must_use]
 pub fn format_decision_comment(decision: &DecisionView, limit_chars: usize) -> String {
-    let doc = yunta_render::plan::render_decision(decision);
-    surco_markdown::description(&doc, limit_chars)
+    format_decision_comment_with_run(decision, None, limit_chars)
+}
+
+/// Formats a [`DecisionView`] alongside optional live [`RunView`] PR and check status
+/// as a compact, host-native GitHub Markdown comment within `limit_chars`.
+#[must_use]
+pub fn format_decision_comment_with_run(
+    decision: &DecisionView,
+    run: Option<&RunView>,
+    limit_chars: usize,
+) -> String {
+    let mut md = format!("### Yunta gate waiting: `{}`\n\n", decision.node);
+    if let Some(r) = run {
+        if let Some(ref pr) = r.pull_request {
+            let pr_url = pr.url.trim_end_matches('/');
+            md.push_str(&format!(
+                "- **Pull request:** [#{}]({pr_url}) ({}) (`{}` -> `{}`) · [Review changes]({pr_url}/files)\n",
+                pr.number, pr.state, pr.head_branch, pr.base_branch
+            ));
+        }
+        let checks_summary = match r.delivery.last() {
+            Some(d) if d.passed => format!(
+                "passed ({} passed, {} failed)",
+                d.passed_checks, d.failed_checks
+            ),
+            Some(d) => format!(
+                "failed ({} passed, {} failed)",
+                d.passed_checks, d.failed_checks
+            ),
+            None => "pending".to_string(),
+        };
+        md.push_str(&format!("- **Yunta verification:** {checks_summary}\n"));
+    }
+    let open_findings = decision.findings.iter().filter(|f| !f.settled).count();
+    if open_findings > 0 {
+        md.push_str(&format!("- **Open findings:** {open_findings}\n"));
+    }
+    if !decision.notes.is_empty() {
+        md.push_str(&format!("- **Notes recorded:** {}\n", decision.notes.len()));
+    }
+    if !decision.question.trim().is_empty() {
+        md.push_str(&format!("\n{}\n", decision.question.trim()));
+    }
+    md.push_str("\n**Options:**\n");
+    for entry in decision.menu.iter().filter(|e| e.offered) {
+        let route = match (&entry.to_node, entry.next_round, entry.max_rounds) {
+            (Some(node), Some(round), Some(max)) => {
+                format!(" (loops to `{node}`, round {round}/{max})")
+            }
+            (Some(node), _, _) => format!(" (routes to `{node}`)"),
+            (None, _, _) => " (advances run)".to_string(),
+        };
+        let rec = if entry.recommended {
+            " [recommended]"
+        } else {
+            ""
+        };
+        md.push_str(&format!("- `{}`{route}{rec}\n", entry.option));
+    }
+    md.push_str(
+        "\nReply with `/yunta note <anchor> <text>` to attach an anchored note or `/yunta decide <option>` to resolve.",
+    );
+
+    if md.len() > limit_chars {
+        let mut end = limit_chars;
+        while end > 0 && !md.is_char_boundary(end) {
+            end -= 1;
+        }
+        md.truncate(end);
+    }
+    md
 }
 
 /// Formats a [`Receipt`] as a GitHub Markdown comment staying within `limit_chars`
@@ -142,7 +215,7 @@ pub fn decorate_github_comment(body: &str, gate_link: Option<&str>, limit_chars:
         while end > 0 && !body.is_char_boundary(end) {
             end -= 1;
         }
-        body[..end].to_string()
+        body.get(..end).unwrap_or("").to_string()
     } else {
         body.to_string()
     };
@@ -452,19 +525,22 @@ pub(crate) async fn prepare_github_public_event(
                     },
                 )
                 .await?;
+            let (anchor_place, anchor_lines) = primary_decision_anchor(&dec);
             let gate_link = match public_url {
-                Some(base) if !base.trim().is_empty() => mint_gate_link(
+                Some(base) if !base.trim().is_empty() => mint_gate_link_with_anchor(
                     client,
                     base,
                     &ev.run_id,
                     &dec_id,
                     Some(project_id.to_string()),
+                    anchor_place.as_deref(),
+                    anchor_lines.as_deref(),
                 )
                 .await
                 .ok(),
                 _ => None,
             };
-            let raw = format_decision_comment(&dec, GITHUB_COMMENT_LIMIT);
+            let raw = format_decision_comment_with_run(&dec, Some(&run), GITHUB_COMMENT_LIMIT);
             let comment = decorate_github_comment(&raw, gate_link.as_deref(), GITHUB_COMMENT_LIMIT);
             Ok(Some((number, comment)))
         }

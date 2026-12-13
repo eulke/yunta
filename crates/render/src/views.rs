@@ -9,11 +9,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use surco_core::{
     Block, Document, EdgeKind, EdgeRole, GraphDirection, GraphEdge, GraphGroup, GraphLane,
-    GraphNode, GraphShape, GraphSpec, IconKind, KeyValueRow, TableRow,
+    GraphNode, GraphShape, GraphSpec, IconKind, KeyValueRow, RichText, TableRow, TextRun,
 };
 use surco_tokens::Tone;
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{DecisionKind, RunOutcome, RunStatus, StopReason};
+use yunta_domain::id::RunId;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::{
     DaemonStatusView, PackSummary, PreflightReport, ProviderStatusView, RunView, StatsView,
@@ -198,20 +199,101 @@ pub fn grouped_runs(runs: &[RunView]) -> Vec<Vec<&RunView>> {
     groups
 }
 
-/// Renders a list of runs grouped by attention state (`needs you`, `running`, `stopped`, `finished / closed`).
+/// Minimum trailing suffix length highlighted for unique ULID identification (`4` chars).
+const MIN_UNIQUE_SUFFIX_LEN: usize = 4;
+
+/// Default short display width of a run ID (`6` trailing chars).
+const SHORT_ID_DISPLAY_LEN: usize = 6;
+
+/// Computes the shortest trailing suffix length (`4..=26`) that uniquely identifies
+/// `target` (case-insensitively) within `universe`.
+#[must_use]
+pub fn shortest_unique_suffix_len(target: &str, universe: &[&str]) -> usize {
+    let target_upper = target.to_ascii_uppercase();
+    let max_len = target_upper.len();
+    if max_len <= MIN_UNIQUE_SUFFIX_LEN {
+        return max_len;
+    }
+    let others: Vec<String> = universe
+        .iter()
+        .map(|s| s.to_ascii_uppercase())
+        .filter(|s| s != &target_upper)
+        .collect();
+    for k in MIN_UNIQUE_SUFFIX_LEN..=max_len {
+        let suffix = target_upper
+            .get(max_len.saturating_sub(k)..)
+            .unwrap_or(&target_upper);
+        if !others.iter().any(|o| o.ends_with(suffix)) {
+            return k;
+        }
+    }
+    max_len
+}
+
+/// Renders a list of runs grouped by attention state (`needs you`, `running`, `stopped`, `finished / closed`),
+/// highlighting each run's shortest unique trailing suffix (`4..=6` chars) against the full list.
 #[must_use]
 pub fn render_run_list(runs: &[RunView]) -> Document {
+    render_run_list_with_all_ids(runs, &[])
+}
+
+/// Renders `runs` while computing shortest-unique trailing suffixes against `all_ids`
+/// (including hidden finished/closed runs) so visible IDs never collide with hidden history.
+///
+/// When a collision exceeds `6` characters, the full 26-character ULID is rendered with
+/// only the exact shortest-unique trailing suffix highlighted (`Tone::Accent`).
+#[must_use]
+pub fn render_run_list_with_all_ids(runs: &[RunView], all_ids: &[RunId]) -> Document {
     if runs.is_empty() {
         return titled_doc("Runs").with(prose("No runs recorded."));
     }
+    let mut universe: Vec<&str> = if all_ids.is_empty() {
+        runs.iter().map(|r| r.id.as_str()).collect()
+    } else {
+        let mut ids: Vec<&str> = all_ids.iter().map(RunId::as_str).collect();
+        for r in runs {
+            let s = r.id.as_str();
+            if !ids.contains(&s) {
+                ids.push(s);
+            }
+        }
+        ids
+    };
+    universe.sort_unstable();
+    universe.dedup();
+
     let mut needs_you = Vec::new();
     let mut active = Vec::new();
     let mut stopped = Vec::new();
     let mut finalized = Vec::new();
 
     for run in ordered_runs(runs) {
+        let full = run.id.as_str();
+        let short = run.id.short_id();
+        let k = shortest_unique_suffix_len(full, &universe);
+        let id_cell = if k <= SHORT_ID_DISPLAY_LEN && short.len() == SHORT_ID_DISPLAY_LEN {
+            let split = SHORT_ID_DISPLAY_LEN.saturating_sub(k);
+            let muted_prefix = short.get(..split).unwrap_or("");
+            let unique_tail = short.get(split..).unwrap_or(short);
+            let mut rt = RichText::default();
+            if !muted_prefix.is_empty() {
+                rt = rt.push_run(TextRun::plain(muted_prefix).tone(Tone::Muted));
+            }
+            rt.push_run(TextRun::plain(unique_tail).tone(Tone::Accent))
+        } else {
+            // Suffix collision exceeds 6 chars: show full ULID with only the exact k-char
+            // unique trailing suffix highlighted so operators copy the minimal unique tail.
+            let split = full.len().saturating_sub(k);
+            let muted_prefix = full.get(..split).unwrap_or("");
+            let unique_tail = full.get(split..).unwrap_or(full);
+            let mut rt = RichText::default();
+            if !muted_prefix.is_empty() {
+                rt = rt.push_run(TextRun::plain(muted_prefix).tone(Tone::Muted));
+            }
+            rt.push_run(TextRun::plain(unique_tail).tone(Tone::Accent))
+        };
         let row = TableRow::new(vec![
-            cell_strong(run.id.short_id()),
+            id_cell,
             cell_toned(run_status_tone(run.status), run_status_label(run.status)),
             cell_plain(&run.workflow),
             cell_plain(
@@ -1000,5 +1082,103 @@ mod tests {
         assert_eq!(spec.nodes.len(), 3);
         assert_eq!(spec.edges.len(), 2);
         assert_eq!(spec.max_columns, Some(WORKFLOW_GRAPH_MAX_COLUMNS));
+    }
+
+    #[test]
+    fn render_run_list_highlights_exact_unique_suffix_against_hidden_runs() {
+        let visible_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("valid ulid");
+        let hidden_colliding_6 = RunId::parse("01ARZ3NDEKTSV4RRFFQ79G5FAV").expect("valid ulid");
+        let hidden_colliding_4 = RunId::parse("01ARZ3NDEKTSV4RRFFQ68G5FAV").expect("valid ulid");
+
+        let sample_run = RunView {
+            id: visible_id.clone(),
+            revision: 1,
+            workflow: "ship".into(),
+            status: RunStatus::Running,
+            stop_reason: None,
+            outcome: None,
+            request: Some("Ship feature".into()),
+            base_sha: "abc1234".into(),
+            head_commit: "def5678".into(),
+            branch: None,
+            route: yunta_protocol::views::RouteView { nodes: Vec::new() },
+            tasks: Vec::new(),
+            decisions: Vec::new(),
+            findings: Vec::new(),
+            sessions: Vec::new(),
+            usage: yunta_protocol::views::UsageView {
+                tokens: yunta_domain::document::TokenTotals::default(),
+                weighted_tokens: 0,
+                cap: 0,
+                cache_hit_rate: 0.0,
+            },
+            trees: Vec::new(),
+            delivery: Vec::new(),
+            pull_request: None,
+            receipt: None,
+            worker_recovery: None,
+        };
+
+        fn find_first_id_cell(blocks: &[Block]) -> Option<&RichText> {
+            for b in blocks {
+                match b {
+                    Block::Table { rows, .. } => {
+                        if let Some(cell) = rows.first().and_then(|r| r.cells.first()) {
+                            return Some(cell);
+                        }
+                    }
+                    Block::Section { children, .. } => {
+                        if let Some(cell) = find_first_id_cell(children) {
+                            return Some(cell);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+
+        let first_id_runs = |doc: &Document| -> Vec<(String, Tone)> {
+            find_first_id_cell(&doc.blocks)
+                .expect("run list table must contain an ID cell")
+                .runs
+                .iter()
+                .map(|run| (run.text.clone(), run.tone))
+                .collect()
+        };
+
+        // Case 1: no collision -> 6-char display with 2 muted + 4 accented.
+        let doc_no_collision = render_run_list_with_all_ids(std::slice::from_ref(&sample_run), &[]);
+        assert_eq!(
+            first_id_runs(&doc_no_collision),
+            vec![
+                ("9G".to_string(), Tone::Muted),
+                ("5FAV".to_string(), Tone::Accent),
+            ]
+        );
+
+        // Case 2: hidden run collides on last 5 chars (`G5FAV`) -> 6-char display, all 6 accented.
+        let doc_collision_5 = render_run_list_with_all_ids(
+            std::slice::from_ref(&sample_run),
+            &[visible_id.clone(), hidden_colliding_4],
+        );
+        assert_eq!(
+            first_id_runs(&doc_collision_5),
+            vec![("9G5FAV".to_string(), Tone::Accent)]
+        );
+
+        // Case 3: hidden run collides on last 6 chars (`9G5FAV`) -> full 26-char ULID with
+        // 19-char muted prefix + exact 7-char accented unique suffix (`69G5FAV`).
+        let doc_collision_6 = render_run_list_with_all_ids(
+            std::slice::from_ref(&sample_run),
+            &[visible_id, hidden_colliding_6],
+        );
+        assert_eq!(
+            first_id_runs(&doc_collision_6),
+            vec![
+                ("01ARZ3NDEKTSV4RRFFQ".to_string(), Tone::Muted),
+                ("69G5FAV".to_string(), Tone::Accent),
+            ]
+        );
     }
 }

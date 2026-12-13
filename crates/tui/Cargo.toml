@@ -13,10 +13,12 @@ nucleo-matcher.workspace = true
 ratatui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+shlex.workspace = true
 surco-cli.workspace = true
 surco-term.workspace = true
 surco-tokens.workspace = true
 surco-tty.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
@@ -25,9 +27,15 @@ yunta-domain.workspace = true
 yunta-protocol.workspace = true
 yunta-render.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
 [dev-dependencies]
 surco-test.workspace = true
-tempfile.workspace = true
+
+[[bench]]
+name = "render_frame"
+harness = false
 
 [lints]
 workspace = true

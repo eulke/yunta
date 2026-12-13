@@ -155,6 +155,17 @@ impl ControlStore {
         dispatch_store!(self, delete_runs_records(run_ids))
     }
 
+    pub fn delete_runs_records_with_public_event(
+        &self,
+        run_ids: &[RunId],
+        event_meta: Option<(i64, &str, serde_json::Value)>,
+    ) -> Result<(Vec<RunId>, Option<u64>), StoreError> {
+        dispatch_store!(
+            self,
+            delete_runs_records_with_public_event(run_ids, event_meta)
+        )
+    }
+
     pub fn upsert_knowledge_doc(
         &self,
         canonical_source_key: &str,
@@ -218,6 +229,19 @@ impl ControlStore {
         items: Vec<(Actor, EventBody)>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
         dispatch_store!(self, append_next_batch(run, at, items))
+    }
+
+    pub fn append_checked_batch(
+        &self,
+        run: &RunId,
+        expected_last_seq: u64,
+        at: Timestamp,
+        items: Vec<(Actor, EventBody)>,
+    ) -> Result<Option<Vec<Event>>, StoreError> {
+        dispatch_store!(
+            self,
+            append_checked_batch(run, expected_last_seq, at, items)
+        )
     }
 
     /// Atomically verifies the active worker lease `(run, worker_id, expected_epoch)`

@@ -120,9 +120,9 @@ pub(crate) fn render_settings(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, t
     let hints = if app.editing_settings {
         "Enter append line | Esc cancel"
     } else if scope == SettingsScope::Organization {
-        "Tab scope | r reload policy | Esc back"
+        "Tab scope | r reload policy | : palette | ? keys"
     } else {
-        "Tab scope | i append line | w save CAS | r reload | Esc back"
+        "Tab scope | e $EDITOR | i line | w save CAS | r reload | ? keys"
     };
     render_status_bar(frame, status_area, mode, scope.as_str(), hints, theme);
 }

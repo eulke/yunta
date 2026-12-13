@@ -1,0 +1,989 @@
+//! Real compiled-binary CLI runtime contract tests over pipes, redirects, and
+//! POSIX PTYs against a live `LocalDaemon`.
+//!
+//! Verifies:
+//! 1. All four output modes (`--json`, `--tsv`/Plain, Live `--follow`, TTY ANSI)
+//!    and capability negotiation (`NO_COLOR`, `YUNTA_GLYPHS=ascii`).
+//! 2. Exact exit codes (`0`, `1`, `2`, `3` waiting gate, `130` `SIGINT`).
+//! 3. Atomic `--note` batch validation (zero mutations before all anchors pass).
+//! 4. `prune --dry-run | --apply` conflict/non-interactive guards and structured
+//!    `RunsPruned` outward event emission.
+//! 5. `graph` workflow/run mismatch exit `2` + live state parity across TTY/JSON/Mermaid.
+//! 6. `check` actionable source-span caret diagnostics (`line`, `column`, `^^^`).
+//! 7. Clean `SIGPIPE` / broken-pipe termination with zero panic output.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+#[cfg(unix)]
+mod unix_cli_runtime_contract {
+    use std::io::Read;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use nix::sys::signal::{kill, Signal};
+    use nix::unistd::Pid;
+    use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+    use serde_json::Value;
+    use tempfile::TempDir;
+    use yunta_domain::event::{Actor, Surface};
+    use yunta_domain::id::{RunId, Timestamp};
+    use yunta_engine::engine::{Clock, Engine};
+    use yunta_forge::port::InMemoryForge;
+    use yunta_protocol::methods::RunRequest;
+    use yunta_server::dispatch::Dispatcher;
+    use yunta_server::socket::LocalDaemon;
+
+    fn fixed_clock() -> Clock {
+        Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
+    }
+
+    const GATED_WF: &str = "\
+version: 1
+description: Gated workflow for CLI contract
+defaults:
+  on_failure:
+    \"*\": ask
+nodes:
+  plan-gate:
+    kind: gate
+    ask: always
+    options:
+      - id: approve
+        label: Approve
+      - id: adjust
+        label: Adjust
+";
+
+    const OTHER_WF: &str = "\
+version: 1
+description: Separate command workflow
+defaults:
+  on_failure:
+    \"*\": ask
+nodes:
+  step:
+    kind: command
+    script: \"true\"
+";
+
+    async fn setup_daemon(root: &Path) -> (LocalDaemon, Arc<Engine>, PathBuf) {
+        let proj = root.join("proj");
+        let person = root.join("person");
+        let data = root.join("data");
+        let sock = root.join("daemon.sock");
+        std::fs::create_dir_all(proj.join(".yunta/workflows")).unwrap();
+        std::fs::write(
+            proj.join(".yunta/config.yaml"),
+            "version: 1\nproject:\n  base: main\n",
+        )
+        .unwrap();
+        let stop_flag = root.join("stop-slow");
+        let slow_wf = format!(
+            "version: 1\ndescription: Deterministic command workflow for SIGINT test\ndefaults:\n  on_failure:\n    \"*\": ask\nnodes:\n  wait-step:\n    kind: command\n    script: \"while [ ! -f '{}' ]; do sleep 0.1; done\"\n",
+            stop_flag.display()
+        );
+        std::fs::write(proj.join(".yunta/workflows/gated.yaml"), GATED_WF).unwrap();
+        std::fs::write(proj.join(".yunta/workflows/other.yaml"), OTHER_WF).unwrap();
+        std::fs::write(proj.join(".yunta/workflows/slow.yaml"), slow_wf).unwrap();
+        std::fs::write(proj.join("README.md"), "cli runtime contract\n").unwrap();
+
+        for git_args in [
+            &["init", "-b", "main"][..],
+            &["add", "."][..],
+            &["commit", "-m", "init"][..],
+        ] {
+            let st = Command::new("git")
+                .current_dir(&proj)
+                .env("GIT_AUTHOR_NAME", "Yunta")
+                .env("GIT_AUTHOR_EMAIL", "yunta@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Yunta")
+                .env("GIT_COMMITTER_EMAIL", "yunta@example.invalid")
+                .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+                .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+                .args(git_args)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+
+        let forge = Arc::new(InMemoryForge::new());
+        let engine =
+            Arc::new(Engine::open(proj.clone(), person, data, forge, fixed_clock(), true).unwrap());
+        let dispatcher =
+            Arc::new(Dispatcher::new(engine.clone(), sock.clone(), "alice".to_string()).unwrap());
+        let daemon = LocalDaemon::bind(sock, dispatcher).await.unwrap();
+        (daemon, engine, proj)
+    }
+
+    fn run_bin(
+        sock: &Path,
+        cwd: &Path,
+        args: &[&str],
+        envs: &[(&str, &str)],
+    ) -> std::process::Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_yunta"));
+        cmd.current_dir(cwd)
+            .arg("--socket")
+            .arg(sock)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("spawn compiled yunta")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cli_modes_exit_codes_atomic_notes_prune_graph_and_check_spans() {
+        let tmp = TempDir::new().unwrap();
+        let (daemon, engine, proj) = setup_daemon(tmp.path()).await;
+        let sock = daemon.socket_path().to_path_buf();
+
+        // 1. Attached `yunta run gated` settles at waiting gate -> exit 3 with canonical JSON snapshot.
+        let sock_c = sock.clone();
+        let proj_c = proj.clone();
+        let run_out = tokio::task::spawn_blocking(move || {
+            run_bin(
+                &sock_c,
+                &proj_c,
+                &["--json", "run", "gated", "Gate check"],
+                &[],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            run_out.status.code(),
+            Some(3),
+            "attached run settling at waiting gate must exit 3; stderr={}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        let run_stdout = String::from_utf8(run_out.stdout).unwrap();
+        assert!(
+            !run_stdout.contains("\x1b["),
+            "JSON stdout must have zero ANSI"
+        );
+        let run_json: Value = serde_json::from_str(&run_stdout).unwrap();
+        let run_id = run_json["id"].as_str().unwrap().to_string();
+        let dec_id = run_json["decisions"][0]["id"].as_str().unwrap().to_string();
+        let initial_rev = run_json["revision"].as_u64().unwrap();
+
+        // 2. `--tsv` emits headerless tab-separated records with zero ANSI and trailing LF.
+        let sock_c = sock.clone();
+        let proj_c = proj.clone();
+        let tsv_out = tokio::task::spawn_blocking(move || {
+            run_bin(&sock_c, &proj_c, &["--tsv", "list", "--runs"], &[])
+        })
+        .await
+        .unwrap();
+        assert_eq!(tsv_out.status.code(), Some(0));
+        let tsv = String::from_utf8(tsv_out.stdout).unwrap();
+        assert!(tsv.ends_with('\n'));
+        assert!(!tsv.contains("\x1b["), "TSV must never contain ANSI");
+        let cols: Vec<&str> = tsv.trim_end_matches('\n').split('\t').collect();
+        assert_eq!(cols[0], run_id);
+        assert_eq!(cols[1], "waiting");
+        assert_eq!(cols[2], "gated");
+
+        // 3. `NO_COLOR=1` & `YUNTA_GLYPHS=ascii` emit strictly plain ASCII without ANSI escapes.
+        let sock_c = sock.clone();
+        let proj_c = proj.clone();
+        let plain_out = tokio::task::spawn_blocking(move || {
+            run_bin(
+                &sock_c,
+                &proj_c,
+                &["list", "--runs"],
+                &[("NO_COLOR", "1"), ("YUNTA_GLYPHS", "ascii")],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(plain_out.status.code(), Some(0));
+        let plain_stdout = String::from_utf8(plain_out.stdout).unwrap();
+        assert!(!plain_stdout.contains("\x1b["));
+        assert!(plain_stdout.is_ascii());
+
+        // 4. Atomic `--note` batch: valid note #1 + invalid note #2 MUST fail exit 2 with ZERO notes saved!
+        let sock_c = sock.clone();
+        let proj_c = proj.clone();
+        let rid_c = run_id.clone();
+        let did_c = dec_id.clone();
+        let atomic_out = tokio::task::spawn_blocking(move || {
+            run_bin(
+                &sock_c,
+                &proj_c,
+                &[
+                    "decide",
+                    &rid_c,
+                    "--decision",
+                    &did_c,
+                    "--note",
+                    "plan",
+                    "Valid first note",
+                    "--note",
+                    "task:nonexistent",
+                    "Invalid anchor on second note",
+                ],
+                &[],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            atomic_out.status.code(),
+            Some(2),
+            "invalid anchor in batch must exit 2; stderr={}",
+            String::from_utf8_lossy(&atomic_out.stderr)
+        );
+        let after_failed_batch = engine.get_run(&RunId::parse(&run_id).unwrap()).unwrap();
+        assert_eq!(
+            after_failed_batch.revision, initial_rev,
+            "failed atomic --note batch must NOT bump run revision"
+        );
+        assert_eq!(
+            after_failed_batch.decisions[0].note_count, 0,
+            "failed atomic --note batch must write ZERO notes"
+        );
+
+        // 5. `graph` live state parity + workflow/run mismatch exit 2 + conflicting format exit 2.
+        let sock_c = sock.clone();
+        let proj_c = proj.clone();
+        let rid_c = run_id.clone();
+        let mismatch = tokio::task::spawn_blocking(move || {
+            run_bin(&sock_c, &proj_c, &["graph", "other", "--run", &rid_c], &[])
+        })
+        .await
+        .unwrap();
+        assert_eq!(mismatch.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&mismatch.stderr).contains("workflow_run_mismatch")
+                || String::from_utf8_lossy(&mismatch.stderr).contains("belongs to workflow")
+        );
+
+        let sock_c = sock.clone();
+        let proj_c = proj.clone();
+        let rid_c = run_id.clone();
+        let graph_mermaid = tokio::task::spawn_blocking(move || {
+            run_bin(
+                &sock_c,
+                &proj_c,
+                &["graph", "gated", "--run", &rid_c, "--format", "mermaid"],
+                &[],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(graph_mermaid.status.code(), Some(0));
+        let mmd = String::from_utf8(graph_mermaid.stdout).unwrap();
+        assert!(mmd.contains("flowchart TD"));
+        assert!(mmd.contains("(waiting)"));
+        assert!(
+            mmd.contains("class n_plan_gate waiting"),
+            "expected waiting status class in Mermaid:\n{mmd}"
+        );
+
+        let sock_c = sock.clone();
+        let proj_c = proj.clone();
+        let bad_combo = tokio::task::spawn_blocking(move || {
+            run_bin(
+                &sock_c,
+                &proj_c,
+                &["--json", "graph", "gated", "--format", "mermaid"],
+                &[],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(bad_combo.status.code(), Some(2));
+
+        // 6. `check` invalid YAML emits exact span caret diagnostics (`line:col`, `^^^`) with exit 2;
+        //    unknown file path exits 2; extra positional arg exits 2.
+        let bad_wf = tmp.path().join("broken.yaml");
+        std::fs::write(
+            &bad_wf,
+            "version: 1\ndescription: bad\nnodes:\n  plan-gate:\n    kind: gta\n",
+        )
+        .unwrap();
+        let sock_c = sock.clone();
+        let proj_c = proj.clone();
+        let bad_wf_str = bad_wf.to_string_lossy().to_string();
+        let check_out = tokio::task::spawn_blocking(move || {
+            run_bin(&sock_c, &proj_c, &["check", &bad_wf_str], &[])
+        })
+        .await
+        .unwrap();
+        assert_eq!(check_out.status.code(), Some(2));
+        let check_err = String::from_utf8(check_out.stderr).unwrap();
+        assert!(check_err.contains("unknown-node-kind"), "{check_err}");
+        assert!(check_err.contains(":5:11"), "{check_err}");
+        assert!(check_err.contains("^^^"), "{check_err}");
+
+        let sock_c = sock.clone();
+        let proj_c = proj.clone();
+        let missing_check = tokio::task::spawn_blocking(move || {
+            run_bin(&sock_c, &proj_c, &["check", "./does-not-exist.yaml"], &[])
+        })
+        .await
+        .unwrap();
+        assert_eq!(missing_check.status.code(), Some(2));
+
+        // 7. `prune` non-interactive confirmation guard, `--dry-run --apply` conflict, and `RunsPruned` event.
+        let sock_c = sock.clone();
+        let proj_c = proj.clone();
+        let bare_prune =
+            tokio::task::spawn_blocking(move || run_bin(&sock_c, &proj_c, &["prune"], &[]))
+                .await
+                .unwrap();
+        assert_eq!(bare_prune.status.code(), Some(2));
+
+        let sock_c = sock.clone();
+        let proj_c = proj.clone();
+        let conflict_prune = tokio::task::spawn_blocking(move || {
+            run_bin(&sock_c, &proj_c, &["prune", "--dry-run", "--apply"], &[])
+        })
+        .await
+        .unwrap();
+        assert_eq!(conflict_prune.status.code(), Some(2));
+
+        // Close the run so it becomes eligible for prune, then `--dry-run` (0 deleted) and `--apply` (`RunsPruned`).
+        engine
+            .close_run(
+                &RunId::parse(&run_id).unwrap(),
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap();
+        let sock_c = sock.clone();
+        let proj_c = proj.clone();
+        let dry_prune = tokio::task::spawn_blocking(move || {
+            run_bin(&sock_c, &proj_c, &["--json", "prune", "--dry-run"], &[])
+        })
+        .await
+        .unwrap();
+        assert_eq!(dry_prune.status.code(), Some(0));
+        let dry_val: Value = serde_json::from_slice(&dry_prune.stdout).unwrap();
+        assert_eq!(dry_val["dry_run"], Value::Bool(true));
+        assert_eq!(dry_val["deleted_runs"].as_array().unwrap().len(), 1);
+
+        let sock_c = sock.clone();
+        let proj_c = proj.clone();
+        let apply_prune = tokio::task::spawn_blocking(move || {
+            run_bin(&sock_c, &proj_c, &["--json", "prune", "--apply"], &[])
+        })
+        .await
+        .unwrap();
+        assert_eq!(apply_prune.status.code(), Some(0));
+        let events_out = tokio::task::spawn_blocking({
+            let sock_c = sock.clone();
+            let proj_c = proj.clone();
+            move || run_bin(&sock_c, &proj_c, &["--json", "events", "--public"], &[])
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            events_out.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&events_out.stderr)
+        );
+        let ev_json: Value = serde_json::from_slice(&events_out.stdout).unwrap();
+        let has_runs_pruned = ev_json["events"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|e| e["kind"] == "RunsPruned"));
+        assert!(
+            has_runs_pruned,
+            "prune --apply must emit structured RunsPruned public event: {ev_json}"
+        );
+
+        // 11. Extra positional arg on `check`, duplicate `--decision` on `decide`, unknown/empty `--format` on `graph`,
+        //     `run <unknown>`, and `--json` parse error (pure JSON on stderr, exit 2).
+        for bad_args in [
+            vec!["check", ".yunta/workflows/gated.yaml", "extra.yaml"],
+            vec!["decide", &run_id, "--decision", "d1", "--decision", "d2"],
+            vec!["graph", "gated", "--format", "bogus"],
+            vec!["graph", "gated", "--format", ""],
+            vec!["run", "does-not-exist-wf"],
+        ] {
+            let sock_c = sock.clone();
+            let proj_c = proj.clone();
+            let args_owned: Vec<String> = bad_args.iter().map(|s| (*s).to_string()).collect();
+            let res = tokio::task::spawn_blocking(move || {
+                let refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
+                run_bin(&sock_c, &proj_c, &refs, &[])
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                res.status.code(),
+                Some(2),
+                "args `{bad_args:?}` must exit 2, got {:?}: {}",
+                res.status.code(),
+                String::from_utf8_lossy(&res.stderr)
+            );
+        }
+
+        // `--json` parse error must emit pure JSON on stderr with zero prose and exit 2.
+        let json_parse_err = tokio::task::spawn_blocking({
+            let sock_c = sock.clone();
+            let proj_c = proj.clone();
+            move || run_bin(&sock_c, &proj_c, &["--json", "not-a-real-subcommand"], &[])
+        })
+        .await
+        .unwrap();
+        assert_eq!(json_parse_err.status.code(), Some(2));
+        assert!(json_parse_err.stdout.is_empty());
+        let parsed_err: Value =
+            serde_json::from_slice(&json_parse_err.stderr).unwrap_or_else(|e| {
+                panic!(
+                    "--json clap error must be pure JSON on stderr ({e}): {}",
+                    String::from_utf8_lossy(&json_parse_err.stderr)
+                )
+            });
+        assert_eq!(parsed_err["code"], "invalid");
+
+        // 12. Immutable recorded workflow graph: delete workflow YAML on disk after run start ->
+        //     `graph --run <id> --format json` STILL renders the recorded run topology!
+        let recorded_run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "gated".into(),
+                    request: Some("Recorded topology test".into()),
+                    gates: Default::default(),
+                    inputs: Default::default(),
+                    ask_always: false,
+                    base: None,
+                    with_changes: false,
+                    runners: Default::default(),
+                    idempotency_key: None,
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap();
+        let rec_id = recorded_run.id.as_str().to_string();
+        std::fs::remove_file(proj.join(".yunta/workflows/gated.yaml")).unwrap();
+        let immut_graph = tokio::task::spawn_blocking({
+            let sock_c = sock.clone();
+            let proj_c = proj.clone();
+            let rid = rec_id.clone();
+            move || {
+                run_bin(
+                    &sock_c,
+                    &proj_c,
+                    &["graph", "--run", &rid, "--format", "json"],
+                    &[],
+                )
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            immut_graph.status.code(),
+            Some(0),
+            "recorded run graph must survive workflow deletion on disk: {}",
+            String::from_utf8_lossy(&immut_graph.stderr)
+        );
+        let immut_json: Value = serde_json::from_slice(&immut_graph.stdout).unwrap();
+        assert_eq!(immut_json["workflow"], "gated");
+        assert_eq!(immut_json["nodes"][0]["status"], "waiting");
+
+        // `status <run> --follow --node plan-gate` on waiting run exits 3.
+        let follow_node = tokio::task::spawn_blocking({
+            let sock_c = sock.clone();
+            let proj_c = proj.clone();
+            let rid = rec_id.clone();
+            move || {
+                run_bin(
+                    &sock_c,
+                    &proj_c,
+                    &["status", &rid, "--follow", "--node", "plan-gate"],
+                    &[],
+                )
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(follow_node.status.code(), Some(3));
+
+        // 13. `--tsv` inside a real POSIX PTY (with CI unset) must NEVER auto-open the TUI!
+        let sock_c = sock.clone();
+        let proj_c = proj.clone();
+        let pty_tsv_out = tokio::task::spawn_blocking(move || {
+            struct LocalPtyGuard(Box<dyn portable_pty::Child + Send + Sync>);
+            impl Drop for LocalPtyGuard {
+                fn drop(&mut self) {
+                    if self.0.try_wait().ok().flatten().is_none() {
+                        let _ = self.0.kill();
+                        let _ = self.0.wait();
+                    }
+                }
+            }
+            let pty_system = native_pty_system();
+            let pair = pty_system
+                .openpty(PtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .expect("openpty");
+            let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_yunta"));
+            cmd.cwd(&proj_c);
+            cmd.arg("--socket");
+            cmd.arg(&sock_c);
+            cmd.arg("--tsv");
+            cmd.env("TERM", "xterm-256color");
+            cmd.env_remove("CI");
+            cmd.env_remove("GITHUB_ACTIONS");
+            cmd.env_remove("YUNTA_NO_TUI");
+            let mut child =
+                LocalPtyGuard(pair.slave.spawn_command(cmd).expect("spawn --tsv in pty"));
+            drop(pair.slave);
+            let mut reader = pair.master.try_clone_reader().expect("reader");
+            let mut buf = String::new();
+            let _ = reader.read_to_string(&mut buf);
+            let status = child.0.wait().expect("wait --tsv pty exit");
+            (status.exit_code(), buf)
+        })
+        .await
+        .unwrap();
+        assert_eq!(pty_tsv_out.0, 0);
+        assert!(
+            !pty_tsv_out.1.contains("\x1b[?1049h") && pty_tsv_out.1.contains(&rec_id),
+            "--tsv in real PTY must emit TSV without entering alt screen: {:?}",
+            pty_tsv_out.1
+        );
+
+        // 13b. `--json check ./missing.yaml` emits pure JSON stderr (exit 2),
+        //      `--tsv status <run>` emits pure TSV with zero ANSI,
+        //      missing `run --input k=@missing.txt` exits 2, and
+        //      short run suffix works with atomic multi-`--note` batch + TSV output!
+        let missing_check_json = tokio::task::spawn_blocking({
+            let s = sock.clone();
+            let p = proj.clone();
+            move || run_bin(&s, &p, &["--json", "check", "./does-not-exist.yaml"], &[])
+        })
+        .await
+        .unwrap();
+        assert_eq!(missing_check_json.status.code(), Some(2));
+        let parsed_err: Value = serde_json::from_slice(&missing_check_json.stderr)
+            .expect("--json check missing file must emit pure valid JSON on stderr");
+        assert_eq!(parsed_err["code"], "invalid");
+
+        let tsv_status = tokio::task::spawn_blocking({
+            let s = sock.clone();
+            let p = proj.clone();
+            let rid = rec_id.clone();
+            move || run_bin(&s, &p, &["--tsv", "status", &rid], &[])
+        })
+        .await
+        .unwrap();
+        assert_eq!(tsv_status.status.code(), Some(0));
+        let tsv_status_str = String::from_utf8_lossy(&tsv_status.stdout);
+        assert!(
+            tsv_status_str.contains(&rec_id)
+                && tsv_status_str.contains('\t')
+                && !tsv_status_str.contains('\x1b'),
+            "--tsv status must emit clean tab-separated fields without ANSI: {tsv_status_str:?}"
+        );
+
+        let bad_input_file = tokio::task::spawn_blocking({
+            let s = sock.clone();
+            let p = proj.clone();
+            move || {
+                run_bin(
+                    &s,
+                    &p,
+                    &[
+                        "--json",
+                        "run",
+                        "gated",
+                        "--input",
+                        "k=@./no-such-input.txt",
+                    ],
+                    &[],
+                )
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            bad_input_file.status.code(),
+            Some(2),
+            "missing run --input @file must exit 2"
+        );
+        let _: Value = serde_json::from_slice(&bad_input_file.stderr)
+            .expect("--json run missing --input @file must emit valid JSON stderr");
+
+        let short_suffix = &rec_id[rec_id.len() - 6..];
+        let short_batch = tokio::task::spawn_blocking({
+            let s = sock.clone();
+            let p = proj.clone();
+            let suf = short_suffix.to_string();
+            move || {
+                run_bin(
+                    &s,
+                    &p,
+                    &[
+                        "--tsv",
+                        "decide",
+                        &suf,
+                        "--note",
+                        "plan",
+                        "Short-ID batch note 1",
+                        "--note",
+                        "risks",
+                        "Short-ID batch note 2",
+                    ],
+                    &[],
+                )
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            short_batch.status.code(),
+            Some(0),
+            "multi-note batch with short run suffix must succeed; stderr={}",
+            String::from_utf8_lossy(&short_batch.stderr)
+        );
+        let batch_tsv = String::from_utf8_lossy(&short_batch.stdout);
+        assert!(
+            batch_tsv.contains("Short-ID batch note 1")
+                && batch_tsv.contains("Short-ID batch note 2"),
+            "TSV batch output must include both submitted notes: {batch_tsv:?}"
+        );
+
+        // 14. `completions bash` with closed downstream pipe exits cleanly with zero panic.
+        let proj_c = proj.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_yunta"))
+                .current_dir(&proj_c)
+                .args(["completions", "bash"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn completions");
+            drop(child.stdout.take());
+            let mut stderr = String::new();
+            if let Some(mut e) = child.stderr.take() {
+                let _ = e.read_to_string(&mut stderr);
+            }
+            let st = child.wait().expect("wait completions");
+            assert!(!stderr.contains("panicked"), "stderr={stderr}");
+            assert!(st.success(), "completions broken pipe status={st:?}");
+        })
+        .await
+        .unwrap();
+
+        // 15. `prune --apply` refused under org policy `forbid_run_deletion: true` exits non-zero and deletes 0 runs!
+        engine
+            .close_run(
+                &RunId::parse(&rec_id).unwrap(),
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap();
+        let pol_tmp = TempDir::new().unwrap();
+        let (pol_daemon, pol_engine, pol_proj) = setup_daemon(pol_tmp.path()).await;
+        let pol_sock = pol_daemon.socket_path().to_path_buf();
+        let pol_run = pol_engine
+            .start_run(
+                &RunRequest {
+                    workflow: "gated".into(),
+                    request: Some("Policy protected run".into()),
+                    gates: Default::default(),
+                    inputs: Default::default(),
+                    ask_always: false,
+                    base: None,
+                    with_changes: false,
+                    runners: Default::default(),
+                    idempotency_key: None,
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap();
+        pol_engine
+            .close_run(&pol_run.id, Actor::person("alice", Surface::Cli))
+            .await
+            .unwrap();
+        pol_daemon
+            .dispatcher()
+            .policy()
+            .save_policy(
+                yunta_domain::policy::OrgPolicy {
+                    immutable_run_retention: true,
+                    ..Default::default()
+                },
+                1_700_000_000_000,
+                None,
+                false,
+            )
+            .unwrap();
+        let pol_prune = tokio::task::spawn_blocking({
+            let s = pol_sock.clone();
+            let p = pol_proj.clone();
+            move || run_bin(&s, &p, &["prune", "--apply"], &[])
+        })
+        .await
+        .unwrap();
+        let pol_err = String::from_utf8_lossy(&pol_prune.stderr);
+        assert_ne!(pol_prune.status.code(), Some(0));
+        assert!(
+            pol_err.contains("immutable"),
+            "expected immutable run retention refusal in stderr: {pol_err}"
+        );
+        assert!(
+            pol_engine.get_run(&pol_run.id).is_ok(),
+            "policy-protected run must not be pruned"
+        );
+        pol_daemon.stop().await;
+
+        // 16. `--tsv status <run> --node <node>` and `--tsv doctor` emit pure headerless TSV
+        //     with zero ANSI escapes, and `--json check --config <unreadable>` emits pure JSON on stderr.
+        let tsv_node_out = tokio::task::spawn_blocking({
+            let s = sock.clone();
+            let p = proj.clone();
+            let id = rec_id.clone();
+            move || {
+                run_bin(
+                    &s,
+                    &p,
+                    &["--tsv", "status", &id, "--node", "plan-gate"],
+                    &[],
+                )
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(tsv_node_out.status.code(), Some(0));
+        let tsv_node_stdout = String::from_utf8_lossy(&tsv_node_out.stdout);
+        assert!(!tsv_node_stdout.contains('\x1b'));
+        assert!(
+            tsv_node_stdout.contains(&format!("{rec_id}\tplan-gate\t")),
+            "expected headerless TSV node row, got: {tsv_node_stdout:?}"
+        );
+
+        let tsv_doctor_out = tokio::task::spawn_blocking({
+            let s = sock.clone();
+            let p = proj.clone();
+            move || run_bin(&s, &p, &["--tsv", "doctor"], &[])
+        })
+        .await
+        .unwrap();
+        assert_eq!(tsv_doctor_out.status.code(), Some(0));
+        let tsv_doctor_stdout = String::from_utf8_lossy(&tsv_doctor_out.stdout);
+        assert!(!tsv_doctor_stdout.contains('\x1b'));
+        assert!(
+            tsv_doctor_stdout.contains("daemon\t") && tsv_doctor_stdout.contains("config\tok\t"),
+            "expected headerless TSV doctor rows, got: {tsv_doctor_stdout:?}"
+        );
+
+        let bad_utf8_cfg = tmp.path().join("unreadable-config.yaml");
+        std::fs::write(&bad_utf8_cfg, [0xff_u8, 0xfe_u8, 0xfd_u8]).unwrap();
+        let bad_cfg_out = tokio::task::spawn_blocking({
+            let s = sock.clone();
+            let p = proj.clone();
+            let cfg_str = bad_utf8_cfg.to_string_lossy().to_string();
+            move || run_bin(&s, &p, &["--json", "check", "--config", &cfg_str], &[])
+        })
+        .await
+        .unwrap();
+        assert_eq!(bad_cfg_out.status.code(), Some(2));
+        assert!(bad_cfg_out.stdout.is_empty());
+        let bad_cfg_err: Value = serde_json::from_slice(&bad_cfg_out.stderr)
+            .expect("unreadable --config in --json mode must emit pure JSON on stderr");
+        assert_eq!(bad_cfg_err["rule"], "unreadable_config_file");
+
+        daemon.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cli_handles_sigint_130_and_sigpipe_broken_pipe_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let (daemon, engine, proj) = setup_daemon(tmp.path()).await;
+        let sock = daemon.socket_path().to_path_buf();
+
+        // Seed 5 runs so piped output produces multiple lines for SIGPIPE test.
+        for i in 0..5 {
+            let _ = engine
+                .start_run(
+                    &RunRequest {
+                        workflow: "gated".into(),
+                        request: Some(format!("Run #{i} for pipe test")),
+                        gates: Default::default(),
+                        inputs: Default::default(),
+                        ask_always: false,
+                        base: None,
+                        with_changes: false,
+                        runners: Default::default(),
+                        idempotency_key: None,
+                    },
+                    Actor::person("alice", Surface::Cli),
+                )
+                .await
+                .unwrap();
+        }
+
+        // 1. SIGPIPE / broken pipe: close read end immediately -> must exit cleanly with zero panic!
+        let sock_c = sock.clone();
+        let proj_c = proj.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_yunta"))
+                .current_dir(&proj_c)
+                .arg("--socket")
+                .arg(&sock_c)
+                .args(["--tsv", "list", "--runs"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn yunta for SIGPIPE test");
+            // Drop stdout pipe immediately so child hits BrokenPipe on write.
+            drop(child.stdout.take());
+            let mut stderr = String::new();
+            if let Some(mut err_pipe) = child.stderr.take() {
+                let _ = err_pipe.read_to_string(&mut stderr);
+            }
+            let status = child.wait().expect("wait SIGPIPE child");
+            assert!(
+                !stderr.contains("panicked"),
+                "broken pipe must never panic; stderr={stderr}"
+            );
+            assert!(
+                status.success(),
+                "broken pipe should exit cleanly: {status:?}"
+            );
+        })
+        .await
+        .unwrap();
+
+        // 2. Real POSIX SIGINT on live PTY `yunta status <run> --follow` -> exits 130 & preserves running run!
+        // Spawn `slow` concurrently so it is genuinely `Running` while `status --follow` observes it.
+        let eng_bg = Arc::clone(&engine);
+        let slow_task = tokio::spawn(async move {
+            eng_bg
+                .start_run(
+                    &RunRequest {
+                        workflow: "slow".into(),
+                        request: Some("Observe SIGINT".into()),
+                        gates: Default::default(),
+                        inputs: Default::default(),
+                        ask_always: false,
+                        base: None,
+                        with_changes: false,
+                        runners: Default::default(),
+                        idempotency_key: None,
+                    },
+                    Actor::person("alice", Surface::Cli),
+                )
+                .await
+        });
+
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        let slow_id = loop {
+            if let Ok(runs) = engine.list_runs() {
+                if let Some(r) = runs.iter().find(|r| {
+                    r.workflow == "slow" && r.status == yunta_domain::event::RunStatus::Running
+                }) {
+                    break r.id.as_str().to_string();
+                }
+            }
+            assert!(
+                Instant::now() < wait_deadline,
+                "timed out waiting for slow run to enter Running state"
+            );
+            tokio::task::yield_now().await;
+        };
+
+        let sock_c = sock.clone();
+        let proj_c = proj.clone();
+        let slow_id_c = slow_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let pty_system = native_pty_system();
+            let pair = pty_system
+                .openpty(PtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .expect("openpty");
+            let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_yunta"));
+            cmd.cwd(&proj_c);
+            cmd.arg("--socket");
+            cmd.arg(&sock_c);
+            cmd.args(["status", &slow_id_c, "--follow"]);
+            cmd.env("TERM", "xterm-256color");
+            struct PtyChildGuard(Box<dyn portable_pty::Child + Send + Sync>);
+            impl Drop for PtyChildGuard {
+                fn drop(&mut self) {
+                    if self.0.try_wait().ok().flatten().is_none() {
+                        let _ = self.0.kill();
+                        let _ = self.0.wait();
+                    }
+                }
+            }
+
+            let mut child =
+                PtyChildGuard(pair.slave.spawn_command(cmd).expect("spawn follow in pty"));
+            drop(pair.slave);
+
+            let mut reader = pair.master.try_clone_reader().expect("clone pty reader");
+            let (tx, rx) = mpsc::channel::<Vec<u8>>();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = reader.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            // Wait until LiveRegion renders initial progress (`node=wait-step` / `tokens`) before SIGINT.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut seen = String::new();
+            while Instant::now() < deadline && !seen.contains("tokens") {
+                if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(40)) {
+                    seen.push_str(&String::from_utf8_lossy(&chunk));
+                }
+            }
+            assert!(
+                seen.contains("tokens"),
+                "expected LiveRegion progress output before SIGINT: {seen:?}"
+            );
+
+            let pid = Pid::from_raw(i32::try_from(child.0.process_id().unwrap()).unwrap());
+            kill(pid, Signal::SIGINT).expect("send SIGINT");
+            let exit = child.0.wait().expect("wait follow exit");
+            assert_eq!(
+                exit.exit_code(),
+                130,
+                "SIGINT during status --follow must exit 130, got {exit:?}"
+            );
+        })
+        .await
+        .unwrap();
+
+        // Confirm the run stayed alive/unmutated by SIGINT on the observer, then signal clean exit.
+        let after_sigint = engine.get_run(&RunId::parse(&slow_id).unwrap()).unwrap();
+        assert_eq!(
+            after_sigint.status,
+            yunta_domain::event::RunStatus::Running,
+            "SIGINT on CLI observer must never stop the daemon run"
+        );
+        std::fs::write(tmp.path().join("stop-slow"), "done\n").unwrap();
+        let _ = slow_task.await;
+        daemon.stop().await;
+    }
+}

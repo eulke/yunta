@@ -14,8 +14,8 @@ use surco_cli::ColorWhen;
 
 pub use self::args::{
     parse_key_value, AskArg, CapArg, CheckProfileArg, ColorArg, CompletionShell, ConfigScopeArg,
-    DeploymentOutcomeArg, GraphFormat, KeyValue, RoleArg, ScheduleCatchupArg, ScheduleOverlapArg,
-    TokenPurposeArg, WorkflowShape,
+    DeploymentOutcomeArg, GlyphsArg, GraphFormat, KeyValue, RoleArg, ScheduleCatchupArg,
+    ScheduleOverlapArg, TokenPurposeArg, WorkflowShape,
 };
 pub use self::ops::{
     AuditAction, ConfigAction, DaemonAction, PackAction, PolicyAction, ProjectAction,
@@ -38,12 +38,20 @@ pub struct Cli {
     pub command: Option<Command>,
 
     /// Print the raw protocol JSON view instead of formatted output.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, conflicts_with = "tsv")]
     pub json: bool,
+
+    /// Print headerless tab-separated machine records with zero ANSI escapes.
+    #[arg(long, global = true, conflicts_with = "json")]
+    pub tsv: bool,
 
     /// When to color terminal output (`auto`, `always`, or `never`).
     #[arg(long, global = true, value_enum, default_value_t = ColorArg::Auto)]
     pub color: ColorArg,
+
+    /// Terminal glyph set (`auto`, `unicode`, or `ascii`).
+    #[arg(long, global = true, value_enum, default_value_t = GlyphsArg::Auto)]
+    pub glyphs: GlyphsArg,
 
     /// Local daemon Unix socket path (overrides `YUNTA_SOCKET`).
     #[arg(long, global = true, value_name = "PATH")]
@@ -64,7 +72,9 @@ impl Cli {
     pub fn global_flags(&self) -> GlobalFlags {
         GlobalFlags {
             json: self.json,
+            tsv: self.tsv,
             color: self.color.into(),
+            glyphs: self.glyphs.to_glyph_set(),
             socket: self.socket.clone(),
             server: self.server.clone(),
             token: self.token.clone(),
@@ -76,7 +86,9 @@ impl Cli {
 #[derive(Debug, Clone)]
 pub struct GlobalFlags {
     pub json: bool,
+    pub tsv: bool,
     pub color: ColorWhen,
+    pub glyphs: Option<surco_term::GlyphSet>,
     pub socket: Option<String>,
     pub server: Option<String>,
     pub token: Option<String>,
@@ -139,7 +151,7 @@ pub enum Command {
         /// Paint the graph with a run's live node states.
         #[arg(long, value_name = "RUN")]
         run: Option<String>,
-        /// Output format (`diagram`, `mermaid`, or `dot`).
+        /// Output format (`diagram`, `mermaid`, `dot`, or `json`).
         #[arg(short = 'f', long, value_enum, default_value_t = GraphFormat::Diagram)]
         format: GraphFormat,
     },
@@ -240,8 +252,11 @@ pub enum Command {
         #[arg(long)]
         finished: bool,
         /// Preview what would be deleted without modifying state.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "apply")]
         dry_run: bool,
+        /// Explicitly confirm and execute deletion of eligible runs.
+        #[arg(long, conflicts_with = "dry_run")]
+        apply: bool,
     },
 
     /// Query the forge now for a run's pull request.

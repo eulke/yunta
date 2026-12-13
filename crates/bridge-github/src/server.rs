@@ -1,7 +1,8 @@
 //! Runnable HTTP webhook receiver and `events.since` polling server for `yunta bridge github`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -37,12 +38,127 @@ use crate::{
     verify_github_signature, GitHubBridgeConfig, GITHUB_BRIDGE_MARKER,
 };
 
+/// Maximum number of recent `X-GitHub-Delivery` identifiers cached for replay protection (`4096`).
+const MAX_SEEN_GITHUB_DELIVERIES: usize = 4_096;
+
+/// Bounded FIFO replay cache of processed `X-GitHub-Delivery` identifiers, optionally
+/// persisted to disk so duplicate deliveries stay rejected across bridge restarts.
+struct DeliveryReplayCache {
+    order: VecDeque<String>,
+    set: BTreeSet<String>,
+    in_flight: BTreeSet<String>,
+    store_path: Option<PathBuf>,
+}
+
+impl DeliveryReplayCache {
+    fn load(store_path: Option<PathBuf>) -> Self {
+        let mut cache = Self {
+            order: VecDeque::new(),
+            set: BTreeSet::new(),
+            in_flight: BTreeSet::new(),
+            store_path,
+        };
+        if let Some(ref path) = cache.store_path {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                for line in raw.lines() {
+                    let id = line.trim();
+                    if !id.is_empty() && cache.set.insert(id.to_string()) {
+                        cache.order.push_back(id.to_string());
+                        if cache.order.len() > MAX_SEEN_GITHUB_DELIVERIES {
+                            if let Some(oldest) = cache.order.pop_front() {
+                                cache.set.remove(&oldest);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cache
+    }
+
+    /// Atomically reserves `delivery` for single-flight processing, returning `false`
+    /// if `delivery` was already committed or is currently in flight.
+    fn try_begin(&mut self, delivery: &str) -> bool {
+        if self.set.contains(delivery) || self.in_flight.contains(delivery) {
+            return false;
+        }
+        self.in_flight.insert(delivery.to_string());
+        true
+    }
+
+    /// Releases an in-flight reservation on transient failure so retries remain possible.
+    fn abort(&mut self, delivery: &str) {
+        self.in_flight.remove(delivery);
+    }
+
+    /// Atomically commits `delivery` to the FIFO set and durably flushes `store_path`
+    /// via temp-file write + `sync_all` + atomic rename.
+    fn commit(&mut self, delivery: String) -> Result<(), ProtocolError> {
+        self.in_flight.remove(&delivery);
+        if self.set.contains(&delivery) {
+            return Ok(());
+        }
+        let mut next_order = self.order.clone();
+        next_order.push_back(delivery.clone());
+        while next_order.len() > MAX_SEEN_GITHUB_DELIVERIES {
+            next_order.pop_front();
+        }
+        if let Some(ref path) = self.store_path {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    ProtocolError::internal(format!(
+                        "failed to create GitHub replay store dir {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            let body = next_order
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let tmp_path = path.with_extension("tmp");
+            let mut f = std::fs::File::create(&tmp_path).map_err(|e| {
+                ProtocolError::internal(format!(
+                    "failed to create temp GitHub replay cache {}: {e}",
+                    tmp_path.display()
+                ))
+            })?;
+            std::io::Write::write_all(&mut f, format!("{body}\n").as_bytes()).map_err(|e| {
+                ProtocolError::internal(format!(
+                    "failed to write GitHub replay cache {}: {e}",
+                    tmp_path.display()
+                ))
+            })?;
+            f.sync_all().map_err(|e| {
+                ProtocolError::internal(format!(
+                    "failed to fsync GitHub replay cache {}: {e}",
+                    tmp_path.display()
+                ))
+            })?;
+            drop(f);
+            std::fs::rename(&tmp_path, path).map_err(|e| {
+                ProtocolError::internal(format!(
+                    "failed to atomically replace GitHub replay cache {}: {e}",
+                    path.display()
+                ))
+            })?;
+        }
+        self.set.insert(delivery);
+        self.order = next_order;
+        self.set.retain(|id| self.order.iter().any(|x| x == id));
+        Ok(())
+    }
+}
+
 struct BridgeState {
     config: GitHubBridgeConfig,
     client: Arc<Mutex<HttpClient>>,
     /// Bidirectional correlation between GitHub issue/PR numbers and Yunta runs.
     issue_to_run: Mutex<BTreeMap<u64, RunId>>,
     run_to_issue: Arc<Mutex<BTreeMap<RunId, u64>>>,
+    /// Processed `X-GitHub-Delivery` identifiers preventing duplicate PR sync replays.
+    seen_deliveries: Mutex<DeliveryReplayCache>,
 }
 
 /// Running GitHub bridge server (webhook listener + background `events.since` poller).
@@ -86,6 +202,9 @@ impl GitHubBridgeServer {
             client: Arc::clone(&client_arc),
             issue_to_run: Mutex::new(BTreeMap::new()),
             run_to_issue: Arc::clone(&run_to_issue),
+            seen_deliveries: Mutex::new(DeliveryReplayCache::load(
+                config.replay_store_path.clone(),
+            )),
         });
 
         let app = Router::new()
@@ -401,7 +520,7 @@ fn extract_run_marker(text: &str) -> Option<RunId> {
     let start = text.find(prefix)? + prefix.len();
     let rest = text.get(start..)?;
     let end = rest.find("-->")?;
-    RunId::parse(rest[..end].trim()).ok()
+    RunId::parse(rest.get(..end)?.trim()).ok()
 }
 
 async fn resolve_run_for_issue_or_pr(
@@ -480,6 +599,18 @@ async fn dispatch_github_webhook(
             format!("malformed GitHub webhook JSON: {e}"),
         )
     })?;
+
+    if matches!(event_type, "pull_request" | "pull_request_review")
+        && delivery_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+    {
+        return Err(ProtocolError::invalid(
+            "missing_delivery_id",
+            "GitHub pull_request webhook requires a non-empty X-GitHub-Delivery header",
+        ));
+    }
 
     if payload
         .sender
@@ -712,7 +843,28 @@ async fn dispatch_github_webhook(
             Ok(json!({ "ok": true, "relayed": true, "run_id": run_id }))
         }
         "pull_request_review" | "pull_request" => {
+            let delivery = delivery_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ProtocolError::invalid(
+                        "missing_delivery_id",
+                        "GitHub pull_request webhook requires a non-empty X-GitHub-Delivery header",
+                    )
+                })?;
+            if !state.seen_deliveries.lock().await.try_begin(delivery) {
+                return Err(ProtocolError::new(
+                    yunta_protocol::error::ErrorCode::Conflict,
+                    Some("duplicate_webhook_delivery"),
+                    format!("GitHub delivery `{delivery}` was already processed or is in flight"),
+                ));
+            }
             let Some(pr) = payload.pull_request else {
+                state
+                    .seen_deliveries
+                    .lock()
+                    .await
+                    .commit(delivery.to_string())?;
                 return Ok(json!({ "ok": true, "ignored": "missing_pull_request" }));
             };
             let is_fork = pr
@@ -728,22 +880,50 @@ async fn dispatch_github_webhook(
                             .is_some_and(|br| br.full_name != hr.full_name)
                 });
             if is_fork {
+                state
+                    .seen_deliveries
+                    .lock()
+                    .await
+                    .commit(delivery.to_string())?;
                 return Ok(json!({ "ok": true, "ignored": "fork_pull_request" }));
             }
-            let Some(run_id) =
-                resolve_run_for_issue_or_pr(state, pr.number, pr.body.as_deref()).await?
-            else {
+            let resolved =
+                match resolve_run_for_issue_or_pr(state, pr.number, pr.body.as_deref()).await {
+                    Ok(r) => r,
+                    Err(err) => {
+                        state.seen_deliveries.lock().await.abort(delivery);
+                        return Err(err);
+                    }
+                };
+            let Some(run_id) = resolved else {
+                state
+                    .seen_deliveries
+                    .lock()
+                    .await
+                    .commit(delivery.to_string())?;
                 return Ok(json!({ "ok": true, "ignored": "untracked_pr", "fork": false }));
             };
-            let mut client = state.client.lock().await;
-            let _: RunView = client
-                .call(
-                    "run.sync",
-                    &RunIdParams {
-                        run_id: run_id.clone(),
-                    },
-                )
-                .await?;
+            let sync_res: Result<RunView, ProtocolError> = {
+                let mut client = state.client.lock().await;
+                client
+                    .call(
+                        "run.sync",
+                        &RunIdParams {
+                            run_id: run_id.clone(),
+                        },
+                    )
+                    .await
+            };
+            if let Err(err) = sync_res {
+                state.seen_deliveries.lock().await.abort(delivery);
+                return Err(err);
+            }
+            // Commit durably ONLY after run.sync succeeds so transient failures remain retryable.
+            state
+                .seen_deliveries
+                .lock()
+                .await
+                .commit(delivery.to_string())?;
             Ok(json!({ "ok": true, "synced": true, "run_id": run_id }))
         }
         _ => Ok(json!({ "ok": true, "ignored": "unsupported_event" })),
