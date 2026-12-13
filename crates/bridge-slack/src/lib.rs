@@ -38,8 +38,8 @@ use tokio::task::JoinHandle;
 use yunta_client::bridge::{
     compute_hmac_sha256_hex, execute_bridge_command, http_status_for_error,
     mint_gate_link_with_anchor, parse_bridge_command, parse_bridge_command_args,
-    primary_decision_anchor, run_event_poller, verify_prefixed_hmac_sha256, BridgeCommand,
-    DEFAULT_BRIDGE_POLL_LIMIT, MAX_BRIDGE_WEBHOOK_BODY_BYTES,
+    primary_decision_anchor, resolve_open_decision, run_event_poller, verify_prefixed_hmac_sha256,
+    BridgeCommand, DEFAULT_BRIDGE_POLL_LIMIT, MAX_BRIDGE_WEBHOOK_BODY_BYTES,
 };
 use yunta_client::http::HttpClient;
 use yunta_domain::document::Receipt;
@@ -539,6 +539,7 @@ struct PendingSlackConfirm {
     run_id: RunId,
     decision_id: DecisionId,
     option: OptionId,
+    text: Option<String>,
     review_rev: u64,
     note_count: usize,
     opened_at_ms: i64,
@@ -1004,6 +1005,13 @@ async fn handle_slack_events(
         Err(err) => return map_err_response(err),
     };
 
+    if matches!(cmd, BridgeCommand::Decide { .. }) {
+        return map_err_response(ProtocolError::refused(
+            "confirmation_modal_required",
+            "Slack decisions require the 2-step confirmation modal; click the decision card button or run `/yunta decide`",
+        ));
+    }
+
     let mut client = state.client.lock().await;
     match execute_bridge_command(&mut client, &run_id, cmd, Some(delegated), None).await {
         Ok(_) => (
@@ -1182,6 +1190,53 @@ async fn handle_slack_commands(
                 Err(err) => map_err_response(err),
             }
         }
+        BridgeCommand::Decide {
+            option,
+            text,
+            decision,
+        } => {
+            let run_id = if let Some(ref ts) = form.thread_ts {
+                state
+                    .thread_to_run
+                    .lock()
+                    .await
+                    .get(&(form.channel_id.clone(), ts.clone()))
+                    .cloned()
+            } else {
+                None
+            };
+            let Some(run_id) = run_id else {
+                return map_err_response(ProtocolError::not_found(
+                    "run_not_found",
+                    "no active Yunta run associated with this Slack thread",
+                ));
+            };
+            let trigger_id = form.trigger_id.trim();
+            if trigger_id.is_empty() {
+                return map_err_response(ProtocolError::refused(
+                    "confirmation_modal_required",
+                    "Slack `/yunta decide` requires a `trigger_id` to open the 2-step confirmation modal; click a decision button instead",
+                ));
+            }
+            let decision_id = {
+                let mut client = state.client.lock().await;
+                match resolve_open_decision(&mut client, &run_id, decision).await {
+                    Ok(did) => did,
+                    Err(err) => return map_err_response(err),
+                }
+            };
+            open_slack_confirmation_modal(
+                &state,
+                form.user_id,
+                run_id,
+                decision_id,
+                option,
+                text,
+                Some(trigger_id.to_string()),
+                "slash",
+            )
+            .await
+        }
         live_cmd => {
             let run_id = if let Some(ref ts) = form.thread_ts {
                 state
@@ -1322,12 +1377,25 @@ async fn handle_slack_block_action(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("plan")
+                .unwrap_or("overview")
                 .to_string();
-            let mut guard = state.opened_places.lock().await;
-            let entry = guard.entry((payload.user.id, dec_id)).or_default();
-            entry.insert(place);
-            entry.len()
+            let mut merged = {
+                let mut guard = state.opened_places.lock().await;
+                let entry = guard
+                    .entry((payload.user.id.clone(), dec_id.clone()))
+                    .or_default();
+                entry.insert(place.clone());
+                entry.clone()
+            };
+            let daemon_places = {
+                let client = state.client.lock().await;
+                client
+                    .record_opened_place(&dec_id, &place, Some("slack"), Some(&payload.user.id))
+                    .await
+                    .unwrap_or_default()
+            };
+            merged.extend(daemon_places);
+            merged.len()
         } else {
             0
         };
@@ -1369,12 +1437,41 @@ async fn handle_slack_block_action(
         ));
     };
 
-    let now_ms = (state.now_ms)();
+    let action_suffix = action
+        .action_ts
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("click");
+    open_slack_confirmation_modal(
+        state,
+        payload.user.id,
+        run_id,
+        decision_id,
+        option,
+        None,
+        payload.trigger_id,
+        action_suffix,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_slack_confirmation_modal(
+    state: &SlackServerState,
+    user_id: String,
+    run_id: RunId,
+    decision_id: DecisionId,
+    option: OptionId,
+    text: Option<String>,
+    trigger_id: Option<String>,
+    action_suffix: &str,
+) -> Response {
+    let click_ms = (state.now_ms)();
     {
         let mut clicks = state.last_action_ms.lock().await;
-        let key = (payload.user.id.clone(), decision_id.clone(), option.clone());
+        let key = (user_id.clone(), decision_id.clone(), option.clone());
         if let Some(&prev_ms) = clicks.get(&key) {
-            if now_ms.saturating_sub(prev_ms) < SLACK_CONFIRM_LOCK_MS {
+            if click_ms.saturating_sub(prev_ms) < SLACK_CONFIRM_LOCK_MS {
                 return map_err_response(ProtocolError::new(
                     ErrorCode::Conflict,
                     Some("duplicate_slack_action"),
@@ -1384,10 +1481,10 @@ async fn handle_slack_block_action(
                 ));
             }
         }
-        clicks.insert(key, now_ms);
+        clicks.insert(key, click_ms);
     }
 
-    let (run, decision): (RunView, DecisionView) = {
+    let (run, decision, daemon_opened): (RunView, DecisionView, BTreeSet<String>) = {
         let mut client = state.client.lock().await;
         let run: RunView = match client
             .call(
@@ -1414,7 +1511,11 @@ async fn handle_slack_block_action(
             Ok(d) => d,
             Err(err) => return map_err_response(err),
         };
-        (run, dec)
+        let shared = client
+            .get_opened_places(&decision_id, Some("slack"), Some(&user_id))
+            .await
+            .unwrap_or_default();
+        (run, dec, shared)
     };
 
     if !decision.open {
@@ -1435,21 +1536,18 @@ async fn handle_slack_block_action(
         ));
     }
 
-    let actor_opened = state
+    let mut actor_opened = state
         .opened_places
         .lock()
         .await
-        .get(&(payload.user.id.clone(), decision_id.clone()))
+        .get(&(user_id.clone(), decision_id.clone()))
         .cloned()
         .unwrap_or_default();
+    actor_opened.extend(daemon_opened);
 
     let seq = state.confirm_seq.fetch_add(1, Ordering::Relaxed);
-    let action_suffix = action
-        .action_ts
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("click");
-    let confirm_id = format!("slack-confirm-{seq}-{}-{action_suffix}", run.revision);
+    let confirm_id = format!("slack-confirm-{seq:020}-{}-{action_suffix}", run.revision);
+    let preview_opened_at_ms = (state.now_ms)();
     let meta = SlackConfirmMetadata {
         confirm_id: confirm_id.clone(),
         run_id: run_id.clone(),
@@ -1457,7 +1555,7 @@ async fn handle_slack_block_action(
         option: option.clone(),
         review_rev: run.revision,
         note_count: decision.notes.len(),
-        opened_at_ms: now_ms,
+        opened_at_ms: preview_opened_at_ms,
     };
     let private_metadata = match serde_json::to_string(&meta) {
         Ok(s) => s,
@@ -1475,18 +1573,18 @@ async fn handle_slack_block_action(
         &private_metadata,
     );
 
-    if let (Some(api), Some(trigger_id)) = (
+    if let (Some(api), Some(trig)) = (
         state.api.as_ref(),
-        payload
-            .trigger_id
-            .as_deref()
-            .filter(|t| !t.trim().is_empty()),
+        trigger_id.as_deref().filter(|t| !t.trim().is_empty()),
     ) {
-        if let Err(err) = api.open_view(trigger_id, &modal).await {
+        if let Err(err) = api.open_view(trig, &modal).await {
             return map_err_response(err);
         }
     }
 
+    // Start the >= 400 ms confirm lock AFTER views.open completes so network latency
+    // before the modal becomes visible never eats into the human confirmation window.
+    let lock_start_ms = (state.now_ms)();
     {
         let mut pending = state.pending_confirms.lock().await;
         if pending.len() >= MAX_PENDING_SLACK_CONFIRMS {
@@ -1497,13 +1595,14 @@ async fn handle_slack_block_action(
         pending.insert(
             confirm_id.clone(),
             PendingSlackConfirm {
-                actor_id: payload.user.id,
+                actor_id: user_id,
                 run_id: run_id.clone(),
                 decision_id: decision_id.clone(),
                 option: option.clone(),
+                text,
                 review_rev: run.revision,
                 note_count: decision.notes.len(),
-                opened_at_ms: now_ms,
+                opened_at_ms: lock_start_ms,
             },
         );
     }
@@ -1641,20 +1740,21 @@ async fn handle_slack_view_submission(
         external_account_id: payload.user.id,
         webhook_event_id: format!("slack:confirm:{}", meta.confirm_id),
     };
+    let mut resolve_params = serde_json::to_value(DecisionResolveParams {
+        run_id: pending.run_id.clone(),
+        decision_id: pending.decision_id.clone(),
+        option: pending.option.clone(),
+        text: pending.text.clone(),
+        answers: BTreeMap::new(),
+        delegated_actor: Some(delegated),
+    })
+    .unwrap_or_else(|_| json!({}));
+    if let Some(obj) = resolve_params.as_object_mut() {
+        obj.insert("expected_revision".to_string(), json!(pending.review_rev));
+    }
     let mut client = state.client.lock().await;
-    let res: Result<RunView, ProtocolError> = client
-        .call(
-            "decision.resolve",
-            &DecisionResolveParams {
-                run_id: pending.run_id.clone(),
-                decision_id: pending.decision_id.clone(),
-                option: pending.option.clone(),
-                text: None,
-                answers: BTreeMap::new(),
-                delegated_actor: Some(delegated),
-            },
-        )
-        .await;
+    let res: Result<RunView, ProtocolError> =
+        client.call("decision.resolve", &resolve_params).await;
     match res {
         Ok(_) => (
             StatusCode::OK,

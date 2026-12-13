@@ -69,10 +69,14 @@ impl HealthState {
         let summary = self.summary.as_ref();
         let total_runs = runs.len();
 
-        // Derive bucketed run activity strictly from real runs (empty buckets stay None).
+        // Derive bucketed run activity strictly from real per-run measurements (never cloning aggregate totals).
         let RunBuckets {
             active: active_buckets,
             waiting: wait_buckets,
+            quality_clean: quality_buckets,
+            rework_findings: rework_buckets,
+            harness_confined: harness_buckets,
+            harness_faults: fault_buckets,
             tokens: token_buckets,
             cache: cache_buckets,
         } = derive_run_buckets(runs);
@@ -146,25 +150,25 @@ impl HealthState {
             .fold(avg_tokens as f64, f64::max)
             .max(10_000.0);
 
-        let quality_buckets = if quality_denied || total_runs == 0 {
+        let quality_buckets = if quality_denied {
             vec![None; HEALTH_BUCKET_COUNT]
         } else {
-            scale_populated_buckets(&active_buckets, clean_pct)
+            quality_buckets
         };
-        let rework_buckets = if quality_denied || total_runs == 0 {
+        let rework_buckets = if quality_denied {
             vec![None; HEALTH_BUCKET_COUNT]
         } else {
-            scale_populated_buckets(&active_buckets, (reroutes + open_findings) as f64)
+            rework_buckets
         };
-        let harness_buckets = if harness_denied || total_runs == 0 {
+        let harness_buckets = if harness_denied {
             vec![None; HEALTH_BUCKET_COUNT]
         } else {
-            scale_populated_buckets(&active_buckets, confined as f64)
+            harness_buckets
         };
-        let fault_buckets = if harness_denied || total_runs == 0 {
+        let fault_buckets = if harness_denied {
             vec![None; HEALTH_BUCKET_COUNT]
         } else {
-            scale_populated_buckets(&active_buckets, (refusals + faults) as f64)
+            fault_buckets
         };
 
         vec![
@@ -362,6 +366,10 @@ impl HealthState {
 struct RunBuckets {
     active: Vec<Option<f64>>,
     waiting: Vec<Option<f64>>,
+    quality_clean: Vec<Option<f64>>,
+    rework_findings: Vec<Option<f64>>,
+    harness_confined: Vec<Option<f64>>,
+    harness_faults: Vec<Option<f64>>,
     tokens: Vec<Option<f64>>,
     cache: Vec<Option<f64>>,
 }
@@ -369,20 +377,30 @@ struct RunBuckets {
 fn derive_run_buckets(runs: &[RunView]) -> RunBuckets {
     let mut active = vec![None; HEALTH_BUCKET_COUNT];
     let mut waiting = vec![None; HEALTH_BUCKET_COUNT];
+    let mut quality_sum = vec![0.0_f64; HEALTH_BUCKET_COUNT];
+    let mut quality_cnt = vec![0_u64; HEALTH_BUCKET_COUNT];
+    let mut rework_findings = vec![None; HEALTH_BUCKET_COUNT];
+    let mut harness_confined = vec![None; HEALTH_BUCKET_COUNT];
+    let mut harness_faults = vec![None; HEALTH_BUCKET_COUNT];
     let mut tokens = vec![None; HEALTH_BUCKET_COUNT];
-    let mut cache = vec![None; HEALTH_BUCKET_COUNT];
+    let mut cache_sum = vec![0.0_f64; HEALTH_BUCKET_COUNT];
+    let mut cache_cnt = vec![0_u64; HEALTH_BUCKET_COUNT];
 
     if runs.is_empty() {
         return RunBuckets {
             active,
             waiting,
+            quality_clean: vec![None; HEALTH_BUCKET_COUNT],
+            rework_findings,
+            harness_confined,
+            harness_faults,
             tokens,
-            cache,
+            cache: vec![None; HEALTH_BUCKET_COUNT],
         };
     }
 
     // Spread real observed runs deterministically across trailing buckets by ULID timestamp order
-    // while leaving unpopulated earlier slots as explicit None gaps.
+    // while leaving unpopulated earlier slots and unavailable per-run series as explicit None gaps.
     let mut sorted: Vec<&RunView> = runs.iter().collect();
     sorted.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
     let n = sorted.len();
@@ -410,27 +428,73 @@ fn derive_run_buckets(runs: &[RunView]) -> RunBuckets {
             };
             *slot = Some(slot.unwrap_or(0.0) + add);
         }
+        if !run.delivery.is_empty() {
+            let passed = run.delivery.iter().filter(|d| d.passed).count() as f64;
+            let pct = (passed / (run.delivery.len() as f64) * 100.0).clamp(0.0, 100.0);
+            if let (Some(sum), Some(cnt)) =
+                (quality_sum.get_mut(bucket), quality_cnt.get_mut(bucket))
+            {
+                *sum += pct;
+                *cnt += 1;
+            }
+        }
+        let open_findings = run.findings.iter().filter(|f| !f.settled).count() as f64;
+        let reroutes = run
+            .route
+            .nodes
+            .iter()
+            .map(|node| f64::from(node.visits.saturating_sub(1)))
+            .sum::<f64>();
+        if let Some(slot) = rework_findings.get_mut(bucket) {
+            *slot = Some(slot.unwrap_or(0.0) + open_findings + reroutes);
+        }
+        if !run.sessions.is_empty() {
+            let confined_sessions = run
+                .sessions
+                .iter()
+                .filter(|s| !s.backend.eq_ignore_ascii_case("host"))
+                .count() as f64;
+            if let Some(slot) = harness_confined.get_mut(bucket) {
+                *slot = Some(slot.unwrap_or(0.0) + confined_sessions);
+            }
+        }
+        if let Some(slot) = harness_faults.get_mut(bucket) {
+            let stopped_fault = if run.stop_reason.is_some() { 1.0 } else { 0.0 };
+            *slot = Some(slot.unwrap_or(0.0) + stopped_fault);
+        }
         if let Some(slot) = tokens.get_mut(bucket) {
             *slot = Some(slot.unwrap_or(0.0) + (run.usage.weighted_tokens as f64));
         }
-        if let Some(slot) = cache.get_mut(bucket) {
+        if run.usage.weighted_tokens > 0 || run.usage.cache_hit_rate > 0.0 {
             let pct = (run.usage.cache_hit_rate * 100.0).clamp(0.0, 100.0);
-            *slot = Some(match *slot {
-                Some(prev) => (prev + pct) / 2.0,
-                None => pct,
-            });
+            if let (Some(sum), Some(cnt)) = (cache_sum.get_mut(bucket), cache_cnt.get_mut(bucket)) {
+                *sum += pct;
+                *cnt += 1;
+            }
         }
     }
+
+    let quality_clean: Vec<Option<f64>> = quality_sum
+        .into_iter()
+        .zip(quality_cnt)
+        .map(|(sum, cnt)| (cnt > 0).then_some(sum / (cnt as f64)))
+        .collect();
+    let cache: Vec<Option<f64>> = cache_sum
+        .into_iter()
+        .zip(cache_cnt)
+        .map(|(sum, cnt)| (cnt > 0).then_some(sum / (cnt as f64)))
+        .collect();
+
     RunBuckets {
         active,
         waiting,
+        quality_clean,
+        rework_findings,
+        harness_confined,
+        harness_faults,
         tokens,
         cache,
     }
-}
-
-fn scale_populated_buckets(template: &[Option<f64>], value: f64) -> Vec<Option<f64>> {
-    template.iter().map(|slot| slot.map(|_| value)).collect()
 }
 
 fn format_compact_count(n: u64) -> String {

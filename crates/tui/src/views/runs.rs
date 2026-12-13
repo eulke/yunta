@@ -141,7 +141,7 @@ pub(crate) fn render_today(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, them
         status_area,
         "NORMAL",
         "Today",
-        "d decide  s start  1 Runs  2 Queue  3 Initiatives  r refresh  q quit",
+        "d decide  s start  1 Runs  2 Queue  3 Packs  4 Health  6 Initiatives  r refresh  q quit",
         theme,
     );
 }
@@ -197,7 +197,7 @@ pub(crate) fn render_work(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme
                 status_area,
                 "NORMAL",
                 "Queue",
-                "j/k move  p pause  u resume  e evict  Enter open run  1 Runs  3 Initiatives  q quit",
+                "j/k move  p pause  u resume  e evict  Enter open run  1 Runs  3 Packs  6 Initiatives  q quit",
                 theme,
             );
         }

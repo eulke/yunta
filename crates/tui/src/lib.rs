@@ -39,8 +39,8 @@ pub use intent::{
 };
 pub use plan_review_state::{ConfirmState, PlanPlace, PlanPlaceKind, PlanReviewState};
 pub use runtime::{
-    execute_effect, run_tui, run_tui_with_initial_view, DaemonPerformer, TransportEvent, TuiError,
-    TuiTransport,
+    execute_effect, run_tui, run_tui_with_initial_view, run_tui_with_options, DaemonPerformer,
+    TransportEvent, TuiError, TuiTransport,
 };
 pub use secondary_state::{
     EditorRecoveryState, HealthMetricRow, HealthState, KnowledgeState, KnowledgeTab, PaletteAction,
@@ -747,7 +747,9 @@ nodes:
         ));
         let save_effects = app.apply_news(News::WorkflowChecked {
             name: "demo".into(),
+            place: yunta_protocol::views::WorkflowPlace::Project,
             source: good_yaml.into(),
+            expected_revision: Some("rev-1".into()),
             report: yunta_protocol::views::WorkflowCheckView {
                 ok: true,
                 diagnostics: Vec::new(),
@@ -766,5 +768,372 @@ nodes:
             app.editor_recovery.as_ref().map(|r| r.source.as_str()),
             Some(good_yaml)
         );
+    }
+
+    #[test]
+    fn ascii_geometry_matrix_preserves_double_spaces_and_handles_emoji_and_combining_marks() {
+        let ascii_theme = TuiTheme::plain_ascii();
+        let unicode_theme = TuiTheme::plain_unicode();
+
+        for (cols, rows) in [(60_u16, 24_u16), (80_u16, 24_u16), (120_u16, 35_u16)] {
+            let mut app = seeded_app();
+            for screen in [
+                ScreenId::Runs,
+                ScreenId::Today,
+                ScreenId::StartForm,
+                ScreenId::RunMap,
+                ScreenId::PlanReview,
+                ScreenId::Health,
+                ScreenId::Knowledge,
+                ScreenId::Packs,
+                ScreenId::Providers,
+                ScreenId::Daemon,
+                ScreenId::Settings,
+            ] {
+                app.screen = screen;
+                let txt = assert_exact_grid_geometry(&mut app, cols, rows, &ascii_theme);
+                assert!(
+                    txt.is_ascii(),
+                    "ASCII mode on {screen:?} at {cols}x{rows} leaked non-ASCII:\n{txt}"
+                );
+                assert!(
+                    txt.contains('+') || txt.contains('-'),
+                    "ASCII mode on {screen:?} at {cols}x{rows} must draw ASCII borders"
+                );
+            }
+
+            // Wide emoji + CJK + combining accent stay exact at every width.
+            if let Some(first) = app.runs.first_mut() {
+                first.request = Some("確認 🚀 cafe\u{0301}  left  right".to_string());
+            }
+            app.screen = ScreenId::Runs;
+            let _ = assert_exact_grid_geometry(&mut app, cols, rows, &unicode_theme);
+        }
+
+        // Unbroken hard wrap preserves intentional consecutive spaces.
+        let wrapped = crate::geometry::hard_wrap_tokens("left  right", 20);
+        assert_eq!(wrapped, vec!["left  right".to_string()]);
+    }
+
+    #[test]
+    fn confirm_widening_resets_scroll_and_focus_guard_blocks_startup_and_explicit_focus_loss() {
+        // 1. Fresh app starts with unconfirmed focus: immediate Enter cannot confirm.
+        let mut app = seeded_app();
+        app.screen = ScreenId::PlanReview;
+        app.on_resize(60, 24);
+        if let Some(pr) = &mut app.plan_review {
+            assert!(pr.arm_option(1));
+            if let Some(c) = &mut pr.confirm {
+                c.consequences.push(
+                    "Extra line one to force multi-page overflow inside a 60x24 viewport."
+                        .to_string(),
+                );
+                c.consequences.push(
+                    "Extra line two to guarantee scrolling is required before commit.".to_string(),
+                );
+                c.consequences.push(
+                    "Extra line three to keep overflow active even after moderate widening."
+                        .to_string(),
+                );
+                c.reflow(60, 24);
+            }
+        }
+        assert!(
+            !app.terminal_focused,
+            "fresh TuiApp must start with unconfirmed focus"
+        );
+
+        // Scroll to bottom so read_all becomes true, then explicitly mark FocusLost.
+        while app
+            .plan_review
+            .as_ref()
+            .and_then(|p| p.confirm.as_ref())
+            .is_some_and(|c| !c.read_all)
+        {
+            app.handle_key(KeyEvent::plain(KeyCode::Down), false);
+        }
+        app.on_focus(false);
+        // Pressing another non-Enter key after FocusLost MUST NOT restore focus!
+        app.handle_key(KeyEvent::plain(KeyCode::Up), false);
+        app.handle_key(KeyEvent::plain(KeyCode::Down), false);
+        assert!(
+            !app.terminal_focused && app.focus_explicitly_lost,
+            "keys after explicit FocusLost must not restore focus"
+        );
+        let blocked = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert!(blocked.effects.is_empty());
+
+        // 2. Widening from 60x24 -> 80x24 resets footer_scroll to 0 and resets read_all when still overflowing.
+        app.on_focus(true);
+        app.on_resize(80, 24);
+        let confirm = app
+            .plan_review
+            .as_ref()
+            .and_then(|p| p.confirm.as_ref())
+            .expect("confirm armed");
+        assert_eq!(confirm.footer_scroll, 0, "resize must reset footer_scroll");
+        if confirm.remaining_lines() > 0 {
+            assert!(
+                !confirm.read_all,
+                "resize with remaining overflow must require reading from top again"
+            );
+        }
+
+        // 3. Resyncing connection state disarms confirmation and blocks commit.
+        let _ = app.apply_news(News::ConnectionChanged {
+            connected: true,
+            resyncing: true,
+            detail: Some("catching up".into()),
+        });
+        assert!(
+            app.plan_review
+                .as_ref()
+                .and_then(|p| p.confirm.as_ref())
+                .is_none(),
+            "resyncing must disarm armed CONFIRM"
+        );
+    }
+
+    #[test]
+    fn passage_note_draft_stays_immutable_on_shrink_and_matches_exact_submitted_anchor() {
+        let mut app = seeded_app();
+        app.screen = ScreenId::PlanReview;
+        let pr = app.plan_review.as_mut().expect("seeded plan review");
+        if let Some(plan) = &mut pr.decision.plan {
+            if let Some(task) = plan.tasks.first_mut() {
+                if let Some(ch) = task.changes.first_mut() {
+                    ch.code = Some("line 1\nline 2\nline 3\nline 4".to_string());
+                }
+            }
+        }
+        pr.jump_to_place(PlanPlaceKind::Task(0));
+        // Move cursor onto the first Part::Change target that has line-level passages.
+        for _ in 0..8 {
+            pr.begin_note();
+            if pr.note_draft.as_ref().is_some_and(|d| d.max_line.is_some()) {
+                break;
+            }
+            pr.cancel_note_keep_draft();
+            pr.move_target_cursor(1);
+        }
+        pr.stretch_note_span(2);
+        let original_passage = pr.note_draft.as_ref().map(|d| (d.line, d.span_len));
+        assert!(
+            original_passage.is_some_and(|(line, span)| line.is_some() && span > 1),
+            "expected multi-line passage draft, got {original_passage:?}"
+        );
+        if let Some(d) = &mut pr.note_draft {
+            d.buffer.insert_paste("Keep exact line range");
+        }
+
+        // Refresh shrinks the underlying target to 1 line: draft anchor MUST stay immutable and mark invalidated.
+        let mut shrunk = pr.decision.clone();
+        if let Some(plan) = &mut shrunk.plan {
+            if let Some(task) = plan.tasks.first_mut() {
+                if let Some(ch) = task.changes.first_mut() {
+                    ch.code = Some("single line only".to_string());
+                }
+            }
+        }
+        pr.refresh_preserving_draft(shrunk, pr.review_rev + 1);
+        let draft = pr.note_draft.as_ref().expect("draft preserved");
+        assert_eq!(
+            Some((draft.line, draft.span_len)),
+            original_passage,
+            "draft passage must never silently shrink onto wrong lines"
+        );
+        assert!(
+            draft.anchor_invalidated,
+            "shrunk passage must mark draft invalidated"
+        );
+        assert!(
+            pr.submit_note().is_none(),
+            "submit_note must refuse submitting an invalidated anchor"
+        );
+
+        // Saving a note for anchor A must NOT delete an active draft opened on anchor B.
+        pr.cancel_note_keep_draft();
+        pr.jump_to_place(PlanPlaceKind::TheChange);
+        pr.begin_note();
+        if let Some(d) = &mut pr.note_draft {
+            d.buffer.insert_paste("Note A");
+        }
+        let eff_a = pr.submit_note();
+        assert!(eff_a.is_some());
+        // Before NoteSaved arrives, operator starts drafting on a different target (anchor B on Task(0)).
+        pr.cancel_note_keep_draft();
+        pr.jump_to_place(PlanPlaceKind::Task(0));
+        pr.begin_note();
+        assert_ne!(
+            pr.note_draft.as_ref().map(|d| &d.part),
+            Some(&Part::Plan),
+            "anchor B must be on a distinct part from anchor A"
+        );
+        if let Some(d) = &mut pr.note_draft {
+            d.buffer.insert_paste("Draft B still in progress");
+        }
+        let dec_clone = pr.decision.clone();
+        pr.apply_note_saved(dec_clone, pr.review_rev + 1);
+        assert_eq!(
+            pr.note_draft.as_ref().map(|d| d.buffer.as_str()),
+            Some("Draft B still in progress"),
+            "late NoteSaved for anchor A must not clear active draft for anchor B"
+        );
+    }
+
+    #[test]
+    fn health_metrics_derive_real_per_run_buckets_and_true_bucket_mean() {
+        let mut app = seeded_app();
+        let template = app.runs[0].clone();
+        app.runs.clear();
+        // 32 runs -> 2 runs per bucket across 16 buckets; bucket 0 holds 80% + 40% cache hit -> exact 60.0% mean.
+        for idx in 0u64..32 {
+            let mut run = template.clone();
+            run.id = yunta_domain::id::RunId::from_parts(
+                1_700_000_000_000 + idx * 1000,
+                u128::from(idx + 1),
+            );
+            run.usage.weighted_tokens = 1_000;
+            run.usage.cache_hit_rate = match idx {
+                0 => 0.80,
+                1 => 0.40,
+                _ => 0.50,
+            };
+            run.delivery = vec![yunta_protocol::views::DeliveryView {
+                commit: format!("c{idx:06}"),
+                passed: idx < 2,
+                passed_checks: usize::from(idx < 2),
+                failed_checks: usize::from(idx >= 2),
+                clone_ms: 10,
+                command_ms: 50,
+            }];
+            app.runs.push(run);
+        }
+
+        let rows = app.health_metric_rows();
+        let cache_row = rows
+            .iter()
+            .find(|r| r.name == "cache hit rate")
+            .expect("cache hit rate row");
+        assert_eq!(cache_row.buckets[0], Some(60.0));
+        assert_eq!(cache_row.buckets[1], Some(50.0));
+        let clean_row = rows
+            .iter()
+            .find(|r| r.name == "clean delivery")
+            .expect("clean delivery row");
+        assert_eq!(clean_row.buckets[0], Some(100.0));
+        assert_eq!(clean_row.buckets[15], Some(0.0));
+    }
+
+    #[test]
+    fn editor_handles_agent_workflow_vscode_wait_workflow_switch_settings_and_palette_paste() {
+        // 1. Agent workflow YAML with runner name not in Config::default() passes local syntax check.
+        let agent_yaml = "\
+version: 1
+description: custom runner agent workflow
+nodes:
+  plan:
+    kind: agent
+    runner: custom-claude
+    prompt: Draft the implementation plan
+";
+        assert!(
+            crate::editor::extract_workflow_syntax_diagnostics(agent_yaml).is_empty(),
+            "local syntax check must never fail on custom runners outside Config::default()"
+        );
+
+        // 2. VS Code / Cursor always pass --wait even when jump_line is None, never duplicating it.
+        let mut argv_plain = vec!["code".to_string()];
+        crate::editor::append_editor_target_args(
+            &mut argv_plain,
+            std::path::Path::new("/tmp/a.yaml"),
+            None,
+        );
+        assert_eq!(argv_plain, vec!["code", "--wait", "/tmp/a.yaml"]);
+
+        let mut argv_dedup = vec!["code".to_string(), "--wait".to_string()];
+        crate::editor::append_editor_target_args(
+            &mut argv_dedup,
+            std::path::Path::new("/tmp/a.yaml"),
+            Some(4),
+        );
+        assert_eq!(
+            argv_dedup.iter().filter(|a| a.as_str() == "--wait").count(),
+            1
+        );
+        assert!(argv_dedup.iter().any(|a| a == "--goto"));
+
+        // 3. Switching selected workflow in StartForm and pressing `e` opens the NEW workflow, not stale detail.
+        let mut app = seeded_app();
+        app.workflows
+            .push(yunta_protocol::views::WorkflowSummaryView {
+                name: "second-wf".into(),
+                description: "Second".into(),
+                place: yunta_protocol::views::WorkflowPlace::Project,
+                node_count: 1,
+            });
+        app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
+        assert_eq!(app.start_form.selected_workflow, 1);
+        assert!(app.start_form.workflow_detail.is_none());
+        let edit_out = app.handle_key(KeyEvent::plain(KeyCode::Char('e')), false);
+        assert!(
+            app.take_pending_editor_request().is_none(),
+            "must fetch second-wf before opening editor"
+        );
+        assert!(edit_out
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::GetWorkflow { name } if name == "second-wf")));
+        assert_eq!(app.pending_workflow_edit.as_deref(), Some("second-wf"));
+
+        // 4. First-time Settings `e` on unloaded config queues pending_config_edit and launches on ConfigLoaded,
+        //    and discarding a failed config edit does NOT leave Settings dirty!
+        app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+        assert_eq!(app.screen, ScreenId::Runs);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('S')), false);
+        assert!(!app.project_config.loaded);
+        let cfg_eff = app.handle_key(KeyEvent::plain(KeyCode::Char('e')), false);
+        assert_eq!(app.pending_config_edit, Some(SettingsScope::Project));
+        assert!(cfg_eff
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::GetConfig { .. })));
+        let _ = app.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: "version: 1\n".into(),
+            revision: Some("cfg-rev-1".into()),
+        });
+        let req = app
+            .take_pending_editor_request()
+            .expect("editor request queued on ConfigLoaded");
+        assert_eq!(req.expected_revision.as_deref(), Some("cfg-rev-1"));
+
+        // Daemon CheckConfig rejects edited config -> discard must leave project_config clean.
+        let check_eff = app.apply_editor_outcome(EditorOutcome::Edited {
+            target: EditorTarget::Config {
+                scope: SettingsScope::Project,
+            },
+            label: "project.config.yaml".into(),
+            source: "version: 99\n".into(),
+            expected_revision: Some("cfg-rev-1".into()),
+            local_diagnostics: Vec::new(),
+        });
+        assert!(matches!(
+            check_eff.as_slice(),
+            [Effect::CheckConfig { expected_revision: Some(r), .. }] if r == "cfg-rev-1"
+        ));
+        assert!(
+            !app.project_config.dirty,
+            "Settings buffer must not be dirtied before daemon check succeeds"
+        );
+
+        // 5. Palette paste while on PlanReview pastes into palette query, not PlanReview!
+        app.screen = ScreenId::PlanReview;
+        app.handle_key(KeyEvent::plain(KeyCode::Char(':')), false);
+        assert!(app.palette.open);
+        let pasted = app.handle_paste("health");
+        assert!(pasted.handled);
+        assert_eq!(app.palette.query.as_str(), "health");
     }
 }

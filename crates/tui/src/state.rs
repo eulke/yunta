@@ -20,7 +20,7 @@ use yunta_protocol::views::{
 use yunta_render::views::ordered_runs;
 
 use crate::editor::{
-    extract_config_span_diagnostics, extract_workflow_span_diagnostics, EditorOutcome,
+    enrich_workflow_daemon_diagnostics, extract_config_span_diagnostics, EditorOutcome,
     EditorRequest, EditorSpanDiagnostic, EditorTarget,
 };
 use crate::intent::{fuzzy_rank, Effect, News, SettingsScope, TextEditBuffer};
@@ -275,6 +275,7 @@ pub struct TuiApp {
     pub bootstrapped: bool,
     pub viewport: (u16, u16),
     pub terminal_focused: bool,
+    pub focus_explicitly_lost: bool,
     pub connection: ConnectionState,
 
     pub runs: Vec<RunView>,
@@ -289,6 +290,7 @@ pub struct TuiApp {
     pub workflows: Vec<WorkflowSummaryView>,
     pub workflow_graphs: BTreeMap<String, WorkflowGraphView>,
     pub run_graphs: BTreeMap<RunId, WorkflowGraphView>,
+    pub run_graph_revisions: BTreeMap<RunId, u64>,
     pub start_form: StartFormState,
 
     pub active_run: Option<RunView>,
@@ -326,6 +328,7 @@ pub struct TuiApp {
 
     pub pending_editor: Option<EditorRequest>,
     pub pending_workflow_edit: Option<String>,
+    pub pending_config_edit: Option<SettingsScope>,
     pub editor_recovery: Option<EditorRecoveryState>,
     pub previous_screen_before_editor: ScreenId,
 
@@ -370,7 +373,8 @@ impl TuiApp {
             initial_view: initial,
             bootstrapped: false,
             viewport: (DEFAULT_VIEWPORT_COLS, DEFAULT_VIEWPORT_ROWS),
-            terminal_focused: true,
+            terminal_focused: false,
+            focus_explicitly_lost: false,
             connection: ConnectionState::default(),
             runs: Vec::new(),
             show_all_runs: false,
@@ -383,6 +387,7 @@ impl TuiApp {
             workflows: Vec::new(),
             workflow_graphs: BTreeMap::new(),
             run_graphs: BTreeMap::new(),
+            run_graph_revisions: BTreeMap::new(),
             start_form: StartFormState::default(),
             active_run: None,
             active_receipt: None,
@@ -415,6 +420,7 @@ impl TuiApp {
             help_scroll: 0,
             pending_editor: None,
             pending_workflow_edit: None,
+            pending_config_edit: None,
             editor_recovery: None,
             previous_screen_before_editor: ScreenId::Runs,
             settings_scope: SettingsScope::Project,
@@ -523,6 +529,7 @@ impl TuiApp {
     /// Updates terminal focus state (used to guard `PlanReview` confirmation commits).
     pub fn on_focus(&mut self, focused: bool) {
         self.terminal_focused = focused;
+        self.focus_explicitly_lost = !focused;
     }
 
     /// Prepares app state for POSIX shell suspension (`Ctrl+Z`): clears pending
@@ -540,6 +547,11 @@ impl TuiApp {
 
     /// Handles bracketed paste events strictly inside active text modes.
     pub fn handle_paste(&mut self, raw: &str) -> UpdateOutcome {
+        if self.palette.open {
+            self.palette.query.insert_paste(raw);
+            self.palette.selected = 0;
+            return UpdateOutcome::handled(Vec::new());
+        }
         if self.screen == ScreenId::PlanReview {
             if let Some(pr) = &mut self.plan_review {
                 if let Some(draft) = &mut pr.note_draft {
@@ -580,11 +592,6 @@ impl TuiApp {
         }
         if self.steering {
             self.steer_input.insert_paste(raw);
-            return UpdateOutcome::handled(Vec::new());
-        }
-        if self.palette.open {
-            self.palette.query.insert_paste(raw);
-            self.palette.selected = 0;
             return UpdateOutcome::handled(Vec::new());
         }
         if self.knowledge.searching {
@@ -632,6 +639,12 @@ impl TuiApp {
             };
         }
 
+        // Terminals that never send unsolicited initial CSI I still prove focus on
+        // the first deliberate non-Enter keystroke unless FocusLost was observed.
+        if !self.focus_explicitly_lost && !self.terminal_focused && key.code != KeyCode::Enter {
+            self.terminal_focused = true;
+        }
+
         // Lifecycle 2-step confirmation modal intercepts all keys first.
         if let Some(pending) = self.lifecycle_confirm.clone() {
             return match key.code {
@@ -652,10 +665,10 @@ impl TuiApp {
                         );
                         return UpdateOutcome::handled(Vec::new());
                     }
-                    if !self.connection.connected {
+                    if !self.connection.connected || self.connection.resyncing {
                         self.lifecycle_confirm = None;
                         self.notice = Some(
-                            "Daemon offline; confirmation disarmed until connection recovers."
+                            "Daemon offline or resyncing; confirmation disarmed until live state recovers."
                                 .to_string(),
                         );
                         return UpdateOutcome::handled(Vec::new());
@@ -714,7 +727,7 @@ impl TuiApp {
             ScreenId::Providers => self.handle_providers_key(key),
             ScreenId::Daemon => self.handle_daemon_key(key),
             ScreenId::Settings => self.handle_settings_key(key),
-            ScreenId::EditorDiagnostics => self.handle_editor_diagnostics_key(key),
+            ScreenId::EditorDiagnostics => self.handle_editor_diagnostics_key(key, is_repeat),
             ScreenId::Today => self.handle_today_key(key),
             ScreenId::Runs => self.handle_runs_key(key),
         };
@@ -732,6 +745,11 @@ impl TuiApp {
             || self.editing_settings
             || self.knowledge.searching
             || (self.screen == ScreenId::StartForm && self.start_form.typing)
+            || (self.screen == ScreenId::EditorDiagnostics
+                && self
+                    .editor_recovery
+                    .as_ref()
+                    .is_some_and(|r| r.confirm_discard))
             || self.plan_review.as_ref().is_some_and(|pr| {
                 self.screen == ScreenId::PlanReview
                     && (pr.note_draft.is_some()
@@ -1571,7 +1589,7 @@ impl TuiApp {
 
     fn handle_plan_review_key(&mut self, key: KeyEvent, is_repeat: bool) -> UpdateOutcome {
         let terminal_focused = self.terminal_focused;
-        let connected = self.connection.connected;
+        let connected = self.connection.connected && !self.connection.resyncing;
 
         let Some(pr) = &mut self.plan_review else {
             self.screen = ScreenId::RunMap;
@@ -2000,6 +2018,18 @@ impl TuiApp {
                 }
             }
             News::WorkflowLoaded(wf) => {
+                if let Some(recovery) = &mut self.editor_recovery {
+                    if matches!(&recovery.target, EditorTarget::Workflow { name, .. } if name == &wf.name)
+                        && recovery.conflict_notice.is_some()
+                    {
+                        recovery.expected_revision = Some(wf.revision.clone());
+                        recovery.conflict_notice = None;
+                        self.notice = Some(format!(
+                            "Refreshed revision for {}.yaml (unsaved edits preserved; press e to review or save).",
+                            wf.name
+                        ));
+                    }
+                }
                 let edit_requested = self
                     .pending_workflow_edit
                     .as_deref()
@@ -2018,10 +2048,19 @@ impl TuiApp {
                         jump_line: None,
                     });
                 }
-                self.start_form.workflow_detail = Some(wf);
+                let matches_selected = self
+                    .workflows
+                    .get(self.start_form.selected_workflow)
+                    .is_none_or(|w| w.name == wf.name);
+                if matches_selected {
+                    self.start_form.workflow_detail = Some(wf);
+                }
             }
             News::WorkflowGraphLoaded { run_id, graph } => {
                 if let Some(rid) = run_id {
+                    if let Some(rev) = self.run_revision_for(&rid) {
+                        self.run_graph_revisions.insert(rid.clone(), rev);
+                    }
                     self.run_graphs.insert(rid, graph);
                 } else {
                     self.workflow_graphs.insert(graph.workflow.clone(), graph);
@@ -2044,6 +2083,7 @@ impl TuiApp {
             }
             News::RunLoaded(run) => {
                 let run_id = run.id.clone();
+                let rev = run.revision;
                 self.upsert_run(run.clone());
                 if self.pending_open_run.as_ref() == Some(&run_id) {
                     self.pending_open_run = None;
@@ -2060,6 +2100,7 @@ impl TuiApp {
                     self.clamp_selected_node();
                 }
 
+                let mut decision_requested = false;
                 if self.pending_open_decision_run.as_ref() == Some(&run_id) {
                     self.pending_open_decision_run = None;
                     if let Some(dec) = run.decisions.iter().find(|d| d.open) {
@@ -2068,8 +2109,31 @@ impl TuiApp {
                             run_id: run_id.clone(),
                             decision_id: dec.id.clone(),
                         });
+                        decision_requested = true;
                     } else {
                         self.notice = Some("No open decision on this run.".to_string());
+                    }
+                }
+                if !decision_requested {
+                    if let Some(pr) = &mut self.plan_review {
+                        if pr.decision.run == run_id {
+                            let same_open = run
+                                .decisions
+                                .iter()
+                                .any(|d| d.id == pr.decision.id && d.open);
+                            if !same_open || rev > pr.review_rev {
+                                if pr.confirm.is_some() {
+                                    pr.disarm_confirm(Some(
+                                        "Review changed since confirmation was armed; review again before confirming."
+                                            .to_string(),
+                                    ));
+                                }
+                                effects.push(Effect::GetDecision {
+                                    run_id: run_id.clone(),
+                                    decision_id: pr.decision.id.clone(),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -2077,9 +2141,24 @@ impl TuiApp {
                 let run_id = run.id.clone();
                 let rev = run.revision;
                 if self.upsert_run(run.clone()) {
+                    let mut graph_requested = false;
+                    if self.run_graph_revisions.get(&run_id) != Some(&rev) {
+                        self.run_graphs.remove(&run_id);
+                        self.run_graph_revisions.remove(&run_id);
+                    }
                     if self.active_run.as_ref().is_some_and(|r| r.id == run_id) {
                         self.active_run = Some(run.clone());
                         self.clamp_selected_node();
+                        effects.push(Effect::GetWorkflowGraph {
+                            workflow: run.workflow.clone(),
+                            run_id: Some(run_id.clone()),
+                        });
+                        graph_requested = true;
+                    }
+                    if !graph_requested
+                        && self.work_tab == WorkTab::Runs
+                        && self.selected_run_id.as_ref() == Some(&run_id)
+                    {
                         effects.push(Effect::GetWorkflowGraph {
                             workflow: run.workflow.clone(),
                             run_id: Some(run_id.clone()),
@@ -2112,6 +2191,7 @@ impl TuiApp {
             News::RunDeleted(run_id) => {
                 self.runs.retain(|r| r.id != run_id);
                 self.run_graphs.remove(&run_id);
+                self.run_graph_revisions.remove(&run_id);
                 if self.active_run.as_ref().is_some_and(|r| r.id == run_id) {
                     self.active_run = None;
                     if matches!(
@@ -2191,7 +2271,9 @@ impl TuiApp {
                 self.screen = ScreenId::PlanReview;
             }
             News::NoteSaved(dec) => {
-                let run_rev = self.run_revision_for(&dec.run);
+                let run_id = dec.run.clone();
+                let run_rev = self.run_revision_for(&run_id);
+                effects.push(Effect::GetRun { run_id });
                 if let Some(pr) = &mut self.plan_review {
                     if pr.decision.id == dec.id {
                         let rev = run_rev.unwrap_or(pr.review_rev);
@@ -2300,11 +2382,42 @@ impl TuiApp {
                 revision,
             } => {
                 let target_scope = scope.unwrap_or(self.settings_scope);
-                let cfg = self.config_state_mut(target_scope);
-                cfg.loaded = true;
-                cfg.revision = revision;
-                if !cfg.dirty {
-                    cfg.source = source;
+                {
+                    let cfg = self.config_state_mut(target_scope);
+                    cfg.loaded = true;
+                    cfg.revision = revision.clone();
+                    if !cfg.dirty {
+                        cfg.source = source.clone();
+                    }
+                }
+                if let Some(recovery) = &mut self.editor_recovery {
+                    if matches!(recovery.target, EditorTarget::Config { scope: s } if s == target_scope)
+                        && recovery.conflict_notice.is_some()
+                    {
+                        recovery.expected_revision = revision.clone();
+                        recovery.conflict_notice = None;
+                        self.notice = Some(format!(
+                            "Refreshed revision for {} config (unsaved edits preserved; press e to review or save).",
+                            target_scope.as_str()
+                        ));
+                    }
+                }
+                if self.pending_config_edit == Some(target_scope) {
+                    self.pending_config_edit = None;
+                    self.previous_screen_before_editor = ScreenId::Settings;
+                    self.pending_editor = Some(EditorRequest {
+                        target: EditorTarget::Config {
+                            scope: target_scope,
+                        },
+                        label: format!("{}.config.yaml", target_scope.as_str()),
+                        initial_source: if source.is_empty() {
+                            "version: 1\n".to_string()
+                        } else {
+                            source
+                        },
+                        expected_revision: revision,
+                        jump_line: None,
+                    });
                 }
             }
             News::PolicyStatusLoaded(policy_status) => {
@@ -2331,10 +2444,10 @@ impl TuiApp {
             News::ConfigChecked {
                 scope,
                 source,
+                expected_revision,
                 report,
             } => {
                 if report.ok {
-                    let expected_revision = self.config_state(scope).revision.clone();
                     effects.push(Effect::SaveConfig {
                         scope,
                         source,
@@ -2360,7 +2473,7 @@ impl TuiApp {
                         target: EditorTarget::Config { scope },
                         label: format!("{}.config.yaml", scope.as_str()),
                         source,
-                        expected_revision: self.config_state(scope).revision.clone(),
+                        expected_revision,
                         diagnostics: diags,
                         editor_error: None,
                         conflict_notice: None,
@@ -2376,17 +2489,12 @@ impl TuiApp {
                     Some("revision_conflict"),
                     message.clone(),
                 ));
-                if self.editor_recovery.is_some() {
-                    let source = self
-                        .editor_recovery
-                        .as_ref()
-                        .map(|r| r.source.clone())
-                        .unwrap_or_else(|| self.config_state(scope).source.clone());
+                if let Some(existing) = self.editor_recovery.clone() {
                     self.editor_recovery = Some(EditorRecoveryState {
                         target: EditorTarget::Config { scope },
                         label: format!("{}.config.yaml", scope.as_str()),
-                        source,
-                        expected_revision: self.config_state(scope).revision.clone(),
+                        source: existing.source,
+                        expected_revision: existing.expected_revision,
                         diagnostics: Vec::new(),
                         editor_error: None,
                         conflict_notice: Some(format!(
@@ -2401,26 +2509,11 @@ impl TuiApp {
             }
             News::WorkflowChecked {
                 name,
+                place,
                 source,
+                expected_revision,
                 report,
             } => {
-                let (place, expected_revision) = self
-                    .editor_recovery
-                    .as_ref()
-                    .and_then(|r| match &r.target {
-                        EditorTarget::Workflow { place, .. } => {
-                            Some((place.clone(), r.expected_revision.clone()))
-                        }
-                        EditorTarget::Config { .. } => None,
-                    })
-                    .or_else(|| {
-                        self.start_form
-                            .workflow_detail
-                            .as_ref()
-                            .filter(|w| w.name == name)
-                            .map(|w| (w.place.clone(), Some(w.revision.clone())))
-                    })
-                    .unwrap_or((yunta_protocol::views::WorkflowPlace::Project, None));
                 if report.ok {
                     effects.push(Effect::SaveWorkflow {
                         name,
@@ -2429,21 +2522,7 @@ impl TuiApp {
                         expected_revision,
                     });
                 } else {
-                    let mut diags = extract_workflow_span_diagnostics(&source);
-                    if diags.is_empty() {
-                        diags = report
-                            .diagnostics
-                            .into_iter()
-                            .map(|d| EditorSpanDiagnostic {
-                                rule: d.rule,
-                                message: d.message,
-                                fix: d.fix,
-                                line: 1,
-                                column: 1,
-                                length: 1,
-                            })
-                            .collect();
-                    }
+                    let diags = enrich_workflow_daemon_diagnostics(&source, &report.diagnostics);
                     self.editor_recovery = Some(EditorRecoveryState {
                         target: EditorTarget::Workflow {
                             name: name.clone(),
@@ -2586,12 +2665,15 @@ impl TuiApp {
                 self.connection.connected = connected;
                 self.connection.resyncing = resyncing;
                 self.connection.detail = detail;
-                if !connected {
+                if !connected || resyncing {
                     self.lifecycle_confirm = None;
                     if let Some(pr) = &mut self.plan_review {
-                        pr.disarm_confirm(Some(
-                            "Daemon disconnected; confirmation disarmed.".to_string(),
-                        ));
+                        let reason = if !connected {
+                            "Daemon disconnected; confirmation disarmed."
+                        } else {
+                            "Resyncing live stream; confirmation disarmed until snapshot catches up."
+                        };
+                        pr.disarm_confirm(Some(reason.to_string()));
                     }
                 }
             }
@@ -2743,7 +2825,9 @@ impl TuiApp {
         let Some(run) = self.selected_run() else {
             return Vec::new();
         };
-        if self.run_graphs.contains_key(&run.id) {
+        if self.run_graphs.contains_key(&run.id)
+            && self.run_graph_revisions.get(&run.id) == Some(&run.revision)
+        {
             return Vec::new();
         }
         vec![Effect::GetWorkflowGraph {
@@ -2828,6 +2912,7 @@ impl TuiApp {
             self.start_form.selected_workflow - 1
         };
         self.start_form.selected_workflow = next;
+        self.start_form.workflow_detail = None;
         self.start_form.selected_gates.clear();
         self.start_form.inputs.clear();
         self.start_form.focus = Some(StartField::Workflow);
@@ -3001,7 +3086,7 @@ impl TuiApp {
                     target: target.clone(),
                     label,
                     source: source.clone(),
-                    expected_revision,
+                    expected_revision: expected_revision.clone(),
                     diagnostics: Vec::new(),
                     editor_error: None,
                     conflict_notice: None,
@@ -3009,14 +3094,20 @@ impl TuiApp {
                     scroll: 0,
                 });
                 match target {
-                    EditorTarget::Workflow { name, .. } => {
-                        vec![Effect::CheckWorkflow { name, source }]
+                    EditorTarget::Workflow { name, place } => {
+                        vec![Effect::CheckWorkflow {
+                            name,
+                            place,
+                            source,
+                            expected_revision,
+                        }]
                     }
                     EditorTarget::Config { scope } => {
-                        let cfg = self.config_state_mut(scope);
-                        cfg.source = source.clone();
-                        cfg.dirty = true;
-                        vec![Effect::CheckConfig { scope, source }]
+                        vec![Effect::CheckConfig {
+                            scope,
+                            source,
+                            expected_revision,
+                        }]
                     }
                 }
             }
@@ -3220,6 +3311,13 @@ impl TuiApp {
     }
 
     fn request_edit_active_workflow(&mut self) -> UpdateOutcome {
+        if let Some(wf) = self
+            .workflows
+            .get(self.start_form.selected_workflow)
+            .cloned()
+        {
+            return self.request_edit_workflow_by_name(&wf.name);
+        }
         if let Some(detail) = &self.start_form.workflow_detail {
             self.previous_screen_before_editor = self.screen;
             self.pending_editor = Some(EditorRequest {
@@ -3233,13 +3331,6 @@ impl TuiApp {
                 jump_line: None,
             });
             return UpdateOutcome::handled(Vec::new());
-        }
-        if let Some(wf) = self
-            .workflows
-            .get(self.start_form.selected_workflow)
-            .cloned()
-        {
-            return self.request_edit_workflow_by_name(&wf.name);
         }
         self.notice = Some("No workflow available to edit.".to_string());
         UpdateOutcome::handled(Vec::new())
@@ -3279,6 +3370,7 @@ impl TuiApp {
         }
         let cfg = self.config_state(scope).clone();
         if !cfg.loaded {
+            self.pending_config_edit = Some(scope);
             return UpdateOutcome::handled(vec![self.fetch_effect_for_settings_scope(scope)]);
         }
         self.previous_screen_before_editor = ScreenId::Settings;
@@ -3647,7 +3739,7 @@ impl TuiApp {
         }
     }
 
-    fn handle_editor_diagnostics_key(&mut self, key: KeyEvent) -> UpdateOutcome {
+    fn handle_editor_diagnostics_key(&mut self, key: KeyEvent, is_repeat: bool) -> UpdateOutcome {
         let Some(recovery) = self.editor_recovery.clone() else {
             self.screen = self.previous_screen_before_editor;
             return UpdateOutcome::handled(Vec::new());
@@ -3655,6 +3747,23 @@ impl TuiApp {
         if recovery.confirm_discard {
             return match key.code {
                 KeyCode::Enter => {
+                    if is_repeat {
+                        return UpdateOutcome::handled(Vec::new());
+                    }
+                    if !self.terminal_focused {
+                        self.notice = Some(
+                            "Terminal unfocused; focus the window before confirming discard."
+                                .to_string(),
+                        );
+                        return UpdateOutcome::handled(Vec::new());
+                    }
+                    if self.viewport.0 < MIN_FULL_COLS || self.viewport.1 < MIN_FULL_ROWS {
+                        self.notice = Some(
+                            "Terminal too small; resize to at least 60x24 before confirming discard."
+                                .to_string(),
+                        );
+                        return UpdateOutcome::handled(Vec::new());
+                    }
                     self.editor_recovery = None;
                     self.screen = self.previous_screen_before_editor;
                     self.notice = Some("Discarded unsaved edits.".to_string());
@@ -3683,14 +3792,16 @@ impl TuiApp {
             }
             KeyCode::Char('r') if recovery.conflict_notice.is_some() => match recovery.target {
                 EditorTarget::Workflow { name, .. } => {
-                    self.editor_recovery = None;
-                    self.screen = self.previous_screen_before_editor;
+                    self.notice = Some(format!(
+                        "Reloading latest revision for {name}.yaml (unsaved edits preserved)..."
+                    ));
                     UpdateOutcome::handled(vec![Effect::GetWorkflow { name }])
                 }
                 EditorTarget::Config { scope } => {
-                    self.editor_recovery = None;
-                    self.config_state_mut(scope).dirty = false;
-                    self.screen = ScreenId::Settings;
+                    self.notice = Some(format!(
+                        "Reloading latest revision for {} config (unsaved edits preserved)...",
+                        scope.as_str()
+                    ));
                     UpdateOutcome::handled(vec![self.fetch_effect_for_settings_scope(scope)])
                 }
             },
@@ -3938,6 +4049,7 @@ pub fn seeded_app() -> TuiApp {
         gates,
     });
     app.workflow_graphs.insert("fragua".into(), graph.clone());
+    app.run_graph_revisions.insert(run_waiting_id.clone(), 4);
     app.run_graphs.insert(run_waiting_id, graph);
     app.plan_review = Some(PlanReviewState::new(
         dec_seeded,

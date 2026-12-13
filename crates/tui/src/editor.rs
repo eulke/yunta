@@ -103,26 +103,31 @@ pub fn resolve_editor_argv(visual: Option<&str>, editor: Option<&str>) -> Vec<St
 /// Appends optional line-jump arguments and the staged file path for known editors.
 pub fn append_editor_target_args(cmd: &mut Vec<String>, path: &Path, jump_line: Option<usize>) {
     let path_str = path.to_string_lossy().to_string();
-    let Some(line) = jump_line.filter(|&l| l > 0) else {
-        cmd.push(path_str);
-        return;
-    };
     let bin = cmd
         .first()
         .and_then(|p| Path::new(p).file_name())
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let line_opt = jump_line.filter(|&l| l > 0);
     match bin.as_str() {
+        "code" | "code-insiders" | "cursor" | "codium" => {
+            if !cmd.iter().any(|arg| arg == "--wait" || arg == "-w") {
+                cmd.push("--wait".to_string());
+            }
+            if let Some(line) = line_opt {
+                cmd.push("--goto".to_string());
+                cmd.push(format!("{path_str}:{line}:1"));
+            } else {
+                cmd.push(path_str);
+            }
+        }
         "vi" | "vim" | "nvim" | "nano" | "hx" | "helix" | "emacs" | "emacsclient" | "kak"
         | "less" | "micro" | "joe" | "jed" => {
-            cmd.push(format!("+{line}"));
+            if let Some(line) = line_opt {
+                cmd.push(format!("+{line}"));
+            }
             cmd.push(path_str);
-        }
-        "code" | "code-insiders" | "cursor" | "codium" => {
-            cmd.push("--wait".to_string());
-            cmd.push("--goto".to_string());
-            cmd.push(format!("{path_str}:{line}:1"));
         }
         _ => {
             cmd.push(path_str);
@@ -233,7 +238,7 @@ pub fn run_external_editor_with_argv(req: &EditorRequest, base_argv: &[String]) 
     }
 
     let local_diagnostics = match &req.target {
-        EditorTarget::Workflow { .. } => extract_workflow_span_diagnostics(&edited),
+        EditorTarget::Workflow { .. } => extract_workflow_syntax_diagnostics(&edited),
         EditorTarget::Config { scope } => extract_config_span_diagnostics(&edited, *scope),
     };
 
@@ -246,7 +251,112 @@ pub fn run_external_editor_with_argv(req: &EditorRequest, base_argv: &[String]) 
     }
 }
 
-/// Parses and validates workflow YAML locally, returning 1-based `(line, column, length)` spans.
+/// Parses workflow YAML locally for syntax and schema errors only, avoiding
+/// false-positive `KnownNames` errors against an empty default config before
+/// daemon `workflow.check` runs with the real merged project/person config.
+#[must_use]
+pub fn extract_workflow_syntax_diagnostics(source: &str) -> Vec<EditorSpanDiagnostic> {
+    match parse_workflow(source) {
+        Ok(_) => Vec::new(),
+        Err(err) => {
+            let (line, column, length) = span_to_caret(source, *err.span);
+            vec![EditorSpanDiagnostic {
+                rule: err.rule.to_string(),
+                message: err.message,
+                fix: err
+                    .fix
+                    .unwrap_or_else(|| "fix the workflow YAML syntax at this line".to_string()),
+                line,
+                column,
+                length,
+            }]
+        }
+    }
+}
+
+/// Enriches daemon-reported workflow check diagnostics with 1-based `(line, column, length)`
+/// spans derived from `source`, preserving every daemon diagnostic without injecting
+/// config-dependent false positives from `Config::default()`.
+#[must_use]
+pub fn enrich_workflow_daemon_diagnostics(
+    source: &str,
+    daemon_diags: &[yunta_protocol::views::WorkflowDiagnosticView],
+) -> Vec<EditorSpanDiagnostic> {
+    let syntax = extract_workflow_syntax_diagnostics(source);
+    if !syntax.is_empty() {
+        return syntax;
+    }
+    let local_spans = extract_workflow_span_diagnostics(source);
+    if daemon_diags.is_empty() {
+        return Vec::new();
+    }
+    let mut used = vec![false; local_spans.len()];
+    let mut out = Vec::with_capacity(daemon_diags.len());
+    for d in daemon_diags {
+        let matched = local_spans
+            .iter()
+            .enumerate()
+            .find(|(idx, l)| {
+                !used.get(*idx).copied().unwrap_or(false)
+                    && l.rule == d.rule
+                    && l.message == d.message
+            })
+            .or_else(|| {
+                local_spans
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, l)| !used.get(*idx).copied().unwrap_or(false) && l.rule == d.rule)
+            });
+        if let Some((idx, l)) = matched {
+            if let Some(slot) = used.get_mut(idx) {
+                *slot = true;
+            }
+            out.push(EditorSpanDiagnostic {
+                rule: d.rule.clone(),
+                message: d.message.clone(),
+                fix: d.fix.clone(),
+                line: l.line,
+                column: l.column,
+                length: l.length,
+            });
+        } else {
+            let (line, column, length) = locate_fallback_span(source, &d.message);
+            out.push(EditorSpanDiagnostic {
+                rule: d.rule.clone(),
+                message: d.message.clone(),
+                fix: d.fix.clone(),
+                line,
+                column,
+                length,
+            });
+        }
+    }
+    out
+}
+
+fn locate_fallback_span(source: &str, message: &str) -> (usize, usize, usize) {
+    // Extract first backtick-quoted token (e.g. runner/node/command name) to locate its line cleanly.
+    if let Some(start) = message.find('`') {
+        if let Some(rest) = message.get(start + 1..) {
+            if let Some(end) = rest.find('`') {
+                let needle = &rest[..end];
+                if !needle.is_empty() {
+                    for (idx, raw_line) in source.lines().enumerate() {
+                        if let Some(col_byte) = raw_line.find(needle) {
+                            let col = raw_line[..col_byte].chars().count() + 1;
+                            let len = needle.chars().count().max(1);
+                            return (idx + 1, col, len);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (1, 1, 1)
+}
+
+/// Parses and validates workflow YAML locally against `Config::default()`, returning
+/// 1-based `(line, column, length)` spans for structural/cycle/reference diagnostics.
 #[must_use]
 pub fn extract_workflow_span_diagnostics(source: &str) -> Vec<EditorSpanDiagnostic> {
     let wf = match parse_workflow(source) {

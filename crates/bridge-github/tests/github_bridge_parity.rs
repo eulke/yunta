@@ -320,7 +320,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
     use yunta_protocol::error::ErrorCode;
     use yunta_protocol::methods::{DecisionResolveParams, RunActionParams};
 
-    let (_tmp, _forge, disp) = setup_repo();
+    let (tmp, _forge, disp) = setup_repo();
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
@@ -502,9 +502,10 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
             default_workflow: "ship".into(),
             public_url: Some(format!("http://{remote_endpoint}")),
             poll_interval: Duration::from_millis(40),
+            replay_store_path: Some(tmp.path().join("gh-deliveries.log")),
         },
         bridge_client,
-        gh_forge,
+        gh_forge.clone(),
     )
     .await
     .unwrap();
@@ -579,8 +580,8 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         "outbound GitHub comment must carry anti-loop marker: {first_comment}"
     );
     assert!(
-        first_comment.contains("Required checks:") && first_comment.contains("/yunta note"),
-        "outbound GitHub decision comment must use host-native checks summary and /yunta note hint: {first_comment}"
+        first_comment.contains("Yunta verification:") && first_comment.contains("/yunta note"),
+        "outbound GitHub decision comment must use host-native verification summary and /yunta note hint: {first_comment}"
     );
     assert!(
         first_comment.contains(&format!(
@@ -831,7 +832,8 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         "spoofed HTML run marker on unrelated issue must not resolve victim run"
     );
 
-    // 7. Replayed `pull_request` webhook with the same X-GitHub-Delivery is rejected 409 Conflict!
+    // 7. Missing X-GitHub-Delivery on `pull_request` fails 400; replayed delivery is rejected 409 both
+    //    live and across a full GitHubBridgeServer restart using durable `replay_store_path`!
     let pr_sync_payload = serde_json::to_vec(&serde_json::json!({
         "action": "synchronize",
         "repository": { "full_name": "acme/app" },
@@ -845,6 +847,16 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
     }))
     .unwrap();
     let pr_sync_sig = sign_github_webhook(secret, &pr_sync_payload);
+    let pr_missing_del = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-github-event", "pull_request")
+        .header("x-hub-signature-256", pr_sync_sig.clone())
+        .body(pr_sync_payload.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pr_missing_del.status().as_u16(), 400);
+
     let pr_first = http
         .post(format!("{bridge_url}/webhook"))
         .header("x-github-event", "pull_request")
@@ -859,8 +871,8 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         .post(format!("{bridge_url}/webhook"))
         .header("x-github-event", "pull_request")
         .header("x-github-delivery", "del-pr-sync-1")
-        .header("x-hub-signature-256", pr_sync_sig)
-        .body(pr_sync_payload)
+        .header("x-hub-signature-256", pr_sync_sig.clone())
+        .body(pr_sync_payload.clone())
         .send()
         .await
         .unwrap();
@@ -871,6 +883,51 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
     );
 
     bridge_srv.stop().await;
+
+    // Restart bridge pointing at the same durable `replay_store_path` -> replay MUST still fail 409!
+    let restart_client = HttpClient::connect(
+        &remote_endpoint,
+        &relay_tok,
+        "bridge-github-restarted",
+        "0.1.0",
+        Surface::Bridge,
+    )
+    .await
+    .unwrap();
+    let restarted_srv = GitHubBridgeServer::bind(
+        GitHubBridgeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            webhook_secret: secret.into(),
+            reader_name: "bridge-github-wire".into(),
+            bot_account_id: "yunta-bot".into(),
+            trigger_label: "ai-ready".into(),
+            default_project_id: "default".into(),
+            default_workflow: "ship".into(),
+            public_url: Some(format!("http://{remote_endpoint}")),
+            poll_interval: Duration::from_millis(40),
+            replay_store_path: Some(tmp.path().join("gh-deliveries.log")),
+        },
+        restart_client,
+        gh_forge,
+    )
+    .await
+    .unwrap();
+    let restarted_url = format!("http://{}", restarted_srv.local_addr());
+    let post_restart_replay = http
+        .post(format!("{restarted_url}/webhook"))
+        .header("x-github-event", "pull_request")
+        .header("x-github-delivery", "del-pr-sync-1")
+        .header("x-hub-signature-256", pr_sync_sig)
+        .body(pr_sync_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        post_restart_replay.status().as_u16(),
+        409,
+        "replayed delivery must remain rejected 409 after GitHub bridge restart"
+    );
+    restarted_srv.stop().await;
     gh_task.abort();
     remote.stop().await;
 }

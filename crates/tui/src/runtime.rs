@@ -36,8 +36,9 @@ use crate::views::render_frame;
 const PUSH_REDRAW_COALESCE_MS: u64 = 60;
 
 /// Minimum interval in milliseconds between consecutive `Enter` keystrokes before treating
-/// the second press as an OS auto-repeat burst on an armed confirmation (`60..150 ms` repeat rates).
-const ENTER_REPEAT_GUARD_MS: u64 = 180;
+/// the second press as an OS auto-repeat burst on an armed confirmation (`250..500 ms` initial
+/// OS repeat delay + `33..80 ms` repeat cadence).
+const ENTER_REPEAT_GUARD_MS: u64 = 600;
 
 /// Connection lifecycle and push notification events delivered by a [`TuiTransport`].
 #[derive(Debug, Clone)]
@@ -439,7 +440,21 @@ pub fn run_tui_with_initial_view<T: TuiTransport + 'static>(
     color: ColorWhen,
     initial: InitialView,
 ) -> Result<TuiExit, TuiError> {
-    let theme = TuiTheme::detect(color);
+    run_tui_with_options(transport, runtime, color, None, initial)
+}
+
+/// Runs [`TuiApp`] full-screen with an optional explicit glyph-set override (`--glyphs`).
+pub fn run_tui_with_options<T: TuiTransport + 'static>(
+    transport: Arc<T>,
+    runtime: tokio::runtime::Handle,
+    color: ColorWhen,
+    glyph_override: Option<surco_term::GlyphSet>,
+    initial: InitialView,
+) -> Result<TuiExit, TuiError> {
+    let mut theme = TuiTheme::detect(color);
+    if let Some(g) = glyph_override {
+        theme.glyphs = g;
+    }
     let options = RawOptions::default()
         .alt_screen(true)
         .bracketed_paste(true)

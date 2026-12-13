@@ -213,18 +213,18 @@ pub fn format_jira_decision_markdown(decision: &DecisionView, gate_link: Option<
         md.push_str(&format!("- `{}`{route}\n", entry.option));
     }
     md.push_str("\nReply with `/yunta decide <option>` or `/yunta note <anchor> <text>`.");
-    if let Some(link) = gate_link {
-        md.push_str("\n\n[Review and decide in Yunta](");
-        md.push_str(link);
-        md.push(')');
-    }
-    if md.len() > JIRA_COMMENT_LIMIT {
-        let mut end = JIRA_COMMENT_LIMIT;
+    let footer = gate_link
+        .map(|link| format!("\n\n[Review and decide in Yunta]({link})"))
+        .unwrap_or_default();
+    let max_body = JIRA_COMMENT_LIMIT.saturating_sub(footer.len());
+    if md.len() > max_body {
+        let mut end = max_body;
         while end > 0 && !md.is_char_boundary(end) {
             end -= 1;
         }
         md.truncate(end);
     }
+    md.push_str(&footer);
     md
 }
 
@@ -475,7 +475,7 @@ impl JiraBridge {
         hmac_signature_header: Option<&str>,
         jwt_token: Option<&str>,
     ) -> Result<JiraWebhookOutcome, ProtocolError> {
-        let jwt_sub = authenticate_jira_request(
+        let auth = authenticate_jira_request(
             &self.config,
             method,
             request_uri,
@@ -484,7 +484,7 @@ impl JiraBridge {
             jwt_token,
         )?;
         let mut ev = parse_jira_webhook_payload(raw_body)?;
-        bind_verified_jwt_actor(&mut ev, jwt_sub.as_deref())?;
+        bind_verified_jwt_actor(&mut ev, &auth)?;
         dispatch_jira_event(
             &mut self.client,
             &self.config,
@@ -552,6 +552,11 @@ impl JiraBridge {
     }
 }
 
+enum JiraAuth {
+    Hmac,
+    Jwt { sub: Option<String> },
+}
+
 fn authenticate_jira_request(
     config: &JiraBridgeConfig,
     method: &str,
@@ -559,7 +564,7 @@ fn authenticate_jira_request(
     raw_body: &[u8],
     hmac_signature_header: Option<&str>,
     jwt_token: Option<&str>,
-) -> Result<Option<String>, ProtocolError> {
+) -> Result<JiraAuth, ProtocolError> {
     if config.webhook_secret.trim().is_empty() {
         return Err(ProtocolError::new(
             ErrorCode::Unauthenticated,
@@ -570,7 +575,7 @@ fn authenticate_jira_request(
     let sig_ok = hmac_signature_header
         .is_some_and(|sig| verify_jira_signature(&config.webhook_secret, raw_body, sig));
     if sig_ok {
-        return Ok(None);
+        return Ok(JiraAuth::Hmac);
     }
     if let Some(jwt) = jwt_token {
         let claims = verify_jira_jwt(
@@ -585,7 +590,7 @@ fn authenticate_jira_request(
             .sub
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        return Ok(sub);
+        return Ok(JiraAuth::Jwt { sub });
     }
     Err(ProtocolError::new(
         ErrorCode::Unauthenticated,
@@ -596,10 +601,17 @@ fn authenticate_jira_request(
 
 fn bind_verified_jwt_actor(
     ev: &mut JiraWebhookEvent,
-    jwt_sub: Option<&str>,
+    auth: &JiraAuth,
 ) -> Result<(), ProtocolError> {
-    let Some(sub) = jwt_sub else {
+    let JiraAuth::Jwt { sub } = auth else {
         return Ok(());
+    };
+    let Some(sub) = sub.as_deref() else {
+        return Err(ProtocolError::new(
+            ErrorCode::Forbidden,
+            Some("missing_jira_jwt_sub"),
+            "Jira Connect JWT must carry a non-empty `sub` claim to attribute webhook actors",
+        ));
     };
     let payload_actor = ev.actor_account_id.trim();
     if payload_actor.is_empty() || payload_actor == "unknown" {
@@ -1140,7 +1152,7 @@ async fn handle_jira_http_webhook(
         axum::http::uri::PathAndQuery::as_str,
     );
 
-    let jwt_sub = match authenticate_jira_request(
+    let auth = match authenticate_jira_request(
         &state.config,
         method.as_str(),
         request_uri,
@@ -1148,7 +1160,7 @@ async fn handle_jira_http_webhook(
         sig_header,
         jwt_token,
     ) {
-        Ok(sub) => sub,
+        Ok(auth) => auth,
         Err(err) => {
             return (StatusCode::UNAUTHORIZED, Json(json!({ "error": err }))).into_response();
         }
@@ -1160,7 +1172,7 @@ async fn handle_jira_http_webhook(
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response();
         }
     };
-    if let Err(err) = bind_verified_jwt_actor(&mut ev, jwt_sub.as_deref()) {
+    if let Err(err) = bind_verified_jwt_actor(&mut ev, &auth) {
         return (
             http_status_for_error(err.code),
             Json(json!({ "error": err })),

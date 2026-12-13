@@ -46,7 +46,7 @@ use tower_http::compression::predicate::DefaultPredicate;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use yunta_domain::event::Surface;
-use yunta_domain::id::Digest;
+use yunta_domain::id::{DecisionId, Digest};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcId, RpcResponse};
 use yunta_store::traits::BlobStore;
@@ -524,6 +524,10 @@ fn build_router(state: HttpAppState) -> Router {
         .route("/.well-known/jwks.json", get(handle_jwks))
         .route("/.well-known/yunta-oidc", get(handle_oidc_discovery))
         .route("/gateway/messages", post(handle_gateway_messages))
+        .route(
+            "/internal/opened-places",
+            get(handle_opened_places_get).post(handle_opened_places_post),
+        )
         .route("/rpc", post(handle_rpc))
         .route("/assets/{*path}", get(handle_static_asset))
         .fallback(handle_fallback)
@@ -1117,6 +1121,16 @@ async fn handle_fallback(
                 return json_vec_response(status, payload);
             }
         };
+        let fallback_next = build_fallback_next_path(clean_path, uri.query());
+        let decoded_next = q.next.or(fallback_next);
+        let next_loc = sanitize_next_path(decoded_next.as_deref());
+        if let Some((dec_id, place)) = parse_decision_place_visit(clean_path, uri.query())
+            .or_else(|| parse_decision_place_visit_from_href(&next_loc))
+        {
+            state
+                .disp
+                .record_opened_place(&auth.actor_id, &dec_id, &place);
+        }
         let sid = match state.disp.web_sessions().create_session(auth, now_ms) {
             Ok(s) => s,
             Err(err) => {
@@ -1124,9 +1138,6 @@ async fn handle_fallback(
                 return json_vec_response(StatusCode::INTERNAL_SERVER_ERROR, payload);
             }
         };
-        let fallback_next = build_fallback_next_path(clean_path, uri.query());
-        let decoded_next = q.next.or(fallback_next);
-        let next_loc = sanitize_next_path(decoded_next.as_deref());
         let session_cookie = Cookie::build((WEB_SESSION_COOKIE_NAME, sid))
             .http_only(true)
             .same_site(SameSite::Strict)
@@ -1142,22 +1153,32 @@ async fn handle_fallback(
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
 
-    if state.mode == ServerMode::LocalWeb {
-        let authed = jar.get(WEB_SESSION_COOKIE_NAME).is_some_and(|c| {
-            state
-                .disp
-                .web_sessions()
-                .authenticate_session_id(c.value(), now_ms)
-                .is_ok()
-        });
-        if !authed {
-            let expired_html = "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Yunta</title></head>\n<body><main><h1>Web session expired</h1><p>Run <code>yunta open</code> to start a new local web session.</p></main></body>\n</html>\n";
-            let header_csp = build_web_csp_header(host.as_deref(), is_tls);
-            return html_csp_response(
-                StatusCode::UNAUTHORIZED,
-                &header_csp,
-                expired_html.as_bytes(),
-            );
+    let cookie_actor = jar.get(WEB_SESSION_COOKIE_NAME).and_then(|c| {
+        state
+            .disp
+            .web_sessions()
+            .authenticate_session_id(c.value(), now_ms)
+            .ok()
+            .map(|(_, ctx)| ctx.actor_id)
+    });
+    if state.mode == ServerMode::LocalWeb && cookie_actor.is_none() {
+        let expired_html = "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Yunta</title></head>\n<body><main><h1>Web session expired</h1><p>Run <code>yunta open</code> to start a new local web session.</p></main></body>\n</html>\n";
+        let header_csp = build_web_csp_header(host.as_deref(), is_tls);
+        return html_csp_response(
+            StatusCode::UNAUTHORIZED,
+            &header_csp,
+            expired_html.as_bytes(),
+        );
+    }
+    if let Some((dec_id, place)) = parse_decision_place_visit(clean_path, uri.query()) {
+        if let Some(actor_id) = cookie_actor {
+            state.disp.record_opened_place(&actor_id, &dec_id, &place);
+        } else if let Some(raw_token) = extract_bearer(header_str(&headers, AUTHORIZATION)) {
+            if let Ok(ctx) = authenticate_remote_bearer(&state.disp, raw_token, now_ms).await {
+                state
+                    .disp
+                    .record_opened_place(&ctx.actor_id, &dec_id, &place);
+            }
         }
     }
 
@@ -1214,6 +1235,199 @@ fn build_fallback_next_path(clean_path: &str, raw_query: Option<&str>) -> Option
     } else {
         Some(format!("{clean_path}?{}", kept.join("&")))
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenedPlacesQuery {
+    decision_id: String,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    external_user_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenedPlacesPostBody {
+    decision_id: String,
+    place: String,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    external_user_id: Option<String>,
+}
+
+async fn authenticate_opened_places_actor(
+    state: &HttpAppState,
+    headers: &HeaderMap,
+    jar: &CookieJar,
+) -> Result<AuthContext, Response> {
+    let now_ms = current_epoch_ms();
+    if let Some(raw_token) = extract_bearer(header_str(headers, AUTHORIZATION)) {
+        return authenticate_remote_bearer(&state.disp, raw_token, now_ms)
+            .await
+            .map_err(|err| {
+                json_vec_response(
+                    StatusCode::UNAUTHORIZED,
+                    serde_json::to_vec(&err).unwrap_or_default(),
+                )
+            });
+    }
+    if let Some(c) = jar.get(WEB_SESSION_COOKIE_NAME) {
+        if let Ok((_, ctx)) = state
+            .disp
+            .web_sessions()
+            .authenticate_session_id(c.value(), now_ms)
+        {
+            return Ok(ctx);
+        }
+    }
+    Err(json_bytes_response(
+        StatusCode::UNAUTHORIZED,
+        b"{\"error\":\"authentication required\"}",
+    ))
+}
+
+async fn handle_opened_places_get(
+    State(state): State<HttpAppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    uri: Uri,
+    headers: HeaderMap,
+    jar: CookieJar,
+    Query(q): Query<OpenedPlacesQuery>,
+) -> Response {
+    if let Some(resp) = check_common_host_origin(&state, peer_addr.ip(), &headers, &uri, false) {
+        return resp;
+    }
+    let auth = match authenticate_opened_places_actor(&state, &headers, &jar).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    let Ok(dec_id) = DecisionId::parse(q.decision_id.trim()) else {
+        return json_bytes_response(
+            StatusCode::BAD_REQUEST,
+            b"{\"error\":\"invalid decision_id\"}",
+        );
+    };
+    let places: Vec<String> = state
+        .disp
+        .opened_places_for_actor(
+            &auth.actor_id,
+            q.provider.as_deref(),
+            q.external_user_id.as_deref(),
+            &dec_id,
+        )
+        .into_iter()
+        .collect();
+    let payload = serde_json::to_vec(&json!({
+        "decision_id": dec_id.as_str(),
+        "places": places,
+    }))
+    .unwrap_or_default();
+    json_vec_response(StatusCode::OK, payload)
+}
+
+async fn handle_opened_places_post(
+    State(state): State<HttpAppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    uri: Uri,
+    headers: HeaderMap,
+    jar: CookieJar,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = check_common_host_origin(&state, peer_addr.ip(), &headers, &uri, false) {
+        return resp;
+    }
+    let auth = match authenticate_opened_places_actor(&state, &headers, &jar).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    let Ok(req) = serde_json::from_slice::<OpenedPlacesPostBody>(&body) else {
+        return json_bytes_response(
+            StatusCode::BAD_REQUEST,
+            b"{\"error\":\"invalid opened places payload\"}",
+        );
+    };
+    let Ok(dec_id) = DecisionId::parse(req.decision_id.trim()) else {
+        return json_bytes_response(
+            StatusCode::BAD_REQUEST,
+            b"{\"error\":\"invalid decision_id\"}",
+        );
+    };
+    let place = req.place.trim();
+    if place.is_empty() {
+        return json_bytes_response(StatusCode::BAD_REQUEST, b"{\"error\":\"empty place\"}");
+    }
+    state
+        .disp
+        .record_opened_place(&auth.actor_id, &dec_id, place);
+    if let (Some(prov), Some(ext)) = (
+        req.provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        req.external_user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        state.disp.record_opened_place(ext, &dec_id, place);
+        state
+            .disp
+            .record_opened_place(&format!("{prov}:{ext}"), &dec_id, place);
+        if let Ok(Some(mapped)) = state.disp.engine().resolve_identity_mapping(prov, ext) {
+            state.disp.record_opened_place(&mapped, &dec_id, place);
+        }
+    }
+    let places: Vec<String> = state
+        .disp
+        .opened_places_for_actor(
+            &auth.actor_id,
+            req.provider.as_deref(),
+            req.external_user_id.as_deref(),
+            &dec_id,
+        )
+        .into_iter()
+        .collect();
+    let payload = serde_json::to_vec(&json!({
+        "ok": true,
+        "decision_id": dec_id.as_str(),
+        "places": places,
+    }))
+    .unwrap_or_default();
+    json_vec_response(StatusCode::OK, payload)
+}
+
+fn parse_decision_place_visit(
+    clean_path: &str,
+    raw_query: Option<&str>,
+) -> Option<(DecisionId, String)> {
+    let segs: Vec<&str> = clean_path.split('/').filter(|s| !s.is_empty()).collect();
+    let dec_str = match segs.as_slice() {
+        ["runs", _, "decisions", dec] => *dec,
+        ["decisions", dec] => *dec,
+        _ => return None,
+    };
+    let dec_id = DecisionId::parse(dec_str).ok()?;
+    let mut place: Option<String> = None;
+    if let Some(q) = raw_query.filter(|s| !s.is_empty()) {
+        for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+            if k == "place" {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    place = Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    Some((dec_id, place.unwrap_or_else(|| "overview".to_string())))
+}
+
+fn parse_decision_place_visit_from_href(href: &str) -> Option<(DecisionId, String)> {
+    let (path, query) = match href.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (href, None),
+    };
+    parse_decision_place_visit(path, query)
 }
 
 fn check_common_host_origin(

@@ -136,7 +136,7 @@ pub(crate) fn render_canonical_dag_lines(
         .collect()
 }
 
-/// Renders the shared 2-row top cockpit header (`[1] Runs [2] Queue [3] Initiatives [t] Today`
+/// Renders the shared 2-row top cockpit header (`[1] Runs [2] Queue [3] Packs [4] Health [5] Knowledge [6] Initiatives [7] Providers [8] Daemon [t] Today [S] Settings`
 /// plus connection / revision / stale-notice line).
 pub(crate) fn render_cockpit_header(
     frame: &mut Frame<'_>,

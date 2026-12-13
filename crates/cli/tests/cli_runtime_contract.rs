@@ -407,12 +407,14 @@ nodes:
             "prune --apply must emit structured RunsPruned public event: {ev_json}"
         );
 
-        // 11. Extra positional arg on `check`, duplicate `--decision` on `decide`, and unknown/empty `--format` on `graph` all exit 2.
+        // 11. Extra positional arg on `check`, duplicate `--decision` on `decide`, unknown/empty `--format` on `graph`,
+        //     `run <unknown>`, and `--json` parse error (pure JSON on stderr, exit 2).
         for bad_args in [
             vec!["check", ".yunta/workflows/gated.yaml", "extra.yaml"],
             vec!["decide", &run_id, "--decision", "d1", "--decision", "d2"],
             vec!["graph", "gated", "--format", "bogus"],
             vec!["graph", "gated", "--format", ""],
+            vec!["run", "does-not-exist-wf"],
         ] {
             let sock_c = sock.clone();
             let proj_c = proj.clone();
@@ -431,6 +433,212 @@ nodes:
                 String::from_utf8_lossy(&res.stderr)
             );
         }
+
+        // `--json` parse error must emit pure JSON on stderr with zero prose and exit 2.
+        let json_parse_err = tokio::task::spawn_blocking({
+            let sock_c = sock.clone();
+            let proj_c = proj.clone();
+            move || run_bin(&sock_c, &proj_c, &["--json", "not-a-real-subcommand"], &[])
+        })
+        .await
+        .unwrap();
+        assert_eq!(json_parse_err.status.code(), Some(2));
+        assert!(json_parse_err.stdout.is_empty());
+        let parsed_err: Value =
+            serde_json::from_slice(&json_parse_err.stderr).unwrap_or_else(|e| {
+                panic!(
+                    "--json clap error must be pure JSON on stderr ({e}): {}",
+                    String::from_utf8_lossy(&json_parse_err.stderr)
+                )
+            });
+        assert_eq!(parsed_err["code"], "invalid");
+
+        // 12. Immutable recorded workflow graph: delete workflow YAML on disk after run start ->
+        //     `graph --run <id> --format json` STILL renders the recorded run topology!
+        let recorded_run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "gated".into(),
+                    request: Some("Recorded topology test".into()),
+                    gates: Default::default(),
+                    inputs: Default::default(),
+                    ask_always: false,
+                    base: None,
+                    with_changes: false,
+                    runners: Default::default(),
+                    idempotency_key: None,
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap();
+        let rec_id = recorded_run.id.as_str().to_string();
+        std::fs::remove_file(proj.join(".yunta/workflows/gated.yaml")).unwrap();
+        let immut_graph = tokio::task::spawn_blocking({
+            let sock_c = sock.clone();
+            let proj_c = proj.clone();
+            let rid = rec_id.clone();
+            move || {
+                run_bin(
+                    &sock_c,
+                    &proj_c,
+                    &["graph", "--run", &rid, "--format", "json"],
+                    &[],
+                )
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            immut_graph.status.code(),
+            Some(0),
+            "recorded run graph must survive workflow deletion on disk: {}",
+            String::from_utf8_lossy(&immut_graph.stderr)
+        );
+        let immut_json: Value = serde_json::from_slice(&immut_graph.stdout).unwrap();
+        assert_eq!(immut_json["workflow"], "gated");
+        assert_eq!(immut_json["nodes"][0]["status"], "waiting");
+
+        // `status <run> --follow --node plan-gate` on waiting run exits 3.
+        let follow_node = tokio::task::spawn_blocking({
+            let sock_c = sock.clone();
+            let proj_c = proj.clone();
+            let rid = rec_id.clone();
+            move || {
+                run_bin(
+                    &sock_c,
+                    &proj_c,
+                    &["status", &rid, "--follow", "--node", "plan-gate"],
+                    &[],
+                )
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(follow_node.status.code(), Some(3));
+
+        // 13. `--tsv` inside a real POSIX PTY must NEVER auto-open the TUI!
+        let sock_c = sock.clone();
+        let proj_c = proj.clone();
+        let pty_tsv_out = tokio::task::spawn_blocking(move || {
+            let pty_system = native_pty_system();
+            let pair = pty_system
+                .openpty(PtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .expect("openpty");
+            let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_yunta"));
+            cmd.cwd(&proj_c);
+            cmd.arg("--socket");
+            cmd.arg(&sock_c);
+            cmd.arg("--tsv");
+            cmd.env("TERM", "xterm-256color");
+            let mut child = pair.slave.spawn_command(cmd).expect("spawn --tsv in pty");
+            drop(pair.slave);
+            let mut reader = pair.master.try_clone_reader().expect("reader");
+            let mut buf = String::new();
+            let _ = reader.read_to_string(&mut buf);
+            let status = child.wait().expect("wait --tsv pty exit");
+            (status.exit_code(), buf)
+        })
+        .await
+        .unwrap();
+        assert_eq!(pty_tsv_out.0, 0);
+        assert!(
+            !pty_tsv_out.1.contains("\x1b[?1049h") && pty_tsv_out.1.contains(&rec_id),
+            "--tsv in real PTY must emit TSV without entering alt screen: {:?}",
+            pty_tsv_out.1
+        );
+
+        // 14. `completions bash` with closed downstream pipe exits cleanly with zero panic.
+        let proj_c = proj.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_yunta"))
+                .current_dir(&proj_c)
+                .args(["completions", "bash"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn completions");
+            drop(child.stdout.take());
+            let mut stderr = String::new();
+            if let Some(mut e) = child.stderr.take() {
+                let _ = e.read_to_string(&mut stderr);
+            }
+            let st = child.wait().expect("wait completions");
+            assert!(!stderr.contains("panicked"), "stderr={stderr}");
+            assert!(st.success(), "completions broken pipe status={st:?}");
+        })
+        .await
+        .unwrap();
+
+        // 15. `prune --apply` refused under org policy `forbid_run_deletion: true` exits non-zero and deletes 0 runs!
+        engine
+            .close_run(
+                &RunId::parse(&rec_id).unwrap(),
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap();
+        let pol_tmp = TempDir::new().unwrap();
+        let (pol_daemon, pol_engine, pol_proj) = setup_daemon(pol_tmp.path()).await;
+        let pol_sock = pol_daemon.socket_path().to_path_buf();
+        let pol_run = pol_engine
+            .start_run(
+                &RunRequest {
+                    workflow: "gated".into(),
+                    request: Some("Policy protected run".into()),
+                    gates: Default::default(),
+                    inputs: Default::default(),
+                    ask_always: false,
+                    base: None,
+                    with_changes: false,
+                    runners: Default::default(),
+                    idempotency_key: None,
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap();
+        pol_engine
+            .close_run(&pol_run.id, Actor::person("alice", Surface::Cli))
+            .await
+            .unwrap();
+        pol_daemon
+            .dispatcher()
+            .policy()
+            .save_policy(
+                yunta_domain::policy::OrgPolicy {
+                    immutable_run_retention: true,
+                    ..Default::default()
+                },
+                1_700_000_000_000,
+                None,
+                false,
+            )
+            .unwrap();
+        let pol_prune = tokio::task::spawn_blocking({
+            let s = pol_sock.clone();
+            let p = pol_proj.clone();
+            move || run_bin(&s, &p, &["prune", "--apply"], &[])
+        })
+        .await
+        .unwrap();
+        let pol_err = String::from_utf8_lossy(&pol_prune.stderr);
+        assert_ne!(pol_prune.status.code(), Some(0));
+        assert!(
+            pol_err.contains("immutable"),
+            "expected immutable run retention refusal in stderr: {pol_err}"
+        );
+        assert!(
+            pol_engine.get_run(&pol_run.id).is_ok(),
+            "policy-protected run must not be pruned"
+        );
+        pol_daemon.stop().await;
 
         daemon.stop().await;
     }
@@ -552,7 +760,18 @@ nodes:
             cmd.arg(&sock_c);
             cmd.args(["status", &slow_id_c, "--follow"]);
             cmd.env("TERM", "xterm-256color");
-            let mut child = pair.slave.spawn_command(cmd).expect("spawn follow in pty");
+            struct PtyChildGuard(Box<dyn portable_pty::Child + Send + Sync>);
+            impl Drop for PtyChildGuard {
+                fn drop(&mut self) {
+                    if self.0.try_wait().ok().flatten().is_none() {
+                        let _ = self.0.kill();
+                        let _ = self.0.wait();
+                    }
+                }
+            }
+
+            let mut child =
+                PtyChildGuard(pair.slave.spawn_command(cmd).expect("spawn follow in pty"));
             drop(pair.slave);
 
             let mut reader = pair.master.try_clone_reader().expect("clone pty reader");
@@ -582,9 +801,9 @@ nodes:
                 "expected LiveRegion progress output before SIGINT: {seen:?}"
             );
 
-            let pid = Pid::from_raw(i32::try_from(child.process_id().unwrap()).unwrap());
+            let pid = Pid::from_raw(i32::try_from(child.0.process_id().unwrap()).unwrap());
             kill(pid, Signal::SIGINT).expect("send SIGINT");
-            let exit = child.wait().expect("wait follow exit");
+            let exit = child.0.wait().expect("wait follow exit");
             assert_eq!(
                 exit.exit_code(),
                 130,

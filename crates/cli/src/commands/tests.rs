@@ -465,7 +465,7 @@ async fn status_node_filters_node_and_follow_waits_for_settlement() {
         StreamContext::non_tty(),
     )
     .await;
-    assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.exit_code, 3, "stderr: {}", out.stderr);
     assert!(out.stdout.contains("verify"));
     assert!(!out.stdout.contains("plan"));
     assert_eq!(tx.recorded().len(), 2);
@@ -536,6 +536,7 @@ fn draw_doc_emits_ansi_on_tty_and_plain_when_piped() {
         json: false,
         tsv: false,
         color: ColorWhen::Auto,
+        glyphs: None,
         socket: None,
         server: None,
         token: None,

@@ -533,10 +533,10 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
     }
     let gate_url = gate_btn["url"].as_str().unwrap();
     assert!(
-        gate_url.contains("place=plan"),
-        "Slack GateLink must carry anchor query param: {gate_url}"
+        gate_url.contains("place=overview"),
+        "Slack GateLink must carry canonical Web Desk anchor query param: {gate_url}"
     );
-    // Redeem GateLink against RemoteServer: strips `t`, preserves `?place=plan` on 303, rejects replay 401!
+    // Redeem GateLink against RemoteServer: strips `t`, preserves `?place=overview` on 303, rejects replay 401!
     let gate_first = http.get(gate_url).send().await.unwrap();
     assert_eq!(gate_first.status().as_u16(), 303);
     let gate_loc = gate_first
@@ -545,7 +545,7 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     assert!(
-        gate_loc.contains("place=plan") && !gate_loc.contains("t="),
+        gate_loc.contains("place=overview") && !gate_loc.contains("t="),
         "GateLink 303 must preserve place query param and strip token: {gate_loc}"
     );
     assert_eq!(
@@ -586,32 +586,87 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
     let action_val = approve_btn["value"].as_str().unwrap();
     let gate_action_id = gate_btn["action_id"].as_str().unwrap();
 
-    // 5a. Clicking GateLink records `plan` into U_BOB's shared `openedPlaces`.
-    let gate_click_payload = serde_json::to_string(&serde_json::json!({
-        "type": "block_actions",
-        "user": { "id": "U_BOB" },
-        "actions": [{
-            "action_id": gate_action_id,
-            "value": "plan"
-        }]
-    }))
-    .unwrap();
-    let gate_click_form =
-        serde_urlencoded::to_string([("payload", gate_click_payload.as_str())]).unwrap();
-    let gate_click_sig = sign_slack_request(signing_secret, now_secs, gate_click_form.as_bytes());
-    let gate_click_json: serde_json::Value = http
-        .post(format!("{bridge_url}/slack/interactions"))
-        .header("content-type", "application/x-www-form-urlencoded")
-        .header("x-slack-request-timestamp", now_secs.to_string())
-        .header("x-slack-signature", gate_click_sig)
-        .body(gate_click_form.into_bytes())
+    // 5a. Authenticated Web visit by Bob (`oidc:bob@acme.test`, mapped from Slack `U_BOB`) to
+    //     `/runs/<id>/decisions/<dec>?place=overview` populates shared daemon `openedPlaces`
+    //     WITHOUT clicking any Slack button!
+    let bob_web_tok = disp
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "oidc:bob@acme.test".into(),
+            role: Role::Viewer,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+    let dec_id_from_btn = gate_action_id
+        .strip_prefix("yunta:gate_link:")
+        .expect("decision id on gate link button");
+    let web_visit = http
+        .get(format!(
+            "http://{remote_endpoint}/runs/{run_id_str}/decisions/{dec_id_from_btn}?place=overview"
+        ))
+        .header("authorization", format!("Bearer {bob_web_tok}"))
         .send()
         .await
-        .unwrap()
-        .json()
+        .unwrap();
+    assert_eq!(web_visit.status().as_u16(), 200);
+
+    // 5a-ii. Slack `/yunta decide approve` in a thread event MUST refuse 1-step commit!
+    let direct_decide_ev = serde_json::to_vec(&serde_json::json!({
+        "type": "event_callback",
+        "event_id": "EvDirectDecide1",
+        "event": {
+            "type": "message",
+            "user": "U_BOB",
+            "channel": "C_OPS",
+            "thread_ts": "1700000000.000001",
+            "text": "/yunta decide approve"
+        }
+    }))
+    .unwrap();
+    let direct_decide_sig = sign_slack_request(signing_secret, now_secs, &direct_decide_ev);
+    let direct_decide_resp = http
+        .post(format!("{bridge_url}/slack/events"))
+        .header("x-slack-request-timestamp", now_secs.to_string())
+        .header("x-slack-signature", direct_decide_sig)
+        .body(direct_decide_ev)
+        .send()
         .await
         .unwrap();
-    assert_eq!(gate_click_json["opened_places_count"], 1);
+    assert_eq!(direct_decide_resp.status().as_u16(), 400);
+    let direct_decide_body: serde_json::Value = direct_decide_resp.json().await.unwrap();
+    assert_eq!(
+        direct_decide_body["error"]["rule"],
+        serde_json::json!("confirmation_modal_required")
+    );
+
+    // Slash `/yunta decide approve` without trigger_id also refuses 1-step commit.
+    let slash_no_trig = serde_urlencoded::to_string([
+        ("command", "/yunta"),
+        ("text", "decide approve"),
+        ("user_id", "U_BOB"),
+        ("channel_id", "C_OPS"),
+        ("thread_ts", "1700000000.000001"),
+    ])
+    .unwrap();
+    let slash_no_trig_sig = sign_slack_request(signing_secret, now_secs, slash_no_trig.as_bytes());
+    let slash_no_trig_resp = http
+        .post(format!("{bridge_url}/slack/commands"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-slack-request-timestamp", now_secs.to_string())
+        .header("x-slack-signature", slash_no_trig_sig)
+        .body(slash_no_trig.into_bytes())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(slash_no_trig_resp.status().as_u16(), 400);
+    let slash_no_trig_body: serde_json::Value = slash_no_trig_resp.json().await.unwrap();
+    assert_eq!(
+        slash_no_trig_body["error"]["rule"],
+        serde_json::json!("confirmation_modal_required")
+    );
 
     // 5b. Starter `U_ALICE` opens modal (`block_actions`) -> NEVER resolves on click ->
     //     submits modal after >= 400ms -> rejected 403 (`no_self_approval`)!
@@ -756,8 +811,8 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         .as_str()
         .unwrap_or("");
     assert!(
-        bob_modal_text.contains("*Reviewed places:* 1/1"),
-        "Slack confirmation modal must disclose shared openedPlaces count: {bob_modal_text}"
+        bob_modal_text.contains("*Reviewed places:* 1/4"),
+        "Slack confirmation modal must disclose shared Web->Slack openedPlaces count: {bob_modal_text}"
     );
     assert!(
         !opened_views.lock().await.is_empty(),

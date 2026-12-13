@@ -197,12 +197,34 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(1_700_000_000);
-    let marker_jwt = sign_jira_jwt(
+    // A Jira Connect JWT omitting `sub` MUST fail closed (403 missing_jira_jwt_sub) so actors cannot be spoofed.
+    let no_sub_jwt = sign_jira_jwt(
         secret,
         &JiraJwtClaims {
             iss: Some("jira".into()),
             aud: None,
             sub: None,
+            qsh: Some(compute_jira_qsh("POST", DEFAULT_JIRA_WEBHOOK_URI)),
+            iat: Some(now_secs),
+            nbf: None,
+            exp: now_secs + 300,
+        },
+    )
+    .unwrap();
+    let no_sub_err = bridge
+        .handle_webhook(&marker_raw, None, Some(&no_sub_jwt))
+        .await
+        .unwrap_err();
+    assert_eq!(no_sub_err.code, yunta_protocol::error::ErrorCode::Forbidden);
+    assert_eq!(no_sub_err.rule.as_deref(), Some("missing_jira_jwt_sub"));
+
+    // Matching `sub` binds actor cleanly and lets anti-loop marker handling succeed.
+    let marker_jwt = sign_jira_jwt(
+        secret,
+        &JiraJwtClaims {
+            iss: Some("jira".into()),
+            aud: None,
+            sub: Some("acct-bob".into()),
             qsh: Some(compute_jira_qsh("POST", DEFAULT_JIRA_WEBHOOK_URI)),
             iat: Some(now_secs),
             nbf: None,
@@ -216,6 +238,19 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
             .await
             .unwrap(),
         JiraWebhookOutcome::IgnoredLoop
+    );
+
+    // Long decision summary must reserve GateLink footer length before truncating body.
+    let mut long_dec = yunta_render::stories::sample_plan_review_decision();
+    long_dec.question = "X".repeat(yunta_bridge_jira::JIRA_COMMENT_LIMIT + 500);
+    let long_md = yunta_bridge_jira::format_jira_decision_markdown(
+        &long_dec,
+        Some("https://yunta.example/runs/r1/decisions/d1?t=abc&place=overview"),
+    );
+    assert!(long_md.len() <= yunta_bridge_jira::JIRA_COMMENT_LIMIT);
+    assert!(
+        long_md.contains("[Review and decide in Yunta](https://yunta.example/runs/r1/decisions/d1?t=abc&place=overview)"),
+        "GateLink footer must survive body truncation"
     );
 
     // 3. External untrusted customer labels `ai-ready` -> creates 1 gated run; duplicate deduplicates!

@@ -92,6 +92,9 @@ pub struct ActiveNoteDraft {
     pub span_len: u32,
     pub buffer: TextEditBuffer,
     pub replaces_existing: bool,
+    /// True when a live refresh shrank or removed the original quoted passage,
+    /// requiring explicit reselection rather than silently retargeting the note.
+    pub anchor_invalidated: bool,
 }
 
 /// Reflow-safe 2-step confirmation state pinned at the bottom of Plan Review.
@@ -111,7 +114,8 @@ pub struct ConfirmState {
 
 impl ConfirmState {
     /// Recomputes wrapped consequence lines for `(cols, rows)` and immediately
-    /// resets `read_all = false` whenever unread lines remain after reflow.
+    /// resets scroll to top + `read_all = false` on resize whenever disclosures
+    /// overflow so widening can never jump past unread lines.
     pub fn reflow(&mut self, cols: u16, rows: u16) {
         let inner_w = usize::from(cols.saturating_sub(4)).max(MIN_CONFIRM_INNER_WIDTH);
         let mut wrapped = Vec::new();
@@ -128,17 +132,20 @@ impl ConfirmState {
         };
         let resized = self.last_viewport != (cols, rows);
         let max_scroll = wrapped.len().saturating_sub(visible_rows);
-        if self.footer_scroll > max_scroll {
+        if resized {
+            self.footer_scroll = 0;
+        } else if self.footer_scroll > max_scroll {
             self.footer_scroll = max_scroll;
         }
         self.wrapped_lines = wrapped;
         self.visible_rows = visible_rows;
         self.last_viewport = (cols, rows);
-        let at_end = self.footer_scroll + self.visible_rows >= self.wrapped_lines.len();
-        if max_scroll == 0 || at_end {
+        if max_scroll == 0 {
             self.read_all = true;
-        } else if resized || !at_end {
+        } else if resized {
             self.read_all = false;
+        } else if self.footer_scroll + self.visible_rows >= self.wrapped_lines.len() {
+            self.read_all = true;
         }
     }
 
@@ -182,6 +189,8 @@ pub struct PlanReviewState {
     pub visual_anchor: Option<usize>,
     pub visual_end: Option<usize>,
     pub note_draft: Option<ActiveNoteDraft>,
+    /// Exact anchor key of an in-flight note save so late replies never clear a different active draft.
+    pub submitted_draft_key: Option<NoteAnchorKey>,
     /// Unsent note drafts keyed strictly by exact `<part>:<start>-<end>` anchor.
     pub saved_drafts: BTreeMap<NoteAnchorKey, String>,
     pub question_answers: BTreeMap<String, String>,
@@ -232,6 +241,7 @@ impl PlanReviewState {
             visual_anchor: None,
             visual_end: None,
             note_draft: None,
+            submitted_draft_key: None,
             saved_drafts: BTreeMap::new(),
             question_answers,
             selected_question: 0,
@@ -701,22 +711,17 @@ impl PlanReviewState {
         out
     }
 
-    /// Computes `(Part, Option<Passage>)` directly from the stable anchor stored on `draft`.
+    /// Computes `(Part, Option<Passage>)` directly from the immutable anchor stored
+    /// on `draft`, never silently truncating the user's selected line span on refresh.
     #[must_use]
     pub fn draft_anchor(
         _targets: &[NoteTarget],
         draft: &ActiveNoteDraft,
     ) -> Option<(Part, Option<Passage>)> {
-        let passage = match (draft.line, draft.max_line) {
-            (Some(start), Some(max_ln)) => {
-                let end = start
-                    .saturating_add(draft.span_len.saturating_sub(1))
-                    .min(max_ln.max(start));
-                Passage::new(start, end).ok()
-            }
-            (Some(start), None) => Passage::new(start, start).ok(),
-            (None, _) => None,
-        };
+        let passage = draft.line.and_then(|start| {
+            let end = start.saturating_add(draft.span_len.saturating_sub(1));
+            Passage::new(start, end).ok()
+        });
         Some((draft.part.clone(), passage))
     }
 
@@ -762,6 +767,7 @@ impl PlanReviewState {
             span_len: span_len.max(1),
             buffer: TextEditBuffer::new(),
             replaces_existing: false,
+            anchor_invalidated: false,
         };
         if let Some((part, passage)) = Self::draft_anchor(targets, &draft) {
             let key = NoteAnchorKey::from_part(&part, passage);
@@ -850,17 +856,25 @@ impl PlanReviewState {
         self.clear_visual_selection();
     }
 
-    /// Submits the active note draft as `Effect::AddNote`, returning `None` if empty.
+    /// Submits the active note draft as `Effect::AddNote`, returning `None` if empty
+    /// or if the quoted anchor was invalidated by a live refresh.
     #[must_use]
     pub fn submit_note(&mut self) -> Option<Effect> {
         let targets = self.note_targets();
         let draft = self.note_draft.as_ref()?;
+        if draft.anchor_invalidated {
+            self.validation_error = Some(
+                "Quoted line range changed on refresh; reselect passage before saving.".to_string(),
+            );
+            return None;
+        }
         let text = draft.buffer.as_str().trim().to_string();
         if text.is_empty() {
             self.validation_error = Some("Enter note text before saving.".to_string());
             return None;
         }
         let (part, passage) = Self::draft_anchor(&targets, draft)?;
+        self.submitted_draft_key = Some(NoteAnchorKey::from_part(&part, passage));
         self.validation_error = None;
         Some(Effect::AddNote {
             run_id: self.decision.run.clone(),
@@ -907,33 +921,68 @@ impl PlanReviewState {
         } else {
             self.selected_place = 0;
         }
-        // Re-resolve active note draft target_index by stable (part, line) anchor after target shifts.
-        if let Some(draft_anchor) = self.note_draft.as_ref().map(|d| (d.part.clone(), d.line)) {
+        // Re-resolve active note draft target_index by immutable (part, line) anchor after target shifts,
+        // flagging invalidation when a live refresh shrinks or removes the quoted lines instead of silently retargeting.
+        if let Some((part, line_opt, span_len)) = self
+            .note_draft
+            .as_ref()
+            .map(|d| (d.part.clone(), d.line, d.span_len))
+        {
             let targets = self.note_targets();
             if let Some(new_idx) = targets
                 .iter()
-                .position(|t| t.part == draft_anchor.0 && t.line == draft_anchor.1)
+                .position(|t| t.part == part && t.line == line_opt)
             {
+                let refreshed_max = targets.get(new_idx).and_then(|t| t.max_line);
                 if let Some(draft) = &mut self.note_draft {
                     draft.target_index = new_idx;
-                    if let Some(t) = targets.get(new_idx) {
-                        draft.max_line = t.max_line;
+                    let selected_end =
+                        line_opt.map(|s| s.saturating_add(span_len.saturating_sub(1)));
+                    let out_of_bounds = match (selected_end, refreshed_max) {
+                        (Some(end), Some(max_ln)) => end > max_ln,
+                        _ => false,
+                    };
+                    if out_of_bounds {
+                        draft.anchor_invalidated = true;
+                        self.validation_error = Some(
+                            "Quoted line range shrank on refresh; reselect passage before saving."
+                                .to_string(),
+                        );
                     }
                 }
+            } else if let Some(draft) = &mut self.note_draft {
+                draft.anchor_invalidated = true;
+                self.validation_error = Some(
+                    "Note target changed on refresh; reselect passage before saving.".to_string(),
+                );
             }
         }
     }
 
-    /// Applies a confirmed `News::NoteSaved`, clearing the active composer and its saved draft.
+    /// Applies a confirmed `News::NoteSaved`, clearing ONLY the draft matching the
+    /// exact anchor that was submitted so a late reply never clobbers a different composer.
     pub fn apply_note_saved(&mut self, fresh: DecisionView, new_review_rev: u64) {
         let targets = self.note_targets();
-        if let Some(draft) = self.note_draft.take() {
-            if let Some((part, passage)) = Self::draft_anchor(&targets, &draft) {
-                let key = NoteAnchorKey::from_part(&part, passage);
-                self.saved_drafts.remove(&key);
-            }
+        let submitted_key = self.submitted_draft_key.take();
+        if let Some(key) = &submitted_key {
+            self.saved_drafts.remove(key);
         }
-        self.clear_visual_selection();
+        let active_matches = match (&self.note_draft, &submitted_key) {
+            (Some(draft), Some(sub_key)) => Self::draft_anchor(&targets, draft)
+                .map(|(part, passage)| NoteAnchorKey::from_part(&part, passage) == *sub_key)
+                .unwrap_or(false),
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if active_matches {
+            if let Some(draft) = self.note_draft.take() {
+                if let Some((part, passage)) = Self::draft_anchor(&targets, &draft) {
+                    let key = NoteAnchorKey::from_part(&part, passage);
+                    self.saved_drafts.remove(&key);
+                }
+            }
+            self.clear_visual_selection();
+        }
         self.confirm = None;
         self.refresh_preserving_draft(fresh, new_review_rev);
     }
@@ -1098,6 +1147,7 @@ impl PlanReviewState {
             option,
             text,
             answers,
+            expected_revision: Some(self.review_rev),
         })
     }
 

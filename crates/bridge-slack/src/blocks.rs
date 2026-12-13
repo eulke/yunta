@@ -47,13 +47,30 @@ pub fn truncate_slack_label(raw: &str, max_chars: usize) -> String {
     out
 }
 
-/// Returns the ordered list of reviewable place keys for a [`DecisionView`] used
-/// to track shared actor `openedPlaces` progress across Web and Slack.
+/// Returns the ordered list of canonical Web Desk review place keys for a
+/// [`DecisionView`] (`overview`, `task:<id>`, `choices`, `out_of_scope`, `risks`,
+/// `file:<path>`, `questions`, `findings`) used to track shared actor `openedPlaces`
+/// progress across Web and Slack.
 #[must_use]
 pub fn decision_review_places(decision: &DecisionView) -> Vec<String> {
     let mut places = Vec::new();
-    if decision.plan.is_some() {
-        places.push("plan".to_string());
+    if let Some(plan) = &decision.plan {
+        places.push("overview".to_string());
+        for task in &plan.tasks {
+            places.push(format!("task:{}", task.id.as_str()));
+        }
+        if !plan.choices.is_empty() {
+            places.push("choices".to_string());
+        }
+        if !plan.out_of_scope.is_empty() {
+            places.push("out_of_scope".to_string());
+        }
+        if !plan.risks.is_empty() {
+            places.push("risks".to_string());
+        }
+    }
+    for path in decision.diff_files.keys() {
+        places.push(format!("file:{path}"));
     }
     if decision.questions.is_some() {
         places.push("questions".to_string());
@@ -61,14 +78,8 @@ pub fn decision_review_places(decision: &DecisionView) -> Vec<String> {
     if !decision.findings.is_empty() {
         places.push("findings".to_string());
     }
-    for path in decision.diff_files.keys() {
-        places.push(format!("diff:{path}"));
-    }
-    for path in decision.proof_files.keys() {
-        places.push(format!("proof:{path}"));
-    }
     if places.is_empty() {
-        places.push("plan".to_string());
+        places.push("overview".to_string());
     }
     places
 }
@@ -130,7 +141,7 @@ pub fn build_decision_card(decision: &DecisionView, gate_link: Option<&str>) -> 
             .query_pairs()
             .find(|(k, _)| k == "place")
             .map(|(_, v)| v.into_owned())
-            .unwrap_or_else(|| "plan".to_string());
+            .unwrap_or_else(|| "overview".to_string());
         action_buttons.push(
             Button::builder()
                 .text(truncate_slack_label("Open in Yunta", SLACK_LABEL_MAX_CHARS))
@@ -204,19 +215,67 @@ pub fn build_confirmation_modal(
         "*Decision:* `{}` · *Option:* `{option}`\n*Reviewed places:* {opened_count}/{total_places} · *Review revision:* r{review_rev} ({note_count} {note_noun})",
         decision.node,
     );
-    let mut consequence_md = String::from("*Consequences before commit:*\n");
+
+    // Split mandatory disclosures (routing, accepted major/blocking findings, unopened places)
+    // from verbose note-destination lines into separate bounded blocks so note routing can
+    // never truncate away mandatory risk disclosures.
+    let mut mandatory_lines = Vec::new();
+    let mut note_routing_lines = Vec::new();
     for line in &consequences {
-        consequence_md.push_str("• ");
-        consequence_md.push_str(line);
-        consequence_md.push('\n');
-    }
-    if consequence_md.len() > SLACK_TEXT_LIMIT {
-        let mut end = SLACK_TEXT_LIMIT.saturating_sub(SLACK_ELLIPSIS_CHARS);
-        while end > 0 && !consequence_md.is_char_boundary(end) {
-            end -= 1;
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("note #")
+            || lower.contains("notes go to")
+            || lower.contains("note goes to")
+        {
+            note_routing_lines.push(line.as_str());
+        } else {
+            mandatory_lines.push(line.as_str());
         }
-        consequence_md.truncate(end);
-        consequence_md.push_str("...");
+    }
+    if mandatory_lines.is_empty() {
+        mandatory_lines.push("Confirming records this decision immediately.");
+    }
+
+    let mut mandatory_md = String::from("*Consequences before commit:*\n");
+    for line in mandatory_lines {
+        mandatory_md.push_str("• ");
+        mandatory_md.push_str(line);
+        mandatory_md.push('\n');
+    }
+    truncate_mrkdwn_block(&mut mandatory_md);
+
+    let mut modal_blocks = vec![
+        json!({
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": summary_text,
+            }
+        }),
+        json!({
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": mandatory_md,
+            }
+        }),
+    ];
+
+    if !note_routing_lines.is_empty() {
+        let mut notes_md = String::from("*Note routing:*\n");
+        for line in note_routing_lines {
+            notes_md.push_str("• ");
+            notes_md.push_str(line);
+            notes_md.push('\n');
+        }
+        truncate_mrkdwn_block(&mut notes_md);
+        modal_blocks.push(json!({
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": notes_md,
+            }
+        }));
     }
 
     let title_text = truncate_slack_label(&format!("Confirm: {option}"), SLACK_LABEL_MAX_CHARS);
@@ -239,23 +298,19 @@ pub fn build_confirmation_modal(
             "text": close_text,
         },
         "private_metadata": private_metadata,
-        "blocks": [
-            {
-                "type": "section",
-                "text": {
-                    "type": "mrkdwn",
-                    "text": summary_text,
-                }
-            },
-            {
-                "type": "section",
-                "text": {
-                    "type": "mrkdwn",
-                    "text": consequence_md,
-                }
-            }
-        ]
+        "blocks": modal_blocks,
     })
+}
+
+fn truncate_mrkdwn_block(md: &mut String) {
+    if md.len() > SLACK_TEXT_LIMIT {
+        let mut end = SLACK_TEXT_LIMIT.saturating_sub(SLACK_ELLIPSIS_CHARS);
+        while end > 0 && !md.is_char_boundary(end) {
+            end -= 1;
+        }
+        md.truncate(end);
+        md.push_str("...");
+    }
 }
 
 /// Builds a single Markdown section Block Kit block.

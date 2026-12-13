@@ -59,7 +59,7 @@ surco-test.workspace = true
 walkdir.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
-nix.workspace = true
+nix = { workspace = true, features = ["term"] }
 portable-pty.workspace = true
 vt100.workspace = true
 yunta-testkit.workspace = true

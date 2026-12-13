@@ -13,11 +13,9 @@ rmcp.workspace = true
 serde_json.workspace = true
 surco-markdown.workspace = true
 tokio.workspace = true
+yunta-domain.workspace = true
 yunta-protocol.workspace = true
 yunta-render.workspace = true
-
-[dev-dependencies]
-yunta-domain.workspace = true
 
 [lints]
 workspace = true

@@ -230,6 +230,7 @@ pub fn determine_auto_open_tui(
     env: impl Fn(&str) -> Option<String>,
 ) -> AutoOpenTarget {
     if cli.json
+        || cli.tsv
         || !stdin_tty
         || !stdout_tty
         || env("TERM").as_deref() == Some("dumb")
@@ -419,6 +420,30 @@ pub fn prescan_color_when(args: &[OsString]) -> ColorWhen {
         .map_or(ColorWhen::Auto, ColorWhen::from)
 }
 
+/// Pre-scans argv before `--` to detect whether `--json` was requested even when
+/// full `clap` argument parsing fails.
+#[must_use]
+pub fn prescan_json_flag(args: &[OsString]) -> bool {
+    let before_terminator = args.split(|arg| arg == "--").next().unwrap_or(args);
+    before_terminator.iter().skip(1).any(|arg| arg == "--json")
+}
+
+/// Renders a `clap::Error` respecting `--json` (emitting pure JSON on stderr with exit `2`
+/// for parse failures while keeping help/version on stdout with exit `0`).
+#[must_use]
+pub fn render_clap_error_output(err: &clap::Error, json_mode: bool) -> CliOutput {
+    let code = u8::try_from(err.exit_code()).unwrap_or(2);
+    if !err.use_stderr() {
+        return CliOutput::ok(err.render().ansi().to_string());
+    }
+    if json_mode {
+        let proto = ProtocolError::invalid("cli_usage", err.render().to_string().trim());
+        let pretty = serde_json::to_string_pretty(&proto).unwrap_or_else(|_| proto.to_string());
+        return CliOutput::err(format!("{pretty}\n"), code.max(2));
+    }
+    CliOutput::err(err.render().ansi().to_string(), code)
+}
+
 /// Parses a `--note` address such as `task:global-flag` or
 /// `4-6@task:global-flag:crates/cli/src/pack.rs` into `(Part, Option<Passage>)`.
 pub use yunta_client::bridge::parse_note_address;
@@ -447,16 +472,36 @@ pub async fn run_cli_with_context(
     let (stdout_paint, stderr_paint) = stream.stream_paints(color);
     match crate::help::parse_cli(&argv, stdout_paint, stderr_paint) {
         Ok(cli) => execute_parsed(cli, transport, stream).await,
-        Err(err) => {
-            let rendered = err.render().ansi().to_string();
-            let code = u8::try_from(err.exit_code()).unwrap_or(2);
-            if err.use_stderr() {
-                CliOutput::err(rendered, code)
-            } else {
-                CliOutput::ok(rendered)
+        Err(err) => render_clap_error_output(&err, prescan_json_flag(&argv)),
+    }
+}
+
+async fn handle_list_runs(ctx: &CommandCtx<'_>, all: bool) -> CliOutput {
+    let val = match ctx.invoke(Method::RunList, json!({ "all": all })).await {
+        Ok(v) => v,
+        Err(err) => return ctx.render_error(&err),
+    };
+    if !all && !ctx.flags.json && !ctx.flags.tsv {
+        if let Ok(page) = serde_json::from_value::<
+            yunta_protocol::views::Page<yunta_protocol::views::RunView>,
+        >(val.clone())
+        {
+            if !page.items.is_empty() {
+                let all_ids: Vec<yunta_domain::id::RunId> =
+                    match ctx.invoke(Method::RunList, json!({ "all": true })).await {
+                        Ok(all_val) => serde_json::from_value::<
+                            yunta_protocol::views::Page<yunta_protocol::views::RunView>,
+                        >(all_val)
+                        .map(|p| p.items.into_iter().map(|r| r.id).collect())
+                        .unwrap_or_default(),
+                        Err(_) => Vec::new(),
+                    };
+                let doc = yunta_render::views::render_run_list_with_all_ids(&page.items, &all_ids);
+                return CliOutput::ok(ctx.draw(&doc, false));
             }
         }
     }
+    ctx.format_output(Method::RunList, &val, None)
 }
 
 /// Executes an already-parsed [`Cli`] command against `transport`.
@@ -473,7 +518,7 @@ pub async fn execute_parsed(
     };
 
     let Some(command) = cli.command else {
-        return ctx.exec(Method::RunList, json!({ "all": false })).await;
+        return handle_list_runs(&ctx, false).await;
     };
 
     match command {
@@ -499,7 +544,7 @@ pub async fn execute_parsed(
         } => workflows::handle_graph(&ctx, workflow, run, format).await,
         Command::List { runs, all } => {
             if runs {
-                ctx.exec(Method::RunList, json!({ "all": all })).await
+                handle_list_runs(&ctx, all).await
             } else {
                 ctx.exec(Method::WorkflowList, json!({})).await
             }
@@ -915,8 +960,19 @@ pub fn draw_doc(
         .and_then(|c| u16::try_from(c).ok())
         .filter(|&c| c > 0)
         .map(|cols| (cols, DEFAULT_CLI_ROWS));
+    let glyphs_override = flags.glyphs;
     let env = TerminalEnv::from_lookup_with_size(
-        |k| std::env::var(k).ok(),
+        |k| {
+            if k == YUNTA_ENV_NAMES.glyphs {
+                if let Some(g) = glyphs_override {
+                    return Some(match g {
+                        surco_term::GlyphSet::Ascii => "ascii".to_string(),
+                        surco_term::GlyphSet::Unicode => "unicode".to_string(),
+                    });
+                }
+            }
+            std::env::var(k).ok()
+        },
         &YUNTA_ENV_NAMES,
         stream.stdout_tty,
         stream.stderr_tty,

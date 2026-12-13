@@ -23,6 +23,27 @@ impl From<ColorArg> for ColorWhen {
     }
 }
 
+/// Terminal glyph set preference for `--glyphs`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum GlyphsArg {
+    #[default]
+    Auto,
+    Unicode,
+    Ascii,
+}
+
+impl GlyphsArg {
+    /// Converts explicit `--glyphs` choices into a [`surco_term::GlyphSet`] override.
+    #[must_use]
+    pub const fn to_glyph_set(self) -> Option<surco_term::GlyphSet> {
+        match self {
+            Self::Auto => None,
+            Self::Unicode => Some(surco_term::GlyphSet::Unicode),
+            Self::Ascii => Some(surco_term::GlyphSet::Ascii),
+        }
+    }
+}
+
 /// Starter workflow shape for `yunta new`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub enum WorkflowShape {

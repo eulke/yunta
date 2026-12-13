@@ -1,7 +1,8 @@
 //! Runnable HTTP webhook receiver and `events.since` polling server for `yunta bridge github`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -40,6 +41,70 @@ use crate::{
 /// Maximum number of recent `X-GitHub-Delivery` identifiers cached for replay protection (`4096`).
 const MAX_SEEN_GITHUB_DELIVERIES: usize = 4_096;
 
+/// Bounded FIFO replay cache of processed `X-GitHub-Delivery` identifiers, optionally
+/// persisted to disk so duplicate deliveries stay rejected across bridge restarts.
+struct DeliveryReplayCache {
+    order: VecDeque<String>,
+    set: BTreeSet<String>,
+    store_path: Option<PathBuf>,
+}
+
+impl DeliveryReplayCache {
+    fn load(store_path: Option<PathBuf>) -> Self {
+        let mut cache = Self {
+            order: VecDeque::new(),
+            set: BTreeSet::new(),
+            store_path,
+        };
+        if let Some(ref path) = cache.store_path {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                for line in raw.lines() {
+                    let id = line.trim();
+                    if !id.is_empty() && cache.set.insert(id.to_string()) {
+                        cache.order.push_back(id.to_string());
+                        if cache.order.len() > MAX_SEEN_GITHUB_DELIVERIES {
+                            if let Some(oldest) = cache.order.pop_front() {
+                                cache.set.remove(&oldest);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cache
+    }
+
+    fn contains(&self, delivery: &str) -> bool {
+        self.set.contains(delivery)
+    }
+
+    fn record(&mut self, delivery: String) {
+        if !self.set.insert(delivery.clone()) {
+            return;
+        }
+        self.order.push_back(delivery);
+        while self.order.len() > MAX_SEEN_GITHUB_DELIVERIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            }
+        }
+        if let Some(ref path) = self.store_path {
+            if let Some(parent) = path.parent() {
+                // best-effort: create replay store directory before persisting cache.
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let body = self
+                .order
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("\n");
+            // best-effort: write updated FIFO delivery replay cache to configured path.
+            let _ = std::fs::write(path, format!("{body}\n"));
+        }
+    }
+}
+
 struct BridgeState {
     config: GitHubBridgeConfig,
     client: Arc<Mutex<HttpClient>>,
@@ -47,7 +112,7 @@ struct BridgeState {
     issue_to_run: Mutex<BTreeMap<u64, RunId>>,
     run_to_issue: Arc<Mutex<BTreeMap<RunId, u64>>>,
     /// Processed `X-GitHub-Delivery` identifiers preventing duplicate PR sync replays.
-    seen_deliveries: Mutex<BTreeSet<String>>,
+    seen_deliveries: Mutex<DeliveryReplayCache>,
 }
 
 /// Running GitHub bridge server (webhook listener + background `events.since` poller).
@@ -91,7 +156,9 @@ impl GitHubBridgeServer {
             client: Arc::clone(&client_arc),
             issue_to_run: Mutex::new(BTreeMap::new()),
             run_to_issue: Arc::clone(&run_to_issue),
-            seen_deliveries: Mutex::new(BTreeSet::new()),
+            seen_deliveries: Mutex::new(DeliveryReplayCache::load(
+                config.replay_store_path.clone(),
+            )),
         });
 
         let app = Router::new()
@@ -407,7 +474,7 @@ fn extract_run_marker(text: &str) -> Option<RunId> {
     let start = text.find(prefix)? + prefix.len();
     let rest = text.get(start..)?;
     let end = rest.find("-->")?;
-    RunId::parse(rest[..end].trim()).ok()
+    RunId::parse(rest.get(..end)?.trim()).ok()
 }
 
 async fn resolve_run_for_issue_or_pr(
@@ -718,23 +785,28 @@ async fn dispatch_github_webhook(
             Ok(json!({ "ok": true, "relayed": true, "run_id": run_id }))
         }
         "pull_request_review" | "pull_request" => {
-            if let Some(delivery) = delivery_id {
-                let mut seen = state.seen_deliveries.lock().await;
-                if seen.contains(delivery) {
-                    return Err(ProtocolError::new(
-                        yunta_protocol::error::ErrorCode::Conflict,
-                        Some("duplicate_webhook_delivery"),
-                        format!("GitHub delivery `{delivery}` was already processed"),
-                    ));
-                }
-                if seen.len() >= MAX_SEEN_GITHUB_DELIVERIES {
-                    if let Some(oldest) = seen.iter().next().cloned() {
-                        seen.remove(&oldest);
-                    }
-                }
-                seen.insert(delivery.to_string());
+            let delivery = delivery_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ProtocolError::invalid(
+                        "missing_delivery_id",
+                        "GitHub pull_request webhook requires a non-empty X-GitHub-Delivery header",
+                    )
+                })?;
+            if state.seen_deliveries.lock().await.contains(delivery) {
+                return Err(ProtocolError::new(
+                    yunta_protocol::error::ErrorCode::Conflict,
+                    Some("duplicate_webhook_delivery"),
+                    format!("GitHub delivery `{delivery}` was already processed"),
+                ));
             }
             let Some(pr) = payload.pull_request else {
+                state
+                    .seen_deliveries
+                    .lock()
+                    .await
+                    .record(delivery.to_string());
                 return Ok(json!({ "ok": true, "ignored": "missing_pull_request" }));
             };
             let is_fork = pr
@@ -750,11 +822,21 @@ async fn dispatch_github_webhook(
                             .is_some_and(|br| br.full_name != hr.full_name)
                 });
             if is_fork {
+                state
+                    .seen_deliveries
+                    .lock()
+                    .await
+                    .record(delivery.to_string());
                 return Ok(json!({ "ok": true, "ignored": "fork_pull_request" }));
             }
             let Some(run_id) =
                 resolve_run_for_issue_or_pr(state, pr.number, pr.body.as_deref()).await?
             else {
+                state
+                    .seen_deliveries
+                    .lock()
+                    .await
+                    .record(delivery.to_string());
                 return Ok(json!({ "ok": true, "ignored": "untracked_pr", "fork": false }));
             };
             let mut client = state.client.lock().await;
@@ -766,6 +848,12 @@ async fn dispatch_github_webhook(
                     },
                 )
                 .await?;
+            // Record completion ONLY after run.sync succeeds so transient failures remain retryable.
+            state
+                .seen_deliveries
+                .lock()
+                .await
+                .record(delivery.to_string());
             Ok(json!({ "ok": true, "synced": true, "run_id": run_id }))
         }
         _ => Ok(json!({ "ok": true, "ignored": "unsupported_event" })),

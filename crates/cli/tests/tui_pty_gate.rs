@@ -44,21 +44,40 @@ mod unix_pty_gate {
         Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
     }
 
+    const CFG_YAML: &str = "\
+version: 1
+project:
+  base: main
+runners:
+  builder:
+    provider: codex
+    model: gpt-5.3-codex
+";
+
     const GATED_WF: &str = "\
 version: 1
 description: Gated review workflow
 defaults:
+  runner: builder
   on_failure:
     \"*\": ask
 nodes:
+  plan:
+    kind: agent
+    prompt: Draft implementation plan.
+    outputs: { tasks: tasks }
   plan-gate:
     kind: gate
+    after: [plan]
+    shows: [nodes.plan.tasks]
     ask: always
     options:
       - id: approve
         label: Approve
       - id: adjust
         label: Adjust
+        to: plan
+        max: 2
 ";
 
     struct LivePtyHarness {
@@ -197,6 +216,22 @@ nodes:
             }
         }
 
+        fn assert_cooked_termios_restored(&self) {
+            if let Some(tty_path) = self.master.tty_name() {
+                if let Ok(file) = std::fs::File::open(tty_path) {
+                    if let Ok(t) = nix::sys::termios::tcgetattr(&file) {
+                        assert!(
+                            t.local_flags
+                                .contains(nix::sys::termios::LocalFlags::ICANON)
+                                && t.local_flags.contains(nix::sys::termios::LocalFlags::ECHO),
+                            "termios ICANON|ECHO must be restored after exit; got {:?}",
+                            t.local_flags
+                        );
+                    }
+                }
+            }
+        }
+
         fn wait_exit_ok(mut self) {
             let status = self.child.wait().expect("wait yunta exit");
             assert!(
@@ -210,6 +245,23 @@ nodes:
                 !self.parser.screen().alternate_screen(),
                 "yunta must leave alternate screen on exit"
             );
+            self.assert_cooked_termios_restored();
+        }
+
+        fn wait_exit_code(mut self, expected: u32) {
+            let status = self.child.wait().expect("wait yunta exit");
+            assert_eq!(
+                status.exit_code(),
+                expected,
+                "expected yunta exit {expected}, got {status:?}\nLast screen:\n{}",
+                self.screen_text()
+            );
+            while self.pump_once(Duration::from_millis(25)) {}
+            assert!(
+                !self.parser.screen().alternate_screen(),
+                "yunta must leave alternate screen on exit {expected}"
+            );
+            self.assert_cooked_termios_restored();
         }
     }
 
@@ -229,11 +281,7 @@ nodes:
         let data = root.join("data");
         let sock = root.join("daemon.sock");
         std::fs::create_dir_all(proj.join(".yunta/workflows")).unwrap();
-        std::fs::write(
-            proj.join(".yunta/config.yaml"),
-            "version: 1\nproject:\n  base: main\n",
-        )
-        .unwrap();
+        std::fs::write(proj.join(".yunta/config.yaml"), CFG_YAML).unwrap();
         std::fs::write(proj.join(".yunta/workflows/gated.yaml"), GATED_WF).unwrap();
         std::fs::write(proj.join("README.md"), "pty runtime gate\n").unwrap();
 
@@ -259,6 +307,9 @@ nodes:
         let forge = Arc::new(InMemoryForge::new());
         let engine =
             Arc::new(Engine::open(proj.clone(), person, data, forge, fixed_clock(), true).unwrap());
+        engine.set_provider_factory(
+            yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
+        );
         let run = engine
             .start_run(
                 &RunRequest {
@@ -299,14 +350,31 @@ nodes:
                     scr.alternate_screen() && txt.contains("Runs") && txt.contains("gated")
                 });
 
-                // At >= 80 cols the CJK wide-char request renders inside preview without breaking grid.
+                // Verify real CJK wide-glyph rendering in the vt100 grid (non-vacuous!).
                 if cols >= 80 {
                     let txt = pty.screen_text();
                     assert!(
-                        txt.contains("修復") || txt.contains("gated"),
-                        "expected seeded run text at {cols}x{rows}:\n{txt}"
+                        txt.contains("修復"),
+                        "expected CJK wide glyphs (`修復`) in vt100 grid at {cols}x{rows}:\n{txt}"
                     );
                 }
+
+                // Drive `/` fuzzy filter and confirm filtered list matches `gated`.
+                pty.send(b"/gated\r");
+                pty.wait_for("fuzzy filter applied", |scr| {
+                    scr.contents().contains("gated")
+                });
+                pty.send(b"/\x15\r");
+
+                // Open StartForm (`s`) and verify workflow preview renders before returning.
+                pty.send(b"s");
+                pty.wait_for("StartForm opened", |scr| {
+                    scr.contents().contains("Start a run") && scr.contents().contains("gated")
+                });
+                pty.send(b"\x1b");
+                pty.wait_for("returned from StartForm", |scr| {
+                    scr.contents().contains("Runs")
+                });
 
                 // `?` opens contextual keymap overlay, `Esc` dismisses.
                 pty.send(b"?");
@@ -332,11 +400,16 @@ nodes:
                     scr.contents().contains("Inspect") && scr.contents().contains("gaps")
                 });
 
-                // Back to Runs (`1`) and clean quit (`q`).
+                // Back to Runs (`1`) and clean quit (`q` at 120/80, `Ctrl+C` exit 130 at 60x24 verifying termios restore on BOTH exit paths).
                 pty.send(b"1");
                 pty.wait_for("back to Runs", |scr| scr.contents().contains("gated"));
-                pty.send(b"q");
-                pty.wait_exit_ok();
+                if cols == 60 {
+                    pty.send(b"\x03");
+                    pty.wait_exit_code(130);
+                } else {
+                    pty.send(b"q");
+                    pty.wait_exit_ok();
+                }
             })
             .await
             .unwrap();
@@ -358,6 +431,12 @@ nodes:
                 scr.contents().contains("Plan review") && scr.contents().contains("plan-gate")
             });
 
+            // Leave a live anchored note (`n` -> text -> Enter) and verify note persists.
+            pty.send(b"nLive PTY note\r");
+            pty.wait_for("note saved confirmation", |scr| {
+                scr.contents().contains("Note saved") || scr.contents().contains("1 note")
+            });
+
             // Arm option 1 (`approve`), then shrink PTY mid-CONFIRM from 120x35 -> 60x24.
             pty.send(b"1");
             pty.wait_for("armed CONFIRM footer", |scr| {
@@ -369,8 +448,21 @@ nodes:
                     && scr.contents().contains("CONFIRM")
             });
 
-            // Disarm (`Esc`) and exit back to Runs (`q`) -> quit (`q`).
-            pty.send(b"\x1b");
+            // 1. Pressing Enter while unread after resize MUST NOT commit!
+            pty.send(b"\r");
+            pty.wait_for(
+                "Enter blocked before reading overflowed consequences",
+                |scr| scr.contents().contains("CONFIRM") && scr.contents().contains("Plan review"),
+            );
+
+            // 2. Scroll to bottom (`j` several times), then send CSI O (FocusLost) + Enter -> MUST NOT commit!
+            pty.send(b"jjjjjjjj\x1b[O\r");
+            pty.wait_for("Enter blocked while terminal unfocused", |scr| {
+                scr.contents().contains("CONFIRM") && scr.contents().contains("Plan review")
+            });
+
+            // 3. Disarm (`Esc`), send CSI I (FocusGained), and exit cleanly leaving gate open.
+            pty.send(b"\x1b\x1b[I");
             pty.wait_for("disarmed PLAN mode", |scr| {
                 !scr.contents().contains("CONFIRM")
             });
@@ -386,11 +478,12 @@ nodes:
         .await
         .unwrap();
 
-        // Confirm the gate was never implicitly resolved by resize reflow.
+        // Confirm the gate stayed open across unread Enter and unfocused Enter, while the note was saved!
         let run = engine
             .get_run(&yunta_domain::id::RunId::parse(&run_id).unwrap())
             .unwrap();
         assert_eq!(run.status, yunta_domain::event::RunStatus::Waiting);
+        assert_eq!(run.decisions[0].note_count, 1);
         daemon.stop().await;
     }
 
@@ -402,20 +495,27 @@ nodes:
 
         let counter = tmp.path().join("edit-count");
         let editor_script = tmp.path().join("mock-editor.sh");
+        // Interactive $EDITOR fixture: reads a line from cooked stdin before saving a real `kind: agent`
+        // + `kind: gate` workflow, proving raw mode & reader thread were genuinely released with zero stolen keys.
         std::fs::write(
             &editor_script,
             format!(
                 r#"#!/bin/sh
 set -eu
 COUNTER="{}"
-# Pick last arg as file path (handles optional +line arg).
 for arg in "$@"; do FILE="$arg"; done
 if [ ! -f "$COUNTER" ]; then
   echo 1 > "$COUNTER"
+  printf 'EDITOR_READY_1\n'
+  IFS= read -r LINE
+  test "$LINE" = "COOKED_PASS_1"
   sed 's/kind: gate/kind: gta/' "$FILE" > "$FILE.tmp"
   mv "$FILE.tmp" "$FILE"
 else
   echo 2 > "$COUNTER"
+  printf 'EDITOR_READY_2\n'
+  IFS= read -r LINE
+  test "$LINE" = "COOKED_PASS_2"
   printf '# preserved-yaml-comment\n' > "$FILE.tmp"
   sed 's/kind: gta/kind: gate/' "$FILE" >> "$FILE.tmp"
   mv "$FILE.tmp" "$FILE"
@@ -448,15 +548,25 @@ fi
                 scr.contents().contains("Start a run") && scr.contents().contains("gated")
             });
             pty.send(b"e");
+            pty.wait_for("first interactive $EDITOR received cooked TTY", |scr| {
+                !scr.alternate_screen() && scr.contents().contains("EDITOR_READY_1")
+            });
+            pty.send(b"COOKED_PASS_1\r");
             pty.wait_for("invalid YAML span diagnostic after 1st editor run", |scr| {
                 let txt = scr.contents();
-                txt.contains("unknown-node-kind") && txt.contains("Diagnostics")
+                scr.alternate_screen()
+                    && txt.contains("unknown-node-kind")
+                    && txt.contains("Diagnostics")
             });
 
-            // Press `e` again from EditorDiagnostics -> 2nd editor run fixes YAML preserving comment.
+            // Press `e` again from EditorDiagnostics -> 2nd interactive editor run fixes YAML preserving comment.
             pty.send(b"e");
+            pty.wait_for("second interactive $EDITOR received cooked TTY", |scr| {
+                !scr.alternate_screen() && scr.contents().contains("EDITOR_READY_2")
+            });
+            pty.send(b"COOKED_PASS_2\r");
             pty.wait_for("CAS workflow.save succeeded after 2nd editor run", |scr| {
-                scr.contents().contains("Saved gated.yaml")
+                scr.alternate_screen() && scr.contents().contains("Saved gated.yaml")
             });
 
             // Exit cleanly.

@@ -123,7 +123,7 @@ nodes:
 
     struct StdioMcpProcess {
         child: Child,
-        stdin: ChildStdin,
+        stdin: Option<ChildStdin>,
         stdout: BufReader<ChildStdout>,
     }
 
@@ -136,7 +136,7 @@ nodes:
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             let mut child = cmd.spawn().expect("spawn yunta mcp binary");
-            let stdin = child.stdin.take().expect("mcp stdin");
+            let stdin = Some(child.stdin.take().expect("mcp stdin"));
             let stdout = BufReader::new(child.stdout.take().expect("mcp stdout"));
             let mut proc = Self {
                 child,
@@ -150,8 +150,9 @@ nodes:
         async fn send(&mut self, msg: &Value) {
             let mut line = serde_json::to_string(msg).unwrap();
             line.push('\n');
-            self.stdin.write_all(line.as_bytes()).await.unwrap();
-            self.stdin.flush().await.unwrap();
+            let stdin = self.stdin.as_mut().expect("mcp stdin still open");
+            stdin.write_all(line.as_bytes()).await.unwrap();
+            stdin.flush().await.unwrap();
         }
 
         async fn recv(&mut self) -> Value {
@@ -205,10 +206,19 @@ nodes:
 
         async fn close(mut self) {
             // best-effort: close stdin to trigger clean EOF exit.
-            let _ = self.stdin.shutdown().await;
-            drop(self.stdin);
+            if let Some(mut stdin) = self.stdin.take() {
+                let _ = stdin.shutdown().await;
+            }
             let status = self.child.wait().await.unwrap();
             assert!(status.success(), "yunta mcp exited with {status}");
+        }
+    }
+
+    impl Drop for StdioMcpProcess {
+        fn drop(&mut self) {
+            if self.child.try_wait().ok().flatten().is_none() {
+                let _ = self.child.start_kill();
+            }
         }
     }
 
@@ -340,6 +350,18 @@ nodes:
                 json!({ "workflow": "other", "run_id": run_id }),
                 "workflow/run mismatch",
             ),
+            (
+                json!(18),
+                "run_list",
+                json!({ "unexpected_extra_key": true }),
+                "unknown key on generic tool",
+            ),
+            (
+                json!(19),
+                "run_start",
+                json!({ "workflow": "gated", "inputs": { "bad_type": 12345 } }),
+                "nested schema type violation",
+            ),
         ] {
             let resp = mcp.call_tool(id, tool, args).await;
             assert_eq!(
@@ -414,7 +436,7 @@ nodes:
             "refused decision_note calls must not mutate run revision"
         );
 
-        // 5. Missing run -> exact JSON-RPC -32004.
+        // 5. Missing run AND missing decision on decision_note -> exact JSON-RPC -32004.
         let missing = mcp
             .call_tool(
                 json!(24),
@@ -426,6 +448,38 @@ nodes:
             missing["error"]["code"],
             json!(-32004),
             "missing run must return -32004: {missing}"
+        );
+        let missing_dec = mcp
+            .call_tool(
+                json!("24b"),
+                "decision_note",
+                json!({
+                    "run_id": run_id,
+                    "decision_id": yunta_domain::id::DecisionId::example().as_str(),
+                    "part": { "kind": "plan" },
+                    "text": "Missing decision must be -32004"
+                }),
+            )
+            .await;
+        assert_eq!(
+            missing_dec["error"]["code"],
+            json!(-32004),
+            "missing decision on decision_note must return -32004: {missing_dec}"
+        );
+
+        // 5b. Short 6-character RunRef suffix works on workflow_graph and decision_note!
+        let short_ref = &run_id[run_id.len() - 6..];
+        let short_graph = mcp
+            .call_tool(
+                json!("24c"),
+                "workflow_graph",
+                json!({ "run_id": short_ref, "format": "json" }),
+            )
+            .await;
+        assert_eq!(
+            short_graph["result"]["isError"],
+            Value::Bool(false),
+            "short RunRef suffix must work on workflow_graph: {short_graph}"
         );
 
         // 6. Live `workflow_graph` 1:1 parity with CLI JSON AND Mermaid!
@@ -537,12 +591,36 @@ nodes:
             .expect("fresh confirmation_token")
             .to_string();
 
+        // Tampering `text` with an otherwise valid confirmation_token MUST be rejected -32002!
+        let tampered_text = mcp
+            .call_tool(
+                json!("32b"),
+                "decision_resolve",
+                json!({
+                    "run_id": short_ref,
+                    "decision_id": dec_id,
+                    "option": "approve",
+                    "text": "Injected unconfirmed text!",
+                    "confirmation_token": fresh_tok
+                }),
+            )
+            .await;
+        assert_eq!(
+            tampered_text["error"]["code"],
+            json!(-32002),
+            "tampered text must be rejected -32002: {tampered_text}"
+        );
+        assert_eq!(
+            tampered_text["error"]["data"]["code"],
+            "confirmation_token_mismatch"
+        );
+
         let committed = mcp
             .call_tool(
                 json!(33),
                 "decision_resolve",
                 json!({
-                    "run_id": run_id,
+                    "run_id": short_ref,
                     "decision_id": dec_id,
                     "option": "approve",
                     "confirmation_token": fresh_tok
@@ -651,9 +729,19 @@ nodes:
             json!(-32003),
             "Viewer token calling run_prune must fail with -32003: {denied}"
         );
+
+        // 10. Live daemon disconnect returns -32005 (unavailable action).
+        remote.stop().await;
+        let disconnected = viewer_mcp
+            .call_tool(json!("disc-1"), "run_list", json!({}))
+            .await;
+        assert_eq!(
+            disconnected["error"]["code"],
+            json!(-32005),
+            "live daemon disconnect must return -32005: {disconnected}"
+        );
         viewer_mcp.close().await;
 
-        remote.stop().await;
         daemon.stop().await;
     }
 }

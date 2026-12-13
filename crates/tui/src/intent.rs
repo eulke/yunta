@@ -162,6 +162,7 @@ pub enum Effect {
         option: OptionId,
         text: Option<String>,
         answers: Option<BTreeMap<String, Value>>,
+        expected_revision: Option<u64>,
     },
     SteerSession {
         run_id: RunId,
@@ -196,6 +197,7 @@ pub enum Effect {
     CheckConfig {
         scope: SettingsScope,
         source: String,
+        expected_revision: Option<String>,
     },
     SaveConfig {
         scope: SettingsScope,
@@ -204,7 +206,9 @@ pub enum Effect {
     },
     CheckWorkflow {
         name: String,
+        place: WorkflowPlace,
         source: String,
+        expected_revision: Option<String>,
     },
     SaveWorkflow {
         name: String,
@@ -398,14 +402,21 @@ impl Effect {
                 option,
                 text,
                 answers,
-            } => to_json(DecisionResolveParams {
-                run_id: run_id.clone(),
-                decision_id: decision_id.clone(),
-                option: option.clone(),
-                text: text.clone(),
-                answers: answers.clone().unwrap_or_default(),
-                delegated_actor: None,
-            }),
+                expected_revision,
+            } => {
+                let mut val = to_json(DecisionResolveParams {
+                    run_id: run_id.clone(),
+                    decision_id: decision_id.clone(),
+                    option: option.clone(),
+                    text: text.clone(),
+                    answers: answers.clone().unwrap_or_default(),
+                    delegated_actor: None,
+                });
+                if let (Some(rev), Some(obj)) = (expected_revision, val.as_object_mut()) {
+                    obj.insert("expected_revision".to_string(), json!(rev));
+                }
+                val
+            }
             Self::SteerSession { run_id, text } => to_json(SessionMessageParams {
                 run_id: run_id.clone(),
                 session_id: None,
@@ -449,7 +460,7 @@ impl Effect {
                 to_json(InitiativeIdParams { id: id.clone() })
             }
             Self::GetConfig { scope } => json!({ "scope": scope }),
-            Self::CheckConfig { scope, source } => to_json(ConfigCheckParams {
+            Self::CheckConfig { scope, source, .. } => to_json(ConfigCheckParams {
                 path: None,
                 source: Some(source.clone()),
                 scope: Some(scope.as_str().to_string()),
@@ -468,7 +479,7 @@ impl Effect {
                     None => ExpectedRevision::Absent,
                 },
             }),
-            Self::CheckWorkflow { name, source } => to_json(WorkflowCheckParams {
+            Self::CheckWorkflow { name, source, .. } => to_json(WorkflowCheckParams {
                 name: Some(name.clone()),
                 source: Some(source.clone()),
                 profile: None,
@@ -584,22 +595,37 @@ impl Effect {
             Self::GetPolicyStatus => {
                 decode_or_err::<PolicyStatusView>(val, |p| News::PolicyStatusLoaded(Box::new(p)))
             }
-            Self::CheckConfig { scope, source } => {
+            Self::CheckConfig {
+                scope,
+                source,
+                expected_revision,
+            } => {
                 let s = *scope;
                 let src = source.clone();
+                let exp = expected_revision.clone();
                 decode_or_err::<WorkflowCheckView>(val, |report| News::ConfigChecked {
                     scope: s,
                     source: src,
+                    expected_revision: exp,
                     report,
                 })
             }
             Self::SaveConfig { scope, .. } => News::ConfigSaved { scope: *scope },
-            Self::CheckWorkflow { name, source } => {
+            Self::CheckWorkflow {
+                name,
+                place,
+                source,
+                expected_revision,
+            } => {
                 let n = name.clone();
+                let pl = place.clone();
                 let src = source.clone();
+                let exp = expected_revision.clone();
                 decode_or_err::<WorkflowCheckView>(val, |report| News::WorkflowChecked {
                     name: n,
+                    place: pl,
                     source: src,
+                    expected_revision: exp,
                     report,
                 })
             }
@@ -706,6 +732,7 @@ pub enum News {
     ConfigChecked {
         scope: SettingsScope,
         source: String,
+        expected_revision: Option<String>,
         report: WorkflowCheckView,
     },
     ConfigSaved {
@@ -717,7 +744,9 @@ pub enum News {
     },
     WorkflowChecked {
         name: String,
+        place: WorkflowPlace,
         source: String,
+        expected_revision: Option<String>,
         report: WorkflowCheckView,
     },
     WorkflowSaved(WorkflowSaveResult),

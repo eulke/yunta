@@ -63,6 +63,8 @@ pub struct GitHubBridgeConfig {
     pub default_workflow: String,
     pub public_url: Option<String>,
     pub poll_interval: Duration,
+    /// Optional durable file path persisting processed `X-GitHub-Delivery` IDs across restarts.
+    pub replay_store_path: Option<std::path::PathBuf>,
 }
 
 impl Default for GitHubBridgeConfig {
@@ -77,6 +79,7 @@ impl Default for GitHubBridgeConfig {
             default_workflow: "yunta/bugfix-repro".to_string(),
             public_url: None,
             poll_interval: Duration::from_secs(DEFAULT_POLL_INTERVAL_SECS),
+            replay_store_path: None,
         }
     }
 }
@@ -125,8 +128,9 @@ pub fn format_decision_comment_with_run(
     let mut md = format!("### Yunta gate waiting: `{}`\n\n", decision.node);
     if let Some(r) = run {
         if let Some(ref pr) = r.pull_request {
+            let pr_url = pr.url.trim_end_matches('/');
             md.push_str(&format!(
-                "- **Pull request:** #{} ({}) (`{}` -> `{}`)\n",
+                "- **Pull request:** [#{}]({pr_url}) ({}) (`{}` -> `{}`) · [Review changes]({pr_url}/files)\n",
                 pr.number, pr.state, pr.head_branch, pr.base_branch
             ));
         }
@@ -141,7 +145,7 @@ pub fn format_decision_comment_with_run(
             ),
             None => "pending".to_string(),
         };
-        md.push_str(&format!("- **Required checks:** {checks_summary}\n"));
+        md.push_str(&format!("- **Yunta verification:** {checks_summary}\n"));
     }
     let open_findings = decision.findings.iter().filter(|f| !f.settled).count();
     if open_findings > 0 {
@@ -211,7 +215,7 @@ pub fn decorate_github_comment(body: &str, gate_link: Option<&str>, limit_chars:
         while end > 0 && !body.is_char_boundary(end) {
             end -= 1;
         }
-        body[..end].to_string()
+        body.get(..end).unwrap_or("").to_string()
     } else {
         body.to_string()
     };

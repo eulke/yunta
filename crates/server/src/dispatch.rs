@@ -3,7 +3,7 @@
 //! schedules, outward public events, and subscription broadcast.
 
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ use tokio::sync::broadcast;
 use yunta_domain::check::CheckProfile;
 use yunta_domain::cluster::{LeaderRole, WorkerControlSignal};
 use yunta_domain::event::{Actor, ActorKind, EventBody, RunStatus, Surface};
-use yunta_domain::id::{RunId, RunRef};
+use yunta_domain::id::{DecisionId, RunId, RunRef};
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
@@ -79,6 +79,9 @@ const MAX_DIAGNOSE_LOG_LINES: usize = 200;
 /// Poll interval in milliseconds for closing the on-demand loopback web listener once idle.
 const LOCAL_WEB_REAPER_POLL_MS: u64 = 250;
 
+/// Maximum `(actor_id, decision_id)` keys kept in memory for cross-surface `openedPlaces` tracking.
+const MAX_OPENED_PLACES_ENTRIES: usize = 4_096;
+
 #[derive(Debug, Clone)]
 struct PublishedRunEntry {
     run_rev: u64,
@@ -126,6 +129,7 @@ pub struct Dispatcher {
     project_engines: Mutex<BTreeMap<String, Arc<yunta_engine::engine::Engine>>>,
     has_non_default_projects: AtomicBool,
     draft_prs: Mutex<BTreeMap<String, (String, u64)>>,
+    opened_places: Mutex<BTreeMap<(String, DecisionId), BTreeSet<String>>>,
     daemon_log: Mutex<Vec<String>>,
     secrets: Arc<Mutex<Vec<String>>>,
     config_write_lock: tokio::sync::Mutex<()>,
@@ -294,6 +298,7 @@ impl Dispatcher {
             project_engines: Mutex::new(BTreeMap::new()),
             has_non_default_projects: AtomicBool::new(has_non_default_projects),
             draft_prs: Mutex::new(BTreeMap::new()),
+            opened_places: Mutex::new(BTreeMap::new()),
             daemon_log: Mutex::new(Vec::new()),
             secrets,
             config_write_lock: tokio::sync::Mutex::new(()),
@@ -616,6 +621,65 @@ impl Dispatcher {
     /// (used by the PostgreSQL `LISTEN` fan-out loop to prevent broadcast loops).
     pub fn publish_voice_local(&self, msg: VoiceMessage) {
         publish_voice_frame(&self.voice, &self.events_tx, msg);
+    }
+
+    /// Records that `actor_id` opened canonical decision review `place` (e.g. `overview`,
+    /// `task:t1`, `file:src/lib.rs`, `findings`) on Web or via GateLink redemption so
+    /// Slack and other bridge confirmation modals reflect real cross-surface inspection.
+    pub fn record_opened_place(&self, actor_id: &str, decision_id: &DecisionId, place: &str) {
+        let actor = actor_id.trim();
+        let canonical = place.trim();
+        if actor.is_empty() || canonical.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.opened_places.lock() {
+            if map.len() >= MAX_OPENED_PLACES_ENTRIES
+                && !map.contains_key(&(actor.to_string(), decision_id.clone()))
+            {
+                if let Some(first_key) = map.keys().next().cloned() {
+                    map.remove(&first_key);
+                }
+            }
+            map.entry((actor.to_string(), decision_id.clone()))
+                .or_default()
+                .insert(canonical.to_string());
+        }
+    }
+
+    /// Returns the union of canonical decision places opened by `actor_id` and any
+    /// mapped external identity `(provider, external_user_id)` on `decision_id`.
+    #[must_use]
+    pub fn opened_places_for_actor(
+        &self,
+        actor_id: &str,
+        provider: Option<&str>,
+        external_user_id: Option<&str>,
+        decision_id: &DecisionId,
+    ) -> BTreeSet<String> {
+        let mut keys = Vec::new();
+        let trimmed_actor = actor_id.trim();
+        if !trimmed_actor.is_empty() {
+            keys.push(trimmed_actor.to_string());
+        }
+        if let (Some(prov), Some(ext)) = (
+            provider.map(str::trim).filter(|s| !s.is_empty()),
+            external_user_id.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            keys.push(ext.to_string());
+            keys.push(format!("{prov}:{ext}"));
+            if let Ok(Some(mapped)) = self.engine.resolve_identity_mapping(prov, ext) {
+                keys.push(mapped);
+            }
+        }
+        let mut out = BTreeSet::new();
+        if let Ok(map) = self.opened_places.lock() {
+            for k in keys {
+                if let Some(places) = map.get(&(k, decision_id.clone())) {
+                    out.extend(places.iter().cloned());
+                }
+            }
+        }
+        out
     }
 
     /// Stores an ephemeral voice frame in the ring buffer, broadcasts it to local
@@ -1236,7 +1300,15 @@ impl Dispatcher {
                     .as_ref()
                     .map(|rid| self.engine_for_run(rid))
                     .unwrap_or_else(|| Arc::clone(&self.engine));
-                let (_, wf) = eng.workflows().get(&workflow_name, None)?;
+                let wf = if let Some(run) = run_opt.as_ref() {
+                    if let Some(recorded) = eng.workflow_for_run(&run.id) {
+                        recorded
+                    } else {
+                        eng.workflows().get(&workflow_name, None)?.1
+                    }
+                } else {
+                    eng.workflows().get(&workflow_name, None)?.1
+                };
                 let mut graph =
                     yunta_engine::workflows::WorkflowStore::build_graph(&workflow_name, &wf);
                 if let Some(run) = run_opt {
@@ -1253,6 +1325,7 @@ impl Dispatcher {
                             let normalized = match rn.status.as_str() {
                                 "finished" => "done",
                                 "parked" => "stopped",
+                                "pending" if n.standby || !rn.in_walk => "standby",
                                 other => other,
                             };
                             n.status = Some(normalized.to_string());
@@ -1502,7 +1575,7 @@ impl Dispatcher {
                         .first()
                         .cloned()
                         .unwrap_or_else(RunId::example);
-                    self.outbox.record(
+                    self.outbox.record_checked(
                         "RunsPruned",
                         primary_run,
                         json!({
@@ -1514,7 +1587,7 @@ impl Dispatcher {
                             "removed_blobs": res.removed_blobs,
                             "reclaimed_bytes": res.reclaimed_bytes,
                         }),
-                    );
+                    )?;
                 }
                 to_val(res)
             }
@@ -1586,17 +1659,64 @@ impl Dispatcher {
                 to_val(self.engine.get_decision(&p.run_id, &p.decision_id)?)
             }
             "decision.note" => {
-                let p: DecisionNoteParams = parse_params(params)?;
-                let (effective_actor, _) =
-                    self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
-                let eng = self.engine_for_run(&p.run_id);
-                let dec = eng.note_decision(&p, effective_actor)?;
-                if let Ok(run) = eng.get_run(&p.run_id) {
-                    self.publish_decisions_change(&run);
+                if let Some(batch_val) = params.get("batch") {
+                    let batch: Vec<DecisionNoteParams> = serde_json::from_value(batch_val.clone())
+                        .map_err(|e| {
+                            ProtocolError::invalid(
+                                "invalid_params",
+                                format!("invalid `batch` notes: {e}"),
+                            )
+                        })?;
+                    let first = batch.first().ok_or_else(|| {
+                        ProtocolError::invalid(
+                            "empty_note_batch",
+                            "at least one note is required in `batch`",
+                        )
+                    })?;
+                    for item in batch.iter().skip(1) {
+                        if item.delegated_actor != first.delegated_actor {
+                            return Err(ProtocolError::invalid(
+                                "mixed_delegated_actor",
+                                "all notes in an atomic batch must share the same `delegated_actor`",
+                            ));
+                        }
+                    }
+                    let (effective_actor, _) = self.resolve_delegated_bridge_actor(
+                        auth,
+                        actor,
+                        first.delegated_actor.as_ref(),
+                    )?;
+                    let eng = self.engine_for_run(&first.run_id);
+                    let dec = eng.note_decision_batch(&batch, effective_actor)?;
+                    if let Ok(run) = eng.get_run(&first.run_id) {
+                        self.publish_decisions_change(&run);
+                    }
+                    to_val(dec)
+                } else {
+                    let p: DecisionNoteParams = parse_params(params)?;
+                    let (effective_actor, _) = self.resolve_delegated_bridge_actor(
+                        auth,
+                        actor,
+                        p.delegated_actor.as_ref(),
+                    )?;
+                    let eng = self.engine_for_run(&p.run_id);
+                    let dec = eng.note_decision(&p, effective_actor)?;
+                    if let Ok(run) = eng.get_run(&p.run_id) {
+                        self.publish_decisions_change(&run);
+                    }
+                    to_val(dec)
                 }
-                to_val(dec)
             }
             "decision.resolve" => {
+                let expected_revision = match params.get("expected_revision") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_u64().ok_or_else(|| {
+                        ProtocolError::invalid(
+                            "invalid_expected_revision",
+                            "`expected_revision` must be an unsigned integer",
+                        )
+                    })?),
+                };
                 let p: DecisionResolveParams = parse_params(params)?;
                 let (effective_actor, approver_id) =
                     self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
@@ -1604,7 +1724,9 @@ impl Dispatcher {
                 self.policy
                     .check_decision_approver(starter.as_deref(), &approver_id)?;
                 let eng = self.engine_for_run(&p.run_id);
-                let run = eng.resolve_decision(&p, effective_actor).await?;
+                let run = eng
+                    .resolve_decision_checked(&p, expected_revision, effective_actor)
+                    .await?;
                 if auth.remote {
                     self.maybe_publish_verified_check(&run);
                 }

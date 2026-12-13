@@ -181,7 +181,7 @@ pub(crate) const JOBS: &[Job] = &[
     Job {
         id: "test-linux",
         os: Os::Linux,
-        timeout_minutes: 15,
+        timeout_minutes: 25,
         extra_targets: "",
         steps: &[
             Step::Shell {
@@ -205,6 +205,12 @@ pub(crate) const JOBS: &[Job] = &[
             Step::Shell {
                 name: "TUI 200-row frame render latency budget",
                 run: "cargo bench -p yunta-tui --bench render_frame --locked",
+                env: &[],
+                portable: false,
+            },
+            Step::Shell {
+                name: "Live POSIX PTY TUI verification gate (release)",
+                run: "cargo test --release --locked -p yunta --test tui_pty_gate",
                 env: &[],
                 portable: false,
             },
@@ -241,7 +247,7 @@ pub(crate) const JOBS: &[Job] = &[
     Job {
         id: "test-macos",
         os: Os::MacOs,
-        timeout_minutes: 15,
+        timeout_minutes: 25,
         extra_targets: "",
         steps: &[
             Step::Shell {
@@ -259,6 +265,12 @@ pub(crate) const JOBS: &[Job] = &[
             Step::Shell {
                 name: "TUI 200-row frame render latency budget",
                 run: "cargo bench -p yunta-tui --bench render_frame --locked",
+                env: &[],
+                portable: false,
+            },
+            Step::Shell {
+                name: "Live POSIX PTY TUI verification gate (release)",
+                run: "cargo test --release --locked -p yunta --test tui_pty_gate",
                 env: &[],
                 portable: false,
             },

@@ -188,7 +188,7 @@ pub(super) async fn handle_check(ctx: &CommandCtx<'_>, args: CheckArgs) -> CliOu
     } else {
         json!({ "name": target, "profile": profile })
     };
-    let val = match ctx.invoke(Method::WorkflowCheck, params).await {
+    let mut val = match ctx.invoke(Method::WorkflowCheck, params).await {
         Ok(v) => v,
         Err(err) => {
             let mut out = ctx.render_error(&err);
@@ -198,12 +198,41 @@ pub(super) async fn handle_check(ctx: &CommandCtx<'_>, args: CheckArgs) -> CliOu
             return out;
         }
     };
-    if !ctx.flags.json && val.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
-        if let Some((label, source)) = local_source {
-            let diags = yunta_tui::editor::extract_workflow_span_diagnostics(&source);
-            if !diags.is_empty() {
+    if val.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+        if local_source.is_none() {
+            if let Ok(wf_val) = ctx
+                .invoke(Method::WorkflowGet, json!({ "name": target }))
+                .await
+            {
+                if let Ok(wf_src) =
+                    serde_json::from_value::<yunta_protocol::views::WorkflowSourceView>(wf_val)
+                {
+                    local_source = Some((format!("{}.yaml", wf_src.name), wf_src.source));
+                }
+            }
+        }
+        if let (Some((label, source)), Ok(report)) = (
+            local_source,
+            serde_json::from_value::<yunta_protocol::views::WorkflowCheckView>(val.clone()),
+        ) {
+            let enriched =
+                yunta_tui::editor::enrich_workflow_daemon_diagnostics(&source, &report.diagnostics);
+            if ctx.flags.json {
+                if let Some(arr) = val
+                    .get_mut("diagnostics")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    for (slot, diag) in arr.iter_mut().zip(enriched.iter()) {
+                        if let Some(obj) = slot.as_object_mut() {
+                            obj.insert("line".to_string(), json!(diag.line));
+                            obj.insert("column".to_string(), json!(diag.column));
+                            obj.insert("length".to_string(), json!(diag.length));
+                        }
+                    }
+                }
+            } else if !enriched.is_empty() {
                 let mut rendered = String::new();
-                for d in &diags {
+                for d in &enriched {
                     for line in yunta_tui::editor::format_diagnostic_snippet(&label, &source, d) {
                         rendered.push_str(&line);
                         rendered.push('\n');

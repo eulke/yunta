@@ -14,8 +14,8 @@ use surco_cli::ColorWhen;
 
 pub use self::args::{
     parse_key_value, AskArg, CapArg, CheckProfileArg, ColorArg, CompletionShell, ConfigScopeArg,
-    DeploymentOutcomeArg, GraphFormat, KeyValue, RoleArg, ScheduleCatchupArg, ScheduleOverlapArg,
-    TokenPurposeArg, WorkflowShape,
+    DeploymentOutcomeArg, GlyphsArg, GraphFormat, KeyValue, RoleArg, ScheduleCatchupArg,
+    ScheduleOverlapArg, TokenPurposeArg, WorkflowShape,
 };
 pub use self::ops::{
     AuditAction, ConfigAction, DaemonAction, PackAction, PolicyAction, ProjectAction,
@@ -49,6 +49,10 @@ pub struct Cli {
     #[arg(long, global = true, value_enum, default_value_t = ColorArg::Auto)]
     pub color: ColorArg,
 
+    /// Terminal glyph set (`auto`, `unicode`, or `ascii`).
+    #[arg(long, global = true, value_enum, default_value_t = GlyphsArg::Auto)]
+    pub glyphs: GlyphsArg,
+
     /// Local daemon Unix socket path (overrides `YUNTA_SOCKET`).
     #[arg(long, global = true, value_name = "PATH")]
     pub socket: Option<String>,
@@ -70,6 +74,7 @@ impl Cli {
             json: self.json,
             tsv: self.tsv,
             color: self.color.into(),
+            glyphs: self.glyphs.to_glyph_set(),
             socket: self.socket.clone(),
             server: self.server.clone(),
             token: self.token.clone(),
@@ -83,6 +88,7 @@ pub struct GlobalFlags {
     pub json: bool,
     pub tsv: bool,
     pub color: ColorWhen,
+    pub glyphs: Option<surco_term::GlyphSet>,
     pub socket: Option<String>,
     pub server: Option<String>,
     pub token: Option<String>,

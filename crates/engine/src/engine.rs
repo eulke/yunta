@@ -2925,9 +2925,41 @@ impl Engine {
         params: &DecisionNoteParams,
         actor: Actor,
     ) -> Result<DecisionView, ProtocolError> {
-        let events = self.events_for_run(&params.run_id)?;
+        self.note_decision_batch(std::slice::from_ref(params), actor)
+    }
+
+    /// Validates and commits a batch of notes on one open non-external `gate` decision
+    /// atomically: if any note fails passage/anchor validation, zero notes are appended.
+    pub fn note_decision_batch(
+        &self,
+        notes: &[DecisionNoteParams],
+        actor: Actor,
+    ) -> Result<DecisionView, ProtocolError> {
+        let Some(first) = notes.first() else {
+            return Err(ProtocolError::invalid(
+                "empty_note_batch",
+                "at least one note is required",
+            ));
+        };
+        for note in notes.iter().skip(1) {
+            if note.run_id != first.run_id || note.decision_id != first.decision_id {
+                return Err(ProtocolError::invalid(
+                    "mixed_note_batch",
+                    "all notes in an atomic batch must target the same run and decision",
+                ));
+            }
+        }
+
+        let events = self.events_for_run(&first.run_id)?;
         let mut state = RunState::default();
+        let mut ever_opened = false;
         for ev in &events {
+            if matches!(
+                &ev.body,
+                EventBody::DecisionOpened { decision, .. } if decision == &first.decision_id
+            ) {
+                ever_opened = true;
+            }
             state = fold(state, ev);
         }
         if state.status.is_final() {
@@ -2936,22 +2968,28 @@ impl Engine {
                 "cannot leave a note on a finished or closed run",
             ));
         }
-        let open_dec = state
-            .open_decisions
-            .get(&params.decision_id)
-            .ok_or_else(|| {
-                ProtocolError::refused(
+        let open_dec = match state.open_decisions.get(&first.decision_id) {
+            Some(dec) => dec,
+            None if !ever_opened => {
+                return Err(ProtocolError::not_found(
+                    "decision",
+                    first.decision_id.as_str(),
+                ));
+            }
+            None => {
+                return Err(ProtocolError::refused(
                     "decision_not_open",
                     "notes are accepted only on open gate decisions",
-                )
-            })?;
+                ));
+            }
+        };
         if open_dec.kind != DecisionKind::Gate {
             return Err(ProtocolError::refused(
                 "not_a_gate",
                 "notes are accepted only on `gate` decisions",
             ));
         }
-        let wf = self.workflow_for_run(&params.run_id);
+        let wf = self.workflow_for_run(&first.run_id);
         if let Some(w) = &wf {
             if let Ok(nid) = NodeId::parse(open_dec.node.as_str()) {
                 if let Some(n) = w.nodes.get(&nid) {
@@ -2966,49 +3004,66 @@ impl Engine {
         }
 
         let current_view = project_decision_view(
-            &params.run_id,
-            &params.decision_id,
+            &first.run_id,
+            &first.decision_id,
             &events,
             wf.as_ref(),
             self.blobs.as_ref(),
         )?;
-        let diff_files = decision_diff_files(&params.decision_id, &events, self.blobs.as_ref());
-        let _extracted = extract_passage(
-            &params.part,
-            params.passage,
-            current_view.plan.as_ref(),
-            &current_view.proof_files,
-            &diff_files,
-        )?;
+        let diff_files = decision_diff_files(&first.decision_id, &events, self.blobs.as_ref());
 
-        let text_digest = if params.text.trim().is_empty() {
-            None
-        } else {
-            let d = self
-                .blobs
-                .put(params.text.as_bytes(), DEFAULT_MAX_OBJECT_BYTES)
-                .map_err(store_err)?;
-            Some(d)
-        };
+        // Validate every note in the batch before persisting any blob or event.
+        for params in notes {
+            let _extracted = extract_passage(
+                &params.part,
+                params.passage,
+                current_view.plan.as_ref(),
+                &current_view.proof_files,
+                &diff_files,
+            )?;
+        }
 
-        self.append_next(
-            &params.run_id,
-            actor,
-            EventBody::DecisionNoted {
-                decision: params.decision_id.clone(),
-                part: params.part.clone(),
-                passage: params.passage,
-                text: text_digest,
-            },
-        )?;
+        let mut items = Vec::with_capacity(notes.len());
+        for params in notes {
+            let text_digest = if params.text.trim().is_empty() {
+                None
+            } else {
+                let d = self
+                    .blobs
+                    .put(params.text.as_bytes(), DEFAULT_MAX_OBJECT_BYTES)
+                    .map_err(store_err)?;
+                Some(d)
+            };
+            items.push((
+                actor.clone(),
+                EventBody::DecisionNoted {
+                    decision: params.decision_id.clone(),
+                    part: params.part.clone(),
+                    passage: params.passage,
+                    text: text_digest,
+                },
+            ));
+        }
 
-        self.get_decision(&params.run_id, &params.decision_id)
+        self.append_next_events(&first.run_id, items)?;
+        self.get_decision(&first.run_id, &first.decision_id)
     }
 
     /// Resolves a decision idempotently and resumes the run.
     pub async fn resolve_decision(
         &self,
         params: &DecisionResolveParams,
+        actor: Actor,
+    ) -> Result<RunView, ProtocolError> {
+        self.resolve_decision_checked(params, None, actor).await
+    }
+
+    /// Resolves a decision with an optional atomic `expected_revision` compare-and-swap
+    /// fence enforced directly at the event-store sequence check.
+    pub async fn resolve_decision_checked(
+        &self,
+        params: &DecisionResolveParams,
+        expected_revision: Option<u64>,
         actor: Actor,
     ) -> Result<RunView, ProtocolError> {
         let events = self.events_for_run(&params.run_id)?;
@@ -3076,6 +3131,21 @@ impl Engine {
         for ev in &events {
             state = fold(state, ev);
         }
+        if let Some(expected_rev) = expected_revision {
+            if state.last_seq != expected_rev {
+                return Err(ProtocolError::conflict(
+                    "stale_review_revision",
+                    serde_json::json!({
+                        "expected_revision": expected_rev,
+                        "current_revision": state.last_seq,
+                    }),
+                    format!(
+                        "review changed from revision {expected_rev} to {}; reload and confirm again",
+                        state.last_seq
+                    ),
+                ));
+            }
+        }
         let open_dec = state
             .open_decisions
             .get(&params.decision_id)
@@ -3128,16 +3198,43 @@ impl Engine {
             _ => None,
         };
 
-        self.append_next(
-            &params.run_id,
-            actor.clone(),
-            EventBody::DecisionResolved {
-                decision: params.decision_id.clone(),
-                option: params.option.clone(),
-                text: text_digest,
-                how: DecisionResolutionHow::Person,
-            },
-        )?;
+        let resolved_body = EventBody::DecisionResolved {
+            decision: params.decision_id.clone(),
+            option: params.option.clone(),
+            text: text_digest,
+            how: DecisionResolutionHow::Person,
+        };
+        if let Some(expected_rev) = expected_revision {
+            let next_seq = Seq::new(expected_rev.saturating_add(1)).map_err(|_| {
+                ProtocolError::invalid("expected_revision", "expected_revision overflowed")
+            })?;
+            let ev = Event {
+                run: params.run_id.clone(),
+                seq: next_seq,
+                at: (self.clock)(),
+                actor: actor.clone(),
+                body: resolved_body,
+            };
+            match self.store.append(&ev) {
+                Ok(()) => self.emit_run_event(&params.run_id),
+                Err(StoreError::SequenceMismatch { expected, .. }) => {
+                    let current = expected.saturating_sub(1);
+                    return Err(ProtocolError::conflict(
+                        "stale_review_revision",
+                        serde_json::json!({
+                            "expected_revision": expected_rev,
+                            "current_revision": current,
+                        }),
+                        format!(
+                            "review changed concurrently from revision {expected_rev} to {current}; reload and confirm again"
+                        ),
+                    ));
+                }
+                Err(err) => return Err(store_err(err)),
+            }
+        } else {
+            self.append_next(&params.run_id, actor.clone(), resolved_body)?;
+        }
 
         match open_dec.kind {
             DecisionKind::Gate => {
@@ -6842,8 +6939,24 @@ impl Engine {
         None
     }
 
-    fn workflow_for_run(&self, run_id: &RunId) -> Option<Workflow> {
-        self.checked_workflow_for_run(run_id).map(|c| c.workflow)
+    /// Returns the immutable workflow topology recorded for `run_id`, falling back to
+    /// parsing the recorded `RunCreated` workflow blob directly when disk files moved or changed.
+    pub fn workflow_for_run(&self, run_id: &RunId) -> Option<Workflow> {
+        if let Some(checked) = self.checked_workflow_for_run(run_id) {
+            return Some(checked.workflow);
+        }
+        let events = self.events_for_run(run_id).ok()?;
+        for ev in events {
+            if let EventBody::RunCreated {
+                workflow_digest, ..
+            } = ev.body
+            {
+                let bytes = self.blobs.get(&workflow_digest).ok()?;
+                let src = String::from_utf8(bytes).ok()?;
+                return parse_workflow(&src).ok();
+            }
+        }
+        None
     }
 
     fn append_event(&self, event: &Event) -> Result<(), ProtocolError> {

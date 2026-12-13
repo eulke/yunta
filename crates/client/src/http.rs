@@ -4,9 +4,11 @@
 //! Works identically on macOS, Linux, and Windows over TCP/TLS without platform-specific
 //! socket dependencies.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use serde::{de::DeserializeOwned, Serialize};
+use yunta_domain::id::DecisionId;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{Capability, InitializeResult};
 use yunta_protocol::rpc::{parse_frame, RpcFrame};
@@ -117,6 +119,124 @@ impl HttpClient {
     #[must_use]
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    /// Queries canonical decision review places opened on Web or bridges for `decision_id`,
+    /// optionally resolving an external bridge account `(provider, external_user_id)` via
+    /// the daemon's identity mappings.
+    pub async fn get_opened_places(
+        &self,
+        decision_id: &DecisionId,
+        provider: Option<&str>,
+        external_user_id: Option<&str>,
+    ) -> Result<BTreeSet<String>, ProtocolError> {
+        let mut url = reqwest::Url::parse(&format!("{}/internal/opened-places", self.base_url))
+            .map_err(|e| ProtocolError::internal(format!("invalid opened-places URL: {e}")))?;
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("decision_id", decision_id.as_str());
+            if let Some(p) = provider.map(str::trim).filter(|s| !s.is_empty()) {
+                qp.append_pair("provider", p);
+            }
+            if let Some(u) = external_user_id.map(str::trim).filter(|s| !s.is_empty()) {
+                qp.append_pair("external_user_id", u);
+            }
+        }
+        let resp = self
+            .http
+            .get(url)
+            .header("authorization", format!("Bearer {}", self.bearer_token))
+            .header("x-yunta-surface", self.surface_header)
+            .send()
+            .await
+            .map_err(|e| {
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("http"),
+                    format!("failed querying opened places: {e}"),
+                )
+            })?;
+        if !resp.status().is_success() {
+            return Err(ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("http"),
+                format!("opened-places query returned HTTP {}", resp.status()),
+            ));
+        }
+        let val: serde_json::Value = resp.json().await.map_err(|e| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("decode"),
+                format!("invalid opened-places JSON: {e}"),
+            )
+        })?;
+        Ok(val
+            .get("places")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// Records a canonical decision review `place` opened on a bridge for `decision_id` so
+    /// Web and bridge confirmation modals share consistent inspection state.
+    pub async fn record_opened_place(
+        &self,
+        decision_id: &DecisionId,
+        place: &str,
+        provider: Option<&str>,
+        external_user_id: Option<&str>,
+    ) -> Result<BTreeSet<String>, ProtocolError> {
+        let url = format!("{}/internal/opened-places", self.base_url);
+        let body = serde_json::json!({
+            "decision_id": decision_id.as_str(),
+            "place": place,
+            "provider": provider,
+            "external_user_id": external_user_id,
+        });
+        let resp = self
+            .http
+            .post(url)
+            .header("authorization", format!("Bearer {}", self.bearer_token))
+            .header("x-yunta-surface", self.surface_header)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("http"),
+                    format!("failed recording opened place: {e}"),
+                )
+            })?;
+        if !resp.status().is_success() {
+            return Err(ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("http"),
+                format!("opened-places update returned HTTP {}", resp.status()),
+            ));
+        }
+        let val: serde_json::Value = resp.json().await.map_err(|e| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("decode"),
+                format!("invalid opened-places response JSON: {e}"),
+            )
+        })?;
+        Ok(val
+            .get("places")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     /// Calls `method` with typed `params` and deserializes the typed response `R`.

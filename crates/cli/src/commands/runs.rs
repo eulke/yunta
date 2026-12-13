@@ -10,7 +10,7 @@ use surco_cli::LiveRegion;
 use surco_core::{Block, Document, RichText};
 use surco_term::{ColorDepth, GlyphSet};
 use surco_tokens::{Theme, Tone};
-use yunta_domain::document::{Part, Passage, QuestionType};
+use yunta_domain::document::{split_lines, Part, Passage, QuestionType};
 use yunta_domain::event::RunStatus;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::Method;
@@ -94,16 +94,38 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
                     } else {
                         ctx.draw(&yunta_render::views::render_preflight(&preflight), true)
                     };
-                    return CliOutput::err(rendered, 1);
+                    let code = if preflight.errors.iter().any(|e| {
+                        let lower = e.to_ascii_lowercase();
+                        lower.contains("not found")
+                            || lower.contains("unknown ")
+                            || lower.contains("invalid ")
+                    }) {
+                        2
+                    } else {
+                        1
+                    };
+                    return CliOutput::err(rendered, code);
                 }
             }
         }
-        Err(err) => return ctx.render_error(&err),
+        Err(err) => {
+            let mut out = ctx.render_error(&err);
+            if err.code == yunta_protocol::error::ErrorCode::NotFound {
+                out.exit_code = 2;
+            }
+            return out;
+        }
     }
 
     let start_val = match ctx.invoke(Method::RunStart, req).await {
         Ok(v) => v,
-        Err(err) => return ctx.render_error(&err),
+        Err(err) => {
+            let mut out = ctx.render_error(&err);
+            if err.code == yunta_protocol::error::ErrorCode::NotFound {
+                out.exit_code = 2;
+            }
+            return out;
+        }
     };
 
     if args.detach {
@@ -170,11 +192,19 @@ pub(super) async fn handle_status(
         view.sessions.retain(|s| s.node == matched.path);
         view.decisions.retain(|d| d.node == matched.path);
         let pretty = serde_json::to_string_pretty(&view).unwrap_or_default();
-        return CliOutput::ok(format!("{pretty}\n"));
+        let mut out = CliOutput::ok(format!("{pretty}\n"));
+        if follow && settled_is_waiting(&current) {
+            out.exit_code = EXIT_WAITING_GATE;
+        }
+        return out;
     }
 
     let doc = yunta_render::views::render_run_node_status(&view, &matched);
-    CliOutput::ok(ctx.draw(&doc, false))
+    let mut out = CliOutput::ok(ctx.draw(&doc, false));
+    if follow && settled_is_waiting(&current) {
+        out.exit_code = EXIT_WAITING_GATE;
+    }
+    out
 }
 
 fn settled_is_waiting(val: &Value) -> bool {
@@ -235,7 +265,9 @@ async fn follow_until_settled(
         } else {
             ColorDepth::Ansi256
         };
-        let glyphs = if std::env::var("YUNTA_GLYPHS")
+        let glyphs = if let Some(g) = ctx.flags.glyphs {
+            g
+        } else if std::env::var("YUNTA_GLYPHS")
             .ok()
             .is_some_and(|g| g.eq_ignore_ascii_case("ascii"))
         {
@@ -571,9 +603,9 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
     };
 
     // 3. When mutating notes or resolving, fetch DecisionView up front and validate EVERY anchor,
-    //    passage bound, answer type, and option BEFORE writing note #1 or bumping reviewRev.
+    //    passage bound, answer type, required question, and option BEFORE writing note #1 or bumping reviewRev.
     if !parsed_notes.is_empty() || args.option.is_some() || !answers.is_empty() {
-        if let Ok(dec_val) = ctx
+        let dec_val = match ctx
             .invoke(
                 Method::DecisionGet,
                 json!({
@@ -583,21 +615,51 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
             )
             .await
         {
-            if let Ok(dec_view) = serde_json::from_value::<DecisionView>(dec_val) {
-                if let Err(err) = validate_decide_batch_against_view(
-                    &dec_view,
-                    &parsed_notes,
-                    args.option.as_deref(),
-                    &answers,
-                ) {
-                    return ctx.render_error(&err);
-                }
+            Ok(v) => v,
+            Err(err) => return ctx.render_error(&err),
+        };
+        let dec_view = match serde_json::from_value::<DecisionView>(dec_val) {
+            Ok(v) => v,
+            Err(err) => {
+                return ctx.render_error(&ProtocolError::new(
+                    yunta_protocol::error::ErrorCode::Internal,
+                    Some("invalid_decision_view"),
+                    format!("failed to decode decision snapshot: {err}"),
+                ));
             }
+        };
+        if let Err(err) = validate_decide_batch_against_view(
+            &dec_view,
+            &parsed_notes,
+            args.option.as_deref(),
+            &answers,
+        ) {
+            return ctx.render_error(&err);
         }
     }
 
-    let mut last_decision_val: Option<Value> = None;
-    for (part, passage, body) in parsed_notes {
+    let submitted_note_count = parsed_notes.len();
+    let last_decision_val: Option<Value> = if parsed_notes.len() > 1 {
+        let batch: Vec<Value> = parsed_notes
+            .into_iter()
+            .map(|(part, passage, body)| {
+                json!({
+                    "run_id": args.run,
+                    "decision_id": target_decision,
+                    "part": part,
+                    "passage": passage,
+                    "text": body,
+                })
+            })
+            .collect();
+        match ctx
+            .invoke(Method::DecisionNote, json!({ "batch": batch }))
+            .await
+        {
+            Ok(val) => Some(val),
+            Err(err) => return ctx.render_error(&err),
+        }
+    } else if let Some((part, passage, body)) = parsed_notes.into_iter().next() {
         match ctx
             .invoke(
                 Method::DecisionNote,
@@ -611,10 +673,12 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
             )
             .await
         {
-            Ok(val) => last_decision_val = Some(val),
+            Ok(val) => Some(val),
             Err(err) => return ctx.render_error(&err),
         }
-    }
+    } else {
+        None
+    };
 
     if let Some(opt) = args.option {
         ctx.exec(
@@ -629,6 +693,29 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
         )
         .await
     } else if let Some(val) = last_decision_val {
+        if ctx.flags.tsv && submitted_note_count > 1 {
+            if let Ok(dec) = serde_json::from_value::<DecisionView>(val.clone()) {
+                let start = dec.notes.len().saturating_sub(submitted_note_count);
+                let mut out = String::new();
+                for note in dec.notes.get(start..).unwrap_or(&[]) {
+                    let (p_start, p_end) =
+                        note.passage.map_or((String::new(), String::new()), |p| {
+                            (p.start.to_string(), p.end.to_string())
+                        });
+                    let clean_text = note.text.replace(['\t', '\n', '\r'], " ");
+                    out.push_str(&format!(
+                        "{}\t{}\t{}\t{}\t{}\t{}\n",
+                        dec.run.as_str(),
+                        dec.id.as_str(),
+                        note.part,
+                        p_start,
+                        p_end,
+                        clean_text,
+                    ));
+                }
+                return CliOutput::ok(out);
+            }
+        }
         ctx.format_output(Method::DecisionNote, &val, None)
     } else {
         ctx.exec(
@@ -693,6 +780,26 @@ fn validate_decide_batch_against_view(
                     ));
                 }
                 _ => {}
+            }
+        }
+        if option.is_some() {
+            for q in &qdoc.questions {
+                if q.required && q.assumes.is_none() {
+                    let missing = match answers.get(q.id.as_str()) {
+                        None | Some(Value::Null) => true,
+                        Some(Value::String(s)) => s.trim().is_empty(),
+                        Some(_) => false,
+                    };
+                    if missing {
+                        return Err(ProtocolError::invalid(
+                            "missing_required_answer",
+                            format!(
+                                "required question `{}` must be answered before resolving",
+                                q.id
+                            ),
+                        ));
+                    }
+                }
             }
         }
     }
@@ -762,7 +869,8 @@ fn validate_note_anchor_on_view(
                         ),
                     )
                 })?;
-            Some(ch.code.as_deref().map_or(0, |c| c.lines().count()))
+            let code = ch.code.as_deref().unwrap_or(&ch.what);
+            Some(split_lines(code).len())
         }
         Part::Shape { name } => {
             let sh = dec
@@ -775,7 +883,7 @@ fn validate_note_anchor_on_view(
                         format!("shape `{name}` does not exist on this decision"),
                     )
                 })?;
-            Some(sh.code.as_deref().map_or(0, |c| c.lines().count()))
+            Some(split_lines(sh.code.as_deref().unwrap_or("")).len())
         }
         Part::Proof { task } => {
             let t = dec
@@ -797,7 +905,7 @@ fn validate_note_anchor_on_view(
                     format!("proof file `{path}` does not exist on this decision"),
                 )
             })?;
-            Some(content.lines().count())
+            Some(split_lines(content).len())
         }
         Part::ChangedFile { path } => {
             let lines = dec.diff_files.get(path).ok_or_else(|| {
