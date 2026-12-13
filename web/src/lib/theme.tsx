@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useState } from "react";
+import { SURCO_THEMES, type SurcoThemeTokens, type ThemeMode } from "../tokens/surco";
 
 export type ThemePreference =
   "system" | "light" | "dark" | "high-contrast-light" | "high-contrast-dark";
@@ -7,8 +8,21 @@ export type DensityPreference = "compact" | "default" | "comfortable";
 
 const THEME_STORAGE_KEY = "yunta.web.theme";
 const DENSITY_STORAGE_KEY = "yunta.web.density";
+const MOTION_STORAGE_KEY = "yunta.web.reducedMotion";
+const NOTIFY_STORAGE_KEY = "yunta.web.notifications";
 
-export function applyThemeAttributes(theme: ThemePreference, density: DensityPreference): void {
+export function resolveThemeMode(theme: ThemePreference, systemDark: boolean): ThemeMode {
+  if (theme === "system") {
+    return systemDark ? "dark" : "light";
+  }
+  return theme;
+}
+
+export function applyThemeAttributes(
+  theme: ThemePreference,
+  density: DensityPreference,
+  reducedMotion = false,
+): void {
   const root = document.documentElement;
   if (theme === "system") {
     root.removeAttribute("data-theme");
@@ -27,6 +41,11 @@ export function applyThemeAttributes(theme: ThemePreference, density: DensityPre
     root.setAttribute("data-contrast", "high");
   }
   root.setAttribute("data-density", density);
+  if (reducedMotion) {
+    root.setAttribute("data-reduced-motion", "true");
+  } else {
+    root.removeAttribute("data-reduced-motion");
+  }
 }
 
 function readStoredTheme(): ThemePreference {
@@ -59,11 +78,35 @@ function readStoredDensity(): DensityPreference {
   return "default";
 }
 
+function readStoredBool(key: string, fallback: boolean): boolean {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (raw === "true") return true;
+    if (raw === "false") return false;
+  } catch {
+    // Storage unavailable.
+  }
+  return fallback;
+}
+
+function readSystemDark(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia("(prefers-color-scheme: dark)").matches;
+}
+
 export interface ThemeContextValue {
   theme: ThemePreference;
+  resolvedTheme: ThemeMode;
+  tokens: SurcoThemeTokens;
   density: DensityPreference;
+  reducedMotion: boolean;
+  notificationsEnabled: boolean;
   setTheme: (theme: ThemePreference) => void;
   setDensity: (density: DensityPreference) => void;
+  setReducedMotion: (reduced: boolean) => void;
+  setNotificationsEnabled: (enabled: boolean) => void;
   cycleTheme: () => void;
 }
 
@@ -80,10 +123,28 @@ const CYCLE_ORDER: readonly ThemePreference[] = [
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [theme, setThemeState] = useState<ThemePreference>(readStoredTheme);
   const [density, setDensityState] = useState<DensityPreference>(readStoredDensity);
+  const [reducedMotion, setReducedMotionState] = useState<boolean>(() =>
+    readStoredBool(MOTION_STORAGE_KEY, false),
+  );
+  const [notificationsEnabled, setNotificationsEnabledState] = useState<boolean>(() =>
+    readStoredBool(NOTIFY_STORAGE_KEY, true),
+  );
+  const [systemDark, setSystemDark] = useState<boolean>(readSystemDark);
 
   useEffect(() => {
-    applyThemeAttributes(theme, density);
-  }, [theme, density]);
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = () => setSystemDark(mq.matches);
+    onChange();
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  useEffect(() => {
+    applyThemeAttributes(theme, density, reducedMotion);
+  }, [theme, density, reducedMotion]);
 
   const setTheme = (next: ThemePreference) => {
     setThemeState(next);
@@ -103,14 +164,49 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const setReducedMotion = (next: boolean) => {
+    setReducedMotionState(next);
+    try {
+      window.localStorage.setItem(MOTION_STORAGE_KEY, String(next));
+    } catch {
+      // Ignore storage quota errors.
+    }
+  };
+
+  const setNotificationsEnabled = (next: boolean) => {
+    setNotificationsEnabledState(next);
+    try {
+      window.localStorage.setItem(NOTIFY_STORAGE_KEY, String(next));
+    } catch {
+      // Ignore storage quota errors.
+    }
+  };
+
   const cycleTheme = () => {
     const idx = CYCLE_ORDER.indexOf(theme);
     const next = CYCLE_ORDER[(idx + 1) % CYCLE_ORDER.length] ?? "system";
     setTheme(next);
   };
 
+  const resolvedTheme = resolveThemeMode(theme, systemDark);
+  const tokens = SURCO_THEMES[resolvedTheme];
+
   return (
-    <ThemeContext.Provider value={{ theme, density, setTheme, setDensity, cycleTheme }}>
+    <ThemeContext.Provider
+      value={{
+        theme,
+        resolvedTheme,
+        tokens,
+        density,
+        reducedMotion,
+        notificationsEnabled,
+        setTheme,
+        setDensity,
+        setReducedMotion,
+        setNotificationsEnabled,
+        cycleTheme,
+      }}
+    >
       {children}
     </ThemeContext.Provider>
   );

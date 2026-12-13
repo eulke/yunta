@@ -1,7 +1,9 @@
-//! `cargo xtask web`: builds `yunta-web` (WebAssembly browser bundle)
-//! and `yunta-domain-wasm` (lazy workflow checker/editor WASM module), verifying
-//! compressed size ceilings (`<= 2 MiB` for `yunta-web`, `<= 350 KiB` for `domain-wasm`).
+//! `cargo xtask web`: verifies schemas, TypeScript SDK, and Surco tokens, builds
+//! the lazy `yunta-domain-wasm` module (`<= 350 KiB` gz), runs TypeScript typechecking,
+//! Biome linting, Vitest unit tests, and Vite production bundling into `target/web-dist/`,
+//! and enforces the `<= 250 KiB` gzipped initial route bundle budget.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write as _;
 use std::path::Path;
@@ -9,28 +11,30 @@ use std::process::Command;
 
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use surco_web::{build_bundle, WebBuild};
+use regex::Regex;
 use wasm_bindgen_cli_support::Bindgen;
 
-use crate::workspace_root;
-
-/// Maximum compressed `yunta-web` `.wasm` download budget in bytes (2 MiB).
-const MAX_WEB_WASM_GZIP_BYTES: usize = 2 * 1024 * 1024;
+use crate::{schema, sdk, tokens, workspace_root, Mode};
 
 /// Maximum compressed lazy `domain-wasm` download budget in bytes (350 KiB).
 const MAX_DOMAIN_WASM_GZIP_BYTES: usize = 350 * 1024;
 
-/// Builds both the release WebAssembly bundle (`target/web-dist`) and the
-/// lazy `yunta-domain-wasm` bindings (`web/src/wasm`), enforcing both gzip ceilings.
+/// Maximum compressed initial entry route (JS + CSS) budget in bytes (250 KiB).
+const MAX_INITIAL_BUNDLE_GZIP_BYTES: usize = 250 * 1024;
+
+/// Runs the full browser workspace verification and production build pipeline.
 pub fn run() -> Result<(), String> {
     let root = workspace_root()?;
-    build_wasm_web(&root)?;
+    schema::run(Mode::Check)?;
+    sdk::run(Mode::Check)?;
+    tokens::run(Mode::Check)?;
     build_domain_wasm(&root)?;
+    build_vite_web(&root)?;
     Ok(())
 }
 
-/// Builds only `crates/domain-wasm` under `[profile.wasm-release]`, generates ESM
-/// web bindings via pinned `wasm-bindgen-cli-support`, runs `wasm-opt -Oz` when
+/// Builds `crates/domain-wasm` under `[profile.wasm-release]`, generates ESM web
+/// bindings via pinned `wasm-bindgen-cli-support`, runs `wasm-opt -Oz` when
 /// installed, and enforces the `<= 350 KiB` gzipped ceiling.
 pub fn build_domain_wasm(root: &Path) -> Result<(), String> {
     verify_wasm_bindgen_lock_match(root)?;
@@ -102,47 +106,90 @@ pub fn build_domain_wasm(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn build_wasm_web(root: &Path) -> Result<(), String> {
-    let status = Command::new("cargo")
-        .current_dir(root)
-        .args([
-            "build",
-            "-p",
-            "yunta-web",
-            "--target",
-            "wasm32-unknown-unknown",
-            "--release",
-            "--locked",
-        ])
+fn build_vite_web(root: &Path) -> Result<(), String> {
+    let web_dir = root.join("web");
+    let npm = which::which("npm")
+        .map_err(|_| "npm not found in PATH; install Node.js 24+ to build `web/`".to_string())?;
+
+    let in_ci = std::env::var_os("CI").is_some();
+    if in_ci || !web_dir.join("node_modules").is_dir() {
+        run_npm(&npm, &web_dir, &["ci"], "npm ci")?;
+    }
+    run_npm(&npm, &web_dir, &["run", "typecheck"], "npm run typecheck")?;
+    run_npm(&npm, &web_dir, &["run", "lint"], "npm run lint")?;
+    run_npm(&npm, &web_dir, &["run", "test"], "npm run test")?;
+    run_npm(&npm, &web_dir, &["run", "build"], "npm run build")?;
+
+    let dist_dir = root.join("target/web-dist");
+    verify_initial_bundle_budget(&dist_dir)?;
+    Ok(())
+}
+
+fn run_npm(npm: &Path, web_dir: &Path, args: &[&str], label: &str) -> Result<(), String> {
+    let status = Command::new(npm)
+        .current_dir(web_dir)
+        .args(args)
         .status()
-        .map_err(|err| format!("cannot run cargo build for yunta-web: {err}"))?;
+        .map_err(|err| format!("cannot run `{label}`: {err}"))?;
     if !status.success() {
-        return Err(format!("yunta-web wasm32 release build failed ({status})"));
+        return Err(format!("`{label}` failed with status {status}"));
+    }
+    Ok(())
+}
+
+fn verify_initial_bundle_budget(dist_dir: &Path) -> Result<(), String> {
+    let index_path = dist_dir.join("index.html");
+    let index_html = fs::read_to_string(&index_path)
+        .map_err(|err| format!("missing built {}: {err}", index_path.display()))?;
+
+    let asset_refs = extract_initial_asset_refs(&index_html)?;
+    if asset_refs.is_empty() {
+        return Err(format!(
+            "{} referenced no initial `/assets/*` JS or CSS files",
+            index_path.display()
+        ));
     }
 
-    let wasm_path = root.join("target/wasm32-unknown-unknown/release/yunta_web.wasm");
-    let out_dir = root.join("target/web-dist");
-    let report = build_bundle(&WebBuild {
-        wasm_path,
-        out_dir,
-        title: "Yunta".to_string(),
-        module_stem: "yunta_web".to_string(),
-    })?;
+    let mut total_raw = 0usize;
+    let mut total_gz = 0usize;
+    for rel in &asset_refs {
+        if rel.ends_with(".wasm") {
+            return Err(format!(
+                "initial route HTML must not preload WebAssembly (`{rel}`)"
+            ));
+        }
+        let path = dist_dir.join(rel);
+        let bytes = fs::read(&path)
+            .map_err(|err| format!("cannot read initial asset {}: {err}", path.display()))?;
+        total_raw += bytes.len();
+        total_gz += gzip_len(&bytes)?;
+    }
 
-    let gzip_kib = report.gzip_bytes as f64 / 1024.0;
-    let raw_kib = report.wasm_bytes as f64 / 1024.0;
+    let raw_kib = total_raw as f64 / 1024.0;
+    let gz_kib = total_gz as f64 / 1024.0;
     println!(
-        "web: built {} (raw {raw_kib:.1} KiB, gzip {gzip_kib:.1} KiB, {} wasm imports)",
-        report.out_dir.display(),
-        report.imports.len()
+        "web: built {} ({} initial entry files, raw {raw_kib:.1} KiB, gzip {gz_kib:.1} KiB)",
+        dist_dir.display(),
+        asset_refs.len()
     );
-    if report.gzip_bytes > MAX_WEB_WASM_GZIP_BYTES {
+    if total_gz > MAX_INITIAL_BUNDLE_GZIP_BYTES {
         return Err(format!(
-            "web wasm bundle gzip size ({} bytes) exceeded 2 MiB budget ({MAX_WEB_WASM_GZIP_BYTES} bytes)",
-            report.gzip_bytes
+            "initial web bundle gzip size ({total_gz} bytes, {gz_kib:.1} KiB) exceeded 250 KiB budget ({MAX_INITIAL_BUNDLE_GZIP_BYTES} bytes)"
         ));
     }
     Ok(())
+}
+
+fn extract_initial_asset_refs(index_html: &str) -> Result<Vec<String>, String> {
+    let rx = Regex::new(r#"(?:src|href)=["']/?(assets/[^"']+)["']"#)
+        .map_err(|err| format!("invalid asset regex: {err}"))?;
+    let mut refs = BTreeSet::new();
+    for cap in rx.captures_iter(index_html) {
+        if let Some(m) = cap.get(1) {
+            refs.insert(m.as_str().to_string());
+        }
+    }
+    Ok(refs.into_iter().collect())
 }
 
 fn verify_wasm_bindgen_lock_match(root: &Path) -> Result<(), String> {
@@ -185,4 +232,24 @@ fn gzip_len(bytes: &[u8]) -> Result<usize, String> {
         .finish()
         .map_err(|err| format!("gzip finish failed: {err}"))?;
     Ok(compressed.len())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_initial_asset_refs_finds_entry_js_and_css_without_duplicates() {
+        let html = r#"<!doctype html><html><head>
+<script type="module" crossorigin src="/assets/index-Abc123.js"></script>
+<link rel="stylesheet" crossorigin href="/assets/index-Def456.css">
+<link rel="modulepreload" href="/assets/index-Abc123.js">
+</head></html>"#;
+        let refs = extract_initial_asset_refs(html).unwrap();
+        assert_eq!(
+            refs,
+            vec!["assets/index-Abc123.js", "assets/index-Def456.css"]
+        );
+    }
 }

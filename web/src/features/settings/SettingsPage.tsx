@@ -1,0 +1,1132 @@
+import { Link, useNavigate } from "@tanstack/react-router";
+import { AlertTriangle, Check, Eye, GitBranch, Lock, RefreshCw, Save, Shield } from "lucide-react";
+import { Switch } from "radix-ui";
+import { useEffect, useMemo, useState } from "react";
+import { ConfirmModal } from "../../components/ConfirmModal";
+import { ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
+import { Button, TonePill } from "../../components/ui";
+import { loadDomainWasm } from "../../lib/domainWasm";
+import { formatTokens } from "../../lib/format";
+import { type HighlightedToken, highlightCodeLines } from "../../lib/highlighter";
+import { type DensityPreference, type ThemePreference, useTheme } from "../../lib/theme";
+import { extractConflictFoundSha, hasMinimumRole, isConflictError } from "../../protocol/client";
+import type {
+  AdoptionLevel,
+  Config,
+  ConfigSourceView,
+  ExpectedRevision,
+  OrgPolicy,
+  ResolvedWorkspaceNames,
+} from "../../protocol/generated";
+import {
+  useAdoptionStatus,
+  useConfig,
+  useInitialize,
+  usePolicyStatus,
+  useSettingsMutations,
+} from "../../protocol/queries";
+import { computeLineDiff, type DiffPreviewLine } from "./yamlDiff";
+
+export type SettingsScope = "person" | "project" | "organization";
+
+const ADOPTION_LEVEL_ORDER: readonly AdoptionLevel[] = [
+  "repro_only",
+  "guarded_unproven",
+  "full_evidence",
+  "selective_auto_merge",
+];
+
+const ADOPTION_LEVEL_LABELS: Record<AdoptionLevel, string> = {
+  repro_only: "Level 0 · Repro only",
+  guarded_unproven: "Level 1 · Guarded",
+  full_evidence: "Level 2 · Full evidence",
+  selective_auto_merge: "Level 3 · Auto-merge",
+};
+
+function adoptionLevelToNumber(level: AdoptionLevel | number | null | undefined): number {
+  if (typeof level === "number") return Math.max(0, Math.min(3, level));
+  if (!level) return 0;
+  const idx = ADOPTION_LEVEL_ORDER.indexOf(level);
+  return Math.max(idx, 0);
+}
+
+function formatAdoptionLevel(level: AdoptionLevel | number | null | undefined): string {
+  const idx = adoptionLevelToNumber(level);
+  const key = ADOPTION_LEVEL_ORDER[idx] ?? "repro_only";
+  return ADOPTION_LEVEL_LABELS[key];
+}
+
+function isConfigSourceView(val: unknown): val is ConfigSourceView {
+  return typeof val === "object" && val !== null && "source" in val && "scope" in val;
+}
+
+function ShikiYamlDiffPreview({ before, after }: { before: string; after: string }) {
+  const diffLines = useMemo(() => computeLineDiff(before, after), [before, after]);
+  const diffSignature = useMemo(
+    () => diffLines.map((l) => `${l.kind}:${l.text}`).join("\n"),
+    [diffLines],
+  );
+  const [highlighted, setHighlighted] = useState<{
+    sig: string;
+    rows: HighlightedToken[][];
+  }>({ sig: "", rows: [] });
+
+  useEffect(() => {
+    let cancelled = false;
+    void highlightCodeLines(
+      diffLines.map((l) => l.text),
+      "yaml",
+    ).then((rows) => {
+      if (!cancelled) setHighlighted({ sig: diffSignature, rows });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [diffLines, diffSignature]);
+
+  const tokens = highlighted.sig === diffSignature ? highlighted.rows : [];
+
+  const changedCount = diffLines.filter((l) => l.kind !== "context").length;
+  if (changedCount === 0) {
+    return (
+      <p className="text-caption text-ink-muted py-2">
+        No changes compared to the saved configuration.
+      </p>
+    );
+  }
+
+  return (
+    <div className="overflow-x-auto rounded-sm border border-border-subtle bg-surface-base font-mono text-code">
+      {diffLines.map((line: DiffPreviewLine, idx) => {
+        const bg =
+          line.kind === "added"
+            ? "bg-diff-added-bg text-diff-added-fg"
+            : line.kind === "removed"
+              ? "bg-diff-removed-bg text-diff-removed-fg"
+              : "text-ink-body";
+        const sign = line.kind === "added" ? "+" : line.kind === "removed" ? "-" : " ";
+        const rowToks = tokens[idx];
+        let offset = 0;
+        return (
+          <div
+            key={`${line.kind}:${line.oldLine ?? "n"}:${line.newLine ?? "n"}`}
+            className={`flex items-start leading-[1.55] ${bg}`}
+          >
+            <span className="w-10 shrink-0 select-none px-1.5 text-right text-caption text-ink-muted tabular-nums">
+              {line.oldLine ?? ""}
+            </span>
+            <span className="w-10 shrink-0 select-none px-1.5 text-right text-caption text-ink-muted tabular-nums">
+              {line.newLine ?? ""}
+            </span>
+            <span className="w-4 shrink-0 select-none text-center opacity-75">{sign}</span>
+            <pre className="m-0 flex-1 whitespace-pre px-2 py-0.5">
+              {rowToks && rowToks.length > 0
+                ? rowToks.map((t) => {
+                    const start = offset;
+                    offset += t.content.length;
+                    return (
+                      <span key={`t-${start}`} style={t.color ? { color: t.color } : undefined}>
+                        {t.content}
+                      </span>
+                    );
+                  })
+                : line.text || " "}
+            </pre>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function ConfigYamlEditorCard({
+  scope,
+  title,
+  description,
+  canEdit,
+  onDirtyChange,
+}: {
+  scope: "person" | "project";
+  title: string;
+  description: string;
+  canEdit: boolean;
+  onDirtyChange: (dirty: boolean) => void;
+}) {
+  const configQuery = useConfig(scope);
+  const mutations = useSettingsMutations();
+
+  const sourceView = isConfigSourceView(configQuery.data) ? configQuery.data : null;
+  const savedSource = sourceView?.source ?? "";
+  const savedRevision = sourceView?.revision ?? null;
+
+  const [draft, setDraft] = useState<string>("");
+  const [loadedSource, setLoadedSource] = useState<string>("");
+  const [initializedFor, setInitializedFor] = useState<string | null>(null);
+  const [showDiff, setShowDiff] = useState(false);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [conflictSha, setConflictSha] = useState<string | null>(null);
+  const [conflictActive, setConflictActive] = useState(false);
+
+  const loadKey = `${scope}:${savedRevision ?? "absent"}:${savedSource.length}`;
+  useEffect(() => {
+    if (!sourceView || initializedFor === loadKey) return;
+    const sameScope = Boolean(initializedFor?.startsWith(`${scope}:`));
+    const hasLocalEdits = sameScope && draft !== loadedSource;
+    if (hasLocalEdits) {
+      setConflictActive(true);
+      setConflictSha(savedRevision);
+      return;
+    }
+    if (!conflictActive) {
+      setDraft(savedSource);
+      setLoadedSource(savedSource);
+      setInitializedFor(loadKey);
+    }
+  }, [
+    sourceView,
+    scope,
+    initializedFor,
+    loadKey,
+    savedSource,
+    savedRevision,
+    draft,
+    loadedSource,
+    conflictActive,
+  ]);
+
+  const isDirty = sourceView !== null && draft !== savedSource;
+  useEffect(() => {
+    onDirtyChange(isDirty);
+    return () => onDirtyChange(false);
+  }, [isDirty, onDirtyChange]);
+
+  const performSave = (expected: ExpectedRevision) => {
+    setSavedNotice(null);
+    const savingText = draft;
+    mutations.saveConfig.mutate(
+      { scope, source: savingText, expected },
+      {
+        onSuccess: () => {
+          setLoadedSource(savingText);
+          setConflictActive(false);
+          setConflictSha(null);
+          setShowDiff(false);
+          setSavedNotice("Configuration saved.");
+          void configQuery.refetch();
+        },
+        onError: (err) => {
+          if (isConflictError(err)) {
+            setConflictActive(true);
+            setConflictSha(extractConflictFoundSha(err));
+          }
+        },
+      },
+    );
+  };
+
+  return (
+    <section className="space-y-4 border-t border-border-subtle pt-5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2">
+            <h2 className="text-title3 text-ink-primary">{title}</h2>
+            {isDirty ? <TonePill tone="warning">unsaved</TonePill> : null}
+            {savedRevision ? (
+              <span className="font-mono text-caption text-ink-muted">
+                rev {savedRevision.slice(0, 10)}
+              </span>
+            ) : (
+              <span className="font-mono text-caption text-ink-muted">not created yet</span>
+            )}
+          </div>
+          <p className="mt-0.5 text-body text-ink-muted">{description}</p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={!isDirty}
+            onClick={() => setShowDiff((prev) => !prev)}
+          >
+            <Eye className="h-3.5 w-3.5" />
+            <span>{showDiff ? "Hide diff" : "Preview diff"}</span>
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={mutations.checkConfig.isPending}
+            onClick={() => mutations.checkConfig.mutate({ scope, source: draft })}
+          >
+            <span>{mutations.checkConfig.isPending ? "Checking…" : "Validate"}</span>
+          </Button>
+          {canEdit ? (
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={!isDirty || mutations.saveConfig.isPending}
+              onClick={() =>
+                performSave(
+                  savedRevision ? { kind: "revision", sha256: savedRevision } : { kind: "absent" },
+                )
+              }
+            >
+              <Save className="h-3.5 w-3.5" />
+              <span>{mutations.saveConfig.isPending ? "Saving…" : "Save"}</span>
+            </Button>
+          ) : null}
+        </div>
+      </div>
+
+      {!canEdit ? (
+        <div className="flex items-center gap-2 text-caption text-tone-info-fg">
+          <Lock className="h-3.5 w-3.5" />
+          <span>Read-only access — runner role or higher is required to save configuration.</span>
+        </div>
+      ) : null}
+
+      {configQuery.isLoading ? (
+        <LoadingSkeleton rows={3} label={`Loading ${scope} configuration`} />
+      ) : configQuery.isError ? (
+        <ErrorBanner error={configQuery.error} onRetry={() => void configQuery.refetch()} />
+      ) : (
+        <div className="space-y-3">
+          {savedNotice ? (
+            <div
+              role="status"
+              className="flex items-center gap-2 border-y border-border-subtle py-2 text-label text-tone-success-fg"
+            >
+              <Check className="h-4 w-4" />
+              <span>{savedNotice}</span>
+            </div>
+          ) : null}
+
+          {conflictActive ? (
+            <div
+              role="alert"
+              className="space-y-2 rounded-sm border border-tone-warning-border bg-tone-warning-bg/50 p-3.5 text-body"
+            >
+              <div className="flex items-start gap-2 text-tone-warning-fg font-medium">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>
+                  Configuration changed on disk while you were editing. Your draft text is preserved
+                  below.
+                </span>
+              </div>
+              {conflictSha ? (
+                <p className="font-mono text-caption text-ink-muted">
+                  Current disk revision: {conflictSha}
+                </p>
+              ) : null}
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    setConflictActive(false);
+                    setConflictSha(null);
+                    setInitializedFor(null);
+                    void configQuery.refetch();
+                  }}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>Reload disk version</span>
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={mutations.saveConfig.isPending}
+                  onClick={() =>
+                    performSave(
+                      conflictSha ? { kind: "revision", sha256: conflictSha } : { kind: "absent" },
+                    )
+                  }
+                >
+                  <span>Overwrite with my draft</span>
+                </Button>
+              </div>
+            </div>
+          ) : mutations.saveConfig.isError ? (
+            <ErrorBanner error={mutations.saveConfig.error} />
+          ) : null}
+
+          {mutations.checkConfig.data ? (
+            mutations.checkConfig.data.ok ? (
+              <p className="text-caption text-tone-success-fg">Configuration YAML is valid.</p>
+            ) : (
+              <div
+                role="alert"
+                className="space-y-1 rounded-sm border border-tone-danger-border bg-tone-danger-bg/50 p-3 text-caption text-tone-danger-fg"
+              >
+                <p className="font-medium">
+                  {mutations.checkConfig.data.diagnostics.length} validation{" "}
+                  {mutations.checkConfig.data.diagnostics.length === 1 ? "issue" : "issues"}:
+                </p>
+                <ul className="list-disc pl-4 space-y-0.5">
+                  {mutations.checkConfig.data.diagnostics.map((d) => (
+                    <li key={`${d.rule}:${d.message}`}>
+                      <span className="font-mono">[{d.rule}]</span> {d.message}
+                      {d.fix ? ` — ${d.fix}` : ""}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )
+          ) : null}
+
+          <label className="block">
+            <span className="sr-only">{title} YAML</span>
+            <textarea
+              aria-label={`${scope} configuration YAML`}
+              value={draft}
+              readOnly={!canEdit}
+              onChange={(e) => {
+                setDraft(e.target.value);
+                setSavedNotice(null);
+              }}
+              rows={14}
+              spellCheck={false}
+              className="w-full rounded-sm border border-border-default bg-surface-base p-3 font-mono text-code text-ink-primary focus:border-border-focus focus:outline-none"
+            />
+          </label>
+
+          {showDiff ? (
+            <div className="space-y-1.5">
+              <p className="text-caption font-medium text-ink-muted">Diff preview before save</p>
+              <ShikiYamlDiffPreview before={savedSource} after={draft} />
+            </div>
+          ) : null}
+        </div>
+      )}
+    </section>
+  );
+}
+
+const DEFAULT_BRANCH_TEMPLATE = `yunta/${"$"}{workflow.name}/${"$"}{run.short_id}`;
+const DEFAULT_WORKTREE_TEMPLATE = `${"$"}{project.slug}/${"$"}{run.short_id}`;
+
+function WorkspaceNamingPreviewSection({ effectiveConfig }: { effectiveConfig: Config | null }) {
+  const [branchTemplate, setBranchTemplate] = useState(
+    effectiveConfig?.workspace.branch_template ?? DEFAULT_BRANCH_TEMPLATE,
+  );
+  const [worktreeTemplate, setWorktreeTemplate] = useState(
+    effectiveConfig?.workspace.worktree_template ?? DEFAULT_WORKTREE_TEMPLATE,
+  );
+  const [sampleWorkflow, setSampleWorkflow] = useState("fragua");
+  const [sampleKey, setSampleKey] = useState("PAY-142");
+  const [sampleTitle, setSampleTitle] = useState("Idempotent payment retries");
+  const [resolved, setResolved] = useState<ResolvedWorkspaceNames | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (effectiveConfig?.workspace) {
+      setBranchTemplate(effectiveConfig.workspace.branch_template);
+      setWorktreeTemplate(effectiveConfig.workspace.worktree_template);
+    }
+  }, [effectiveConfig?.workspace]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void loadDomainWasm()
+      .then((wasm) => {
+        if (cancelled) return;
+        const res = wasm.previewWorkspaceNaming(
+          {
+            branch: { template: branchTemplate },
+            worktree: { rel_path: worktreeTemplate },
+          },
+          {
+            project_slug: "acme/payments-api",
+            workflow_name: sampleWorkflow,
+            run_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            work_item_key: sampleKey,
+            work_item_title: sampleTitle,
+          },
+        );
+        if (res.ok && res.resolved) {
+          setResolved(res.resolved);
+          setPreviewError(null);
+        } else {
+          setPreviewError(res.error ?? "Invalid template");
+        }
+      })
+      .catch(() => {
+        // Fallback silently if WASM unavailable (e.g. unit test without WASM binary).
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [branchTemplate, worktreeTemplate, sampleWorkflow, sampleKey, sampleTitle]);
+
+  return (
+    <section className="space-y-3 pt-2">
+      <div className="flex items-center gap-2">
+        <GitBranch className="h-4 w-4 text-ink-muted" />
+        <h2 className="text-title3 text-ink-primary">Workspace naming preview</h2>
+      </div>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <label className="block space-y-1">
+          <span className="text-caption font-medium text-ink-muted">Branch template</span>
+          <input
+            type="text"
+            value={branchTemplate}
+            onChange={(e) => setBranchTemplate(e.target.value)}
+            className="w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 font-mono text-code text-ink-primary focus:border-border-focus focus:outline-none"
+          />
+        </label>
+        <label className="block space-y-1">
+          <span className="text-caption font-medium text-ink-muted">Worktree template</span>
+          <input
+            type="text"
+            value={worktreeTemplate}
+            onChange={(e) => setWorktreeTemplate(e.target.value)}
+            className="w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 font-mono text-code text-ink-primary focus:border-border-focus focus:outline-none"
+          />
+        </label>
+        <label className="block space-y-1">
+          <span className="text-caption font-medium text-ink-muted">Sample workflow</span>
+          <input
+            type="text"
+            value={sampleWorkflow}
+            onChange={(e) => setSampleWorkflow(e.target.value)}
+            className="w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary focus:border-border-focus focus:outline-none"
+          />
+        </label>
+        <div className="grid grid-cols-2 gap-2">
+          <label className="block space-y-1">
+            <span className="text-caption font-medium text-ink-muted">Ticket key</span>
+            <input
+              type="text"
+              value={sampleKey}
+              onChange={(e) => setSampleKey(e.target.value)}
+              className="w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 font-mono text-code text-ink-primary focus:border-border-focus focus:outline-none"
+            />
+          </label>
+          <label className="block space-y-1">
+            <span className="text-caption font-medium text-ink-muted">Title</span>
+            <input
+              type="text"
+              value={sampleTitle}
+              onChange={(e) => setSampleTitle(e.target.value)}
+              className="w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary focus:border-border-focus focus:outline-none"
+            />
+          </label>
+        </div>
+      </div>
+
+      {previewError ? (
+        <p className="text-caption text-tone-danger-fg">{previewError}</p>
+      ) : resolved ? (
+        <dl className="grid grid-cols-1 gap-3 border-y border-border-subtle py-3 text-body sm:grid-cols-2">
+          <div>
+            <dt className="text-caption text-ink-muted">Resolved branch</dt>
+            <dd className="font-mono text-code text-ink-primary">{resolved.branch_name}</dd>
+          </div>
+          <div>
+            <dt className="text-caption text-ink-muted">Resolved worktree</dt>
+            <dd className="font-mono text-code text-ink-primary">{resolved.worktree_rel_path}</dd>
+          </div>
+        </dl>
+      ) : null}
+    </section>
+  );
+}
+
+function ToggleRow({
+  id,
+  label,
+  description,
+  checked,
+  disabled,
+  ceilingNote,
+  onCheckedChange,
+}: {
+  id: string;
+  label: string;
+  description: string;
+  checked: boolean;
+  disabled?: boolean;
+  ceilingNote?: string;
+  onCheckedChange: (checked: boolean) => void;
+}) {
+  return (
+    <div className="flex items-start justify-between gap-4 py-3">
+      <div className="min-w-0 space-y-0.5">
+        <label htmlFor={id} className="block text-body font-medium text-ink-primary">
+          {label}
+        </label>
+        <p className="text-caption text-ink-muted">{description}</p>
+        {ceilingNote ? <p className="text-caption text-tone-warning-fg">{ceilingNote}</p> : null}
+      </div>
+      <Switch.Root
+        id={id}
+        checked={checked}
+        disabled={disabled}
+        onCheckedChange={onCheckedChange}
+        className="relative h-6 w-11 shrink-0 rounded-full border border-border-strong bg-surface-raised transition-colors data-[state=checked]:border-ctrl-primary-bg data-[state=checked]:bg-ctrl-primary-bg disabled:opacity-50 cursor-pointer"
+      >
+        <Switch.Thumb className="block h-4 w-4 translate-x-0.5 rounded-full bg-ink-primary shadow-sm transition-transform data-[state=checked]:translate-x-[22px] data-[state=checked]:bg-ctrl-primary-ink" />
+      </Switch.Root>
+    </div>
+  );
+}
+
+function OrganizationPolicySection({
+  policy,
+  active,
+  keyId,
+  gatewayEnabled,
+  isAdmin,
+  onDirtyChange,
+}: {
+  policy: OrgPolicy;
+  active: boolean;
+  keyId: string | null | undefined;
+  gatewayEnabled: boolean;
+  isAdmin: boolean;
+  onDirtyChange: (dirty: boolean) => void;
+}) {
+  const mutations = useSettingsMutations();
+  const [draft, setDraft] = useState<OrgPolicy>(policy);
+  const [loadedPolicyJson, setLoadedPolicyJson] = useState<string>(() => JSON.stringify(policy));
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+
+  const serverPolicyJson = JSON.stringify(policy);
+  const draftJson = JSON.stringify(draft);
+  const isDirty = draftJson !== serverPolicyJson;
+
+  useEffect(() => {
+    if (serverPolicyJson === loadedPolicyJson) return;
+    // Never clobber unsaved local admin policy toggles on background refetches.
+    if (draftJson === loadedPolicyJson) {
+      setDraft(policy);
+      setLoadedPolicyJson(serverPolicyJson);
+    }
+  }, [policy, serverPolicyJson, loadedPolicyJson, draftJson]);
+
+  useEffect(() => {
+    onDirtyChange(isDirty);
+    return () => onDirtyChange(false);
+  }, [isDirty, onDirtyChange]);
+
+  const updatePolicy = (patch: Partial<OrgPolicy>) => {
+    setSavedNotice(null);
+    setDraft((prev) => ({ ...prev, ...patch }));
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle pb-4">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <Shield className="h-4 w-4 text-ink-muted" />
+            <h2 className="text-title3 text-ink-primary">Organization policy ceilings</h2>
+            <TonePill tone={active ? "info" : "neutral"}>
+              {active ? "signed bundle active" : "default ceilings"}
+            </TonePill>
+            {gatewayEnabled ? <TonePill tone="success">gateway enabled</TonePill> : null}
+          </div>
+          {keyId ? (
+            <p className="font-mono text-caption text-ink-muted">Signing key: {keyId}</p>
+          ) : null}
+        </div>
+
+        {isAdmin ? (
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={!isDirty || mutations.savePolicy.isPending}
+            onClick={() => setConfirmOpen(true)}
+          >
+            <Save className="h-3.5 w-3.5" />
+            <span>{mutations.savePolicy.isPending ? "Signing…" : "Save signed policy…"}</span>
+          </Button>
+        ) : (
+          <TonePill tone="neutral">Read-only (admin required)</TonePill>
+        )}
+      </div>
+
+      {savedNotice ? (
+        <div
+          role="status"
+          className="flex items-center gap-2 border-y border-border-subtle py-2 text-label text-tone-success-fg"
+        >
+          <Check className="h-4 w-4" />
+          <span>{savedNotice}</span>
+        </div>
+      ) : null}
+
+      {mutations.savePolicy.isError ? <ErrorBanner error={mutations.savePolicy.error} /> : null}
+
+      <div className="divide-y divide-border-subtle border-y border-border-subtle">
+        <ToggleRow
+          id="policy-metrics-allowed"
+          label="Allow telemetry collection"
+          description="Controls whether Health metrics and Prometheus endpoints may collect run statistics."
+          checked={draft.metrics_allowed !== false}
+          disabled={!isAdmin}
+          onCheckedChange={(v) => updatePolicy({ metrics_allowed: v })}
+        />
+        <ToggleRow
+          id="policy-learning-allowed"
+          label="Allow learning proposals"
+          description="Controls whether recurring failure clusters can open guarded Draft PRs."
+          checked={draft.learning_allowed !== false}
+          disabled={!isAdmin}
+          onCheckedChange={(v) => updatePolicy({ learning_allowed: v })}
+        />
+        <ToggleRow
+          id="policy-no-self-approval"
+          label="Enforce no self-approval"
+          description="Prevents the initiator of a run from approving their own gate decisions."
+          checked={Boolean(draft.no_self_approval)}
+          disabled={!isAdmin}
+          onCheckedChange={(v) => updatePolicy({ no_self_approval: v })}
+        />
+        <ToggleRow
+          id="policy-immutable-retention"
+          label="Immutable run retention"
+          description="Forbids run deletion across CLI, Web, and APIs for compliance retention."
+          checked={Boolean(draft.immutable_run_retention)}
+          disabled={!isAdmin}
+          onCheckedChange={(v) => updatePolicy({ immutable_run_retention: v })}
+        />
+        <ToggleRow
+          id="policy-packs-signature"
+          label="Require signed pack lockfiles"
+          description="Requires Ed25519 publisher signatures when installing workflow packs."
+          checked={Boolean(draft.packs_require_signature)}
+          disabled={!isAdmin}
+          onCheckedChange={(v) => updatePolicy({ packs_require_signature: v })}
+        />
+      </div>
+
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <label className="block space-y-1">
+          <span className="text-caption font-medium text-ink-muted">Adoption max level (0–3)</span>
+          <input
+            type="number"
+            min={0}
+            max={3}
+            disabled={!isAdmin}
+            value={draft.adoption_max_level ?? 3}
+            onChange={(e) => {
+              const num = Number.parseInt(e.target.value, 10);
+              if (Number.isFinite(num) && num >= 0 && num <= 3) {
+                updatePolicy({ adoption_max_level: num });
+              }
+            }}
+            className="w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 font-mono text-code text-ink-primary disabled:opacity-60"
+          />
+        </label>
+
+        <label className="block space-y-1">
+          <span className="text-caption font-medium text-ink-muted">Max weighted tokens / run</span>
+          <input
+            type="number"
+            min={0}
+            disabled={!isAdmin}
+            value={draft.max_tokens_per_run ?? ""}
+            placeholder="Unbounded"
+            onChange={(e) => {
+              const raw = e.target.value.trim();
+              updatePolicy({
+                max_tokens_per_run: raw === "" ? null : Math.max(0, Number.parseInt(raw, 10) || 0),
+              });
+            }}
+            className="w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 font-mono text-code text-ink-primary disabled:opacity-60"
+          />
+        </label>
+
+        <label className="block space-y-1">
+          <span className="text-caption font-medium text-ink-muted">
+            Daily spend ceiling (cents)
+          </span>
+          <input
+            type="number"
+            min={0}
+            disabled={!isAdmin}
+            value={draft.daily_spend_ceiling_cents ?? ""}
+            placeholder="Unbounded"
+            onChange={(e) => {
+              const raw = e.target.value.trim();
+              updatePolicy({
+                daily_spend_ceiling_cents:
+                  raw === "" ? null : Math.max(0, Number.parseInt(raw, 10) || 0),
+              });
+            }}
+            className="w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 font-mono text-code text-ink-primary disabled:opacity-60"
+          />
+        </label>
+      </div>
+
+      {/* Read-only ceilings summary */}
+      <dl className="grid grid-cols-1 gap-3 border-t border-border-subtle pt-4 text-body sm:grid-cols-2">
+        <div>
+          <dt className="text-caption text-ink-muted">Execution mode</dt>
+          <dd className="font-mono text-code text-ink-primary">{draft.execution ?? "any"}</dd>
+        </div>
+        <div>
+          <dt className="text-caption text-ink-muted">Network ceiling</dt>
+          <dd className="font-mono text-code text-ink-primary">
+            {draft.network_ceiling ?? "open"}
+          </dd>
+        </div>
+        <div>
+          <dt className="text-caption text-ink-muted">Allowed providers</dt>
+          <dd className="font-mono text-code text-ink-primary">
+            {draft.providers_allow && draft.providers_allow.length > 0
+              ? draft.providers_allow.join(", ")
+              : "all configured"}
+          </dd>
+        </div>
+        <div>
+          <dt className="text-caption text-ink-muted">Allowed models</dt>
+          <dd className="font-mono text-code text-ink-primary">
+            {draft.models_allow && draft.models_allow.length > 0
+              ? draft.models_allow.join(", ")
+              : "all configured"}
+          </dd>
+        </div>
+      </dl>
+
+      <ConfirmModal
+        open={confirmOpen}
+        onOpenChange={setConfirmOpen}
+        title="Sign and activate organization policy?"
+        description="This immediately signs a new Ed25519 policy bundle and enforces its ceilings across all connected runners and projects."
+        confirmLabel="Sign & apply policy"
+        busy={mutations.savePolicy.isPending}
+        onConfirm={() => {
+          const savingDraft = draft;
+          mutations.savePolicy.mutate(
+            { policy: savingDraft },
+            {
+              onSuccess: () => {
+                setLoadedPolicyJson(JSON.stringify(savingDraft));
+                setConfirmOpen(false);
+                setSavedNotice("Signed organization policy activated.");
+              },
+            },
+          );
+        }}
+      >
+        {mutations.savePolicy.isError ? <ErrorBanner error={mutations.savePolicy.error} /> : null}
+      </ConfirmModal>
+    </div>
+  );
+}
+
+export function SettingsPage({ scope }: { scope: SettingsScope }) {
+  const navigate = useNavigate();
+  const {
+    theme,
+    density,
+    reducedMotion,
+    notificationsEnabled,
+    setTheme,
+    setDensity,
+    setReducedMotion,
+    setNotificationsEnabled,
+  } = useTheme();
+
+  const initQuery = useInitialize();
+  const effectiveConfigQuery = useConfig(undefined);
+  const policyQuery = usePolicyStatus();
+  const adoptionQuery = useAdoptionStatus();
+  const settingsMutations = useSettingsMutations();
+
+  const [hasUnsavedDraft, setHasUnsavedDraft] = useState(false);
+  const [pendingScopeSwitch, setPendingScopeSwitch] = useState<SettingsScope | null>(null);
+
+  const canEditConfig = hasMinimumRole(initQuery.data?.role, "runner");
+  const isAdmin = hasMinimumRole(initQuery.data?.role, "admin");
+  const policy = policyQuery.data?.policy;
+  const effectiveConfig: Config | null =
+    effectiveConfigQuery.data && !isConfigSourceView(effectiveConfigQuery.data)
+      ? effectiveConfigQuery.data
+      : null;
+
+  const requestScopeSwitch = (next: SettingsScope) => {
+    if (next === scope) return;
+    if (hasUnsavedDraft) {
+      setPendingScopeSwitch(next);
+      return;
+    }
+    void navigate({ to: "/settings/$scope", params: { scope: next }, replace: true });
+  };
+
+  return (
+    <main className="mx-auto w-full max-w-5xl px-4 py-7 md:px-9 md:py-9 space-y-6">
+      <div>
+        <p className="text-caption font-medium uppercase tracking-wider text-ink-muted">
+          Configuration
+        </p>
+        <h1 className="mt-1 text-title1 text-ink-primary">Settings</h1>
+      </div>
+
+      <div
+        role="tablist"
+        aria-label="Settings scope"
+        className="flex items-center gap-1 border-b border-border-subtle"
+      >
+        {(
+          [
+            ["person", "Person"],
+            ["project", "Project"],
+            ["organization", "Organization"],
+          ] as const
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            role="tab"
+            type="button"
+            aria-selected={scope === key}
+            onClick={() => requestScopeSwitch(key)}
+            className={`border-b-2 px-3.5 py-2 text-label font-medium cursor-pointer ${
+              scope === key
+                ? "border-tone-accent-solid text-ink-primary"
+                : "border-transparent text-ink-muted hover:text-ink-primary"
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {scope === "person" ? (
+        <div className="space-y-6">
+          <section className="space-y-4">
+            <h2 className="text-title3 text-ink-primary">Appearance & preferences</h2>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <label htmlFor="settings-theme" className="block text-label text-ink-primary">
+                  Theme
+                </label>
+                <select
+                  id="settings-theme"
+                  value={theme}
+                  onChange={(e) => setTheme(e.target.value as ThemePreference)}
+                  className="mt-1.5 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary"
+                >
+                  <option value="system">System</option>
+                  <option value="light">Light</option>
+                  <option value="dark">Dark</option>
+                  <option value="high-contrast-light">High contrast (Light)</option>
+                  <option value="high-contrast-dark">High contrast (Dark)</option>
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor="settings-density" className="block text-label text-ink-primary">
+                  Density
+                </label>
+                <select
+                  id="settings-density"
+                  value={density}
+                  onChange={(e) => setDensity(e.target.value as DensityPreference)}
+                  className="mt-1.5 w-full rounded-sm border border-border-default bg-surface-base px-2.5 py-1.5 text-body text-ink-primary"
+                >
+                  <option value="compact">Compact</option>
+                  <option value="default">Default</option>
+                  <option value="comfortable">Comfortable</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="divide-y divide-border-subtle border-y border-border-subtle">
+              <ToggleRow
+                id="settings-reduced-motion"
+                label="Reduce motion"
+                description="Replaces transitions and live activity pulses with static indicators."
+                checked={reducedMotion}
+                onCheckedChange={setReducedMotion}
+              />
+              <ToggleRow
+                id="settings-notifications"
+                label="In-app decision alerts"
+                description="Reflects waiting decision counts in the browser tab title and alerts."
+                checked={notificationsEnabled}
+                onCheckedChange={setNotificationsEnabled}
+              />
+            </div>
+          </section>
+
+          <ConfigYamlEditorCard
+            scope="person"
+            title="Personal configuration"
+            description="Overrides stored in ~/.yunta/config.yaml for your local machine."
+            canEdit={canEditConfig}
+            onDirtyChange={setHasUnsavedDraft}
+          />
+
+          <section className="space-y-2 border-t border-border-subtle pt-5">
+            <h2 className="text-title3 text-ink-primary">Operations</h2>
+            <div className="flex flex-wrap gap-4 text-label">
+              <Link to="/packs" className="text-tone-accent-fg hover:underline">
+                Packs →
+              </Link>
+              <Link to="/providers" className="text-tone-accent-fg hover:underline">
+                Providers →
+              </Link>
+              <Link to="/daemon" className="text-tone-accent-fg hover:underline">
+                Daemon →
+              </Link>
+            </div>
+          </section>
+        </div>
+      ) : scope === "project" ? (
+        <div className="space-y-6">
+          {/* Active organization ceilings shown directly beside capped project settings */}
+          <section className="space-y-3">
+            <h2 className="text-title3 text-ink-primary">Project settings & active ceilings</h2>
+            <div className="divide-y divide-border-subtle border-y border-border-subtle text-body">
+              <div className="flex flex-wrap items-center justify-between gap-2 py-3">
+                <div>
+                  <p className="font-medium text-ink-primary">Telemetry collection</p>
+                  <p className="text-caption text-ink-muted">
+                    Project setting:{" "}
+                    <span className="font-mono">
+                      {effectiveConfig?.metrics_enabled === false ? "disabled" : "enabled"}
+                    </span>
+                  </p>
+                </div>
+                <TonePill tone={policy?.metrics_allowed === false ? "warning" : "neutral"}>
+                  Org ceiling: {policy?.metrics_allowed === false ? "disabled" : "allowed"}
+                </TonePill>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 py-3">
+                <div>
+                  <p className="font-medium text-ink-primary">Adoption level</p>
+                  <p className="text-caption text-ink-muted">
+                    Effective:{" "}
+                    <span className="font-mono text-ink-primary">
+                      {formatAdoptionLevel(
+                        adoptionQuery.data?.effective_level ?? effectiveConfig?.adoption_level ?? 0,
+                      )}
+                    </span>
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <TonePill tone="neutral">
+                    Org ceiling:{" "}
+                    {formatAdoptionLevel(
+                      adoptionQuery.data?.policy_max_level ?? policy?.adoption_max_level ?? 3,
+                    )}
+                  </TonePill>
+                  {isAdmin && adoptionQuery.data
+                    ? (() => {
+                        const currentNum = adoptionLevelToNumber(adoptionQuery.data.current_level);
+                        const maxNum = adoptionLevelToNumber(
+                          adoptionQuery.data.policy_max_level ?? policy?.adoption_max_level ?? 3,
+                        );
+                        const atCeiling = currentNum >= maxNum;
+                        return (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            disabled={atCeiling || settingsMutations.promoteAdoption.isPending}
+                            onClick={() => {
+                              if (!adoptionQuery.data) return;
+                              settingsMutations.promoteAdoption.mutate({
+                                pack_ref: adoptionQuery.data.pack_ref,
+                                project_id: adoptionQuery.data.project_id,
+                                target_level: Math.min(maxNum, currentNum + 1),
+                              });
+                            }}
+                          >
+                            {atCeiling ? "At ceiling" : "Promote level"}
+                          </Button>
+                        );
+                      })()
+                    : null}
+                </div>
+              </div>
+
+              {settingsMutations.promoteAdoption.isError ? (
+                <div className="py-2">
+                  <ErrorBanner error={settingsMutations.promoteAdoption.error} />
+                </div>
+              ) : null}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 py-3">
+                <div>
+                  <p className="font-medium text-ink-primary">Knowledge mounts & bridges</p>
+                  <p className="text-caption text-ink-muted">
+                    {effectiveConfig?.knowledge_sources?.length ?? 0} knowledge sources ·{" "}
+                    {effectiveConfig?.knowledge_rag_sources?.length ?? 0} RAG sources ·{" "}
+                    {effectiveConfig?.ingestion_routes?.length ?? 0} ingestion routes
+                  </p>
+                </div>
+                <Link to="/knowledge" className="text-label text-tone-accent-fg hover:underline">
+                  Inspect knowledge →
+                </Link>
+              </div>
+
+              {policy?.max_tokens_per_run ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 py-3">
+                  <div>
+                    <p className="font-medium text-ink-primary">Token budget per run</p>
+                    <p className="text-caption text-ink-muted">
+                      Project cap:{" "}
+                      <span className="font-mono">
+                        {formatTokens(effectiveConfig?.limits.weighted_tokens_per_run ?? 0)}
+                      </span>
+                    </p>
+                  </div>
+                  <TonePill tone="warning">
+                    Org ceiling: {formatTokens(policy.max_tokens_per_run)}
+                  </TonePill>
+                </div>
+              ) : null}
+            </div>
+          </section>
+
+          <WorkspaceNamingPreviewSection effectiveConfig={effectiveConfig} />
+
+          <ConfigYamlEditorCard
+            scope="project"
+            title="Project configuration (.yunta/config.yaml)"
+            description="Edits are validated before saving and protected against conflicting writes."
+            canEdit={canEditConfig}
+            onDirtyChange={setHasUnsavedDraft}
+          />
+        </div>
+      ) : policyQuery.isLoading ? (
+        <LoadingSkeleton rows={3} label="Loading organization policy" />
+      ) : policyQuery.isError ? (
+        <ErrorBanner error={policyQuery.error} onRetry={() => void policyQuery.refetch()} />
+      ) : policyQuery.data ? (
+        <OrganizationPolicySection
+          policy={policyQuery.data.policy}
+          active={policyQuery.data.active}
+          keyId={policyQuery.data.key_id}
+          gatewayEnabled={policyQuery.data.gateway_enabled}
+          isAdmin={isAdmin}
+          onDirtyChange={setHasUnsavedDraft}
+        />
+      ) : null}
+
+      <ConfirmModal
+        open={Boolean(pendingScopeSwitch)}
+        onOpenChange={(open) => {
+          if (!open) setPendingScopeSwitch(null);
+        }}
+        title="Discard unsaved configuration edits?"
+        description="You have unsaved edits in the current scope. Switching tabs discards them."
+        confirmLabel="Discard and switch"
+        confirmTone="danger"
+        onConfirm={() => {
+          const target = pendingScopeSwitch;
+          setPendingScopeSwitch(null);
+          setHasUnsavedDraft(false);
+          if (target) {
+            void navigate({ to: "/settings/$scope", params: { scope: target }, replace: true });
+          }
+        }}
+      />
+    </main>
+  );
+}

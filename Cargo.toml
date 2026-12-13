@@ -18,7 +18,6 @@ members = [
     "crates/render",
     "crates/ui",
     "crates/tui",
-    "crates/web",
     "crates/mcp",
     "crates/bridge-github",
     "crates/bridge-jira",
@@ -62,7 +61,6 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.100"
 license = "Apache-2.0"
-repository = "https://github.com/eulke/yunta"
 
 # Every dependency version lives here once; each member opts in with
 # `workspace = true` and enables only the features it uses. Workspace crates
@@ -84,7 +82,6 @@ yunta-client = { path = "crates/client" }
 yunta-render = { path = "crates/render" }
 yunta-ui = { path = "crates/ui" }
 yunta-tui = { path = "crates/tui" }
-yunta-web = { path = "crates/web" }
 yunta-mcp = { path = "crates/mcp" }
 yunta-bridge-github = { path = "crates/bridge-github" }
 yunta-bridge-jira = { path = "crates/bridge-jira" }
@@ -123,8 +120,6 @@ gix-quote = "0.10"
 gix-ref = { version = "0.70", features = ["sha1", "sha256"] }
 gix-url = "0.41"
 gix-validate = "0.13"
-gloo-net = { version = "0.8", default-features = false, features = ["http", "websocket"] }
-gloo-timers = { version = "0.4", default-features = false, features = ["futures"] }
 # 0.4.22 is the first release whose character class never matches `/` under
 # literal separators.
 globset = "0.4.22"
@@ -133,7 +128,6 @@ hmac = { version = "0.13", features = ["zeroize"] }
 http = "1"
 http-body-util = "0.1"
 httpdate = "1"
-humantime = "2"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "http2", "server", "server-auto", "tokio"] }
 indexmap = { version = "2", features = ["serde"] }
@@ -192,7 +186,6 @@ surco-cli = { git = "https://github.com/eulke/surco", tag = "v0.2.1", default-fe
 surco-markdown = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
 surco-tui = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
 surco-tty = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
-surco-web = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
 surco-test = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
 syn = { version = "2", default-features = false, features = ["full", "parsing", "visit"] }
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
@@ -218,8 +211,6 @@ vergen-gitcl = { version = "10", default-features = false, features = ["emit_and
 walkdir = "2"
 wasm-bindgen = "0.2.130"
 wasm-bindgen-cli-support = "0.2.130"
-wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3.107", features = ["Event", "Location", "RequestCredentials", "Window"] }
 webpki-roots = "1"
 which = "8"
 yaml-edit = { version = "0.3", default-features = false }

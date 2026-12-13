@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Transport-free Yunta protocol client core with optional Unix-socket, HTTP, and browser transports."
+description = "Transport-free Yunta protocol client core with optional Unix-socket and HTTPS/WSS transports."
 
 [features]
 default = []
@@ -38,17 +38,6 @@ https = [
     "dep:yunta-domain",
     "dep:zeroize",
 ]
-browser = [
-    "dep:backon",
-    "dep:futures-util",
-    "dep:gloo-net",
-    "dep:gloo-timers",
-    "dep:serde",
-    "dep:serde_json",
-    "dep:url",
-    "dep:wasm-bindgen-futures",
-    "dep:web-sys",
-]
 
 [dependencies]
 yunta-protocol.workspace = true
@@ -79,12 +68,6 @@ url = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
 yunta-domain = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-gloo-net = { workspace = true, optional = true }
-gloo-timers = { workspace = true, optional = true }
-wasm-bindgen-futures = { workspace = true, optional = true }
-web-sys = { workspace = true, optional = true }
 
 [lints]
 workspace = true

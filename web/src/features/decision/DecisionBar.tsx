@@ -2,13 +2,14 @@ import { AlertTriangle, CheckCircle2, Lock, Send } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { ErrorBanner } from "../../components/StateNotice";
 import { Button, TonePill } from "../../components/ui";
-import { formatPartLabel, formatPassage } from "../../lib/format";
+import { formatOptionLabel, formatPartLabel, formatPassage } from "../../lib/format";
 import { CONFIRM_ARM_DELAY_MS } from "../../lib/ui-helpers";
 import type { DecisionMenuEntry, DecisionView, QuestionItem } from "../../protocol/generated";
 import type { DecisionPlace } from "./DecisionPlaces";
 
 export function DecisionBar({
   decision,
+  actorKey,
   runRevision,
   noteCount,
   places,
@@ -22,9 +23,11 @@ export function DecisionBar({
   onJumpToQuestions,
   onJumpToPlace,
   onResolve,
+  onConfirmOpenChange,
   containerRef,
 }: {
   decision: DecisionView;
+  actorKey?: string | undefined;
   runRevision: number | undefined;
   noteCount: number;
   places: readonly DecisionPlace[];
@@ -38,6 +41,7 @@ export function DecisionBar({
   onJumpToQuestions: () => void;
   onJumpToPlace: (placeId: string) => void;
   onResolve: (option: string, text: string | null) => void;
+  onConfirmOpenChange?: (open: boolean) => void;
   containerRef: React.RefObject<HTMLDivElement | null>;
 }) {
   const [selectedOption, setSelectedOption] = useState<string | null>(null);
@@ -49,18 +53,37 @@ export function DecisionBar({
   const [ackUnopened, setAckUnopened] = useState(false);
   const confirmPanelRef = useRef<HTMLDivElement>(null);
 
-  // Reset confirmation state whenever the decision identity changes.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional reset when navigating between decisions
+  // Reset confirmation state whenever the decision identity or authenticated daemon/actor changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional reset when navigating between decisions or switching actor/daemon
   useEffect(() => {
     setSelectedOption(null);
     setOpenedAt(null);
     setArmed(false);
     setAckUnopened(false);
-  }, [decision.id, decision.run]);
+    onConfirmOpenChange?.(false);
+  }, [decision.id, decision.run, actorKey]);
 
   const selectedEntry: DecisionMenuEntry | undefined = decision.menu.find(
     (m) => m.option === selectedOption,
   );
+  const confirmOpen = Boolean(decision.open && selectedEntry);
+
+  const openConfirmFor = (option: string) => {
+    setOpenedAt({ runRev: runRevision, notes: noteCount });
+    setSelectedOption(option);
+    onConfirmOpenChange?.(true);
+  };
+
+  const closeConfirm = () => {
+    setSelectedOption(null);
+    setOpenedAt(null);
+    onConfirmOpenChange?.(false);
+  };
+
+  useEffect(() => {
+    onConfirmOpenChange?.(confirmOpen);
+    return () => onConfirmOpenChange?.(false);
+  }, [confirmOpen, onConfirmOpenChange]);
   const runRevChanged =
     openedAt !== null &&
     runRevision !== undefined &&
@@ -142,10 +165,12 @@ export function DecisionBar({
     <div
       ref={containerRef}
       tabIndex={-1}
-      className="shrink-0 border-t border-border-default bg-surface-base px-4 py-3 shadow-md md:px-6 focus:outline-none"
+      className={`shrink-0 border-t border-border-default shadow-md focus:outline-none ${
+        selectedEntry ? "bg-surface-raised" : "bg-surface-base px-4 py-3 md:px-6"
+      }`}
     >
       {resolveError ? (
-        <div className="mb-3">
+        <div className={selectedEntry ? "px-4 pt-3 md:px-6" : "mb-3"}>
           <ErrorBanner error={resolveError} />
         </div>
       ) : null}
@@ -159,10 +184,50 @@ export function DecisionBar({
             </div>
           ) : null}
 
-          <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-caption text-ink-muted tabular-nums min-w-0">
+              <span className="whitespace-nowrap">
+                {reviewablePlaces.length - unopenedPlaces.length}/{reviewablePlaces.length} places
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="whitespace-nowrap">
+                {noteCount} {noteCount === 1 ? "note" : "notes"}
+              </span>
+              {unopenedPlaces[0] ? (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const first = unopenedPlaces[0];
+                      if (first) onJumpToPlace(first.id);
+                    }}
+                    className="truncate max-w-[14rem] text-tone-warning-fg hover:underline cursor-pointer"
+                  >
+                    Unopened: {unopenedPlaces[0].label}
+                    {unopenedPlaces.length > 1 ? ` (+${unopenedPlaces.length - 1})` : ""}
+                  </button>
+                </>
+              ) : null}
+              {missingQuestions.length > 0 ? (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    onClick={onJumpToQuestions}
+                    className="whitespace-nowrap text-tone-warning-fg hover:underline cursor-pointer"
+                  >
+                    {missingQuestions.length} required{" "}
+                    {missingQuestions.length === 1 ? "question" : "questions"}
+                  </button>
+                </>
+              ) : null}
+            </div>
+
             <div className="flex flex-wrap items-center gap-2">
               {offeredEntries.map((entry, idx) => {
                 const isPrimary = entry.option === primaryOption;
+                const displayLabel = formatOptionLabel(entry.option);
                 const consequenceBits: string[] = [];
                 if (entry.to_node) {
                   consequenceBits.push(`→ ${entry.to_node}`);
@@ -180,21 +245,18 @@ export function DecisionBar({
                     key={entry.option}
                     variant={isPrimary ? "primary" : "secondary"}
                     disabled={!canResolve}
-                    onClick={() => {
-                      setOpenedAt({ runRev: runRevision, notes: noteCount });
-                      setSelectedOption(entry.option);
-                    }}
+                    onClick={() => openConfirmFor(entry.option)}
                     className="h-auto py-1.5"
                   >
                     <span className="font-mono text-caption opacity-75">{idx + 1}</span>
-                    <span>{entry.option}</span>
+                    <span>{displayLabel}…</span>
                     {entry.recommended ? (
                       <span className="rounded-full bg-surface-base/20 px-1.5 py-0.5 text-caption">
                         recommended
                       </span>
                     ) : null}
                     {consequenceBits.length > 0 ? (
-                      <span className="hidden sm:inline text-caption opacity-85">
+                      <span className="text-caption opacity-85">
                         ({consequenceBits.join(" · ")})
                       </span>
                     ) : null}
@@ -223,16 +285,29 @@ export function DecisionBar({
           onKeyDown={(e) => {
             if (e.key === "Escape") {
               e.stopPropagation();
-              setSelectedOption(null);
-              setOpenedAt(null);
+              closeConfirm();
+            } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+              e.preventDefault();
+              const canSign =
+                armed &&
+                !resolving &&
+                !staleConfirm &&
+                !blockedByQuestions &&
+                (!needsUnopenedAck || ackUnopened);
+              if (canSign) {
+                onResolve(
+                  selectedEntry.option,
+                  answerText.trim().length > 0 ? answerText.trim() : null,
+                );
+              }
             }
           }}
-          className="max-h-[70dvh] overflow-y-auto space-y-3 rounded-md border border-tone-warning-border bg-tone-warning-bg/45 p-3.5 focus:outline-none"
+          className="max-h-[70dvh] overflow-y-auto space-y-3 px-4 py-4 md:px-6 focus:outline-none"
         >
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
               <h2 className="text-title3 text-ink-primary">
-                Confirm: <span className="font-mono">{selectedEntry.option}</span>
+                Confirm: {formatOptionLabel(selectedEntry.option)}
               </h2>
               <p className="text-caption text-ink-muted">
                 {selectedEntry.to_node
@@ -242,7 +317,7 @@ export function DecisionBar({
                     : "Records your signed decision on this run."}
               </p>
             </div>
-            <TonePill tone="warning">Step 2 of 2</TonePill>
+            <TonePill tone="neutral">Step 2 of 2</TonePill>
           </div>
 
           {staleConfirm ? (
@@ -384,38 +459,39 @@ export function DecisionBar({
             />
           </div>
 
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => {
-                setSelectedOption(null);
-                setOpenedAt(null);
-              }}
-              disabled={resolving}
-            >
-              Back
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={
-                !armed ||
-                resolving ||
-                staleConfirm ||
-                blockedByQuestions ||
-                (needsUnopenedAck && !ackUnopened)
-              }
-              onClick={() =>
-                onResolve(
-                  selectedEntry.option,
-                  answerText.trim().length > 0 ? answerText.trim() : null,
-                )
-              }
-            >
-              <Send className="h-3.5 w-3.5" />
-              {resolving ? "Signing…" : `Sign ${selectedEntry.option}`}
-            </Button>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-caption text-ink-muted">
+              {!armed
+                ? "Arming confirmation…"
+                : staleConfirm
+                  ? "Review updated state before signing"
+                  : "Press ⌘Enter / Ctrl+Enter to sign"}
+            </span>
+            <div className="flex flex-nowrap items-center gap-2">
+              <Button variant="secondary" size="sm" onClick={closeConfirm} disabled={resolving}>
+                Back
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={
+                  !armed ||
+                  resolving ||
+                  staleConfirm ||
+                  blockedByQuestions ||
+                  (needsUnopenedAck && !ackUnopened)
+                }
+                onClick={() =>
+                  onResolve(
+                    selectedEntry.option,
+                    answerText.trim().length > 0 ? answerText.trim() : null,
+                  )
+                }
+              >
+                <Send className="h-3.5 w-3.5" />
+                {resolving ? "Signing…" : `Sign ${formatOptionLabel(selectedEntry.option)}`}
+              </Button>
+            </div>
           </div>
         </section>
       )}

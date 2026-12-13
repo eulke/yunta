@@ -487,7 +487,6 @@ export function ChangedFilePlace({
 
   return (
     <div className="space-y-3">
-      <h2 className="font-mono text-title3 text-ink-primary">{path}</h2>
       <CodeDiffViewer
         key={path}
         path={path}

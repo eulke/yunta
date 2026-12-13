@@ -2,20 +2,11 @@
 //! `rust-embed` (`YUNTA_WEB_DIST` when set and complete, else `target/web-dist/`,
 //! else an empty fallback directory so dev builds compile without a web bundle).
 //!
-//! Supports both the WebAssembly layout (`boot.js`, `surco.css`, `pkg/*`)
-//! and the Vite SPA layout (`index.html` + non-empty `assets/` directory).
+//! Expects a complete Vite SPA bundle (`index.html` + non-empty `assets/` directory).
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-
-const WASM_REQUIRED_ASSETS: &[&str] = &[
-    "index.html",
-    "boot.js",
-    "surco.css",
-    "pkg/yunta_web.js",
-    "pkg/yunta_web_bg.wasm",
-];
 
 fn main() -> Result<(), std::io::Error> {
     let manifest_dir = env::var("CARGO_MANIFEST_DIR")
@@ -42,15 +33,9 @@ fn main() -> Result<(), std::io::Error> {
 
     println!("cargo:rerun-if-env-changed=YUNTA_WEB_DIST");
     println!("cargo:rerun-if-changed={}", dist_dir.display());
-    for rel in WASM_REQUIRED_ASSETS {
-        let path = dist_dir.join(rel);
-        if path.exists() {
-            println!("cargo:rerun-if-changed={}", path.display());
-        }
-    }
-    let pkg_dir = dist_dir.join("pkg");
-    if pkg_dir.is_dir() {
-        println!("cargo:rerun-if-changed={}", pkg_dir.display());
+    let index_html = dist_dir.join("index.html");
+    if index_html.exists() {
+        println!("cargo:rerun-if-changed={}", index_html.display());
     }
     let assets_dir = dist_dir.join("assets");
     let vite_has_assets = if assets_dir.is_dir() {
@@ -60,12 +45,9 @@ fn main() -> Result<(), std::io::Error> {
         false
     };
 
-    let has_wasm_bundle = WASM_REQUIRED_ASSETS
-        .iter()
-        .all(|rel| dist_dir.join(rel).is_file());
-    let has_vite_bundle = dist_dir.join("index.html").is_file() && vite_has_assets;
+    let has_vite_bundle = index_html.is_file() && vite_has_assets;
 
-    let embed_dir = if has_vite_bundle || has_wasm_bundle {
+    let embed_dir = if has_vite_bundle {
         canonical_literal(&dist_dir)
     } else {
         let out_dir = env::var("OUT_DIR")

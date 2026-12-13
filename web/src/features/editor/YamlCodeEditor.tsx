@@ -1,0 +1,203 @@
+import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import { yaml } from "@codemirror/lang-yaml";
+import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
+import { Compartment, EditorState, StateEffect, StateField } from "@codemirror/state";
+import { Decoration, type DecorationSet, EditorView, keymap, lineNumbers } from "@codemirror/view";
+import { tags as t } from "@lezer/highlight";
+import { useEffect, useRef } from "react";
+
+const setHighlightRange = StateEffect.define<{ fromLine: number; toLine: number } | null>();
+
+const highlightedLinesField = StateField.define<DecorationSet>({
+  create() {
+    return Decoration.none;
+  },
+  update(decos, tr) {
+    let next = decos.map(tr.changes);
+    for (const eff of tr.effects) {
+      if (eff.is(setHighlightRange)) {
+        if (!eff.value) {
+          next = Decoration.none;
+        } else {
+          const lineDeco = Decoration.line({ class: "cm-yunta-selected-node" });
+          const maxLine = tr.state.doc.lines;
+          const start = Math.max(1, Math.min(eff.value.fromLine, maxLine));
+          const end = Math.max(start, Math.min(eff.value.toLine, maxLine));
+          const items = [];
+          for (let ln = start; ln <= end; ln++) {
+            const lineInfo = tr.state.doc.line(ln);
+            items.push(lineDeco.range(lineInfo.from));
+          }
+          next = Decoration.set(items);
+        }
+      }
+    }
+    return next;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
+
+const surcoYamlHighlight = HighlightStyle.define([
+  { tag: [t.comment, t.lineComment, t.blockComment], color: "var(--s-syntax-comment)" },
+  { tag: [t.keyword, t.controlKeyword, t.operatorKeyword], color: "var(--s-syntax-keyword)" },
+  { tag: [t.propertyName, t.attributeName, t.tagName], color: "var(--s-syntax-attribute)" },
+  { tag: [t.string, t.special(t.string)], color: "var(--s-syntax-string)" },
+  { tag: [t.number, t.bool, t.null, t.atom], color: "var(--s-syntax-number)" },
+  { tag: [t.typeName, t.className], color: "var(--s-syntax-type)" },
+  { tag: [t.function(t.variableName)], color: "var(--s-syntax-function)" },
+]);
+
+const surcoEditorTheme = EditorView.theme({
+  "&": {
+    backgroundColor: "var(--s-surface-base)",
+    color: "var(--s-ink-body)",
+    fontFamily: "var(--s-font-mono)",
+    fontSize: "var(--s-text-code)",
+    height: "100%",
+  },
+  ".cm-scroller": {
+    overflow: "auto",
+    lineHeight: "1.55",
+  },
+  ".cm-content": {
+    caretColor: "var(--s-ink-primary)",
+    padding: "8px 0",
+  },
+  ".cm-gutters": {
+    backgroundColor: "var(--s-surface-subtle)",
+    color: "var(--s-ink-muted)",
+    borderRight: "1px solid var(--s-border-subtle)",
+    minWidth: "40px",
+  },
+  ".cm-activeLine": {
+    backgroundColor: "var(--s-ctrl-highlight)",
+  },
+  ".cm-activeLineGutter": {
+    backgroundColor: "var(--s-ctrl-highlight)",
+    color: "var(--s-ink-primary)",
+  },
+  ".cm-selectionBackground, &.cm-focused .cm-selectionBackground": {
+    backgroundColor: "var(--s-ctrl-selected)",
+  },
+  ".cm-yunta-selected-node": {
+    backgroundColor: "var(--s-ctrl-selected)",
+    borderLeft: "2px solid var(--s-ctrl-selected-border)",
+  },
+  "&.cm-focused": {
+    outline: "none",
+  },
+});
+
+export interface YamlCodeEditorProps {
+  value: string;
+  readOnly?: boolean;
+  selectedRange?: { fromLine: number; toLine: number } | null;
+  onChange: (nextValue: string) => void;
+  onCursorLineChange?: (lineNo: number) => void;
+}
+
+export function YamlCodeEditor({
+  value,
+  readOnly = false,
+  selectedRange = null,
+  onChange,
+  onCursorLineChange,
+}: YamlCodeEditorProps) {
+  const hostRef = useRef<HTMLElement>(null);
+  const viewRef = useRef<EditorView | null>(null);
+  const readOnlyCompRef = useRef(new Compartment());
+  const syncingExternalRef = useRef(false);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+  const onCursorRef = useRef(onCursorLineChange);
+  onCursorRef.current = onCursorLineChange;
+  const initialValueRef = useRef(value);
+  const initialReadOnlyRef = useRef(readOnly);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+
+    const state = EditorState.create({
+      doc: initialValueRef.current,
+      extensions: [
+        lineNumbers(),
+        history(),
+        keymap.of([...defaultKeymap, ...historyKeymap]),
+        yaml(),
+        syntaxHighlighting(surcoYamlHighlight),
+        surcoEditorTheme,
+        highlightedLinesField,
+        readOnlyCompRef.current.of(EditorState.readOnly.of(initialReadOnlyRef.current)),
+        EditorView.updateListener.of((update) => {
+          if (update.docChanged && !syncingExternalRef.current) {
+            onChangeRef.current(update.state.doc.toString());
+          }
+          if (update.selectionSet && !syncingExternalRef.current) {
+            const head = update.state.selection.main.head;
+            const lineNo = update.state.doc.lineAt(head).number;
+            onCursorRef.current?.(lineNo);
+          }
+        }),
+      ],
+    });
+
+    const view = new EditorView({ state, parent: host });
+    viewRef.current = view;
+
+    return () => {
+      view.destroy();
+      viewRef.current = null;
+    };
+  }, []);
+
+  // Dynamically reconfigure CodeMirror readOnly when role finishes loading.
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: readOnlyCompRef.current.reconfigure(EditorState.readOnly.of(readOnly)),
+    });
+  }, [readOnly]);
+
+  // Synchronize external structural YAML edits into CodeMirror without resetting editor state.
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    const current = view.state.doc.toString();
+    if (current !== value) {
+      syncingExternalRef.current = true;
+      try {
+        view.dispatch({
+          changes: { from: 0, to: current.length, insert: value },
+        });
+      } finally {
+        syncingExternalRef.current = false;
+      }
+    }
+  }, [value]);
+
+  // Highlight and scroll to the selected node's line range when selection comes from the canvas.
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: setHighlightRange.of(selectedRange),
+    });
+    if (selectedRange) {
+      const clamped = Math.max(1, Math.min(selectedRange.fromLine, view.state.doc.lines));
+      const linePos = view.state.doc.line(clamped).from;
+      view.dispatch({
+        effects: EditorView.scrollIntoView(linePos, { y: "center" }),
+      });
+    }
+  }, [selectedRange]);
+
+  return (
+    <section
+      ref={hostRef}
+      aria-label="Workflow YAML editor"
+      className="h-full min-h-[320px] w-full overflow-hidden bg-surface-base"
+    />
+  );
+}

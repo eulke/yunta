@@ -2226,48 +2226,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gloo-net"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca0d014b3eb3645bf8e44000afb0ed0faf33b42bec5f463fa9d233b7da45feac"
-dependencies = [
- "futures-channel",
- "futures-core",
- "futures-sink",
- "gloo-utils",
- "http",
- "js-sys",
- "pin-project",
- "thiserror 2.0.21",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
-]
-
-[[package]]
-name = "gloo-timers"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4460540da666acdb5722b2a62ac47d18f627fcfc0c728d04dc7226b3f6d40a7"
-dependencies = [
- "futures-channel",
- "futures-core",
- "js-sys",
- "wasm-bindgen",
-]
-
-[[package]]
-name = "gloo-utils"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b49e445aecd7ad851e4a3704f370f53ae7b267ace62d17be3ec4fac5024eec0e"
-dependencies = [
- "js-sys",
- "wasm-bindgen",
- "web-sys",
-]
-
-[[package]]
 name = "governor"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2445,12 +2403,6 @@ name = "httpdate"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
-
-[[package]]
-name = "humantime"
-version = "2.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15cdd26707701c53297e2fa6afb323d55fbc1d0810c3aec078ae3ef0424c3c15"
 
 [[package]]
 name = "hybrid-array"
@@ -5428,12 +5380,10 @@ name = "surco-web"
 version = "0.2.1"
 source = "git+https://github.com/eulke/surco?tag=v0.2.1#d070de55a94e3fbae07aca9cdc083e9d27eb7cae"
 dependencies = [
- "flate2",
  "js-sys",
  "surco-core",
  "surco-tokens 0.2.1",
  "wasm-bindgen",
- "wasm-bindgen-cli-support",
  "wasm-bindgen-futures",
  "web-sys",
 ]
@@ -6859,7 +6809,6 @@ dependencies = [
  "serde_json",
  "surco-core",
  "surco-tokens 1.0.0",
- "surco-web",
  "syn 2.0.119",
  "tempfile",
  "tokio",
@@ -7056,8 +7005,6 @@ dependencies = [
  "directories",
  "futures-util",
  "getrandom 0.4.4",
- "gloo-net",
- "gloo-timers",
  "hmac",
  "http",
  "jiff 1.1.1",
@@ -7074,8 +7021,6 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "url",
- "wasm-bindgen-futures",
- "web-sys",
  "webpki-roots 1.0.12",
  "yunta-domain",
  "yunta-protocol",
@@ -7103,7 +7048,6 @@ dependencies = [
  "ed25519-compact",
  "gix-validate",
  "globset",
- "humantime",
  "indexmap 2.15.0",
  "ipnet",
  "oci-spec",
@@ -7455,20 +7399,6 @@ dependencies = [
  "yunta-domain",
  "yunta-protocol",
  "yunta-render",
-]
-
-[[package]]
-name = "yunta-web"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "surco-core",
- "surco-web",
- "yunta-client",
- "yunta-domain",
- "yunta-protocol",
- "yunta-render",
- "yunta-ui",
 ]
 
 [[package]]

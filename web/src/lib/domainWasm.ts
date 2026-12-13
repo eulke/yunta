@@ -1,0 +1,182 @@
+import type {
+  NamingContext,
+  ResolvedWorkspaceNames,
+  WorkspaceNamingConfig,
+} from "../protocol/generated";
+
+export interface WasmDiagnostic {
+  rule: string;
+  node?: string;
+  start_line: number;
+  start_col: number;
+  message: string;
+  fix: string;
+}
+
+export interface WasmGateOption {
+  id: string;
+  label: string;
+  to?: string;
+  max?: number;
+}
+
+export interface WasmFailureRoute {
+  pattern: string;
+  action: "retry" | "to" | "ask" | string;
+  target?: string;
+  max?: number;
+}
+
+export interface WasmGraphNode {
+  id: string;
+  kind: "agent" | "tasks" | "command" | "gate" | "pull_request" | "call" | string;
+  standby: boolean;
+  invariant: boolean;
+  start_line: number;
+  end_line: number;
+  description?: string;
+  runner?: string;
+  detail?: string;
+  after: string[];
+  reads: string[];
+  writes: string[];
+  options: WasmGateOption[];
+  on_failure: WasmFailureRoute[];
+}
+
+export interface WasmGraphEdge {
+  id: string;
+  from: string;
+  to: string;
+  kind: "read" | "after" | "gate" | "failure" | string;
+  style: "arrow" | "open" | "thick" | "dotted" | string;
+  role: "forward" | "branch" | "loop_back" | "side_lane" | string;
+  label: string;
+}
+
+export interface WasmWorkflowGraph {
+  description: string;
+  nodes: WasmGraphNode[];
+  edges: WasmGraphEdge[];
+}
+
+export interface WasmWorkflowCheckResult {
+  ok: boolean;
+  diagnostics: WasmDiagnostic[];
+  graph?: WasmWorkflowGraph;
+}
+
+export interface WasmWorkflowEditResult {
+  ok: boolean;
+  source?: string;
+  error?: string;
+}
+
+export type WasmNamingFixture = Partial<NamingContext> & {
+  active_branches?: string[];
+  active_worktrees?: string[];
+};
+
+export interface WasmNamingPreviewResult {
+  ok: boolean;
+  resolved?: ResolvedWorkspaceNames;
+  error?: string;
+}
+
+/** Closed set of all 12 lossless structural workflow edits matching `yunta_domain::edit::WorkflowEdit`. */
+export type WorkflowEditOp =
+  | { op: "add_node"; id: string; kind: string; detail: string }
+  | { op: "remove_node"; id: string }
+  | { op: "rename_node"; from: string; to: string }
+  | { op: "set_key"; node: string | null; key: string; value: string }
+  | { op: "remove_key"; node: string | null; key: string }
+  | { op: "connect"; from: string; to: string }
+  | { op: "disconnect"; from: string; to: string }
+  | {
+      op: "add_option";
+      gate: string;
+      id: string;
+      label: string;
+      to: string | null;
+      max: number | null;
+    }
+  | { op: "remove_option"; gate: string; id: string }
+  | { op: "move_option"; gate: string; id: string; index: number }
+  | { op: "set_route"; node: string; option_or_failure: string; to: string }
+  | { op: "remove_route"; node: string; option_or_failure: string };
+
+export interface DomainWasmEngine {
+  parseAndCheckWorkflow(yaml: string): WasmWorkflowCheckResult;
+  applyWorkflowEdit(
+    yaml: string,
+    edit: WorkflowEditOp | readonly WorkflowEditOp[],
+  ): WasmWorkflowEditResult;
+  previewWorkspaceNaming(
+    config: WorkspaceNamingConfig,
+    fixture: WasmNamingFixture,
+  ): WasmNamingPreviewResult;
+}
+
+let engineOverride: DomainWasmEngine | null = null;
+let enginePromise: Promise<DomainWasmEngine> | null = null;
+
+/** Test-only hook to inject a deterministic engine (or real Node WASM module) in Vitest. */
+export function setDomainWasmEngineForTest(engine: DomainWasmEngine | null): void {
+  engineOverride = engine;
+  if (!engine) {
+    enginePromise = null;
+  }
+}
+
+export async function loadDomainWasm(): Promise<DomainWasmEngine> {
+  if (engineOverride) {
+    return engineOverride;
+  }
+  if (!enginePromise) {
+    enginePromise = (async () => {
+      const [wasmMod, wasmUrlMod] = await Promise.all([
+        import("../wasm/yunta_domain_wasm.js"),
+        import("../wasm/yunta_domain_wasm_bg.wasm?url"),
+      ]);
+      await wasmMod.default({ module_or_path: wasmUrlMod.default });
+      return {
+        parseAndCheckWorkflow(yaml: string): WasmWorkflowCheckResult {
+          return JSON.parse(wasmMod.parse_and_check_workflow(yaml)) as WasmWorkflowCheckResult;
+        },
+        applyWorkflowEdit(
+          yaml: string,
+          edit: WorkflowEditOp | readonly WorkflowEditOp[],
+        ): WasmWorkflowEditResult {
+          return JSON.parse(
+            wasmMod.apply_workflow_edit(yaml, JSON.stringify(edit)),
+          ) as WasmWorkflowEditResult;
+        },
+        previewWorkspaceNaming(
+          config: WorkspaceNamingConfig,
+          fixture: WasmNamingFixture,
+        ): WasmNamingPreviewResult {
+          return JSON.parse(
+            wasmMod.preview_workspace_naming(JSON.stringify(config), JSON.stringify(fixture)),
+          ) as WasmNamingPreviewResult;
+        },
+      };
+    })();
+  }
+  return enginePromise;
+}
+
+export function defaultDetailForNodeKind(kind: string): string {
+  switch (kind) {
+    case "agent":
+    case "tasks":
+      return "Implement the requested task.";
+    case "gate":
+      return "Review before continuing.";
+    case "pull_request":
+      return "Automated delivery pull request";
+    case "call":
+      return "fragua";
+    default:
+      return "test";
+  }
+}

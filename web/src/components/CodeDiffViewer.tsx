@@ -299,7 +299,7 @@ export function CodeDiffViewer({
       return null;
     }
     return (
-      <div className="border-y border-tone-warning-border bg-tone-warning-bg/70 px-3 py-2">
+      <div className="border-y border-border-default bg-surface-raised px-3 py-2.5 font-sans">
         <form
           className="flex flex-wrap items-center gap-2"
           onSubmit={(e) => {
@@ -311,7 +311,7 @@ export function CodeDiffViewer({
             onSubmitNote(part, selectedRange, trimmed);
           }}
         >
-          <TonePill tone="warning">{formatPassage(selectedRange)}</TonePill>
+          <TonePill tone="neutral">{formatPassage(selectedRange)}</TonePill>
           <input
             ref={composerInputRef}
             type="text"
@@ -323,21 +323,23 @@ export function CodeDiffViewer({
                 onSelectRange(null);
               }
             }}
-            placeholder="Add note on selected lines… (Shift+click another line to stretch range)"
+            placeholder="Add a note…"
             aria-label={`Add note on ${formatPassage(selectedRange)}`}
-            className="min-w-[200px] flex-1 rounded-sm border border-border-default bg-surface-base px-2.5 py-1 text-body text-ink-primary placeholder:text-ink-muted focus:border-border-focus focus:outline-none"
+            className="min-w-[160px] flex-1 rounded-sm border border-border-default bg-surface-base px-2.5 py-1 text-body text-ink-primary placeholder:text-ink-muted focus:border-border-focus focus:outline-none"
           />
-          <Button
-            type="submit"
-            variant="primary"
-            size="sm"
-            disabled={savingNote || !draftText.trim()}
-          >
-            {savingNote ? "Saving…" : "Keep note"}
-          </Button>
-          <Button variant="ghost" size="sm" onClick={() => onSelectRange(null)}>
-            Cancel
-          </Button>
+          <div className="flex flex-nowrap shrink-0 items-center gap-1.5">
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              disabled={savingNote || !draftText.trim()}
+            >
+              {savingNote ? "Saving…" : "Keep note"}
+            </Button>
+            <Button variant="ghost" size="sm" onClick={() => onSelectRange(null)}>
+              Cancel
+            </Button>
+          </div>
         </form>
       </div>
     );
@@ -348,7 +350,7 @@ export function CodeDiffViewer({
       return null;
     }
     return (
-      <div className="divide-y divide-border-subtle border-y border-tone-warning-border bg-tone-warning-bg/45">
+      <div className="divide-y divide-border-subtle border-y border-border-default bg-surface-subtle font-sans">
         {attached.map((note) => (
           <div
             key={`${note.index}-${note.author}`}
@@ -557,7 +559,7 @@ export function CodeDiffViewer({
               return (
                 <div key={`u-${row.lineNo}`}>
                   <div
-                    className={`flex items-start leading-[1.55] ${rowStyleClasses(row.kind, marked)}`}
+                    className={`group flex items-start leading-[1.55] ${rowStyleClasses(row.kind, marked)}`}
                   >
                     <button
                       type="button"
@@ -565,8 +567,16 @@ export function CodeDiffViewer({
                       disabled={!canComment || row.kind === "hunk"}
                       onClick={(e) => handleLineClick(row.lineNo, e.shiftKey, e.currentTarget)}
                       aria-label={`Line ${row.lineNo}`}
-                      className="w-12 shrink-0 select-none px-2 text-right text-caption text-ink-muted hover:text-ink-primary disabled:cursor-default cursor-pointer"
+                      className="relative w-12 shrink-0 select-none px-2 text-right text-caption text-ink-muted hover:text-ink-primary disabled:cursor-default cursor-pointer"
                     >
+                      {canComment && row.kind !== "hunk" ? (
+                        <span
+                          aria-hidden="true"
+                          className="absolute left-1 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 text-tone-accent-fg font-bold"
+                        >
+                          +
+                        </span>
+                      ) : null}
                       {row.kind === "hunk" ? "…" : row.lineNo}
                     </button>
                     {prefix ? (

@@ -1502,7 +1502,7 @@ mod tests {
             beside: true,
         };
 
-        // 1. Verify chrome & main ActionBar emit REAL Element::Pick (zero Element::Button!) so surco-web dispatches Input::Pick.
+        // 1. Verify chrome & main ActionBar emit REAL Element::Pick (zero Element::Button!) so pointer adapters dispatch Input::Pick.
         let initial_screen = app.view(&web_view);
         let initial_boxes = initial_screen.boxes(&surco_core::Boxes::default());
         let mut chrome_buttons = Vec::new();

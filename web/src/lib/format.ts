@@ -1,5 +1,27 @@
 import type { Part, Passage, RunStatus, RunView, StopReason } from "../protocol/generated";
 
+const CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/** Decodes the UTC epoch millisecond timestamp prefix from a Crockford Base32 ULID. */
+export function decodeUlidTimestampMs(id: string): number | null {
+  if (id.length < 10) return null;
+  let ts = 0;
+  for (let i = 0; i < 10; i++) {
+    const ch = id.charAt(i).toUpperCase();
+    const digit = CROCKFORD_ALPHABET.indexOf(ch);
+    if (digit < 0) return null;
+    ts = ts * 32 + digit;
+  }
+  return Number.isFinite(ts) && ts > 0 ? ts : null;
+}
+
+/** Converts a machine option id (`changes_requested`) to a readable sentence-case label. */
+export function formatOptionLabel(optionId: string): string {
+  const spaced = optionId.replaceAll(/[_-]+/g, " ").trim();
+  if (!spaced) return optionId;
+  return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+}
+
 export function shortRunId(runId: string): string {
   const trimmed = runId.trim();
   if (trimmed.length <= 6) {

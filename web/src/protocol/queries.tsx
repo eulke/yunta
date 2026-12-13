@@ -10,13 +10,22 @@ import {
 } from "react";
 import { isUnauthenticatedError, type YuntaRpcError, yuntaClient } from "./client";
 import type {
+  AdoptionPromoteParams,
+  ConfigCheckParams,
+  ConfigSaveParams,
   DecisionGetParams,
   DecisionNoteParams,
   DecisionResolveParams,
+  KnowledgeGetParams,
+  KnowledgeSearchParams,
+  KnowledgeSyncParams,
+  LearningDismissParams,
+  LearningTriggerParams,
   MergeQueueEnqueueParams,
   MergeQueueEvictParams,
   MergeQueueItemIdParams,
   PackParams,
+  PolicySaveParams,
   RunActionParams,
   RunDeleteParams,
   RunGrantParams,
@@ -27,6 +36,10 @@ import type {
   SessionMessageParams,
   SubscriptionEvent,
   VoiceMessage,
+  WorkflowCheckParams,
+  WorkflowPlace,
+  WorkflowSaveParams,
+  WorkspacePreviewParams,
 } from "./generated";
 import { type WsConnectionState, YuntaWsStream } from "./ws";
 
@@ -39,8 +52,11 @@ export const queryKeys = {
   runVerify: (runId: string) => ["runVerify", runId] as const,
   decision: (runId: string, decisionId: string) => ["decision", runId, decisionId] as const,
   workflows: ["workflows"] as const,
+  workflowSource: (name: string, place?: WorkflowPlace | null) =>
+    ["workflowSource", name, place ?? null] as const,
   workflowGraph: (workflow: string | null, runId: string | null) =>
     ["workflowGraph", { workflow, runId }] as const,
+  projects: ["projects"] as const,
   mergeQueue: (projectId?: string) => ["mergeQueue", projectId ?? null] as const,
   mergeQueueVerify: (itemId: string) => ["mergeQueueVerify", itemId] as const,
   initiatives: ["initiatives"] as const,
@@ -51,8 +67,15 @@ export const queryKeys = {
   daemonStatus: ["daemonStatus"] as const,
   policyStatus: ["policyStatus"] as const,
   config: (scope?: string) => ["config", scope ?? "effective"] as const,
-  metricsSummary: (project?: string) => ["metricsSummary", project ?? null] as const,
+  adoptionStatus: (packRef?: string) => ["adoptionStatus", packRef ?? null] as const,
+  metricsSummary: ["metricsSummary"] as const,
+  metricsFlaky: ["metricsFlaky"] as const,
   knowledgeSources: ["knowledgeSources"] as const,
+  knowledgeSearch: (query: string, sourceId?: string) =>
+    ["knowledgeSearch", { query, sourceId: sourceId ?? null }] as const,
+  knowledgeDoc: (sourceId: string, path: string) => ["knowledgeDoc", sourceId, path] as const,
+  learningProposals: ["learningProposals"] as const,
+  learningSignals: ["learningSignals"] as const,
 };
 
 const MAX_VOICE_MESSAGES_PER_RUN = 1_000;
@@ -502,10 +525,46 @@ export function useConfig(scope?: "project" | "person") {
   });
 }
 
-export function useMetricsSummary(project?: string) {
+export function useMetricsSummary() {
   return useQuery({
-    queryKey: queryKeys.metricsSummary(project),
-    queryFn: () => yuntaClient.call("metrics.summary", project ? { project } : {}),
+    queryKey: queryKeys.metricsSummary,
+    queryFn: () => yuntaClient.call("metrics.summary", {}),
+    staleTime: 30_000,
+    retry: false,
+  });
+}
+
+export function useMetricsFlaky(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.metricsFlaky,
+    queryFn: () => yuntaClient.call("metrics.flaky", {}),
+    enabled,
+    staleTime: 30_000,
+    retry: false,
+  });
+}
+
+export function useProjects() {
+  return useQuery({
+    queryKey: queryKeys.projects,
+    queryFn: () => yuntaClient.call("project.list", {}),
+    staleTime: 30_000,
+  });
+}
+
+export function useWorkflowSource(name: string, place?: WorkflowPlace | null) {
+  return useQuery({
+    queryKey: queryKeys.workflowSource(name, place),
+    queryFn: () => yuntaClient.call("workflow.get", place ? { name, place } : { name }),
+    enabled: name.length > 0,
+    staleTime: 10_000,
+  });
+}
+
+export function useAdoptionStatus(packRef?: string) {
+  return useQuery({
+    queryKey: queryKeys.adoptionStatus(packRef),
+    queryFn: () => yuntaClient.call("adoption.status", packRef ? { pack_ref: packRef } : {}),
     staleTime: 30_000,
     retry: false,
   });
@@ -517,6 +576,129 @@ export function useKnowledgeSources() {
     queryFn: () => yuntaClient.call("knowledge.sources", {}),
     staleTime: 30_000,
   });
+}
+
+export function useKnowledgeSearch(query: string, sourceId?: string) {
+  const trimmed = query.trim();
+  return useQuery({
+    queryKey: queryKeys.knowledgeSearch(trimmed, sourceId),
+    queryFn: () => {
+      const params: KnowledgeSearchParams = {
+        query: trimmed,
+        limit: 25,
+        ...(sourceId ? { source_id: sourceId } : {}),
+      };
+      return yuntaClient.call("knowledge.search", params);
+    },
+    enabled: trimmed.length > 0,
+    staleTime: 10_000,
+  });
+}
+
+export function useKnowledgeDoc(params: KnowledgeGetParams | null) {
+  return useQuery({
+    queryKey: queryKeys.knowledgeDoc(params?.source_id ?? "", params?.path ?? ""),
+    queryFn: () => yuntaClient.call("knowledge.get", params ?? { source_id: "", path: "" }),
+    enabled: Boolean(params && params.source_id.length > 0 && params.path.length > 0),
+    staleTime: 30_000,
+  });
+}
+
+export function useLearningProposals(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.learningProposals,
+    queryFn: () => yuntaClient.call("learning.proposals", {}),
+    enabled,
+    staleTime: 15_000,
+    retry: false,
+  });
+}
+
+export function useLearningSignals(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.learningSignals,
+    queryFn: () => yuntaClient.call("learning.signals", { limit: 50 }),
+    enabled,
+    staleTime: 15_000,
+    retry: false,
+  });
+}
+
+export function useKnowledgeMutations() {
+  const qc = useQueryClient();
+  return {
+    sync: useMutation({
+      mutationFn: (params: KnowledgeSyncParams) => yuntaClient.call("knowledge.sync", params),
+      onSuccess: () => {
+        void qc.invalidateQueries({ queryKey: queryKeys.knowledgeSources });
+        void qc.invalidateQueries({ queryKey: ["knowledgeSearch"] });
+      },
+    }),
+    triggerLearning: useMutation({
+      mutationFn: (params: LearningTriggerParams) => yuntaClient.call("learning.trigger", params),
+      onSuccess: () => {
+        void qc.invalidateQueries({ queryKey: queryKeys.learningProposals });
+        void qc.invalidateQueries({ queryKey: queryKeys.learningSignals });
+      },
+    }),
+    dismissProposal: useMutation({
+      mutationFn: (params: LearningDismissParams) => yuntaClient.call("learning.dismiss", params),
+      onSuccess: () => {
+        void qc.invalidateQueries({ queryKey: queryKeys.learningProposals });
+      },
+    }),
+  };
+}
+
+export function useSettingsMutations() {
+  const qc = useQueryClient();
+  return {
+    checkConfig: useMutation({
+      mutationFn: (params: ConfigCheckParams) => yuntaClient.call("config.check", params),
+    }),
+    saveConfig: useMutation({
+      mutationFn: (params: ConfigSaveParams) => yuntaClient.call("config.save", params),
+      onSuccess: (_, vars) => {
+        void qc.invalidateQueries({ queryKey: queryKeys.config(vars.scope) });
+        void qc.invalidateQueries({ queryKey: queryKeys.config(undefined) });
+        void qc.invalidateQueries({ queryKey: queryKeys.metricsSummary });
+      },
+    }),
+    savePolicy: useMutation({
+      mutationFn: (params: PolicySaveParams) => yuntaClient.call("policy.save", params),
+      onSuccess: (view) => {
+        qc.setQueryData(queryKeys.policyStatus, view);
+        void qc.invalidateQueries({ queryKey: queryKeys.metricsSummary });
+      },
+    }),
+    promoteAdoption: useMutation({
+      mutationFn: (params: AdoptionPromoteParams) => yuntaClient.call("adoption.promote", params),
+      onSuccess: () => {
+        void qc.invalidateQueries({ queryKey: ["adoptionStatus"] });
+      },
+    }),
+    previewWorkspace: useMutation({
+      mutationFn: (params: WorkspacePreviewParams) => yuntaClient.call("workspace.preview", params),
+    }),
+  };
+}
+
+export function useWorkflowMutations() {
+  const qc = useQueryClient();
+  return {
+    checkWorkflow: useMutation({
+      mutationFn: (params: WorkflowCheckParams) => yuntaClient.call("workflow.check", params),
+    }),
+    saveWorkflow: useMutation({
+      mutationFn: (params: WorkflowSaveParams) => yuntaClient.call("workflow.save", params),
+      onSuccess: (_, vars) => {
+        void qc.invalidateQueries({ queryKey: queryKeys.workflows });
+        void qc.invalidateQueries({ queryKey: queryKeys.workflowSource(vars.name, vars.place) });
+        void qc.invalidateQueries({ queryKey: queryKeys.workflowSource(vars.name, null) });
+        void qc.invalidateQueries({ queryKey: ["workflowGraph"] });
+      },
+    }),
+  };
 }
 
 export function useRunMutations() {

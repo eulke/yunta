@@ -19,7 +19,7 @@ pub enum WorkflowEdit {
     AddNode {
         id: String,
         kind: String,
-        /// Prompt text for `agent`/`tasks`, command name for `command`, title for `pull_request`, or message for `gate`.
+        /// Prompt text for `agent`/`tasks`, command name for `command`, title for `pull_request`, workflow name for `call`, or message for `gate`.
         detail: String,
     },
     /// Removes an existing node block under `nodes:`.
@@ -388,6 +388,7 @@ fn build_new_node_mapping(kind: &str, detail: &str, flow: bool) -> Mapping {
             map.set("options", opts);
         }
         "pull_request" => map.set("title", detail),
+        "call" => map.set("workflow", detail),
         "tasks" => {
             map.set("plan", "self");
             map.set("prompt", detail);

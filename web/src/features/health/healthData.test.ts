@@ -1,0 +1,204 @@
+import { describe, expect, it } from "vitest";
+import type { RunView } from "../../protocol/generated";
+import { buildHealthData, decodeUlidTimestampMs } from "./healthData";
+
+const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+function ulidFromMs(ms: number, suffix: string): string {
+  let rem = ms;
+  const chars = new Array<string>(10);
+  for (let i = 9; i >= 0; i--) {
+    chars[i] = CROCKFORD[rem % 32] ?? "0";
+    rem = Math.floor(rem / 32);
+  }
+  return `${chars.join("")}${suffix.padEnd(16, "0").slice(0, 16)}`;
+}
+
+function makeRun(partial: Partial<RunView> & { id: string; status: RunView["status"] }): RunView {
+  return {
+    base_sha: "abc123",
+    head_commit: "def456",
+    workflow: "fragua",
+    revision: 1,
+    route: { nodes: [] },
+    decisions: [],
+    delivery: [],
+    findings: [],
+    sessions: [],
+    tasks: [],
+    trees: [],
+    usage: {
+      cache_hit_rate: 0.4,
+      cap: 1_000_000,
+      tokens: {
+        uncached_input: 1000,
+        output: 500,
+        cache_read: 200,
+        cache_write: 0,
+        weighted_tokens: 1700,
+      },
+      weighted_tokens: 1700,
+    },
+    ...partial,
+  };
+}
+
+describe("buildHealthData arithmetic invariants", () => {
+  const nowMs = 1_750_000_000_000;
+  const recentMs = nowMs - 2 * 24 * 60 * 60 * 1000;
+  const olderMs = nowMs - 20 * 24 * 60 * 60 * 1000;
+
+  const runs: RunView[] = [
+    makeRun({
+      id: ulidFromMs(recentMs, "AAAAAAAAAAAAAAA1"),
+      status: "finished",
+      outcome: "delivered",
+      workflow: "fragua",
+    }),
+    makeRun({
+      id: ulidFromMs(recentMs, "AAAAAAAAAAAAAAA2"),
+      status: "waiting",
+      workflow: "fragua",
+    }),
+    makeRun({
+      id: ulidFromMs(recentMs, "AAAAAAAAAAAAAAA3"),
+      status: "closed",
+      outcome: "delivered",
+      workflow: "bugfix",
+    }),
+    makeRun({
+      id: ulidFromMs(recentMs, "AAAAAAAAAAAAAAA4"),
+      status: "stopped",
+      workflow: "bugfix",
+    }),
+    makeRun({
+      id: ulidFromMs(olderMs, "AAAAAAAAAAAAAAA5"),
+      status: "finished",
+      outcome: "no_changes",
+      workflow: "release",
+    }),
+  ];
+
+  it("decodes ULID millisecond timestamps accurately", () => {
+    expect(decodeUlidTimestampMs(ulidFromMs(recentMs, "ZZZZZZZZZZZZZZZZ"))).toBe(recentMs);
+  });
+
+  it("maintains exact sum(repo.delivered) == summary.delivered and delivered <= total across 7d, 30d, 90d", () => {
+    for (const range of ["7d", "30d", "90d"] as const) {
+      const data = buildHealthData({
+        summary: undefined,
+        runs,
+        flakyTests: [],
+        range,
+        repo: null,
+        nowMs,
+      });
+
+      const sumDelivered = data.byRepo.reduce((acc, r) => acc + r.delivered, 0);
+      const sumRuns = data.byRepo.reduce((acc, r) => acc + r.runs, 0);
+      expect(sumDelivered).toBe(data.outcomes.delivered);
+      expect(sumRuns).toBe(data.outcomes.total);
+      expect(data.outcomes.delivered).toBeLessThanOrEqual(data.outcomes.total);
+      expect(
+        data.outcomes.delivered +
+          data.outcomes.waiting +
+          data.outcomes.running +
+          data.outcomes.stopped +
+          data.outcomes.failed,
+      ).toBe(data.outcomes.total);
+    }
+  });
+
+  it("filters accurately by 7d window and workflow/repository bucket", () => {
+    const sevenDay = buildHealthData({
+      summary: undefined,
+      runs,
+      flakyTests: [],
+      range: "7d",
+      repo: null,
+      nowMs,
+    });
+    expect(sevenDay.outcomes.total).toBe(4);
+    expect(sevenDay.outcomes.delivered).toBe(2);
+
+    const bugfixOnly = buildHealthData({
+      summary: undefined,
+      runs,
+      flakyTests: [],
+      range: "30d",
+      repo: "bugfix",
+      nowMs,
+    });
+    expect(bugfixOnly.outcomes.total).toBe(2);
+    expect(bugfixOnly.outcomes.delivered).toBe(1);
+    expect(bugfixOnly.outcomes.stopped).toBe(1);
+  });
+
+  it("clamps summary.delivered <= summary.total even when daemon returns fallback summary only", () => {
+    const data = buildHealthData({
+      summary: {
+        flow: {
+          total_runs: 5,
+          delivered_runs: 3,
+          finished_runs: 4,
+          running_runs: 1,
+          waiting_runs: 0,
+          median_duration_ms: 45_000,
+        },
+      },
+      runs: [],
+      flakyTests: [],
+      range: "30d",
+      repo: null,
+      nowMs,
+    });
+    expect(data.outcomes.total).toBe(5);
+    expect(data.outcomes.delivered).toBe(3);
+    expect(data.byRepo.reduce((acc, r) => acc + r.delivered, 0)).toBe(3);
+  });
+
+  it("reports zero runs (never all-time summary) when all runs fall outside the selected range and excludes stopped from finished", () => {
+    const dayMs = 24 * 60 * 60 * 1000;
+    const oldRun = makeRun({
+      id: ulidFromMs(nowMs - 40 * dayMs, "OLD000"),
+      status: "finished",
+      outcome: "delivered",
+    });
+    const stoppedRun = makeRun({
+      id: ulidFromMs(nowMs - 1 * dayMs, "STP000"),
+      status: "stopped",
+    });
+
+    const sevenDayOldOnly = buildHealthData({
+      summary: {
+        flow: {
+          total_runs: 9,
+          delivered_runs: 7,
+          finished_runs: 8,
+          running_runs: 1,
+          waiting_runs: 0,
+          median_duration_ms: 12_000,
+        },
+      },
+      runs: [oldRun],
+      flakyTests: [],
+      range: "7d",
+      repo: null,
+      nowMs,
+    });
+    expect(sevenDayOldOnly.outcomes.total).toBe(0);
+    expect(sevenDayOldOnly.outcomes.delivered).toBe(0);
+    expect(sevenDayOldOnly.outcomes.finished).toBe(0);
+
+    const withStopped = buildHealthData({
+      summary: undefined,
+      runs: [stoppedRun],
+      flakyTests: [],
+      range: "7d",
+      repo: null,
+      nowMs,
+    });
+    expect(withStopped.outcomes.stopped).toBe(1);
+    expect(withStopped.outcomes.finished).toBe(0);
+  });
+});

@@ -64,7 +64,7 @@ export function TonePill({
 }) {
   return (
     <span
-      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-caption font-medium leading-none whitespace-nowrap ${TONE_STYLES[tone]} ${className}`}
+      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-caption font-medium leading-[1.2] whitespace-nowrap ${TONE_STYLES[tone]} ${className}`}
     >
       {children}
     </span>

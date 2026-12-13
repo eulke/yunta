@@ -10,10 +10,9 @@
 //! 3. `yunta-domain` never depends on async or I/O crates (`tokio`, `rusqlite`, `rustix`,
 //!    `reqwest`, `axum`, `sqlx`).
 //! 4. `yunta-client` depends only on `yunta-protocol` unconditionally; every transport
-//!    dependency must be optional and owned by a transport feature (`socket`, `https`,
-//!    `browser`).
+//!    dependency must be optional and owned by a transport feature (`socket`, `https`).
 //! 5. Process-spawning ownership is enforced by the `command_new_outside_owner` smell.
-//! 6. Browser-capable crates (`domain`, `domain-wasm`, `protocol`, `render`, `client`, `ui`, `web`)
+//! 6. Browser-capable crates (`domain`, `domain-wasm`, `protocol`, `render`, `client`, `ui`)
 //!    forbid native-only dependencies (`rusqlite`, `rustix`, `nix`, `libproc`).
 //! 7. `yunta` (the CLI binary) pulls `yunta-server` only under `cfg(unix)`; its Windows
 //!    dependency graph never includes `exec`, `engine`, `store`, `sandbox`, `providers`,
@@ -22,8 +21,8 @@
 //!    crates: `gpui`, `gpui_platform`, `portable-pty`, `vt100`, `tray-icon`, and
 //!    `tree-sitter*` are permitted only in `yunta-desktop`; browser bindings
 //!    (`wasm-bindgen`, `wasm-bindgen-futures`, `web-sys`, `js-sys`) are permitted
-//!    only in `yunta-client`, `yunta-domain-wasm`, and `yunta-web`; `unicode-width`,
-//!    `ratatui`, and `crossterm` remain forbidden outside their owning surface.
+//!    only in `yunta-domain-wasm`; `unicode-width`, `ratatui`, and `crossterm`
+//!    remain forbidden outside their owning surface.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -52,7 +51,6 @@ const PRESENTATION_CRATES: &[&str] = &[
     "yunta-render",
     "yunta-ui",
     "yunta-tui",
-    "yunta-web",
     "yunta-desktop",
     "yunta-mcp",
     "yunta-bridge-github",
@@ -82,7 +80,6 @@ const WASM_CRATES: &[&str] = &[
     "yunta-render",
     "yunta-client",
     "yunta-ui",
-    "yunta-web",
 ];
 
 const NATIVE_ONLY_DEPS: &[&str] = &["rusqlite", "rustix", "nix", "libproc", "sysinfo"];
@@ -240,7 +237,7 @@ pub(crate) fn check_metadata(meta: &Metadata) -> Vec<String> {
                 }
                 if !dep.optional || !feature_owned.contains(&dep.name) {
                     violations.push(format!(
-                        "[rule 4] `yunta-client` depends on `{}` without a transport feature (`socket`, `https`, `browser`): keep the client core transport-free",
+                        "[rule 4] `yunta-client` depends on `{}` without a transport feature (`socket`, `https`): keep the client core transport-free",
                         dep.name
                     ));
                 }
@@ -296,12 +293,10 @@ pub(crate) fn check_metadata(meta: &Metadata) -> Vec<String> {
                     ));
                 }
                 if BROWSER_BINDING_DEPS.contains(&dep.name.as_str())
-                    && pkg_name != "yunta-client"
-                    && pkg_name != "yunta-web"
                     && pkg_name != "yunta-domain-wasm"
                 {
                     violations.push(format!(
-                        "[rule 8] `{pkg_name}` depends on `{}`: browser bindings are permitted only in `yunta-client`, `yunta-web`, and `yunta-domain-wasm`",
+                        "[rule 8] `{pkg_name}` depends on `{}`: browser bindings are permitted only in `yunta-domain-wasm`",
                         dep.name
                     ));
                 }
@@ -353,7 +348,7 @@ pub(crate) fn check_windows_cli_graph(meta: &Metadata) -> Vec<String> {
 
 fn client_feature_owned_deps(features: &BTreeMap<String, Vec<String>>) -> BTreeSet<String> {
     let mut owned = BTreeSet::new();
-    for transport in ["socket", "https", "browser"] {
+    for transport in ["socket", "https"] {
         if let Some(entries) = features.get(transport) {
             for entry in entries {
                 let raw = entry.strip_prefix("dep:").unwrap_or(entry);
@@ -552,7 +547,6 @@ mod tests {
                     vec![dep("portable-pty"), dep("vt100"), dep("tray-icon")],
                 ),
                 pkg("yunta-domain-wasm", vec![dep("wasm-bindgen")]),
-                pkg("yunta-web", vec![dep("wasm-bindgen")]),
                 pkg(
                     "yunta-desktop",
                     vec![

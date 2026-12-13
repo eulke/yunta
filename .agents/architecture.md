@@ -19,11 +19,10 @@ Yunta separates pure workflow semantics, OS confinement, provider drivers, daemo
 | `yunta-engine` | Run engine, gate notes, CAS `WorkflowStore`, `PackManager`, `KnowledgeRegistry`, `RagBroker`, metrics, learning, receipts | `domain`, `contract`, `store`, `sandbox`, `providers`, `workspace`, `exec`, `forge`, `protocol` |
 | `yunta-server` | Unix daemon, remote HTTP `/rpc`+`/ws`+`/blobs`+`/healthz`+`/metrics`+gateway, leader/`LISTEN`, RBAC, policy, audit, schedules, outbox | `domain`, `store`, `sandbox`, `providers`, `workspace`, `forge`, `protocol`, `engine` |
 | `yunta-worker` | Continuous Unix worker fenced by `lease_epoch` with presigned checkpoints, zero DB/forge/engine links | `domain`, `sandbox`, `workspace`, `exec`, `protocol`, `client` |
-| `yunta-client` | Transport-free `ClientCore` (`wasm32`), browser (`browser`), Unix (`socket`), HTTP/WSS and bridge helpers (`https`) | `domain`, `protocol` |
+| `yunta-client` | Transport-free `ClientCore` (`wasm32`), Unix (`socket`), HTTP/WSS and bridge helpers (`https`) | `domain`, `protocol` |
 | `yunta-render` | Single prose glossary, Yunta Surco pieces, proof-file folding, `Stories`, and `Doc` builders (`wasm32`-ready) | `domain`, `protocol` |
-| `yunta-ui` | Host-independent Surco `App` (`YuntaApp`, Plan Desk, Web/Desktop workspace, workflow editor, `Stories`, `wasm32`) | `domain`, `protocol`, `client`, `render` |
+| `yunta-ui` | Host-independent Surco `App` (`YuntaApp`, Plan Desk, workflow editor, `Stories`, `wasm32`) | `domain`, `protocol`, `client`, `render` |
 | `yunta-tui` | Thin terminal host (`surco_tui::run` + `DaemonPerformer`) | `protocol`, `client`, `ui` |
-| `yunta-web` | WASM browser host over `surco-web` (`wasm32`) | `domain`, `protocol`, `client`, `render`, `ui` |
 | `yunta-desktop` | Native GPUI desktop workstation: multi-window, PTY, Unix/WSS push (sub-workspace) | `domain`, `protocol`, `client` |
 | `yunta-mcp` | Control MCP stdio server exposing non-internal methods as `<group>_<action>` with JSON and Markdown | `domain`, `protocol`, `render` |
 | `yunta-bridge-github` | GitHub webhook/PR bridge (`X-Hub-Signature-256`, `yunta-forge`, `events.since`, `/yunta`) | `domain`, `forge`, `protocol`, `client`, `render` |
@@ -31,12 +30,13 @@ Yunta separates pure workflow semantics, OS confinement, provider drivers, daemo
 | `yunta-bridge-slack` | Slack Events, Slash Commands, Block Kit, `events.since` bridge (`X-Slack-Signature`, `/yunta`) | `domain`, `protocol`, `client`, `render` |
 | `yunta-testkit` | Compiled doubles (`fake-claude`, `fake-codex`, `fake-acp`), `ProtocolTestProvider`, `DriverContract` | `domain`, `sandbox`, `providers` |
 | `yunta` | CLI binary, TUI/MCP launch, daemon start/restore, Unix bridges, session/sandbox helpers | `domain`, `protocol`, `client`, `render`, `ui`, `tui`, `mcp` |
-| `xtask` | `deps`, `smells`, `docs`, `schema`, `sdk`, `tokens`, `packs`, `quick`, `phase`, `canary`, `ci.yml` | `domain`, `protocol`, `engine`, `sandbox`, `providers`, `testkit` |
+| `xtask` | `deps`, `smells`, `docs`, `schema`, `sdk`, `tokens`, `web`, `packs`, `quick`, `phase`, `canary`, `ci.yml` | `domain`, `protocol`, `engine`, `sandbox`, `providers`, `testkit` |
 
 ## Architectural boundaries
 
 - `yunta-domain` holds workflow parsing, checking, expressions, events, `fold`, and `next` with zero async/I/O deps (`wasm32`).
-- Presentation crates (`render`, `ui`, `tui`, `web`, `desktop`, `mcp`, bridges) talk only via `yunta-client`/`yunta-protocol`.
+- Presentation crates (`render`, `ui`, `tui`, `desktop`, `mcp`, bridges) talk only via `yunta-client`/`yunta-protocol`.
+- Browser UI lives in `web/` (TypeScript + React + Vite), embeds into `yunta` via `target/web-dist/`, and loads `yunta-domain-wasm` lazily for workflow studio checks and edits.
 - Surco tokens unify visual identity; `yunta-desktop` uses GPUI directly while Surco hosts stay out of core crates.
 - Heavy UI hosts stay out of `[workspace].default-members` so routine builds stay fast.
 

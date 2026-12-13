@@ -3,7 +3,12 @@ import { ArrowRight, MessageSquare, Play } from "lucide-react";
 import { useState } from "react";
 import { EmptyState, ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
 import { Button, TonePill } from "../../components/ui";
-import { formatRelativeExpiry, shortRunId } from "../../lib/format";
+import {
+  decodeUlidTimestampMs,
+  formatRelativeAge,
+  formatRelativeExpiry,
+  shortRunId,
+} from "../../lib/format";
 import { hasMinimumRole } from "../../protocol/client";
 import type { DecisionSummaryView, RunView } from "../../protocol/generated";
 import { useInitialize, useRuns } from "../../protocol/queries";
@@ -63,7 +68,10 @@ export function TodayPage() {
           </p>
         </div>
         {canStart ? (
-          <Button variant="primary" onClick={() => setStartOpen(true)}>
+          <Button
+            variant={waitingCards.length === 0 ? "primary" : "secondary"}
+            onClick={() => setStartOpen(true)}
+          >
             <Play className="h-3.5 w-3.5" />
             Start run
           </Button>
@@ -76,71 +84,110 @@ export function TodayPage() {
         </div>
       ) : null}
 
-      <section aria-label="Waiting decisions" className="mt-6 space-y-3">
+      <section aria-label="Waiting decisions" className="mt-6">
         {runsQuery.isLoading ? (
           <LoadingSkeleton rows={2} label="Loading waiting decisions" />
         ) : visibleWaiting.length > 0 ? (
           <>
-            {visibleWaiting.map(({ run, decision }) => {
-              const openFindings = run.findings.filter((f) => !f.settled);
-              const majorFindings = openFindings.filter(
-                (f) => f.severity === "major" || f.severity === "blocking",
-              );
-              return (
-                <article
-                  key={`${run.id}:${decision.id}`}
-                  className="rounded-md border border-tone-warning-border bg-surface-base p-4 shadow-sm transition-colors hover:border-border-strong"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <TonePill tone="warning">{decision.kind.replaceAll("_", " ")}</TonePill>
-                      <span className="font-mono text-code text-ink-primary">
-                        {shortRunId(run.id)}
-                      </span>
-                      <span className="text-caption text-ink-muted">·</span>
-                      <span className="text-label text-ink-body">{run.workflow}</span>
-                      <span className="text-caption text-ink-muted">·</span>
-                      <span className="font-mono text-caption text-ink-muted">{decision.node}</span>
+            <div className="divide-y divide-border-subtle border-y border-border-subtle">
+              {visibleWaiting.map(({ run, decision }, idx) => {
+                const openFindings = run.findings.filter((f) => !f.settled);
+                const majorFindings = openFindings.filter(
+                  (f) => f.severity === "major" || f.severity === "blocking",
+                );
+                const runCreatedMs = decodeUlidTimestampMs(run.id);
+                const decisionReason = `${decision.kind.replaceAll("_", " ")} at ${decision.node}`;
+                return (
+                  <article
+                    key={`${run.id}:${decision.id}`}
+                    className="group py-4 px-2 -mx-2 rounded-sm transition-colors hover:bg-ctrl-highlight"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className="font-mono text-caption text-ink-disabled tabular-nums"
+                            aria-hidden="true"
+                          >
+                            {idx + 1}
+                          </span>
+                          <span className="text-tone-warning-fg" aria-hidden="true">
+                            ◆
+                          </span>
+                          <h2 className="truncate text-title3 text-ink-primary">
+                            {run.request?.trim() || decisionReason}
+                          </h2>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 pl-6 font-mono text-caption text-ink-muted">
+                          <span>{shortRunId(run.id)}</span>
+                          {run.branch ? (
+                            <>
+                              <span>·</span>
+                              <span>{run.branch}</span>
+                            </>
+                          ) : null}
+                          <span>·</span>
+                          <span>{run.workflow}</span>
+                          <span>·</span>
+                          <span>{decisionReason}</span>
+                          {runCreatedMs ? (
+                            <>
+                              <span>·</span>
+                              <span>{formatRelativeAge(runCreatedMs)}</span>
+                            </>
+                          ) : null}
+                          {decision.expires_at ? (
+                            <>
+                              <span>·</span>
+                              <span>{formatRelativeExpiry(decision.expires_at)}</span>
+                            </>
+                          ) : null}
+                        </div>
+
+                        {run.tasks.length > 0 ||
+                        openFindings.length > 0 ||
+                        decision.note_count > 0 ? (
+                          <div className="flex flex-wrap items-center gap-3 pl-6 text-caption text-ink-muted">
+                            {run.tasks.length > 0 ? (
+                              <span>
+                                {run.tasks.length} {run.tasks.length === 1 ? "task" : "tasks"}
+                              </span>
+                            ) : null}
+                            {majorFindings.length > 0 ? (
+                              <span className="text-tone-danger-fg font-medium">
+                                {majorFindings.length} major findings
+                              </span>
+                            ) : openFindings.length > 0 ? (
+                              <span>{openFindings.length} findings</span>
+                            ) : null}
+                            {decision.note_count > 0 ? (
+                              <span className="inline-flex items-center gap-1">
+                                <MessageSquare className="h-3.5 w-3.5" />
+                                {decision.note_count} {decision.note_count === 1 ? "note" : "notes"}
+                              </span>
+                            ) : null}
+                          </div>
+                        ) : null}
+                      </div>
+
+                      <Link
+                        to="/runs/$runId/decisions/$decisionId"
+                        params={{ runId: run.id, decisionId: decision.id }}
+                        className={`inline-flex shrink-0 items-center gap-1.5 rounded-sm px-3 py-1.5 text-label font-medium ${
+                          idx === 0
+                            ? "bg-ctrl-primary-bg text-ctrl-primary-ink hover:bg-ctrl-primary-highlight"
+                            : "border border-border-default bg-surface-base text-ink-primary hover:bg-ctrl-active"
+                        }`}
+                      >
+                        Review
+                        <ArrowRight className="h-3.5 w-3.5" />
+                      </Link>
                     </div>
-                    {decision.expires_at ? (
-                      <span className="text-caption text-ink-muted">
-                        {formatRelativeExpiry(decision.expires_at)}
-                      </span>
-                    ) : null}
-                  </div>
-
-                  <h2 className="mt-2 text-title3 text-ink-primary">
-                    {run.request?.trim() || `Decision at ${decision.node}`}
-                  </h2>
-
-                  <div className="mt-2 flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex flex-wrap items-center gap-3 text-caption text-ink-muted">
-                      <span>{run.tasks.length} tasks</span>
-                      {majorFindings.length > 0 ? (
-                        <TonePill tone="danger">{majorFindings.length} major findings</TonePill>
-                      ) : openFindings.length > 0 ? (
-                        <span>{openFindings.length} findings</span>
-                      ) : null}
-                      {decision.note_count > 0 ? (
-                        <span className="inline-flex items-center gap-1">
-                          <MessageSquare className="h-3.5 w-3.5" />
-                          {decision.note_count} {decision.note_count === 1 ? "note" : "notes"}
-                        </span>
-                      ) : null}
-                    </div>
-
-                    <Link
-                      to="/runs/$runId/decisions/$decisionId"
-                      params={{ runId: run.id, decisionId: decision.id }}
-                      className="inline-flex items-center gap-1.5 rounded-sm bg-ctrl-primary-bg px-3 py-1.5 text-label font-medium text-ctrl-primary-ink hover:bg-ctrl-primary-highlight"
-                    >
-                      Open decision
-                      <ArrowRight className="h-3.5 w-3.5" />
-                    </Link>
-                  </div>
-                </article>
-              );
-            })}
+                  </article>
+                );
+              })}
+            </div>
 
             {overflowCount > 0 ? (
               <div className="pt-1">
@@ -216,7 +263,7 @@ export function TodayPage() {
       {recentDelivered.length > 0 ? (
         <section aria-label="Recent receipts" className="mt-7">
           <h2 className="text-label font-medium text-ink-muted">Recent deliveries</h2>
-          <ul className="mt-2.5 divide-y divide-border-subtle rounded-md border border-border-subtle bg-surface-base">
+          <ul className="mt-2.5 divide-y divide-border-subtle border-y border-border-subtle">
             {recentDelivered.map((run) => (
               <li key={run.id} className="flex items-center justify-between gap-3 px-4 py-3">
                 <div className="min-w-0">
