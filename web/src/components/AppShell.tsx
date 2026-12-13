@@ -20,7 +20,7 @@ import { StartRunDialog } from "../features/work/StartRunDialog";
 import { useTheme } from "../lib/theme";
 import { isTypingOrDialogOpen } from "../lib/ui-helpers";
 import { hasMinimumRole, isUnauthenticatedError, type YuntaRpcError } from "../protocol/client";
-import { useInitialize, useRealtime } from "../protocol/queries";
+import { useInitialize, useRealtime, useRuns } from "../protocol/queries";
 import { SessionRequiredScreen } from "./SessionRequiredScreen";
 import { ReadOnlyBanner } from "./StateNotice";
 import { ModalDialog } from "./ui";
@@ -33,6 +33,7 @@ const LazyCommandPalette = lazy(async () => {
 const PRIMARY_NAV = [
   { to: "/today", label: "Today", icon: Inbox },
   { to: "/work", label: "Work", icon: GitBranch },
+  { to: "/editor", label: "Studio", icon: FileCode2 },
   { to: "/health", label: "Health", icon: Activity },
   { to: "/knowledge", label: "Knowledge", icon: BookOpen },
 ] as const;
@@ -42,10 +43,24 @@ export function AppShell({ children }: { children: ReactNode }) {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const { connectionState, authError, clearAuthError } = useRealtime();
   const initQuery = useInitialize();
-  const { cycleTheme, theme } = useTheme();
+  const activeRunsQuery = useRuns(false);
+  const { cycleTheme, theme, notificationsEnabled } = useTheme();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [startRunOpen, setStartRunOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+
+  const waitingDecisionCount = (activeRunsQuery.data?.items ?? []).reduce(
+    (sum, run) => sum + run.decisions.filter((d) => d.open).length,
+    0,
+  );
+
+  useEffect(() => {
+    if (notificationsEnabled && waitingDecisionCount > 0) {
+      document.title = `(${waitingDecisionCount}) Yunta`;
+    } else {
+      document.title = "Yunta";
+    }
+  }, [notificationsEnabled, waitingDecisionCount]);
 
   const effectiveAuthError =
     authError ??
@@ -93,6 +108,8 @@ export function AppShell({ children }: { children: ReactNode }) {
   const role = initQuery.data?.role;
   const isReadOnly = role === "viewer";
   const isDecisionRoute = pathname.includes("/decisions/");
+  const isStudioCanvasRoute = pathname.startsWith("/editor/");
+  const isFocusRoute = isDecisionRoute || isStudioCanvasRoute;
 
   const wsTone =
     connectionState === "connected"
@@ -121,27 +138,35 @@ export function AppShell({ children }: { children: ReactNode }) {
             <span>Yunta</span>
           </Link>
 
-          <nav aria-label="Primary" className="hidden md:flex items-center gap-1">
-            {PRIMARY_NAV.map((item) => {
-              const active =
-                pathname === item.to ||
-                (item.to === "/work" &&
-                  (pathname.startsWith("/runs") || pathname.startsWith("/work")));
-              return (
-                <Link
-                  key={item.to}
-                  to={item.to}
-                  className={`rounded-sm px-2.5 py-1.5 text-label transition-colors ${
-                    active
-                      ? "bg-ctrl-selected text-ink-primary"
-                      : "text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary"
-                  }`}
-                >
-                  {item.label}
-                </Link>
-              );
-            })}
-          </nav>
+          {!isFocusRoute ? (
+            <nav aria-label="Primary" className="hidden md:flex items-center gap-1">
+              {PRIMARY_NAV.map((item) => {
+                const active =
+                  pathname === item.to ||
+                  (item.to === "/work" &&
+                    (pathname.startsWith("/runs") || pathname.startsWith("/work"))) ||
+                  (item.to === "/editor" && pathname.startsWith("/editor"));
+                return (
+                  <Link
+                    key={item.to}
+                    to={item.to}
+                    className={`inline-flex items-center gap-1.5 rounded-sm px-2.5 py-1.5 text-label transition-colors ${
+                      active
+                        ? "bg-ctrl-selected text-ink-primary"
+                        : "text-ink-muted hover:bg-ctrl-highlight hover:text-ink-primary"
+                    }`}
+                  >
+                    <span>{item.label}</span>
+                    {item.to === "/today" && waitingDecisionCount > 0 ? (
+                      <span className="font-mono text-caption text-tone-warning-fg tabular-nums">
+                        {waitingDecisionCount}
+                      </span>
+                    ) : null}
+                  </Link>
+                );
+              })}
+            </nav>
+          ) : null}
         </div>
 
         <div className="flex items-center gap-2">
@@ -157,11 +182,13 @@ export function AppShell({ children }: { children: ReactNode }) {
           </button>
 
           <span
+            role="status"
             title={`Realtime connection: ${wsLabel}`}
-            className="hidden sm:inline-flex items-center gap-1.5 rounded-full border border-border-subtle bg-surface-subtle px-2 py-0.5 text-caption text-ink-muted"
+            aria-label={`Realtime connection: ${wsLabel}`}
+            className="inline-flex items-center gap-1.5 rounded-full border border-border-subtle bg-surface-subtle px-2 py-0.5 text-caption text-ink-muted"
           >
             <span className={`h-1.5 w-1.5 rounded-full ${wsTone}`} aria-hidden="true" />
-            <span>{wsLabel}</span>
+            <span className="hidden sm:inline">{wsLabel}</span>
           </span>
 
           <button
@@ -219,21 +246,30 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
       </header>
 
-      {isReadOnly && !isDecisionRoute ? (
+      {initQuery.data && connectionState === "reconnecting" ? (
+        <div
+          role="status"
+          className="border-b border-tone-warning-border bg-tone-warning-bg/50 px-4 py-1.5 text-center text-caption text-tone-warning-fg"
+        >
+          Reconnecting to daemon… Drafts remain preserved locally.
+        </div>
+      ) : null}
+
+      {isReadOnly && !isFocusRoute ? (
         <div className="mx-auto w-full max-w-5xl px-4 pt-3 md:px-6">
           <ReadOnlyBanner role={role} />
         </div>
       ) : null}
 
-      <div className={`flex-1 min-w-0 ${isDecisionRoute ? "" : "pb-16 md:pb-8"}`}>{children}</div>
+      <div className={`flex-1 min-w-0 ${isFocusRoute ? "" : "pb-16 md:pb-8"}`}>{children}</div>
 
-      {/* Mobile bottom navigation (< 768px), hidden inside focused full-screen Decision Desk */}
-      {!isDecisionRoute ? (
+      {/* Mobile bottom navigation (< 768px): Today · Work · Health · Jump (no Studio on phone) */}
+      {!isFocusRoute ? (
         <nav
           aria-label="Mobile navigation"
           className="fixed bottom-0 left-0 right-0 z-30 flex md:hidden items-center justify-around border-t border-border-subtle bg-surface-base px-2 py-1.5"
         >
-          {PRIMARY_NAV.slice(0, 2).map((item) => {
+          {[PRIMARY_NAV[0], PRIMARY_NAV[1], PRIMARY_NAV[3]].map((item) => {
             const Icon = item.icon;
             const active =
               pathname === item.to ||
@@ -258,20 +294,8 @@ export function AppShell({ children }: { children: ReactNode }) {
             className="flex flex-col items-center gap-0.5 rounded-sm px-3 py-1 text-caption text-ink-muted cursor-pointer"
           >
             <Search className="h-4 w-4" />
-            <span>Jump</span>
+            <span>More</span>
           </button>
-          <Link
-            to="/settings/$scope"
-            params={{ scope: "person" }}
-            className={`flex flex-col items-center gap-0.5 rounded-sm px-3 py-1 text-caption ${
-              pathname.startsWith("/settings")
-                ? "text-tone-accent-fg font-medium"
-                : "text-ink-muted"
-            }`}
-          >
-            <Settings className="h-4 w-4" />
-            <span>Settings</span>
-          </Link>
         </nav>
       ) : null}
 

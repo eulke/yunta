@@ -1,8 +1,8 @@
 //! Local loopback web and remote HTTP/HTTPS + WebSocket server built on `axum`,
 //! `axum-server`, `tower-http`, `cookie`, and `rustls` (TLS 1.3 + optional mTLS).
 //!
-//! Serves the Surco WebAssembly workspace (`/` and SPA routes, static assets,
-//! `/ws`), JSON-RPC 2.0 (`/rpc`), health (`/healthz`), OpenMetrics (`/metrics`),
+//! Serves the embedded TypeScript/React web workspace (`/` and SPA routes,
+//! static assets, `/ws`), JSON-RPC 2.0 (`/rpc`), health (`/healthz`),
 //! JWKS (`/.well-known/jwks.json`), and the streaming model gateway
 //! (`/gateway/messages`).
 
@@ -526,10 +526,6 @@ fn build_router(state: HttpAppState) -> Router {
         .route("/gateway/messages", post(handle_gateway_messages))
         .route("/rpc", post(handle_rpc))
         .route("/assets/{*path}", get(handle_static_asset))
-        .route("/boot.js", get(handle_static_asset))
-        .route("/surco.css", get(handle_static_asset))
-        .route("/pkg/yunta_web.js", get(handle_static_asset))
-        .route("/pkg/yunta_web_bg.wasm", get(handle_static_asset))
         .fallback(handle_fallback)
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .merge(blob_routes)
@@ -1050,7 +1046,11 @@ async fn handle_static_asset(
     }
     if let Some(asset) = load_static_asset_from(state.web_dist_dir.as_deref(), uri.path()) {
         let cache_control = if asset.immutable {
-            "public, max-age=31536000, immutable"
+            if matches!(state.mode, ServerMode::LocalWeb) {
+                "private, max-age=31536000, immutable"
+            } else {
+                "public, max-age=31536000, immutable"
+            }
         } else {
             "no-cache"
         };

@@ -1,5 +1,5 @@
 import { Link, useNavigate } from "@tanstack/react-router";
-import { ArrowLeft, Check, ChevronLeft, Copy, PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import { ArrowLeft, Check, Copy, PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CodeDiffViewer } from "../../components/CodeDiffViewer";
 import { ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
@@ -89,7 +89,15 @@ export function DecisionDeskPage({
 
   const [railCollapsed, setRailCollapsed] = useState(false);
   const [mobileShowPlaces, setMobileShowPlaces] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
   const [showProof, setShowProof] = useState(false);
+  const handleConfirmOpenChange = useCallback((open: boolean) => {
+    setConfirmOpen(open);
+    if (open) {
+      setSelectedRange(null);
+      setSelectedBlockKey(null);
+    }
+  }, []);
   const [selectedBlockKey, setSelectedBlockKey] = useState<string | null>(null);
   const [selectedRange, setSelectedRange] = useState<Passage | null>(() =>
     parseLinesParam(search.lines),
@@ -258,6 +266,7 @@ export function DecisionDeskPage({
   };
 
   const activePlace = places.find((p) => p.id === activePlaceId) ?? places[0];
+  const reviewablePlaceCount = places.filter((p) => p.id !== "overview" && p.id !== "notes").length;
 
   return (
     <div className="flex h-[calc(100dvh-52px)] flex-col overflow-hidden bg-surface-canvas">
@@ -284,28 +293,32 @@ export function DecisionDeskPage({
           </div>
 
           <div className="flex items-center gap-1.5">
-            <Button
-              variant="ghost"
-              size="sm"
-              className="hidden md:inline-flex"
-              onClick={() => setRailCollapsed((prev) => !prev)}
-              aria-label={railCollapsed ? "Show place index" : "Hide place index"}
-            >
-              {railCollapsed ? (
-                <PanelLeftOpen className="h-3.5 w-3.5" />
-              ) : (
-                <PanelLeftClose className="h-3.5 w-3.5" />
-              )}
-              <span className="hidden lg:inline">Places</span>
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              className="md:hidden"
-              onClick={() => setMobileShowPlaces((prev) => !prev)}
-            >
-              {mobileShowPlaces ? "Detail" : `‹ Places (${places.length})`}
-            </Button>
+            <span className="hidden md:inline-flex">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setRailCollapsed((prev) => !prev)}
+                aria-label={railCollapsed ? "Show place index" : "Hide place index"}
+              >
+                {railCollapsed ? (
+                  <PanelLeftOpen className="h-3.5 w-3.5" />
+                ) : (
+                  <PanelLeftClose className="h-3.5 w-3.5" />
+                )}
+                <span className="hidden lg:inline">Places</span>
+              </Button>
+            </span>
+            <span className="inline-flex md:hidden">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setMobileShowPlaces((prev) => !prev)}
+              >
+                {mobileShowPlaces
+                  ? "Detail"
+                  : `‹ Places (${reviewablePlaceCount > 0 ? reviewablePlaceCount : places.length})`}
+              </Button>
+            </span>
             <Button variant="secondary" size="sm" onClick={handleCopyActiveLink}>
               {copiedLink ? (
                 <Check className="h-3.5 w-3.5 text-tone-success-fg" />
@@ -318,15 +331,22 @@ export function DecisionDeskPage({
         </div>
 
         <p className="mt-1 truncate text-body text-ink-primary font-medium">
-          {decision.plan?.summary || decision.question}
+          {renderBacktickSpans(decision.plan?.summary || decision.question)}
         </p>
         {run?.request ? (
           <p className="truncate text-caption text-ink-muted">You asked: {run.request}</p>
         ) : null}
       </div>
 
-      {/* Middle split: Left place rail + bounded-scroll reading card */}
-      <div className="flex flex-1 min-h-0 overflow-hidden">
+      {/* Middle split: Left place rail + bounded-scroll reading card (dimmed & inert during Step 2) */}
+      <div
+        data-decision-reading="true"
+        inert={confirmOpen}
+        aria-hidden={confirmOpen || undefined}
+        className={`relative flex flex-1 min-h-0 overflow-hidden transition-opacity duration-150 ${
+          confirmOpen ? "opacity-40 pointer-events-none select-none" : ""
+        }`}
+      >
         {/* Desktop left rail */}
         {!railCollapsed ? (
           <aside
@@ -361,17 +381,12 @@ export function DecisionDeskPage({
             className="min-w-0 flex-1 overflow-y-auto px-4 py-5 md:px-8 md:py-6"
           >
             <div className="mx-auto w-full max-w-[76ch] space-y-5">
-              {/* Mobile active place breadcrumb */}
+              {/* Mobile active place header */}
               {activePlace ? (
                 <div className="flex md:hidden items-center justify-between gap-2 border-b border-border-subtle pb-2">
-                  <button
-                    type="button"
-                    onClick={() => setMobileShowPlaces(true)}
-                    className="inline-flex items-center gap-1 text-label text-tone-accent-fg cursor-pointer"
-                  >
-                    <ChevronLeft className="h-4 w-4" />
-                    <span>Places</span>
-                  </button>
+                  <span className="text-caption uppercase tracking-wider text-ink-muted">
+                    Viewing
+                  </span>
                   <span className="text-label font-medium text-ink-primary truncate">
                     {activePlace.label}
                   </span>
@@ -486,6 +501,7 @@ export function DecisionDeskPage({
       {/* Pinned bottom 2-step Decision Bar (always visible above the fold at 1440x900 & 728px) */}
       <DecisionBar
         decision={decision}
+        actorKey={actorId}
         runRevision={run?.revision}
         noteCount={decision.notes?.length ?? 0}
         places={places}
@@ -498,6 +514,7 @@ export function DecisionDeskPage({
         onAnswerTextChange={draft.setAnswerText}
         onJumpToQuestions={() => selectPlace("questions")}
         onJumpToPlace={(id) => selectPlace(id)}
+        onConfirmOpenChange={handleConfirmOpenChange}
         onResolve={(option, text) => {
           const answersPayload =
             questions.length > 0
@@ -570,4 +587,22 @@ export function DecisionDeskPage({
       </EvidenceDrawer>
     </div>
   );
+}
+
+/** Renders inline backtick-wrapped spans cleanly as monospace code without literal backticks. */
+function renderBacktickSpans(text: string) {
+  const parts = text.split(/(`[^`]+`)/g);
+  let cursor = 0;
+  return parts.map((segment) => {
+    const start = cursor;
+    cursor += segment.length;
+    if (segment.startsWith("`") && segment.endsWith("`") && segment.length >= 2) {
+      return (
+        <code key={`bt-${start}`} className="font-mono text-code text-ink-primary">
+          {segment.slice(1, -1)}
+        </code>
+      );
+    }
+    return segment;
+  });
 }

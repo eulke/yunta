@@ -10,13 +10,17 @@ import { lazy, Suspense } from "react";
 import { AppShell } from "../components/AppShell";
 import { EmptyState, LoadingSkeleton } from "../components/StateNotice";
 import type { DecisionSearchParams } from "../features/decision/DecisionDeskPage";
+import type { EditorSearchParams } from "../features/editor/WorkflowStudioPage";
+import type { HealthSearchParams } from "../features/health/HealthPage";
+import type { KnowledgeSearchParams, KnowledgeTab } from "../features/knowledge/KnowledgePage";
 import type { RunDetailTab } from "../features/runs/RunDetailPage";
-import type { SettingsScope } from "../features/secondary/SecondaryPages";
+import type { SettingsScope } from "../features/settings/SettingsPage";
 import { TodayPage } from "../features/today/TodayPage";
 import type { RunStatusFilter, WorkSearchParams, WorkTab } from "../features/work/WorkPage";
 
 // Route-level code splitting keeps the initial /today bundle lean (<= 250 KiB gz)
-// and defers @shikijs/core + secondary views until navigated to.
+// and defers @shikijs/core, echarts, @xyflow/react, CodeMirror, and domain-wasm
+// until their respective routes are opened.
 const LazyWorkPage = lazy(async () => {
   const mod = await import("../features/work/WorkPage");
   return { default: mod.WorkPage };
@@ -33,22 +37,27 @@ const LazyRunDetailPage = lazy(async () => {
 });
 
 const LazyHealthPage = lazy(async () => {
-  const mod = await import("../features/secondary/SecondaryPages");
+  const mod = await import("../features/health/HealthPage");
   return { default: mod.HealthPage };
 });
 
 const LazyKnowledgePage = lazy(async () => {
-  const mod = await import("../features/secondary/SecondaryPages");
+  const mod = await import("../features/knowledge/KnowledgePage");
   return { default: mod.KnowledgePage };
 });
 
 const LazyWorkflowsListPage = lazy(async () => {
-  const mod = await import("../features/secondary/SecondaryPages");
+  const mod = await import("../features/editor/WorkflowsListPage");
   return { default: mod.WorkflowsListPage };
 });
 
+const LazyWorkflowStudioPage = lazy(async () => {
+  const mod = await import("../features/editor/WorkflowStudioPage");
+  return { default: mod.WorkflowStudioPage };
+});
+
 const LazySettingsPage = lazy(async () => {
-  const mod = await import("../features/secondary/SecondaryPages");
+  const mod = await import("../features/settings/SettingsPage");
   return { default: mod.SettingsPage };
 });
 
@@ -259,21 +268,49 @@ const decisionDeskRoute = createRoute({
 const healthRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/health",
-  component: () => (
-    <Suspense fallback={<RouteFallback label="Loading health" />}>
-      <LazyHealthPage />
-    </Suspense>
-  ),
+  validateSearch: (search: Record<string, unknown>): HealthSearchParams => {
+    const out: HealthSearchParams = {};
+    if (search.range === "7d" || search.range === "30d" || search.range === "90d") {
+      out.range = search.range;
+    }
+    const repo = coerceStringParam(search.repo);
+    if (repo) {
+      out.repo = repo;
+    }
+    return out;
+  },
+  component: function HealthRouteView() {
+    const search = healthRoute.useSearch();
+    return (
+      <Suspense fallback={<RouteFallback label="Loading health" />}>
+        <LazyHealthPage search={search} />
+      </Suspense>
+    );
+  },
 });
 
 const knowledgeRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/knowledge",
-  component: () => (
-    <Suspense fallback={<RouteFallback label="Loading knowledge" />}>
-      <LazyKnowledgePage />
-    </Suspense>
-  ),
+  validateSearch: (search: Record<string, unknown>): KnowledgeSearchParams => {
+    const out: KnowledgeSearchParams = {};
+    if (search.tab === "sources" || search.tab === "search" || search.tab === "proposals") {
+      out.tab = search.tab as KnowledgeTab;
+    }
+    const q = coerceStringParam(search.q);
+    if (q) {
+      out.q = q;
+    }
+    return out;
+  },
+  component: function KnowledgeRouteView() {
+    const search = knowledgeRoute.useSearch();
+    return (
+      <Suspense fallback={<RouteFallback label="Loading knowledge" />}>
+        <LazyKnowledgePage search={search} />
+      </Suspense>
+    );
+  },
 });
 
 const editorRoute = createRoute({
@@ -284,6 +321,24 @@ const editorRoute = createRoute({
       <LazyWorkflowsListPage />
     </Suspense>
   ),
+});
+
+const editorWorkflowRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/editor/$workflow",
+  validateSearch: (search: Record<string, unknown>): EditorSearchParams => {
+    const run = coerceStringParam(search.run);
+    return run ? { run } : {};
+  },
+  component: function EditorWorkflowRouteView() {
+    const { workflow } = editorWorkflowRoute.useParams();
+    const search = editorWorkflowRoute.useSearch();
+    return (
+      <Suspense fallback={<RouteFallback label={`Loading workflow ${workflow}`} />}>
+        <LazyWorkflowStudioPage key={workflow} workflowName={workflow} search={search} />
+      </Suspense>
+    );
+  },
 });
 
 const settingsIndexRoute = createRoute({
@@ -364,6 +419,7 @@ const routeTree = rootRoute.addChildren([
   healthRoute,
   knowledgeRoute,
   editorRoute,
+  editorWorkflowRoute,
   settingsIndexRoute,
   settingsScopeRoute,
   packsRoute,

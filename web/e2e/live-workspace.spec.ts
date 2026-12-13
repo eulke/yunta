@@ -1,6 +1,7 @@
-import { expect, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
 
 const BASE_URL = process.env.YUNTA_E2E_URL ?? "http://127.0.0.1:8787";
+const LOCAL_OPEN_URL = process.env.YUNTA_E2E_LOCAL_OPEN_URL ?? "";
 const AUTH_URL = process.env.YUNTA_E2E_AUTH_URL ?? "";
 const BEARER_TOKEN = process.env.YUNTA_E2E_BEARER_TOKEN ?? "";
 const SEEDED_RUN_ID = process.env.YUNTA_E2E_RUN_ID ?? "";
@@ -8,6 +9,16 @@ const SEEDED_DECISION_ID = process.env.YUNTA_E2E_DECISION_ID ?? "";
 const SEEDED_PLACE = process.env.YUNTA_E2E_PLACE ?? "";
 const SEEDED_LINES = process.env.YUNTA_E2E_LINES ?? "";
 const SEEDED_WORKFLOW = process.env.YUNTA_E2E_WORKFLOW ?? "";
+const SCREENSHOT_DIR = process.env.YUNTA_E2E_SCREENSHOT_DIR ?? "";
+
+async function maybeShot(page: Page, projectName: string, slug: string): Promise<void> {
+  if (!SCREENSHOT_DIR) return;
+  await page.screenshot({
+    path: `${SCREENSHOT_DIR}/${projectName}-${slug}.png`,
+    fullPage: false,
+    animations: "disabled",
+  });
+}
 
 async function rpcCall<T>(method: string, params: Record<string, unknown>): Promise<T> {
   if (!BEARER_TOKEN) {
@@ -54,11 +65,8 @@ test.describe("Live Yunta Web Workspace", () => {
     const allowedOrigin = new URL(BASE_URL).origin;
 
     page.on("console", (msg) => {
-      if (msg.type() === "error") {
-        // Ignore the expected HTTP 401 network log when probing unauthenticated session.
-        if (!msg.text().includes("401")) {
-          consoleErrors.push(msg.text());
-        }
+      if (msg.type() === "error" && !msg.text().includes("401")) {
+        consoleErrors.push(msg.text());
       }
     });
     page.on("pageerror", (err) => pageErrors.push(err.message));
@@ -78,7 +86,7 @@ test.describe("Live Yunta Web Workspace", () => {
     expect(externalHosts).toEqual([]);
   });
 
-  test("redeems GateLink preserving ?place=&lines=, renders workspace, and supports keyboard + mobile zero overflow", async ({
+  test("redeems GateLink preserving ?place=&lines=, renders workspace, Health, Knowledge, and Settings with zero overflow", async ({
     page,
   }, testInfo) => {
     test.skip(!BEARER_TOKEN && !AUTH_URL, "Requires live yunta daemon E2E environment");
@@ -89,12 +97,14 @@ test.describe("Live Yunta Web Workspace", () => {
     const externalRequests: string[] = [];
     const allowedOrigin = new URL(BASE_URL).origin;
 
+    await page.exposeFunction("__recordCspViolation", (entry: string) => {
+      cspViolations.push(entry);
+    });
     await page.addInitScript(() => {
       document.addEventListener("securitypolicyviolation", (ev) => {
-        (window as unknown as { __cspViolations?: string[] }).__cspViolations = [
-          ...((window as unknown as { __cspViolations?: string[] }).__cspViolations ?? []),
-          `${ev.violatedDirective}:${ev.blockedURI}`,
-        ];
+        const fn = (window as unknown as { __recordCspViolation?: (entry: string) => void })
+          .__recordCspViolation;
+        fn?.(`${ev.violatedDirective}:${ev.blockedURI}`);
       });
     });
 
@@ -137,8 +147,25 @@ test.describe("Live Yunta Web Workspace", () => {
         expect(landedUrl.searchParams.get("lines")).toBe(SEEDED_LINES);
       }
       await expect(page.getByRole("button", { name: /copy link/i })).toBeVisible();
+      // Guard against zero-height TonePill line-height regression (`leading-none` -> 0px).
+      const pillLineHeight = await page
+        .getByText("Needs you")
+        .first()
+        .evaluate((el) => Number.parseFloat(getComputedStyle(el).lineHeight));
+      expect(pillLineHeight).toBeGreaterThanOrEqual(12);
+      await maybeShot(page, testInfo.project.name, "decision-desk");
 
-      // Verify zero horizontal overflow on Decision Desk at both 1440x900 and 390x844.
+      // Reload preserves authorized ?place=&lines= cleanly!
+      await page.reload({ waitUntil: "networkidle" });
+      const reloadedUrl = new URL(page.url());
+      if (SEEDED_PLACE) {
+        expect(reloadedUrl.searchParams.get("place")).toBe(SEEDED_PLACE);
+      }
+      if (SEEDED_LINES) {
+        expect(reloadedUrl.searchParams.get("lines")).toBe(SEEDED_LINES);
+      }
+
+      // Verify zero horizontal overflow on Decision Desk at 1440x900, 728x900, and 390x844.
       const overflowDecision = await page.evaluate(
         () => document.documentElement.scrollWidth - window.innerWidth,
       );
@@ -154,35 +181,74 @@ test.describe("Live Yunta Web Workspace", () => {
         expect(box.y + box.height).toBeLessThanOrEqual(viewport.height + 2);
       }
 
-      // Click Step 1 -> verify Step 2 panel opens with >= 400ms arm lock, then Back cleanly.
+      // Click Step 1 -> verify Step 2 locks reading column (`inert`), closes any composer, and enforces >= 400ms arm lock.
       await firstDecisionBtn.click();
       const signBtn = page.getByRole("button", { name: /sign approve/i });
       await expect(signBtn).toBeVisible();
       await expect(signBtn).toBeDisabled();
+      await expect(page.locator('[data-decision-reading="true"]')).toHaveAttribute("inert", "");
+      await expect(page.getByPlaceholder("Add a note…")).toHaveCount(0);
+      await maybeShot(page, testInfo.project.name, "decision-confirm");
       await page.getByRole("button", { name: "Back" }).click();
     }
 
-    // Navigate to Today, Work, Packs, Providers, Daemon, and Settings.
+    // Today
     await page.goto(`${BASE_URL}/today`, { waitUntil: "networkidle" });
     await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
-
-    // Check zero horizontal overflow at both desktop (1440x900) and mobile (390x844)!
+    await maybeShot(page, testInfo.project.name, "today");
     const overflowToday = await page.evaluate(
       () => document.documentElement.scrollWidth - window.innerWidth,
     );
     expect(overflowToday).toBeLessThanOrEqual(1);
 
+    // Work
     await page.goto(`${BASE_URL}/work`, { waitUntil: "networkidle" });
     await expect(page.getByRole("heading", { name: "Work" })).toBeVisible();
     await expect(page.getByRole("tab", { name: "Merge Queue" })).toBeVisible();
     await expect(page.getByRole("tab", { name: "Initiatives" })).toBeVisible();
-
+    await maybeShot(page, testInfo.project.name, "work");
     const overflowWork = await page.evaluate(
       () => document.documentElement.scrollWidth - window.innerWidth,
     );
     expect(overflowWork).toBeLessThanOrEqual(1);
 
-    // Command palette opens on Ctrl+K / Meta+K and navigates cleanly to Daemon status.
+    // Health (lazy ECharts + accessible table toggle + range filter)
+    await page.goto(`${BASE_URL}/health?range=30d`, { waitUntil: "networkidle" });
+    await expect(page.getByRole("heading", { name: "Health" })).toBeVisible();
+    await expect(page.getByText(/n =/i).first()).toBeVisible();
+    await maybeShot(page, testInfo.project.name, "health");
+    await page.getByRole("button", { name: "View as table" }).click();
+    await expect(page.getByRole("table").first()).toBeVisible();
+    await page.getByRole("button", { name: "7d" }).click();
+    expect(new URL(page.url()).searchParams.get("range")).toBe("7d");
+    const overflowHealth = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    expect(overflowHealth).toBeLessThanOrEqual(1);
+
+    // Knowledge (Sources, Search, Learning proposals)
+    await page.goto(`${BASE_URL}/knowledge`, { waitUntil: "networkidle" });
+    await expect(page.getByRole("heading", { name: "Knowledge", exact: true })).toBeVisible();
+    await page.getByRole("tab", { name: /learning proposals/i }).click();
+    expect(new URL(page.url()).searchParams.get("tab")).toBe("proposals");
+    await maybeShot(page, testInfo.project.name, "knowledge");
+
+    // Verify browser Back/Forward history navigation preserves authorized query params cleanly.
+    if (SEEDED_RUN_ID && SEEDED_DECISION_ID && SEEDED_PLACE) {
+      await page.goto(
+        `${BASE_URL}/runs/${SEEDED_RUN_ID}/decisions/${SEEDED_DECISION_ID}?place=${encodeURIComponent(SEEDED_PLACE)}${SEEDED_LINES ? `&lines=${encodeURIComponent(SEEDED_LINES)}` : ""}`,
+        { waitUntil: "networkidle" },
+      );
+      await page.goto(`${BASE_URL}/today`, { waitUntil: "networkidle" });
+      await page.goBack({ waitUntil: "networkidle" });
+      const backUrl = new URL(page.url());
+      expect(backUrl.searchParams.get("place")).toBe(SEEDED_PLACE);
+      if (SEEDED_LINES) {
+        expect(backUrl.searchParams.get("lines")).toBe(SEEDED_LINES);
+      }
+    }
+
+    // Command palette on desktop
     if (testInfo.project.name === "chromium-desktop") {
       await page.keyboard.press("Control+k");
       const paletteInput = page.getByPlaceholder(/jump to view/i);
@@ -190,24 +256,153 @@ test.describe("Live Yunta Web Workspace", () => {
       await paletteInput.fill("Daemon");
       await page.keyboard.press("Enter");
       await expect(page.getByRole("heading", { name: "Daemon" })).toBeVisible();
-    } else {
-      await page.goto(`${BASE_URL}/daemon`, { waitUntil: "networkidle" });
-      await expect(page.getByRole("heading", { name: "Daemon" })).toBeVisible();
     }
 
+    // Settings (3 scopes: Person theme switch, Project CAS YAML diff preview, Organization ceilings)
     await page.goto(`${BASE_URL}/settings/person`, { waitUntil: "networkidle" });
     await page.getByLabel("Theme", { exact: true }).selectOption("dark");
     await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+    if (testInfo.project.name === "chromium-desktop") {
+      await page.evaluate(
+        () =>
+          new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+      );
+      await maybeShot(page, testInfo.project.name, "settings-person-dark");
+    }
+    await page.getByLabel("Theme", { exact: true }).selectOption("light");
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
 
-    const recordedCsp = await page.evaluate(
-      () => (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [],
-    );
-    cspViolations.push(...recordedCsp);
+    await page.goto(`${BASE_URL}/settings/project`, { waitUntil: "networkidle" });
+    await expect(page.getByRole("heading", { name: /project settings/i })).toBeVisible();
+    await maybeShot(page, testInfo.project.name, "settings-project");
+
+    await page.goto(`${BASE_URL}/settings/organization`, { waitUntil: "networkidle" });
+    await expect(
+      page.getByRole("heading", { name: /organization policy ceilings/i }),
+    ).toBeVisible();
 
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
     expect(cspViolations).toEqual([]);
     expect(externalRequests).toEqual([]);
+  });
+
+  test("Workflow Studio edits canvas preserving YAML comments via domain-wasm and saves with CAS over local yunta open", async ({
+    page,
+  }, testInfo) => {
+    test.skip(
+      !LOCAL_OPEN_URL || !SEEDED_WORKFLOW || testInfo.project.name !== "chromium-desktop",
+      "Desktop Workflow Studio live mutation test over local yunta open loopback",
+    );
+
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    // Redeem the real single-use `yunta open` local loopback token first (sets HttpOnly cookie).
+    await page.goto(LOCAL_OPEN_URL, { waitUntil: "networkidle" });
+    const localOrigin = new URL(page.url()).origin;
+    expect(new URL(page.url()).searchParams.has("t")).toBe(false);
+
+    await page.goto(`${localOrigin}/editor/${SEEDED_WORKFLOW}`, {
+      waitUntil: "networkidle",
+    });
+
+    await expect(page.getByRole("heading", { name: SEEDED_WORKFLOW })).toBeVisible({
+      timeout: 15_000,
+    });
+    // Wait for domain-wasm to load, nodes to measure, and initial fitView to settle inside canvas.
+    await expect(page.getByText("Valid")).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator(".react-flow__node").first()).toBeVisible({ timeout: 10_000 });
+    await expect
+      .poll(
+        async () => {
+          const rfBox = await page.locator(".react-flow").boundingBox();
+          const prepBox = await page.locator('.react-flow__node[data-id="prepare"]').boundingBox();
+          const shipBox = await page.locator('.react-flow__node[data-id="ship"]').boundingBox();
+          if (!rfBox || !prepBox || !shipBox) return false;
+          return prepBox.x >= rfBox.x - 2 && shipBox.x + shipBox.width <= rfBox.x + rfBox.width + 2;
+        },
+        { timeout: 10_000 },
+      )
+      .toBe(true);
+    await maybeShot(page, testInfo.project.name, "studio");
+
+    // Add a new gate node via the Studio toolbar popover -> lossless WorkflowEdit!
+    await page.getByRole("button", { name: "Add node" }).click();
+    await page.getByLabel("New node id").fill("studio-check");
+    await page.getByRole("button", { name: /^Gate/i }).click();
+    await page.getByRole("button", { name: /insert gate node/i }).click();
+
+    // Switch inspector to YAML tab and verify both original comment AND new node are present!
+    await page.getByRole("tab", { name: "YAML" }).click();
+    const yamlRegion = page.getByRole("region", { name: "Workflow YAML editor" });
+    await expect(yamlRegion).toContainText("# e2e-preserve-comment");
+    await expect(yamlRegion).toContainText("studio-check:");
+
+    // Save with CAS -> verify success notice, reload, and verify comment & node survived!
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByRole("status").filter({ hasText: /saved/i })).toBeVisible({
+      timeout: 10_000,
+    });
+
+    await page.reload({ waitUntil: "networkidle" });
+    await page.getByRole("tab", { name: "YAML" }).click();
+    await expect(page.getByRole("region", { name: "Workflow YAML editor" })).toContainText(
+      "# e2e-preserve-comment",
+    );
+    await expect(page.getByRole("region", { name: "Workflow YAML editor" })).toContainText(
+      "studio-check:",
+    );
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("Settings project CAS save persists edited YAML cleanly across reload", async ({
+    page,
+  }, testInfo) => {
+    test.skip(
+      !BEARER_TOKEN || testInfo.project.name !== "chromium-desktop",
+      "Desktop Settings CAS live mutation test",
+    );
+
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    const tok = await mintFreshWebToken();
+    await page.goto(`${BASE_URL}/settings/project?t=${encodeURIComponent(tok)}`, {
+      waitUntil: "networkidle",
+    });
+
+    const editor = page.getByLabel("project configuration YAML");
+    await expect(editor).toBeVisible();
+    const current = await editor.inputValue();
+    const updated = `${current.trimEnd()}\n# e2e-settings-cas-saved\n`;
+    await editor.fill(updated);
+
+    await page.getByRole("button", { name: "Preview diff" }).click();
+    await expect(page.getByText("# e2e-settings-cas-saved").first()).toBeVisible();
+
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByRole("status").filter({ hasText: /configuration saved/i })).toBeVisible({
+      timeout: 10_000,
+    });
+
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(page.getByLabel("project configuration YAML")).toHaveValue(
+      /# e2e-settings-cas-saved/,
+    );
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
   });
 
   test("persists inline decision note across reload and resolves decision via 2-step arm lock with live push", async ({
@@ -225,7 +420,6 @@ test.describe("Live Yunta Web Workspace", () => {
     });
     page.on("pageerror", (err) => pageErrors.push(err.message));
 
-    // Start an isolated run so desktop and mobile projects never collide.
     const started = await rpcCall<{
       id: string;
       decisions: Array<{ id: string; open: boolean }>;
@@ -257,7 +451,6 @@ test.describe("Live Yunta Web Workspace", () => {
       waitUntil: "networkidle",
     });
 
-    // Assert changed file lines are present and persist an inline line note across reload!
     expect(firstFile).toBeTruthy();
     expect(firstLine).toBeDefined();
     if (firstFile && firstLine !== undefined) {
@@ -268,30 +461,73 @@ test.describe("Live Yunta Web Workspace", () => {
       await page.getByRole("button", { name: "Keep note" }).click();
       await expect(page.getByText(noteText)).toBeVisible();
 
-      // Reload and assert persisted note remains visible!
       await page.reload({ waitUntil: "networkidle" });
       await expect(page.getByText(noteText)).toBeVisible();
     }
 
-    // Complete 2-step resolve: Step 1 -> disabled during >=400ms arm lock -> Sign -> live WS update!
     const approveStep1 = page.getByRole("button", { name: /approve/i }).first();
     await approveStep1.click();
     const signBtn = page.getByRole("button", { name: /sign approve/i });
     await expect(signBtn).toBeVisible();
     await expect(signBtn).toBeDisabled();
 
-    // If unopened-sections ack checkbox is shown, acknowledge it.
     const ackCheckbox = page.getByRole("checkbox");
     if ((await ackCheckbox.count()) > 0) {
       await ackCheckbox.first().check();
     }
 
-    // Wait for >= 400ms arm lock to enable the Sign button and submit!
     await expect(signBtn).toBeEnabled({ timeout: 3_000 });
     await signBtn.click();
 
-    // Decision status updates live to Resolved without a manual reload!
     await expect(page.getByText(/Resolved with/i)).toBeVisible({ timeout: 10_000 });
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("Health renders calm policy-disabled notice without charts when org policy disables metrics", async ({
+    page,
+  }, testInfo) => {
+    test.skip(
+      !BEARER_TOKEN || testInfo.project.name !== "chromium-desktop",
+      "Desktop Health policy_off verification",
+    );
+
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    const currentPolicy = await rpcCall<{
+      policy: Record<string, unknown>;
+    }>("policy.status", {});
+
+    try {
+      await rpcCall("policy.save", {
+        policy: { ...currentPolicy.policy, metrics_allowed: false },
+      });
+
+      const tok = await mintFreshWebToken();
+      await page.goto(`${BASE_URL}/health?t=${encodeURIComponent(tok)}`, {
+        waitUntil: "networkidle",
+      });
+
+      await expect(page.getByText(/telemetry collection off/i)).toBeVisible({
+        timeout: 10_000,
+      });
+      await expect(page.getByRole("img", { name: /chart/i })).toHaveCount(0);
+      await expect(page.getByText("Flow", { exact: true })).toHaveCount(0);
+      await maybeShot(page, testInfo.project.name, "health-policy-off");
+    } finally {
+      const afterPolicy = await rpcCall<{
+        policy: Record<string, unknown>;
+      }>("policy.status", {});
+      await rpcCall("policy.save", {
+        policy: { ...afterPolicy.policy, metrics_allowed: true },
+      });
+    }
 
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);

@@ -1,6 +1,10 @@
 @import "tailwindcss";
 @import "./tokens/surco.css";
 
+@theme {
+  --leading-none: 1;
+}
+
 @layer base {
   html,
   body {
@@ -14,4 +18,8 @@
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
   }
+}
+
+.react-flow__edgelabel-renderer {
+  z-index: 1005;
 }

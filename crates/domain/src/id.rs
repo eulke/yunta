@@ -1236,54 +1236,81 @@ impl Timestamp {
 #[schemars(transparent)]
 pub struct DurationSpec(pub u64);
 
+/// Seconds per minute for whole-second duration conversion.
+const SECS_PER_MINUTE: u64 = 60;
+/// Seconds per hour for whole-second duration conversion.
+const SECS_PER_HOUR: u64 = 3_600;
+/// Seconds per fixed 24-hour day for whole-second duration conversion.
+const SECS_PER_DAY: u64 = 86_400;
+
 impl DurationSpec {
-    /// Parses a duration string such as `30s`, `10m`, `2h`, or `7d` using `humantime`.
+    /// Parses a non-negative whole-second duration string such as `30s`, `10m`,
+    /// `1h 30m`, or `7d` using fixed-length units (`s`, `m`, `h`, `d`).
     pub fn parse(raw: &str) -> Result<Self, IdError> {
         let s = raw.trim();
-        if s.is_empty() || s.starts_with('-') {
+        if s.is_empty() || s.starts_with('-') || s.starts_with('+') {
             return Err(IdError::Invalid {
                 kind: "DurationSpec",
                 value: raw.to_string(),
                 reason: "duration must be non-negative",
             });
         }
-        // Validate every alphabetic unit token explicitly so sub-second units (`ms`, `us`,
-        // `ns`), weeks (`w`), and variable calendar units (`M`, `mo`, `month`, `y`, `year`)
-        // are rejected while fixed-length whole-second units (`s`, `m`, `h`, `d` and their
-        // word forms such as `day`/`days`) pass through to `humantime::parse_duration`.
-        let mut saw_unit = false;
         let bytes = s.as_bytes();
         let mut i = 0;
-        while let Some(&b) = bytes.get(i) {
-            if b.is_ascii_alphabetic() {
-                let start = i;
-                while bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
-                    i += 1;
-                }
-                saw_unit = true;
-                let unit = s.get(start..i).unwrap_or("");
-                let allowed = unit != "M"
-                    && matches!(
-                        unit.to_ascii_lowercase().as_str(),
-                        "s" | "sec"
-                            | "secs"
-                            | "second"
-                            | "seconds"
-                            | "m"
-                            | "min"
-                            | "mins"
-                            | "minute"
-                            | "minutes"
-                            | "h"
-                            | "hr"
-                            | "hrs"
-                            | "hour"
-                            | "hours"
-                            | "d"
-                            | "day"
-                            | "days"
-                    );
-                if !allowed {
+        let mut total: u64 = 0;
+        let mut saw_part = false;
+        while i < bytes.len() {
+            while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let num_start = i;
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+            if i == num_start {
+                return Err(IdError::Invalid {
+                    kind: "DurationSpec",
+                    value: raw.to_string(),
+                    reason: "must be a non-negative duration with unit suffix (`s`, `m`, `h`, `d`)",
+                });
+            }
+            let amount: u64 = s[num_start..i].parse().map_err(|_| IdError::Invalid {
+                kind: "DurationSpec",
+                value: raw.to_string(),
+                reason: "duration exceeds maximum supported seconds",
+            })?;
+            while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+                i += 1;
+            }
+            let unit_start = i;
+            while bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
+                i += 1;
+            }
+            if i == unit_start {
+                return Err(IdError::Invalid {
+                    kind: "DurationSpec",
+                    value: raw.to_string(),
+                    reason: "must be a non-negative duration with unit suffix (`s`, `m`, `h`, `d`)",
+                });
+            }
+            let unit = &s[unit_start..i];
+            if unit == "M" {
+                return Err(IdError::Invalid {
+                    kind: "DurationSpec",
+                    value: raw.to_string(),
+                    reason:
+                        "duration must use fixed-length whole-second units (`s`, `m`, `h`, `d`)",
+                });
+            }
+            let mult = match unit.to_ascii_lowercase().as_str() {
+                "s" | "sec" | "secs" | "second" | "seconds" => 1u64,
+                "m" | "min" | "mins" | "minute" | "minutes" => SECS_PER_MINUTE,
+                "h" | "hr" | "hrs" | "hour" | "hours" => SECS_PER_HOUR,
+                "d" | "day" | "days" => SECS_PER_DAY,
+                _ => {
                     return Err(IdError::Invalid {
                         kind: "DurationSpec",
                         value: raw.to_string(),
@@ -1291,30 +1318,29 @@ impl DurationSpec {
                             "duration must use fixed-length whole-second units (`s`, `m`, `h`, `d`)",
                     });
                 }
-            } else {
-                i += 1;
-            }
+            };
+            let part_secs = amount.checked_mul(mult).ok_or_else(|| IdError::Invalid {
+                kind: "DurationSpec",
+                value: raw.to_string(),
+                reason: "duration exceeds maximum supported seconds",
+            })?;
+            total = total
+                .checked_add(part_secs)
+                .ok_or_else(|| IdError::Invalid {
+                    kind: "DurationSpec",
+                    value: raw.to_string(),
+                    reason: "duration exceeds maximum supported seconds",
+                })?;
+            saw_part = true;
         }
-        if !saw_unit {
+        if !saw_part {
             return Err(IdError::Invalid {
                 kind: "DurationSpec",
                 value: raw.to_string(),
                 reason: "must be a non-negative duration with unit suffix (`s`, `m`, `h`, `d`)",
             });
         }
-        let dur = humantime::parse_duration(s).map_err(|_| IdError::Invalid {
-            kind: "DurationSpec",
-            value: raw.to_string(),
-            reason: "must be a non-negative duration with unit suffix (`s`, `m`, `h`, `d`)",
-        })?;
-        if dur.subsec_nanos() != 0 {
-            return Err(IdError::Invalid {
-                kind: "DurationSpec",
-                value: raw.to_string(),
-                reason: "duration must specify whole seconds",
-            });
-        }
-        Ok(Self(dur.as_secs()))
+        Ok(Self(total))
     }
 
     /// Returns the duration in seconds.
@@ -1439,11 +1465,23 @@ mod tests {
         assert!(SecretName::parse("ANTHROPIC_AUTH_TOKEN").is_ok());
         assert!(SecretName::parse("lowercase").is_err());
 
+        assert_eq!(DurationSpec::parse("0s").unwrap().as_secs(), 0);
         assert_eq!(DurationSpec::parse("10m").unwrap().as_secs(), 600);
         assert_eq!(DurationSpec::parse("1day").unwrap().as_secs(), 86_400);
         assert_eq!(DurationSpec::parse("7days").unwrap().as_secs(), 604_800);
         assert_eq!(DurationSpec::parse("1h 30m").unwrap().as_secs(), 5_400);
+        assert_eq!(DurationSpec::parse("1h30m").unwrap().as_secs(), 5_400);
+        assert_eq!(
+            DurationSpec::parse("2 days 3 hr 4 sec").unwrap().as_secs(),
+            183_604
+        );
+        assert!(DurationSpec::parse("").is_err());
+        assert!(DurationSpec::parse("30").is_err());
+        assert!(DurationSpec::parse("+5s").is_err());
         assert!(DurationSpec::parse("-5s").is_err());
+        assert!(DurationSpec::parse("1.5s").is_err());
+        assert!(DurationSpec::parse("10m 5").is_err());
+        assert!(DurationSpec::parse("999999999999999999d").is_err());
         assert!(DurationSpec::parse("0ms").is_err());
         assert!(DurationSpec::parse("500ms").is_err());
         assert!(DurationSpec::parse("1000ms").is_err());

@@ -141,7 +141,14 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
                 <Copy className="h-3 w-3 text-ink-muted" />
               )}
             </button>
-            <span className="text-label text-ink-body">{run.workflow}</span>
+            <Link
+              to="/editor/$workflow"
+              params={{ workflow: run.workflow }}
+              search={{ run: run.id }}
+              className="text-label text-ink-body hover:text-tone-accent-fg hover:underline"
+            >
+              {run.workflow}
+            </Link>
             {run.branch ? (
               <span className="inline-flex items-center gap-1 font-mono text-caption text-ink-muted">
                 <GitBranch className="h-3 w-3" />

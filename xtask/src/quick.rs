@@ -4,7 +4,7 @@
 //! crates and their transitive reverse dependents, and runs `cargo nextest`
 //! (falling back to `cargo test`), scoped `clippy`, scoped `rustdoc` with
 //! `-D warnings`, and `deps --check` only on that subgraph. Heavy hosts
-//! (`yunta-desktop`, `yunta-web`) stay out of the run unless directly touched
+//! (`yunta-desktop`) stay out of the run unless directly touched
 //! by the diff.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,7 +17,7 @@ use crate::deps;
 use crate::{docs, schema, sdk, smells, tokens, workspace_root, Mode};
 
 /// Heavy host crates excluded from transitive fan-out unless directly edited.
-const HEAVY_HOSTS: &[&str] = &["yunta-desktop", "yunta-web"];
+const HEAVY_HOSTS: &[&str] = &["yunta-desktop"];
 
 /// Runs diff-aware quick verification over affected crates.
 pub fn run() -> Result<(), String> {

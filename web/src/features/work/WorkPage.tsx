@@ -271,9 +271,9 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                     type="search"
                     value={queryText}
                     onChange={(e) => updateSearch({ q: e.target.value })}
-                    placeholder="Filter by ID, branch, request…"
+                    placeholder="Filter runs…"
                     aria-label="Filter runs"
-                    className="w-56 rounded-sm border border-border-default bg-surface-base pl-8 pr-2.5 py-1.5 text-label text-ink-primary placeholder:text-ink-muted focus:border-border-focus focus:outline-none"
+                    className="w-52 rounded-sm border border-border-default bg-surface-base pl-8 pr-2.5 py-1.5 text-label text-ink-primary placeholder:text-ink-muted focus:border-border-focus focus:outline-none"
                   />
                 </div>
               </div>
@@ -313,7 +313,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
                           {RUN_GROUP_LABELS[groupKey]} ({items.length})
                         </h2>
                       </div>
-                      <ul className="divide-y divide-border-subtle rounded-md border border-border-subtle bg-surface-base">
+                      <ul className="divide-y divide-border-subtle border-y border-border-subtle">
                         {items.map((run) => (
                           <RunListRow
                             key={run.id}
@@ -712,7 +712,7 @@ function RunListRow({
             <div className="min-w-0 flex-1 space-y-1">
               <div className="flex flex-wrap items-center gap-2">
                 <TonePill tone={runStatusTone(run.status)}>
-                  {run.status === "waiting" ? "needs you" : run.status}
+                  {run.status === "waiting" ? "Needs you" : run.status}
                 </TonePill>
                 <Link
                   to="/runs/$runId"
@@ -735,13 +735,21 @@ function RunListRow({
                 <p className="truncate text-body text-ink-body">{run.request}</p>
               ) : null}
 
-              <div className="flex flex-wrap items-center gap-3 text-caption text-ink-muted tabular-nums">
-                <span>{run.tasks.length} tasks</span>
-                <span>{formatTokens(run.usage.weighted_tokens)} tokens</span>
-                {stopReasonText ? (
-                  <span className="text-tone-danger-fg">{stopReasonText}</span>
-                ) : null}
-              </div>
+              {run.tasks.length > 0 || run.usage.weighted_tokens > 0 || stopReasonText ? (
+                <div className="flex flex-wrap items-center gap-3 text-caption text-ink-muted tabular-nums">
+                  {run.tasks.length > 0 ? (
+                    <span>
+                      {run.tasks.length} {run.tasks.length === 1 ? "task" : "tasks"}
+                    </span>
+                  ) : null}
+                  {run.usage.weighted_tokens > 0 ? (
+                    <span>{formatTokens(run.usage.weighted_tokens)} tokens</span>
+                  ) : null}
+                  {stopReasonText ? (
+                    <span className="text-tone-danger-fg">{stopReasonText}</span>
+                  ) : null}
+                </div>
+              ) : null}
 
               {run.worker_recovery ? (
                 <div className="mt-1.5 flex items-center gap-2 rounded-sm border border-tone-warning-border bg-tone-warning-bg px-2.5 py-1 text-caption text-tone-warning-fg">

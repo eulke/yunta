@@ -22,7 +22,6 @@ serde-saphyr.workspace = true
 serde_json.workspace = true
 surco-core.workspace = true
 surco-tokens-export = { package = "surco-tokens", git = "https://github.com/eulke/surco", rev = "151e2007c742085d4407856f047f6dbc513a6d90" }
-surco-web = { workspace = true, features = ["build"] }
 syn = { workspace = true, features = ["clone-impls", "printing"] }
 tempfile.workspace = true
 tokio.workspace = true

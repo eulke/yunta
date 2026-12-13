@@ -121,6 +121,12 @@ export function isConflictError(error: unknown): boolean {
   return error instanceof YuntaRpcError && error.code === "conflict";
 }
 
+export function isFeatureDisabledError(error: unknown): boolean {
+  return (
+    error instanceof YuntaRpcError && error.code === "refused" && error.rule === "feature_disabled"
+  );
+}
+
 export function extractConflictFoundSha(error: unknown): string | null {
   if (!(error instanceof YuntaRpcError) || error.code !== "conflict") {
     return null;

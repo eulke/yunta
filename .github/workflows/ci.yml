@@ -66,8 +66,8 @@ jobs:
     - name: browser-capable crates compile for wasm32
       run: >-
         for crate in yunta-domain yunta-domain-wasm yunta-protocol yunta-client
-        yunta-render yunta-ui yunta-web; do cargo check -p "$crate" --target
-        wasm32-unknown-unknown --locked; done
+        yunta-render yunta-ui; do cargo check -p "$crate" --target wasm32-unknown-unknown
+        --locked; done
     - name: workflows pass actionlint
       run: >-
         docker run --rm -v "$PWD:/repo:ro" -w /repo
@@ -190,7 +190,7 @@ jobs:
       run: cargo test --workspace --locked
   web:
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -205,16 +205,14 @@ jobs:
     - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
       with:
         node-version: "24"
-    - name: test yunta-web static pages and fragua drawing parity
-      run: cargo test -p yunta-web --locked
     - name: test yunta-domain-wasm bindings
       run: cargo test -p yunta-domain-wasm --locked
-    - name: build release wasm32 web bundle and domain-wasm verifying gzip ceilings
+    - name: build domain-wasm and web SPA enforcing gzip budgets
       run: cargo xtask web
-    - name: typecheck, lint, test, and build web workspace
+    - name: install Chromium and run live Playwright E2E against yunta daemon
       run: >-
-        cd web && npm ci && npm run typecheck && npm run lint && npm run test && npm
-        run build
+        cargo build --bin yunta --locked && (cd web && npx playwright install
+        --with-deps chromium) && ./scripts/run-web-e2e.sh
   windows-client:
     runs-on: windows-latest
     timeout-minutes: 15
@@ -307,7 +305,7 @@ jobs:
         --locked
   package:
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -315,9 +313,15 @@ jobs:
         fetch-depth: 0
     - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
       with:
+        target: wasm32-unknown-unknown
         build-warnings: ""
         rustflags: ""
         cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+    - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+      with:
+        node-version: "24"
+    - name: build embedded browser workspace bundle into target/web-dist
+      run: cargo xtask web
     - name: build release yunta and yunta-worker and enforce binary size ceilings
       run: >-
         cargo build --release --locked --bin yunta --bin yunta-worker &&

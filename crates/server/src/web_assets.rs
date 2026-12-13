@@ -76,8 +76,7 @@ pub fn load_index_html_from(dist_dir: Option<&Path>, meta_csp: &str) -> Vec<u8> 
     }
 }
 
-/// Resolves a static asset path (either content-hashed Vite `/assets/*` or fixed
-/// `/boot.js`, `/surco.css`, `/pkg/yunta_web.js`, `/pkg/yunta_web_bg.wasm`) from
+/// Resolves a content-hashed static asset path under `/assets/*` from
 /// `YUNTA_WEB_DIST`, the embedded bundle, or on-disk `target/web-dist/`.
 #[must_use]
 pub fn load_static_asset(clean_path: &str) -> Option<ResolvedWebAsset> {
@@ -92,23 +91,14 @@ pub fn load_static_asset_from(
     clean_path: &str,
 ) -> Option<ResolvedWebAsset> {
     let rel = normalize_asset_rel_path(clean_path)?;
-    let is_vite_asset = rel.starts_with("assets/");
-    let is_wasm_asset = matches!(
-        rel.as_str(),
-        "boot.js" | "surco.css" | "pkg/yunta_web.js" | "pkg/yunta_web_bg.wasm"
-    );
-    if !is_vite_asset && !is_wasm_asset {
+    if !rel.starts_with("assets/") {
         return None;
     }
-    let mut bytes = load_raw_asset(dist_dir, &rel)?;
-    if rel == "boot.js" {
-        let text = String::from_utf8_lossy(&bytes);
-        bytes = text.replace("./pkg/", "/pkg/").into_bytes();
-    }
+    let bytes = load_raw_asset(dist_dir, &rel)?;
     Some(ResolvedWebAsset {
         content_type: content_type_for_path(&rel),
         bytes,
-        immutable: is_vite_asset,
+        immutable: true,
     })
 }
 
@@ -413,13 +403,13 @@ mod tests {
 
     #[test]
     fn rewrite_index_html_updates_csp_and_root_relative_assets() {
-        let raw = "<meta content=\"default-src 'none'\" http-equiv='content-security-policy'><link rel=\"stylesheet\" href=\"./surco.css\"><script type=\"module\" src='./boot.js'></script>";
+        let raw = "<meta content=\"default-src 'none'\" http-equiv='content-security-policy'><link rel=\"stylesheet\" href=\"./assets/index-abc.css\"><script type=\"module\" src='./assets/index-abc.js'></script>";
         let csp = build_web_csp_meta(Some("127.0.0.1:9999"), false);
         let rewritten = rewrite_index_html(raw, &csp);
         assert!(rewritten.contains("connect-src 'self' ws://127.0.0.1:9999"));
         assert!(!rewritten.contains("frame-ancestors"));
-        assert!(rewritten.contains("href=\"/surco.css\""));
-        assert!(rewritten.contains("src=\"/boot.js\""));
+        assert!(rewritten.contains("href=\"/assets/index-abc.css\""));
+        assert!(rewritten.contains("src=\"/assets/index-abc.js\""));
     }
 
     #[test]

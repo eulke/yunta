@@ -164,7 +164,7 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "browser-capable crates compile for wasm32",
-                run: "for crate in yunta-domain yunta-domain-wasm yunta-protocol yunta-client yunta-render yunta-ui yunta-web; do cargo check -p \"$crate\" --target wasm32-unknown-unknown --locked; done",
+                run: "for crate in yunta-domain yunta-domain-wasm yunta-protocol yunta-client yunta-render yunta-ui; do cargo check -p \"$crate\" --target wasm32-unknown-unknown --locked; done",
                 env: &[],
                 portable: true,
             },
@@ -255,7 +255,7 @@ pub(crate) const JOBS: &[Job] = &[
     Job {
         id: "web",
         os: Os::Linux,
-        timeout_minutes: 15,
+        timeout_minutes: 20,
         extra_targets: "wasm32-unknown-unknown",
         steps: &[
             Step::Action {
@@ -264,28 +264,22 @@ pub(crate) const JOBS: &[Job] = &[
                 local_cmd: None,
             },
             Step::Shell {
-                name: "test yunta-web static pages and fragua drawing parity",
-                run: "cargo test -p yunta-web --locked",
-                env: &[],
-                portable: true,
-            },
-            Step::Shell {
                 name: "test yunta-domain-wasm bindings",
                 run: "cargo test -p yunta-domain-wasm --locked",
                 env: &[],
                 portable: true,
             },
             Step::Shell {
-                name: "build release wasm32 web bundle and domain-wasm verifying gzip ceilings",
+                name: "build domain-wasm and web SPA enforcing gzip budgets",
                 run: "cargo xtask web",
                 env: &[],
                 portable: true,
             },
             Step::Shell {
-                name: "typecheck, lint, test, and build web workspace",
-                run: "cd web && npm ci && npm run typecheck && npm run lint && npm run test && npm run build",
+                name: "install Chromium and run live Playwright E2E against yunta daemon",
+                run: "cargo build --bin yunta --locked && (cd web && npx playwright install --with-deps chromium) && ./scripts/run-web-e2e.sh",
                 env: &[],
-                portable: true,
+                portable: false,
             },
         ],
     },
@@ -376,9 +370,20 @@ pub(crate) const JOBS: &[Job] = &[
     Job {
         id: "package",
         os: Os::Linux,
-        timeout_minutes: 20,
-        extra_targets: "",
+        timeout_minutes: 25,
+        extra_targets: "wasm32-unknown-unknown",
         steps: &[
+            Step::Action {
+                uses: "actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38",
+                with: &[("node-version", "24")],
+                local_cmd: None,
+            },
+            Step::Shell {
+                name: "build embedded browser workspace bundle into target/web-dist",
+                run: "cargo xtask web",
+                env: &[],
+                portable: true,
+            },
             Step::Shell {
                 name: "build release yunta and yunta-worker and enforce binary size ceilings",
                 run: "cargo build --release --locked --bin yunta --bin yunta-worker && yunta_bytes=$(wc -c < target/release/yunta) && worker_bytes=$(wc -c < target/release/yunta-worker) && echo \"yunta=$yunta_bytes bytes (ceiling 47185920)\" && echo \"yunta-worker=$worker_bytes bytes (ceiling 10485760)\" && test \"$yunta_bytes\" -le 47185920 && test \"$worker_bytes\" -le 10485760 && ./target/release/yunta --version && ./target/release/yunta-worker --version",

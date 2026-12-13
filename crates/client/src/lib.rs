@@ -5,7 +5,6 @@
 //!
 //! - `core`: Transport-free handshake, request builder, and revision-gap tracker (`wasm32`-ready).
 //! - `bridge`: Optional shared bridge command parser, fail-closed HMAC verifier, gate link minter, and `events.since`/`events.ack` polling loop (enabled by `https`).
-//! - `browser`: Optional browser HTTP/RPC framing transport (`wasm32`-ready, enabled by the `browser` feature).
 //! - `credentials`: Optional per-server short-lived OIDC credential store (`~/.yunta/credentials.json`, enabled by `https`).
 //! - `socket`: Optional Unix domain socket JSON-RPC 2.0 client (enabled by the `socket` feature).
 //! - `http`: Optional cross-platform HTTP/HTTPS (TLS 1.3) JSON-RPC 2.0 client with bearer auth (enabled by the `https` feature).
@@ -14,8 +13,6 @@
 
 #[cfg(feature = "https")]
 pub mod bridge;
-#[cfg(feature = "browser")]
-pub mod browser;
 pub mod core;
 #[cfg(feature = "https")]
 pub mod credentials;

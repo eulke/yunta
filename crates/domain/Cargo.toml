@@ -29,7 +29,6 @@ const-hex.workspace = true
 ed25519-compact.workspace = true
 gix-validate.workspace = true
 globset = { workspace = true, optional = true }
-humantime.workspace = true
 indexmap.workspace = true
 ipnet.workspace = true
 oci-spec = { workspace = true, optional = true }

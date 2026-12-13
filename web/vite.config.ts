@@ -9,7 +9,7 @@ export default defineConfig({
   base: "/",
   plugins: [react(), tailwindcss()],
   build: {
-    outDir: "dist",
+    outDir: "../target/web-dist",
     emptyOutDir: true,
     sourcemap: false,
   },
