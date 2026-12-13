@@ -1,4 +1,4 @@
-//! Entry point for the native `yunta-desktop` application.
+//! Entry point for the native GPUI `yunta-desktop` workstation.
 //!
 //! Defaults to connecting to the local Unix daemon with on-demand auto-start on
 //! macOS/Linux (matching CLI/TUI), reserving offline preview strictly for `--preview`.
@@ -9,9 +9,9 @@ use std::process::ExitCode;
 use clap::{ArgAction, Parser};
 use yunta_desktop::{default_geometry_path, launch_desktop, DaemonTarget, DesktopConfig};
 
-const ENV_HELP: &str = "Environment:\n  YUNTA_SOCKET: local daemon Unix socket path\n  YUNTA_SERVER: default remote team server URL\n  YUNTA_TOKEN: bearer token for remote servers\n  YUNTA_BIN: path to `yunta` binary used for local auto-start\n  YUNTA_DATA_DIR: directory storing desktop-geometry.json\n  YUNTA_DAEMON_IDLE_EXIT: auto-started daemon idle-exit timeout (default 15m)";
+const ENV_HELP: &str = "Environment:\n  YUNTA_SOCKET: local daemon Unix socket path\n  YUNTA_SERVER: default remote team server URL\n  YUNTA_TOKEN: bearer token for remote servers\n  YUNTA_BIN: path to `yunta` binary used for local auto-start\n  YUNTA_DATA_DIR: directory storing desktop-geometry.json\n  YUNTA_DAEMON_IDLE_EXIT: auto-started daemon idle-exit timeout (default 15m)\n  YUNTA_DESKTOP_QUIT_AFTER_MS: auto-quit timer in milliseconds for smoke checks";
 
-/// Native desktop host for Yunta.
+/// Native GPUI engineering workstation for Yunta.
 #[derive(Debug, Default, Parser)]
 #[command(name = "yunta-desktop", version, about, after_help = ENV_HELP)]
 struct ParsedArgs {
@@ -108,7 +108,7 @@ fn build_config_with_env(
             .clone()
             .unwrap_or_else(yunta_client::socket::default_socket_path);
         DaemonTarget::LocalSocket {
-            label: "local-daemon".to_string(),
+            label: "local".to_string(),
             path: socket,
             auto_start: !parsed.no_autostart,
         }
@@ -173,7 +173,6 @@ fn build_config_with_env(
         target,
         available_targets,
         geometry_path,
-        initial_session: "Today".to_string(),
         yunta_bin: parsed.yunta_bin,
     }
 }
@@ -215,11 +214,9 @@ mod tests {
         assert_eq!(default_cfg.target, DaemonTarget::OfflinePreview);
         assert!(default_cfg.geometry_path.is_some());
 
-        // Zero-arg parse succeeds cleanly.
         let zero_parsed = parse_args(&[]).expect("zero-arg desktop launch must parse");
         assert!(!zero_parsed.preview);
 
-        // Explicit `--socket` MUST override `YUNTA_SERVER` env var, and `--flag=value` must work.
         let sock_parsed = parse_args(&[
             "--socket=/tmp/override.sock".to_string(),
             "--no-autostart".to_string(),
@@ -266,7 +263,6 @@ mod tests {
         assert!(multi_cfg.target.is_remote());
         assert!(multi_cfg.available_targets.len() >= 3);
 
-        // Unknown flags, missing values, and empty inline values must fail clearly.
         assert!(parse_args(&["--bogus-flag".to_string()]).is_err());
         assert!(parse_args(&["--socket".to_string()]).is_err());
         assert!(parse_args(&["--socket=".to_string()]).is_err());

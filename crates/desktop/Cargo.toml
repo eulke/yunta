@@ -7,7 +7,7 @@ edition = "2021"
 rust-version = "1.100"
 license = "Apache-2.0"
 publish = false
-description = "Thin native desktop host mounting YuntaApp over surco-desktop across macOS, Linux, and Windows."
+description = "Native GPUI desktop engineering workstation for Yunta across macOS, Linux, and Windows."
 
 [[bin]]
 name = "yunta-desktop"
@@ -17,24 +17,34 @@ path = "src/main.rs"
 clap = { version = "4", default-features = false, features = ["derive", "std", "help", "usage", "error-context", "suggestions"] }
 directories = "6"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa", default-features = false }
+nucleo-matcher = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-surco-core = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
-surco-desktop = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
-surco-tokens = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
+surco-tokens = { git = "https://github.com/eulke/surco", tag = "v1.0.0" }
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+unicode-segmentation = "1"
 yunta-client = { path = "../client", features = ["https"] }
 yunta-domain = { path = "../domain" }
 yunta-protocol = { path = "../protocol" }
-yunta-render = { path = "../render" }
-yunta-ui = { path = "../ui" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa", default-features = false, features = ["font-kit", "runtime_shaders"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa", default-features = false, features = ["x11", "wayland"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
+portable-pty = "0.9"
+vt100 = "0.16"
 yunta-client = { path = "../client", features = ["https", "socket"] }
 
 [dev-dependencies]
-surco-test = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
-tempfile = "3"
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa", default-features = false, features = ["test-support"] }
 
 [lints.rust]
 unsafe_code = "forbid"

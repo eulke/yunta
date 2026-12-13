@@ -18,10 +18,12 @@
 //! 7. `yunta` (the CLI binary) pulls `yunta-server` only under `cfg(unix)`; its Windows
 //!    dependency graph never includes `exec`, `engine`, `store`, `sandbox`, `providers`,
 //!    or `workspace`.
-//! 8. Surco owns drawing: no Yunta crate depends directly on `unicode-width`, `ratatui`,
-//!    `crossterm`, or `gpui`. Browser bindings (`wasm-bindgen`, `wasm-bindgen-futures`,
-//!    `web-sys`, `js-sys`) are permitted only in `yunta-client`, `yunta-domain-wasm`,
-//!    and `yunta-web`.
+//! 8. Native desktop and browser runtime bindings stay strictly inside their owning
+//!    crates: `gpui`, `gpui_platform`, `portable-pty`, `vt100`, `tray-icon`, and
+//!    `tree-sitter*` are permitted only in `yunta-desktop`; browser bindings
+//!    (`wasm-bindgen`, `wasm-bindgen-futures`, `web-sys`, `js-sys`) are permitted
+//!    only in `yunta-client`, `yunta-domain-wasm`, and `yunta-web`; `unicode-width`,
+//!    `ratatui`, and `crossterm` remain forbidden outside their owning surface.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -85,10 +87,22 @@ const WASM_CRATES: &[&str] = &[
 
 const NATIVE_ONLY_DEPS: &[&str] = &["rusqlite", "rustix", "nix", "libproc", "sysinfo"];
 
-const DRAWING_FORBIDDEN_DEPS: &[&str] = &["unicode-width", "ratatui", "crossterm", "gpui"];
+const DRAWING_FORBIDDEN_DEPS: &[&str] = &["unicode-width", "ratatui", "crossterm"];
+
+const DESKTOP_ONLY_DEPS: &[&str] = &[
+    "gpui",
+    "gpui_platform",
+    "portable-pty",
+    "vt100",
+    "tray-icon",
+];
 
 const BROWSER_BINDING_DEPS: &[&str] =
     &["wasm-bindgen", "wasm-bindgen-futures", "web-sys", "js-sys"];
+
+fn is_desktop_only_dep(name: &str) -> bool {
+    DESKTOP_ONLY_DEPS.contains(&name) || name == "tree-sitter" || name.starts_with("tree-sitter-")
+}
 
 const WINDOWS_FORBIDDEN_ENGINE_CRATES: &[&str] = &[
     "yunta-exec",
@@ -266,12 +280,18 @@ pub(crate) fn check_metadata(meta: &Metadata) -> Vec<String> {
             }
         }
 
-        // Rule 8: Surco owns drawing and terminal/window/browser runtime bindings.
+        // Rule 8: runtime drawing, desktop-native, and browser bindings stay in their owners.
         if pkg_name != "xtask" && pkg_name != "yunta-testkit" {
             for dep in &normal_deps {
                 if DRAWING_FORBIDDEN_DEPS.contains(&dep.name.as_str()) {
                     violations.push(format!(
-                        "[rule 8] `{pkg_name}` depends on `{}`: Surco owns drawing, terminal, and window bindings",
+                        "[rule 8] `{pkg_name}` depends on `{}`: drawing and terminal bindings stay inside their owning surface",
+                        dep.name
+                    ));
+                }
+                if is_desktop_only_dep(dep.name.as_str()) && pkg_name != "yunta-desktop" {
+                    violations.push(format!(
+                        "[rule 8] `{pkg_name}` depends on `{}`: native GPUI desktop dependencies are permitted only in `yunta-desktop`",
                         dep.name
                     ));
                 }
@@ -522,20 +542,54 @@ mod tests {
     fn planted_rule_8_drawing_or_browser_bindings_outside_allowed_crates_fail() {
         let m = metadata_from_packages(
             vec![
-                pkg("yunta-tui", vec![dep("ratatui")]),
-                pkg("yunta-render", vec![dep("wasm-bindgen")]),
+                pkg("yunta-tui", vec![dep("ratatui"), dep("gpui")]),
+                pkg(
+                    "yunta-render",
+                    vec![dep("wasm-bindgen"), dep("tree-sitter-rust")],
+                ),
+                pkg(
+                    "yunta-engine",
+                    vec![dep("portable-pty"), dep("vt100"), dep("tray-icon")],
+                ),
                 pkg("yunta-domain-wasm", vec![dep("wasm-bindgen")]),
                 pkg("yunta-web", vec![dep("wasm-bindgen")]),
+                pkg(
+                    "yunta-desktop",
+                    vec![
+                        dep("gpui"),
+                        dep("gpui_platform"),
+                        dep("portable-pty"),
+                        dep("vt100"),
+                        dep("tray-icon"),
+                        dep("tree-sitter"),
+                        dep("tree-sitter-rust"),
+                    ],
+                ),
             ],
             None,
         );
         let v = check_metadata(&m);
-        assert_eq!(v.len(), 2, "{v:?}");
+        assert_eq!(v.len(), 7, "{v:?}");
         assert!(v
             .iter()
             .any(|s| s.contains("[rule 8]") && s.contains("ratatui")));
         assert!(v
             .iter()
+            .any(|s| s.contains("[rule 8]") && s.contains("gpui")));
+        assert!(v
+            .iter()
             .any(|s| s.contains("[rule 8]") && s.contains("wasm-bindgen")));
+        assert!(v
+            .iter()
+            .any(|s| s.contains("[rule 8]") && s.contains("tree-sitter-rust")));
+        assert!(v
+            .iter()
+            .any(|s| s.contains("[rule 8]") && s.contains("portable-pty")));
+        assert!(v
+            .iter()
+            .any(|s| s.contains("[rule 8]") && s.contains("vt100")));
+        assert!(v
+            .iter()
+            .any(|s| s.contains("[rule 8]") && s.contains("tray-icon")));
     }
 }

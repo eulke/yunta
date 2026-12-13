@@ -120,8 +120,9 @@ pub(super) fn discarded_results(text: &str) -> usize {
 /// - `git` is launched only by `crates/workspace`.
 /// - `sandbox-exec`, `bwrap`, `docker`, `podman`, `kubectl` are launched only by `crates/sandbox`.
 /// - Agent CLIs (`claude`, `codex`, `agy`) are launched only by `crates/providers`.
+/// - `portable_pty::CommandBuilder::new` is permitted only inside `crates/desktop/src/terminal/`.
 /// - Generic `Command::new` outside `workspace`, `sandbox`, `providers`, `server`, `cli`,
-///   `client` (daemon auto-start), `exec`, `testkit`, and `xtask` is rejected.
+///   `client` (daemon auto-start and local `$EDITOR` handoff), `exec`, `testkit`, and `xtask` is rejected.
 pub(super) fn command_new_outside_owner(root: &Path) -> Result<usize, String> {
     let mut total = 0usize;
     for dir in crate_src_dirs(root) {
@@ -137,11 +138,17 @@ pub(super) fn command_new_outside_owner(root: &Path) -> Result<usize, String> {
             if is_test_source(&path) {
                 continue;
             }
+            let rel_path = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
             let text = read_corpus(&path)?;
             let file = syn::parse_file(&text)
                 .map_err(|err| format!("cannot parse `{}` as Rust: {err}", path.display()))?;
             let mut visitor = CommandNewVisitor {
                 crate_name,
+                rel_path: &rel_path,
                 violations: 0,
             };
             visitor.visit_file(&file);
@@ -153,6 +160,7 @@ pub(super) fn command_new_outside_owner(root: &Path) -> Result<usize, String> {
 
 struct CommandNewVisitor<'a> {
     crate_name: &'a str,
+    rel_path: &'a str,
     violations: usize,
 }
 
@@ -179,7 +187,7 @@ impl<'ast> Visit<'ast> for CommandNewVisitor<'_> {
     }
 
     fn visit_expr_call(&mut self, node: &'ast ExprCall) {
-        if is_command_new_call(node) {
+        if let Some(kind) = command_spawn_kind(node) {
             let bin_lit = node.args.first().and_then(|arg| match arg {
                 Expr::Lit(lit) => match &lit.lit {
                     Lit::Str(s) => Some(s.value()),
@@ -187,7 +195,7 @@ impl<'ast> Visit<'ast> for CommandNewVisitor<'_> {
                 },
                 _ => None,
             });
-            if violates_command_owner(self.crate_name, bin_lit.as_deref()) {
+            if violates_command_owner(self.crate_name, self.rel_path, kind, bin_lit.as_deref()) {
                 self.violations += 1;
             }
         }
@@ -195,9 +203,15 @@ impl<'ast> Visit<'ast> for CommandNewVisitor<'_> {
     }
 }
 
-fn is_command_new_call(call: &ExprCall) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommandSpawnKind {
+    ProcessCommand,
+    PtyCommandBuilder,
+}
+
+fn command_spawn_kind(call: &ExprCall) -> Option<CommandSpawnKind> {
     let Expr::Path(ref p) = *call.func else {
-        return false;
+        return None;
     };
     let segs: Vec<String> = p
         .path
@@ -205,10 +219,24 @@ fn is_command_new_call(call: &ExprCall) -> bool {
         .iter()
         .map(|s| s.ident.to_string())
         .collect();
-    matches!(segs.as_slice(), [.., a, b] if a == "Command" && b == "new")
+    match segs.as_slice() {
+        [.., a, b] if a == "Command" && b == "new" => Some(CommandSpawnKind::ProcessCommand),
+        [.., a, b] if a == "CommandBuilder" && matches!(b.as_str(), "new" | "new_default_prog") => {
+            Some(CommandSpawnKind::PtyCommandBuilder)
+        }
+        _ => None,
+    }
 }
 
-fn violates_command_owner(crate_name: &str, bin_lit: Option<&str>) -> bool {
+fn violates_command_owner(
+    crate_name: &str,
+    rel_path: &str,
+    kind: CommandSpawnKind,
+    bin_lit: Option<&str>,
+) -> bool {
+    if kind == CommandSpawnKind::PtyCommandBuilder {
+        return !rel_path.starts_with("crates/desktop/src/terminal/");
+    }
     if let Some(bin) = bin_lit {
         if bin == "git" {
             return crate_name != "workspace";
@@ -235,24 +263,26 @@ fn violates_command_owner(crate_name: &str, bin_lit: Option<&str>) -> bool {
     )
 }
 
-/// Refuses `crates/ui` naming internal engine/domain run-state symbols (`fold`,
-/// `next`, `RunState`, `RunEvent`) instead of reading protocol views.
+/// Refuses `crates/ui` and `crates/desktop` naming internal engine/domain run-state
+/// symbols (`fold`, `next`, `RunState`, `RunEvent`) instead of reading protocol views.
 pub(super) fn ui_names_run_state(root: &Path) -> Result<usize, String> {
-    let ui_src = root.join("crates/ui/src");
-    if !ui_src.is_dir() {
-        return Ok(0);
-    }
     let mut total = 0usize;
-    for path in rs_files(&ui_src) {
-        if is_test_source(&path) {
+    for krate in ["ui", "desktop"] {
+        let src = root.join("crates").join(krate).join("src");
+        if !src.is_dir() {
             continue;
         }
-        let text = read_corpus(&path)?;
-        let file = syn::parse_file(&text)
-            .map_err(|err| format!("cannot parse `{}` as Rust: {err}", path.display()))?;
-        let mut visitor = UiRunStateVisitor { violations: 0 };
-        visitor.visit_file(&file);
-        total += visitor.violations;
+        for path in rs_files(&src) {
+            if is_test_source(&path) {
+                continue;
+            }
+            let text = read_corpus(&path)?;
+            let file = syn::parse_file(&text)
+                .map_err(|err| format!("cannot parse `{}` as Rust: {err}", path.display()))?;
+            let mut visitor = UiRunStateVisitor { violations: 0 };
+            visitor.visit_file(&file);
+            total += visitor.violations;
+        }
     }
     Ok(total)
 }
@@ -345,11 +375,11 @@ impl<'ast> Visit<'ast> for UiRunStateVisitor {
 }
 
 /// Refuses defining types named `Doc`, `Screen`, `Piece`, `Element`, `Line`,
-/// `Span`, or `Cells` inside presentation crates (`render`, `ui`, `tui`, `web`,
-/// `desktop`), keeping Surco as the single owner of UI primitives.
+/// `Span`, or `Cells` inside Surco-backed presentation crates (`render`, `ui`,
+/// `tui`, `web`), keeping Surco as the single owner of those primitives.
 pub(super) fn surco_shadow_type(root: &Path) -> Result<usize, String> {
     let mut total = 0usize;
-    for krate in ["render", "ui", "tui", "web", "desktop"] {
+    for krate in ["render", "ui", "tui", "web"] {
         let src = root.join("crates").join(krate).join("src");
         if !src.is_dir() {
             continue;
@@ -597,9 +627,17 @@ mod tests {
                     "crates/sandbox/src/lib.rs",
                     "fn f() { let _ = Command::new(\"bwrap\"); }\n",
                 ),
+                (
+                    "crates/desktop/src/terminal/pty_unix.rs",
+                    "fn f() { let _ = CommandBuilder::new(\"/bin/sh\"); }\n",
+                ),
+                (
+                    "crates/desktop/src/views/bad.rs",
+                    "fn f() { let _ = CommandBuilder::new(\"/bin/sh\"); let _ = Command::new(\"sh\"); }\n",
+                ),
             ],
         );
-        assert_eq!(command_new_outside_owner(root.path()).unwrap(), 2);
+        assert_eq!(command_new_outside_owner(root.path()).unwrap(), 4);
     }
 
     #[test]
@@ -611,10 +649,14 @@ mod tests {
                     "crates/ui/src/lib.rs",
                     "use yunta_domain::RunState;\npub struct Screen;\n",
                 ),
+                (
+                    "crates/desktop/src/lib.rs",
+                    "use yunta_domain::fold;\npub struct Line;\n",
+                ),
                 ("crates/render/src/lib.rs", "pub enum Doc { A }\n"),
             ],
         );
-        assert_eq!(ui_names_run_state(root.path()).unwrap(), 1);
+        assert_eq!(ui_names_run_state(root.path()).unwrap(), 2);
         assert_eq!(surco_shadow_type(root.path()).unwrap(), 2);
     }
 
