@@ -395,12 +395,12 @@ async fn remote_terminal_pane_never_spawns_local_pty_and_worktree_scan_resists_s
         );
     });
 
-    // Verify symlink cycle in a registered local project terminates cleanly without infinite loop.
-    #[cfg(unix)]
+    // Verify worktree file scanning works cleanly (and resists symlink cycles on Unix).
     {
         let dir = TempDir::new().unwrap();
         let sub = dir.path().join("loop_dir");
         std::fs::create_dir(&sub).unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(dir.path(), sub.join("back_to_root")).unwrap();
         std::fs::write(dir.path().join("hello.rs"), "fn main() {}\n").unwrap();
 
