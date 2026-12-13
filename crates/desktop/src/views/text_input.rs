@@ -39,6 +39,7 @@ pub struct TextInput {
     focus: FocusHandle,
     placeholder: String,
     multiline: bool,
+    submit_on_enter: bool,
     disabled: bool,
     text: String,
     cursor: usize,
@@ -70,6 +71,7 @@ impl TextInput {
             focus: cx.focus_handle(),
             placeholder: placeholder.into(),
             multiline,
+            submit_on_enter: true,
             disabled: false,
             text: String::new(),
             cursor: 0,
@@ -80,6 +82,14 @@ impl TextInput {
             last_bounds: None,
             theme,
         }
+    }
+
+    /// Configures whether plain `Enter` emits [`TextInputEvent::Submitted`] (`true`)
+    /// or inserts a newline (`false`, recommended for multiline YAML/code editors).
+    #[must_use]
+    pub fn with_submit_on_enter(mut self, submit_on_enter: bool) -> Self {
+        self.submit_on_enter = submit_on_enter;
+        self
     }
 
     /// Updates the resolved [`DesktopTheme`] for rendering.
@@ -408,7 +418,7 @@ impl TextInput {
                 cx.stop_propagation();
             }
             "enter" => {
-                if self.multiline && ks.modifiers.shift {
+                if self.multiline && (!self.submit_on_enter || ks.modifiers.shift) {
                     let sel = self.selected_range();
                     self.apply_edit(sel, "\n", cx);
                 } else {

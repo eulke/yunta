@@ -16,11 +16,18 @@ use std::time::{Duration, Instant};
 use gpui::AnyWindowHandle;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
+use yunta_domain::edit::{apply_edit, WorkflowEdit};
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::{DecisionId, OptionId, RunId};
+use yunta_domain::initiative::InitiativeView;
+use yunta_domain::knowledge::KnowledgeSourceSpec;
+use yunta_domain::learning::LearningProposal;
+use yunta_domain::metrics::MetricsSummaryView;
+use yunta_protocol::methods::{KnowledgeSearchHit, MergeQueueStatusView};
 use yunta_protocol::views::{
-    DaemonStatusView, DecisionSummaryView, DecisionView, RunView, SubscriptionEvent, VoiceMessage,
-    WorkflowSummaryView,
+    ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, PackSummary,
+    ProviderStatusView, RunView, SubscriptionEvent, VoiceMessage, WorkflowCheckView,
+    WorkflowDiagnosticView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
 
 use crate::actions::PRIMARY_MOD_LABEL;
@@ -50,8 +57,407 @@ const MAX_SCANNED_WORKTREE_DIRS: usize = 500;
 /// Maximum bytes read from disk when previewing a local worktree file buffer (`64 KiB`).
 const MAX_FILE_PREVIEW_BYTES: usize = 64 * 1024;
 
+/// Maximum undo snapshots retained per open workflow canvas editor (`64`).
+const MAX_WORKFLOW_UNDO_DEPTH: usize = 64;
+
 /// Synthetic session identifier used when no runs exist yet.
 pub const OVERVIEW_SESSION_ID: &str = "workspace";
+
+/// On-demand control-plane sections reachable instantaneously via `Cmd+K` or `Cmd+,`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FactorySection {
+    Work,
+    Health,
+    Knowledge,
+    Settings,
+    Packs,
+    Providers,
+}
+
+impl FactorySection {
+    /// Ordered list of all six on-demand control-plane sections.
+    pub const ALL: [Self; 6] = [
+        Self::Work,
+        Self::Health,
+        Self::Knowledge,
+        Self::Settings,
+        Self::Packs,
+        Self::Providers,
+    ];
+
+    /// Short title shown in tabs, headers, and `Cmd+K`.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Work => "Work",
+            Self::Health => "Health",
+            Self::Knowledge => "Knowledge",
+            Self::Settings => "Settings",
+            Self::Packs => "Packs",
+            Self::Providers => "Providers",
+        }
+    }
+
+    /// Concise description shown in `Cmd+K` search results.
+    #[must_use]
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::Work => "Runs, merge queue, and multi-repository initiatives",
+            Self::Health => "Four-quadrant flow, quality, harness, and token telemetry",
+            Self::Knowledge => "Federated knowledge sources, search, and learning proposals",
+            Self::Settings => "Three-scope Person, Project, and Organization configuration",
+            Self::Packs => "Installed workflow and prompt packs",
+            Self::Providers => "Configured provider CLIs, egress hosts, and IPC status",
+        }
+    }
+
+    /// Single-character glyph shown on tabs.
+    #[must_use]
+    pub const fn glyph(self) -> &'static str {
+        match self {
+            Self::Work => "▤",
+            Self::Health => "◈",
+            Self::Knowledge => "✦",
+            Self::Settings => "⚙",
+            Self::Packs => "⊞",
+            Self::Providers => "◉",
+        }
+    }
+}
+
+/// Active subtab inside the on-demand `Work` factory view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkSubtab {
+    Runs,
+    MergeQueue,
+    Initiatives,
+}
+
+/// Configuration layer scope selectable inside the `Settings` view (`Cmd+,`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ConfigScope {
+    Person,
+    Project,
+    Organization,
+}
+
+impl ConfigScope {
+    /// Ordered list of all three configuration scopes.
+    pub const ALL: [Self; 3] = [Self::Person, Self::Project, Self::Organization];
+
+    /// Protocol scope string accepted by `config.get` and `config.save`.
+    #[must_use]
+    pub const fn api_scope(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::Project => "project",
+            Self::Organization => "org",
+        }
+    }
+
+    /// Human-readable tab label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Person => "Person",
+            Self::Project => "Project",
+            Self::Organization => "Organization",
+        }
+    }
+}
+
+/// Diff presentation mode inside the GPU Plan Review Desk (`Cmd+Shift+D`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffViewMode {
+    Unified,
+    Split,
+}
+
+impl DiffViewMode {
+    /// Toggles between unified and side-by-side split diff modes.
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Unified => Self::Split,
+            Self::Split => Self::Unified,
+        }
+    }
+
+    /// Concise button label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Unified => "Unified",
+            Self::Split => "Split",
+        }
+    }
+}
+
+/// All seven places inside the Plan Review Desk navigation rail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PlanPlace {
+    Summary,
+    Design,
+    Tasks,
+    Diff,
+    Proof,
+    Questions,
+    FindingsNotes,
+}
+
+impl PlanPlace {
+    /// Complete ordered list of all seven Plan Review Desk places.
+    pub const ALL: [Self; 7] = [
+        Self::Summary,
+        Self::Design,
+        Self::Tasks,
+        Self::Diff,
+        Self::Proof,
+        Self::Questions,
+        Self::FindingsNotes,
+    ];
+
+    /// Display title rendered inside the left place rail.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Summary => "Summary",
+            Self::Design => "Design",
+            Self::Tasks => "Tasks",
+            Self::Diff => "Code Diff",
+            Self::Proof => "Proof",
+            Self::Questions => "Questions",
+            Self::FindingsNotes => "Findings & Notes",
+        }
+    }
+
+    /// Stable key recorded in `SessionContinuity::opened_places`.
+    #[must_use]
+    pub const fn place_key(self) -> &'static str {
+        match self {
+            Self::Summary => "summary",
+            Self::Design => "design",
+            Self::Tasks => "tasks",
+            Self::Diff => "diff",
+            Self::Proof => "proof",
+            Self::Questions => "questions",
+            Self::FindingsNotes => "findings",
+        }
+    }
+}
+
+/// Interactive state for the Plan Review Desk shared between main and tear-off windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanReviewUiState {
+    pub active_place: PlanPlace,
+    pub diff_mode: DiffViewMode,
+    pub show_proof: bool,
+    pub active_diff_file: Option<String>,
+    pub selected_line_anchor: Option<usize>,
+    pub selected_line_end: Option<usize>,
+    pub note_composer_open: bool,
+    pub note_composer_text: String,
+    pub rail_window_offset: usize,
+}
+
+impl Default for PlanReviewUiState {
+    fn default() -> Self {
+        Self {
+            active_place: PlanPlace::Summary,
+            diff_mode: DiffViewMode::Unified,
+            show_proof: true,
+            active_diff_file: None,
+            selected_line_anchor: None,
+            selected_line_end: None,
+            note_composer_open: false,
+            note_composer_text: String::new(),
+            rail_window_offset: 0,
+        }
+    }
+}
+
+/// Interactive state for one open workflow DAG canvas + synced lossless YAML editor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkflowEditorState {
+    pub name: String,
+    pub place: WorkflowPlace,
+    pub saved_source: String,
+    pub draft_source: String,
+    pub revision: Option<String>,
+    pub check_view: Option<WorkflowCheckView>,
+    pub selected_node: Option<String>,
+    pub connect_from_node: Option<String>,
+    pub zoom: f32,
+    pub pan_x: f32,
+    pub pan_y: f32,
+    pub undo_stack: Vec<String>,
+    pub redo_stack: Vec<String>,
+    pub conflict_notice: Option<String>,
+    pub conflict_found_revision: Option<Option<String>>,
+    pub show_yaml_pane: bool,
+}
+
+impl WorkflowEditorState {
+    /// Initializes an editor from a loaded [`WorkflowSourceView`].
+    #[must_use]
+    pub fn from_source_view(view: WorkflowSourceView) -> Self {
+        let mut st = Self {
+            name: view.name,
+            place: view.place,
+            saved_source: view.source.clone(),
+            draft_source: view.source,
+            revision: Some(view.revision),
+            check_view: None,
+            selected_node: None,
+            connect_from_node: None,
+            zoom: 1.0,
+            pan_x: 24.0,
+            pan_y: 24.0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            conflict_notice: None,
+            conflict_found_revision: None,
+            show_yaml_pane: true,
+        };
+        st.run_local_check();
+        st
+    }
+
+    /// Returns `true` when unsaved edits exist relative to the last loaded or saved revision.
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        self.draft_source != self.saved_source
+    }
+
+    /// Clears CAS save conflict banners (invoked on edit or save-place change).
+    pub fn clear_conflict(&mut self) {
+        self.conflict_notice = None;
+        self.conflict_found_revision = None;
+    }
+
+    /// Switches target save place (`Project` vs `Person`), clears stale CAS conflicts,
+    /// and clears the prior place's revision so saves against the new place do not send
+    /// the old place's SHA-256.
+    pub fn set_place(&mut self, place: WorkflowPlace) {
+        if self.place != place {
+            self.place = place;
+            self.revision = None;
+            self.clear_conflict();
+        }
+    }
+
+    /// Applies one comment-preserving [`WorkflowEdit`] to `draft_source`, pushing undo history
+    /// and refreshing local diagnostics immediately.
+    pub fn apply_workflow_edit(&mut self, edit: &WorkflowEdit) -> Result<(), String> {
+        let updated = apply_edit(&self.draft_source, edit).map_err(|err| err.to_string())?;
+        if updated != self.draft_source {
+            self.push_undo(self.draft_source.clone());
+            self.draft_source = updated;
+            self.redo_stack.clear();
+            self.clear_conflict();
+            self.run_local_check();
+        }
+        Ok(())
+    }
+
+    /// Replaces `draft_source` from raw YAML text edits, recording undo state and clearing conflicts.
+    pub fn set_draft_source(&mut self, next: String) {
+        if next == self.draft_source {
+            return;
+        }
+        self.push_undo(self.draft_source.clone());
+        self.draft_source = next;
+        self.redo_stack.clear();
+        self.clear_conflict();
+        self.run_local_check();
+    }
+
+    /// Undoes the previous workflow YAML edit.
+    pub fn undo(&mut self) {
+        if let Some(prev) = self.undo_stack.pop() {
+            self.redo_stack.push(self.draft_source.clone());
+            self.draft_source = prev;
+            self.clear_conflict();
+            self.run_local_check();
+        }
+    }
+
+    /// Re-applies the last undone workflow YAML edit.
+    pub fn redo(&mut self) {
+        if let Some(next) = self.redo_stack.pop() {
+            self.push_undo(self.draft_source.clone());
+            self.draft_source = next;
+            self.clear_conflict();
+            self.run_local_check();
+        }
+    }
+
+    /// Runs instant client-side workflow validation via `yunta_domain::workflow::parse_workflow`.
+    pub fn run_local_check(&mut self) {
+        match yunta_domain::workflow::parse_workflow(&self.draft_source) {
+            Ok(_) => {
+                self.check_view = Some(WorkflowCheckView {
+                    ok: true,
+                    diagnostics: Vec::new(),
+                });
+            }
+            Err(err) => {
+                self.check_view = Some(WorkflowCheckView {
+                    ok: false,
+                    diagnostics: vec![WorkflowDiagnosticView {
+                        rule: "workflow_syntax".to_string(),
+                        message: err.to_string(),
+                        fix: "Fix the YAML syntax or schema rule highlighted in the editor."
+                            .to_string(),
+                    }],
+                });
+            }
+        }
+    }
+
+    fn push_undo(&mut self, snapshot: String) {
+        self.undo_stack.push(snapshot);
+        if self.undo_stack.len() > MAX_WORKFLOW_UNDO_DEPTH {
+            self.undo_stack.remove(0);
+        }
+    }
+}
+
+/// Interactive state for one configuration scope inside the `Settings` view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigScopeEditorState {
+    pub scope: ConfigScope,
+    pub saved_source: String,
+    pub draft_source: String,
+    pub revision: Option<String>,
+    pub read_only: bool,
+    pub conflict_notice: Option<String>,
+    pub conflict_found_revision: Option<Option<String>>,
+    pub show_diff_preview: bool,
+}
+
+impl ConfigScopeEditorState {
+    /// Creates an editor state from a loaded [`ConfigSourceView`].
+    #[must_use]
+    pub fn from_source_view(scope: ConfigScope, view: ConfigSourceView) -> Self {
+        Self {
+            scope,
+            saved_source: view.source.clone(),
+            draft_source: view.source,
+            revision: view.revision,
+            read_only: scope == ConfigScope::Organization,
+            conflict_notice: None,
+            conflict_found_revision: None,
+            show_diff_preview: false,
+        }
+    }
+
+    /// Returns `true` when editable draft text differs from the saved revision.
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        !self.read_only && self.draft_source != self.saved_source
+    }
+}
 
 /// Descriptor of a daemon target surfaced in the titlebar switcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +547,9 @@ pub enum TabKind {
     Workflow {
         name: String,
     },
+    FactoryView {
+        section: FactorySection,
+    },
 }
 
 /// One tab open in a session's center pane group.
@@ -210,6 +619,17 @@ impl EditorTab {
         }
     }
 
+    /// Creates an on-demand factory control-plane view tab for `section`.
+    #[must_use]
+    pub fn factory_view(section: FactorySection) -> Self {
+        Self {
+            id: format!("factory:{}", section.label().to_ascii_lowercase()),
+            title: section.label().to_string(),
+            kind: TabKind::FactoryView { section },
+            dirty: false,
+        }
+    }
+
     /// Short glyph displayed beside the tab title.
     #[must_use]
     pub const fn glyph(&self) -> &'static str {
@@ -218,6 +638,7 @@ impl EditorTab {
             TabKind::Session { .. } => "●",
             TabKind::File { .. } => "≡",
             TabKind::Workflow { .. } => "◇",
+            TabKind::FactoryView { section } => section.glyph(),
         }
     }
 }
@@ -460,6 +881,9 @@ pub struct ArmedConfirmation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmationBlockReason {
     NotArmed,
+    ReadOnlyAccess,
+    DecisionClosed,
+    OptionNotOffered,
     FocusOutsideDialog,
     WrongSourceWindow,
     KeyRepeatIgnored,
@@ -468,6 +892,35 @@ pub enum ConfirmationBlockReason {
     StaleReviewRevision,
     DaemonSwitched,
     AlreadySubmitting,
+    UnansweredRequiredQuestions,
+}
+
+impl ConfirmationBlockReason {
+    /// Concise operator-facing explanation shown inside the Layer 2 sheet when blocked.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::NotArmed => "No decision option is armed.",
+            Self::ReadOnlyAccess => "Read-only role: signing decisions is disabled.",
+            Self::DecisionClosed => "Decision has already been resolved or closed.",
+            Self::OptionNotOffered => "Selected option is not offered on this decision menu.",
+            Self::FocusOutsideDialog => {
+                "Click inside the confirmation dialog before pressing Cmd/Ctrl+Enter."
+            }
+            Self::WrongSourceWindow => "Confirm from the window where this option was armed.",
+            Self::KeyRepeatIgnored => "Release and press Cmd/Ctrl+Enter once to confirm.",
+            Self::ArmLockActive => "Safety lock active (400ms) after arming.",
+            Self::UnopenedNotAcknowledged => {
+                "Review or acknowledge all unopened places before confirming."
+            }
+            Self::StaleReviewRevision => {
+                "Review state changed; re-arm to confirm the latest revision."
+            }
+            Self::DaemonSwitched => "Active daemon switched; re-arm against the current daemon.",
+            Self::AlreadySubmitting => "Submission already in progress.",
+            Self::UnansweredRequiredQuestions => "Answer all required questions before proceeding.",
+        }
+    }
 }
 
 /// Subtle transient banner shown inside the status strip without stealing focus.
@@ -482,6 +935,7 @@ pub struct StatusNotice {
 pub enum PaletteGroup {
     Sessions,
     Decisions,
+    Views,
     Files,
     Workflows,
     Commands,
@@ -494,6 +948,7 @@ impl PaletteGroup {
         match self {
             Self::Sessions => "Sessions",
             Self::Decisions => "Decisions",
+            Self::Views => "Views",
             Self::Files => "Files",
             Self::Workflows => "Workflows",
             Self::Commands => "Commands",
@@ -509,6 +964,7 @@ pub enum PaletteTarget {
         run_id: RunId,
         decision_id: DecisionId,
     },
+    OpenFactoryView(FactorySection),
     OpenFile(String),
     OpenWorkflow(String),
     RunCommand(PaletteCommand),
@@ -598,6 +1054,26 @@ pub struct DesktopStore {
     pub torn_off_tabs: BTreeMap<u64, TornOffTab>,
     pub review_rev: u64,
     pub armed_confirmation: Option<ArmedConfirmation>,
+
+    pub plan_review_ui: PlanReviewUiState,
+    pub pending_plan_jump: Option<(WindowOrigin, PlanPlace, Option<String>)>,
+    pub stale_decisions: BTreeSet<DecisionId>,
+    pub health_policy_off: Option<String>,
+    pub workflow_editors: BTreeMap<String, WorkflowEditorState>,
+    pub config_editors: BTreeMap<ConfigScope, ConfigScopeEditorState>,
+    pub active_settings_scope: ConfigScope,
+    pub metrics_summary: Option<MetricsSummaryView>,
+    pub health_table_mode: bool,
+    pub knowledge_sources: Vec<KnowledgeSourceSpec>,
+    pub knowledge_hits: Vec<KnowledgeSearchHit>,
+    pub knowledge_query: String,
+    pub learning_proposals: Vec<LearningProposal>,
+    pub merge_queue: Option<MergeQueueStatusView>,
+    pub initiatives: Vec<InitiativeView>,
+    pub packs: Vec<PackSummary>,
+    pub providers: Vec<ProviderStatusView>,
+    pub work_subtab: WorkSubtab,
+    pub work_status_filter: Option<RunStatus>,
 }
 
 impl DesktopStore {
@@ -665,6 +1141,25 @@ impl DesktopStore {
             torn_off_tabs: BTreeMap::new(),
             review_rev: 1,
             armed_confirmation: None,
+            plan_review_ui: PlanReviewUiState::default(),
+            pending_plan_jump: None,
+            stale_decisions: BTreeSet::new(),
+            health_policy_off: None,
+            workflow_editors: BTreeMap::new(),
+            config_editors: BTreeMap::new(),
+            active_settings_scope: ConfigScope::Project,
+            metrics_summary: None,
+            health_table_mode: false,
+            knowledge_sources: Vec::new(),
+            knowledge_hits: Vec::new(),
+            knowledge_query: String::new(),
+            learning_proposals: Vec::new(),
+            merge_queue: None,
+            initiatives: Vec::new(),
+            packs: Vec::new(),
+            providers: Vec::new(),
+            work_subtab: WorkSubtab::Runs,
+            work_status_filter: None,
         };
 
         store.sessions.insert(
@@ -707,6 +1202,23 @@ impl DesktopStore {
         self.voice_streams = data.voice;
         self.file_trees = data.files;
         self.cached_file_contents = data.file_contents;
+        self.workflow_editors = data
+            .workflow_sources
+            .into_iter()
+            .map(|src| (src.name.clone(), WorkflowEditorState::from_source_view(src)))
+            .collect();
+        self.config_editors = data
+            .config_sources
+            .into_iter()
+            .map(|(scope, src)| (scope, ConfigScopeEditorState::from_source_view(scope, src)))
+            .collect();
+        self.metrics_summary = Some(data.metrics_summary);
+        self.knowledge_sources = data.knowledge_sources;
+        self.learning_proposals = data.learning_proposals;
+        self.merge_queue = Some(data.merge_queue);
+        self.initiatives = data.initiatives;
+        self.packs = data.packs;
+        self.providers = data.providers;
         self.apply_runs_snapshot(data.runs);
         self.connection_state = ConnectionState::Preview;
         self.operational_state = OperationalState::Normal;
@@ -873,10 +1385,162 @@ impl DesktopStore {
         self.pending_popover_open = false;
     }
 
-    /// Opens a workflow YAML tab inside the active session.
+    /// Opens a workflow YAML + GPU DAG canvas tab inside the active session.
     pub fn open_workflow_tab(&mut self, name: String) {
         let session = self.active_session_mut();
         session.open_or_focus_tab(EditorTab::workflow(name));
+    }
+
+    /// Opens an on-demand factory control-plane view tab (`Work`, `Health`, `Knowledge`,
+    /// `Settings`, `Packs`, `Providers`) inside the active session.
+    pub fn open_factory_tab(&mut self, section: FactorySection) {
+        let session = self.active_session_mut();
+        session.open_or_focus_tab(EditorTab::factory_view(section));
+    }
+
+    /// Returns the scoped answer stored for `(decision_id, question_id)`.
+    #[must_use]
+    pub fn question_answer(
+        &self,
+        run_id: &RunId,
+        decision_id: &DecisionId,
+        question_id: &str,
+    ) -> Option<&str> {
+        let map = &self.sessions.get(run_id.as_str())?.question_answers;
+        let scoped = scoped_question_key(decision_id, question_id);
+        map.get(&scoped)
+            .or_else(|| map.get(question_id))
+            .map(String::as_str)
+    }
+
+    /// Returns only the answers belonging to `decision_id`'s declared questions so stale
+    /// answers from previous decisions in the same run never leak into `decision.resolve`.
+    #[must_use]
+    pub fn answers_for_decision(
+        &self,
+        run_id: &RunId,
+        decision_id: &DecisionId,
+    ) -> BTreeMap<String, serde_json::Value> {
+        let Some(dec) = self.loaded_decisions.get(decision_id) else {
+            return BTreeMap::new();
+        };
+        let Some(ref qdoc) = dec.questions else {
+            return BTreeMap::new();
+        };
+        let mut out = BTreeMap::new();
+        for q in &qdoc.questions {
+            let qid = q.id.as_str();
+            if let Some(val) = self.question_answer(run_id, decision_id, qid) {
+                if !val.trim().is_empty() {
+                    out.insert(qid.to_string(), serde_json::Value::String(val.to_string()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns any required question IDs on `decision_id` that have neither an explicit
+    /// operator answer nor an `assumes` default.
+    #[must_use]
+    pub fn unanswered_required_questions(
+        &self,
+        run_id: &RunId,
+        decision_id: &DecisionId,
+    ) -> Vec<String> {
+        let Some(dec) = self.loaded_decisions.get(decision_id) else {
+            return Vec::new();
+        };
+        let Some(ref qdoc) = dec.questions else {
+            return Vec::new();
+        };
+        qdoc.questions
+            .iter()
+            .filter(|q| {
+                if !q.required || q.assumes.is_some() {
+                    return false;
+                }
+                let qid = q.id.as_str();
+                self.question_answer(run_id, decision_id, qid)
+                    .is_none_or(|val| val.trim().is_empty())
+            })
+            .map(|q| q.id.to_string())
+            .collect()
+    }
+
+    /// Picks the canonical offered option from `decision_id`'s menu for keyboard shortcuts
+    /// (`want_adjust = false` selects the primary forward/answer option; `want_adjust = true`
+    /// selects the primary adjustment/loopback option).
+    #[must_use]
+    pub fn preferred_arm_option(
+        &self,
+        decision_id: &DecisionId,
+        want_adjust: bool,
+    ) -> Option<OptionId> {
+        let dec = self.loaded_decisions.get(decision_id)?;
+        if !dec.open {
+            return None;
+        }
+        if want_adjust {
+            dec.menu
+                .iter()
+                .find(|m| m.offered && (m.option.as_str() == "adjust" || m.next_round.is_some()))
+                .or_else(|| {
+                    dec.menu
+                        .iter()
+                        .find(|m| m.offered && m.option.as_str().contains("revise"))
+                })
+                .map(|m| m.option.clone())
+        } else {
+            dec.menu
+                .iter()
+                .find(|m| m.offered && m.recommended)
+                .or_else(|| {
+                    dec.menu.iter().find(|m| {
+                        m.offered
+                            && matches!(
+                                m.option.as_str(),
+                                "answer" | "approve" | "ship" | "proceed"
+                            )
+                    })
+                })
+                .or_else(|| {
+                    dec.menu
+                        .iter()
+                        .find(|m| m.offered && m.next_round.is_none())
+                })
+                .or_else(|| dec.menu.iter().find(|m| m.offered))
+                .map(|m| m.option.clone())
+        }
+    }
+
+    /// Validates whether `(run_id, decision_id, option)` may be armed for Layer 2 confirmation.
+    pub fn can_arm_confirmation(
+        &self,
+        decision_id: &DecisionId,
+        option: &OptionId,
+    ) -> Result<(), String> {
+        if matches!(self.operational_state, OperationalState::ReadOnly(_)) {
+            return Err("Read-only role: signing decisions is disabled.".to_string());
+        }
+        if let Some(dec) = self.loaded_decisions.get(decision_id) {
+            if !dec.open {
+                return Err("Decision is already resolved.".to_string());
+            }
+            if !dec.menu.is_empty() {
+                match dec.menu.iter().find(|m| &m.option == option) {
+                    Some(entry) if entry.offered => {}
+                    Some(entry) => {
+                        return Err(entry.not_offered_reason.clone().unwrap_or_else(|| {
+                            format!("Option `{option}` is not currently offered.")
+                        }));
+                    }
+                    None => {
+                        return Err(format!("Option `{option}` is not on this decision menu."));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Toggles splitting the active tab into the right-hand split pane (`Cmd+\`).
@@ -899,6 +1563,20 @@ impl DesktopStore {
         self.active_session_mut()
             .note_drafts
             .insert(passage_key, text);
+        self.invalidate_review_arm();
+    }
+
+    /// Updates a structured question answer scoped to `decision_id` and invalidates any armed confirmation.
+    pub fn set_question_answer_for_decision(
+        &mut self,
+        decision_id: &DecisionId,
+        question_id: &str,
+        answer: String,
+    ) {
+        let key = scoped_question_key(decision_id, question_id);
+        self.active_session_mut()
+            .question_answers
+            .insert(key, answer);
         self.invalidate_review_arm();
     }
 
@@ -973,10 +1651,12 @@ impl DesktopStore {
         }
 
         if self.runs.is_empty() && !self.active_daemon.is_preview {
-            self.operational_state = OperationalState::Empty;
+            if !matches!(self.operational_state, OperationalState::ReadOnly(_)) {
+                self.operational_state = OperationalState::Empty;
+            }
         } else if matches!(
             self.operational_state,
-            OperationalState::Loading | OperationalState::Empty
+            OperationalState::Loading | OperationalState::Empty | OperationalState::Error(_)
         ) {
             self.operational_state = OperationalState::Normal;
         }
@@ -985,12 +1665,36 @@ impl DesktopStore {
 
     /// Applies a single live `RunView` update without clobbering any local editor/draft continuity.
     pub fn apply_run_update(&mut self, run: RunView) {
+        let prev_open = self
+            .open_decisions
+            .get(&run.id)
+            .cloned()
+            .unwrap_or_default();
         let open: Vec<DecisionSummaryView> =
             run.decisions.iter().filter(|d| d.open).cloned().collect();
+        let decisions_changed = prev_open != open;
         if open.is_empty() {
             self.open_decisions.remove(&run.id);
         } else {
             self.open_decisions.insert(run.id.clone(), open);
+        }
+        for summary in &run.decisions {
+            if let Some(loaded) = self.loaded_decisions.get(&summary.id) {
+                if loaded.open != summary.open
+                    || loaded.notes.len() != summary.note_count
+                    || loaded.resolved_option != summary.resolved_option
+                {
+                    self.stale_decisions.insert(summary.id.clone());
+                }
+            }
+        }
+        if decisions_changed
+            && self
+                .armed_confirmation
+                .as_ref()
+                .is_some_and(|arm| arm.run_id == run.id)
+        {
+            self.invalidate_review_arm();
         }
 
         let key = run.id.as_str().to_string();
@@ -1028,10 +1732,24 @@ impl DesktopStore {
 
     /// Applies a loaded full [`DecisionView`].
     pub fn apply_decision_loaded(&mut self, decision: DecisionView) {
+        self.stale_decisions.remove(&decision.id);
         if let Some(prev) = self.loaded_decisions.get(&decision.id) {
             if prev != &decision {
                 self.invalidate_review_arm();
             }
+        }
+        let is_round_3 = decision.open
+            && decision
+                .menu
+                .iter()
+                .any(|m| m.next_round.is_some_and(|r| r >= 3));
+        if is_round_3 && matches!(self.operational_state, OperationalState::Normal) {
+            self.operational_state = OperationalState::Round3(
+                "Final adjustment round available: review changes carefully before signing."
+                    .to_string(),
+            );
+        } else if !decision.open && matches!(self.operational_state, OperationalState::Round3(_)) {
+            self.operational_state = OperationalState::Normal;
         }
         self.loaded_decisions.insert(decision.id.clone(), decision);
     }
@@ -1050,6 +1768,16 @@ impl DesktopStore {
             SubscriptionEvent::DecisionsChanged {
                 run_id, decisions, ..
             } => {
+                for summary in &decisions {
+                    if let Some(loaded) = self.loaded_decisions.get(&summary.id) {
+                        if loaded.open != summary.open
+                            || loaded.notes.len() != summary.note_count
+                            || loaded.resolved_option != summary.resolved_option
+                        {
+                            self.stale_decisions.insert(summary.id.clone());
+                        }
+                    }
+                }
                 let open: Vec<DecisionSummaryView> =
                     decisions.into_iter().filter(|d| d.open).collect();
                 if open.is_empty() {
@@ -1113,6 +1841,19 @@ impl DesktopStore {
         self.voice_streams.clear();
         self.file_trees.clear();
         self.cached_file_contents.clear();
+        self.workflow_editors.clear();
+        self.config_editors.clear();
+        self.stale_decisions.clear();
+        self.health_policy_off = None;
+        self.pending_plan_jump = None;
+        self.metrics_summary = None;
+        self.knowledge_sources.clear();
+        self.knowledge_hits.clear();
+        self.learning_proposals.clear();
+        self.merge_queue = None;
+        self.initiatives.clear();
+        self.packs.clear();
+        self.providers.clear();
         self.sessions.clear();
         self.session_tabs.clear();
         self.sessions.insert(
@@ -1227,6 +1968,9 @@ impl DesktopStore {
 
     /// Arms the Layer 2 confirmation modal for `(run_id, decision_id, option)` strictly scoped
     /// to `source_window`, current `review_rev`, and active daemon.
+    ///
+    /// Enforces `ReadOnly`, `dec.open`, and `dec.menu` offered checks identically across
+    /// buttons, keyboard shortcuts, and OS menus.
     pub fn arm_confirmation(
         &mut self,
         run_id: RunId,
@@ -1235,6 +1979,13 @@ impl DesktopStore {
         source_window: WindowOrigin,
         now: Instant,
     ) {
+        if let Err(reason) = self.can_arm_confirmation(&decision_id, &option) {
+            self.status_notice = Some(StatusNotice {
+                message: reason,
+                is_error: true,
+            });
+            return;
+        }
         let opened = self
             .sessions
             .get(run_id.as_str())
@@ -1348,7 +2099,7 @@ impl DesktopStore {
         self.armed_confirmation = None;
     }
 
-    /// Enforces all four confirmation safety invariants before allowing `decision.resolve`.
+    /// Enforces all confirmation safety invariants before allowing `decision.resolve`.
     pub fn can_submit_confirmation(
         &self,
         active_window: WindowOrigin,
@@ -1359,8 +2110,20 @@ impl DesktopStore {
         let Some(ref arm) = self.armed_confirmation else {
             return Err(ConfirmationBlockReason::NotArmed);
         };
+        if matches!(self.operational_state, OperationalState::ReadOnly(_)) {
+            return Err(ConfirmationBlockReason::ReadOnlyAccess);
+        }
         if arm.submitting {
             return Err(ConfirmationBlockReason::AlreadySubmitting);
+        }
+        if let Some(dec) = self.loaded_decisions.get(&arm.decision_id) {
+            if !dec.open {
+                return Err(ConfirmationBlockReason::DecisionClosed);
+            }
+            if !dec.menu.is_empty() && !dec.menu.iter().any(|m| m.option == arm.option && m.offered)
+            {
+                return Err(ConfirmationBlockReason::OptionNotOffered);
+            }
         }
         if arm.daemon_id != self.active_daemon.id {
             return Err(ConfirmationBlockReason::DaemonSwitched);
@@ -1385,7 +2148,35 @@ impl DesktopStore {
         if !arm.unopened_places.is_empty() && !arm.unopened_acknowledged {
             return Err(ConfirmationBlockReason::UnopenedNotAcknowledged);
         }
+        if self.option_requires_questions(&arm.decision_id, &arm.option)
+            && !self
+                .unanswered_required_questions(&arm.run_id, &arm.decision_id)
+                .is_empty()
+        {
+            return Err(ConfirmationBlockReason::UnansweredRequiredQuestions);
+        }
         Ok(arm)
+    }
+
+    /// Returns `true` when submitting `option` on `decision_id` must satisfy all required questions.
+    #[must_use]
+    pub fn option_requires_questions(&self, decision_id: &DecisionId, option: &OptionId) -> bool {
+        let Some(dec) = self.loaded_decisions.get(decision_id) else {
+            return false;
+        };
+        if dec.questions.is_none() {
+            return false;
+        }
+        if dec.kind == yunta_domain::event::DecisionKind::Questions {
+            return true;
+        }
+        let is_loopback = dec
+            .menu
+            .iter()
+            .find(|m| &m.option == option)
+            .is_some_and(|m| m.next_round.is_some())
+            || option.as_str() == "adjust";
+        !is_loopback
     }
 
     /// Adjusts left dock width within clamped bounds.
@@ -1497,6 +2288,29 @@ impl DesktopStore {
             });
         }
 
+        for section in FactorySection::ALL {
+            let shortcut = if section == FactorySection::Settings {
+                format!("{PRIMARY_MOD_LABEL}+,")
+            } else {
+                "View".to_string()
+            };
+            candidates.push(PaletteItem {
+                id: format!("view:{}", section.label().to_ascii_lowercase()),
+                group: PaletteGroup::Views,
+                title: section.label().to_string(),
+                subtitle: section.subtitle().to_string(),
+                accessory: shortcut,
+                match_indices: Vec::new(),
+                preview_title: format!("{} View", section.label()),
+                preview_lines: vec![
+                    section.subtitle().to_string(),
+                    "Opens as a native workstation tab (tearable via Cmd/Ctrl+Shift+O)."
+                        .to_string(),
+                ],
+                target: PaletteTarget::OpenFactoryView(section),
+            });
+        }
+
         if let Some(files) = self.file_trees.get(&self.active_session_id) {
             for f in files {
                 let preview_lines = self
@@ -1537,7 +2351,7 @@ impl DesktopStore {
             });
         }
 
-        let commands: Vec<(&str, &str, String, PaletteCommand)> = vec![
+        let mut commands: Vec<(&str, &str, String, PaletteCommand)> = vec![
             (
                 "Toggle Left Dock",
                 "Show or hide Sessions and Files",
@@ -1586,49 +2400,54 @@ impl DesktopStore {
                 format!("{PRIMARY_MOD_LABEL}+0"),
                 PaletteCommand::ResetZoom,
             ),
-            (
-                "State: Normal",
-                "Switch operational preview state to normal",
-                "state".to_string(),
-                PaletteCommand::SetStateNormal,
-            ),
-            (
-                "State: Empty",
-                "Preview calm empty workstation state",
-                "state".to_string(),
-                PaletteCommand::SetStateEmpty,
-            ),
-            (
-                "State: Loading",
-                "Preview skeleton loading workstation state",
-                "state".to_string(),
-                PaletteCommand::SetStateLoading,
-            ),
-            (
-                "State: Error",
-                "Preview daemon disconnect error state",
-                "state".to_string(),
-                PaletteCommand::SetStateError,
-            ),
-            (
-                "State: Read-only",
-                "Preview RBAC read-only observer state",
-                "state".to_string(),
-                PaletteCommand::SetStateReadOnly,
-            ),
-            (
-                "State: Round 3",
-                "Preview round 3 revision notice state",
-                "state".to_string(),
-                PaletteCommand::SetStateRound3,
-            ),
-            (
-                "State: Policy Off",
-                "Preview organization policy-disabled notice",
-                "state".to_string(),
-                PaletteCommand::SetStatePolicyOff,
-            ),
         ];
+
+        if self.active_daemon.is_preview {
+            commands.extend([
+                (
+                    "State: Normal",
+                    "Switch operational preview state to normal",
+                    "preview".to_string(),
+                    PaletteCommand::SetStateNormal,
+                ),
+                (
+                    "State: Empty",
+                    "Preview calm empty workstation state",
+                    "preview".to_string(),
+                    PaletteCommand::SetStateEmpty,
+                ),
+                (
+                    "State: Loading",
+                    "Preview skeleton loading workstation state",
+                    "preview".to_string(),
+                    PaletteCommand::SetStateLoading,
+                ),
+                (
+                    "State: Error",
+                    "Preview daemon disconnect error state",
+                    "preview".to_string(),
+                    PaletteCommand::SetStateError,
+                ),
+                (
+                    "State: Read-only",
+                    "Preview RBAC read-only observer state",
+                    "preview".to_string(),
+                    PaletteCommand::SetStateReadOnly,
+                ),
+                (
+                    "State: Round 3",
+                    "Preview round 3 revision notice state",
+                    "preview".to_string(),
+                    PaletteCommand::SetStateRound3,
+                ),
+                (
+                    "State: Policy Off",
+                    "Preview organization policy-disabled notice",
+                    "preview".to_string(),
+                    PaletteCommand::SetStatePolicyOff,
+                ),
+            ]);
+        }
 
         for (title, subtitle, shortcut, cmd) in commands {
             candidates.push(PaletteItem {
@@ -1669,6 +2488,12 @@ impl DesktopStore {
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
         scored.into_iter().map(|(_, item)| item).collect()
     }
+}
+
+/// Builds a decision-scoped key for structured question answers inside `SessionContinuity`.
+#[must_use]
+pub fn scoped_question_key(decision_id: &DecisionId, question_id: &str) -> String {
+    format!("{decision_id}:{question_id}")
 }
 
 /// Returns the trailing 6 characters of a [`DecisionId`] for compact UI labels.

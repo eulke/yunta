@@ -469,6 +469,12 @@ impl DesktopTheme {
         rgb_to_hsla(self.tokens.diff.removed_bg)
     }
 
+    /// Maps a `surco_tokens::Syntax` role 1:1 to a GPUI [`Hsla`] color from `SyntaxPalette`.
+    #[must_use]
+    pub fn syntax_color(&self, role: surco_tokens::Syntax) -> Hsla {
+        rgb_to_hsla(self.tokens.syntax.color(role))
+    }
+
     /// Maps an ANSI 0..=15 palette index to a token-derived GPUI color for the embedded PTY.
     #[must_use]
     pub fn ansi_color(&self, idx: u8) -> Hsla {

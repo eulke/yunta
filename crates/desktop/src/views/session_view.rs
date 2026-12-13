@@ -310,7 +310,7 @@ impl Render for AgentDockView {
                     .child(
                         div()
                             .id("agent-worker-resume-btn")
-                            .cursor_pointer()
+                            .when(!is_readonly, |el| el.cursor_pointer())
                             .px(px(8.0))
                             .py(px(3.0))
                             .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
@@ -318,12 +318,18 @@ impl Render for AgentDockView {
                             .border_1()
                             .border_color(theme.border_default())
                             .text_size(theme.scaled(11.5))
-                            .text_color(theme.ink_primary())
+                            .text_color(if is_readonly {
+                                theme.ink_disabled()
+                            } else {
+                                theme.ink_primary()
+                            })
                             .child("Resume from checkpoint")
-                            .on_click(move |_, _, cx| {
-                                conn_resume.update(cx, |c, cx| {
-                                    c.run_lifecycle_action(Method::RunResume, rid.clone(), cx);
-                                });
+                            .when(!is_readonly, |el| {
+                                el.on_click(move |_, _, cx| {
+                                    conn_resume.update(cx, |c, cx| {
+                                        c.run_lifecycle_action(Method::RunResume, rid.clone(), cx);
+                                    });
+                                })
                             }),
                     ),
             )

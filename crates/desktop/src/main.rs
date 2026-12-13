@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use clap::{ArgAction, Parser};
 use yunta_desktop::{default_geometry_path, launch_desktop, DaemonTarget, DesktopConfig};
 
-const ENV_HELP: &str = "Environment:\n  YUNTA_SOCKET: local daemon Unix socket path\n  YUNTA_SERVER: default remote team server URL\n  YUNTA_TOKEN: bearer token for remote servers\n  YUNTA_BIN: path to `yunta` binary used for local auto-start\n  YUNTA_DATA_DIR: directory storing desktop-geometry.json\n  YUNTA_DAEMON_IDLE_EXIT: auto-started daemon idle-exit timeout (default 15m)\n  YUNTA_DESKTOP_QUIT_AFTER_MS: auto-quit timer in milliseconds for smoke checks";
+const ENV_HELP: &str = "Environment:\n  YUNTA_SOCKET: local daemon Unix socket path\n  YUNTA_SERVER: default remote team server URL\n  YUNTA_TOKEN: bearer token for remote servers\n  YUNTA_BIN: path to `yunta` binary used for local auto-start\n  YUNTA_DATA_DIR: directory storing desktop-geometry.json\n  YUNTA_DAEMON_IDLE_EXIT: auto-started daemon idle-exit timeout (default 15m)\n  YUNTA_DESKTOP_QUIT_AFTER_MS: auto-quit timer in milliseconds for smoke checks\n  YUNTA_DESKTOP_DISABLE_TRAY: set to 1 or true to skip OS system tray creation";
 
 /// Native GPUI engineering workstation for Yunta.
 #[derive(Debug, Default, Parser)]

@@ -1,8 +1,9 @@
 //! True multi-window tear-off manager (`Cmd+Shift+O` and titlebar button).
 //!
-//! Opens any active Plan Review, Live Session, File Inspector, or Workflow tab
-//! into its own native OS window (`980x720`, zero docks) subscribed reactively
-//! to the exact same `Entity<DaemonConnection>` and `Entity<DesktopStore>`.
+//! Opens any active Plan Review, Live Session, File Inspector, Workflow Canvas,
+//! or Control-Plane tab into its own native OS window (`980x720`, zero docks)
+//! subscribed reactively to the exact same `Entity<DaemonConnection>` and
+//! `Entity<DesktopStore>`.
 //!
 //! Closing the tear-off window by `Cmd+Shift+O`, the Re-dock button, or the OS
 //! close button always routes through `DesktopStore::close_tear_off`, returning
@@ -12,33 +13,39 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, point, prelude::*, px, size, App, Bounds, Context, Entity, FocusHandle, Focusable,
-    MouseButton, Render, SharedString, TitlebarOptions, Window, WindowBounds, WindowHandle,
-    WindowOptions,
+    div, point, prelude::*, px, size, App, Bounds, Context, Entity, FocusHandle, Focusable, Render,
+    SharedString, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
 };
-use yunta_domain::document::TaskCriterion;
-use yunta_domain::id::OptionId;
 
 use crate::actions::{
-    ArmAdjust, ArmApprove, CycleTheme, DismissOverlay, QuitApp, RefreshDaemon, ToggleTearOff,
-    ZoomIn, ZoomOut, ZoomReset, PRIMARY_MOD_LABEL,
+    ArmAdjust, ArmApprove, CloseTab, CycleTheme, DismissOverlay, OpenSettings, QuitApp,
+    RefreshDaemon, ToggleDiffMode, ToggleProofFold, ToggleTearOff, ZoomIn, ZoomOut, ZoomReset,
+    PRIMARY_MOD_LABEL,
 };
 use crate::connection::DaemonConnection;
 use crate::theme::{mono_font_family, ui_font_family, DesktopTheme, ZOOM_STEP};
+use crate::views::canvas::WorkflowCanvasView;
 use crate::views::confirmation::ConfirmationSheet;
+use crate::views::diff_and_plan::{render_highlighted_file_pane, PlanReviewView};
+use crate::views::factory_views::FactoryWorkspaceView;
 use crate::workspace::{
-    short_decision_id, DesktopStore, EditorTab, OperationalState, TabKind, TearOffToggleOutcome,
+    DesktopStore, EditorTab, FactorySection, OperationalState, TabKind, TearOffToggleOutcome,
     WindowOrigin,
 };
 
 /// Tear-off window header strip height in logical pixels (`32px`).
 const TEAROFF_HEADER_PX: f32 = 32.0;
 
-/// Plan review foot strip height in logical pixels (`28px`).
-const REVIEW_STRIP_PX: f32 = 28.0;
-
 /// Trailing debounce interval in milliseconds before writing resized tear-off bounds to disk (`250ms`).
 const BOUNDS_PERSIST_DEBOUNCE_MS: u64 = 250;
+
+/// Per-pane entity hosts mounted inside [`render_tab_body`] for both the main
+/// workstation window (primary and split-right panes) and every tear-off window.
+pub struct TabViewHosts<'a> {
+    pub plan_review: &'a Entity<PlanReviewView>,
+    pub workflow_canvas: &'a Entity<WorkflowCanvasView>,
+    pub factory_view: &'a Entity<FactoryWorkspaceView>,
+}
 
 /// Native GPUI window hosting one torn-off workstation tab without docks.
 pub struct TearOffWindow {
@@ -48,6 +55,9 @@ pub struct TearOffWindow {
     store: Entity<DesktopStore>,
     connection: Entity<DaemonConnection>,
     confirmation: Entity<ConfirmationSheet>,
+    plan_review: Entity<PlanReviewView>,
+    workflow_canvas: Entity<WorkflowCanvasView>,
+    factory_view: Entity<FactoryWorkspaceView>,
     focus: FocusHandle,
     _bounds_persist_task: Option<gpui::Task<()>>,
 }
@@ -72,6 +82,19 @@ impl TearOffWindow {
         let origin = WindowOrigin::TearOff(tear_off_id);
         let confirmation =
             cx.new(|cx| ConfirmationSheet::new(store.clone(), connection.clone(), origin, cx));
+        let plan_review = cx.new(|cx| {
+            PlanReviewView::new(
+                store.clone(),
+                connection.clone(),
+                Some(confirmation.clone()),
+                origin,
+                cx,
+            )
+        });
+        let workflow_canvas =
+            cx.new(|cx| WorkflowCanvasView::new(store.clone(), connection.clone(), cx));
+        let factory_view =
+            cx.new(|cx| FactoryWorkspaceView::new(store.clone(), connection.clone(), cx));
 
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
 
@@ -117,6 +140,9 @@ impl TearOffWindow {
             store,
             connection,
             confirmation,
+            plan_review,
+            workflow_canvas,
+            factory_view,
             focus: cx.focus_handle(),
             _bounds_persist_task: None,
         }
@@ -132,7 +158,7 @@ impl TearOffWindow {
         window.remove_window();
     }
 
-    fn arm_option(&mut self, option_name: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn arm_option(&mut self, want_adjust: bool, window: &mut Window, cx: &mut Context<Self>) {
         let TabKind::PlanReview {
             ref run_id,
             ref decision_id,
@@ -140,29 +166,38 @@ impl TearOffWindow {
         else {
             return;
         };
-        let Ok(opt) = OptionId::parse(option_name) else {
+        let origin = WindowOrigin::TearOff(self.tear_off_id);
+        let opt = self
+            .store
+            .read(cx)
+            .preferred_arm_option(decision_id, want_adjust);
+        let Some(opt) = opt else {
             return;
         };
-        self.store.update(cx, |s, cx| {
+        let armed = self.store.update(cx, |s, cx| {
             s.arm_confirmation(
                 run_id.clone(),
                 decision_id.clone(),
                 opt,
-                WindowOrigin::TearOff(self.tear_off_id),
+                origin,
                 Instant::now(),
             );
             cx.notify();
+            s.armed_confirmation
+                .as_ref()
+                .is_some_and(|a| a.source_window == origin && &a.decision_id == decision_id)
         });
-        self.confirmation.update(cx, |sheet, cx| {
-            sheet.focus_dialog(window, cx);
-        });
+        if armed {
+            self.confirmation.update(cx, |sheet, cx| {
+                sheet.focus_dialog(window, cx);
+            });
+        }
     }
 }
 
 impl Render for TearOffWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.store.read(cx).theme;
-        let origin = WindowOrigin::TearOff(self.tear_off_id);
 
         let header = div()
             .flex()
@@ -222,14 +257,12 @@ impl Render for TearOffWindow {
                     })),
             );
 
-        let body = render_tab_body(
-            &self.tab,
-            origin,
-            &self.store,
-            &self.connection,
-            Some(&self.confirmation),
-            cx,
-        );
+        let hosts = TabViewHosts {
+            plan_review: &self.plan_review,
+            workflow_canvas: &self.workflow_canvas,
+            factory_view: &self.factory_view,
+        };
+        let body = render_tab_body(&self.tab, &self.store, &self.connection, hosts, cx);
 
         div()
             .id("tearoff-window-root")
@@ -244,11 +277,35 @@ impl Render for TearOffWindow {
             .on_action(cx.listener(|this, _: &ToggleTearOff, window, cx| {
                 this.redock_and_close(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                this.redock_and_close(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ArmApprove, window, cx| {
-                this.arm_option("approve", window, cx);
+                this.arm_option(false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ArmAdjust, window, cx| {
-                this.arm_option("adjust", window, cx);
+                this.arm_option(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleDiffMode, _, cx| {
+                this.store.update(cx, |s, cx| {
+                    s.plan_review_ui.diff_mode = s.plan_review_ui.diff_mode.toggle();
+                    cx.notify();
+                });
+            }))
+            .on_action(cx.listener(|this, _: &ToggleProofFold, _, cx| {
+                this.store.update(cx, |s, cx| {
+                    s.plan_review_ui.show_proof = !s.plan_review_ui.show_proof;
+                    cx.notify();
+                });
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+                this.store.update(cx, |s, cx| {
+                    s.open_factory_tab(FactorySection::Settings);
+                    cx.notify();
+                });
+                this.connection.update(cx, |c, cx| {
+                    c.hydrate_factory_section(FactorySection::Settings, cx)
+                });
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, _, cx| {
                 let origin = WindowOrigin::TearOff(this.tear_off_id);
@@ -299,9 +356,10 @@ impl Render for TearOffWindow {
             .on_action(cx.listener(|this, _: &RefreshDaemon, _, cx| {
                 this.connection.update(cx, |c, cx| c.refresh_all(cx));
             }))
-            .on_action(|_: &QuitApp, _, cx| {
+            .on_action(cx.listener(|this, _: &QuitApp, _, cx| {
+                this.store.read(cx).persist_geometry();
                 cx.quit();
-            })
+            }))
             .child(header)
             .child(body)
             .child(self.confirmation.clone())
@@ -412,15 +470,15 @@ pub fn execute_canonical_tear_off(
 /// pane group or a torn-off native OS window.
 pub fn render_tab_body(
     tab: &EditorTab,
-    origin: WindowOrigin,
     store: &Entity<DesktopStore>,
     connection: &Entity<DaemonConnection>,
-    confirmation: Option<&Entity<ConfirmationSheet>>,
-    cx: &App,
+    hosts: TabViewHosts<'_>,
+    cx: &mut App,
 ) -> gpui::AnyElement {
-    let s = store.read(cx);
-    let theme = s.theme;
-    let op_state = s.operational_state.clone();
+    let (theme, op_state) = {
+        let s = store.read(cx);
+        (s.theme, s.operational_state.clone())
+    };
 
     match op_state {
         OperationalState::Loading => {
@@ -432,7 +490,12 @@ pub fn render_tab_body(
                 None,
             );
         }
-        OperationalState::Empty => {
+        OperationalState::Empty
+            if !matches!(
+                tab.kind,
+                TabKind::FactoryView { .. } | TabKind::Workflow { .. }
+            ) =>
+        {
             let conn = connection.clone();
             return render_state_panel(
                 &theme,
@@ -444,7 +507,9 @@ pub fn render_tab_body(
                 })),
             );
         }
-        OperationalState::Error(ref msg) => {
+        OperationalState::Error(ref msg)
+            if !matches!(tab.kind, TabKind::File { .. } | TabKind::Workflow { .. }) =>
+        {
             let conn = connection.clone();
             return render_state_panel(
                 &theme,
@@ -456,13 +521,29 @@ pub fn render_tab_body(
                 })),
             );
         }
-        OperationalState::PolicyOff(ref msg) => {
-            return render_state_panel(&theme, "Disabled by organization policy", msg, None, None);
-        }
-        OperationalState::Normal | OperationalState::ReadOnly(_) | OperationalState::Round3(_) => {}
+        _ => {}
     }
 
     let state_banner = match op_state {
+        OperationalState::Error(ref msg) => Some((
+            theme.tone_danger_bg(),
+            theme.tone_danger_fg(),
+            format!("Daemon offline (local buffer kept usable): {msg}"),
+        )),
+        OperationalState::PolicyOff(ref msg)
+            if !matches!(
+                tab.kind,
+                TabKind::FactoryView {
+                    section: FactorySection::Health
+                }
+            ) =>
+        {
+            Some((
+                theme.surface_subtle(),
+                theme.ink_muted(),
+                format!("Organization policy notice: {msg}"),
+            ))
+        }
         OperationalState::ReadOnly(ref msg) => Some((
             theme.tone_warning_bg(),
             theme.tone_warning_fg(),
@@ -478,10 +559,28 @@ pub fn render_tab_body(
         TabKind::PlanReview {
             run_id,
             decision_id,
-        } => render_plan_review_pane(run_id, decision_id, origin, store, confirmation, &theme, cx),
+        } => {
+            hosts.plan_review.update(cx, |view, _| {
+                view.set_target(run_id.clone(), decision_id.clone());
+            });
+            hosts.plan_review.clone().into_any_element()
+        }
         TabKind::Session { run_id } => render_session_pane(run_id, store, &theme, cx),
-        TabKind::File { path, line } => render_file_pane(path, *line, store, &theme, cx),
-        TabKind::Workflow { name } => render_workflow_pane(name, &theme),
+        TabKind::File { path, line } => {
+            render_highlighted_file_pane(path, *line, store, &theme, cx)
+        }
+        TabKind::Workflow { name } => {
+            hosts.workflow_canvas.update(cx, |view, cx| {
+                view.bind_workflow(name, cx);
+            });
+            hosts.workflow_canvas.clone().into_any_element()
+        }
+        TabKind::FactoryView { section } => {
+            hosts.factory_view.update(cx, |view, cx| {
+                view.bind_section(*section, cx);
+            });
+            hosts.factory_view.clone().into_any_element()
+        }
     };
 
     let mut root = div().flex_1().flex().flex_col().overflow_hidden();
@@ -551,382 +650,6 @@ fn render_state_panel(
         );
     }
     panel.into_any_element()
-}
-
-fn render_plan_review_pane(
-    run_id: &yunta_domain::id::RunId,
-    decision_id: &yunta_domain::id::DecisionId,
-    origin: WindowOrigin,
-    store: &Entity<DesktopStore>,
-    confirmation: Option<&Entity<ConfirmationSheet>>,
-    theme: &DesktopTheme,
-    cx: &App,
-) -> gpui::AnyElement {
-    let s = store.read(cx);
-    let dec = s.loaded_decisions.get(decision_id).cloned();
-    let is_readonly = matches!(s.operational_state, OperationalState::ReadOnly(_));
-    let opened_count = s
-        .sessions
-        .get(run_id.as_str())
-        .map(|sess| sess.opened_places.len())
-        .unwrap_or(0);
-
-    let Some(dec) = dec else {
-        return render_state_panel(
-            theme,
-            "Loading plan decision...",
-            &format!(
-                "Fetching decision {} from daemon.",
-                short_decision_id(decision_id)
-            ),
-            None,
-            None,
-        );
-    };
-
-    let mut body = div()
-        .id("plan-review-scroll-body")
-        .flex_1()
-        .flex()
-        .flex_col()
-        .overflow_y_scroll()
-        .px(px(16.0))
-        .py(px(12.0))
-        .gap(px(12.0))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .font_family(mono_font_family())
-                        .text_size(theme.scaled(11.5))
-                        .text_color(theme.ink_muted())
-                        .child(SharedString::from(format!(
-                            "r/{} | {} | {}",
-                            run_id.short_id(),
-                            dec.node,
-                            if dec.open { "waiting" } else { "resolved" }
-                        ))),
-                )
-                .child(
-                    div()
-                        .text_size(theme.scaled(14.0))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.ink_primary())
-                        .child(SharedString::from(dec.question.clone())),
-                ),
-        );
-
-    if let Some(ref prev) = dec.previous_round {
-        body = body.child(
-            div()
-                .border_l_2()
-                .border_color(theme.tone_success_fg())
-                .pl(px(10.0))
-                .py(px(4.0))
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_size(theme.scaled(12.0))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.tone_success_fg())
-                        .child("Changed since previous round"),
-                )
-                .child(
-                    div()
-                        .text_size(theme.scaled(12.5))
-                        .text_color(theme.ink_body())
-                        .child(SharedString::from(prev.answer_text.clone().unwrap_or_else(
-                            || format!("Previous option: {}", prev.option_taken),
-                        ))),
-                ),
-        );
-    }
-
-    if let Some(ref plan) = dec.plan {
-        body = body.child(
-            div()
-                .border_t_1()
-                .border_color(theme.border_subtle())
-                .pt(px(10.0))
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .text_size(theme.scaled(11.5))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.ink_muted())
-                        .child("SUMMARY"),
-                )
-                .child(
-                    div()
-                        .text_size(theme.scaled(13.0))
-                        .text_color(theme.ink_body())
-                        .child(SharedString::from(plan.summary.clone())),
-                ),
-        );
-
-        let mut tasks_col = div()
-            .border_t_1()
-            .border_color(theme.border_subtle())
-            .pt(px(10.0))
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_size(theme.scaled(11.5))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme.ink_muted())
-                    .child(SharedString::from(format!("TASKS ({})", plan.tasks.len()))),
-            );
-        for task in &plan.tasks {
-            let store_open = store.clone();
-            let first_file = task.changes.first().map(|c| c.at.clone());
-            tasks_col = tasks_col.child(
-                div()
-                    .border_b_1()
-                    .border_color(theme.border_subtle())
-                    .pb(px(8.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(theme.scaled(13.0))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme.ink_primary())
-                                    .child(SharedString::from(format!(
-                                        "{}: {}",
-                                        task.id, task.title
-                                    ))),
-                            )
-                            .when_some(first_file, |row, file_path| {
-                                row.child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "task-open-{}-{file_path}",
-                                            task.id
-                                        )))
-                                        .cursor_pointer()
-                                        .font_family(mono_font_family())
-                                        .text_size(theme.scaled(11.5))
-                                        .text_color(theme.tone_accent_fg())
-                                        .child(SharedString::from(format!("{file_path} ->")))
-                                        .on_click(move |_, _, cx| {
-                                            store_open.update(cx, |st, cx| {
-                                                st.mark_place_opened(file_path.clone());
-                                                st.open_file_tab(file_path.clone(), Some(1));
-                                                cx.notify();
-                                            });
-                                        }),
-                                )
-                            }),
-                    )
-                    .children(task.criteria.iter().map(|c| {
-                        let line = match c {
-                            TaskCriterion::Cmd { cmd, proves, .. } => format!("✓ {proves} ({cmd})"),
-                            TaskCriterion::Run { run, proves, .. } => format!("✓ {proves} ({run})"),
-                            TaskCriterion::Gone { gone, proves, .. } => {
-                                format!("✓ {proves} (gone: {gone})")
-                            }
-                        };
-                        div()
-                            .font_family(mono_font_family())
-                            .text_size(theme.scaled(11.5))
-                            .text_color(theme.ink_muted())
-                            .child(SharedString::from(line))
-                    })),
-            );
-        }
-        body = body.child(tasks_col);
-    }
-
-    if !dec.notes.is_empty() {
-        let mut notes_col = div()
-            .border_t_1()
-            .border_color(theme.border_subtle())
-            .pt(px(10.0))
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .text_size(theme.scaled(11.5))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme.ink_muted())
-                    .child(SharedString::from(format!("NOTES ({})", dec.notes.len()))),
-            );
-        for note in &dec.notes {
-            notes_col = notes_col.child(
-                div()
-                    .border_l_2()
-                    .border_color(theme.tone_warning_fg())
-                    .bg(theme.surface_raised())
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .font_family(mono_font_family())
-                            .text_size(theme.scaled(11.0))
-                            .text_color(theme.ink_muted())
-                            .child(SharedString::from(format!(
-                                "◆ {} | #{}",
-                                note.author, note.index
-                            ))),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme.scaled(12.5))
-                            .text_color(theme.ink_primary())
-                            .child(SharedString::from(note.text.clone())),
-                    ),
-            );
-        }
-        body = body.child(notes_col);
-    }
-
-    let store_adjust = store.clone();
-    let store_approve = store.clone();
-    let rid_adj = run_id.clone();
-    let did_adj = decision_id.clone();
-    let rid_app = run_id.clone();
-    let did_app = decision_id.clone();
-    let conf_adj = confirmation.cloned();
-    let conf_app = confirmation.cloned();
-
-    let strip = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .h(theme.scaled(REVIEW_STRIP_PX))
-        .px(px(12.0))
-        .bg(theme.surface_subtle())
-        .border_t_1()
-        .border_color(theme.border_subtle())
-        .child(
-            div()
-                .font_family(mono_font_family())
-                .text_size(theme.scaled(11.5))
-                .text_color(theme.ink_muted())
-                .child(SharedString::from(format!(
-                    "{opened_count} viewed | {} notes",
-                    dec.notes.len()
-                ))),
-        )
-        .child(if !dec.open {
-            div()
-                .text_size(theme.scaled(12.0))
-                .text_color(theme.tone_success_fg())
-                .child(SharedString::from(format!(
-                    "✓ Resolved: {}",
-                    dec.resolved_option
-                        .as_ref()
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| "signed".to_string())
-                )))
-                .into_any_element()
-        } else if is_readonly {
-            div()
-                .text_size(theme.scaled(12.0))
-                .text_color(theme.ink_muted())
-                .child("Read-only access")
-                .into_any_element()
-        } else {
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .id("review-strip-adjust")
-                        .cursor_pointer()
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                        .border_1()
-                        .border_color(theme.border_default())
-                        .bg(theme.surface_base())
-                        .hover(|s| s.bg(theme.control_highlight()))
-                        .text_size(theme.scaled(11.5))
-                        .text_color(theme.ink_primary())
-                        .child("Request Adjustment...")
-                        .on_click(move |_, window, cx| {
-                            if let Ok(opt) = OptionId::parse("adjust") {
-                                store_adjust.update(cx, |st, cx| {
-                                    st.arm_confirmation(
-                                        rid_adj.clone(),
-                                        did_adj.clone(),
-                                        opt,
-                                        origin,
-                                        Instant::now(),
-                                    );
-                                    cx.notify();
-                                });
-                                if let Some(ref c) = conf_adj {
-                                    c.update(cx, |sheet, cx| sheet.focus_dialog(window, cx));
-                                }
-                            }
-                        }),
-                )
-                .child(
-                    div()
-                        .id("review-strip-approve")
-                        .cursor_pointer()
-                        .px(px(10.0))
-                        .py(px(2.0))
-                        .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                        .bg(theme.control_primary_bg())
-                        .hover(|s| s.bg(theme.control_primary_highlight()))
-                        .text_size(theme.scaled(11.5))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme.control_primary_ink())
-                        .child("Approve...")
-                        .on_click(move |_, window, cx| {
-                            if let Ok(opt) = OptionId::parse("approve") {
-                                store_approve.update(cx, |st, cx| {
-                                    st.arm_confirmation(
-                                        rid_app.clone(),
-                                        did_app.clone(),
-                                        opt,
-                                        origin,
-                                        Instant::now(),
-                                    );
-                                    cx.notify();
-                                });
-                                if let Some(ref c) = conf_app {
-                                    c.update(cx, |sheet, cx| sheet.focus_dialog(window, cx));
-                                }
-                            }
-                        }),
-                )
-                .into_any_element()
-        });
-
-    div()
-        .flex_1()
-        .flex()
-        .flex_col()
-        .overflow_hidden()
-        .child(body)
-        .child(strip)
-        .into_any_element()
 }
 
 fn render_session_pane(
@@ -1052,107 +775,4 @@ fn render_session_pane(
     );
 
     col.into_any_element()
-}
-
-fn render_file_pane(
-    path: &str,
-    focus_line: Option<u32>,
-    store: &Entity<DesktopStore>,
-    theme: &DesktopTheme,
-    cx: &App,
-) -> gpui::AnyElement {
-    let s = store.read(cx);
-    let content = s
-        .cached_file_contents
-        .get(path)
-        .cloned()
-        .unwrap_or_else(|| format!("// File preview unavailable for {path}\n"));
-    let persisted_cursor = s
-        .active_session()
-        .filter(|sess| sess.open_file.as_deref() == Some(path))
-        .map(|sess| sess.cursor_line);
-    let active_line = persisted_cursor
-        .or_else(|| focus_line.map(|n| n as usize))
-        .unwrap_or(1);
-    let lines: Vec<String> = content.lines().map(str::to_string).collect();
-
-    let mut container = div()
-        .id("file-buffer-scroll")
-        .flex_1()
-        .flex()
-        .flex_col()
-        .overflow_y_scroll()
-        .bg(theme.surface_base())
-        .font_family(mono_font_family())
-        .text_size(theme.code_px());
-
-    for (idx, line) in lines.iter().enumerate() {
-        let ln = idx + 1;
-        let is_cur = ln == active_line;
-        let store_click = store.clone();
-        container = container.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .h(theme.code_line_px())
-                .cursor_pointer()
-                .bg(if is_cur {
-                    theme.control_highlight()
-                } else {
-                    gpui::transparent_black()
-                })
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    store_click.update(cx, |st, cx| {
-                        let scroll = st.active_session().map_or(0usize, |s| s.scroll_offset);
-                        st.set_scroll_and_cursor(scroll, ln, 1);
-                        cx.notify();
-                    });
-                })
-                .child(
-                    div()
-                        .w(px(44.0))
-                        .pr(px(10.0))
-                        .flex()
-                        .justify_end()
-                        .text_color(if is_cur {
-                            theme.ink_muted()
-                        } else {
-                            theme.ink_disabled()
-                        })
-                        .child(SharedString::from(ln.to_string())),
-                )
-                .child(
-                    div()
-                        .pl(px(8.0))
-                        .text_color(theme.ink_body())
-                        .child(SharedString::from(line.clone())),
-                ),
-        );
-    }
-    container.into_any_element()
-}
-
-fn render_workflow_pane(name: &str, theme: &DesktopTheme) -> gpui::AnyElement {
-    div()
-        .flex_1()
-        .flex()
-        .flex_col()
-        .p(px(16.0))
-        .gap(px(8.0))
-        .child(
-            div()
-                .font_family(mono_font_family())
-                .text_size(theme.scaled(13.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme.ink_primary())
-                .child(SharedString::from(format!("{name}.yaml"))),
-        )
-        .child(
-            div()
-                .text_size(theme.scaled(12.5))
-                .text_color(theme.ink_muted())
-                .child("Workflow canvas and YAML editor tab ready."),
-        )
-        .into_any_element()
 }

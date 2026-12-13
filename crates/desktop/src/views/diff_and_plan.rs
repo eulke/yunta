@@ -1,0 +1,2563 @@
+//! GPU-accelerated 7-place Plan Review Desk, virtualized `tree-sitter` unified &
+//! side-by-side split diff viewer, passage-keyed inline notes, structured question
+//! controls, and syntax-highlighted file buffer renderer.
+//!
+//! All syntax spans map 1:1 to `surco_tokens::SyntaxPalette` via [`crate::syntax`].
+//! Decision foot actions strictly arm the Layer 2 [`ConfirmationSheet`] and never
+//! approve in a single click.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use gpui::{
+    div, prelude::*, px, uniform_list, App, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
+    MouseButton, Render, SharedString, UniformListScrollHandle, Window,
+};
+use yunta_domain::document::{
+    FindingSeverity, Part, Passage, QuestionType, TaskCriterion, TaskItem,
+};
+use yunta_domain::id::{DecisionId, OptionId, RunId};
+use yunta_protocol::methods::DecisionNoteParams;
+use yunta_protocol::views::{DecisionView, FindingView};
+
+use crate::actions::PRIMARY_MOD_LABEL;
+use crate::connection::DaemonConnection;
+use crate::syntax::{
+    build_diff_rows_from_decision_lines, highlight_lines, to_split_rows, DiffLineKind, DiffRow,
+    LanguageId, SplitDiffCell, SplitDiffRow, SyntaxSpan,
+};
+use crate::theme::{mono_font_family, DesktopTheme};
+use crate::views::confirmation::ConfirmationSheet;
+use crate::views::text_input::{TextInput, TextInputEvent};
+use crate::workspace::{
+    short_decision_id, DesktopStore, DiffViewMode, OperationalState, PlanPlace, WindowOrigin,
+};
+
+/// Width in logical pixels of the left 7-place navigation rail inside Plan Review (`168px`).
+const PLACE_RAIL_WIDTH_PX: f32 = 168.0;
+
+/// Maximum place items visible simultaneously in compact rail windowing (`5` rows).
+const COMPACT_RAIL_WINDOW_SIZE: usize = 5;
+
+/// Viewport width threshold below which the place rail windows compactly (`920px`).
+const COMPACT_RAIL_BREAKPOINT_PX: f32 = 920.0;
+
+/// Sticky plan review foot strip height in logical pixels (`34px`).
+const REVIEW_FOOT_STRIP_PX: f32 = 34.0;
+
+/// Line-number gutter width in logical pixels for unified diff rows (`42px`).
+const DIFF_GUTTER_PX: f32 = 42.0;
+
+/// Exact task/path prefix matcher pairing findings to plan tasks without naive substring collisions.
+#[must_use]
+pub fn finding_matches_task(finding: &FindingView, task: &TaskItem) -> bool {
+    let Some(loc) = finding
+        .location
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let tid = task.id.as_str();
+    if loc == tid
+        || loc.strip_prefix(tid).is_some_and(|rest| {
+            rest.starts_with(':') || rest.starts_with('/') || rest.starts_with(' ')
+        })
+    {
+        return true;
+    }
+    if let Some(after_task) = loc.strip_prefix("task:") {
+        if after_task == tid
+            || after_task
+                .strip_prefix(tid)
+                .is_some_and(|rest| rest.starts_with(':') || rest.starts_with('/'))
+        {
+            return true;
+        }
+    }
+    let loc_path = loc.split(':').next().unwrap_or(loc);
+    let matches_change = task.changes.iter().any(|ch| {
+        let target = ch.at.trim();
+        !target.is_empty()
+            && (loc_path == target
+                || loc_path
+                    .strip_prefix(target)
+                    .is_some_and(|rest| rest.starts_with('/')))
+    });
+    if matches_change {
+        return true;
+    }
+    task.criteria.iter().any(|crit| match crit {
+        TaskCriterion::Cmd { proof, .. } | TaskCriterion::Run { proof, .. } => {
+            proof.iter().any(|pf| {
+                let target = pf.trim();
+                !target.is_empty()
+                    && (loc_path == target
+                        || loc_path
+                            .strip_prefix(target)
+                            .is_some_and(|rest| rest.starts_with('/')))
+            })
+        }
+        TaskCriterion::Gone { .. } => false,
+    })
+}
+
+/// Computes a vertically windowed slice `[start..end)` of `total` rail items centered around `active`.
+#[must_use]
+pub fn windowed_rail_range(total: usize, active: usize, max_visible: usize) -> (usize, usize) {
+    if total <= max_visible || max_visible == 0 {
+        return (0, total);
+    }
+    let half = max_visible / 2;
+    let start = active.saturating_sub(half).min(total - max_visible);
+    (start, start + max_visible)
+}
+
+/// Stateful GPUI entity hosting the 7-place Plan Review Desk, virtualized `tree-sitter`
+/// diff viewer, inline passage note composer, and structured question inputs.
+pub struct PlanReviewView {
+    store: Entity<DesktopStore>,
+    connection: Entity<DaemonConnection>,
+    confirmation: Option<Entity<ConfirmationSheet>>,
+    origin: WindowOrigin,
+    run_id: Option<RunId>,
+    decision_id: Option<DecisionId>,
+    focus: FocusHandle,
+    diff_scroll: UniformListScrollHandle,
+    note_input: Entity<TextInput>,
+    question_inputs: BTreeMap<(DecisionId, String), Entity<TextInput>>,
+    active_place: PlanPlace,
+    last_store_place: PlanPlace,
+    active_diff_file: Option<String>,
+    selected_line_anchor: Option<usize>,
+    selected_line_end: Option<usize>,
+    note_composer_open: bool,
+    note_composer_text: String,
+    rail_window_offset: usize,
+    last_diff_mode: DiffViewMode,
+    cached_diff_sig: Option<(String, usize)>,
+    cached_unified: Vec<DiffRow>,
+    cached_split: Vec<SplitDiffRow>,
+}
+
+impl Focusable for PlanReviewView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl PlanReviewView {
+    /// Creates a new [`PlanReviewView`] scoped to `origin`.
+    pub fn new(
+        store: Entity<DesktopStore>,
+        connection: Entity<DaemonConnection>,
+        confirmation: Option<Entity<ConfirmationSheet>>,
+        origin: WindowOrigin,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let theme = store.read(cx).theme;
+        let note_input = cx.new(|cx| {
+            TextInput::new(
+                "Add inline passage note (Enter to attach, Esc to close)...",
+                false,
+                theme,
+                cx,
+            )
+        });
+
+        let store_for_note = store.clone();
+        cx.subscribe(&note_input, move |this, _, event, cx| match event {
+            TextInputEvent::Changed(text) => {
+                this.note_composer_text = text.clone();
+                if let Some(key) = this.current_passage_key() {
+                    store_for_note.update(cx, |s, _| {
+                        s.set_note_draft(key, text.clone());
+                    });
+                }
+            }
+            TextInputEvent::Submitted(_) => {
+                this.submit_inline_note(cx);
+            }
+            TextInputEvent::Cancelled => {
+                this.note_composer_open = false;
+                cx.notify();
+            }
+        })
+        .detach();
+
+        cx.observe(&store, |this, store, cx| {
+            let (theme, is_readonly) = {
+                let s = store.read(cx);
+                (
+                    s.theme,
+                    matches!(s.operational_state, OperationalState::ReadOnly(_)),
+                )
+            };
+            let dec_closed = this
+                .decision_id
+                .as_ref()
+                .and_then(|id| store.read(cx).loaded_decisions.get(id))
+                .is_some_and(|d| !d.open);
+            let disabled = is_readonly || dec_closed;
+            this.note_input.update(cx, |inp, _| {
+                inp.set_theme(theme);
+                inp.set_disabled(disabled, None);
+            });
+            for inp in this.question_inputs.values() {
+                inp.update(cx, |i, _| {
+                    i.set_theme(theme);
+                    i.set_disabled(disabled, None);
+                });
+            }
+            cx.notify();
+        })
+        .detach();
+
+        let initial_place = store.read(cx).plan_review_ui.active_place;
+        let initial_mode = store.read(cx).plan_review_ui.diff_mode;
+
+        Self {
+            store,
+            connection,
+            confirmation,
+            origin,
+            run_id: None,
+            decision_id: None,
+            focus: cx.focus_handle(),
+            diff_scroll: UniformListScrollHandle::new(),
+            note_input,
+            question_inputs: BTreeMap::new(),
+            active_place: initial_place,
+            last_store_place: initial_place,
+            active_diff_file: None,
+            selected_line_anchor: None,
+            selected_line_end: None,
+            note_composer_open: false,
+            note_composer_text: String::new(),
+            rail_window_offset: 0,
+            last_diff_mode: initial_mode,
+            cached_diff_sig: None,
+            cached_unified: Vec::new(),
+            cached_split: Vec::new(),
+        }
+    }
+
+    /// Binds this view to a specific `(run_id, decision_id)` before rendering.
+    pub fn set_target(&mut self, run_id: RunId, decision_id: DecisionId) {
+        if self.run_id.as_ref() != Some(&run_id) || self.decision_id.as_ref() != Some(&decision_id)
+        {
+            self.run_id = Some(run_id);
+            self.decision_id = Some(decision_id);
+            self.active_diff_file = None;
+            self.selected_line_anchor = None;
+            self.selected_line_end = None;
+            self.note_composer_open = false;
+            self.note_composer_text.clear();
+            self.cached_diff_sig = None;
+        }
+    }
+
+    fn current_passage_key(&self) -> Option<String> {
+        let dec_id = self.decision_id.as_ref()?;
+        let file = self.active_diff_file.as_deref()?;
+        let start = self.selected_line_anchor?;
+        let end = self.selected_line_end.unwrap_or(start);
+        let (lo, hi) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        if lo == hi {
+            Some(format!("{dec_id}:{lo}@{file}"))
+        } else {
+            Some(format!("{dec_id}:{lo}-{hi}@{file}"))
+        }
+    }
+
+    fn select_diff_line(
+        &mut self,
+        file: Option<String>,
+        line: usize,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(f) = file {
+            self.active_diff_file = Some(f);
+        }
+        if shift && self.selected_line_anchor.is_some() {
+            self.selected_line_end = Some(line);
+        } else {
+            self.selected_line_anchor = Some(line);
+            self.selected_line_end = Some(line);
+        }
+        self.note_composer_open = true;
+        // Restore any previously typed draft for this decision and passage range.
+        let saved = self.current_passage_key().and_then(|key| {
+            let s = self.store.read(cx);
+            self.run_id
+                .as_ref()
+                .and_then(|rid| s.sessions.get(rid.as_str()))
+                .and_then(|sess| sess.note_drafts.get(&key).cloned())
+        });
+        let text = saved.unwrap_or_default();
+        self.note_composer_text = text.clone();
+        self.note_input.update(cx, |inp, cx| inp.set_text(text, cx));
+        let handle = self.note_input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn is_any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        if self.note_input.read(cx).focus_handle(cx).is_focused(window) {
+            return true;
+        }
+        self.question_inputs
+            .values()
+            .any(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    fn submit_inline_note(&mut self, cx: &mut Context<Self>) {
+        let (Some(run_id), Some(decision_id)) = (self.run_id.clone(), self.decision_id.clone())
+        else {
+            return;
+        };
+        if matches!(
+            self.store.read(cx).operational_state,
+            OperationalState::ReadOnly(_)
+        ) {
+            return;
+        }
+        let text = self.note_composer_text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let passage_opt = self.selected_line_anchor.map(|a| {
+            let b = self.selected_line_end.unwrap_or(a);
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            Passage {
+                start: lo as u32,
+                end: hi as u32,
+            }
+        });
+        let file_opt = self.active_diff_file.clone();
+        let (part, effective_passage) = if let Some(ref f) = file_opt {
+            let dec_opt = self
+                .store
+                .read(cx)
+                .loaded_decisions
+                .get(&decision_id)
+                .cloned();
+            if let Some(dec) = dec_opt {
+                if dec.proof_files.contains_key(f) {
+                    let matching_task = dec.plan.as_ref().and_then(|p| {
+                        p.tasks
+                            .iter()
+                            .find(|t| {
+                                t.criteria.iter().any(|c| match c {
+                                    TaskCriterion::Cmd { proof, .. }
+                                    | TaskCriterion::Run { proof, .. } => {
+                                        proof.iter().any(|pf| pf == f)
+                                    }
+                                    TaskCriterion::Gone { .. } => false,
+                                })
+                            })
+                            .or_else(|| p.tasks.first())
+                            .map(|t| t.id.clone())
+                    });
+                    if let Some(task) = matching_task {
+                        (
+                            Part::ProofFile {
+                                task,
+                                path: f.clone(),
+                            },
+                            passage_opt,
+                        )
+                    } else {
+                        (Part::Plan, None)
+                    }
+                } else if dec.diff_files.contains_key(f) {
+                    (Part::ChangedFile { path: f.clone() }, passage_opt)
+                } else {
+                    (Part::Plan, None)
+                }
+            } else {
+                (Part::Plan, None)
+            }
+        } else {
+            (Part::Plan, None)
+        };
+
+        let params = DecisionNoteParams {
+            run_id,
+            decision_id,
+            part,
+            passage: effective_passage,
+            text,
+            delegated_actor: None,
+        };
+        self.connection
+            .update(cx, |conn, cx| conn.add_decision_note(params, cx));
+
+        if let Some(key) = self.current_passage_key() {
+            self.store.update(cx, |s, cx| {
+                s.active_session_mut().note_drafts.remove(&key);
+                cx.notify();
+            });
+        }
+        self.note_composer_text.clear();
+        self.note_composer_open = false;
+        self.note_input.update(cx, |inp, cx| inp.clear(cx));
+        cx.notify();
+    }
+
+    fn ensure_diff_cache(&mut self, file: &str, dec: &DecisionView, store: &DesktopStore) {
+        let raw_entries: Vec<(usize, String)> = if let Some(entries) = dec.diff_files.get(file) {
+            entries.clone()
+        } else if let Some(proof) = dec.proof_files.get(file) {
+            proof
+                .lines()
+                .enumerate()
+                .map(|(i, l)| (i + 1, l.to_string()))
+                .collect()
+        } else if let Some(cached) = store.cached_file_contents.get(file) {
+            cached
+                .lines()
+                .enumerate()
+                .map(|(i, l)| (i + 1, l.to_string()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let sig = (file.to_string(), raw_entries.len());
+        if self.cached_diff_sig.as_ref() == Some(&sig) {
+            return;
+        }
+        let unified = build_diff_rows_from_decision_lines(file, &raw_entries);
+        let split = to_split_rows(&unified);
+        self.cached_unified = unified;
+        self.cached_split = split;
+        self.cached_diff_sig = Some(sig);
+        self.diff_scroll
+            .scroll_to_item(0, gpui::ScrollStrategy::Top);
+    }
+
+    fn ensure_question_inputs(&mut self, dec: &DecisionView, cx: &mut Context<Self>) {
+        let Some(ref qdoc) = dec.questions else {
+            return;
+        };
+        let (theme, is_readonly) = {
+            let s = self.store.read(cx);
+            (
+                s.theme,
+                matches!(s.operational_state, OperationalState::ReadOnly(_)),
+            )
+        };
+        let disabled = is_readonly || !dec.open;
+
+        for q in &qdoc.questions {
+            if q.kind != QuestionType::Text {
+                continue;
+            }
+            let qid = q.id.to_string();
+            let map_key = (dec.id.clone(), qid.clone());
+            if self.question_inputs.contains_key(&map_key) {
+                continue;
+            }
+            let initial = self
+                .run_id
+                .as_ref()
+                .and_then(|rid| {
+                    self.store
+                        .read(cx)
+                        .question_answer(rid, &dec.id, &qid)
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            let inp = cx.new(|cx| {
+                let mut t = TextInput::new("Type answer...", false, theme, cx);
+                t.set_disabled(disabled, None);
+                if !initial.is_empty() {
+                    t.set_text(initial, cx);
+                }
+                t
+            });
+            let store_for_q = self.store.clone();
+            let dec_id_cb = dec.id.clone();
+            let qid_for_cb = qid.clone();
+            cx.subscribe(&inp, move |_, _, ev, cx| {
+                if let TextInputEvent::Changed(val) = ev {
+                    store_for_q.update(cx, |s, cx| {
+                        s.set_question_answer_for_decision(&dec_id_cb, &qid_for_cb, val.clone());
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+            self.question_inputs.insert(map_key, inp);
+        }
+    }
+
+    fn arm_option(&self, opt: OptionId, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(run_id), Some(decision_id)) = (self.run_id.clone(), self.decision_id.clone())
+        else {
+            return;
+        };
+        let armed = self.store.update(cx, |s, cx| {
+            s.arm_confirmation(run_id, decision_id, opt, self.origin, Instant::now());
+            cx.notify();
+            s.armed_confirmation
+                .as_ref()
+                .is_some_and(|a| a.source_window == self.origin)
+        });
+        if armed {
+            if let Some(ref sheet) = self.confirmation {
+                sheet.update(cx, |sh, cx| sh.focus_dialog(window, cx));
+            }
+        }
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        // Never intercept printable `p`/`P` while an inline note or text question input has focus.
+        if !ks.modifiers.control
+            && !ks.modifiers.platform
+            && !ks.modifiers.alt
+            && !ks.modifiers.shift
+            && ks.key == "p"
+            && !self.is_any_text_input_focused(window, cx)
+        {
+            self.store.update(cx, |s, cx| {
+                s.plan_review_ui.show_proof = !s.plan_review_ui.show_proof;
+                cx.notify();
+            });
+            cx.stop_propagation();
+        }
+    }
+}
+
+impl Render for PlanReviewView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (Some(run_id), Some(decision_id)) = (self.run_id.clone(), self.decision_id.clone())
+        else {
+            return div().into_any_element();
+        };
+
+        let pending_jump = self
+            .store
+            .read(cx)
+            .pending_plan_jump
+            .as_ref()
+            .filter(|(orig, _, _)| *orig == self.origin)
+            .cloned();
+        if let Some((_, jump_place, jump_file)) = pending_jump {
+            self.active_place = jump_place;
+            if let Some(f) = jump_file {
+                self.active_diff_file = Some(f);
+            }
+            self.store.update(cx, |s, _| {
+                s.pending_plan_jump = None;
+            });
+        }
+
+        let (
+            theme,
+            dec_opt,
+            store_place,
+            diff_mode,
+            show_proof,
+            op_state,
+            is_remote,
+            worktree,
+            opened_places,
+            unanswered,
+        ) = {
+            let s = self.store.read(cx);
+            let dec = s.loaded_decisions.get(&decision_id).cloned();
+            let opened = s
+                .sessions
+                .get(run_id.as_str())
+                .map(|se| se.opened_places.clone())
+                .unwrap_or_default();
+            let unanswered = s.unanswered_required_questions(&run_id, &decision_id);
+            (
+                s.theme,
+                dec,
+                s.plan_review_ui.active_place,
+                s.plan_review_ui.diff_mode,
+                s.plan_review_ui.show_proof,
+                s.operational_state.clone(),
+                s.active_daemon.is_remote,
+                s.active_local_worktree(),
+                opened,
+                unanswered,
+            )
+        };
+
+        if store_place != self.last_store_place {
+            self.last_store_place = store_place;
+            self.active_place = store_place;
+        }
+        if diff_mode != self.last_diff_mode {
+            self.last_diff_mode = diff_mode;
+            self.diff_scroll
+                .scroll_to_item(0, gpui::ScrollStrategy::Top);
+        }
+
+        let Some(dec) = dec_opt else {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(theme.scaled(12.5))
+                .text_color(theme.ink_muted())
+                .child("Loading plan decision...")
+                .into_any_element();
+        };
+
+        self.ensure_question_inputs(&dec, cx);
+
+        let mut diff_file_names: Vec<String> = dec.diff_files.keys().cloned().collect();
+        if diff_file_names.is_empty() {
+            if let Some(ref plan) = dec.plan {
+                for t in &plan.tasks {
+                    for ch in &t.changes {
+                        if !diff_file_names.contains(&ch.at) {
+                            diff_file_names.push(ch.at.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for pf in dec.proof_files.keys() {
+            if !diff_file_names.contains(pf) {
+                diff_file_names.push(pf.clone());
+            }
+        }
+        let active_file = self
+            .active_diff_file
+            .clone()
+            .filter(|f| diff_file_names.contains(f))
+            .or_else(|| diff_file_names.first().cloned());
+
+        // Automatically mark displayed places as opened without triggering redundant redraws.
+        let mut to_mark: Vec<String> = Vec::new();
+        let active_key = self.active_place.place_key().to_string();
+        if !opened_places.contains(&active_key) {
+            to_mark.push(active_key);
+        }
+        if self.active_place == PlanPlace::Diff {
+            if let Some(ref f) = active_file {
+                if !opened_places.contains(f) {
+                    to_mark.push(f.clone());
+                }
+            }
+        } else if self.active_place == PlanPlace::Proof && show_proof {
+            for pf in dec.proof_files.keys() {
+                if !opened_places.contains(pf) {
+                    to_mark.push(pf.clone());
+                }
+            }
+        }
+        if !to_mark.is_empty() {
+            let rid_key = run_id.as_str().to_string();
+            self.store.update(cx, |s, _| {
+                if let Some(sess) = s.sessions.get_mut(&rid_key) {
+                    for key in to_mark {
+                        sess.opened_places.insert(key);
+                    }
+                }
+            });
+        }
+
+        if let Some(ref f) = active_file {
+            let store_ref = self.store.read(cx);
+            self.ensure_diff_cache(f, &dec, store_ref);
+        }
+
+        let compact_rail = f32::from(window.viewport_size().width) < COMPACT_RAIL_BREAKPOINT_PX;
+        let active_place_idx = PlanPlace::ALL
+            .iter()
+            .position(|p| *p == self.active_place)
+            .unwrap_or(0);
+        let max_offset = PlanPlace::ALL
+            .len()
+            .saturating_sub(COMPACT_RAIL_WINDOW_SIZE);
+        let (rail_start, rail_end) = if compact_rail {
+            let start = if active_place_idx < self.rail_window_offset
+                || active_place_idx >= self.rail_window_offset + COMPACT_RAIL_WINDOW_SIZE
+            {
+                let (s, _) = windowed_rail_range(
+                    PlanPlace::ALL.len(),
+                    active_place_idx,
+                    COMPACT_RAIL_WINDOW_SIZE,
+                );
+                self.rail_window_offset = s;
+                s
+            } else {
+                self.rail_window_offset.min(max_offset)
+            };
+            (
+                start,
+                (start + COMPACT_RAIL_WINDOW_SIZE).min(PlanPlace::ALL.len()),
+            )
+        } else {
+            (0, PlanPlace::ALL.len())
+        };
+
+        let mut rail = div()
+            .w(px(PLACE_RAIL_WIDTH_PX))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(theme.surface_subtle())
+            .border_r_1()
+            .border_color(theme.border_subtle())
+            .p(px(8.0))
+            .gap(px(2.0))
+            .child(
+                div()
+                    .px(px(6.0))
+                    .pb(px(4.0))
+                    .text_size(theme.scaled(10.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.ink_muted())
+                    .child("PLAN PLACES"),
+            );
+
+        if rail_start > 0 {
+            rail = rail.child(
+                div()
+                    .id("plan-rail-scroll-up")
+                    .cursor_pointer()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                    .hover(|st| st.bg(theme.control_highlight()))
+                    .text_size(theme.scaled(10.5))
+                    .text_color(theme.ink_muted())
+                    .child(SharedString::from(format!("▲ +{rail_start} above")))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.rail_window_offset = this.rail_window_offset.saturating_sub(1);
+                        cx.notify();
+                    })),
+            );
+        }
+
+        for place in PlanPlace::ALL.get(rail_start..rail_end).unwrap_or(&[]) {
+            let place = *place;
+            let is_active = place == self.active_place;
+            let badge_count = match place {
+                PlanPlace::Tasks => dec.plan.as_ref().map_or(0, |p| p.tasks.len()),
+                PlanPlace::Diff => diff_file_names.len(),
+                PlanPlace::Proof => dec.base_criteria.len() + dec.proof_files.len(),
+                PlanPlace::Questions => dec.questions.as_ref().map_or(0, |q| q.questions.len()),
+                PlanPlace::FindingsNotes => dec.findings.len() + dec.notes.len(),
+                _ => 0,
+            };
+            let visited = opened_places.contains(place.place_key());
+            rail = rail.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "plan-place-{}",
+                        place.place_key()
+                    )))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                    .bg(if is_active {
+                        theme.control_selected()
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(|st| st.bg(theme.control_highlight()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.active_place = place;
+                        this.store.update(cx, |s, cx| {
+                            s.mark_place_opened(place.place_key());
+                            cx.notify();
+                        });
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(theme.scaled(10.0))
+                                    .text_color(if visited {
+                                        theme.tone_success_fg()
+                                    } else {
+                                        theme.ink_disabled()
+                                    })
+                                    .child(if visited { "✓" } else { "·" }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.scaled(12.5))
+                                    .font_weight(if is_active {
+                                        gpui::FontWeight::SEMIBOLD
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_active {
+                                        theme.ink_primary()
+                                    } else {
+                                        theme.ink_body()
+                                    })
+                                    .child(place.label()),
+                            ),
+                    )
+                    .when(badge_count > 0, |row| {
+                        row.child(
+                            div()
+                                .font_family(mono_font_family())
+                                .text_size(theme.scaled(10.5))
+                                .text_color(theme.ink_muted())
+                                .child(SharedString::from(badge_count.to_string())),
+                        )
+                    }),
+            );
+        }
+
+        if rail_end < PlanPlace::ALL.len() {
+            let below = PlanPlace::ALL.len() - rail_end;
+            rail = rail.child(
+                div()
+                    .id("plan-rail-scroll-down")
+                    .cursor_pointer()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                    .hover(|st| st.bg(theme.control_highlight()))
+                    .text_size(theme.scaled(10.5))
+                    .text_color(theme.ink_muted())
+                    .child(SharedString::from(format!("▼ +{below} below")))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.rail_window_offset = (this.rail_window_offset + 1).min(max_offset);
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let is_readonly = matches!(op_state, OperationalState::ReadOnly(_));
+
+        let place_body: gpui::AnyElement = match self.active_place {
+            PlanPlace::Summary => render_summary_place(&dec, &theme, &op_state),
+            PlanPlace::Design => render_design_place(&dec, &theme),
+            PlanPlace::Tasks => {
+                self.render_tasks_place(&dec, &theme, show_proof, is_remote, worktree.as_ref(), cx)
+            }
+            PlanPlace::Diff => self.render_diff_place(
+                &dec,
+                &diff_file_names,
+                active_file.as_deref(),
+                diff_mode,
+                is_readonly,
+                &theme,
+                is_remote,
+                worktree.as_ref(),
+                cx,
+            ),
+            PlanPlace::Proof => self.render_proof_place(&dec, show_proof, &theme, cx),
+            PlanPlace::Questions => {
+                self.render_questions_place(&run_id, &dec, &unanswered, is_readonly, &theme, cx)
+            }
+            PlanPlace::FindingsNotes => render_findings_notes_place(&dec, &theme),
+        };
+
+        let mut menu_buttons = div().flex().flex_row().items_center().gap(px(6.0));
+        if !dec.open {
+            let resolved_text = dec
+                .resolved_option
+                .as_ref()
+                .map(|o| format!("✓ Resolved: {o}"))
+                .unwrap_or_else(|| "✓ Resolved".to_string());
+            menu_buttons = menu_buttons.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                    .bg(theme.surface_base())
+                    .text_size(theme.scaled(12.0))
+                    .text_color(theme.tone_success_fg())
+                    .child(SharedString::from(resolved_text)),
+            );
+        } else {
+            let store_ref = self.store.read(cx);
+            for (idx, entry) in dec.menu.iter().enumerate() {
+                let req_blocked = store_ref.option_requires_questions(&dec.id, &entry.option)
+                    && !unanswered.is_empty();
+                let enabled = entry.offered && !is_readonly && !req_blocked;
+                let is_primary = entry.recommended
+                    || matches!(
+                        entry.option.as_str(),
+                        "approve" | "answer" | "ship" | "proceed"
+                    );
+                let opt_id = entry.option.clone();
+                let label = if !entry.offered {
+                    match entry.not_offered_reason.as_deref() {
+                        Some(reason) => format!("{} ({reason})", entry.option),
+                        None => format!("{} (unavailable)", entry.option),
+                    }
+                } else {
+                    match entry.option.as_str() {
+                        "approve" => "Approve & Proceed...".to_string(),
+                        "adjust" => "Request Adjustment...".to_string(),
+                        "answer" => "Submit Answers...".to_string(),
+                        other => format!("{other}..."),
+                    }
+                };
+                menu_buttons = menu_buttons.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "review-strip-opt-{idx}-{}",
+                            entry.option
+                        )))
+                        .when(enabled, |el| el.cursor_pointer())
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                        .when(!is_primary, |el| {
+                            el.border_1().border_color(theme.border_default())
+                        })
+                        .bg(if is_primary && enabled {
+                            theme.control_primary_bg()
+                        } else {
+                            theme.surface_base()
+                        })
+                        .when(enabled, |el| {
+                            el.hover(move |s| {
+                                if is_primary {
+                                    s.bg(theme.control_primary_highlight())
+                                } else {
+                                    s.bg(theme.control_highlight())
+                                }
+                            })
+                        })
+                        .text_size(theme.scaled(12.0))
+                        .when(is_primary, |el| el.font_weight(gpui::FontWeight::MEDIUM))
+                        .text_color(if !enabled {
+                            theme.ink_disabled()
+                        } else if is_primary {
+                            theme.control_primary_ink()
+                        } else {
+                            theme.ink_primary()
+                        })
+                        .child(SharedString::from(label))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if enabled {
+                                this.arm_option(opt_id.clone(), window, cx);
+                            }
+                        })),
+                );
+            }
+        }
+
+        let foot_strip = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .h(theme.scaled(REVIEW_FOOT_STRIP_PX))
+            .px(px(12.0))
+            .bg(theme.surface_subtle())
+            .border_t_1()
+            .border_color(theme.border_subtle())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .font_family(mono_font_family())
+                            .text_size(theme.scaled(11.5))
+                            .text_color(theme.ink_muted())
+                            .child(SharedString::from(format!(
+                                "d/{} | {} notes | {} findings",
+                                short_decision_id(&dec.id),
+                                dec.notes.len(),
+                                dec.findings.len()
+                            ))),
+                    )
+                    .when(!unanswered.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .id("review-strip-jump-questions")
+                                .cursor_pointer()
+                                .text_size(theme.scaled(11.5))
+                                .text_color(theme.tone_warning_fg())
+                                .child(SharedString::from(format!(
+                                    "Answer required: {}",
+                                    unanswered.join(", ")
+                                )))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.active_place = PlanPlace::Questions;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(is_readonly, |row| {
+                        row.child(
+                            div()
+                                .text_size(theme.scaled(11.5))
+                                .text_color(theme.tone_info_fg())
+                                .child("Read-only access"),
+                        )
+                    }),
+            )
+            .child(menu_buttons);
+
+        div()
+            .id("plan-review-desk-root")
+            .track_focus(&self.focus)
+            .flex_1()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(theme.surface_base())
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(rail)
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(place_body),
+                    ),
+            )
+            .child(foot_strip)
+            .into_any_element()
+    }
+}
+
+impl PlanReviewView {
+    #[allow(clippy::too_many_arguments)]
+    fn render_diff_place(
+        &self,
+        dec: &DecisionView,
+        diff_files: &[String],
+        active_file: Option<&str>,
+        diff_mode: DiffViewMode,
+        is_readonly: bool,
+        theme: &DesktopTheme,
+        is_remote: bool,
+        worktree: Option<&PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let mut toolbar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px(px(10.0))
+            .py(px(6.0))
+            .bg(theme.surface_subtle())
+            .border_b_1()
+            .border_color(theme.border_subtle());
+
+        let mut file_pills = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .overflow_hidden();
+        for (idx, f) in diff_files.iter().enumerate() {
+            let is_sel = active_file == Some(f.as_str());
+            let f_click = f.clone();
+            file_pills = file_pills.child(
+                div()
+                    .id(SharedString::from(format!("diff-file-tab-{idx}-{f}")))
+                    .cursor_pointer()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                    .bg(if is_sel {
+                        theme.control_selected()
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(|st| st.bg(theme.control_highlight()))
+                    .font_family(mono_font_family())
+                    .text_size(theme.mono_compact_px())
+                    .text_color(if is_sel {
+                        theme.ink_primary()
+                    } else {
+                        theme.ink_muted()
+                    })
+                    .child(SharedString::from(f.clone()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.active_diff_file = Some(f_click.clone());
+                        this.selected_line_anchor = None;
+                        this.selected_line_end = None;
+                        this.note_composer_open = false;
+                        this.diff_scroll
+                            .scroll_to_item(0, gpui::ScrollStrategy::Top);
+                        this.store.update(cx, |s, cx| {
+                            s.mark_place_opened(f_click.clone());
+                            cx.notify();
+                        });
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let lang_label = active_file
+            .map(|f| LanguageId::from_path(f).label())
+            .unwrap_or("Text");
+        let store_mode = self.store.clone();
+        let conn_ed = self.connection.clone();
+        let editor_target = if is_remote {
+            None
+        } else {
+            active_file.and_then(|f| worktree.map(|wt| wt.join(f)))
+        };
+        let can_open_editor = editor_target.is_some();
+        let anchor_line = self.selected_line_anchor.map(|n| n as u32);
+        let file_can_anchor = dec.open
+            && !is_readonly
+            && active_file
+                .is_some_and(|f| dec.diff_files.contains_key(f) || dec.proof_files.contains_key(f));
+
+        let right_tools = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .font_family(mono_font_family())
+                    .text_size(theme.scaled(11.0))
+                    .text_color(theme.ink_muted())
+                    .child(lang_label),
+            )
+            .child(
+                div()
+                    .id("diff-mode-toggle")
+                    .cursor_pointer()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                    .border_1()
+                    .border_color(theme.border_default())
+                    .bg(theme.surface_base())
+                    .hover(|st| st.bg(theme.control_highlight()))
+                    .text_size(theme.scaled(11.5))
+                    .text_color(theme.ink_primary())
+                    .child(SharedString::from(format!(
+                        "{} ({PRIMARY_MOD_LABEL}+Shift+D)",
+                        diff_mode.label()
+                    )))
+                    .on_click(move |_, _, cx| {
+                        store_mode.update(cx, |s, cx| {
+                            s.plan_review_ui.diff_mode = s.plan_review_ui.diff_mode.toggle();
+                            cx.notify();
+                        });
+                    }),
+            )
+            .child(
+                div()
+                    .id("diff-open-editor-btn")
+                    .when(can_open_editor, |el| {
+                        el.cursor_pointer()
+                            .hover(|st| st.bg(theme.control_highlight()))
+                    })
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                    .border_1()
+                    .border_color(theme.border_default())
+                    .bg(theme.surface_base())
+                    .text_size(theme.scaled(11.5))
+                    .text_color(if can_open_editor {
+                        theme.tone_accent_fg()
+                    } else {
+                        theme.ink_disabled()
+                    })
+                    .child(if is_remote {
+                        "Remote Read-Only"
+                    } else if can_open_editor {
+                        "Open in $EDITOR"
+                    } else {
+                        "No local worktree"
+                    })
+                    .on_click(move |_, _, cx| {
+                        if let Some(ref path) = editor_target {
+                            conn_ed.update(cx, |c, cx| {
+                                c.open_local_file(path.clone(), anchor_line, cx);
+                            });
+                        }
+                    }),
+            );
+
+        toolbar = toolbar.child(file_pills).child(right_tools);
+
+        let note_bar = (self.note_composer_open && file_can_anchor).then(|| {
+            let range_label = match (self.selected_line_anchor, self.selected_line_end) {
+                (Some(a), Some(b)) if a != b => {
+                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                    format!("Note on lines {lo}-{hi}@{}", active_file.unwrap_or("plan"))
+                }
+                (Some(a), _) => format!("Note on line {a}@{}", active_file.unwrap_or("plan")),
+                _ => "Inline plan note".to_string(),
+            };
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .bg(theme.surface_raised())
+                .border_b_1()
+                .border_color(theme.border_default())
+                .child(
+                    div()
+                        .font_family(mono_font_family())
+                        .text_size(theme.scaled(11.5))
+                        .text_color(theme.tone_accent_fg())
+                        .child(SharedString::from(range_label)),
+                )
+                .child(div().flex_1().child(self.note_input.clone()))
+                .child(
+                    div()
+                        .id("diff-note-attach-btn")
+                        .cursor_pointer()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                        .bg(theme.control_primary_bg())
+                        .text_size(theme.scaled(11.5))
+                        .text_color(theme.control_primary_ink())
+                        .child("Attach")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.submit_inline_note(cx);
+                        })),
+                )
+        });
+
+        let selected_lo_hi = self.selected_line_anchor.map(|a| {
+            let b = self.selected_line_end.unwrap_or(a);
+            if a <= b {
+                (a, b)
+            } else {
+                (b, a)
+            }
+        });
+
+        let view_entity = cx.entity().clone();
+        let diff_viewport: gpui::AnyElement = match diff_mode {
+            DiffViewMode::Unified => {
+                let count = self.cached_unified.len();
+                if count == 0 {
+                    empty_diff_notice(theme)
+                } else {
+                    let rows = self.cached_unified.clone();
+                    let list_theme = *theme;
+                    let file_for_sel = active_file.map(str::to_string);
+                    uniform_list("plan-unified-diff-list", count, move |range, _, _| {
+                        range
+                            .map(|idx| {
+                                let Some(row) = rows.get(idx) else {
+                                    return div().into_any_element();
+                                };
+                                render_unified_diff_row(
+                                    idx,
+                                    row,
+                                    selected_lo_hi,
+                                    file_can_anchor,
+                                    &list_theme,
+                                    file_for_sel.clone(),
+                                    view_entity.clone(),
+                                )
+                            })
+                            .collect()
+                    })
+                    .track_scroll(&self.diff_scroll)
+                    .flex_1()
+                    .w_full()
+                    .into_any_element()
+                }
+            }
+            DiffViewMode::Split => {
+                let count = self.cached_split.len();
+                if count == 0 {
+                    empty_diff_notice(theme)
+                } else {
+                    let rows = self.cached_split.clone();
+                    let list_theme = *theme;
+                    let file_for_sel = active_file.map(str::to_string);
+                    uniform_list("plan-split-diff-list", count, move |range, _, _| {
+                        range
+                            .map(|idx| {
+                                let Some(row) = rows.get(idx) else {
+                                    return div().into_any_element();
+                                };
+                                render_split_diff_row(
+                                    idx,
+                                    row,
+                                    selected_lo_hi,
+                                    file_can_anchor,
+                                    &list_theme,
+                                    file_for_sel.clone(),
+                                    view_entity.clone(),
+                                )
+                            })
+                            .collect()
+                    })
+                    .track_scroll(&self.diff_scroll)
+                    .flex_1()
+                    .w_full()
+                    .into_any_element()
+                }
+            }
+        };
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(toolbar)
+            .children(note_bar)
+            .child(diff_viewport)
+            .into_any_element()
+    }
+
+    fn render_proof_place(
+        &self,
+        dec: &DecisionView,
+        show_proof: bool,
+        theme: &DesktopTheme,
+        _cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let store_fold = self.store.clone();
+        let mut col = div()
+            .id("plan-proof-scroll")
+            .flex_1()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .p(px(14.0))
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(theme.scaled(13.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.ink_primary())
+                            .child("Verification Criteria & Proof Files"),
+                    )
+                    .child(
+                        div()
+                            .id("proof-fold-toggle-btn")
+                            .cursor_pointer()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                            .border_1()
+                            .border_color(theme.border_default())
+                            .bg(theme.surface_subtle())
+                            .hover(|st| st.bg(theme.control_highlight()))
+                            .text_size(theme.scaled(11.5))
+                            .text_color(theme.ink_primary())
+                            .child(if show_proof {
+                                "Fold proof bodies (p)"
+                            } else {
+                                "Expand proof bodies (p)"
+                            })
+                            .on_click(move |_, _, cx| {
+                                store_fold.update(cx, |s, cx| {
+                                    s.plan_review_ui.show_proof = !s.plan_review_ui.show_proof;
+                                    cx.notify();
+                                });
+                            }),
+                    ),
+            );
+
+        for bc in &dec.base_criteria {
+            col = col.child(
+                div()
+                    .p(px(10.0))
+                    .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
+                    .border_1()
+                    .border_color(theme.border_subtle())
+                    .bg(theme.surface_subtle())
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(theme.scaled(12.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.ink_primary())
+                                    .child(SharedString::from(bc.proves.clone())),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono_font_family())
+                                    .text_size(theme.scaled(11.0))
+                                    .text_color(theme.tone_info_fg())
+                                    .child(SharedString::from(bc.base_status.clone())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono_font_family())
+                            .text_size(theme.mono_compact_px())
+                            .text_color(theme.ink_muted())
+                            .child(SharedString::from(bc.command.clone())),
+                    ),
+            );
+        }
+
+        if show_proof {
+            for (path, body) in &dec.proof_files {
+                let highlighted = highlight_lines(path, body);
+                let store_open = self.store.clone();
+                let path_open = path.clone();
+                let mut block = div()
+                    .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
+                    .border_1()
+                    .border_color(theme.border_subtle())
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("proof-file-hdr-{path}")))
+                            .cursor_pointer()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .bg(theme.surface_subtle())
+                            .border_b_1()
+                            .border_color(theme.border_subtle())
+                            .on_click(move |_, _, cx| {
+                                store_open.update(cx, |s, cx| {
+                                    s.mark_place_opened(path_open.clone());
+                                    s.plan_review_ui.active_diff_file = Some(path_open.clone());
+                                    s.plan_review_ui.active_place = PlanPlace::Diff;
+                                    cx.notify();
+                                });
+                            })
+                            .child(
+                                div()
+                                    .font_family(mono_font_family())
+                                    .text_size(theme.mono_compact_px())
+                                    .text_color(theme.ink_primary())
+                                    .child(SharedString::from(path.clone())),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.scaled(11.0))
+                                    .text_color(theme.tone_accent_fg())
+                                    .child("Annotate in Diff ->"),
+                            ),
+                    );
+                for (ln, spans) in highlighted.iter().enumerate() {
+                    block = block.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .h(theme.code_line_px())
+                            .px(px(8.0))
+                            .font_family(mono_font_family())
+                            .text_size(theme.code_px())
+                            .child(
+                                div()
+                                    .w(px(32.0))
+                                    .text_color(theme.ink_disabled())
+                                    .child(SharedString::from((ln + 1).to_string())),
+                            )
+                            .child(render_syntax_spans(spans, theme)),
+                    );
+                }
+                col = col.child(block);
+            }
+        } else {
+            col = col.child(
+                div()
+                    .text_size(theme.scaled(12.0))
+                    .text_color(theme.ink_muted())
+                    .child(SharedString::from(format!(
+                        "{} proof files folded. Press `p` to expand.",
+                        dec.proof_files.len()
+                    ))),
+            );
+        }
+
+        col.into_any_element()
+    }
+
+    fn render_questions_place(
+        &self,
+        run_id: &RunId,
+        dec: &DecisionView,
+        unanswered: &[String],
+        is_readonly: bool,
+        theme: &DesktopTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let can_edit = dec.open && !is_readonly;
+        let mut col = div()
+            .id("plan-questions-scroll")
+            .flex_1()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .p(px(14.0))
+            .gap(px(12.0))
+            .child(
+                div()
+                    .text_size(theme.scaled(13.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.ink_primary())
+                    .child("Structured Questions"),
+            );
+
+        let Some(ref qdoc) = dec.questions else {
+            return col
+                .child(
+                    div()
+                        .text_size(theme.scaled(12.5))
+                        .text_color(theme.ink_muted())
+                        .child("No structured questions were attached to this decision."),
+                )
+                .into_any_element();
+        };
+
+        let store_ref = self.store.read(cx);
+        for q in &qdoc.questions {
+            let qid = q.id.to_string();
+            let current = store_ref
+                .question_answer(run_id, &dec.id, &qid)
+                .map(str::to_string);
+            let is_missing_required = unanswered.contains(&qid);
+
+            let mut card = div()
+                .p(px(10.0))
+                .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
+                .border_1()
+                .border_color(if is_missing_required {
+                    theme.tone_warning_fg()
+                } else {
+                    theme.border_subtle()
+                })
+                .bg(theme.surface_subtle())
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(theme.scaled(12.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.ink_primary())
+                                .child(SharedString::from(q.text.clone())),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(6.0))
+                                .when(q.required, |row| {
+                                    row.child(
+                                        div()
+                                            .text_size(theme.scaled(10.5))
+                                            .text_color(if is_missing_required {
+                                                theme.tone_warning_fg()
+                                            } else {
+                                                theme.ink_muted()
+                                            })
+                                            .child("required"),
+                                    )
+                                })
+                                .when_some(q.assumes.clone(), |row, assumed| {
+                                    row.child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                                            .bg(theme.tone_warning_bg())
+                                            .font_family(mono_font_family())
+                                            .text_size(theme.scaled(10.5))
+                                            .text_color(theme.tone_warning_fg())
+                                            .child(SharedString::from(format!(
+                                                "assumes: {assumed}"
+                                            ))),
+                                    )
+                                }),
+                        ),
+                );
+
+            match q.kind {
+                QuestionType::Choice => {
+                    let mut pills = div().flex().flex_row().flex_wrap().gap(px(6.0));
+                    for (v_idx, val) in q.values.iter().enumerate() {
+                        let selected =
+                            current.as_deref().or(q.assumes.as_deref()) == Some(val.as_str());
+                        let qid_c = qid.clone();
+                        let dec_id_c = dec.id.clone();
+                        let val_c = val.clone();
+                        let store_c = self.store.clone();
+                        pills = pills.child(
+                            div()
+                                .id(SharedString::from(format!("q-choice-{qid}-{v_idx}")))
+                                .when(can_edit, |el| el.cursor_pointer())
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                                .border_1()
+                                .border_color(if selected {
+                                    theme.control_selected_border()
+                                } else {
+                                    theme.border_default()
+                                })
+                                .bg(if selected {
+                                    theme.control_selected()
+                                } else {
+                                    theme.surface_base()
+                                })
+                                .text_size(theme.scaled(12.0))
+                                .text_color(if can_edit {
+                                    theme.ink_primary()
+                                } else {
+                                    theme.ink_disabled()
+                                })
+                                .child(SharedString::from(val.clone()))
+                                .on_click(move |_, _, cx| {
+                                    if !can_edit {
+                                        return;
+                                    }
+                                    store_c.update(cx, |s, cx| {
+                                        s.set_question_answer_for_decision(
+                                            &dec_id_c,
+                                            &qid_c,
+                                            val_c.clone(),
+                                        );
+                                        cx.notify();
+                                    });
+                                }),
+                        );
+                    }
+                    card = card.child(pills);
+                }
+                QuestionType::Bool => {
+                    let effective = current.as_deref().or(q.assumes.as_deref());
+                    let mut row = div().flex().flex_row().gap(px(6.0));
+                    for (label, raw) in [("Yes", "true"), ("No", "false")] {
+                        let active = effective.is_some_and(|v| v.eq_ignore_ascii_case(raw));
+                        let qid_c = qid.clone();
+                        let dec_id_c = dec.id.clone();
+                        let store_c = self.store.clone();
+                        row = row.child(
+                            div()
+                                .id(SharedString::from(format!("q-bool-{qid}-{raw}")))
+                                .when(can_edit, |el| el.cursor_pointer())
+                                .px(px(12.0))
+                                .py(px(4.0))
+                                .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                                .border_1()
+                                .border_color(if active {
+                                    theme.control_selected_border()
+                                } else {
+                                    theme.border_default()
+                                })
+                                .bg(if active {
+                                    theme.control_selected()
+                                } else {
+                                    theme.surface_base()
+                                })
+                                .text_size(theme.scaled(12.0))
+                                .text_color(if can_edit {
+                                    theme.ink_primary()
+                                } else {
+                                    theme.ink_disabled()
+                                })
+                                .child(label)
+                                .on_click(move |_, _, cx| {
+                                    if !can_edit {
+                                        return;
+                                    }
+                                    store_c.update(cx, |s, cx| {
+                                        s.set_question_answer_for_decision(
+                                            &dec_id_c,
+                                            &qid_c,
+                                            raw.to_string(),
+                                        );
+                                        cx.notify();
+                                    });
+                                }),
+                        );
+                    }
+                    card = card.child(row);
+                }
+                QuestionType::Text => {
+                    if let Some(inp) = self.question_inputs.get(&(dec.id.clone(), qid.clone())) {
+                        card = card.child(inp.clone());
+                    }
+                }
+            }
+
+            col = col.child(card);
+        }
+
+        col.into_any_element()
+    }
+
+    fn render_tasks_place(
+        &self,
+        dec: &DecisionView,
+        theme: &DesktopTheme,
+        show_proof: bool,
+        is_remote: bool,
+        worktree: Option<&PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let mut col = div()
+            .id("plan-tasks-scroll")
+            .flex_1()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .p(px(16.0))
+            .gap(px(10.0));
+
+        let Some(ref plan) = dec.plan else {
+            return col
+                .child(
+                    div()
+                        .text_size(theme.scaled(12.5))
+                        .text_color(theme.ink_muted())
+                        .child("No tasks declared in this decision."),
+                )
+                .into_any_element();
+        };
+
+        for task in &plan.tasks {
+            let matched_findings: Vec<&FindingView> = dec
+                .findings
+                .iter()
+                .filter(|f| finding_matches_task(f, task))
+                .collect();
+            let mut card = div()
+                .p(px(10.0))
+                .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
+                .border_1()
+                .border_color(theme.border_subtle())
+                .bg(theme.surface_subtle())
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(theme.scaled(13.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.ink_primary())
+                                .child(SharedString::from(format!("{}: {}", task.id, task.title))),
+                        )
+                        .when(!matched_findings.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                                    .bg(theme.tone_warning_bg())
+                                    .text_size(theme.scaled(11.0))
+                                    .text_color(theme.tone_warning_fg())
+                                    .child(SharedString::from(format!(
+                                        "{} findings",
+                                        matched_findings.len()
+                                    ))),
+                            )
+                        }),
+                );
+
+            for (ch_idx, ch) in task.changes.iter().enumerate() {
+                let file_path = ch.at.clone();
+                let conn_ed = self.connection.clone();
+                let local_target = worktree.map(|wt| wt.join(&ch.at));
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "task-open-{}-{ch_idx}",
+                                            task.id
+                                        )))
+                                        .cursor_pointer()
+                                        .font_family(mono_font_family())
+                                        .text_size(theme.mono_compact_px())
+                                        .text_color(theme.tone_accent_fg())
+                                        .child(SharedString::from(ch.at.clone()))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.active_diff_file = Some(file_path.clone());
+                                            this.active_place = PlanPlace::Diff;
+                                            this.store.update(cx, |s, cx| {
+                                                s.mark_place_opened(file_path.clone());
+                                                cx.notify();
+                                            });
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme.scaled(12.0))
+                                        .text_color(theme.ink_body())
+                                        .child(SharedString::from(ch.what.clone())),
+                                ),
+                        )
+                        .when(!is_remote && local_target.is_some(), |row| {
+                            let target = local_target.clone();
+                            row.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "task-editor-{}-{ch_idx}",
+                                        task.id
+                                    )))
+                                    .cursor_pointer()
+                                    .text_size(theme.scaled(11.0))
+                                    .text_color(theme.ink_muted())
+                                    .hover(|st| st.text_color(theme.ink_primary()))
+                                    .child("$EDITOR")
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(ref p) = target {
+                                            conn_ed.update(cx, |c, cx| {
+                                                c.open_local_file(p.clone(), Some(1), cx);
+                                            });
+                                        }
+                                    }),
+                            )
+                        }),
+                );
+            }
+
+            if show_proof {
+                for c in &task.criteria {
+                    let line = match c {
+                        TaskCriterion::Cmd { cmd, proves, .. } => format!("✓ {proves} ({cmd})"),
+                        TaskCriterion::Run { run, proves, .. } => format!("✓ {proves} ({run})"),
+                        TaskCriterion::Gone { gone, proves, .. } => {
+                            format!("✓ {proves} (gone: {gone})")
+                        }
+                    };
+                    card = card.child(
+                        div()
+                            .font_family(mono_font_family())
+                            .text_size(theme.scaled(11.5))
+                            .text_color(theme.ink_muted())
+                            .child(SharedString::from(line)),
+                    );
+                }
+            }
+
+            col = col.child(card);
+        }
+
+        col.into_any_element()
+    }
+}
+
+fn empty_diff_notice(theme: &DesktopTheme) -> gpui::AnyElement {
+    div()
+        .flex_1()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(theme.scaled(12.5))
+        .text_color(theme.ink_muted())
+        .child("No diff hunks recorded for this file.")
+        .into_any_element()
+}
+
+fn render_summary_place(
+    dec: &DecisionView,
+    theme: &DesktopTheme,
+    op_state: &OperationalState,
+) -> gpui::AnyElement {
+    let mut col = div()
+        .id("plan-summary-scroll")
+        .flex_1()
+        .flex()
+        .flex_col()
+        .overflow_y_scroll()
+        .p(px(16.0))
+        .gap(px(12.0))
+        .child(
+            div()
+                .text_size(theme.scaled(15.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.ink_primary())
+                .child(SharedString::from(dec.question.clone())),
+        );
+
+    if let OperationalState::Round3(msg) = op_state {
+        col = col.child(
+            div()
+                .p(px(10.0))
+                .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
+                .bg(theme.tone_warning_bg())
+                .text_size(theme.scaled(12.0))
+                .text_color(theme.tone_warning_fg())
+                .child(SharedString::from(msg.clone())),
+        );
+    }
+
+    if let Some(ref rec) = dec.recommendation {
+        col = col.child(
+            div()
+                .p(px(10.0))
+                .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
+                .bg(theme.tone_info_bg())
+                .border_1()
+                .border_color(theme.border_subtle())
+                .text_size(theme.scaled(12.5))
+                .text_color(theme.tone_info_fg())
+                .child(SharedString::from(format!(
+                    "Recommendation ({}): {} - {}",
+                    rec.by, rec.option, rec.reason
+                ))),
+        );
+    }
+
+    if let Some(ref plan) = dec.plan {
+        col = col.child(
+            div()
+                .text_size(theme.scaled(13.0))
+                .line_height(theme.code_line_px())
+                .text_color(theme.ink_body())
+                .child(SharedString::from(plan.summary.clone())),
+        );
+    }
+
+    if let Some(ref prev) = dec.previous_round {
+        col = col.child(
+            div()
+                .p(px(10.0))
+                .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
+                .border_1()
+                .border_color(theme.border_subtle())
+                .bg(theme.surface_subtle())
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(theme.scaled(11.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.ink_muted())
+                        .child(SharedString::from(format!(
+                            "Previous round ({})",
+                            prev.option_taken
+                        ))),
+                )
+                .when_some(prev.answer_text.clone(), |c, txt| {
+                    c.child(
+                        div()
+                            .text_size(theme.scaled(12.0))
+                            .text_color(theme.ink_body())
+                            .child(SharedString::from(txt)),
+                    )
+                }),
+        );
+    }
+
+    col.into_any_element()
+}
+
+fn render_design_place(dec: &DecisionView, theme: &DesktopTheme) -> gpui::AnyElement {
+    let mut col = div()
+        .id("plan-design-scroll")
+        .flex_1()
+        .flex()
+        .flex_col()
+        .overflow_y_scroll()
+        .p(px(16.0))
+        .gap(px(12.0))
+        .child(
+            div()
+                .text_size(theme.scaled(14.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.ink_primary())
+                .child("Design & Architectural Choices"),
+        );
+
+    if let Some(ref plan) = dec.plan {
+        if let Some(ref design) = plan.design {
+            col = col.child(
+                div()
+                    .text_size(theme.scaled(13.0))
+                    .line_height(theme.code_line_px())
+                    .text_color(theme.ink_body())
+                    .child(SharedString::from(design.clone())),
+            );
+        }
+        for choice in &plan.choices {
+            col = col.child(
+                div()
+                    .p(px(10.0))
+                    .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
+                    .border_1()
+                    .border_color(theme.border_subtle())
+                    .bg(theme.surface_subtle())
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(theme.scaled(12.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.ink_primary())
+                            .child(SharedString::from(format!("Picked: {}", choice.choice))),
+                    )
+                    .when(!choice.alternatives.is_empty(), |c| {
+                        c.child(
+                            div()
+                                .text_size(theme.scaled(11.5))
+                                .text_color(theme.ink_muted())
+                                .child(SharedString::from(format!(
+                                    "Over: {}",
+                                    choice.alternatives.join(", ")
+                                ))),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(theme.scaled(12.0))
+                            .text_color(theme.ink_body())
+                            .child(SharedString::from(choice.why.clone())),
+                    ),
+            );
+        }
+    }
+
+    col.into_any_element()
+}
+
+fn render_findings_notes_place(dec: &DecisionView, theme: &DesktopTheme) -> gpui::AnyElement {
+    let mut col = div()
+        .id("plan-findings-notes-scroll")
+        .flex_1()
+        .flex()
+        .flex_col()
+        .overflow_y_scroll()
+        .p(px(16.0))
+        .gap(px(10.0))
+        .child(
+            div()
+                .text_size(theme.scaled(13.5))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.ink_primary())
+                .child(SharedString::from(format!(
+                    "Findings ({}) & Operator Notes ({})",
+                    dec.findings.len(),
+                    dec.notes.len()
+                ))),
+        );
+
+    for f in &dec.findings {
+        let sev_col = match f.severity {
+            FindingSeverity::Blocking => theme.tone_danger_fg(),
+            FindingSeverity::Major => theme.tone_warning_fg(),
+            FindingSeverity::Minor => theme.tone_info_fg(),
+            FindingSeverity::Note => theme.ink_muted(),
+        };
+        let loc_display = f.location.as_deref().unwrap_or("plan");
+        let status_label = if f.settled { "settled" } else { "open" };
+        col = col.child(
+            div()
+                .p(px(10.0))
+                .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
+                .border_1()
+                .border_color(theme.border_subtle())
+                .bg(theme.surface_subtle())
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .font_family(mono_font_family())
+                                .text_size(theme.mono_compact_px())
+                                .text_color(sev_col)
+                                .child(SharedString::from(format!("{} | {loc_display}", f.id))),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono_font_family())
+                                .text_size(theme.scaled(11.0))
+                                .text_color(theme.ink_muted())
+                                .child(status_label),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(theme.scaled(12.5))
+                        .text_color(theme.ink_primary())
+                        .child(SharedString::from(f.summary.clone())),
+                ),
+        );
+    }
+
+    for n in &dec.notes {
+        let range = n
+            .passage
+            .map(|p| format!("L{}-{}", p.start, p.end))
+            .unwrap_or_else(|| "general".to_string());
+        col = col.child(
+            div()
+                .p(px(10.0))
+                .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
+                .border_1()
+                .border_color(theme.border_subtle())
+                .bg(theme.surface_raised())
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .font_family(mono_font_family())
+                        .text_size(theme.scaled(11.0))
+                        .text_color(theme.ink_muted())
+                        .child(SharedString::from(format!(
+                            "#{} {} ({range})",
+                            n.index, n.author
+                        ))),
+                )
+                .child(
+                    div()
+                        .text_size(theme.scaled(12.5))
+                        .text_color(theme.ink_primary())
+                        .child(SharedString::from(n.text.clone())),
+                ),
+        );
+    }
+
+    col.into_any_element()
+}
+
+fn render_unified_diff_row(
+    idx: usize,
+    row: &DiffRow,
+    selected_lo_hi: Option<(usize, usize)>,
+    file_can_anchor: bool,
+    theme: &DesktopTheme,
+    file_path: Option<String>,
+    view: Entity<PlanReviewView>,
+) -> gpui::AnyElement {
+    let anchorable_line = (file_can_anchor && row.kind != DiffLineKind::HunkHeader)
+        .then_some(row.new_line)
+        .flatten();
+    let is_selected = anchorable_line
+        .is_some_and(|ln| selected_lo_hi.is_some_and(|(lo, hi)| ln >= lo && ln <= hi));
+    let bg = if is_selected {
+        theme.control_selected()
+    } else {
+        match row.kind {
+            DiffLineKind::Added => theme.diff_added_bg(),
+            DiffLineKind::Removed => theme.diff_removed_bg(),
+            DiffLineKind::HunkHeader => theme.surface_subtle(),
+            DiffLineKind::Context => gpui::transparent_black(),
+        }
+    };
+    let sign = match row.kind {
+        DiffLineKind::Added => "+",
+        DiffLineKind::Removed => "-",
+        DiffLineKind::HunkHeader => "@",
+        DiffLineKind::Context => " ",
+    };
+    let sign_col = match row.kind {
+        DiffLineKind::Added => theme.diff_added_fg(),
+        DiffLineKind::Removed => theme.diff_removed_fg(),
+        _ => theme.ink_disabled(),
+    };
+
+    let mut el = div()
+        .id(("unified-diff-row", idx))
+        .when(anchorable_line.is_some(), |d| d.cursor_pointer())
+        .flex()
+        .flex_row()
+        .items_center()
+        .h(theme.code_line_px())
+        .w_full()
+        .bg(bg)
+        .font_family(mono_font_family())
+        .text_size(theme.code_px());
+
+    if let Some(ln) = anchorable_line {
+        el = el.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+            let shift = ev.modifiers.shift;
+            view.update(cx, |v, cx| {
+                v.select_diff_line(file_path.clone(), ln, shift, window, cx);
+            });
+        });
+    }
+
+    el.child(
+        div()
+            .w(px(DIFF_GUTTER_PX))
+            .pr(px(6.0))
+            .flex()
+            .justify_end()
+            .text_color(theme.ink_disabled())
+            .child(SharedString::from(
+                row.old_line.map_or_else(String::new, |n| n.to_string()),
+            )),
+    )
+    .child(
+        div()
+            .w(px(DIFF_GUTTER_PX))
+            .pr(px(6.0))
+            .flex()
+            .justify_end()
+            .text_color(theme.ink_disabled())
+            .child(SharedString::from(
+                row.new_line.map_or_else(String::new, |n| n.to_string()),
+            )),
+    )
+    .child(div().w(px(16.0)).text_color(sign_col).child(sign))
+    .child(render_syntax_spans(&row.spans, theme))
+    .into_any_element()
+}
+
+fn render_split_diff_row(
+    idx: usize,
+    row: &SplitDiffRow,
+    selected_lo_hi: Option<(usize, usize)>,
+    file_can_anchor: bool,
+    theme: &DesktopTheme,
+    file_path: Option<String>,
+    view: Entity<PlanReviewView>,
+) -> gpui::AnyElement {
+    if let Some(ref hdr) = row.header {
+        return div()
+            .flex()
+            .items_center()
+            .h(theme.code_line_px())
+            .w_full()
+            .px(px(10.0))
+            .bg(theme.surface_subtle())
+            .font_family(mono_font_family())
+            .text_size(theme.code_px())
+            .text_color(theme.ink_muted())
+            .child(SharedString::from(hdr.clone()))
+            .into_any_element();
+    }
+
+    // Only right-hand (new-file) cells carry valid target line numbers for passage notes.
+    let left_el = render_split_cell(
+        row.left.as_ref(),
+        selected_lo_hi,
+        false,
+        theme,
+        file_path.clone(),
+        view.clone(),
+    );
+    let right_el = render_split_cell(
+        row.right.as_ref(),
+        selected_lo_hi,
+        file_can_anchor,
+        theme,
+        file_path,
+        view,
+    );
+
+    div()
+        .id(("split-diff-row", idx))
+        .flex()
+        .flex_row()
+        .h(theme.code_line_px())
+        .w_full()
+        .child(div().w_1_2().overflow_hidden().child(left_el))
+        .child(
+            div()
+                .w_1_2()
+                .overflow_hidden()
+                .border_l_1()
+                .border_color(theme.border_subtle())
+                .child(right_el),
+        )
+        .into_any_element()
+}
+
+fn render_split_cell(
+    cell: Option<&SplitDiffCell>,
+    selected_lo_hi: Option<(usize, usize)>,
+    anchorable: bool,
+    theme: &DesktopTheme,
+    file_path: Option<String>,
+    view: Entity<PlanReviewView>,
+) -> gpui::AnyElement {
+    let Some(c) = cell else {
+        return div()
+            .size_full()
+            .bg(theme.surface_subtle())
+            .into_any_element();
+    };
+    let ln = c.line_no.unwrap_or(0);
+    let can_select = anchorable && ln > 0;
+    let is_selected = can_select && selected_lo_hi.is_some_and(|(lo, hi)| ln >= lo && ln <= hi);
+    let bg = if is_selected {
+        theme.control_selected()
+    } else {
+        match c.kind {
+            DiffLineKind::Added => theme.diff_added_bg(),
+            DiffLineKind::Removed => theme.diff_removed_bg(),
+            _ => gpui::transparent_black(),
+        }
+    };
+    let mut el = div()
+        .when(can_select, |d| d.cursor_pointer())
+        .flex()
+        .flex_row()
+        .items_center()
+        .size_full()
+        .bg(bg)
+        .font_family(mono_font_family())
+        .text_size(theme.code_px());
+
+    if can_select {
+        el = el.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+            let shift = ev.modifiers.shift;
+            view.update(cx, |v, cx| {
+                v.select_diff_line(file_path.clone(), ln, shift, window, cx);
+            });
+        });
+    }
+
+    el.child(
+        div()
+            .w(px(36.0))
+            .pr(px(6.0))
+            .flex()
+            .justify_end()
+            .text_color(theme.ink_disabled())
+            .child(SharedString::from(
+                c.line_no.map_or_else(String::new, |n| n.to_string()),
+            )),
+    )
+    .child(render_syntax_spans(&c.spans, theme))
+    .into_any_element()
+}
+
+/// Renders one syntax-highlighted line using `surco_tokens::SyntaxPalette` colors.
+pub fn render_syntax_spans(spans: &[SyntaxSpan], theme: &DesktopTheme) -> gpui::Div {
+    let mut row = div().flex().flex_row().items_center().overflow_hidden();
+    if spans.is_empty() {
+        return row.child(" ");
+    }
+    for sp in spans {
+        let color = sp
+            .role
+            .map_or_else(|| theme.ink_body(), |role| theme.syntax_color(role));
+        row = row.child(
+            div()
+                .text_color(color)
+                .child(SharedString::from(sp.text.clone())),
+        );
+    }
+    row
+}
+
+/// Renders a virtualized `tree-sitter`-highlighted local or preview file buffer with click-to-line
+/// continuity tracking.
+pub fn render_highlighted_file_pane(
+    path: &str,
+    focus_line: Option<u32>,
+    store: &Entity<DesktopStore>,
+    theme: &DesktopTheme,
+    cx: &App,
+) -> gpui::AnyElement {
+    let s = store.read(cx);
+    let content = s
+        .cached_file_contents
+        .get(path)
+        .cloned()
+        .unwrap_or_else(|| format!("// File preview unavailable for {path}\n"));
+    let persisted_cursor = s
+        .active_session()
+        .filter(|sess| sess.open_file.as_deref() == Some(path))
+        .map(|sess| sess.cursor_line);
+    let active_line = persisted_cursor
+        .or_else(|| focus_line.map(|n| n as usize))
+        .unwrap_or(1);
+
+    let highlighted = highlight_lines(path, &content);
+    let count = highlighted.len();
+    let list_theme = *theme;
+    let store_click = store.clone();
+
+    uniform_list("file-buffer-uniform-list", count, move |range, _, _| {
+        range
+            .map(|idx| {
+                let ln = idx + 1;
+                let is_cur = ln == active_line;
+                let spans = highlighted.get(idx).cloned().unwrap_or_default();
+                let st_c = store_click.clone();
+                div()
+                    .id(("file-buf-line", idx))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .h(list_theme.code_line_px())
+                    .font_family(mono_font_family())
+                    .text_size(list_theme.code_px())
+                    .bg(if is_cur {
+                        list_theme.control_highlight()
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        st_c.update(cx, |st, cx| {
+                            let scroll = st.active_session().map_or(0usize, |s| s.scroll_offset);
+                            st.set_scroll_and_cursor(scroll, ln, 1);
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        div()
+                            .w(px(44.0))
+                            .pr(px(10.0))
+                            .flex()
+                            .justify_end()
+                            .text_color(if is_cur {
+                                list_theme.ink_muted()
+                            } else {
+                                list_theme.ink_disabled()
+                            })
+                            .child(SharedString::from(ln.to_string())),
+                    )
+                    .child(render_syntax_spans(&spans, &list_theme))
+                    .into_any_element()
+            })
+            .collect()
+    })
+    .flex_1()
+    .w_full()
+    .bg(theme.surface_base())
+    .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yunta_domain::document::TaskChange;
+    use yunta_domain::id::TaskId;
+
+    #[test]
+    fn finding_matcher_uses_exact_task_and_path_prefix_not_loose_substrings() {
+        let task = TaskItem {
+            id: TaskId::parse("retry").unwrap_or_else(|_| TaskId::example()),
+            title: "Retry".to_string(),
+            scope: Vec::new(),
+            depends_on: Vec::new(),
+            changes: vec![TaskChange {
+                at: "src/retry.rs".to_string(),
+                what: "cap backoff".to_string(),
+                code: None,
+            }],
+            criteria: Vec::new(),
+            uses: Vec::new(),
+            invariants: Vec::new(),
+            notes: None,
+            unproven: None,
+        };
+        let exact_path = FindingView {
+            id: "f1".to_string(),
+            severity: FindingSeverity::Major,
+            location: Some("src/retry.rs:12".to_string()),
+            summary: "ok".to_string(),
+            settled: false,
+            proposed_criterion: None,
+            answer: None,
+        };
+        let loose_substring = FindingView {
+            id: "f2".to_string(),
+            severity: FindingSeverity::Major,
+            location: Some("src/retry_policy_other.rs:4".to_string()),
+            summary: "other".to_string(),
+            settled: false,
+            proposed_criterion: None,
+            answer: None,
+        };
+        assert!(finding_matches_task(&exact_path, &task));
+        assert!(!finding_matches_task(&loose_substring, &task));
+    }
+
+    #[test]
+    fn rail_windowing_tracks_active_place_without_overflow() {
+        assert_eq!(windowed_rail_range(7, 0, 5), (0, 5));
+        assert_eq!(windowed_rail_range(7, 3, 5), (1, 6));
+        assert_eq!(windowed_rail_range(7, 6, 5), (2, 7));
+        assert_eq!(windowed_rail_range(4, 2, 5), (0, 4));
+    }
+}

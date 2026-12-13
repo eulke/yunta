@@ -9,6 +9,9 @@ actions!(
     yunta_desktop,
     [
         OpenPalette,
+        OpenSettings,
+        ToggleDiffMode,
+        ToggleProofFold,
         ToggleLeftDock,
         ToggleRightDock,
         ToggleTerminal,
@@ -63,6 +66,9 @@ pub fn build_keybindings() -> Vec<KeyBinding> {
     #[cfg(target_os = "macos")]
     let bindings = vec![
         KeyBinding::new("cmd-k", OpenPalette, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-shift-d", ToggleDiffMode, None),
+        KeyBinding::new("cmd-shift-p", ToggleProofFold, None),
         KeyBinding::new("cmd-b", ToggleLeftDock, None),
         KeyBinding::new("alt-cmd-b", ToggleRightDock, None),
         KeyBinding::new("ctrl-`", ToggleTerminal, None),
@@ -100,6 +106,9 @@ pub fn build_keybindings() -> Vec<KeyBinding> {
     #[cfg(not(target_os = "macos"))]
     let bindings = vec![
         KeyBinding::new("ctrl-k", OpenPalette, non_terminal),
+        KeyBinding::new("ctrl-,", OpenSettings, non_terminal),
+        KeyBinding::new("ctrl-shift-d", ToggleDiffMode, non_terminal),
+        KeyBinding::new("ctrl-shift-p", ToggleProofFold, non_terminal),
         KeyBinding::new("ctrl-b", ToggleLeftDock, non_terminal),
         KeyBinding::new("alt-ctrl-b", ToggleRightDock, None),
         KeyBinding::new("ctrl-`", ToggleTerminal, None),
@@ -146,6 +155,7 @@ pub fn build_app_menus() -> Vec<Menu> {
     vec![
         Menu::new("Yunta").items(vec![
             MenuItem::action("Switch Session or Jump...", OpenPalette),
+            MenuItem::action("Settings...", OpenSettings),
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
@@ -173,6 +183,8 @@ pub fn build_app_menus() -> Vec<Menu> {
             MenuItem::action("Toggle Agent Dock", ToggleRightDock),
             MenuItem::action("Toggle Terminal", ToggleTerminal),
             MenuItem::action("Split Pane Right", SplitRight),
+            MenuItem::action("Toggle Unified / Split Diff", ToggleDiffMode),
+            MenuItem::action("Toggle Proof Fold", ToggleProofFold),
             MenuItem::separator(),
             MenuItem::action("Cycle Theme", CycleTheme),
             MenuItem::action("Zoom In", ZoomIn),
