@@ -43,11 +43,22 @@ fn main() -> Result<(), std::io::Error> {
     println!("cargo:rerun-if-env-changed=YUNTA_WEB_DIST");
     println!("cargo:rerun-if-changed={}", dist_dir.display());
     for rel in WASM_REQUIRED_ASSETS {
-        println!("cargo:rerun-if-changed={}", dist_dir.join(rel).display());
+        let path = dist_dir.join(rel);
+        if path.exists() {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+    let pkg_dir = dist_dir.join("pkg");
+    if pkg_dir.is_dir() {
+        println!("cargo:rerun-if-changed={}", pkg_dir.display());
     }
     let assets_dir = dist_dir.join("assets");
-    println!("cargo:rerun-if-changed={}", assets_dir.display());
-    let vite_has_assets = emit_rerun_recursive(&assets_dir)?;
+    let vite_has_assets = if assets_dir.is_dir() {
+        println!("cargo:rerun-if-changed={}", assets_dir.display());
+        emit_rerun_recursive(&assets_dir)?
+    } else {
+        false
+    };
 
     let has_wasm_bundle = WASM_REQUIRED_ASSETS
         .iter()

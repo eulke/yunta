@@ -961,14 +961,20 @@ impl EventStore for PostgresStore {
             let tx = client.transaction().await.map_err(pg_err)?;
             lock_run_xact(&tx, ev.run.as_str()).await?;
 
-            let existing = tx
-                .query_opt(
-                    "SELECT status, last_seq FROM runs WHERE run_id = $1",
-                    &[&ev.run.as_str()],
+            let read_stmt = tx
+                .prepare_cached(
+                    "SELECT r.status, r.last_seq, s.state_json::text
+                     FROM runs r
+                     LEFT JOIN run_snapshots s ON s.run_id = r.run_id
+                     WHERE r.run_id = $1",
                 )
                 .await
                 .map_err(pg_err)?;
-            let expected_seq = if let Some(row) = existing {
+            let existing = tx
+                .query_opt(&read_stmt, &[&ev.run.as_str()])
+                .await
+                .map_err(pg_err)?;
+            let (prev_status, expected_seq, prev_state) = if let Some(row) = existing {
                 let status_s: String = row.get(0);
                 let last_seq_i: i64 = row.get(1);
                 if status_s == "finished" || status_s == "closed" {
@@ -976,9 +982,18 @@ impl EventStore for PostgresStore {
                         run: ev.run.clone(),
                     });
                 }
-                u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1)
+                let state_raw: Option<String> = row.get(2);
+                let prev_state = match state_raw {
+                    Some(raw) => serde_json::from_str(&raw)?,
+                    None => RunState::default(),
+                };
+                (
+                    Some(status_s),
+                    u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1),
+                    prev_state,
+                )
             } else {
-                1
+                (None, 1, RunState::default())
             };
 
             if ev.seq.get() != expected_seq {
@@ -996,11 +1011,88 @@ impl EventStore for PostgresStore {
                 });
             }
 
-            insert_event_and_projections_in_tx(&tx, &ev).await?;
-            notify_run_event_in_tx(&tx, &ev).await?;
-            let counts = count_live_and_waiting_on_tx(&tx).await?;
+            let next_state = fold(prev_state, &ev);
+            let next_status_s = run_status_str(next_state.status);
+            let digests = crate::sqlite::event_digests(&ev.body);
+            let public_event = ev.body.to_public_event();
+
+            if is_steady_state_projection(&ev.body) && digests.is_empty() && public_event.is_none()
+            {
+                let kind = event_kind_name(&ev.body);
+                let actor_val = serde_json::to_value(&ev.actor)?;
+                let body_val = serde_json::to_value(&ev.body)?;
+                let state_val = serde_json::to_value(&next_state)?;
+                let seq_i = i64::try_from(ev.seq.get()).unwrap_or(i64::MAX);
+                let at_ms = ev.at.as_millis();
+                let outcome_s = next_state.outcome.map(run_outcome_str);
+                let notify_payload = serde_json::json!({
+                    "run_id": ev.run.as_str(),
+                    "seq": ev.seq.get(),
+                    "kind": kind,
+                })
+                .to_string();
+                let cte_stmt = tx
+                    .prepare_cached(
+                        "WITH ins_ev AS (
+                             INSERT INTO events (run_id, seq, at_ms, kind, actor_json, body_json)
+                             VALUES ($1, $2, $3, $4, $5, $6)
+                         ),
+                         up_snap AS (
+                             INSERT INTO run_snapshots (run_id, seq, state_json)
+                             VALUES ($1, $2, $7)
+                             ON CONFLICT (run_id) DO UPDATE SET
+                               seq = EXCLUDED.seq,
+                               state_json = EXCLUDED.state_json
+                             WHERE EXCLUDED.seq >= run_snapshots.seq
+                         ),
+                         up_run AS (
+                             UPDATE runs
+                             SET status = $8, outcome = $9, last_seq = $2, updated_at_ms = $3
+                             WHERE run_id = $1
+                         )
+                         SELECT pg_notify($10, $11)",
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                tx.execute(
+                    &cte_stmt,
+                    &[
+                        &ev.run.as_str(),
+                        &seq_i,
+                        &at_ms,
+                        &kind,
+                        &actor_val,
+                        &body_val,
+                        &state_val,
+                        &next_status_s,
+                        &outcome_s,
+                        &PG_CHANNEL_RUN_EVENTS,
+                        &notify_payload,
+                    ],
+                )
+                .await
+                .map_err(pg_err)?;
+            } else {
+                insert_event_and_projections_with_state_in_tx(
+                    &tx,
+                    &ev,
+                    &next_state,
+                    &digests,
+                    public_event.as_ref(),
+                )
+                .await?;
+                notify_run_event_in_tx(&tx, &ev).await?;
+            }
+
+            let counts = if prev_status.as_deref() != Some(next_status_s) {
+                Some(count_live_and_waiting_on_tx(&tx).await?)
+            } else {
+                None
+            };
             tx.commit().await.map_err(pg_err)?;
-            run_counts.store(counts.0, counts.1);
+            if let Some((running, waiting)) = counts {
+                run_counts.store(running, waiting);
+            }
             Ok(())
         })
     }
@@ -1350,7 +1442,8 @@ impl EventStore for PostgresStore {
                 };
                 let prev = states.remove(&ev.run).unwrap_or_default();
                 let next = fold(prev, &ev);
-                apply_event_projections_in_tx(&tx, &ev, &next).await?;
+                let digests = crate::sqlite::event_digests(&ev.body);
+                apply_event_projections_in_tx(&tx, &ev, &next, &digests).await?;
                 states.insert(ev.run, next);
             }
             let counts = count_live_and_waiting_on_tx(&tx).await?;
@@ -1418,22 +1511,61 @@ pub(crate) fn pg_err(err: tokio_postgres::Error) -> StoreError {
     }
 }
 
+fn is_steady_state_projection(body: &EventBody) -> bool {
+    !matches!(
+        body,
+        EventBody::RunCreated { .. }
+            | EventBody::DecisionOpened { .. }
+            | EventBody::DecisionResolved { .. }
+            | EventBody::BranchBound { .. }
+            | EventBody::BranchRebound { .. }
+            | EventBody::RunFinished { .. }
+            | EventBody::RunClosed
+            | EventBody::NodeRouted { .. }
+            | EventBody::FindingPosted { .. }
+            | EventBody::FindingWithdrawn { .. }
+            | EventBody::FindingSettled { .. }
+            | EventBody::EngineFault { .. }
+            | EventBody::TurnFinished { .. }
+    )
+}
+
 async fn lock_run_xact(
-    tx: &tokio_postgres::Transaction<'_>,
+    tx: &deadpool_postgres::Transaction<'_>,
     run_id: &str,
 ) -> Result<(), StoreError> {
-    tx.execute(
-        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-        &[&run_id],
-    )
-    .await
-    .map_err(pg_err)?;
+    let stmt = tx
+        .prepare_cached("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .await
+        .map_err(pg_err)?;
+    tx.execute(&stmt, &[&run_id]).await.map_err(pg_err)?;
     Ok(())
 }
 
 async fn insert_event_and_projections_in_tx(
-    tx: &tokio_postgres::Transaction<'_>,
+    tx: &deadpool_postgres::Transaction<'_>,
     ev: &Event,
+) -> Result<(), StoreError> {
+    let prev_state = load_snapshot_in_tx(tx, ev.run.as_str()).await?;
+    let next_state = fold(prev_state, ev);
+    let digests = crate::sqlite::event_digests(&ev.body);
+    let public_event = ev.body.to_public_event();
+    insert_event_and_projections_with_state_in_tx(
+        tx,
+        ev,
+        &next_state,
+        &digests,
+        public_event.as_ref(),
+    )
+    .await
+}
+
+async fn insert_event_and_projections_with_state_in_tx(
+    tx: &deadpool_postgres::Transaction<'_>,
+    ev: &Event,
+    next_state: &RunState,
+    digests: &[&Digest],
+    public_event: Option<&PublicEvent>,
 ) -> Result<(), StoreError> {
     let kind = event_kind_name(&ev.body);
     let actor_val = serde_json::to_value(&ev.actor)?;
@@ -1441,9 +1573,15 @@ async fn insert_event_and_projections_in_tx(
     let seq_i = i64::try_from(ev.seq.get()).unwrap_or(i64::MAX);
     let at_ms = ev.at.as_millis();
 
+    let ins_stmt = tx
+        .prepare_cached(
+            "INSERT INTO events (run_id, seq, at_ms, kind, actor_json, body_json)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .await
+        .map_err(pg_err)?;
     tx.execute(
-        "INSERT INTO events (run_id, seq, at_ms, kind, actor_json, body_json)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        &ins_stmt,
         &[
             &ev.run.as_str(),
             &seq_i,
@@ -1456,27 +1594,23 @@ async fn insert_event_and_projections_in_tx(
     .await
     .map_err(pg_err)?;
 
-    let prev_state = load_snapshot_in_tx(tx, ev.run.as_str()).await?;
-    let next_state = fold(prev_state, ev);
-    apply_event_projections_in_tx(tx, ev, &next_state).await?;
+    apply_event_projections_in_tx(tx, ev, next_state, digests).await?;
 
-    if let Some(pub_ev) = ev.body.to_public_event() {
-        insert_public_event_in_tx(tx, at_ms, ev.run.as_str(), &pub_ev).await?;
+    if let Some(pub_ev) = public_event {
+        insert_public_event_in_tx(tx, at_ms, ev.run.as_str(), pub_ev).await?;
     }
     Ok(())
 }
 
 async fn load_snapshot_in_tx(
-    tx: &tokio_postgres::Transaction<'_>,
+    tx: &deadpool_postgres::Transaction<'_>,
     run_id: &str,
 ) -> Result<RunState, StoreError> {
-    let row = tx
-        .query_opt(
-            "SELECT state_json::text FROM run_snapshots WHERE run_id = $1",
-            &[&run_id],
-        )
+    let stmt = tx
+        .prepare_cached("SELECT state_json::text FROM run_snapshots WHERE run_id = $1")
         .await
         .map_err(pg_err)?;
+    let row = tx.query_opt(&stmt, &[&run_id]).await.map_err(pg_err)?;
     match row {
         Some(r) => {
             let raw: String = r.get(0);
@@ -1487,9 +1621,10 @@ async fn load_snapshot_in_tx(
 }
 
 async fn apply_event_projections_in_tx(
-    tx: &tokio_postgres::Transaction<'_>,
+    tx: &deadpool_postgres::Transaction<'_>,
     ev: &Event,
     next_state: &RunState,
+    digests: &[&Digest],
 ) -> Result<(), StoreError> {
     let run_s = ev.run.as_str();
     let seq_i = i64::try_from(ev.seq.get()).unwrap_or(i64::MAX);
@@ -1498,17 +1633,20 @@ async fn apply_event_projections_in_tx(
     let outcome_s = next_state.outcome.map(run_outcome_str);
 
     let state_val = serde_json::to_value(next_state)?;
-    tx.execute(
-        "INSERT INTO run_snapshots (run_id, seq, state_json)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (run_id) DO UPDATE SET
-           seq = EXCLUDED.seq,
-           state_json = EXCLUDED.state_json
-         WHERE EXCLUDED.seq >= run_snapshots.seq",
-        &[&run_s, &seq_i, &state_val],
-    )
-    .await
-    .map_err(pg_err)?;
+    let snap_stmt = tx
+        .prepare_cached(
+            "INSERT INTO run_snapshots (run_id, seq, state_json)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (run_id) DO UPDATE SET
+               seq = EXCLUDED.seq,
+               state_json = EXCLUDED.state_json
+             WHERE EXCLUDED.seq >= run_snapshots.seq",
+        )
+        .await
+        .map_err(pg_err)?;
+    tx.execute(&snap_stmt, &[&run_s, &seq_i, &state_val])
+        .await
+        .map_err(pg_err)?;
 
     match &ev.body {
         EventBody::RunCreated {
@@ -1518,16 +1656,22 @@ async fn apply_event_projections_in_tx(
             ..
         } => {
             let confined = !config.sandbox_external;
+            let stmt = tx
+                .prepare_cached(
+                    "INSERT INTO runs
+                     (run_id, project_id, workflow, status, outcome, last_seq, created_at_ms, updated_at_ms, confined)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                     ON CONFLICT (run_id) DO UPDATE SET
+                       status = EXCLUDED.status,
+                       outcome = EXCLUDED.outcome,
+                       last_seq = EXCLUDED.last_seq,
+                       updated_at_ms = EXCLUDED.updated_at_ms,
+                       confined = EXCLUDED.confined",
+                )
+                .await
+                .map_err(pg_err)?;
             tx.execute(
-                "INSERT INTO runs
-                 (run_id, project_id, workflow, status, outcome, last_seq, created_at_ms, updated_at_ms, confined)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                 ON CONFLICT (run_id) DO UPDATE SET
-                   status = EXCLUDED.status,
-                   outcome = EXCLUDED.outcome,
-                   last_seq = EXCLUDED.last_seq,
-                   updated_at_ms = EXCLUDED.updated_at_ms,
-                   confined = EXCLUDED.confined",
+                &stmt,
                 &[
                     &run_s,
                     &project.as_str(),
@@ -1552,35 +1696,48 @@ async fn apply_event_projections_in_tx(
         } => {
             let kind_s = decision_kind_str(*decision_kind);
             let exp_ms = expires_at.map(Timestamp::as_millis);
+            let stmt = tx
+                .prepare_cached(
+                    "INSERT INTO decisions (decision_id, run_id, kind, node_path, opened_at_ms, expires_at_ms)
+                     VALUES ($1, $2, $3, $4, $5, $6)
+                     ON CONFLICT (decision_id) DO UPDATE SET
+                       kind = EXCLUDED.kind,
+                       node_path = EXCLUDED.node_path,
+                       opened_at_ms = EXCLUDED.opened_at_ms,
+                       expires_at_ms = EXCLUDED.expires_at_ms",
+                )
+                .await
+                .map_err(pg_err)?;
             tx.execute(
-                "INSERT INTO decisions (decision_id, run_id, kind, node_path, opened_at_ms, expires_at_ms)
-                 VALUES ($1, $2, $3, $4, $5, $6)
-                 ON CONFLICT (decision_id) DO UPDATE SET
-                   kind = EXCLUDED.kind,
-                   node_path = EXCLUDED.node_path,
-                   opened_at_ms = EXCLUDED.opened_at_ms,
-                   expires_at_ms = EXCLUDED.expires_at_ms",
-                &[&decision.as_str(), &run_s, &kind_s, &node.as_str(), &at_ms, &exp_ms],
+                &stmt,
+                &[
+                    &decision.as_str(),
+                    &run_s,
+                    &kind_s,
+                    &node.as_str(),
+                    &at_ms,
+                    &exp_ms,
+                ],
             )
             .await
             .map_err(pg_err)?;
             if node.as_str() == yunta_domain::ingestion::UNTRUSTED_ENTRY_NODE_PATH {
-                tx.execute(
-                    "UPDATE runs SET untrusted_gated = TRUE WHERE run_id = $1",
-                    &[&run_s],
-                )
-                .await
-                .map_err(pg_err)?;
+                let gate_stmt = tx
+                    .prepare_cached("UPDATE runs SET untrusted_gated = TRUE WHERE run_id = $1")
+                    .await
+                    .map_err(pg_err)?;
+                tx.execute(&gate_stmt, &[&run_s]).await.map_err(pg_err)?;
             }
             update_run_row_in_tx(tx, run_s, status_s, outcome_s, seq_i, at_ms).await?;
         }
         EventBody::DecisionResolved { decision, .. } => {
-            tx.execute(
-                "DELETE FROM decisions WHERE decision_id = $1",
-                &[&decision.as_str()],
-            )
-            .await
-            .map_err(pg_err)?;
+            let stmt = tx
+                .prepare_cached("DELETE FROM decisions WHERE decision_id = $1")
+                .await
+                .map_err(pg_err)?;
+            tx.execute(&stmt, &[&decision.as_str()])
+                .await
+                .map_err(pg_err)?;
             update_run_row_in_tx(tx, run_s, status_s, outcome_s, seq_i, at_ms).await?;
         }
         EventBody::BranchBound { branch_name, .. } => {
@@ -1589,14 +1746,17 @@ async fn apply_event_projections_in_tx(
                 .as_ref()
                 .map(ProjectId::as_str)
                 .unwrap_or("default");
-            tx.execute(
-                "INSERT INTO active_branches (project_id, branch_name, run_id)
-                 VALUES ($1, $2, $3)
-                 ON CONFLICT (project_id, branch_name) DO UPDATE SET run_id = EXCLUDED.run_id",
-                &[&project_s, &branch_name, &run_s],
-            )
-            .await
-            .map_err(pg_err)?;
+            let stmt = tx
+                .prepare_cached(
+                    "INSERT INTO active_branches (project_id, branch_name, run_id)
+                     VALUES ($1, $2, $3)
+                     ON CONFLICT (project_id, branch_name) DO UPDATE SET run_id = EXCLUDED.run_id",
+                )
+                .await
+                .map_err(pg_err)?;
+            tx.execute(&stmt, &[&project_s, &branch_name, &run_s])
+                .await
+                .map_err(pg_err)?;
             update_run_row_in_tx(tx, run_s, status_s, outcome_s, seq_i, at_ms).await?;
         }
         EventBody::BranchRebound {
@@ -1608,82 +1768,100 @@ async fn apply_event_projections_in_tx(
                 .as_ref()
                 .map(ProjectId::as_str)
                 .unwrap_or("default");
-            tx.execute(
-                "DELETE FROM active_branches WHERE project_id = $1 AND branch_name = $2",
-                &[&project_s, &old_branch],
-            )
-            .await
-            .map_err(pg_err)?;
-            tx.execute(
-                "INSERT INTO active_branches (project_id, branch_name, run_id)
-                 VALUES ($1, $2, $3)
-                 ON CONFLICT (project_id, branch_name) DO UPDATE SET run_id = EXCLUDED.run_id",
-                &[&project_s, &new_branch, &run_s],
-            )
-            .await
-            .map_err(pg_err)?;
-            update_run_row_in_tx(tx, run_s, status_s, outcome_s, seq_i, at_ms).await?;
-        }
-        EventBody::RunFinished { .. } => {
-            tx.execute("DELETE FROM decisions WHERE run_id = $1", &[&run_s])
+            let del_stmt = tx
+                .prepare_cached(
+                    "DELETE FROM active_branches WHERE project_id = $1 AND branch_name = $2",
+                )
                 .await
                 .map_err(pg_err)?;
-            tx.execute("DELETE FROM active_branches WHERE run_id = $1", &[&run_s])
+            tx.execute(&del_stmt, &[&project_s, &old_branch])
                 .await
                 .map_err(pg_err)?;
-            tx.execute("DELETE FROM active_worktrees WHERE run_id = $1", &[&run_s])
+            let ins_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO active_branches (project_id, branch_name, run_id)
+                     VALUES ($1, $2, $3)
+                     ON CONFLICT (project_id, branch_name) DO UPDATE SET run_id = EXCLUDED.run_id",
+                )
+                .await
+                .map_err(pg_err)?;
+            tx.execute(&ins_stmt, &[&project_s, &new_branch, &run_s])
                 .await
                 .map_err(pg_err)?;
             update_run_row_in_tx(tx, run_s, status_s, outcome_s, seq_i, at_ms).await?;
         }
-        EventBody::RunClosed => {
-            tx.execute("DELETE FROM decisions WHERE run_id = $1", &[&run_s])
+        EventBody::RunFinished { .. } | EventBody::RunClosed => {
+            let del_dec = tx
+                .prepare_cached("DELETE FROM decisions WHERE run_id = $1")
                 .await
                 .map_err(pg_err)?;
-            tx.execute("DELETE FROM active_branches WHERE run_id = $1", &[&run_s])
+            tx.execute(&del_dec, &[&run_s]).await.map_err(pg_err)?;
+            let del_br = tx
+                .prepare_cached("DELETE FROM active_branches WHERE run_id = $1")
                 .await
                 .map_err(pg_err)?;
-            tx.execute("DELETE FROM active_worktrees WHERE run_id = $1", &[&run_s])
+            tx.execute(&del_br, &[&run_s]).await.map_err(pg_err)?;
+            let del_wt = tx
+                .prepare_cached("DELETE FROM active_worktrees WHERE run_id = $1")
                 .await
                 .map_err(pg_err)?;
+            tx.execute(&del_wt, &[&run_s]).await.map_err(pg_err)?;
             update_run_row_in_tx(tx, run_s, status_s, outcome_s, seq_i, at_ms).await?;
         }
         EventBody::NodeRouted { .. } => {
-            tx.execute(
-                "UPDATE runs SET reroutes = reroutes + 1, status = $2, outcome = $3, last_seq = $4, updated_at_ms = $5
-                 WHERE run_id = $1",
-                &[&run_s, &status_s, &outcome_s, &seq_i, &at_ms],
-            )
-            .await
-            .map_err(pg_err)?;
+            let stmt = tx
+                .prepare_cached(
+                    "UPDATE runs SET reroutes = reroutes + 1, status = $2, outcome = $3, last_seq = $4, updated_at_ms = $5
+                     WHERE run_id = $1",
+                )
+                .await
+                .map_err(pg_err)?;
+            tx.execute(&stmt, &[&run_s, &status_s, &outcome_s, &seq_i, &at_ms])
+                .await
+                .map_err(pg_err)?;
         }
         EventBody::FindingPosted { .. }
         | EventBody::FindingWithdrawn { .. }
         | EventBody::FindingSettled { .. } => {
             let open_f = i64::try_from(next_state.open_findings.len()).unwrap_or(i64::MAX);
+            let stmt = tx
+                .prepare_cached(
+                    "UPDATE runs SET open_findings = $2, status = $3, outcome = $4, last_seq = $5, updated_at_ms = $6
+                     WHERE run_id = $1",
+                )
+                .await
+                .map_err(pg_err)?;
             tx.execute(
-                "UPDATE runs SET open_findings = $2, status = $3, outcome = $4, last_seq = $5, updated_at_ms = $6
-                 WHERE run_id = $1",
+                &stmt,
                 &[&run_s, &open_f, &status_s, &outcome_s, &seq_i, &at_ms],
             )
             .await
             .map_err(pg_err)?;
         }
         EventBody::EngineFault { .. } => {
-            tx.execute(
-                "UPDATE runs SET engine_faults = engine_faults + 1, status = $2, outcome = $3, last_seq = $4, updated_at_ms = $5
-                 WHERE run_id = $1",
-                &[&run_s, &status_s, &outcome_s, &seq_i, &at_ms],
-            )
-            .await
-            .map_err(pg_err)?;
+            let stmt = tx
+                .prepare_cached(
+                    "UPDATE runs SET engine_faults = engine_faults + 1, status = $2, outcome = $3, last_seq = $4, updated_at_ms = $5
+                     WHERE run_id = $1",
+                )
+                .await
+                .map_err(pg_err)?;
+            tx.execute(&stmt, &[&run_s, &status_s, &outcome_s, &seq_i, &at_ms])
+                .await
+                .map_err(pg_err)?;
         }
         EventBody::TurnFinished { usage, .. } => {
             let wt = i64::try_from(usage.weighted_tokens).unwrap_or(i64::MAX);
             let cr = i64::try_from(usage.cache_read).unwrap_or(i64::MAX);
+            let stmt = tx
+                .prepare_cached(
+                    "UPDATE runs SET weighted_tokens = weighted_tokens + $2, cache_read_tokens = cache_read_tokens + $3,
+                     status = $4, outcome = $5, last_seq = $6, updated_at_ms = $7 WHERE run_id = $1",
+                )
+                .await
+                .map_err(pg_err)?;
             tx.execute(
-                "UPDATE runs SET weighted_tokens = weighted_tokens + $2, cache_read_tokens = cache_read_tokens + $3,
-                 status = $4, outcome = $5, last_seq = $6, updated_at_ms = $7 WHERE run_id = $1",
+                &stmt,
                 &[&run_s, &wt, &cr, &status_s, &outcome_s, &seq_i, &at_ms],
             )
             .await
@@ -1693,23 +1871,29 @@ async fn apply_event_projections_in_tx(
             update_run_row_in_tx(tx, run_s, status_s, outcome_s, seq_i, at_ms).await?;
         }
     }
-    for digest in crate::sqlite::event_digests(&ev.body) {
+    for digest in digests {
         insert_run_object_ref_in_tx(tx, run_s, digest.as_str()).await?;
     }
     Ok(())
 }
 
 async fn update_run_row_in_tx(
-    tx: &tokio_postgres::Transaction<'_>,
+    tx: &deadpool_postgres::Transaction<'_>,
     run_id: &str,
     status: &str,
     outcome: Option<&str>,
     last_seq: i64,
     updated_at_ms: i64,
 ) -> Result<(), StoreError> {
+    let stmt = tx
+        .prepare_cached(
+            "UPDATE runs SET status = $2, outcome = $3, last_seq = $4, updated_at_ms = $5
+             WHERE run_id = $1",
+        )
+        .await
+        .map_err(pg_err)?;
     tx.execute(
-        "UPDATE runs SET status = $2, outcome = $3, last_seq = $4, updated_at_ms = $5
-         WHERE run_id = $1",
+        &stmt,
         &[&run_id, &status, &outcome, &last_seq, &updated_at_ms],
     )
     .await
@@ -1718,44 +1902,51 @@ async fn update_run_row_in_tx(
 }
 
 async fn insert_run_object_ref_in_tx(
-    tx: &tokio_postgres::Transaction<'_>,
+    tx: &deadpool_postgres::Transaction<'_>,
     run_id: &str,
     digest: &str,
 ) -> Result<(), StoreError> {
-    tx.execute(
-        "INSERT INTO object_refs (owner_kind, owner_id, digest)
-         VALUES ('run', $1, $2)
-         ON CONFLICT (owner_kind, owner_id, digest) DO NOTHING",
-        &[&run_id, &digest],
-    )
-    .await
-    .map_err(pg_err)?;
+    let stmt = tx
+        .prepare_cached(
+            "INSERT INTO object_refs (owner_kind, owner_id, digest)
+             VALUES ('run', $1, $2)
+             ON CONFLICT (owner_kind, owner_id, digest) DO NOTHING",
+        )
+        .await
+        .map_err(pg_err)?;
+    tx.execute(&stmt, &[&run_id, &digest])
+        .await
+        .map_err(pg_err)?;
     Ok(())
 }
 
 pub(crate) async fn insert_public_event_in_tx(
-    tx: &tokio_postgres::Transaction<'_>,
+    tx: &deadpool_postgres::Transaction<'_>,
     at_ms: i64,
     run_id: &str,
     pub_ev: &PublicEvent,
 ) -> Result<u64, StoreError> {
     // Leader-serialized transaction advisory lock guarantees commit order strictly
     // matches monotonic `public_events.position` with zero skipped cursors.
-    tx.execute(
-        "SELECT pg_advisory_xact_lock($1)",
-        &[&POSTGRES_PUBLIC_EVENTS_LOCK_KEY],
-    )
-    .await
-    .map_err(pg_err)?;
+    let lock_stmt = tx
+        .prepare_cached("SELECT pg_advisory_xact_lock($1)")
+        .await
+        .map_err(pg_err)?;
+    tx.execute(&lock_stmt, &[&POSTGRES_PUBLIC_EVENTS_LOCK_KEY])
+        .await
+        .map_err(pg_err)?;
     let kind = pub_ev.kind_name();
     let body_val = serde_json::to_value(pub_ev)?;
-    let row = tx
-        .query_one(
+    let ins_stmt = tx
+        .prepare_cached(
             "INSERT INTO public_events (at_ms, kind, run_id, body_json)
              VALUES ($1, $2, $3, $4)
              RETURNING position",
-            &[&at_ms, &kind, &run_id, &body_val],
         )
+        .await
+        .map_err(pg_err)?;
+    let row = tx
+        .query_one(&ins_stmt, &[&at_ms, &kind, &run_id, &body_val])
         .await
         .map_err(pg_err)?;
     let pos_i: i64 = row.get(0);
@@ -1771,27 +1962,33 @@ pub(crate) async fn insert_public_event_in_tx(
         "run_id": run_id,
         "payload": inner_payload,
     }))?;
-    let webhooks = tx
-        .query("SELECT name FROM webhooks ORDER BY name ASC", &[])
+    let wh_stmt = tx
+        .prepare_cached("SELECT name FROM webhooks ORDER BY name ASC")
         .await
         .map_err(pg_err)?;
-    for wh in webhooks {
-        let name: String = wh.get(0);
-        tx.execute(
-            "INSERT INTO outbox
-             (topic, payload, created_at_ms, attempts, webhook_name, event_position, next_attempt_at_ms, status)
-             VALUES ($1, $2, $3, 0, $4, $5, $3, 'pending')",
-            &[&kind, &payload_str, &at_ms, &name, &pos_i],
-        )
-        .await
-        .map_err(pg_err)?;
+    let webhooks = tx.query(&wh_stmt, &[]).await.map_err(pg_err)?;
+    if !webhooks.is_empty() {
+        let outbox_stmt = tx
+            .prepare_cached(
+                "INSERT INTO outbox
+                 (topic, payload, created_at_ms, attempts, webhook_name, event_position, next_attempt_at_ms, status)
+                 VALUES ($1, $2, $3, 0, $4, $5, $3, 'pending')",
+            )
+            .await
+            .map_err(pg_err)?;
+        for wh in webhooks {
+            let name: String = wh.get(0);
+            tx.execute(&outbox_stmt, &[&kind, &payload_str, &at_ms, &name, &pos_i])
+                .await
+                .map_err(pg_err)?;
+        }
     }
 
     Ok(pos)
 }
 
 async fn notify_run_event_in_tx(
-    tx: &tokio_postgres::Transaction<'_>,
+    tx: &deadpool_postgres::Transaction<'_>,
     ev: &Event,
 ) -> Result<(), StoreError> {
     let payload = serde_json::json!({
@@ -1800,17 +1997,18 @@ async fn notify_run_event_in_tx(
         "kind": event_kind_name(&ev.body),
     })
     .to_string();
-    tx.execute(
-        "SELECT pg_notify($1, $2)",
-        &[&PG_CHANNEL_RUN_EVENTS, &payload],
-    )
-    .await
-    .map_err(pg_err)?;
+    let stmt = tx
+        .prepare_cached("SELECT pg_notify($1, $2)")
+        .await
+        .map_err(pg_err)?;
+    tx.execute(&stmt, &[&PG_CHANNEL_RUN_EVENTS, &payload])
+        .await
+        .map_err(pg_err)?;
     Ok(())
 }
 
 async fn apply_prepared_ingest_pg(
-    tx: &tokio_postgres::Transaction<'_>,
+    tx: &deadpool_postgres::Transaction<'_>,
     item: PreparedIngestItem,
 ) -> Result<(IncidentCheck, Vec<Event>), StoreError> {
     let check = check_or_record_incident_pg(
@@ -1826,12 +2024,18 @@ async fn apply_prepared_ingest_pg(
     }
     lock_run_xact(tx, item.created.run.as_str()).await?;
     insert_event_and_projections_in_tx(tx, &item.created).await?;
+    let starter_stmt = tx
+        .prepare_cached(
+            "INSERT INTO run_starters (run_id, actor_id, project_id, created_at_ms)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (run_id) DO UPDATE SET
+               actor_id = EXCLUDED.actor_id,
+               project_id = EXCLUDED.project_id",
+        )
+        .await
+        .map_err(pg_err)?;
     tx.execute(
-        "INSERT INTO run_starters (run_id, actor_id, project_id, created_at_ms)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (run_id) DO UPDATE SET
-           actor_id = EXCLUDED.actor_id,
-           project_id = EXCLUDED.project_id",
+        &starter_stmt,
         &[
             &item.created.run.as_str(),
             &item.created.actor.id,
@@ -1855,7 +2059,7 @@ async fn apply_prepared_ingest_pg(
 }
 
 async fn check_or_record_incident_pg(
-    tx: &tokio_postgres::Transaction<'_>,
+    tx: &deadpool_postgres::Transaction<'_>,
     fingerprint: &str,
     candidate_run_id: &RunId,
     now_ms: i64,
@@ -1950,18 +2154,18 @@ async fn count_live_and_waiting_on_client(client: &Client) -> Result<(usize, usi
 }
 
 async fn count_live_and_waiting_on_tx(
-    tx: &tokio_postgres::Transaction<'_>,
+    tx: &deadpool_postgres::Transaction<'_>,
 ) -> Result<(usize, usize), StoreError> {
-    let row = tx
-        .query_one(
+    let stmt = tx
+        .prepare_cached(
             "SELECT
                 COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END), 0)
              FROM runs",
-            &[],
         )
         .await
         .map_err(pg_err)?;
+    let row = tx.query_one(&stmt, &[]).await.map_err(pg_err)?;
     let running: i64 = row.get(0);
     let waiting: i64 = row.get(1);
     Ok((

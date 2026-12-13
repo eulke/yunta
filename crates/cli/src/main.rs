@@ -1155,6 +1155,14 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     let build_id = Some(yunta::CLIENT_BUILD_ID.to_string());
     let lock_meta = DaemonLockMetadata::current(build_id.clone(), exe_path.clone());
 
+    // Register POSIX termination signal handlers BEFORE acquiring `<socket>.lock`
+    // or binding the Unix socket so a fast SIGTERM/SIGINT right after socket bind
+    // is queued for graceful shutdown (unlinking the owned socket before releasing
+    // the lock) instead of triggering the kernel's default termination disposition.
+    use tokio::signal::unix::{signal as unix_signal, SignalKind};
+    let mut sigterm = unix_signal(SignalKind::terminate()).ok();
+    let mut sigint = unix_signal(SignalKind::interrupt()).ok();
+
     // Acquire exclusive `<socket>.lock` BEFORE touching `socket` or opening SQLite.
     let lock = match DaemonLock::try_acquire(&socket, &lock_meta) {
         Ok(lock) => lock,
@@ -1713,8 +1721,6 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         "yunta daemon started"
     );
 
-    use tokio::signal::unix::{signal as unix_signal, SignalKind};
-    let mut sigterm = unix_signal(SignalKind::terminate()).ok();
     let wait_sigterm = async {
         match sigterm.as_mut() {
             Some(stream) => {
@@ -1724,10 +1730,19 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
             None => std::future::pending::<()>().await,
         }
     };
+    let wait_sigint = async {
+        match sigint.as_mut() {
+            Some(stream) => {
+                // best-effort: wait for POSIX SIGINT signal for graceful shutdown.
+                let _ = stream.recv().await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
 
     tokio::select! {
         _ = shutdown_rx.recv() => {}
-        _ = tokio::signal::ctrl_c() => {
+        () = wait_sigint => {
             dispatcher.request_shutdown();
         }
         () = wait_sigterm => {
