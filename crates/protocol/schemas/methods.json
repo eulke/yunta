@@ -11162,6 +11162,16 @@
             "additionalProperties": false,
             "description": "Resolved frozen configuration attached to a run in `run_created`.",
             "properties": {
+              "adoption_level": {
+                "default": null,
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "available_skills": {
                 "default": [],
                 "items": {
@@ -11203,6 +11213,13 @@
               "hooks": {
                 "$ref": "#/$defs/HooksConfig"
               },
+              "ingestion_routes": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/IngestionRouteRule"
+                },
+                "type": "array"
+              },
               "judges": {
                 "default": [],
                 "items": {
@@ -11235,6 +11252,18 @@
                 },
                 "default": {},
                 "type": "object"
+              },
+              "merge_queue": {
+                "$ref": "#/$defs/MergeQueueConfig",
+                "default": {
+                  "max_repairs": 2,
+                  "mode": "pr_api_strict",
+                  "on_stale_approval": "sync_before_approval"
+                }
+              },
+              "metrics_enabled": {
+                "default": true,
+                "type": "boolean"
               },
               "network_hosts": {
                 "default": [],
@@ -11539,6 +11568,132 @@
           "EnvName": {
             "description": "Identifier of an ephemeral environment stack.",
             "type": "string"
+          },
+          "EnvResetStrategy": {
+            "description": "Reset strategy applied between runs or stability passes inside an ephemeral environment.",
+            "enum": [
+              "recreate",
+              "template_clone",
+              "truncate"
+            ],
+            "type": "string"
+          },
+          "EnvServiceReadiness": {
+            "description": "Readiness probe declaration for one environment service container.",
+            "properties": {
+              "tcp_port": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "timeout_secs": {
+                "default": 30,
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "tcp_port"
+            ],
+            "type": "object"
+          },
+          "EnvServiceResources": {
+            "description": "CPU and memory limits applied to one environment service container.",
+            "properties": {
+              "cpu": {
+                "type": "string"
+              },
+              "memory": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "cpu",
+              "memory"
+            ],
+            "type": "object"
+          },
+          "EnvServiceSpec": {
+            "description": "One allowlisted service declared under `workspace.environments.<name>.services`.",
+            "properties": {
+              "env": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "image": {
+                "type": "string"
+              },
+              "port": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "readiness": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/EnvServiceReadiness"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "resources": {
+                "$ref": "#/$defs/EnvServiceResources",
+                "default": {
+                  "cpu": "1",
+                  "memory": "1Gi"
+                }
+              }
+            },
+            "required": [
+              "image",
+              "port"
+            ],
+            "type": "object"
+          },
+          "EnvironmentSpec": {
+            "description": "Strict allowlisted manifest for one ephemeral test environment stack.",
+            "properties": {
+              "max_total_ttl_secs": {
+                "default": 900,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "name": {
+                "type": "string"
+              },
+              "reset_strategy": {
+                "$ref": "#/$defs/EnvResetStrategy",
+                "default": "recreate"
+              },
+              "seed_command": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "services": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/EnvServiceSpec"
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "name",
+              "services"
+            ],
+            "type": "object"
           },
           "Event": {
             "additionalProperties": false,
@@ -13942,6 +14097,75 @@
             },
             "type": "object"
           },
+          "IngestionRouteMatch": {
+            "description": "Match predicate inside `server.ingestion.routing`.",
+            "properties": {
+              "issue_type": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "labels": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "repo_or_project": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkItemSource"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
+            "type": "object"
+          },
+          "IngestionRouteRule": {
+            "description": "Server-level routing rule resolving target `project_id`, `workflow`, `priority`, and `input_map`.",
+            "properties": {
+              "input_map": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "match": {
+                "$ref": "#/$defs/IngestionRouteMatch"
+              },
+              "priority": {
+                "$ref": "#/$defs/WorkItemPriority",
+                "default": "normal"
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "match",
+              "project_id",
+              "workflow"
+            ],
+            "type": "object"
+          },
           "KnowledgeOp": {
             "description": "Kind of federated knowledge consultation.",
             "enum": [
@@ -14156,6 +14380,46 @@
               }
             },
             "type": "object"
+          },
+          "MergeQueueConfig": {
+            "description": "Project-level merge queue configuration.",
+            "properties": {
+              "max_repairs": {
+                "default": 2,
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "mode": {
+                "$ref": "#/$defs/MergeQueueMode",
+                "default": "pr_api_strict"
+              },
+              "on_stale_approval": {
+                "$ref": "#/$defs/StaleApprovalPolicy",
+                "default": "sync_before_approval"
+              }
+            },
+            "type": "object"
+          },
+          "MergeQueueMode": {
+            "description": "Merge strategy used by the PR-only merge queue.",
+            "oneOf": [
+              {
+                "const": "pr_api_strict",
+                "description": "Default: sync PR branch, run `delivery_rejudgment` (`RejudgmentReceipt`),\npublish `yunta/verified`, and call forge PR merge API with expected head SHA.",
+                "type": "string"
+              },
+              {
+                "const": "external",
+                "description": "Delegate merge serialization to GitHub Merge Queue / GitLab Merge Trains;\nYunta re-judges `merge_group` and publishes `yunta/verified`.",
+                "type": "string"
+              },
+              {
+                "const": "manual_pr_merge",
+                "description": "Keep PR synced and verified with `yunta/verified`, leaving final Merge click to a human.",
+                "type": "string"
+              }
+            ]
           },
           "NodePath": {
             "description": "Hierarchical path of one or more [`NodeId`] segments joined by `/` (`build/plan`).",
@@ -14864,6 +15128,14 @@
             "description": "Identifier of a federated knowledge source.",
             "type": "string"
           },
+          "StaleApprovalPolicy": {
+            "description": "Strategy when repository branch protection dismisses stale approvals on sync.",
+            "enum": [
+              "sync_before_approval",
+              "require_reapproval"
+            ],
+            "type": "string"
+          },
           "StepId": {
             "description": "Deterministic idempotency identifier computed by `next` for every step (`YUNTA_STEP` and `Yunta-Step`).",
             "type": "string"
@@ -15018,6 +15290,29 @@
             ],
             "type": "object"
           },
+          "WorkItemPriority": {
+            "description": "Scheduling priority for an ingested work item (`urgent > high > normal > low`).",
+            "enum": [
+              "urgent",
+              "high",
+              "normal",
+              "low"
+            ],
+            "type": "string"
+          },
+          "WorkItemSource": {
+            "description": "Origin system of an ingested work item.",
+            "enum": [
+              "github",
+              "jira",
+              "sentry",
+              "datadog",
+              "snyk",
+              "zendesk",
+              "schedule"
+            ],
+            "type": "string"
+          },
           "WorkerId": {
             "description": "Unique ULID identifier of a registered worker node.",
             "type": "string"
@@ -15046,12 +15341,11 @@
                 "type": "string"
               },
               "environments": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/EnvName"
+                "additionalProperties": {
+                  "$ref": "#/$defs/EnvironmentSpec"
                 },
-                "type": "array",
-                "uniqueItems": true
+                "default": {},
+                "type": "object"
               },
               "test_paths": {
                 "default": [],
@@ -22789,6 +23083,14 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "learning_writable_allow": {
+                "default": [],
+                "description": "Allowlist of knowledge source ids that automated learning proposals may write to (empty means any source marked writable).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "max_tokens_per_run": {
                 "default": null,
                 "description": "Maximum cost-weighted tokens permitted per run.",
@@ -23160,6 +23462,14 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "learning_writable_allow": {
+                "default": [],
+                "description": "Allowlist of knowledge source ids that automated learning proposals may write to (empty means any source marked writable).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "max_tokens_per_run": {
                 "default": null,
                 "description": "Maximum cost-weighted tokens permitted per run.",
@@ -23458,6 +23768,14 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "learning_writable_allow": {
+                "default": [],
+                "description": "Allowlist of knowledge source ids that automated learning proposals may write to (empty means any source marked writable).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "max_tokens_per_run": {
                 "default": null,
@@ -29393,6 +29711,16 @@
             "additionalProperties": false,
             "description": "Resolved frozen configuration attached to a run in `run_created`.",
             "properties": {
+              "adoption_level": {
+                "default": null,
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "available_skills": {
                 "default": [],
                 "items": {
@@ -29434,6 +29762,13 @@
               "hooks": {
                 "$ref": "#/$defs/HooksConfig"
               },
+              "ingestion_routes": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/IngestionRouteRule"
+                },
+                "type": "array"
+              },
               "judges": {
                 "default": [],
                 "items": {
@@ -29466,6 +29801,18 @@
                 },
                 "default": {},
                 "type": "object"
+              },
+              "merge_queue": {
+                "$ref": "#/$defs/MergeQueueConfig",
+                "default": {
+                  "max_repairs": 2,
+                  "mode": "pr_api_strict",
+                  "on_stale_approval": "sync_before_approval"
+                }
+              },
+              "metrics_enabled": {
+                "default": true,
+                "type": "boolean"
               },
               "network_hosts": {
                 "default": [],
@@ -29770,6 +30117,132 @@
           "EnvName": {
             "description": "Identifier of an ephemeral environment stack.",
             "type": "string"
+          },
+          "EnvResetStrategy": {
+            "description": "Reset strategy applied between runs or stability passes inside an ephemeral environment.",
+            "enum": [
+              "recreate",
+              "template_clone",
+              "truncate"
+            ],
+            "type": "string"
+          },
+          "EnvServiceReadiness": {
+            "description": "Readiness probe declaration for one environment service container.",
+            "properties": {
+              "tcp_port": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "timeout_secs": {
+                "default": 30,
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "tcp_port"
+            ],
+            "type": "object"
+          },
+          "EnvServiceResources": {
+            "description": "CPU and memory limits applied to one environment service container.",
+            "properties": {
+              "cpu": {
+                "type": "string"
+              },
+              "memory": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "cpu",
+              "memory"
+            ],
+            "type": "object"
+          },
+          "EnvServiceSpec": {
+            "description": "One allowlisted service declared under `workspace.environments.<name>.services`.",
+            "properties": {
+              "env": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "image": {
+                "type": "string"
+              },
+              "port": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "readiness": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/EnvServiceReadiness"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "resources": {
+                "$ref": "#/$defs/EnvServiceResources",
+                "default": {
+                  "cpu": "1",
+                  "memory": "1Gi"
+                }
+              }
+            },
+            "required": [
+              "image",
+              "port"
+            ],
+            "type": "object"
+          },
+          "EnvironmentSpec": {
+            "description": "Strict allowlisted manifest for one ephemeral test environment stack.",
+            "properties": {
+              "max_total_ttl_secs": {
+                "default": 900,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "name": {
+                "type": "string"
+              },
+              "reset_strategy": {
+                "$ref": "#/$defs/EnvResetStrategy",
+                "default": "recreate"
+              },
+              "seed_command": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "services": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/EnvServiceSpec"
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "name",
+              "services"
+            ],
+            "type": "object"
           },
           "EventBody": {
             "description": "Closed set of run event bodies stored in the append-only log.",
@@ -32144,6 +32617,75 @@
             },
             "type": "object"
           },
+          "IngestionRouteMatch": {
+            "description": "Match predicate inside `server.ingestion.routing`.",
+            "properties": {
+              "issue_type": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "labels": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "repo_or_project": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkItemSource"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
+            "type": "object"
+          },
+          "IngestionRouteRule": {
+            "description": "Server-level routing rule resolving target `project_id`, `workflow`, `priority`, and `input_map`.",
+            "properties": {
+              "input_map": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "match": {
+                "$ref": "#/$defs/IngestionRouteMatch"
+              },
+              "priority": {
+                "$ref": "#/$defs/WorkItemPriority",
+                "default": "normal"
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "match",
+              "project_id",
+              "workflow"
+            ],
+            "type": "object"
+          },
           "KnowledgeOp": {
             "description": "Kind of federated knowledge consultation.",
             "enum": [
@@ -32358,6 +32900,46 @@
               }
             },
             "type": "object"
+          },
+          "MergeQueueConfig": {
+            "description": "Project-level merge queue configuration.",
+            "properties": {
+              "max_repairs": {
+                "default": 2,
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "mode": {
+                "$ref": "#/$defs/MergeQueueMode",
+                "default": "pr_api_strict"
+              },
+              "on_stale_approval": {
+                "$ref": "#/$defs/StaleApprovalPolicy",
+                "default": "sync_before_approval"
+              }
+            },
+            "type": "object"
+          },
+          "MergeQueueMode": {
+            "description": "Merge strategy used by the PR-only merge queue.",
+            "oneOf": [
+              {
+                "const": "pr_api_strict",
+                "description": "Default: sync PR branch, run `delivery_rejudgment` (`RejudgmentReceipt`),\npublish `yunta/verified`, and call forge PR merge API with expected head SHA.",
+                "type": "string"
+              },
+              {
+                "const": "external",
+                "description": "Delegate merge serialization to GitHub Merge Queue / GitLab Merge Trains;\nYunta re-judges `merge_group` and publishes `yunta/verified`.",
+                "type": "string"
+              },
+              {
+                "const": "manual_pr_merge",
+                "description": "Keep PR synced and verified with `yunta/verified`, leaving final Merge click to a human.",
+                "type": "string"
+              }
+            ]
           },
           "NodePath": {
             "description": "Hierarchical path of one or more [`NodeId`] segments joined by `/` (`build/plan`).",
@@ -33066,6 +33648,14 @@
             "description": "Identifier of a federated knowledge source.",
             "type": "string"
           },
+          "StaleApprovalPolicy": {
+            "description": "Strategy when repository branch protection dismisses stale approvals on sync.",
+            "enum": [
+              "sync_before_approval",
+              "require_reapproval"
+            ],
+            "type": "string"
+          },
           "StepId": {
             "description": "Deterministic idempotency identifier computed by `next` for every step (`YUNTA_STEP` and `Yunta-Step`).",
             "type": "string"
@@ -33207,6 +33797,29 @@
             ],
             "type": "object"
           },
+          "WorkItemPriority": {
+            "description": "Scheduling priority for an ingested work item (`urgent > high > normal > low`).",
+            "enum": [
+              "urgent",
+              "high",
+              "normal",
+              "low"
+            ],
+            "type": "string"
+          },
+          "WorkItemSource": {
+            "description": "Origin system of an ingested work item.",
+            "enum": [
+              "github",
+              "jira",
+              "sentry",
+              "datadog",
+              "snyk",
+              "zendesk",
+              "schedule"
+            ],
+            "type": "string"
+          },
           "WorkerId": {
             "description": "Unique ULID identifier of a registered worker node.",
             "type": "string"
@@ -33235,12 +33848,11 @@
                 "type": "string"
               },
               "environments": {
-                "default": [],
-                "items": {
-                  "$ref": "#/$defs/EnvName"
+                "additionalProperties": {
+                  "$ref": "#/$defs/EnvironmentSpec"
                 },
-                "type": "array",
-                "uniqueItems": true
+                "default": {},
+                "type": "object"
               },
               "test_paths": {
                 "default": [],

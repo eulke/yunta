@@ -478,12 +478,11 @@ async fn security_hardening_csprng_tokens_persistent_signing_key_and_bridge_rela
     assert_ne!(disp2.policy().keypair().public_key_bytes(), pk1);
 
     // 3. BridgeRelay privilege separation on `token.create`.
-    let bridge_auth = AuthContext {
-        actor_id: "github-bridge".into(),
-        role: Role::BridgeRelay,
-        project: Some("default".into()),
-        remote: true,
-    };
+    let bridge_auth = AuthContext::remote_principal(
+        "github-bridge".into(),
+        Role::BridgeRelay,
+        Some("default".into()),
+    );
 
     // BridgeRelay MUST NOT mint Service Admin or Service Viewer tokens.
     for target_role in ["admin", "viewer"] {
@@ -1177,12 +1176,7 @@ async fn ws_topic_rbac_cookie_bearer_precedence_tls12_rejection_and_corrupted_ke
     );
 
     // 2. Central RBAC in `Dispatcher::handle_with_auth`: in-process Viewer cannot call `token.revoke`.
-    let viewer_auth = AuthContext {
-        actor_id: "viewer-inproc".into(),
-        role: Role::Viewer,
-        project: None,
-        remote: true,
-    };
+    let viewer_auth = AuthContext::remote_principal("viewer-inproc".into(), Role::Viewer, None);
     let inproc_denied = disp
         .handle_with_auth(
             RpcRequest::new(RpcId::Number(9), "token.revoke", json!({ "id": "tok-1" })),

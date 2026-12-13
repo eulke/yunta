@@ -243,12 +243,7 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
     init_project_dir(&project, &[]);
 
     let alice_admin = AuthContext::local_admin("alice".to_string());
-    let bob_approver = AuthContext {
-        actor_id: "bob".into(),
-        role: Role::Approver,
-        project: None,
-        remote: true,
-    };
+    let bob_approver = AuthContext::remote_principal("bob".into(), Role::Approver, None);
 
     let (svc_token, run_id, dec_id, ack_cursor);
     {
@@ -2414,12 +2409,11 @@ limits:
 
     // 4. Project-scoped token (`proj-acme`) records its spend project durably in `run_starters`,
     //    enforces `run.grant` against `max_tokens_per_run`, and isolates spend buckets per project.
-    let acme_auth = AuthContext {
-        actor_id: "acme-bot".to_string(),
-        role: Role::Admin,
-        project: Some("proj-acme".to_string()),
-        remote: true,
-    };
+    let acme_auth = AuthContext::remote_principal(
+        "acme-bot".to_string(),
+        Role::Admin,
+        Some("proj-acme".to_string()),
+    );
     let acme_run: RunView = rpc_ok(
         &disp,
         &acme_auth,
@@ -2578,18 +2572,10 @@ async fn delegated_actor_rejects_non_bridge_roles_and_namespaces_replay_after_ma
         .set_identity_mapping("jira", "acct-bob", "oidc:bob@acme.test")
         .unwrap();
 
-    let approver_alice = AuthContext {
-        actor_id: "oidc:alice@acme.test".into(),
-        role: Role::Approver,
-        project: None,
-        remote: true,
-    };
-    let bridge_relay = AuthContext {
-        actor_id: "bridge-relay".into(),
-        role: Role::BridgeRelay,
-        project: None,
-        remote: true,
-    };
+    let approver_alice =
+        AuthContext::remote_principal("oidc:alice@acme.test".into(), Role::Approver, None);
+    let bridge_relay =
+        AuthContext::remote_principal("bridge-relay".into(), Role::BridgeRelay, None);
 
     let run: RunView = rpc_ok(
         &disp,

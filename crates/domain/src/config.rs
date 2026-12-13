@@ -9,9 +9,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::environment::{
+    EnvResetStrategy, EnvServiceReadiness, EnvServiceResources, EnvServiceSpec, EnvironmentSpec,
+    DEFAULT_ENV_MAX_TTL_SECS, DEFAULT_SERVICE_READINESS_TIMEOUT_SECS,
+};
 use crate::id::{
     ByteSize, CommandName, DurationSpec, EnvName, McpServerName, ProviderId, RunnerName,
     SecretName, SkillName, SourceId,
+};
+use crate::ingestion::{
+    IngestionRouteMatch, IngestionRouteRule, WorkItemPriority, WorkItemSource, MAX_ADOPTION_LEVEL,
+};
+use crate::merge_queue::{
+    MergeQueueConfig, MergeQueueMode, StaleApprovalPolicy, DEFAULT_MERGE_QUEUE_MAX_REPAIRS,
 };
 use crate::yaml::{parse_yaml, reject_unknown_keys, SourceSpan, YamlError, YamlNode, YamlValue};
 
@@ -381,8 +391,38 @@ pub struct WorkspaceConfig {
     pub worktree_template: String,
     #[serde(default)]
     pub test_paths: Vec<String>,
-    #[serde(default)]
-    pub environments: BTreeSet<EnvName>,
+    #[serde(default, deserialize_with = "deserialize_environments_compat")]
+    pub environments: BTreeMap<EnvName, EnvironmentSpec>,
+}
+
+fn deserialize_environments_compat<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<EnvName, EnvironmentSpec>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum CompatEnvs {
+        Map(BTreeMap<EnvName, EnvironmentSpec>),
+        NameSet(BTreeSet<EnvName>),
+    }
+    match CompatEnvs::deserialize(deserializer)? {
+        CompatEnvs::Map(map) => Ok(map),
+        CompatEnvs::NameSet(set) => Ok(set
+            .into_iter()
+            .map(|name| {
+                let spec = EnvironmentSpec {
+                    name: name.as_str().to_string(),
+                    max_total_ttl_secs: DEFAULT_ENV_MAX_TTL_SECS,
+                    reset_strategy: EnvResetStrategy::default(),
+                    seed_command: None,
+                    services: BTreeMap::new(),
+                };
+                (name, spec)
+            })
+            .collect()),
+    }
 }
 
 impl Default for WorkspaceConfig {
@@ -394,7 +434,7 @@ impl Default for WorkspaceConfig {
             edit_branch_template: "edit/${workflow.name}-${edit.short_id}".to_string(),
             worktree_template: "${project.slug}/${run.short_id}".to_string(),
             test_paths: Vec::new(),
-            environments: BTreeSet::new(),
+            environments: BTreeMap::new(),
         }
     }
 }
@@ -471,6 +511,18 @@ pub struct Config {
     pub knowledge_rag_sources: BTreeSet<SourceId>,
     #[serde(default)]
     pub sandbox_external: bool,
+    #[serde(default = "default_true")]
+    pub metrics_enabled: bool,
+    #[serde(default)]
+    pub merge_queue: MergeQueueConfig,
+    #[serde(default)]
+    pub adoption_level: Option<u8>,
+    #[serde(default)]
+    pub ingestion_routes: Vec<IngestionRouteRule>,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl Default for Config {
@@ -500,6 +552,10 @@ impl Default for Config {
             knowledge_sources: BTreeSet::new(),
             knowledge_rag_sources: BTreeSet::new(),
             sandbox_external: false,
+            metrics_enabled: true,
+            merge_queue: MergeQueueConfig::default(),
+            adoption_level: None,
+            ingestion_routes: Vec::new(),
         }
     }
 }
@@ -521,6 +577,9 @@ pub struct ConfigLayer {
     pub explicit_default_loads: bool,
     pub explicit_env_pass: bool,
     pub explicit_forge_fields: BTreeSet<String>,
+    pub explicit_metrics_enabled: bool,
+    pub explicit_merge_queue: bool,
+    pub explicit_adoption_level: bool,
 }
 
 /// Parses a YAML configuration document with strict key checking and layer scope validation.
@@ -776,6 +835,22 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
 
     if let Some((_, knowledge)) = map.get("knowledge") {
         parse_knowledge_sources(knowledge, scope, &mut layer.config)?;
+    }
+
+    if let Some((_, metrics)) = map.get("metrics") {
+        parse_metrics_config(metrics, &mut layer)?;
+    }
+
+    if let Some((_, mq)) = map.get("merge_queue") {
+        parse_merge_queue_config(mq, &mut layer)?;
+    }
+
+    if let Some((_, adoption)) = map.get("adoption") {
+        parse_adoption_config(adoption, &mut layer)?;
+    }
+
+    if let Some((_, server)) = map.get("server") {
+        parse_server_routing_config(server, &mut layer)?;
     }
 
     Ok(layer)
@@ -1403,11 +1478,403 @@ fn parse_workspace(node: &YamlNode, ws: &mut WorkspaceConfig) -> Result<(), Yaml
         }
     }
     if let Some((_, envs)) = map.get("environments") {
-        for (name, (kspan, _)) in envs.as_mapping("workspace.environments")? {
+        for (name, (kspan, env_node)) in envs.as_mapping("workspace.environments")? {
             let env_name = EnvName::parse(name)
                 .map_err(|e| YamlError::at("invalid-id", *kspan, e.to_string(), None))?;
-            ws.environments.insert(env_name);
+            let spec = parse_environment_spec(name, env_node)?;
+            ws.environments.insert(env_name, spec);
         }
+    }
+    Ok(())
+}
+
+fn parse_environment_spec(name: &str, node: &YamlNode) -> Result<EnvironmentSpec, YamlError> {
+    let map = node.as_mapping("workspace.environments.<name>")?;
+    reject_unknown_keys(
+        map,
+        &[
+            "max_total_ttl",
+            "max_total_ttl_secs",
+            "reset_strategy",
+            "seed_command",
+            "services",
+        ],
+        "workspace.environments.<name>",
+    )?;
+    let max_total_ttl_secs = if let Some((_, v)) = map.get("max_total_ttl") {
+        parse_duration_node(v, "workspace.environments.max_total_ttl")?.0
+    } else if let Some((_, v)) = map.get("max_total_ttl_secs") {
+        u64::from(parse_u32_node(
+            v,
+            "workspace.environments.max_total_ttl_secs",
+        )?)
+    } else {
+        DEFAULT_ENV_MAX_TTL_SECS
+    };
+    let reset_strategy = match map.get("reset_strategy") {
+        Some((_, v)) => match v.as_str("workspace.environments.reset_strategy")? {
+            "recreate" => EnvResetStrategy::Recreate,
+            "template_clone" => EnvResetStrategy::TemplateClone,
+            "truncate" => EnvResetStrategy::Truncate,
+            other => {
+                return Err(YamlError::at(
+                    "invalid-value",
+                    v.span,
+                    format!(
+                        "unknown reset_strategy `{other}`; expected `recreate`, `template_clone`, or `truncate`"
+                    ),
+                    None,
+                ));
+            }
+        },
+        None => EnvResetStrategy::Recreate,
+    };
+    let seed_command = match map.get("seed_command") {
+        Some((_, v)) => Some(v.as_str("workspace.environments.seed_command")?.to_string()),
+        None => None,
+    };
+    let mut services = BTreeMap::new();
+    if let Some((_, svcs_node)) = map.get("services") {
+        for (svc_name, (_, svc_node)) in svcs_node.as_mapping("workspace.environments.services")? {
+            let smap = svc_node.as_mapping("workspace.environments.services.<name>")?;
+            reject_unknown_keys(
+                smap,
+                &["image", "port", "env", "readiness", "resources"],
+                "workspace.environments.services.<name>",
+            )?;
+            let image = smap
+                .get("image")
+                .ok_or_else(|| {
+                    YamlError::at(
+                        "missing-key",
+                        svc_node.span,
+                        format!("service `{svc_name}` requires `image`"),
+                        None,
+                    )
+                })?
+                .1
+                .as_str("service image")?
+                .to_string();
+            let port_u32 = parse_u32_node(
+                &smap
+                    .get("port")
+                    .ok_or_else(|| {
+                        YamlError::at(
+                            "missing-key",
+                            svc_node.span,
+                            format!("service `{svc_name}` requires `port`"),
+                            None,
+                        )
+                    })?
+                    .1,
+                "service port",
+            )?;
+            let port = u16::try_from(port_u32).map_err(|_| {
+                YamlError::at(
+                    "invalid-value",
+                    svc_node.span,
+                    format!("service `{svc_name}` port `{port_u32}` out of range 1..=65535"),
+                    None,
+                )
+            })?;
+            let mut env = BTreeMap::new();
+            if let Some((_, env_node)) = smap.get("env") {
+                for (k, (_, v)) in env_node.as_mapping("service env")? {
+                    let s = match &v.value {
+                        YamlValue::String(s) => s.clone(),
+                        YamlValue::Int(i) => i.to_string(),
+                        YamlValue::Bool(b) => b.to_string(),
+                        _ => {
+                            return Err(YamlError::at(
+                                "yaml-type",
+                                v.span,
+                                "service env value must be scalar",
+                                None,
+                            ));
+                        }
+                    };
+                    env.insert(k.clone(), s);
+                }
+            }
+            let readiness = if let Some((_, r_node)) = smap.get("readiness") {
+                let rmap = r_node.as_mapping("service readiness")?;
+                reject_unknown_keys(
+                    rmap,
+                    &["tcp", "tcp_port", "timeout", "timeout_secs"],
+                    "service readiness",
+                )?;
+                let tcp_node = rmap
+                    .get("tcp")
+                    .or_else(|| rmap.get("tcp_port"))
+                    .ok_or_else(|| {
+                        YamlError::at(
+                            "missing-key",
+                            r_node.span,
+                            "readiness requires `tcp` port",
+                            None,
+                        )
+                    })?;
+                let tcp_u32 = parse_u32_node(&tcp_node.1, "readiness.tcp")?;
+                let tcp_port = u16::try_from(tcp_u32).map_err(|_| {
+                    YamlError::at(
+                        "invalid-value",
+                        tcp_node.1.span,
+                        format!("readiness tcp port `{tcp_u32}` out of range"),
+                        None,
+                    )
+                })?;
+                let timeout_secs = if let Some((_, t)) = rmap.get("timeout") {
+                    u32::try_from(parse_duration_node(t, "readiness.timeout")?.0)
+                        .unwrap_or(u32::MAX)
+                } else if let Some((_, t)) = rmap.get("timeout_secs") {
+                    parse_u32_node(t, "readiness.timeout_secs")?
+                } else {
+                    DEFAULT_SERVICE_READINESS_TIMEOUT_SECS
+                };
+                Some(EnvServiceReadiness {
+                    tcp_port,
+                    timeout_secs,
+                })
+            } else {
+                None
+            };
+            let mut resources = EnvServiceResources::default();
+            if let Some((_, res_node)) = smap.get("resources") {
+                let rmap = res_node.as_mapping("service resources")?;
+                reject_unknown_keys(rmap, &["cpu", "memory"], "service resources")?;
+                if let Some((_, cpu)) = rmap.get("cpu") {
+                    resources.cpu = match &cpu.value {
+                        YamlValue::String(s) => s.clone(),
+                        YamlValue::Int(i) => i.to_string(),
+                        _ => {
+                            return Err(YamlError::at(
+                                "yaml-type",
+                                cpu.span,
+                                "resources.cpu must be a string or integer",
+                                None,
+                            ));
+                        }
+                    };
+                }
+                if let Some((_, mem)) = rmap.get("memory") {
+                    resources.memory = mem.as_str("resources.memory")?.to_string();
+                }
+            }
+            services.insert(
+                svc_name.clone(),
+                EnvServiceSpec {
+                    image,
+                    port,
+                    env,
+                    readiness,
+                    resources,
+                },
+            );
+        }
+    }
+    Ok(EnvironmentSpec {
+        name: name.to_string(),
+        max_total_ttl_secs,
+        reset_strategy,
+        seed_command,
+        services,
+    })
+}
+
+fn parse_metrics_config(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), YamlError> {
+    let map = node.as_mapping("metrics")?;
+    reject_unknown_keys(map, &["enabled"], "metrics")?;
+    if let Some((_, enabled)) = map.get("enabled") {
+        layer.config.metrics_enabled = enabled.as_bool("metrics.enabled")?;
+        layer.explicit_metrics_enabled = true;
+    }
+    Ok(())
+}
+
+fn parse_merge_queue_config(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), YamlError> {
+    let map = node.as_mapping("merge_queue")?;
+    reject_unknown_keys(
+        map,
+        &["mode", "on_stale_approval", "max_repairs"],
+        "merge_queue",
+    )?;
+    let mut cfg = MergeQueueConfig {
+        max_repairs: DEFAULT_MERGE_QUEUE_MAX_REPAIRS,
+        ..MergeQueueConfig::default()
+    };
+    if let Some((_, mode)) = map.get("mode") {
+        cfg.mode = match mode.as_str("merge_queue.mode")? {
+            "pr_api_strict" => MergeQueueMode::PrApiStrict,
+            "external" => MergeQueueMode::External,
+            "manual_pr_merge" => MergeQueueMode::ManualPrMerge,
+            other => {
+                return Err(YamlError::at(
+                    "invalid-value",
+                    mode.span,
+                    format!(
+                        "unknown merge_queue.mode `{other}`; expected `pr_api_strict`, `external`, or `manual_pr_merge`"
+                    ),
+                    None,
+                ));
+            }
+        };
+    }
+    if let Some((_, stale)) = map.get("on_stale_approval") {
+        cfg.on_stale_approval = match stale.as_str("merge_queue.on_stale_approval")? {
+            "sync_before_approval" => StaleApprovalPolicy::SyncBeforeApproval,
+            "require_reapproval" => StaleApprovalPolicy::RequireReapproval,
+            other => {
+                return Err(YamlError::at(
+                    "invalid-value",
+                    stale.span,
+                    format!(
+                        "unknown merge_queue.on_stale_approval `{other}`; expected `sync_before_approval` or `require_reapproval`"
+                    ),
+                    None,
+                ));
+            }
+        };
+    }
+    if let Some((_, mr)) = map.get("max_repairs") {
+        cfg.max_repairs = parse_u32_node(mr, "merge_queue.max_repairs")?;
+    }
+    layer.config.merge_queue = cfg;
+    layer.explicit_merge_queue = true;
+    Ok(())
+}
+
+fn parse_adoption_config(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), YamlError> {
+    let map = node.as_mapping("adoption")?;
+    reject_unknown_keys(map, &["level"], "adoption")?;
+    if let Some((_, lvl)) = map.get("level") {
+        let v = parse_u32_node(lvl, "adoption.level")?;
+        if v > u32::from(MAX_ADOPTION_LEVEL) {
+            return Err(YamlError::at(
+                "invalid-value",
+                lvl.span,
+                format!("adoption.level `{v}` exceeds maximum `{MAX_ADOPTION_LEVEL}`"),
+                None,
+            ));
+        }
+        layer.config.adoption_level = Some(u8::try_from(v).unwrap_or(MAX_ADOPTION_LEVEL));
+        layer.explicit_adoption_level = true;
+    }
+    Ok(())
+}
+
+fn parse_server_routing_config(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), YamlError> {
+    let Ok(smap) = node.as_mapping("server") else {
+        return Ok(());
+    };
+    let Some((_, ing)) = smap.get("ingestion") else {
+        return Ok(());
+    };
+    let imap = ing.as_mapping("server.ingestion")?;
+    let Some((_, routing)) = imap.get("routing") else {
+        return Ok(());
+    };
+    for item in routing.as_seq("server.ingestion.routing")? {
+        let rmap = item.as_mapping("server.ingestion.routing[]")?;
+        reject_unknown_keys(
+            rmap,
+            &["match", "project_id", "workflow", "priority", "input_map"],
+            "server.ingestion.routing[]",
+        )?;
+        let mut rmatch = IngestionRouteMatch::default();
+        if let Some((_, mnode)) = rmap.get("match") {
+            let mmap = mnode.as_mapping("server.ingestion.routing[].match")?;
+            reject_unknown_keys(
+                mmap,
+                &["source", "repo_or_project", "labels", "issue_type"],
+                "server.ingestion.routing[].match",
+            )?;
+            if let Some((_, src)) = mmap.get("source") {
+                rmatch.source = Some(match src.as_str("match.source")? {
+                    "github" => WorkItemSource::Github,
+                    "jira" => WorkItemSource::Jira,
+                    "sentry" => WorkItemSource::Sentry,
+                    "datadog" => WorkItemSource::Datadog,
+                    "snyk" => WorkItemSource::Snyk,
+                    "zendesk" => WorkItemSource::Zendesk,
+                    "schedule" => WorkItemSource::Schedule,
+                    other => {
+                        return Err(YamlError::at(
+                            "invalid-value",
+                            src.span,
+                            format!("unknown ingestion source `{other}`"),
+                            None,
+                        ));
+                    }
+                });
+            }
+            if let Some((_, rp)) = mmap.get("repo_or_project") {
+                rmatch.repo_or_project = Some(rp.as_str("match.repo_or_project")?.to_string());
+            }
+            if let Some((_, labels)) = mmap.get("labels") {
+                for l in labels.as_seq("match.labels")? {
+                    rmatch.labels.push(l.as_str("match.labels[]")?.to_string());
+                }
+            }
+            if let Some((_, it)) = mmap.get("issue_type") {
+                rmatch.issue_type = Some(it.as_str("match.issue_type")?.to_string());
+            }
+        }
+        let project_id = rmap
+            .get("project_id")
+            .ok_or_else(|| {
+                YamlError::at(
+                    "missing-key",
+                    item.span,
+                    "ingestion route requires `project_id`",
+                    None,
+                )
+            })?
+            .1
+            .as_str("route.project_id")?
+            .to_string();
+        let workflow = rmap
+            .get("workflow")
+            .ok_or_else(|| {
+                YamlError::at(
+                    "missing-key",
+                    item.span,
+                    "ingestion route requires `workflow`",
+                    None,
+                )
+            })?
+            .1
+            .as_str("route.workflow")?
+            .to_string();
+        let priority = match rmap.get("priority") {
+            Some((_, p)) => match p.as_str("route.priority")?.to_ascii_lowercase().as_str() {
+                "urgent" | "p0" => WorkItemPriority::Urgent,
+                "high" | "p1" => WorkItemPriority::High,
+                "normal" | "p2" => WorkItemPriority::Normal,
+                "low" | "p3" => WorkItemPriority::Low,
+                other => {
+                    return Err(YamlError::at(
+                        "invalid-value",
+                        p.span,
+                        format!("unknown ingestion priority `{other}`"),
+                        None,
+                    ));
+                }
+            },
+            None => WorkItemPriority::Normal,
+        };
+        let mut input_map = BTreeMap::new();
+        if let Some((_, imap_node)) = rmap.get("input_map") {
+            for (k, (_, v)) in imap_node.as_mapping("route.input_map")? {
+                input_map.insert(k.clone(), v.as_str("route.input_map value")?.to_string());
+            }
+        }
+        layer.config.ingestion_routes.push(IngestionRouteRule {
+            r#match: rmatch,
+            project_id,
+            workflow,
+            priority,
+            input_map,
+        });
     }
     Ok(())
 }
@@ -2071,9 +2538,23 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
         if !c.workspace.test_paths.is_empty() {
             out.workspace.test_paths = c.workspace.test_paths.clone();
         }
-        out.workspace
-            .environments
-            .extend(c.workspace.environments.iter().cloned());
+        for (k, v) in &c.workspace.environments {
+            out.workspace.environments.insert(k.clone(), v.clone());
+        }
+
+        if layer.explicit_metrics_enabled {
+            out.metrics_enabled = c.metrics_enabled;
+        }
+        if layer.explicit_merge_queue {
+            out.merge_queue = c.merge_queue.clone();
+        }
+        if layer.explicit_adoption_level {
+            out.adoption_level = c.adoption_level;
+        }
+        if !c.ingestion_routes.is_empty() {
+            out.ingestion_routes
+                .extend(c.ingestion_routes.iter().cloned());
+        }
 
         if c.sandbox_external && layer.scope == Some(ConfigScope::Machine) {
             out.sandbox_external = true;

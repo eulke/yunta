@@ -15,8 +15,8 @@ use crate::event::{
     Failure, NoteKey, RunOutcome, RunStatus, StopReason,
 };
 use crate::id::{
-    DecisionId, Digest, FindingId, GateId, LeaseId, NodePath, OptionId, OutputName, ProjectId,
-    RunId, Seq, SessionId, StepId, Timestamp, WorkflowName,
+    DecisionId, Digest, EnvName, FindingId, GateId, LeaseId, NodePath, OptionId, OutputName,
+    ProjectId, RunId, Seq, SessionId, StepId, Timestamp, WorkflowName,
 };
 
 /// Folded per-node visit state derived strictly from the event log.
@@ -97,6 +97,8 @@ pub struct RunState {
     pub work_item_fingerprint: Option<String>,
     #[serde(default)]
     pub effective_level: Option<u8>,
+    #[serde(default)]
+    pub active_environments: BTreeMap<EnvName, BTreeMap<String, String>>,
 }
 
 impl Default for RunState {
@@ -135,6 +137,7 @@ impl Default for RunState {
             knowledge_pins: BTreeMap::new(),
             work_item_fingerprint: None,
             effective_level: None,
+            active_environments: BTreeMap::new(),
         }
     }
 }
@@ -547,8 +550,17 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         EventBody::WorkerReleased { .. } => {}
         EventBody::WorkerLost { .. } => {}
         EventBody::CheckpointSaved { .. } => {}
-        EventBody::EnvironmentProvisioned { .. } => {}
-        EventBody::EnvironmentReleased { .. } => {}
+        EventBody::EnvironmentProvisioned {
+            env_name,
+            endpoints,
+        } => {
+            state
+                .active_environments
+                .insert(env_name.clone(), endpoints.clone());
+        }
+        EventBody::EnvironmentReleased { env_name, .. } => {
+            state.active_environments.remove(env_name);
+        }
         EventBody::FlakeDiagnosed { .. } => {}
         EventBody::KnowledgeConsulted {
             source_id,

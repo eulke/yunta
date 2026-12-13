@@ -225,12 +225,16 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         }],
         spec_protected_files: vec!["tests/spec_locked.rs".to_string()],
         approved_judge_paths: std::collections::BTreeSet::new(),
+        effective_level: None,
+        has_tasks_exec_node: false,
+        is_merge_repair: false,
         blobs: Arc::clone(&blobs),
         knowledge: Some(SessionRunToolHandler::<LocalBlobStore>::knowledge_handler(
             Arc::clone(&knowledge),
             "default",
             Vec::new(),
         )),
+        rag_search: None,
         append_event: Arc::new(move |body| {
             events_sink.lock().unwrap().push(body);
             Ok(())

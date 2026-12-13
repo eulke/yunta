@@ -27,13 +27,14 @@ yunta-worker \
 
 ## Kubernetes ephemeral environments
 
-In cluster deployments, ephemeral environments run as isolated Kubernetes `Namespace` stacks with `pod-security.kubernetes.io/enforce: restricted`, rootless `Pod` containers (`runAsNonRoot: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, zero `docker.sock` mount), and a default-deny egress `NetworkPolicy` blocking internet, LAN, and cloud metadata access.
+In cluster deployments, `K8sEnvManager` constructs typed Kubernetes API resources (`kube` + `k8s-openapi`) for each ephemeral environment: an isolated `Namespace` with `pod-security.kubernetes.io/enforce: restricted`, rootless `Pod` containers (`runAsNonRoot: true`, `allowPrivilegeEscalation: false`, `automountServiceAccountToken: false`, `capabilities.drop: [ALL]`, zero `docker.sock` or `hostPath` mounts), a `Service`, and a default-deny egress `NetworkPolicy` blocking internet, LAN, and cloud metadata access.
 
 ## Multi-repository Initiatives and Adoption Level 3
 
 `Initiative` manifests coordinate ordered workflow stages across repositories:
 
-- `yunta initiative check` verifies DAG acyclicity, valid `(project_id, workflow)` entries, and that `${stages.<id>.merge_sha}` is only referenced when the upstream stage declares `wait_for: merged` (`pr_opened` exposes only `pr_url` and `head_sha`).
+- `yunta initiative check` verifies DAG acyclicity, valid registered `(project_id, workflow)` entries across the server's projects, and that `${stages.<id>.merge_sha}` is only referenced when the upstream stage declares `wait_for: merged` (`pr_opened` exposes only `pr_url` and `head_sha`).
+- `yunta initiative start` enforces per-project `runner` authorization across every target project and spawns real child runs in each registered repository; the active leader automatically monitors child run outcomes (`pr_opened`, `merged`, `no_changes`) to render `${stages.<id>.*}` inputs and launch downstream stages.
 - Upstream `no_changes` outcomes with `on_upstream_no_changes: skip` propagate `skipped` transitively without evaluating skipped placeholders.
 - `yunta initiative abort` marks already-merged stages `merged_needs_compensation` and lists their `merge_sha` commits for bounded revert runs.
 - **Adoption Level 3 (`selective_auto_merge`)**: requires `policy.adoption_max_level == 3`, active `deployment.status` telemetry (`deployer` token), and at least 30 consecutive clean merged PRs. Any single `rolled_back` deployment immediately demotes Level 3 packs back to Level 2 until manually promoted.

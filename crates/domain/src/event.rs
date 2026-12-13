@@ -1089,6 +1089,11 @@ pub enum PublicEvent {
         pr_number: u64,
         reason: String,
     },
+    PrPostMergeReverted {
+        project_id: String,
+        pr_number: u64,
+        merge_sha: String,
+    },
 }
 
 impl PublicEvent {
@@ -1109,6 +1114,7 @@ impl PublicEvent {
             Self::FindingPosted { .. } => "finding_posted",
             Self::MergeQueueMerged { .. } => "merge_queue_merged",
             Self::MergeQueueEvicted { .. } => "merge_queue_evicted",
+            Self::PrPostMergeReverted { .. } => "pr_post_merge_reverted",
         }
     }
 }

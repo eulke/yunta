@@ -141,6 +141,9 @@ pub struct OrgPolicy {
     /// Whether raw PR/review comments may enter learning signals (default `false`).
     #[serde(default)]
     pub learning_raw_comments_allowed: bool,
+    /// Allowlist of knowledge source ids that automated learning proposals may write to (empty means any source marked writable).
+    #[serde(default)]
+    pub learning_writable_allow: Vec<String>,
     /// Whether `trust_level: external_untrusted` RAG sources are allowed on edit nodes.
     #[serde(default)]
     pub rag_allow_untrusted_with_edit: bool,
@@ -197,6 +200,7 @@ impl Default for OrgPolicy {
             actor_attribution_ceiling: ActorAttributionCeiling::None,
             learning_retention_max_days: DEFAULT_LEARNING_RETENTION_DAYS,
             learning_raw_comments_allowed: false,
+            learning_writable_allow: Vec::new(),
             rag_allow_untrusted_with_edit: false,
             environments_registries_allow: Vec::new(),
             merge_queue_direct_push_allowed: false,
@@ -271,6 +275,10 @@ impl OrgPolicy {
                 .min(lower.learning_retention_max_days),
             learning_raw_comments_allowed: self.learning_raw_comments_allowed
                 && lower.learning_raw_comments_allowed,
+            learning_writable_allow: intersect_allowlist(
+                &self.learning_writable_allow,
+                &lower.learning_writable_allow,
+            ),
             rag_allow_untrusted_with_edit: self.rag_allow_untrusted_with_edit
                 && lower.rag_allow_untrusted_with_edit,
             environments_registries_allow: intersect_allowlist(

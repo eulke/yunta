@@ -434,7 +434,7 @@ async fn leader_failover_under_15s_wfq_fairness_and_k8s_ephemeral_env_contract()
 
 #[tokio::test]
 async fn initiatives_dag_skip_abort_compensation_and_adoption_level3_demotion() {
-    let (_tmp, dispatcher, _server, endpoint, admin_tok, _worker_tok, deployer_tok) =
+    let (tmp, dispatcher, _server, endpoint, admin_tok, _worker_tok, deployer_tok) =
         setup_cluster_server().await;
 
     let mut admin = HttpClient::connect(&endpoint, &admin_tok, "cli", "0.1.0", Surface::Cli)
@@ -475,6 +475,56 @@ async fn initiatives_dag_skip_abort_compensation_and_adoption_level3_demotion() 
         ],
     };
 
+    // Unregistered projects MUST fail `initiative.check`!
+    let unregistered_chk: InitiativeCheckResult = admin
+        .call(
+            "initiative.check",
+            &InitiativeDefineParams { spec: spec.clone() },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !unregistered_chk.ok,
+        "initiative targeting unregistered projects must fail check"
+    );
+
+    // Register two real Git project repositories with valid `fragua.yaml` workflows.
+    for (proj_id, dir_name) in [
+        ("acme/auth-proto", "repo-auth-proto"),
+        ("acme/payments-api", "repo-payments-api"),
+    ] {
+        let repo = tmp.path().join(dir_name);
+        std::fs::create_dir_all(repo.join(".yunta/workflows")).unwrap();
+        std::fs::write(repo.join("README.md"), format!("# {proj_id}\n")).unwrap();
+        std::fs::write(repo.join(".yunta/config.yaml"), SIMPLE_CFG).unwrap();
+        std::fs::write(
+            repo.join(".yunta/workflows/fragua.yaml"),
+            "version: 1\ndescription: Initiative stage workflow\ndefaults:\n  on_failure: { \"*\": ask }\ninputs:\n  request:\n    type: text\n    required: false\nnodes:\n  review:\n    kind: gate\n    ask: always\n    options:\n      - { id: approve, label: Approve }\n",
+        )
+        .unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.email", "test@yunta.invalid"][..],
+            &["config", "user.name", "Test"][..],
+            &["add", "."][..],
+            &["commit", "-m", "init"][..],
+        ] {
+            let st = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+        let _: serde_json::Value = admin
+            .call(
+                "project.add",
+                &serde_json::json!({ "name": proj_id, "path": repo.display().to_string() }),
+            )
+            .await
+            .unwrap();
+    }
+
     let chk: InitiativeCheckResult = admin
         .call(
             "initiative.check",
@@ -484,7 +534,7 @@ async fn initiatives_dag_skip_abort_compensation_and_adoption_level3_demotion() 
         .unwrap();
     assert!(
         chk.ok,
-        "valid DAG must pass initiative.check: {:?}",
+        "valid DAG across registered projects must pass initiative.check: {:?}",
         chk.errors
     );
 
@@ -493,6 +543,37 @@ async fn initiatives_dag_skip_abort_compensation_and_adoption_level3_demotion() 
         .await
         .unwrap();
     assert_eq!(defined.state, InitiativeState::Defined);
+
+    // Single-project `runner` token (only authorized for `acme/auth-proto`) MUST be refused on `initiative.start`!
+    let single_proj_runner = dispatcher
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "proto-only-runner".into(),
+            role: Role::Runner,
+            project: Some("acme/auth-proto".into()),
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap();
+    let mut single_client = HttpClient::connect(
+        &endpoint,
+        &single_proj_runner.token,
+        "cli",
+        "0.1.0",
+        Surface::Cli,
+    )
+    .await
+    .unwrap();
+    let rbac_err = single_client
+        .call::<_, InitiativeView>(
+            "initiative.start",
+            &InitiativeIdParams {
+                id: "oidc-rollout".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rbac_err.code, ErrorCode::Forbidden);
 
     let started: InitiativeView = admin
         .call(
@@ -505,28 +586,59 @@ async fn initiatives_dag_skip_abort_compensation_and_adoption_level3_demotion() 
         .unwrap();
     assert_eq!(started.state, InitiativeState::Running);
     assert_eq!(started.stages[0].status, InitiativeStageStatus::Running);
+    let proto_run_id = started.stages[0]
+        .run_id
+        .clone()
+        .expect("stage `proto` must spawn a real child run");
     assert_eq!(started.stages[1].status, InitiativeStageStatus::Pending);
+    assert!(started.stages[1].run_id.is_none());
 
-    // Complete stage `proto` with merge_sha -> stage `api` launches with resolved `${stages.proto.merge_sha}`!
-    let (mid, rendered) = dispatcher
+    // Record tracked PR merge for `proto` child run and tick initiative coordinator ->
+    // `api` automatically spawns a REAL child run in `acme/payments-api` with rendered `${stages.proto.merge_sha}`!
+    dispatcher
         .engine()
-        .initiative_complete_stage(
-            "oidc-rollout",
-            "proto",
-            InitiativeStageStatus::Succeeded,
-            Some("https://example.invalid/pull/10".into()),
-            Some("head-10".into()),
-            Some("merge-sha-10".into()),
-        )
+        .store_arc()
+        .upsert_tracked_pr(&yunta_domain::merge_queue::TrackedPrRecord {
+            project_id: "acme/auth-proto".into(),
+            pr_number: 10,
+            run_id: proto_run_id.clone(),
+            branch_name: "yunta/proto-oidc".into(),
+            head_sha: "head-10".into(),
+            merge_sha: Some("merge-sha-10".into()),
+            merged_at_ms: Some(1_700_000_001_000),
+        })
         .unwrap();
-    assert_eq!(mid.stages[1].status, InitiativeStageStatus::Running);
+    let advanced = dispatcher.tick_initiatives().await;
     assert_eq!(
-        rendered
-            .get("api")
-            .and_then(|m| m.get("request"))
-            .map(String::as_str),
-        Some("Adopt proto merge-sha-10")
+        advanced, 1,
+        "tick_initiatives must advance merged stage `proto`"
     );
+
+    let mid: InitiativeView = admin
+        .call(
+            "initiative.get",
+            &InitiativeIdParams {
+                id: "oidc-rollout".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(mid.stages[0].status, InitiativeStageStatus::Succeeded);
+    assert_eq!(mid.stages[0].merge_sha.as_deref(), Some("merge-sha-10"));
+    assert_eq!(mid.stages[1].status, InitiativeStageStatus::Running);
+    let api_run_id = mid.stages[1]
+        .run_id
+        .clone()
+        .expect("downstream stage `api` must spawn a real child run");
+    let api_events = dispatcher
+        .engine()
+        .events_for_run(&yunta_domain::id::RunId::parse(&api_run_id).unwrap())
+        .unwrap();
+    let api_request = api_events.iter().find_map(|e| match &e.body {
+        EventBody::RunCreated { inputs, .. } => inputs.get("request").cloned(),
+        _ => None,
+    });
+    assert_eq!(api_request.as_deref(), Some("Adopt proto merge-sha-10"));
 
     // Pause, Resume, List, and Abort with compensation on merged `proto`!
     let paused: InitiativeView = admin

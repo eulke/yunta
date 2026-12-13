@@ -137,9 +137,16 @@ async fn setup_platform_server() -> (
     (tmp, forge, dispatcher, server, endpoint, admin_tok)
 }
 
-async fn http_get_response(endpoint: &str, path: &str) -> (u16, String, String) {
+async fn http_get_response(
+    endpoint: &str,
+    path: &str,
+    bearer: Option<&str>,
+) -> (u16, String, String) {
     let mut stream = TcpStream::connect(endpoint).await.unwrap();
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {endpoint}\r\nConnection: close\r\n\r\n");
+    let auth = bearer
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {endpoint}\r\n{auth}Connection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).await.unwrap();
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await.unwrap();
@@ -154,8 +161,8 @@ async fn http_get_response(endpoint: &str, path: &str) -> (u16, String, String) 
     (status, head.to_string(), body.to_string())
 }
 
-async fn http_get_status(endpoint: &str, path: &str) -> u16 {
-    http_get_response(endpoint, path).await.0
+async fn http_get_status(endpoint: &str, path: &str, bearer: Option<&str>) -> u16 {
+    http_get_response(endpoint, path, bearer).await.0
 }
 
 #[tokio::test]
@@ -204,8 +211,10 @@ async fn metrics_disabled_contract_and_10000_run_summary_under_200ms() {
         .await
         .unwrap();
     assert!(export.prometheus.contains("yunta_factory_runs_total 10000"));
+    // Unauthenticated remote GET /metrics MUST be rejected with 401.
+    assert_eq!(http_get_status(&endpoint, "/metrics", None).await, 401);
     let (metrics_status, metrics_headers, metrics_body) =
-        http_get_response(&endpoint, "/metrics").await;
+        http_get_response(&endpoint, "/metrics", Some(&token)).await;
     assert_eq!(metrics_status, 200);
     assert!(
         metrics_headers.lines().any(|line| {
@@ -286,7 +295,10 @@ async fn metrics_disabled_contract_and_10000_run_summary_under_200ms() {
         assert_eq!(err.code, ErrorCode::Refused);
         assert_eq!(err.rule.as_deref(), Some("feature_disabled"));
     }
-    assert_eq!(http_get_status(&endpoint, "/metrics").await, 403);
+    assert_eq!(
+        http_get_status(&endpoint, "/metrics", Some(&token)).await,
+        403
+    );
 }
 
 #[tokio::test]
@@ -358,6 +370,7 @@ async fn knowledge_replay_contract_with_live_rag_double_stopped_on_resume() {
             allowed_groups: Vec::new(),
             allowed_hosts: Vec::new(),
             allowed_internal_cidrs: vec!["169.254.169.254".into()],
+            ..RagSourceConfig::default()
         })
         .is_err());
 
@@ -380,6 +393,7 @@ async fn knowledge_replay_contract_with_live_rag_double_stopped_on_resume() {
             allowed_groups: Vec::new(),
             allowed_hosts: Vec::new(),
             allowed_internal_cidrs: vec!["127.0.0.0/8".into()],
+            ..RagSourceConfig::default()
         })
         .unwrap();
 
@@ -396,9 +410,13 @@ async fn knowledge_replay_contract_with_live_rag_double_stopped_on_resume() {
         project_id: "default".into(),
         actor_kind: ActorKind::Person,
         actor_groups: Vec::new(),
+        actor_subject: Some("person@acme.test".into()),
+        actor_oidc_token: Some("person-oidc-jwt".into()),
+        project_attributes: BTreeMap::new(),
         network_is_none: true,
         node_is_edit: false,
         policy_allow_untrusted_with_edit: false,
+        use_replay_cache: true,
     };
     let net_err = dispatcher
         .engine()

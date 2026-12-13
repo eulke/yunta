@@ -1310,7 +1310,8 @@ impl PostgresStore {
         })
     }
 
-    /// Upserts a flaky test record in `flaky_tests`.
+    /// Upserts a flaky test record in `flaky_tests` using a 7-day rolling window and the
+    /// shared quarantine rule (`failures >= 3` and `rate >= 5%`).
     pub fn upsert_flaky_test(
         &self,
         project_id: &str,
@@ -1318,37 +1319,91 @@ impl PostgresStore {
         last_seen_ms: i64,
         quarantined: bool,
     ) -> Result<(), StoreError> {
+        /// Rolling 7-day window in milliseconds for flaky test failure-rate calculation.
+        const FLAKY_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
+
         let pool = self.pool();
         let proj = project_id.to_string();
         let tid = test_id.to_string();
         self.block_on(async move {
-            let client = get_client(&pool).await?;
-            let stmt = client
-                .prepare_cached(
-                    "INSERT INTO flaky_tests (project_id, test_id, last_seen_ms, quarantined)
-                     VALUES ($1, $2, $3, $4)
-                     ON CONFLICT (project_id, test_id) DO UPDATE SET
-                       last_seen_ms = EXCLUDED.last_seen_ms,
-                       quarantined = EXCLUDED.quarantined",
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            let prev = tx
+                .query_opt(
+                    "SELECT failures, total_runs, window_started_ms, quarantined
+                     FROM flaky_tests WHERE project_id = $1 AND test_id = $2 FOR UPDATE",
+                    &[&proj, &tid],
                 )
                 .await
                 .map_err(pg_err)?;
-            client
-                .execute(&stmt, &[&proj, &tid, &last_seen_ms, &quarantined])
+            let (failures, total_runs, window_started_ms, prev_q) = match prev {
+                Some(row) => {
+                    let prev_f: i64 = row.get(0);
+                    let prev_t: i64 = row.get(1);
+                    let prev_win: i64 = row.get(2);
+                    let pq: bool = row.get(3);
+                    if prev_win > 0 && last_seen_ms.saturating_sub(prev_win) <= FLAKY_WINDOW_MS {
+                        (prev_f.saturating_add(1), prev_t.saturating_add(1), prev_win, pq)
+                    } else {
+                        (1, 1, last_seen_ms, false)
+                    }
+                }
+                None => (1, 1, last_seen_ms, false),
+            };
+            let win_row = tx
+                .query_one(
+                    "SELECT COUNT(*)::BIGINT FROM runs WHERE project_id = $1 AND updated_at_ms >= $2",
+                    &[&proj, &window_started_ms],
+                )
                 .await
                 .map_err(pg_err)?;
+            let window_runs: i64 = win_row.get(0);
+            let eff_total = total_runs.max(window_runs).max(failures);
+            let f_u32 = u32::try_from(failures).unwrap_or(u32::MAX);
+            let t_u32 = u32::try_from(eff_total).unwrap_or(u32::MAX);
+            let (rule_q, _) = yunta_domain::metrics::qualifies_for_quarantine(f_u32, t_u32);
+            let is_quarantined = quarantined || prev_q || rule_q;
+
+            let stmt = tx
+                .prepare_cached(
+                    "INSERT INTO flaky_tests (project_id, test_id, last_seen_ms, quarantined, failures, total_runs, window_started_ms)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)
+                     ON CONFLICT (project_id, test_id) DO UPDATE SET
+                       last_seen_ms = EXCLUDED.last_seen_ms,
+                       quarantined = EXCLUDED.quarantined,
+                       failures = EXCLUDED.failures,
+                       total_runs = EXCLUDED.total_runs,
+                       window_started_ms = EXCLUDED.window_started_ms",
+                )
+                .await
+                .map_err(pg_err)?;
+            tx.execute(
+                &stmt,
+                &[
+                    &proj,
+                    &tid,
+                    &last_seen_ms,
+                    &is_quarantined,
+                    &failures,
+                    &eff_total,
+                    &window_started_ms,
+                ],
+            )
+            .await
+            .map_err(pg_err)?;
+            tx.commit().await.map_err(pg_err)?;
             Ok(())
         })
     }
 
-    /// Lists flaky test rows from `flaky_tests`.
+    /// Lists flaky test rows from `flaky_tests` with real persisted failure counts and rates.
     pub fn list_flaky_tests(&self) -> Result<Vec<FlakyTestRecord>, StoreError> {
         let pool = self.pool();
         self.block_on(async move {
             let client = get_client(&pool).await?;
             let stmt = client
                 .prepare_cached(
-                    "SELECT project_id, test_id, last_seen_ms, quarantined
+                    "SELECT project_id, test_id, last_seen_ms, quarantined, failures, total_runs
                      FROM flaky_tests ORDER BY project_id ASC, test_id ASC",
                 )
                 .await
@@ -1356,14 +1411,20 @@ impl PostgresStore {
             let rows = client.query(&stmt, &[]).await.map_err(pg_err)?;
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
-                let quarantined: bool = row.get(3);
+                let q: bool = row.get(3);
+                let failures_i: i64 = row.get(4);
+                let total_i: i64 = row.get(5);
+                let failures = u32::try_from(failures_i.max(0)).unwrap_or(u32::MAX);
+                let total_runs = u32::try_from(total_i.max(failures_i).max(1)).unwrap_or(u32::MAX);
+                let (rule_q, failure_rate_bps) =
+                    yunta_domain::metrics::qualifies_for_quarantine(failures, total_runs);
                 out.push(FlakyTestRecord {
                     project_id: row.get(0),
                     test_id: row.get(1),
-                    failures: if quarantined { 3 } else { 1 },
-                    total_runs: 10,
-                    failure_rate_bps: if quarantined { 3_000 } else { 1_000 },
-                    quarantined,
+                    failures,
+                    total_runs,
+                    failure_rate_bps,
+                    quarantined: q || rule_q,
                     last_seen_ms: row.get(2),
                 });
             }
@@ -1371,8 +1432,14 @@ impl PostgresStore {
         })
     }
 
-    /// Computes a [`MetricsSummaryView`] directly via SQL aggregates over `runs` and `flaky_tests`.
+    /// Computes a [`MetricsSummaryView`] directly via SQL aggregates (including true
+    /// `PERCENTILE_CONT(0.5)` median duration) over `runs`, `flaky_tests`, and `audit`.
     pub fn compute_metrics_summary(&self) -> Result<MetricsSummaryView, StoreError> {
+        /// Reference baseline price in cents per 1M weighted tokens when per-run cost is unset.
+        const BASELINE_CENTS_PER_MILLION_TOKENS: u64 = 300;
+        /// One million tokens scaling divisor for cost estimation.
+        const ONE_MILLION_TOKENS: u64 = 1_000_000;
+
         let pool = self.pool();
         self.block_on(async move {
             let client = get_client(&pool).await?;
@@ -1384,7 +1451,15 @@ impl PostgresStore {
                         COALESCE(SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END), 0)::BIGINT,
                         COALESCE(SUM(CASE WHEN status = 'finished' THEN 1 ELSE 0 END), 0)::BIGINT,
                         COALESCE(SUM(CASE WHEN outcome = 'delivered' THEN 1 ELSE 0 END), 0)::BIGINT,
-                        COALESCE(CAST(AVG(CASE WHEN updated_at_ms >= created_at_ms THEN updated_at_ms - created_at_ms ELSE 0 END) AS BIGINT), 0)
+                        COALESCE(CAST(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY GREATEST(updated_at_ms - created_at_ms, 0)) FILTER (WHERE status = 'finished') AS BIGINT), 0),
+                        COALESCE(SUM(reroutes), 0)::BIGINT,
+                        COALESCE(SUM(open_findings), 0)::BIGINT,
+                        COALESCE(SUM(CASE WHEN confined THEN 1 ELSE 0 END), 0)::BIGINT,
+                        COALESCE(SUM(CASE WHEN untrusted_gated THEN 1 ELSE 0 END), 0)::BIGINT,
+                        COALESCE(SUM(engine_faults), 0)::BIGINT,
+                        COALESCE(SUM(weighted_tokens), 0)::BIGINT,
+                        COALESCE(SUM(cache_read_tokens), 0)::BIGINT,
+                        COALESCE(SUM(estimated_cost_cents), 0)::BIGINT
                      FROM runs",
                     &[],
                 )
@@ -1395,7 +1470,15 @@ impl PostgresStore {
             let waiting_runs: i64 = row.get(2);
             let finished_runs: i64 = row.get(3);
             let delivered_runs: i64 = row.get(4);
-            let avg_dur_ms: i64 = row.get(5);
+            let median_dur_ms: i64 = row.get(5);
+            let total_reroutes: i64 = row.get(6);
+            let open_findings: i64 = row.get(7);
+            let confined_runs: i64 = row.get(8);
+            let untrusted_gated_runs: i64 = row.get(9);
+            let engine_faults: i64 = row.get(10);
+            let total_weighted_tokens: i64 = row.get(11);
+            let total_cache_read_tokens: i64 = row.get(12);
+            let recorded_cost_cents: i64 = row.get(13);
 
             let q_row = client
                 .query_one(
@@ -1406,9 +1489,29 @@ impl PostgresStore {
                 .map_err(pg_err)?;
             let quarantined_flaky: i64 = q_row.get(0);
 
+            let audit_row = client
+                .query_one(
+                    "SELECT COUNT(*)::BIGINT FROM audit WHERE NOT allowed",
+                    &[],
+                )
+                .await
+                .map_err(pg_err)?;
+            let policy_refusals: i64 = audit_row.get(0);
+
             let total_u = u64::try_from(total_runs).unwrap_or(0);
             let finished_u = u64::try_from(finished_runs).unwrap_or(0);
             let delivered_u = u64::try_from(delivered_runs).unwrap_or(0);
+            let weighted_u = u64::try_from(total_weighted_tokens).unwrap_or(0);
+            let cache_u = u64::try_from(total_cache_read_tokens).unwrap_or(0);
+            let avg_tokens = weighted_u.checked_div(total_u).unwrap_or(0);
+            let recorded_cost_u = u64::try_from(recorded_cost_cents).unwrap_or(0);
+            let estimated_cost_cents = if recorded_cost_u > 0 {
+                recorded_cost_u
+            } else {
+                weighted_u
+                    .saturating_mul(BASELINE_CENTS_PER_MILLION_TOKENS)
+                    / ONE_MILLION_TOKENS
+            };
             let clean_bps = delivered_u
                 .saturating_mul(BASIS_POINTS_WHOLE)
                 .checked_div(finished_u)
@@ -1422,25 +1525,25 @@ impl PostgresStore {
                     waiting_runs: u64::try_from(waiting_runs).unwrap_or(0),
                     finished_runs: finished_u,
                     delivered_runs: delivered_u,
-                    median_duration_ms: u64::try_from(avg_dur_ms).unwrap_or(0),
+                    median_duration_ms: u64::try_from(median_dur_ms).unwrap_or(0),
                 }),
                 quality_rework: Some(QualityReworkMetrics {
-                    total_reroutes: 0,
-                    open_findings: 0,
+                    total_reroutes: u64::try_from(total_reroutes).unwrap_or(0),
+                    open_findings: u64::try_from(open_findings).unwrap_or(0),
                     quarantined_flaky_tests: u64::try_from(quarantined_flaky).unwrap_or(0),
                     clean_delivery_rate_bps: clean_bps,
                 }),
                 harness_health: Some(HarnessHealthMetrics {
-                    confined_runs: total_u,
-                    untrusted_gated_runs: 0,
-                    policy_refusals: 0,
-                    engine_faults: 0,
+                    confined_runs: u64::try_from(confined_runs).unwrap_or(0),
+                    untrusted_gated_runs: u64::try_from(untrusted_gated_runs).unwrap_or(0),
+                    policy_refusals: u64::try_from(policy_refusals).unwrap_or(0),
+                    engine_faults: u64::try_from(engine_faults).unwrap_or(0),
                 }),
                 economics: Some(EconomicsMetrics {
-                    total_weighted_tokens: 0,
-                    total_cache_read_tokens: 0,
-                    avg_weighted_tokens_per_run: 0,
-                    estimated_cost_cents: 0,
+                    total_weighted_tokens: weighted_u,
+                    total_cache_read_tokens: cache_u,
+                    avg_weighted_tokens_per_run: avg_tokens,
+                    estimated_cost_cents,
                 }),
             })
         })
@@ -2032,13 +2135,17 @@ impl PostgresStore {
             let tx = client.transaction().await.map_err(pg_err)?;
             let stmt = tx
                 .prepare_cached(
-                    "INSERT INTO audit (at_ms, actor_json, action, detail_json)
-                     VALUES ($1, $2, $3, $4)",
+                    "INSERT INTO audit (at_ms, actor_json, action, detail_json, allowed)
+                     VALUES ($1, $2, $3, $4, $5)",
                 )
                 .await
                 .map_err(pg_err)?;
             for (at_ms, actor_id, method, detail_json) in owned {
-                tx.execute(&stmt, &[&at_ms, &actor_id, &method, &detail_json])
+                let allowed = serde_json::from_str::<serde_json::Value>(&detail_json)
+                    .ok()
+                    .and_then(|v| v.get("allowed").and_then(serde_json::Value::as_bool))
+                    .unwrap_or(true);
+                tx.execute(&stmt, &[&at_ms, &actor_id, &method, &detail_json, &allowed])
                     .await
                     .map_err(pg_err)?;
             }

@@ -55,11 +55,13 @@ async fn main() -> ExitCode {
         Some(Command::SandboxHelper {
             proxy_socket,
             proxy_token,
+            env_endpoints,
             command,
         }) => {
             return run_sandbox_helper_cmd(
                 proxy_socket.clone(),
                 proxy_token.clone(),
+                env_endpoints.clone(),
                 command.clone(),
             )
             .await;
@@ -1319,6 +1321,15 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
             }
         }
     };
+    let env_backend_pref = std::env::var("YUNTA_ENV_BACKEND").ok();
+    if env_backend_pref.as_deref() != Some("inmemory") {
+        if let Some(endpoint) = yunta_sandbox::compose::ComposeBackend::detect_bollard_endpoint() {
+            // best-effort: activate Docker/Podman socket backend when detected on host.
+            let _ = engine.set_compose_backend(yunta_sandbox::compose::ComposeBackend::Bollard {
+                endpoint: Some(endpoint),
+            });
+        }
+    }
     let actor_id = std::env::var("USER").unwrap_or_else(|_| "person".to_string());
     let dispatcher = match yunta_server::dispatch::Dispatcher::with_policy_manager(
         engine,
@@ -1774,13 +1785,41 @@ async fn run_session_bridge_cmd(path: PathBuf) -> ExitCode {
 }
 
 #[cfg(unix)]
-async fn run_sandbox_helper_cmd(sock: PathBuf, tok: String, command: Vec<String>) -> ExitCode {
+async fn run_sandbox_helper_cmd(
+    sock: Option<PathBuf>,
+    tok: Option<String>,
+    env_endpoints: Vec<String>,
+    command: Vec<String>,
+) -> ExitCode {
     let Some((program, child_args)) = command.split_first() else {
         eprintln!("yunta sandbox-helper: missing child program after `--`");
         return ExitCode::from(2);
     };
-    match yunta_sandbox::helper::run_sandbox_helper(sock, tok, program.clone(), child_args.to_vec())
-        .await
+    let proxy = match (sock, tok) {
+        (Some(s), Some(t)) => Some((s, t)),
+        (None, None) => None,
+        _ => {
+            eprintln!("yunta sandbox-helper: `--proxy-socket` and `--proxy-token` must be paired");
+            return ExitCode::from(2);
+        }
+    };
+    let mut parsed_envs = Vec::with_capacity(env_endpoints.len());
+    for raw in &env_endpoints {
+        match yunta_sandbox::helper::HelperEnvEndpoint::parse(raw) {
+            Ok(ep) => parsed_envs.push(ep),
+            Err(err) => {
+                eprintln!("yunta sandbox-helper: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    match yunta_sandbox::helper::run_sandbox_helper(
+        proxy,
+        parsed_envs,
+        program.clone(),
+        child_args.to_vec(),
+    )
+    .await
     {
         Ok(code) => code,
         Err(err) => {

@@ -303,7 +303,8 @@ pub fn record_human_reapproval(
     Ok(item)
 }
 
-/// Runs one serial reconciliation tick over queued items for `project_id`.
+/// Runs one serial reconciliation tick over queued items for `project_id` using a caller-supplied
+/// `rejudgment_passed` verdict (useful for deterministic unit tests and manual ticks).
 ///
 /// Under `PrApiStrict` (default):
 /// 1. Enforces mandatory human re-approval if `merge_repair` modified code.
@@ -322,6 +323,34 @@ pub fn reconcile_next_item<B: BlobStore>(
     rejudgment_passed: bool,
     now: Timestamp,
 ) -> Result<Option<MergeQueueItem>, ProtocolError> {
+    let Some(mut item) = next_queued_item_checked(store, project_id, now)? else {
+        return Ok(None);
+    };
+
+    // 1. Sync PR branch via forge API (NEVER direct git push to protected target_branch).
+    let synced_sha = sync_queued_item(store, forge, &mut item, now)?;
+
+    // 2-5. Persist receipt, publish `yunta/verified`, and merge or transition to `Repairing`.
+    let updated = finalize_rejudged_item(
+        store,
+        blobs,
+        forge,
+        config,
+        item,
+        &synced_sha,
+        rejudgment_passed,
+        now,
+    )?;
+    Ok(Some(updated))
+}
+
+/// Finds the next `Queued` merge queue item and enforces mandatory human re-approval
+/// when a prior `merge_repair` modified code files.
+pub(crate) fn next_queued_item_checked(
+    store: &ControlStore,
+    project_id: Option<&str>,
+    now: Timestamp,
+) -> Result<Option<MergeQueueItem>, ProtocolError> {
     let items = store
         .list_merge_queue_items(project_id)
         .map_err(store_err)?;
@@ -332,7 +361,6 @@ pub fn reconcile_next_item<B: BlobStore>(
         return Ok(None);
     };
 
-    // Enforce mandatory fresh human approval if repair modified code.
     if let Err(msg) = check_merge_repair_reapproval(
         item.requires_human_reapproval,
         item.human_approved_sha.as_deref(),
@@ -347,8 +375,17 @@ pub fn reconcile_next_item<B: BlobStore>(
             msg,
         ));
     }
+    Ok(Some(item))
+}
 
-    // 1. Sync PR branch via forge API (NEVER direct git push to protected target_branch).
+/// Syncs `item`'s PR branch against `target_branch` strictly through the forge API
+/// (never executing a direct `git push` to a protected target branch).
+pub(crate) fn sync_queued_item(
+    store: &ControlStore,
+    forge: &dyn ForgePort,
+    item: &mut MergeQueueItem,
+    now: Timestamp,
+) -> Result<String, ProtocolError> {
     let synced_sha = forge
         .sync_pr_branch(item.pr_number, &item.target_branch)
         .map_err(|e| ProtocolError::new(ErrorCode::Conflict, Some("forge_sync"), e.to_string()))?;
@@ -366,11 +403,27 @@ pub fn reconcile_next_item<B: BlobStore>(
             None,
         )
         .map_err(store_err)?;
+    Ok(synced_sha)
+}
 
-    // 2. Store signed/content-addressed RejudgmentReceipt in BlobStore + MergeQueue GC root.
+/// Persists a content-addressed [`RejudgmentReceipt`], publishes `yunta/verified`,
+/// and either merges via `pr_api_strict` (publishing `PublicEvent::MergeQueueMerged`),
+/// transitions to `ReadyToMerge`, or transitions to `Repairing` on failure.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_rejudged_item<B: BlobStore>(
+    store: &ControlStore,
+    blobs: &B,
+    forge: &dyn ForgePort,
+    config: &MergeQueueConfig,
+    mut item: MergeQueueItem,
+    synced_sha: &str,
+    rejudgment_passed: bool,
+    now: Timestamp,
+) -> Result<MergeQueueItem, ProtocolError> {
+    // Store signed/content-addressed RejudgmentReceipt in BlobStore + MergeQueue GC root.
     let receipt = RejudgmentReceipt {
         parent_receipt: item.parent_receipt.clone(),
-        head_sha: synced_sha.clone(),
+        head_sha: synced_sha.to_string(),
         passed: rejudgment_passed,
         created_at: now,
     };
@@ -393,17 +446,17 @@ pub fn reconcile_next_item<B: BlobStore>(
             } else {
                 "delivery re-judgment failed"
             },
-            Some(&synced_sha),
+            Some(synced_sha),
             Some(&receipt_digest),
         )
         .map_err(store_err)?;
 
-    // 3. Publish `yunta/verified` status check bound to this RejudgmentReceipt on `pr_head_sha`.
+    // Publish `yunta/verified` status check bound to this RejudgmentReceipt on `pr_head_sha`.
     // best-effort: publish check status to forge.
     let _ = forge.publish_commit_check(
         item.pr_number,
         &CommitCheckSpec {
-            sha: synced_sha.clone(),
+            sha: synced_sha.to_string(),
             context: "yunta/verified".to_string(),
             state: if rejudgment_passed {
                 "success".to_string()
@@ -420,13 +473,13 @@ pub fn reconcile_next_item<B: BlobStore>(
         item.state = MergeQueueItemState::Repairing;
         item.updated_at_ms = now.as_millis();
         store.upsert_merge_queue_item(&item).map_err(store_err)?;
-        return Ok(Some(item));
+        return Ok(item);
     }
 
     match config.mode {
         MergeQueueMode::PrApiStrict => {
             let merge_sha = forge
-                .merge_pull_request_strict(item.pr_number, &synced_sha)
+                .merge_pull_request_strict(item.pr_number, synced_sha)
                 .map_err(|e| {
                     ProtocolError::new(ErrorCode::Conflict, Some("forge_merge"), e.to_string())
                 })?;
@@ -450,7 +503,7 @@ pub fn reconcile_next_item<B: BlobStore>(
                     pr_number: item.pr_number,
                     run_id: item.run_id.clone(),
                     branch_name: item.branch_name.clone(),
-                    head_sha: synced_sha,
+                    head_sha: synced_sha.to_string(),
                     merge_sha: Some(merge_sha.clone()),
                     merged_at_ms: Some(now.as_millis()),
                 })
@@ -474,7 +527,7 @@ pub fn reconcile_next_item<B: BlobStore>(
         }
     }
 
-    Ok(Some(item))
+    Ok(item)
 }
 
 /// Verifies a merge queue item and its persisted [`RejudgmentReceipt`] (`yunta verify --queue-item <id>`).

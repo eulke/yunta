@@ -1327,17 +1327,22 @@ async fn apply_event_projections_in_tx(
 
     match &ev.body {
         EventBody::RunCreated {
-            project, workflow, ..
+            project,
+            workflow,
+            config,
+            ..
         } => {
+            let confined = !config.sandbox_external;
             tx.execute(
                 "INSERT INTO runs
-                 (run_id, project_id, workflow, status, outcome, last_seq, created_at_ms, updated_at_ms)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                 (run_id, project_id, workflow, status, outcome, last_seq, created_at_ms, updated_at_ms, confined)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
                  ON CONFLICT (run_id) DO UPDATE SET
                    status = EXCLUDED.status,
                    outcome = EXCLUDED.outcome,
                    last_seq = EXCLUDED.last_seq,
-                   updated_at_ms = EXCLUDED.updated_at_ms",
+                   updated_at_ms = EXCLUDED.updated_at_ms,
+                   confined = EXCLUDED.confined",
                 &[
                     &run_s,
                     &project.as_str(),
@@ -1347,6 +1352,7 @@ async fn apply_event_projections_in_tx(
                     &seq_i,
                     &at_ms,
                     &at_ms,
+                    &confined,
                 ],
             )
             .await
@@ -1373,6 +1379,14 @@ async fn apply_event_projections_in_tx(
             )
             .await
             .map_err(pg_err)?;
+            if node.as_str() == yunta_domain::ingestion::UNTRUSTED_ENTRY_NODE_PATH {
+                tx.execute(
+                    "UPDATE runs SET untrusted_gated = TRUE WHERE run_id = $1",
+                    &[&run_s],
+                )
+                .await
+                .map_err(pg_err)?;
+            }
             update_run_row_in_tx(tx, run_s, status_s, outcome_s, seq_i, at_ms).await?;
         }
         EventBody::DecisionResolved { decision, .. } => {
@@ -1448,6 +1462,47 @@ async fn apply_event_projections_in_tx(
                 .await
                 .map_err(pg_err)?;
             update_run_row_in_tx(tx, run_s, status_s, outcome_s, seq_i, at_ms).await?;
+        }
+        EventBody::NodeRouted { .. } => {
+            tx.execute(
+                "UPDATE runs SET reroutes = reroutes + 1, status = $2, outcome = $3, last_seq = $4, updated_at_ms = $5
+                 WHERE run_id = $1",
+                &[&run_s, &status_s, &outcome_s, &seq_i, &at_ms],
+            )
+            .await
+            .map_err(pg_err)?;
+        }
+        EventBody::FindingPosted { .. }
+        | EventBody::FindingWithdrawn { .. }
+        | EventBody::FindingSettled { .. } => {
+            let open_f = i64::try_from(next_state.open_findings.len()).unwrap_or(i64::MAX);
+            tx.execute(
+                "UPDATE runs SET open_findings = $2, status = $3, outcome = $4, last_seq = $5, updated_at_ms = $6
+                 WHERE run_id = $1",
+                &[&run_s, &open_f, &status_s, &outcome_s, &seq_i, &at_ms],
+            )
+            .await
+            .map_err(pg_err)?;
+        }
+        EventBody::EngineFault { .. } => {
+            tx.execute(
+                "UPDATE runs SET engine_faults = engine_faults + 1, status = $2, outcome = $3, last_seq = $4, updated_at_ms = $5
+                 WHERE run_id = $1",
+                &[&run_s, &status_s, &outcome_s, &seq_i, &at_ms],
+            )
+            .await
+            .map_err(pg_err)?;
+        }
+        EventBody::TurnFinished { usage, .. } => {
+            let wt = i64::try_from(usage.weighted_tokens).unwrap_or(i64::MAX);
+            let cr = i64::try_from(usage.cache_read).unwrap_or(i64::MAX);
+            tx.execute(
+                "UPDATE runs SET weighted_tokens = weighted_tokens + $2, cache_read_tokens = cache_read_tokens + $3,
+                 status = $4, outcome = $5, last_seq = $6, updated_at_ms = $7 WHERE run_id = $1",
+                &[&run_s, &wt, &cr, &status_s, &outcome_s, &seq_i, &at_ms],
+            )
+            .await
+            .map_err(pg_err)?;
         }
         _ => {
             update_run_row_in_tx(tx, run_s, status_s, outcome_s, seq_i, at_ms).await?;

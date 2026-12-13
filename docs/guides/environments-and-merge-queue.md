@@ -7,9 +7,9 @@ Yunta provisions egress-blocked ephemeral test environments, distinguishes preex
 Repositories declare strict allowlisted stacks under `workspace.environments.<name>` rather than arbitrary Compose files:
 
 - **Digest-pinned, approved registries**: every service image must carry a 64-character `@sha256:` digest pin and match `policy.environments_registries_allow` before any pull or container creation occurs.
-- **Egress blocked by default**: generated Compose manifests attach every service to an `internal: true` bridge network with `no-new-privileges:true`, resource limits, and zero host bind-mounts.
-- **Concurrency cap and forwarders**: `limits.parallel_environments` (default `2`) bounds concurrent stacks per host, and per-service `EnvEndpoint` forwarders expose `YUNTA_ENV_<SERVICE>_HOST`, `YUNTA_ENV_<SERVICE>_PORT`, and Unix sockets (`_SOCK` on macOS).
-- **Lifecycle audit and zero-leak teardown**: provisioning appends `environment_provisioned`, and release appends `environment_released` after removing containers, volumes, and temporary stack manifests within the 10-second teardown budget.
+- **Container engine orchestration and egress isolation**: local and team daemons drive the Docker/Podman API directly (`bollard`), attaching every service to an `internal: true` bridge network with `no-new-privileges:true`, CPU/memory resource limits, and zero host bind-mounts.
+- **Concurrency cap, forwarders, and confined seeding**: `limits.parallel_environments` (default `2`) bounds concurrent stacks per host, per-service `EnvEndpoint` forwarders (`yunta sandbox-helper --env-endpoint` inside `--unshare-net` on Linux, `0600` Unix sockets on macOS) expose `YUNTA_ENV_<SERVICE>_HOST`, `YUNTA_ENV_<SERVICE>_PORT`, and `YUNTA_ENV_<SERVICE>_SOCK`, and declared `seed_command` steps run inside OS confinement over the worktree without bind-mounting host paths into containers.
+- **Virgin delivery isolation and zero-leak teardown**: provisioning appends `environment_provisioned`, `DeliveryJudge` always provisions a fresh virgin stack isolated from agent sessions, and release appends `environment_released` after removing containers, networks, and temporary forwarder sockets within the 10-second teardown budget.
 
 ## JUnit XML flakiness diagnosis
 
@@ -23,9 +23,9 @@ When a guard emits JUnit XML to `$YUNTA_REPORT`, Yunta classifies failures witho
 
 By default (`policy.merge_queue_direct_push_allowed: false`), Yunta never executes a direct `git push` to protected branches (`main`, `master`, `develop`, `release/*`). Queue state lives in `merge_queue_items`, `merge_queue_events`, and `tracked_prs` without mutating finished parent run event logs.
 
-- **`pr_api_strict` (default)**: syncs the PR branch against the target branch via the forge API, persists a `RejudgmentReceipt` in `BlobStore` with a `MergeQueue` GC root, publishes `yunta/verified` bound to that receipt on `pr_head_sha`, and merges strictly via the forge PR API with expected head SHA.
+- **`pr_api_strict` (default)**: the active leader reconciles queued items serially — syncing the PR branch against the target branch via the forge API, checking out the synced ref in an isolated temporary worktree to execute `DeliveryJudge` over the union of current target-branch guards and parent run criteria (with virgin isolated environments when declared), persisting a `RejudgmentReceipt` in `BlobStore` with a `MergeQueue` GC root, publishing `yunta/verified` bound to that receipt on `pr_head_sha`, and merging strictly via the forge PR API with expected head SHA. Successful merges update clean PR streaks, record post-delivery learning signals, wake webhook deliveries, and broadcast live `merge_queue` updates.
 - **`external` and `manual_pr_merge`**: delegate serialization to native forge merge queues or human merges while keeping `yunta/verified` up to date.
-- **Guarded `yunta/merge-repair`**: repairs conflicts or integration guard failures against `guard_baseline_sha` on the existing PR branch. Whenever a repair modifies any code file, fresh human approval on the repaired SHA is mandatory before the PR can merge; exhausting `max_repairs` evicts the item and posts diagnostics.
+- **Guarded `yunta/merge-repair`**: on sync conflict or red rejudgment, the reconciler spawns a child `yunta/merge-repair` run bound directly to the existing PR branch against `guard_baseline_sha`. Whenever a repair modifies any code file, fresh human approval on the repaired SHA is mandatory before the PR can merge; exhausting `max_repairs` evicts the item and posts diagnostics.
 - **Adoption Level 2 (`full_evidence`)**: prohibits `unproven` on tasks touching files outside documentation (`**/*.md`, `docs/**`) while permitting inherited criteria on `merge_repair`.
 
 CLI commands:

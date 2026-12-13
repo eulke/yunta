@@ -328,12 +328,7 @@ async fn on_demand_local_web_starts_on_token_create_and_closes_when_idle() {
     assert!(disp.local_web_addr().is_none());
 
     // Remote callers MUST NOT be able to mint a local `web` token.
-    let remote_auth = AuthContext {
-        actor_id: "remote-admin".into(),
-        role: Role::Admin,
-        project: None,
-        remote: true,
-    };
+    let remote_auth = AuthContext::remote_principal("remote-admin".into(), Role::Admin, None);
     let denied = disp
         .handle_with_auth(
             RpcRequest::new(
@@ -683,12 +678,8 @@ async fn local_web_enforces_purpose_separation_csrf_headers_ws_masking_and_remot
 
     // 9. Remote `workflow.save` for `OtherProject` validates project existence & auth.project scope.
     let wf_yaml = "version: 1\ndescription: scoped\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  a:\n    kind: gate\n    options:\n      - id: ok\n        label: ok\n";
-    let remote_admin = AuthContext {
-        actor_id: "remote-admin".into(),
-        role: Role::Admin,
-        project: Some("alpha".into()),
-        remote: true,
-    };
+    let remote_admin =
+        AuthContext::remote_principal("remote-admin".into(), Role::Admin, Some("alpha".into()));
     let missing_proj = disp
         .handle_with_auth(
             RpcRequest::new(

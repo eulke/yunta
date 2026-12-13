@@ -22,8 +22,8 @@ use yunta_store::traits::BlobStore;
 use crate::knowledge::KnowledgeRegistry;
 use crate::tools::validate::{
     apply_submission_patch, is_broad_or_leading_wildcard, is_hard_protected_path,
-    is_safe_tree_relative_path, path_matches_pattern_list, validate_recommendation,
-    validate_spec_against_plan, validate_tasks_static,
+    is_safe_tree_relative_path, path_matches_pattern_list, validate_adoption_level_0_tasks,
+    validate_recommendation, validate_spec_against_plan, validate_tasks_static,
 };
 use crate::tools::{KnowledgeRunToolHandler, RunToolHandler};
 
@@ -70,6 +70,10 @@ pub type ListFindingsFn = Arc<dyn Fn(bool) -> Vec<Value> + Send + Sync>;
 /// Callback supplied by the engine to expand live write policy when `request_scope` is granted immediately.
 pub type ExpandScopeFn = Arc<dyn Fn(&[String]) -> Result<(), String> + Send + Sync>;
 
+/// Callback supplied by the engine to query a Control-Plane `kind: rag` source synchronously
+/// from inside `search_knowledge` (returns `Ok(Some(json))` when `source_id` is a RAG source).
+pub type RagSearchFn = Arc<dyn Fn(&str, &str) -> Result<Option<Value>, ToolRefusal> + Send + Sync>;
+
 /// Carried person note presented to the session and tracked for `answer_note`.
 #[derive(Debug, Clone)]
 pub struct CarriedNoteInfo {
@@ -99,6 +103,8 @@ pub struct SessionToolState {
     pub posted_findings: BTreeSet<FindingId>,
     /// Extra scope paths granted dynamically during this session.
     pub granted_extra_scope: Vec<String>,
+    /// Number of `search_knowledge` / `read_knowledge` calls executed during this session.
+    pub knowledge_calls: u32,
 }
 
 /// Canonical label prefix on `DecisionKind::JudgeChange` approve options carrying
@@ -122,8 +128,12 @@ pub struct SessionToolRuntime<B: BlobStore + Send + Sync + 'static> {
     pub carried_notes: Vec<CarriedNoteInfo>,
     pub spec_protected_files: Vec<String>,
     pub approved_judge_paths: BTreeSet<String>,
+    pub effective_level: Option<yunta_domain::ingestion::AdoptionLevel>,
+    pub has_tasks_exec_node: bool,
+    pub is_merge_repair: bool,
     pub blobs: Arc<B>,
     pub knowledge: Option<KnowledgeRunToolHandler>,
+    pub rag_search: Option<RagSearchFn>,
     pub append_event: AppendEventFn,
     pub next_decision_id: NextDecisionIdFn,
     pub next_finding_id: NextFindingIdFn,
@@ -321,6 +331,17 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     &self.rt.config,
                     self.rt.accepted_spec.as_ref(),
                 )?;
+                if let Some(level) = self.rt.effective_level {
+                    if self.rt.plan_self || self.rt.has_tasks_exec_node {
+                        validate_adoption_level_0_tasks(level, &doc, &self.rt.config)?;
+                    }
+                    yunta_domain::ingestion::validate_adoption_level_2_tasks(
+                        level,
+                        &doc,
+                        self.rt.is_merge_repair,
+                    )
+                    .map_err(|errs| refusal(RuleId::UnprovenDeclared, Some(&errs.join("; "))))?;
+                }
                 self.validate_tasks_at_base(&doc)?;
 
                 // If scope touches configured `judges` paths not yet approved by a person,
@@ -1392,6 +1413,34 @@ impl<B: BlobStore + Send + Sync + 'static> RunToolHandler for SessionRunToolHand
             RunTool::AnswerFinding => self.handle_answer_finding(&arguments),
             RunTool::AnswerNote => self.handle_answer_note(&arguments),
             RunTool::SearchKnowledge | RunTool::ReadKnowledge => {
+                let limit = self.rt.config.limits.knowledge_calls_per_session;
+                {
+                    let mut st = self.rt.state.lock().map_err(|_| {
+                        refusal(RuleId::Shape, Some("session tool state lock poisoned"))
+                    })?;
+                    if st.knowledge_calls >= limit {
+                        return Err(ToolRefusal {
+                            rule: RuleId::ToolNotOffered,
+                            why: format!(
+                                "session reached `limits.knowledge_calls_per_session` ({limit})"
+                            ),
+                            remedy: "proceed using the knowledge already retrieved in this session"
+                                .to_string(),
+                        });
+                    }
+                    st.knowledge_calls = st.knowledge_calls.saturating_add(1);
+                }
+                if tool == RunTool::SearchKnowledge {
+                    if let (Some(rag_fn), Some(sid)) = (
+                        self.rt.rag_search.as_ref(),
+                        arguments.get("source_id").and_then(Value::as_str),
+                    ) {
+                        let query = arguments.get("query").and_then(Value::as_str).unwrap_or("");
+                        if let Some(rag_val) = rag_fn(sid, query)? {
+                            return Ok(rag_val);
+                        }
+                    }
+                }
                 if let Some(kh) = &self.rt.knowledge {
                     kh.handle(tool, arguments)
                 } else {

@@ -135,7 +135,17 @@ pub async fn execute_run_tasks(
             if let Ok(out_name) = OutputName::parse("tasks") {
                 declared.insert(out_name, OutputType::Document(DocumentKind::Tasks));
             }
-            let scope_patterns = vec!["**".to_string()];
+            let scope_patterns = if state.effective_level == Some(0) {
+                if state.config.workspace.test_paths.is_empty() {
+                    return Err(ProtocolError::refused(
+                        "adoption_level_0_test_paths_required",
+                        "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths`",
+                    ));
+                }
+                state.config.workspace.test_paths.clone()
+            } else {
+                vec!["**".to_string()]
+            };
             let outcome = run_confined_session(
                 engine,
                 SessionInvocation {
@@ -175,6 +185,8 @@ pub async fn execute_run_tasks(
                     run_approved_judge_paths: collect_approved_judge_paths(events),
                     keep_open_for_integration: false,
                     parked_resume: find_parked_resume_candidate(events, &node, None),
+                    knowledge_rag: tasks_node.knowledge_rag.clone(),
+                    run_starter_actor_kind: super::session::run_starter_actor_kind(events),
                 },
             )
             .await?;
@@ -976,7 +988,17 @@ async fn run_single_plan_task(
     )
     .await;
     let skills = load_node_skills(engine, state, checked, &tasks_node.skills, Some(task));
-    let scope_patterns = task.scope.clone();
+    let scope_patterns = if state.effective_level == Some(0) {
+        if state.config.workspace.test_paths.is_empty() {
+            return Err(ProtocolError::refused(
+                "adoption_level_0_test_paths_required",
+                "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths`",
+            ));
+        }
+        state.config.workspace.test_paths.clone()
+    } else {
+        task.scope.clone()
+    };
 
     let outcome = run_confined_session(
         engine,
@@ -1019,6 +1041,8 @@ async fn run_single_plan_task(
             parked_resume: (!isolated_tree)
                 .then(|| find_parked_resume_candidate(&fresh_events, node, Some(&task.id)))
                 .flatten(),
+            knowledge_rag: tasks_node.knowledge_rag.clone(),
+            run_starter_actor_kind: super::session::run_starter_actor_kind(&fresh_events),
         },
     )
     .await?;
@@ -1096,6 +1120,10 @@ async fn verify_integrated_tasks_hold(
                 is_compile_fast_fail: g.as_str().contains("check")
                     || g.as_str().contains("compile"),
                 has_proof_files: false,
+                report_junit: def.report == yunta_domain::config::CommandReportFormat::JunitXml,
+                flake_sensitive: def.flake_sensitive,
+                repeatable: def.repeatable,
+                environment: def.environment.as_ref().map(|e| e.as_str().to_string()),
             });
         }
     }
@@ -1111,7 +1139,7 @@ async fn verify_integrated_tasks_hold(
             .join("r")
             .join(short_run_id(run_id))
             .join(format!("integrate-judge-{nonce}"));
-        let conf = build_command_confinement(&CommandConfinementInput {
+        let mut conf = build_command_confinement(&CommandConfinementInput {
             tree: run_tree,
             project_root: engine.project_root(),
             data_dir: engine.data_dir(),
@@ -1126,6 +1154,8 @@ async fn verify_integrated_tasks_hold(
             helper_binary: super::confinement::resolve_helper_binary(),
         })
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
+        let (run_env_eps, run_env_vars) = engine.active_run_env_bindings(run_id);
+        super::confinement::apply_env_endpoints(&mut conf, &run_env_eps, &run_env_vars);
 
         let redactor = engine.active_redactor();
         let report = judge_phase(

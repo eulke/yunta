@@ -11,6 +11,7 @@ pub mod prompt;
 pub mod session;
 pub mod tasks;
 
+use std::collections::BTreeMap;
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -241,10 +242,43 @@ pub struct EngineRuntimeHandle {
     pub clock: Clock,
     pub id_counter: Arc<Mutex<u128>>,
     pub run_event_sink: Arc<Mutex<Option<RunEventSink>>>,
+    pub run_environments: Arc<
+        Mutex<
+            BTreeMap<
+                (RunId, yunta_domain::id::EnvName),
+                yunta_sandbox::compose::ProvisionedEnvironment,
+            >,
+        >,
+    >,
+    pub rag: Arc<crate::rag::RagBroker>,
     pub external_sandbox: bool,
 }
 
 impl EngineRuntimeHandle {
+    /// Returns all active sandbox forwarder endpoints and `YUNTA_ENV_*` environment variables
+    /// currently provisioned for `run_id`.
+    pub fn active_run_env_bindings(
+        &self,
+        run_id: &RunId,
+    ) -> (
+        Vec<yunta_sandbox::confinement::EnvEndpoint>,
+        BTreeMap<String, String>,
+    ) {
+        let Ok(guard) = self.run_environments.lock() else {
+            return (Vec::new(), BTreeMap::new());
+        };
+        let mut endpoints = Vec::new();
+        let mut env_vars = BTreeMap::new();
+        for ((rid, _), prov) in guard.iter() {
+            if rid == run_id {
+                endpoints.extend(prov.sandbox_endpoints.iter().cloned());
+                env_vars.extend(yunta_domain::environment::env_vars_for_endpoints(
+                    &prov.endpoints,
+                ));
+            }
+        }
+        (endpoints, env_vars)
+    }
     /// Builds a [`yunta_sandbox::env::SecretRedactor`] carrying active organization redaction patterns.
     #[must_use]
     pub fn active_redactor(&self) -> yunta_sandbox::env::SecretRedactor {

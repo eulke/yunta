@@ -494,6 +494,32 @@
         "reason"
       ],
       "type": "object"
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "pr_post_merge_reverted",
+          "type": "string"
+        },
+        "merge_sha": {
+          "type": "string"
+        },
+        "pr_number": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "project_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "project_id",
+        "pr_number",
+        "merge_sha"
+      ],
+      "type": "object"
     }
   ],
   "title": "PublicEvent"

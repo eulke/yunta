@@ -900,7 +900,7 @@ fn check_known_names(
                 }
             }
             if let Some(env_name) = &a.environment {
-                if !config.workspace.environments.contains(env_name) {
+                if !config.workspace.environments.contains_key(env_name) {
                     diags.push(CheckDiagnostic {
                         rule: CheckRule::KnownNames,
                         span: node.common.span,

@@ -27,6 +27,9 @@ pub const DEFAULT_RAG_MIN_SCORE_MILLI: u32 = 450;
 /// Default `top_k` chunks per RAG query.
 pub const DEFAULT_RAG_TOP_K: usize = 6;
 
+/// Default RAG HTTP/MCP request timeout in seconds (`10` seconds).
+pub const DEFAULT_RAG_TIMEOUT_SECS: u64 = 10;
+
 /// Vendor-neutral transport used by Control-Plane RAG sources.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -83,6 +86,37 @@ pub struct RagSourceConfig {
     pub allowed_hosts: Vec<String>,
     #[serde(default)]
     pub allowed_internal_cidrs: Vec<String>,
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub forward_attributes: Vec<String>,
+}
+
+impl Default for RagSourceConfig {
+    fn default() -> Self {
+        Self {
+            source_id: String::new(),
+            endpoint: String::new(),
+            transport: RagTransport::Http,
+            tool_name: None,
+            top_k: DEFAULT_RAG_TOP_K,
+            max_chunk_bytes: DEFAULT_RAG_MAX_CHUNK_BYTES,
+            max_response_bytes: DEFAULT_RAG_MAX_RESPONSE_BYTES,
+            min_score_milli: DEFAULT_RAG_MIN_SCORE_MILLI,
+            trust_level: RagTrustLevel::ExternalUntrusted,
+            auth_mode: RagAuthMode::ActorOidc,
+            allowed_projects: Vec::new(),
+            allowed_groups: Vec::new(),
+            allowed_hosts: Vec::new(),
+            allowed_internal_cidrs: Vec::new(),
+            timeout_secs: DEFAULT_RAG_TIMEOUT_SECS,
+            forward_attributes: Vec::new(),
+        }
+    }
+}
+
+const fn default_timeout_secs() -> u64 {
+    DEFAULT_RAG_TIMEOUT_SECS
 }
 
 const fn default_top_k() -> usize {
@@ -246,6 +280,45 @@ pub fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
             v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
         }
     }
+}
+
+/// Validates a DNS-resolved `IpAddr` against anti-SSRF rules before opening a socket.
+///
+/// Unconditionally blocks cloud instance metadata addresses (`169.254.0.0/16`,
+/// `::ffff:169.254.0.0/112`, `fd00:ec2::254`), and blocks all IANA/RFC 6890 non-global
+/// addresses unless explicitly matched by `allowed_internal_cidrs`.
+pub fn validate_resolved_rag_ip(
+    ip: IpAddr,
+    allowed_internal_cidrs: &[String],
+) -> Result<(), &'static str> {
+    if is_cloud_metadata_ip(ip) {
+        return Err("resolved cloud metadata IP is unconditionally blocked");
+    }
+    if !is_non_global_ip(ip) {
+        return Ok(());
+    }
+    let permitted = allowed_internal_cidrs.iter().any(|entry| {
+        let trimmed = entry.trim();
+        let Ok(net) = trimmed
+            .parse::<IpNet>()
+            .or_else(|_| trimmed.parse::<IpAddr>().map(IpNet::from))
+        else {
+            return false;
+        };
+        if net.contains(&ip) {
+            return true;
+        }
+        if let IpAddr::V6(v6) = ip {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return net.contains(&IpAddr::V4(v4));
+            }
+        }
+        false
+    });
+    if !permitted {
+        return Err("resolved non-global IP is not in `server.knowledge.allowed_internal_cidrs`");
+    }
+    Ok(())
 }
 
 /// Validates a RAG endpoint URL using `url::Url` and `ipnet::IpNet` against anti-SSRF

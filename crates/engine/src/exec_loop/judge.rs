@@ -353,7 +353,7 @@ pub async fn execute_run_command(
         Vec::new()
     };
     let helper = super::confinement::resolve_helper_binary();
-    let conf = build_command_confinement(&CommandConfinementInput {
+    let mut conf = build_command_confinement(&CommandConfinementInput {
         tree: &tree,
         project_root: engine.project_root(),
         data_dir: engine.data_dir(),
@@ -368,6 +368,8 @@ pub async fn execute_run_command(
         helper_binary: helper,
     })
     .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
+    let (run_env_eps, run_env_vars) = engine.active_run_env_bindings(run_id);
+    super::confinement::apply_env_endpoints(&mut conf, &run_env_eps, &run_env_vars);
 
     let outcome = run_confined_command(
         &conf,
@@ -392,11 +394,21 @@ pub async fn execute_run_command(
 
     if outcome.passed {
         if writable && tree.join(".git").exists() {
-            let scope_patterns = resolve_scope_patterns(
-                cmd_node.and_then(|c| c.scope.as_ref().map(|(_, s)| s)),
-                &state.config,
-                &run_changed_before,
-            );
+            let scope_patterns = if state.effective_level == Some(0) {
+                if state.config.workspace.test_paths.is_empty() {
+                    return Err(ProtocolError::refused(
+                        "adoption_level_0_test_paths_required",
+                        "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths`",
+                    ));
+                }
+                state.config.workspace.test_paths.clone()
+            } else {
+                resolve_scope_patterns(
+                    cmd_node.and_then(|c| c.scope.as_ref().map(|(_, s)| s)),
+                    &state.config,
+                    &run_changed_before,
+                )
+            };
             let mut protected_patterns = unconditional_protected_patterns(&state.config);
             protected_patterns.extend(state.config.judges.iter().cloned());
             let ignored_markers = yunta_sandbox::bwrap::active_markers_under(&tree);
@@ -733,13 +745,43 @@ pub async fn execute_delivery_judge(
     }
 
     if !runnable_specs.is_empty() {
+        /// Number of fresh `base_sha` passes unioned to diagnose a preexisting base flake.
+        const BASE_FLAKE_VERIFY_PASSES: usize = 3;
+        /// Total consecutive stability runs executed for `flake_sensitive` or quarantined criteria.
+        const STABILITY_TOTAL_PASSES: usize = 3;
+
+        // Collect all unique ephemeral environments declared by runnable checks and provision
+        // fresh virgin instances isolated from any agent session's disposable stack.
+        let required_envs: Vec<yunta_domain::id::EnvName> = runnable_specs
+            .iter()
+            .filter_map(|s| s.environment.as_deref())
+            .filter_map(|name| yunta_domain::id::EnvName::parse(name).ok())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut virgin_lease = if !required_envs.is_empty() {
+            Some(
+                crate::environments::provision_virgin_envs_for_delivery(
+                    engine,
+                    run_id,
+                    &state.config,
+                    &required_envs,
+                    &judge_tree_path,
+                    nonce,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
         let sess_dir = engine
             .data_dir()
             .join("r")
             .join(short_run_id(run_id))
             .join(format!("judge-{delivery_point}-{nonce}"));
         let helper = super::confinement::resolve_helper_binary();
-        let conf = build_command_confinement(&CommandConfinementInput {
+        let conf_res = build_command_confinement(&CommandConfinementInput {
             tree: &judge_tree_path,
             project_root: engine.project_root(),
             data_dir: engine.data_dir(),
@@ -753,10 +795,30 @@ pub async fn execute_delivery_judge(
             external_sandbox: engine.is_external_sandbox(),
             helper_binary: helper,
         })
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()));
+        let mut conf = match conf_res {
+            Ok(c) => c,
+            Err(err) => {
+                if let Some(ref lease) = virgin_lease {
+                    crate::environments::release_virgin_envs(engine, &lease.stack_ids).await;
+                }
+                if cleanup_tree {
+                    // best-effort: clean up temporary judgment tree after error.
+                    let _ = engine.workspace().remove_tree(&judge_tree_path);
+                }
+                return Err(err);
+            }
+        };
+        if let Some(ref lease) = virgin_lease {
+            super::confinement::apply_env_endpoints(
+                &mut conf,
+                &lease.sandbox_endpoints,
+                &lease.env_vars,
+            );
+        }
 
         let redactor = engine.active_redactor();
-        let report = judge_phase(
+        let report_res = judge_phase(
             JudgmentPhase::Delivery,
             &runnable_specs,
             &conf,
@@ -769,10 +831,51 @@ pub async fn execute_delivery_judge(
             },
         )
         .await
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("judge"), e.to_string()))?;
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("judge"), e.to_string()));
+        let report = match report_res {
+            Ok(r) => r,
+            Err(err) => {
+                if let Some(ref lease) = virgin_lease {
+                    crate::environments::release_virgin_envs(engine, &lease.stack_ids).await;
+                }
+                if cleanup_tree {
+                    // best-effort: clean up temporary judgment tree after error.
+                    let _ = engine.workspace().remove_tree(&judge_tree_path);
+                }
+                return Err(err);
+            }
+        };
 
-        all_passed = all_passed && report.passed;
+        let spec_by_id: BTreeMap<String, CheckSpec> = runnable_specs
+            .iter()
+            .map(|s| (s.id.clone(), s.clone()))
+            .collect();
+        let project_id_str = state
+            .project
+            .as_ref()
+            .map(|p| p.as_str().to_string())
+            .unwrap_or_else(|| "default".to_string());
+        let known_flaky_tests: BTreeSet<String> = engine
+            .store_arc()
+            .list_flaky_tests()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| f.project_id == project_id_str)
+            .map(|f| f.test_id)
+            .collect();
+
         for v in report.verdicts {
+            if v.infra_retries > 0 {
+                // best-effort: record advisory infra_flake classification event.
+                let _ = engine.append_next_event(
+                    run_id,
+                    Actor::engine(),
+                    EventBody::FlakeDiagnosed {
+                        command: v.id.clone(),
+                        classification: yunta_domain::event::FlakeClass::InfraFlake,
+                    },
+                );
+            }
             let out_digest = if v.full_output.is_empty() {
                 None
             } else {
@@ -781,7 +884,178 @@ pub async fn execute_delivery_judge(
                     .put(v.full_output.as_bytes(), MAX_STORED_OUTPUT_BYTES)
                     .ok()
             };
-            let verdict = match v.status {
+            let check_spec = spec_by_id.get(&v.id);
+            let mut final_status = v.status;
+            let mut guard_red_on_base = false;
+
+            // `preexisting_base_flake`: only when a red guard declared `report: junit_xml`,
+            // wrote valid JUnit XML (`$YUNTA_REPORT`), and all failing head tests also fail
+            // across the union of 3 passes on fresh `base_sha` judgment trees (`F_head != empty && F_head <= F_base`).
+            if final_status == CheckStatus::Red
+                && v.is_guard
+                && check_spec.is_some_and(|s| s.report_junit)
+            {
+                if let (Some(spec), Some(head_xml)) = (check_spec, v.report_xml.as_deref()) {
+                    let mut base_xmls = Vec::new();
+                    for pass in 0..BASE_FLAKE_VERIFY_PASSES {
+                        if let Some(xml) = run_single_base_flake_pass(
+                            engine,
+                            run_id,
+                            state,
+                            spec,
+                            virgin_lease.as_mut(),
+                            nonce,
+                            pass,
+                        )
+                        .await
+                        {
+                            base_xmls.push(xml);
+                        }
+                    }
+                    let base_refs: Vec<&str> = base_xmls.iter().map(String::as_str).collect();
+                    if let Ok(yunta_domain::flakiness::FlakeDiagnosis::PreexistingBaseFlake {
+                        ..
+                    }) = engine.diagnose_guard_flakiness(
+                        run_id,
+                        &project_id_str,
+                        &v.id,
+                        false,
+                        head_xml,
+                        &base_refs,
+                    ) {
+                        final_status = CheckStatus::Green;
+                        guard_red_on_base = true;
+                    }
+                }
+            }
+
+            // `new_criterion_flake`: opt-in `flake_sensitive: true` or known flaky test in the
+            // project executes `stability_runs: 3` consecutively over fresh head trees and reset/re-seeded virgin envs.
+            let needs_stability = final_status == CheckStatus::Green
+                && !v.is_guard
+                && check_spec.is_some_and(|s| {
+                    s.flake_sensitive
+                        || known_flaky_tests
+                            .iter()
+                            .any(|qt| s.command.contains(qt) || s.id.contains(qt))
+                });
+            if needs_stability {
+                if let Some(spec) = check_spec {
+                    for pass in 1..STABILITY_TOTAL_PASSES {
+                        let stab_jt = if !state.head_commit.is_empty()
+                            && engine.project_root().join(".git").exists()
+                        {
+                            let stab_label =
+                                format!("{}-stab-{nonce}-p{pass}", short_run_id(run_id));
+                            engine
+                                .workspace()
+                                .prepare_judgment_tree_with_warm(
+                                    &stab_label,
+                                    &state.head_commit,
+                                    &state.config.workspace.warm,
+                                    None,
+                                )
+                                .ok()
+                        } else {
+                            None
+                        };
+                        let stab_tree_path = stab_jt
+                            .as_ref()
+                            .map_or(judge_tree_path.as_path(), |jt| jt.path.as_path());
+                        if let Some(ref mut lease) = virgin_lease {
+                            if crate::environments::reset_virgin_envs_and_reseed(
+                                engine,
+                                run_id,
+                                &state.config,
+                                stab_tree_path,
+                                lease,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                if let Some(jt) = stab_jt {
+                                    // best-effort: clean up stability worktree after env reset error.
+                                    let _ = engine.workspace().remove_tree(&jt.path);
+                                }
+                                final_status = CheckStatus::NoResult;
+                                break;
+                            }
+                        }
+                        let stab_sess_dir = engine
+                            .data_dir()
+                            .join("r")
+                            .join(short_run_id(run_id))
+                            .join(format!("judge-{delivery_point}-{nonce}-s{pass}"));
+                        let stab_conf_res = build_command_confinement(&CommandConfinementInput {
+                            tree: stab_tree_path,
+                            project_root: engine.project_root(),
+                            data_dir: engine.data_dir(),
+                            session_dir: &stab_sess_dir,
+                            session_mark: &format!(
+                                "judge-{run_id}-{delivery_point}-{nonce}-s{pass}"
+                            ),
+                            step_id: Some(step.as_str()),
+                            writable_tree: true,
+                            config: &state.config,
+                            secrets: &BTreeMap::new(),
+                            proxy: None,
+                            external_sandbox: engine.is_external_sandbox(),
+                            helper_binary: super::confinement::resolve_helper_binary(),
+                        });
+                        let pass_green = match stab_conf_res {
+                            Ok(mut stab_conf) => {
+                                if let Some(ref lease) = virgin_lease {
+                                    super::confinement::apply_env_endpoints(
+                                        &mut stab_conf,
+                                        &lease.sandbox_endpoints,
+                                        &lease.env_vars,
+                                    );
+                                }
+                                let stab_rep = judge_phase(
+                                    JudgmentPhase::Delivery,
+                                    std::slice::from_ref(spec),
+                                    &stab_conf,
+                                    &JudgeOptions {
+                                        session_mark: &format!(
+                                            "judge-{run_id}-{delivery_point}-{nonce}-s{pass}"
+                                        ),
+                                        timeout: Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
+                                        inline_limit: effective_inline_limit(&state.config),
+                                        redactor: &redactor,
+                                        clone_ms: 0,
+                                    },
+                                )
+                                .await;
+                                stab_rep.is_ok_and(|r| r.passed)
+                            }
+                            Err(_) => false,
+                        };
+                        if let Some(jt) = stab_jt {
+                            // best-effort: clean up temporary stability pass worktree.
+                            let _ = engine.workspace().remove_tree(&jt.path);
+                        }
+                        if !pass_green {
+                            final_status = CheckStatus::Red;
+                            // best-effort: record new_criterion_flake classification event.
+                            let _ = engine.append_next_event(
+                                run_id,
+                                Actor::engine(),
+                                EventBody::FlakeDiagnosed {
+                                    command: v.id.clone(),
+                                    classification:
+                                        yunta_domain::event::FlakeClass::NewCriterionFlake,
+                                },
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if final_status != CheckStatus::Green && final_status != CheckStatus::Skipped {
+                all_passed = false;
+            }
+            let verdict = match final_status {
                 CheckStatus::Green => CriterionVerdict::Green,
                 CheckStatus::Red => CriterionVerdict::Red {
                     exit_code: v.exit_code.unwrap_or(1),
@@ -793,8 +1067,9 @@ pub async fn execute_delivery_judge(
                     reason: v.distilled_output.clone(),
                 },
             };
-            let red_on_base =
-                !v.is_guard && (prior_red_on_base.is_empty() || prior_red_on_base.contains(&v.id));
+            let red_on_base = guard_red_on_base
+                || (!v.is_guard
+                    && (prior_red_on_base.is_empty() || prior_red_on_base.contains(&v.id)));
             results.push(CriterionJudgment {
                 name: v.id,
                 verdict,
@@ -804,6 +1079,10 @@ pub async fn execute_delivery_judge(
                 phase: CriterionPhase::Delivered,
                 red_on_base,
             });
+        }
+
+        if let Some(ref lease) = virgin_lease {
+            crate::environments::release_virgin_envs(engine, &lease.stack_ids).await;
         }
     }
 
@@ -1372,7 +1651,9 @@ pub fn execute_finish_run(
             outcome,
             receipt: digest,
         },
-    )
+    )?;
+    crate::learning::capture_run_completed_signal(engine, run_id, state, Some(outcome));
+    Ok(())
 }
 
 /// Checks whether `needle` still exists inside any file matching `in_glob` under `tree`.
@@ -1431,14 +1712,20 @@ fn collect_delivery_checks(
     for inv_id in &checked.invariants {
         if let Some(node) = checked.workflow.nodes.get(inv_id) {
             if let NodeKind::Command(c) = &node.kind {
-                let cmd = if let Some((_, s)) = &c.script {
-                    Some(s.clone())
+                let (cmd, cmd_spec) = if let Some((_, s)) = &c.script {
+                    (Some(s.clone()), None)
                 } else if let Some((_, name)) = &c.run {
-                    state.config.commands.get(name).map(|d| d.cmd.clone())
+                    let def = state.config.commands.get(name);
+                    (def.map(|d| d.cmd.clone()), def)
                 } else {
-                    None
+                    (None, None)
                 };
                 if let Some(command) = cmd {
+                    let env_opt = c
+                        .environment
+                        .as_ref()
+                        .or_else(|| cmd_spec.and_then(|d| d.environment.as_ref()))
+                        .map(|e| e.as_str().to_string());
                     specs.push(CheckSpec {
                         id: format!("invariant:{inv_id}"),
                         proves: node
@@ -1450,6 +1737,12 @@ fn collect_delivery_checks(
                         is_guard: true,
                         is_compile_fast_fail: false,
                         has_proof_files: false,
+                        report_junit: cmd_spec.is_some_and(|d| {
+                            d.report == yunta_domain::config::CommandReportFormat::JunitXml
+                        }),
+                        flake_sensitive: cmd_spec.is_some_and(|d| d.flake_sensitive),
+                        repeatable: cmd_spec.is_some_and(|d| d.repeatable),
+                        environment: env_opt,
                     });
                 }
             }
@@ -1467,6 +1760,10 @@ fn collect_delivery_checks(
                 is_compile_fast_fail: guard_name.as_str().contains("check")
                     || guard_name.as_str().contains("compile"),
                 has_proof_files: false,
+                report_junit: cmd_def.report == yunta_domain::config::CommandReportFormat::JunitXml,
+                flake_sensitive: cmd_def.flake_sensitive,
+                repeatable: cmd_def.repeatable,
+                environment: cmd_def.environment.as_ref().map(|e| e.as_str().to_string()),
             });
         }
     }
@@ -1533,4 +1830,92 @@ pub fn emit_run_stopped(
 ) -> Result<(), ProtocolError> {
     engine.release_all_leases_for_run(run_id);
     engine.append_next_event(run_id, Actor::engine(), EventBody::RunStopped { reason })
+}
+
+/// Executes one fresh `base_sha` judgment pass for `spec` and returns the captured `$YUNTA_REPORT`
+/// JUnit XML contents if written.
+async fn run_single_base_flake_pass(
+    engine: &Engine,
+    run_id: &RunId,
+    state: &RunState,
+    spec: &CheckSpec,
+    mut virgin_lease: Option<&mut crate::environments::VirginEnvLease>,
+    nonce: u64,
+    pass: usize,
+) -> Option<String> {
+    if state.base_sha.is_empty() || !engine.project_root().join(".git").exists() {
+        return None;
+    }
+    let label = format!("{}-baseflake-{nonce}-p{pass}", short_run_id(run_id));
+    let jt = engine
+        .workspace()
+        .prepare_judgment_tree_with_warm(
+            &label,
+            &state.base_sha,
+            &state.config.workspace.warm,
+            None,
+        )
+        .ok()?;
+    if let Some(ref mut lease) = virgin_lease {
+        if crate::environments::reset_virgin_envs_and_reseed(
+            engine,
+            run_id,
+            &state.config,
+            &jt.path,
+            lease,
+        )
+        .await
+        .is_err()
+        {
+            // best-effort: clean up temporary base-flake worktree on env reset failure.
+            let _ = engine.workspace().remove_tree(&jt.path);
+            return None;
+        }
+    }
+    let sess_dir = engine
+        .data_dir()
+        .join("r")
+        .join(short_run_id(run_id))
+        .join(format!("baseflake-{nonce}-p{pass}"));
+    let mut conf = build_command_confinement(&CommandConfinementInput {
+        tree: &jt.path,
+        project_root: engine.project_root(),
+        data_dir: engine.data_dir(),
+        session_dir: &sess_dir,
+        session_mark: &format!("bf-{run_id}-{nonce}-p{pass}"),
+        step_id: Some("base-flake"),
+        writable_tree: true,
+        config: &state.config,
+        secrets: &BTreeMap::new(),
+        proxy: None,
+        external_sandbox: engine.is_external_sandbox(),
+        helper_binary: super::confinement::resolve_helper_binary(),
+    })
+    .ok()?;
+    if let Some(ref lease) = virgin_lease {
+        super::confinement::apply_env_endpoints(
+            &mut conf,
+            &lease.sandbox_endpoints,
+            &lease.env_vars,
+        );
+    }
+    let redactor = engine.active_redactor();
+    let res = judge_phase(
+        JudgmentPhase::Delivery,
+        std::slice::from_ref(spec),
+        &conf,
+        &JudgeOptions {
+            session_mark: &format!("bf-{run_id}-{nonce}-p{pass}"),
+            timeout: Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
+            inline_limit: effective_inline_limit(&state.config),
+            redactor: &redactor,
+            clone_ms: 0,
+        },
+    )
+    .await
+    .ok();
+    // best-effort: clean up temporary base-flake diagnosis worktree.
+    let _ = engine.workspace().remove_tree(&jt.path);
+    res.and_then(|r| r.verdicts.into_iter().next())
+        .and_then(|v| v.report_xml)
 }

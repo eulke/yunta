@@ -25,9 +25,9 @@ use yunta_domain::ingestion::{
     DEFAULT_INCIDENT_COOLDOWN_MS,
 };
 use yunta_domain::learning::{
-    check_learning_proposal_guard, cluster_learning_signals, LearningProposal,
-    LearningProposalStatus, LearningSignal, DEFAULT_LEARNING_MIN_CLUSTER_RUNS,
-    DEFAULT_LEARNING_MIN_INCIDENCE_PCT, DEFAULT_LEARNING_REJECT_COOLDOWN_MS,
+    cluster_learning_signals, LearningProposal, LearningProposalStatus, LearningSignal,
+    DEFAULT_LEARNING_MIN_CLUSTER_RUNS, DEFAULT_LEARNING_MIN_INCIDENCE_PCT,
+    DEFAULT_LEARNING_REJECT_COOLDOWN_MS,
 };
 use yunta_domain::metrics::{ActorAttributionCeiling, MetricsSummaryView};
 use yunta_domain::naming::{resolve_workspace_names, ResolvedWorkspaceNames};
@@ -36,7 +36,7 @@ use yunta_domain::rag::RagReplayKey;
 use yunta_domain::scheduler::{next, Step};
 use yunta_domain::workflow::{parse_workflow, NodeKind, PromptSource, Workflow};
 use yunta_exec::command::run_confined_command;
-use yunta_forge::port::{ForgePort, PullRequestSpec};
+use yunta_forge::port::ForgePort;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AdoptionPromoteParams, AdoptionStatusParams, AdoptionStatusView, BoxRunResult,
@@ -188,7 +188,7 @@ struct CachedConfig {
     config: Config,
 }
 
-type CheckedWfCacheKey = (PathBuf, String, u64);
+type CheckedWfCacheKey = (PathBuf, String, u64, Option<u8>);
 
 #[derive(Default)]
 struct CheckedWfCache {
@@ -283,7 +283,9 @@ pub struct Engine {
     rag: Arc<RagBroker>,
     compose_envs: ComposeEnvManager,
     k8s_envs: crate::cluster::K8sEnvManager,
-    merge_queue_config: Mutex<yunta_domain::merge_queue::MergeQueueConfig>,
+    run_environments:
+        Arc<Mutex<BTreeMap<(RunId, yunta_domain::id::EnvName), ProvisionedEnvironment>>>,
+    merge_queue_config: Mutex<Option<yunta_domain::merge_queue::MergeQueueConfig>>,
     forge: Arc<dyn ForgePort>,
     clock: Clock,
     id_counter: Arc<Mutex<u128>>,
@@ -392,7 +394,8 @@ impl Engine {
             rag,
             compose_envs,
             k8s_envs,
-            merge_queue_config: Mutex::new(yunta_domain::merge_queue::MergeQueueConfig::default()),
+            run_environments: Arc::new(Mutex::new(BTreeMap::new())),
+            merge_queue_config: Mutex::new(None),
             forge,
             clock,
             id_counter: Arc::new(Mutex::new(id_seed)),
@@ -409,6 +412,76 @@ impl Engine {
             run_prs: Mutex::new(BTreeMap::new()),
             worker_control_signals: Mutex::new(BTreeMap::new()),
             external_sandbox,
+        })
+    }
+
+    /// Constructs a peer [`Engine`] bound to another registered project repository while
+    /// sharing this engine's control store, blob store, forge, clock, policy, ID counter,
+    /// provider factory, and event sink (used for multi-repository initiative stages).
+    pub fn for_project_root(&self, project_root: PathBuf) -> Result<Self, ProtocolError> {
+        let workspace =
+            WorkspaceManager::new(project_root.clone(), self.data_dir.join("worktrees"))
+                .map_err(ws_err)?;
+        let workflows = WorkflowStore::new(project_root.clone(), self.person_root.clone());
+        let packs = PackManager::new(project_root.clone(), self.person_root.clone());
+        let knowledge = Arc::new(KnowledgeRegistry::new(
+            project_root.clone(),
+            self.data_dir.join("knowledge-mirrors"),
+        ));
+        let provider_factory = self
+            .provider_factory
+            .lock()
+            .map_err(|_| lock_err())?
+            .clone();
+        let voice_sink = self.voice_sink.lock().map_err(|_| lock_err())?.clone();
+        let spend_hook = self.spend_hook.lock().map_err(|_| lock_err())?.clone();
+        let mq_override = self
+            .merge_queue_config
+            .lock()
+            .map_err(|_| lock_err())?
+            .clone();
+        Ok(Self {
+            project_root,
+            person_root: self.person_root.clone(),
+            data_dir: self.data_dir.clone(),
+            store: Arc::clone(&self.store),
+            run_counts: Arc::clone(&self.run_counts),
+            blobs: Arc::clone(&self.blobs),
+            gc_backup_lock: Mutex::new(()),
+            active_policy: Arc::clone(&self.active_policy),
+            config_cache: Mutex::new(None),
+            checked_wf_cache: Mutex::new(CheckedWfCache::default()),
+            adoption_levels: Mutex::new(BTreeMap::new()),
+            ingest_permits: Arc::clone(&self.ingest_permits),
+            ingest_queue: Arc::clone(&self.ingest_queue),
+            spend_hook: Mutex::new(spend_hook),
+            workspace,
+            workflows,
+            packs,
+            knowledge,
+            rag: Arc::clone(&self.rag),
+            compose_envs: self.compose_envs.clone(),
+            k8s_envs: crate::cluster::K8sEnvManager::new(
+                yunta_domain::config::DEFAULT_PARALLEL_ENVIRONMENTS,
+            ),
+            run_environments: Arc::new(Mutex::new(BTreeMap::new())),
+            merge_queue_config: Mutex::new(mq_override),
+            forge: Arc::clone(&self.forge),
+            clock: Arc::clone(&self.clock),
+            id_counter: Arc::clone(&self.id_counter),
+            idempotency: Mutex::new(BTreeMap::new()),
+            requests: Mutex::new(BTreeMap::new()),
+            run_workflows: Mutex::new(BTreeMap::new()),
+            run_workflow_paths: Mutex::new(BTreeMap::new()),
+            run_worktrees: Mutex::new(BTreeMap::new()),
+            active_leases: Mutex::new(BTreeMap::new()),
+            live_sessions: Mutex::new(BTreeMap::new()),
+            provider_factory: Mutex::new(provider_factory),
+            voice_sink: Mutex::new(voice_sink),
+            run_event_sink: Arc::clone(&self.run_event_sink),
+            run_prs: Mutex::new(BTreeMap::new()),
+            worker_control_signals: Mutex::new(BTreeMap::new()),
+            external_sandbox: self.external_sandbox,
         })
     }
 
@@ -529,6 +602,8 @@ impl Engine {
             clock: Arc::clone(&self.clock),
             id_counter: Arc::clone(&self.id_counter),
             run_event_sink: Arc::clone(&self.run_event_sink),
+            run_environments: Arc::clone(&self.run_environments),
+            rag: Arc::clone(&self.rag),
             external_sandbox: self.external_sandbox,
         }
     }
@@ -905,6 +980,12 @@ impl Engine {
             .rag
             .query(source_id, query, ctx, redactor, &self.blobs)
             .await?;
+        // best-effort: pin persisted RAG snippet blob to the run GC root set.
+        let _ = self.store.record_object_ref(
+            yunta_store::traits::ObjectRefOwner::Run,
+            ctx.run_id.as_str(),
+            &res.result_digest,
+        );
         let item_count = u32::try_from(res.chunks.len()).unwrap_or(u32::MAX);
         // best-effort: append KnowledgeConsulted when the run is open and accepting events.
         let _ = self.append_next(
@@ -957,8 +1038,8 @@ impl Engine {
         Ok(seeded)
     }
 
-    /// Computes four-quadrant organization metrics respecting `policy.metrics_allowed`
-    /// and `policy.metrics_groups_deny`.
+    /// Computes four-quadrant organization metrics respecting `policy.metrics_allowed`,
+    /// project `metrics.enabled` opt-out, and `policy.metrics_groups_deny`.
     pub fn metrics_summary(
         &self,
         policy: Option<&OrgPolicy>,
@@ -969,6 +1050,13 @@ impl Engine {
                 "organization metrics are disabled by policy",
             ));
         }
+        let allow_opt_out = policy.is_none_or(|p| p.metrics_allow_project_opt_out);
+        if allow_opt_out && !self.load_config().metrics_enabled {
+            return Err(ProtocolError::refused(
+                "feature_disabled",
+                "metrics are disabled by project configuration (`metrics.enabled: false`)",
+            ));
+        }
         let store = &*self.store;
         let raw = store.compute_metrics_summary().map_err(store_err)?;
         let denied = policy
@@ -977,7 +1065,8 @@ impl Engine {
         Ok(raw.apply_group_denies(denied))
     }
 
-    /// Lists flaky test observations respecting `policy.metrics_allowed`.
+    /// Lists flaky test observations respecting `policy.metrics_allowed`, project
+    /// `metrics.enabled` opt-out, and `policy.metrics_groups_deny` (`quality_rework`).
     pub fn metrics_flaky(
         &self,
         policy: Option<&OrgPolicy>,
@@ -988,12 +1077,25 @@ impl Engine {
                 "organization metrics are disabled by policy",
             ));
         }
+        let allow_opt_out = policy.is_none_or(|p| p.metrics_allow_project_opt_out);
+        if allow_opt_out && !self.load_config().metrics_enabled {
+            return Err(ProtocolError::refused(
+                "feature_disabled",
+                "metrics are disabled by project configuration (`metrics.enabled: false`)",
+            ));
+        }
+        if policy.is_some_and(|p| p.metrics_groups_deny.iter().any(|g| g == "quality_rework")) {
+            return Err(ProtocolError::refused(
+                "metrics_group_denied",
+                "quality_rework metrics are denied by organization policy",
+            ));
+        }
         let store = &*self.store;
         let tests = store.list_flaky_tests().map_err(store_err)?;
         Ok(MetricsFlakyResult { tests })
     }
 
-    /// Registers the policy-filtered four-quadrant factory metrics into a `prometheus-client`
+    /// Registers all policy-allowed four-quadrant factory metrics into a `prometheus-client`
     /// OpenMetrics [`prometheus_client::registry::Registry`].
     pub fn register_factory_openmetrics(
         registry: &mut prometheus_client::registry::Registry,
@@ -1014,14 +1116,79 @@ impl Engine {
                 "Factory workflow runs completed with delivered changes",
                 delivered,
             );
+
+            let median_dur = Gauge::<i64>::default();
+            median_dur.set(i64::try_from(f.median_duration_ms).unwrap_or(i64::MAX));
+            registry.register(
+                "yunta_factory_median_duration_ms",
+                "Median workflow run duration in milliseconds",
+                median_dur,
+            );
         }
         if let Some(ref q) = summary.quality_rework {
+            let reroutes = Counter::<u64>::default();
+            reroutes.inc_by(q.total_reroutes);
+            registry.register(
+                "yunta_factory_reroutes",
+                "Total workflow reroutes triggered by failures or rejections",
+                reroutes,
+            );
+
+            let findings = Gauge::<i64>::default();
+            findings.set(i64::try_from(q.open_findings).unwrap_or(i64::MAX));
+            registry.register(
+                "yunta_factory_open_findings",
+                "Open findings recorded across runs",
+                findings,
+            );
+
             let flaky = Gauge::<i64>::default();
             flaky.set(i64::try_from(q.quarantined_flaky_tests).unwrap_or(i64::MAX));
             registry.register(
                 "yunta_factory_flaky_quarantined",
                 "Quarantined flaky tests observed across runs",
                 flaky,
+            );
+
+            let clean_bps = Gauge::<i64>::default();
+            clean_bps.set(i64::from(q.clean_delivery_rate_bps));
+            registry.register(
+                "yunta_factory_clean_delivery_rate_bps",
+                "Clean delivery rate in basis points (0..=10000)",
+                clean_bps,
+            );
+        }
+        if let Some(ref h) = summary.harness_health {
+            let confined = Gauge::<i64>::default();
+            confined.set(i64::try_from(h.confined_runs).unwrap_or(i64::MAX));
+            registry.register(
+                "yunta_factory_confined_runs",
+                "Runs executed inside OS confinement",
+                confined,
+            );
+
+            let untrusted = Gauge::<i64>::default();
+            untrusted.set(i64::try_from(h.untrusted_gated_runs).unwrap_or(i64::MAX));
+            registry.register(
+                "yunta_factory_untrusted_gated_runs",
+                "Untrusted external runs gated before any agent session opened",
+                untrusted,
+            );
+
+            let refusals = Counter::<u64>::default();
+            refusals.inc_by(h.policy_refusals);
+            registry.register(
+                "yunta_factory_policy_refusals",
+                "Total policy refusals recorded in the audit log",
+                refusals,
+            );
+
+            let faults = Counter::<u64>::default();
+            faults.inc_by(h.engine_faults);
+            registry.register(
+                "yunta_factory_engine_faults",
+                "Total engine faults recorded across runs",
+                faults,
             );
         }
         if let Some(ref e) = summary.economics {
@@ -1031,6 +1198,30 @@ impl Engine {
                 "yunta_factory_weighted_tokens",
                 "Cumulative weighted tokens consumed across factory runs",
                 tokens,
+            );
+
+            let cache_read = Counter::<u64>::default();
+            cache_read.inc_by(e.total_cache_read_tokens);
+            registry.register(
+                "yunta_factory_cache_read_tokens",
+                "Cumulative prompt cache read tokens across factory runs",
+                cache_read,
+            );
+
+            let avg_tokens = Gauge::<i64>::default();
+            avg_tokens.set(i64::try_from(e.avg_weighted_tokens_per_run).unwrap_or(i64::MAX));
+            registry.register(
+                "yunta_factory_avg_weighted_tokens_per_run",
+                "Average weighted tokens consumed per workflow run",
+                avg_tokens,
+            );
+
+            let cost_cents = Counter::<u64>::default();
+            cost_cents.inc_by(e.estimated_cost_cents);
+            registry.register(
+                "yunta_factory_estimated_cost_cents",
+                "Estimated cumulative compute spend in USD cents",
+                cost_cents,
             );
         }
     }
@@ -1168,118 +1359,48 @@ impl Engine {
     }
 
     /// Runs deterministic pre-clustering, validates proposed changes through the strict
-    /// anti-weakening guard (`check_learning_proposal_guard`), honors `reject_cooldown`,
-    /// and opens Draft-PR-only learning proposals via `ForgePort`.
+    /// anti-weakening guard (`check_learning_proposal_guard`), honors `reject_cooldown` and
+    /// daily caps, creates real Git branch commits, and opens Draft-PR-only proposals via `ForgePort`.
     pub fn learning_trigger(
         &self,
         params: &LearningTriggerParams,
         policy: Option<&OrgPolicy>,
     ) -> Result<LearningTriggerResult, ProtocolError> {
-        if policy.is_some_and(|p| !p.learning_allowed) {
-            return Err(ProtocolError::refused(
-                "feature_disabled",
-                "learning loop is disabled by organization policy",
-            ));
+        crate::learning::trigger_learning_proposals(self, params, policy)
+    }
+
+    /// Returns a reference to the engine's configured [`ForgePort`].
+    pub fn forge_port(&self) -> &dyn ForgePort {
+        self.forge.as_ref()
+    }
+
+    /// Demotes any Level 3 adoption records on `project_id` back to Level 2 (for post-merge
+    /// rollbacks or reverts).
+    pub(crate) fn demote_project_adoption_to_level_2(
+        &self,
+        project_id: &str,
+        now_ms: i64,
+    ) -> Result<usize, ProtocolError> {
+        let mut demoted = 0usize;
+        let keys: Vec<(String, String)> = self
+            .adoption_levels
+            .lock()
+            .map_err(|_| lock_err())?
+            .iter()
+            .filter(|((proj, _), lvl)| proj == project_id && **lvl >= 3)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for (proj, pack) in keys {
+            self.adoption_levels
+                .lock()
+                .map_err(|_| lock_err())?
+                .insert((proj.clone(), pack.clone()), 2);
+            self.store
+                .set_adoption_level(&proj, &pack, 2, now_ms)
+                .map_err(store_err)?;
+            demoted += 1;
         }
-
-        // Enforce strict anti-weakening guard BEFORE creating any Draft PR!
-        let verdict = check_learning_proposal_guard(&params.changes).map_err(|e| {
-            ProtocolError::new(
-                ErrorCode::Forbidden,
-                Some("learning_guard_violation"),
-                e.to_string(),
-            )
-        })?;
-
-        let now_ms = (self.clock)().as_millis();
-        let (signals, existing_proposals) = {
-            let store = &*self.store;
-            let sigs = store.list_learning_signals(0, 500).map_err(store_err)?;
-            let props = store.list_learning_proposals().map_err(store_err)?;
-            (sigs, props)
-        };
-        let clusters = cluster_learning_signals(
-            &signals,
-            DEFAULT_LEARNING_MIN_CLUSTER_RUNS,
-            DEFAULT_LEARNING_MIN_INCIDENCE_PCT,
-        );
-
-        let target_source = params
-            .target_source_id
-            .clone()
-            .unwrap_or_else(|| "project-knowledge".to_string());
-        let mut opened = Vec::new();
-        let mut skipped_cooldown = 0usize;
-
-        for cluster in &clusters {
-            let blocked = existing_proposals.iter().any(|p| {
-                p.cluster_key == cluster.cluster_key
-                    && (p.status == LearningProposalStatus::DraftPrOpen
-                        || p.cooldown_until_ms.is_some_and(|until| now_ms < until))
-            });
-            if blocked {
-                skipped_cooldown += 1;
-                continue;
-            }
-            /// Maximum character length for generated learning rule filenames.
-            const MAX_LEARNING_SLUG_LEN: usize = 80;
-            let slug = yunta_domain::expr::slugify(&cluster.cluster_key, MAX_LEARNING_SLUG_LEN);
-            let target_path = format!("rules/{slug}.md");
-            let title = format!(
-                "Learning proposal: address {} ({})",
-                cluster.failure_kind, cluster.area
-            );
-            let body = format!(
-                "Draft proposal generated from {} recurring signals ({}% incidence).\n\nTarget: `{}`\nRequires human judge review: {}",
-                cluster.signal_count, cluster.incidence_pct, target_path, verdict.requires_human_judge_review
-            );
-            let head_sha = sha256_hex(body.as_bytes());
-            let pr = self
-                .forge
-                .open_pull_request(
-                    &PullRequestSpec {
-                        head_branch: format!("learning/{slug}"),
-                        base_branch: "main".to_string(),
-                        title: title.clone(),
-                        body: body.clone(),
-                        draft: true,
-                    },
-                    &head_sha,
-                )
-                .map_err(|e| {
-                    ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string())
-                })?;
-
-            let proposal = LearningProposal {
-                proposal_id: format!("LP-{}", pr.number),
-                cluster_key: cluster.cluster_key.clone(),
-                target_source_id: target_source.clone(),
-                target_path,
-                title,
-                summary: body,
-                status: LearningProposalStatus::DraftPrOpen,
-                pr_number: Some(pr.number),
-                pr_url: Some(pr.url),
-                cooldown_until_ms: None,
-                requires_human_judge_review: verdict.requires_human_judge_review,
-                created_at_ms: now_ms,
-            };
-            {
-                let store = &*self.store;
-                store
-                    .upsert_learning_proposal(&proposal)
-                    .map_err(store_err)?;
-            }
-            opened.push(proposal);
-            // At most 1 open Draft PR per trigger batch for the target source.
-            break;
-        }
-
-        Ok(LearningTriggerResult {
-            clusters_considered: clusters.len(),
-            proposals_opened: opened,
-            skipped_cooldown,
-        })
+        Ok(demoted)
     }
 
     /// Purges all learning signals tied to `run_id`.
@@ -1477,8 +1598,14 @@ impl Engine {
                 level
             }
         };
-        let policy_max_u8 = policy.map_or(3, |p| p.adoption_max_level);
-        let effective = effective_adoption_level(current_u8, policy_max_u8, current_u8);
+        let config_level = self
+            .load_config()
+            .adoption_level
+            .unwrap_or(yunta_domain::ingestion::MAX_ADOPTION_LEVEL);
+        let policy_max_u8 = policy.map_or(yunta_domain::ingestion::MAX_ADOPTION_LEVEL, |p| {
+            p.adoption_max_level
+        });
+        let effective = effective_adoption_level(config_level, policy_max_u8, current_u8);
         Ok(AdoptionStatusView {
             project_id,
             pack_ref,
@@ -1697,6 +1824,67 @@ impl Engine {
             .map_err(store_err)
     }
 
+    /// Resolves `(project_id, workflow, priority, input_map)` for `envelope` against
+    /// configured `server.ingestion.routing` rules before falling back to envelope targets.
+    pub fn resolve_envelope_with_routes(
+        &self,
+        env: &yunta_domain::ingestion::WorkItemEnvelope,
+    ) -> (
+        String,
+        String,
+        yunta_domain::ingestion::WorkItemPriority,
+        BTreeMap<String, String>,
+    ) {
+        let cfg = self.load_config();
+        if let Some(rule) =
+            yunta_domain::ingestion::resolve_ingestion_route(&cfg.ingestion_routes, env)
+        {
+            let project_id = if !rule.project_id.trim().is_empty() {
+                rule.project_id.clone()
+            } else if !env.target.project_id.trim().is_empty() {
+                env.target.project_id.clone()
+            } else {
+                "default".to_string()
+            };
+            let workflow = if !rule.workflow.trim().is_empty() {
+                rule.workflow.clone()
+            } else {
+                env.target.workflow.trim().to_string()
+            };
+            return (project_id, workflow, rule.priority, rule.input_map.clone());
+        }
+        let project_id = if env.target.project_id.trim().is_empty() {
+            "default".to_string()
+        } else {
+            env.target.project_id.clone()
+        };
+        (
+            project_id,
+            env.target.workflow.trim().to_string(),
+            env.target.priority,
+            BTreeMap::new(),
+        )
+    }
+
+    fn enforce_packs_require_signature(
+        &self,
+        policy: Option<&OrgPolicy>,
+    ) -> Result<(), ProtocolError> {
+        let Some(org) = policy.filter(|p| p.packs_require_signature) else {
+            return Ok(());
+        };
+        let mut findings = self.packs.audit_with_policy(false, Some(org))?;
+        findings.extend(self.packs.audit_with_policy(true, Some(org))?);
+        if !findings.is_empty() {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("packs_require_signature"),
+                findings.join("; "),
+            ));
+        }
+        Ok(())
+    }
+
     fn prepare_work_item_blocking(
         &self,
         params: &IngestionSubmitParams,
@@ -1704,12 +1892,9 @@ impl Engine {
         actor: &Actor,
     ) -> Result<PreparedIngestion, ProtocolError> {
         let env = &params.envelope;
-        let project_id = if env.target.project_id.trim().is_empty() {
-            "default".to_string()
-        } else {
-            env.target.project_id.clone()
-        };
-        let wf_name_raw = env.target.workflow.trim();
+        let (project_id, wf_name_resolved, _priority, input_map) =
+            self.resolve_envelope_with_routes(env);
+        let wf_name_raw = wf_name_resolved.trim();
         if wf_name_raw.is_empty() {
             return Err(ProtocolError::invalid(
                 "missing_workflow",
@@ -1717,17 +1902,8 @@ impl Engine {
             ));
         }
 
-        // Enforce pack signature policy if enabled.
-        if let Some(org) = policy.filter(|p| p.packs_require_signature) {
-            let findings = self.packs.audit_with_policy(false, Some(org))?;
-            if !findings.is_empty() {
-                return Err(ProtocolError::new(
-                    ErrorCode::Forbidden,
-                    Some("packs_require_signature"),
-                    findings.join("; "),
-                ));
-            }
-        }
+        // Enforce pack signature policy across both project and global packs when enabled.
+        self.enforce_packs_require_signature(policy)?;
 
         // Compute frozen effective adoption level for this project/workflow.
         let pack_key = if wf_name_raw.contains('/') {
@@ -1754,6 +1930,15 @@ impl Engine {
             validate_policy_for_run(&wf, &cfg, self.external_sandbox, org)?;
             let mut no_gates = BTreeMap::new();
             enforce_ask_floor(&mut wf, &mut no_gates, org);
+        }
+        {
+            let mut no_gates = BTreeMap::new();
+            enforce_adoption_level_on_workflow(
+                &mut wf,
+                &mut no_gates,
+                &cfg,
+                adoption.effective_level,
+            )?;
         }
         let mut gated_untrusted = false;
         if env.content_trust == ContentTrust::ExternalUntrusted {
@@ -1804,7 +1989,14 @@ impl Engine {
         // Validate workflow, resolve base SHA, and persist workflow blob before claiming an
         // incident slot so invalid workflows cannot leave phantom incident records.
         let cache_key = if effective_policy.is_none() {
-            cfg_rev.map(|rev| (wf_path.clone(), src_view.revision.clone(), rev))
+            cfg_rev.map(|rev| {
+                (
+                    wf_path.clone(),
+                    src_view.revision.clone(),
+                    rev,
+                    Some(adoption.effective_level.as_u8()),
+                )
+            })
         } else {
             None
         };
@@ -1851,7 +2043,7 @@ impl Engine {
                         (cache_key, cache_epoch, self.checked_wf_cache.lock())
                     {
                         if cache.epoch == expected_epoch {
-                            cache.entries.retain(|(_, _, r), _| *r == key.2);
+                            cache.entries.retain(|(_, _, r, _), _| *r == key.2);
                             if !cache.entries.contains_key(&key)
                                 && cache.entries.len() >= MAX_CHECKED_WF_CACHE_ENTRIES
                             {
@@ -1870,7 +2062,7 @@ impl Engine {
         let project_typed = ProjectId::parse(&project_id).unwrap_or_else(|_| ProjectId::example());
         let wf_typed = WorkflowName::parse(wf_name_raw)
             .map_err(|e| ProtocolError::invalid("workflow_name", e.to_string()))?;
-        let inputs = env.to_workflow_inputs(&BTreeMap::new());
+        let inputs = env.to_workflow_inputs(&input_map);
         let request_text = inputs.get("request").cloned();
 
         // Build `RunCreated` and any deterministic pure-event initial step so incident dedup,
@@ -1899,7 +2091,8 @@ impl Engine {
         let initial_state = fold(RunState::default(), &created);
         let (follow_up, needs_drive) = if gated_untrusted {
             let dec_id = self.next_decision_id();
-            let node = NodePath::parse("untrusted-entry").unwrap_or_else(|_| NodePath::example());
+            let node = NodePath::parse(yunta_domain::ingestion::UNTRUSTED_ENTRY_NODE_PATH)
+                .unwrap_or_else(|_| NodePath::example());
             let menu = vec![
                 DecisionOption {
                     id: OptionId::parse("approve-run").unwrap_or_else(|_| OptionId::example()),
@@ -2177,10 +2370,43 @@ impl Engine {
 
         let (src_view, mut wf, wf_path) = self.workflows.get_with_path(&req.workflow, None)?;
         let mut effective_gates = req.gates.clone();
-        if let Some(pol) = self.active_policy() {
-            validate_policy_for_run(&wf, &cfg, self.external_sandbox, &pol)?;
-            enforce_ask_floor(&mut wf, &mut effective_gates, &pol);
+        let active_pol = self.active_policy();
+        if let Some(pol) = active_pol.as_ref() {
+            self.enforce_packs_require_signature(Some(pol))?;
+            validate_policy_for_run(&wf, &cfg, self.external_sandbox, pol)?;
+            enforce_ask_floor(&mut wf, &mut effective_gates, pol);
         }
+        let spend_project_for_adoption = project_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let pack_key_for_adoption = if req.workflow.contains('/') {
+            req.workflow.clone()
+        } else {
+            format!("project/{}", req.workflow)
+        };
+        let frozen_effective_level = if cfg.adoption_level.is_some()
+            || active_pol
+                .as_ref()
+                .is_some_and(|p| p.adoption_max_level < yunta_domain::ingestion::MAX_ADOPTION_LEVEL)
+        {
+            let st = self.adoption_status(
+                &AdoptionStatusParams {
+                    project_id: Some(spend_project_for_adoption.to_string()),
+                    pack_ref: Some(pack_key_for_adoption),
+                },
+                active_pol.as_ref(),
+            )?;
+            enforce_adoption_level_on_workflow(
+                &mut wf,
+                &mut effective_gates,
+                &cfg,
+                st.effective_level,
+            )?;
+            Some(st.effective_level.as_u8())
+        } else {
+            None
+        };
         let check_ctx =
             self.workflows
                 .build_check_context(&wf, Some(&wf_path), CheckProfile::Standard);
@@ -2248,7 +2474,7 @@ impl Engine {
                 inputs,
                 given_gates: effective_gates,
                 work_item_fingerprint: None,
-                effective_level: None,
+                effective_level: frozen_effective_level,
             },
         };
         self.append_event(&created)?;
@@ -2323,6 +2549,9 @@ impl Engine {
         let Some(checked) = self.checked_workflow_for_run(run_id) else {
             return Ok(());
         };
+        // Rehydrate any prior `KnowledgeConsulted` RAG hits so resumed runs replay cleanly
+        // best-effort: rehydrate RAG replay cache so resumed runs stay deterministic offline.
+        let _ = self.rehydrate_rag_replay(run_id);
 
         let mut finished = false;
         for _ in 0..256 {
@@ -2521,9 +2750,28 @@ impl Engine {
                         finished = true;
                         waited = true;
                     }
-                    Step::ProvisionEnv { .. }
-                    | Step::ReleaseEnv { .. }
-                    | Step::CheckpointToBlob { .. } => {}
+                    Step::ProvisionEnv { step, env_name, .. } => {
+                        let tree = self.resolve_tree_for_run(run_id);
+                        crate::environments::execute_provision_env(
+                            self,
+                            run_id,
+                            &state.config,
+                            &env_name,
+                            &tree,
+                            &step,
+                        )
+                        .await?;
+                    }
+                    Step::ReleaseEnv { env_name, .. } => {
+                        crate::environments::execute_release_env(
+                            self,
+                            run_id,
+                            &env_name,
+                            "run_completed",
+                        )
+                        .await?;
+                    }
+                    Step::CheckpointToBlob { .. } => {}
                 }
             }
             if waited {
@@ -3092,6 +3340,19 @@ impl Engine {
     /// Stops an active run (resumable).
     pub fn stop_run(&self, run_id: &RunId, actor: Actor) -> Result<RunView, ProtocolError> {
         self.release_all_leases_for_run(run_id);
+        for (env_name, prov) in self.take_all_run_environments(run_id) {
+            // best-effort: release active ephemeral environments on run stop/close.
+            let _ = self.compose_envs.release(&prov.stack_id);
+            // best-effort: append environment_released audit event when run log is open.
+            let _ = self.append_next(
+                run_id,
+                Actor::engine(),
+                EventBody::EnvironmentReleased {
+                    env_name,
+                    reason: "run_stopped".to_string(),
+                },
+            );
+        }
         self.append_next(
             run_id,
             actor,
@@ -3126,6 +3387,8 @@ impl Engine {
                 runner_override: params.runner_override.clone(),
             },
         )?;
+        // best-effort: rehydrate recorded RAG snippets for deterministic resume replay.
+        let _ = self.rehydrate_rag_replay(&params.run_id);
         self.drive_run(&params.run_id, actor).await?;
         self.get_run(&params.run_id)
     }
@@ -3188,7 +3451,23 @@ impl Engine {
 
     /// Closes a run permanently without finishing.
     pub fn close_run(&self, run_id: &RunId, actor: Actor) -> Result<RunView, ProtocolError> {
+        for (env_name, prov) in self.take_all_run_environments(run_id) {
+            // best-effort: release active ephemeral environments on run stop/close.
+            let _ = self.compose_envs.release(&prov.stack_id);
+            // best-effort: append environment_released audit event when run log is open.
+            let _ = self.append_next(
+                run_id,
+                Actor::engine(),
+                EventBody::EnvironmentReleased {
+                    env_name,
+                    reason: "run_closed".to_string(),
+                },
+            );
+        }
         self.append_next(run_id, actor, EventBody::RunClosed)?;
+        if let Ok(state) = self.fold_run_state(run_id) {
+            crate::learning::capture_run_completed_signal(self, run_id, &state, None);
+        }
         self.release_all_leases_for_run(run_id);
         self.get_run(run_id)
     }
@@ -3491,6 +3770,99 @@ impl Engine {
         self.compose_envs.active_count()
     }
 
+    /// Returns a reference to the engine's Compose (`bollard`) environment manager.
+    pub fn compose_envs(&self) -> &ComposeEnvManager {
+        &self.compose_envs
+    }
+
+    /// Returns a reference to the engine's Kubernetes (`kube`) environment manager.
+    pub fn k8s_envs(&self) -> &crate::cluster::K8sEnvManager {
+        &self.k8s_envs
+    }
+
+    /// Configures the runtime backend used for ephemeral environments (for example enabling
+    /// real Docker/Podman provisioning via [`ComposeBackend::Bollard`]).
+    pub fn set_compose_backend(&self, backend: ComposeBackend) -> Result<(), ProtocolError> {
+        self.compose_envs.set_backend(backend).map_err(|e| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("environment_backend"),
+                e.to_string(),
+            )
+        })
+    }
+
+    pub(crate) fn record_run_environment(
+        &self,
+        run_id: &RunId,
+        env_name: yunta_domain::id::EnvName,
+        provisioned: ProvisionedEnvironment,
+    ) -> Result<(), ProtocolError> {
+        self.run_environments
+            .lock()
+            .map_err(|_| lock_err())?
+            .insert((run_id.clone(), env_name), provisioned);
+        Ok(())
+    }
+
+    pub(crate) fn take_run_environment(
+        &self,
+        run_id: &RunId,
+        env_name: &yunta_domain::id::EnvName,
+    ) -> Result<Option<ProvisionedEnvironment>, ProtocolError> {
+        Ok(self
+            .run_environments
+            .lock()
+            .map_err(|_| lock_err())?
+            .remove(&(run_id.clone(), env_name.clone())))
+    }
+
+    pub(crate) fn take_all_run_environments(
+        &self,
+        run_id: &RunId,
+    ) -> Vec<(yunta_domain::id::EnvName, ProvisionedEnvironment)> {
+        let Ok(mut guard) = self.run_environments.lock() else {
+            return Vec::new();
+        };
+        let keys: Vec<(RunId, yunta_domain::id::EnvName)> = guard
+            .keys()
+            .filter(|(rid, _)| rid == run_id)
+            .cloned()
+            .collect();
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(prov) = guard.remove(&key) {
+                out.push((key.1, prov));
+            }
+        }
+        out
+    }
+
+    /// Returns all active sandbox forwarder endpoints and `YUNTA_ENV_*` environment variables
+    /// currently provisioned for `run_id`.
+    pub(crate) fn active_run_env_bindings(
+        &self,
+        run_id: &RunId,
+    ) -> (
+        Vec<yunta_sandbox::confinement::EnvEndpoint>,
+        BTreeMap<String, String>,
+    ) {
+        let Ok(guard) = self.run_environments.lock() else {
+            return (Vec::new(), BTreeMap::new());
+        };
+        let mut endpoints = Vec::new();
+        let mut env_vars = BTreeMap::new();
+        for ((rid, _), prov) in guard.iter() {
+            if rid == run_id {
+                endpoints.extend(prov.sandbox_endpoints.iter().cloned());
+                env_vars.extend(yunta_domain::environment::env_vars_for_endpoints(
+                    &prov.endpoints,
+                ));
+            }
+        }
+        (endpoints, env_vars)
+    }
+
     /// Parses `$YUNTA_REPORT` JUnit XML, enforces vacuous-subset rejection, records
     /// `flake_diagnosed` into the run log, and updates `flaky_tests` when a preexisting
     /// base flake is proven (`F_head != empty && F_head <= F_base`).
@@ -3539,13 +3911,28 @@ impl Engine {
         Ok(diagnosis)
     }
 
-    /// Updates project merge queue configuration (`mode`, `on_stale_approval`, `max_repairs`).
+    /// Updates project merge queue configuration override (`mode`, `on_stale_approval`, `max_repairs`).
     pub fn set_merge_queue_config(
         &self,
         cfg: yunta_domain::merge_queue::MergeQueueConfig,
     ) -> Result<(), ProtocolError> {
-        *self.merge_queue_config.lock().map_err(|_| lock_err())? = cfg;
+        *self.merge_queue_config.lock().map_err(|_| lock_err())? = Some(cfg);
         Ok(())
+    }
+
+    /// Returns effective merge queue configuration (explicit override if set, otherwise parsed from project config).
+    pub fn effective_merge_queue_config(
+        &self,
+    ) -> Result<yunta_domain::merge_queue::MergeQueueConfig, ProtocolError> {
+        if let Some(cfg) = self
+            .merge_queue_config
+            .lock()
+            .map_err(|_| lock_err())?
+            .clone()
+        {
+            return Ok(cfg);
+        }
+        Ok(self.load_config().merge_queue)
     }
 
     /// Enqueues a PR into the PR-only merge queue without mutating the finished parent run.
@@ -3568,11 +3955,7 @@ impl Engine {
         &self,
         params: &yunta_protocol::methods::MergeQueueStatusParams,
     ) -> Result<yunta_protocol::methods::MergeQueueStatusView, ProtocolError> {
-        let cfg = self
-            .merge_queue_config
-            .lock()
-            .map_err(|_| lock_err())?
-            .clone();
+        let cfg = self.effective_merge_queue_config()?;
         let store = &*self.store;
         crate::merge_queue::queue_status(store, &cfg, params.project_id.as_deref())
     }
@@ -3616,20 +3999,23 @@ impl Engine {
         crate::merge_queue::verify_queue_item(store, self.blobs.as_ref(), item_id)
     }
 
-    /// Runs one serial reconciliation tick over the PR-only merge queue.
+    /// Runs one serial reconciliation tick over the PR-only merge queue using an explicit
+    /// `rejudgment_passed` verdict (useful for deterministic unit tests).
     pub fn merge_queue_reconcile_tick(
         &self,
         project_id: Option<&str>,
         rejudgment_passed: bool,
     ) -> Result<Option<yunta_domain::merge_queue::MergeQueueItem>, ProtocolError> {
-        let cfg = self
-            .merge_queue_config
-            .lock()
-            .map_err(|_| lock_err())?
-            .clone();
+        let cfg = self.effective_merge_queue_config()?;
         let now = (self.clock)();
         let store = &*self.store;
-        crate::merge_queue::reconcile_next_item(
+        let initial_head = store
+            .list_merge_queue_items(project_id)
+            .map_err(store_err)?
+            .into_iter()
+            .find(|i| i.state == yunta_domain::merge_queue::MergeQueueItemState::Queued)
+            .map(|i| i.pr_head_sha);
+        let res = crate::merge_queue::reconcile_next_item(
             store,
             self.blobs.as_ref(),
             self.forge.as_ref(),
@@ -3637,7 +4023,644 @@ impl Engine {
             project_id,
             rejudgment_passed,
             now,
-        )
+        )?;
+        if let Some(ref item) = res {
+            if item.state == yunta_domain::merge_queue::MergeQueueItemState::Merged {
+                self.record_merge_queue_outcome_hooks(
+                    item,
+                    initial_head.as_deref().unwrap_or(&item.pr_head_sha),
+                );
+            }
+        }
+        Ok(res)
+    }
+
+    /// Runs one real end-to-end PR-only merge queue reconciliation tick:
+    /// 1. Syncs the PR branch via the forge API (never direct `git push` to protected target branches).
+    /// 2. Checks out the synced ref in an isolated temporary worktree and runs real `DeliveryJudge`
+    ///    over the union of current `target_branch` project `guards` and parent run `criteria`
+    ///    (provisioning virgin isolated environments when declared).
+    /// 3. Persists a content-addressed `RejudgmentReceipt`, publishes `yunta/verified`, and merges
+    ///    via `pr_api_strict` (updating clean PR streaks + Phase B learning signals) or spawns a
+    ///    real `yunta/merge-repair` child run (evicting after `max_repairs`).
+    pub async fn merge_queue_reconcile_next(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<Option<yunta_domain::merge_queue::MergeQueueItem>, ProtocolError> {
+        let cfg = self.effective_merge_queue_config()?;
+        let now = (self.clock)();
+        let store = &*self.store;
+        let Some(mut item) = crate::merge_queue::next_queued_item_checked(store, project_id, now)?
+        else {
+            return Ok(None);
+        };
+        let initial_head = item.pr_head_sha.clone();
+
+        // 1. Sync PR branch via forge API (spawn merge_repair / evict on sync conflict).
+        let synced_sha = match crate::merge_queue::sync_queued_item(
+            store,
+            self.forge.as_ref(),
+            &mut item,
+            now,
+        ) {
+            Ok(sha) => sha,
+            Err(sync_err) => {
+                let handled = self
+                    .handle_merge_queue_repair_or_evict(
+                        item,
+                        &cfg,
+                        &format!("forge sync conflict: {}", sync_err.fix),
+                        now,
+                    )
+                    .await?;
+                return Ok(Some(handled));
+            }
+        };
+
+        // 2. Execute real DeliveryJudge over union of target_branch guards + parent criteria.
+        let (rejudgment_passed, failure_summary) = self
+            .evaluate_merge_queue_rejudgment(&item, &synced_sha)
+            .await;
+
+        // 3. Persist RejudgmentReceipt, publish `yunta/verified`, and merge or repair/evict.
+        let updated = crate::merge_queue::finalize_rejudged_item(
+            store,
+            self.blobs.as_ref(),
+            self.forge.as_ref(),
+            &cfg,
+            item,
+            &synced_sha,
+            rejudgment_passed,
+            now,
+        )?;
+
+        if updated.state == yunta_domain::merge_queue::MergeQueueItemState::Merged {
+            self.record_merge_queue_outcome_hooks(&updated, &initial_head);
+            return Ok(Some(updated));
+        }
+
+        if !rejudgment_passed {
+            let handled = self
+                .handle_merge_queue_repair_or_evict(updated, &cfg, &failure_summary, now)
+                .await?;
+            return Ok(Some(handled));
+        }
+
+        Ok(Some(updated))
+    }
+
+    async fn evaluate_merge_queue_rejudgment(
+        &self,
+        item: &yunta_domain::merge_queue::MergeQueueItem,
+        synced_sha: &str,
+    ) -> (bool, String) {
+        let cfg = self.load_config();
+        let mut specs: Vec<yunta_exec::judge::CheckSpec> = Vec::new();
+        let mut gone_checks: Vec<(String, String, String)> = Vec::new();
+        for guard_name in &cfg.guards {
+            if let Some(def) = cfg.commands.get(guard_name) {
+                specs.push(yunta_exec::judge::CheckSpec {
+                    id: format!("guard:{guard_name}"),
+                    proves: format!("target branch guard `{guard_name}` holds"),
+                    command: def.cmd.clone(),
+                    is_guard: true,
+                    is_compile_fast_fail: false,
+                    has_proof_files: false,
+                    report_junit: def.report == yunta_domain::config::CommandReportFormat::JunitXml,
+                    flake_sensitive: def.flake_sensitive,
+                    repeatable: def.repeatable,
+                    environment: def.environment.as_ref().map(|e| e.as_str().to_string()),
+                });
+            }
+        }
+
+        // Union with parent run's workflow invariants, submitted task criteria, and `gone` checks.
+        if let Ok(parent_id) = RunId::parse(&item.run_id) {
+            if let Some(checked) = self.checked_workflow_for_run(&parent_id) {
+                for inv_id in &checked.invariants {
+                    if let Some(node) = checked.workflow.nodes.get(inv_id) {
+                        if let NodeKind::Command(c) = &node.kind {
+                            let (cmd, cmd_spec) = if let Some((_, s)) = &c.script {
+                                (Some(s.clone()), None)
+                            } else if let Some((_, name)) = &c.run {
+                                let def = cfg.commands.get(name);
+                                (def.map(|d| d.cmd.clone()), def)
+                            } else {
+                                (None, None)
+                            };
+                            if let Some(command) = cmd {
+                                specs.push(yunta_exec::judge::CheckSpec {
+                                    id: format!("invariant:{inv_id}"),
+                                    proves: format!("workflow invariant `{inv_id}` holds"),
+                                    command,
+                                    is_guard: true,
+                                    is_compile_fast_fail: false,
+                                    has_proof_files: false,
+                                    report_junit: cmd_spec.is_some_and(|d| {
+                                        d.report == yunta_domain::config::CommandReportFormat::JunitXml
+                                    }),
+                                    flake_sensitive: cmd_spec.is_some_and(|d| d.flake_sensitive),
+                                    repeatable: cmd_spec.is_none_or(|d| d.repeatable),
+                                    environment: cmd_spec
+                                        .and_then(|d| d.environment.as_ref())
+                                        .map(|e| e.as_str().to_string()),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(events) = self.events_for_run(&parent_id) {
+                let (plan, spec) = crate::exec_loop::prompt::latest_plan_and_spec(self, &events);
+                if let Some(tasks_doc) = plan {
+                    for task in &tasks_doc.tasks {
+                        specs.extend(crate::exec_loop::closing::task_check_specs(
+                            task,
+                            &cfg,
+                            spec.as_ref(),
+                        ));
+                        for (id, needle, in_glob, _) in
+                            crate::exec_loop::closing::task_gone_specs(task)
+                        {
+                            gone_checks.push((id, needle, in_glob));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !self.project_root.join(".git").exists() {
+            return (
+                false,
+                "merge queue rejudgment requires a Git repository at project root".to_string(),
+            );
+        }
+
+        let git = self.workspace.git();
+        let checkout_ref = match git.rev_parse(&self.project_root, synced_sha) {
+            Ok(sha) => Ok(sha),
+            Err(err) if synced_sha.starts_with("sync-pr") => git
+                .rev_parse(&self.project_root, &item.branch_name)
+                .map_err(|branch_err| {
+                    format!("{err}; branch `{}`: {branch_err}", item.branch_name)
+                }),
+            Err(err) => {
+                // Attempt to fetch the synced PR commit from the configured forge remote if present.
+                let remote = &cfg.forge.remote;
+                if git
+                    .run(&self.project_root, &["remote", "get-url", remote])
+                    .is_ok()
+                {
+                    // best-effort: fetch updated PR branch commit from remote before re-resolving SHA.
+                    let _ = git.run(&self.project_root, &["fetch", remote, &item.branch_name]);
+                    git.rev_parse(&self.project_root, synced_sha)
+                        .map_err(|e| e.to_string())
+                } else {
+                    Err(err.to_string())
+                }
+            }
+        };
+        let commit_sha = match checkout_ref {
+            Ok(sha) => sha,
+            Err(reason) => {
+                return (
+                    false,
+                    format!("failed to resolve synced PR commit `{synced_sha}`: {reason}"),
+                );
+            }
+        };
+
+        if specs.is_empty() && gone_checks.is_empty() {
+            return (true, String::new());
+        }
+
+        let Ok(tmp_dir) = tempfile::TempDir::new() else {
+            return (
+                false,
+                "failed to create temp worktree for rejudgment".to_string(),
+            );
+        };
+        let wt_path = tmp_dir.path().join("rejudge-tree");
+        if let Err(err) = git.add_worktree(&self.project_root, &wt_path, &commit_sha) {
+            return (
+                false,
+                format!("failed to checkout synced PR worktree: {err}"),
+            );
+        }
+
+        // Provision virgin isolated environments via shared helper (enforces `parallel_environments` + `seed_command`).
+        let needed_envs: Vec<yunta_domain::id::EnvName> = specs
+            .iter()
+            .filter_map(|s| s.environment.as_deref())
+            .filter_map(|raw| yunta_domain::id::EnvName::parse(raw).ok())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let synth_run_id = RunId::parse(&item.run_id).unwrap_or_else(|_| RunId::example());
+        let nonce = u64::try_from(self.bump_counter()).unwrap_or(1);
+        let virgin_lease = if !needed_envs.is_empty() {
+            match crate::environments::provision_virgin_envs_for_delivery(
+                self,
+                &synth_run_id,
+                &cfg,
+                &needed_envs,
+                &wt_path,
+                nonce,
+            )
+            .await
+            {
+                Ok(lease) => Some(lease),
+                Err(err) => {
+                    // best-effort: remove temporary rejudgment worktree on provisioning failure.
+                    let _ = git.remove_worktree(&self.project_root, &wt_path);
+                    return (
+                        false,
+                        format!(
+                            "failed to provision virgin environments for rejudgment: {}",
+                            err.fix
+                        ),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut failures: Vec<String> = Vec::new();
+        for (id, needle, in_glob) in &gone_checks {
+            if crate::exec_loop::judge::evaluate_gone_criterion(&wt_path, needle, in_glob) {
+                failures.push(format!("{id} (gone_still_present)"));
+            }
+        }
+
+        if !specs.is_empty() {
+            let session_dir = tmp_dir.path().join("session");
+            let empty_secrets = BTreeMap::new();
+            let session_mark = format!("mq-rejudge-{}", item.item_id);
+            let conf_res = crate::exec_loop::confinement::build_command_confinement(
+                &crate::exec_loop::confinement::CommandConfinementInput {
+                    tree: &wt_path,
+                    project_root: &self.project_root,
+                    data_dir: &self.data_dir,
+                    session_dir: &session_dir,
+                    session_mark: &session_mark,
+                    step_id: Some("merge-queue-rejudgment"),
+                    writable_tree: true,
+                    config: &cfg,
+                    secrets: &empty_secrets,
+                    proxy: None,
+                    external_sandbox: self.external_sandbox,
+                    helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
+                },
+            );
+            match conf_res {
+                Ok(mut confinement) => {
+                    if let Some(ref lease) = virgin_lease {
+                        crate::exec_loop::confinement::apply_env_endpoints(
+                            &mut confinement,
+                            &lease.sandbox_endpoints,
+                            &lease.env_vars,
+                        );
+                    }
+                    let redactor = self.active_redactor();
+                    let judge_out = yunta_exec::judge::judge_phase(
+                        yunta_exec::judge::JudgmentPhase::Delivery,
+                        &specs,
+                        &confinement,
+                        &yunta_exec::judge::JudgeOptions {
+                            session_mark: &session_mark,
+                            timeout: Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
+                            inline_limit: MAX_STORED_OUTPUT_BYTES as usize,
+                            redactor: &redactor,
+                            clone_ms: 0,
+                        },
+                    )
+                    .await;
+                    match judge_out {
+                        Ok(outcome) if outcome.passed => {}
+                        Ok(outcome) => {
+                            for v in &outcome.verdicts {
+                                if v.status != yunta_exec::judge::CheckStatus::Green {
+                                    let status_label = match v.status {
+                                        yunta_exec::judge::CheckStatus::Green => "green",
+                                        yunta_exec::judge::CheckStatus::Red => "red",
+                                        yunta_exec::judge::CheckStatus::NoResult => "no_result",
+                                        yunta_exec::judge::CheckStatus::Skipped => "skipped",
+                                    };
+                                    failures.push(format!("{} ({status_label})", v.id));
+                                }
+                            }
+                        }
+                        Err(err) => failures.push(format!("judge error: {err}")),
+                    }
+                }
+                Err(err) => failures.push(format!("confinement setup failed: {err}")),
+            }
+        }
+
+        if let Some(ref lease) = virgin_lease {
+            crate::environments::release_virgin_envs(self, &lease.stack_ids).await;
+        }
+        // best-effort: remove temporary rejudgment worktree after verdicts are collected.
+        let _ = git.remove_worktree(&self.project_root, &wt_path);
+
+        if failures.is_empty() {
+            (true, String::new())
+        } else {
+            (
+                false,
+                format!("delivery rejudgment failed: {}", failures.join(", ")),
+            )
+        }
+    }
+
+    async fn handle_merge_queue_repair_or_evict(
+        &self,
+        item: yunta_domain::merge_queue::MergeQueueItem,
+        cfg: &yunta_domain::merge_queue::MergeQueueConfig,
+        failure_summary: &str,
+        now: Timestamp,
+    ) -> Result<yunta_domain::merge_queue::MergeQueueItem, ProtocolError> {
+        let store = &*self.store;
+        if item.repair_count >= cfg.max_repairs {
+            return crate::merge_queue::evict_item(
+                store,
+                self.forge.as_ref(),
+                &yunta_protocol::methods::MergeQueueEvictParams {
+                    item_id: item.item_id.clone(),
+                    reason: format!(
+                        "exhausted max_repairs ({}) for PR #{}: {failure_summary}",
+                        cfg.max_repairs, item.pr_number
+                    ),
+                },
+                now,
+            );
+        }
+
+        // Resolve target_branch guard baseline SHA.
+        let guard_baseline_sha = self
+            .workspace
+            .git()
+            .rev_parse(&self.project_root, &item.target_branch)
+            .or_else(|_| self.workspace.git().rev_parse(&self.project_root, "HEAD"))
+            .unwrap_or_else(|_| item.pr_head_sha.clone());
+
+        // Spawn a real `yunta/merge-repair` (or `merge-repair`) child run when installed.
+        let repair_wf = ["yunta/merge-repair", "merge-repair"]
+            .into_iter()
+            .find(|name| self.workflows.get_with_path(name, None).is_ok());
+
+        if let Some(wf_name) = repair_wf {
+            let mut inputs = BTreeMap::new();
+            inputs.insert("merge_repair_item_id".to_string(), item.item_id.clone());
+            inputs.insert("parent_run_id".to_string(), item.run_id.clone());
+            inputs.insert("pr_number".to_string(), item.pr_number.to_string());
+            inputs.insert("branch_name".to_string(), item.branch_name.clone());
+            inputs.insert("guard_baseline_sha".to_string(), guard_baseline_sha.clone());
+            inputs.insert("failure_summary".to_string(), failure_summary.to_string());
+            let repair_base_sha = self
+                .workspace
+                .git()
+                .rev_parse(&self.project_root, &item.pr_head_sha)
+                .or_else(|_| {
+                    self.workspace
+                        .git()
+                        .rev_parse(&self.project_root, &item.branch_name)
+                })
+                .ok()
+                .or_else(|| Some(guard_baseline_sha.clone()));
+            let mut inherited_criteria = Vec::new();
+            if let Ok(parent_id) = RunId::parse(&item.run_id) {
+                if let Ok(parent_events) = self.events_for_run(&parent_id) {
+                    let (plan, _) =
+                        crate::exec_loop::prompt::latest_plan_and_spec(self, &parent_events);
+                    if let Some(tasks_doc) = plan {
+                        for task in tasks_doc.tasks {
+                            for crit in task.criteria {
+                                let proves = match crit {
+                                    yunta_domain::document::TaskCriterion::Cmd {
+                                        proves, ..
+                                    }
+                                    | yunta_domain::document::TaskCriterion::Run {
+                                        proves, ..
+                                    }
+                                    | yunta_domain::document::TaskCriterion::Gone {
+                                        proves, ..
+                                    } => proves,
+                                };
+                                inherited_criteria.push(proves);
+                            }
+                        }
+                    }
+                }
+            }
+            let req = RunRequest {
+                workflow: wf_name.to_string(),
+                request: Some(format!(
+                    "Repair PR #{} ({}) against `{}`: {failure_summary}",
+                    item.pr_number, item.branch_name, item.target_branch
+                )),
+                inputs,
+                gates: BTreeMap::new(),
+                ask_always: false,
+                runners: BTreeMap::new(),
+                base: repair_base_sha.clone(),
+                with_changes: false,
+                idempotency_key: Some(format!(
+                    "merge-repair:{}:{}",
+                    item.item_id,
+                    item.repair_count + 1
+                )),
+            };
+            let child = self
+                .start_run_for_project(&req, Some(&item.project_id), Actor::engine())
+                .await?;
+            // best-effort: bind repair child run to existing PR branch name.
+            let _ = self.bind_run_branch(
+                &child.id,
+                &item.branch_name,
+                self.load_config().forge.remote,
+            );
+            let child_tree = self.resolve_tree_for_run(&child.id);
+            let diff_base = repair_base_sha.as_deref().unwrap_or(&guard_baseline_sha);
+            let changed_files =
+                crate::exec_loop::compute_run_changed_paths(self, &child_tree, diff_base);
+            let modified_code_files: Vec<String> = changed_files
+                .into_iter()
+                .filter(|p| {
+                    let norm = p.trim().trim_start_matches("./");
+                    !norm.ends_with(".md") && !norm.starts_with("docs/")
+                })
+                .collect();
+            let real_repaired_sha = if child.status == RunStatus::Finished
+                && child.outcome == Some(yunta_domain::event::RunOutcome::Delivered)
+            {
+                self.events_for_run(&child.id)
+                    .ok()
+                    .map(|evs| {
+                        let mut st = RunState::default();
+                        for e in &evs {
+                            st = fold(st, e);
+                        }
+                        st.head_commit
+                    })
+                    .filter(|s| {
+                        !s.is_empty()
+                            && s != &guard_baseline_sha
+                            && s != &item.pr_head_sha
+                            && repair_base_sha.as_deref() != Some(s.as_str())
+                    })
+            } else {
+                None
+            };
+            if let Some(repaired_sha) = real_repaired_sha {
+                let spec = yunta_domain::merge_queue::MergeRepairSpec {
+                    parent_run_id: item.run_id.clone(),
+                    pr_number: item.pr_number,
+                    branch_name: item.branch_name.clone(),
+                    guard_baseline_sha,
+                    inherited_criteria,
+                    modified_code_files,
+                };
+                return crate::merge_queue::record_merge_repair(
+                    store,
+                    self.forge.as_ref(),
+                    cfg,
+                    &item.item_id,
+                    &spec,
+                    &repaired_sha,
+                    now,
+                );
+            }
+            // Repair run did not deliver a new commit (waiting on human decision or failed/no-changes).
+            // Never fabricate a synthetic SHA; record attempt count or evict when max_repairs is reached.
+            let mut repairing = item;
+            repairing.repair_count = repairing.repair_count.saturating_add(1);
+            if !matches!(child.status, RunStatus::Waiting | RunStatus::Running)
+                && repairing.repair_count >= cfg.max_repairs
+            {
+                return crate::merge_queue::evict_item(
+                    store,
+                    self.forge.as_ref(),
+                    &yunta_protocol::methods::MergeQueueEvictParams {
+                        item_id: repairing.item_id.clone(),
+                        reason: format!(
+                            "merge-repair child run `{}` failed to produce a verified fix commit: {failure_summary}",
+                            child.id.as_str()
+                        ),
+                    },
+                    now,
+                );
+            }
+            repairing.state = yunta_domain::merge_queue::MergeQueueItemState::Repairing;
+            repairing.updated_at_ms = now.as_millis();
+            store
+                .upsert_merge_queue_item(&repairing)
+                .map_err(store_err)?;
+            store
+                .append_merge_queue_event(
+                    &repairing.item_id,
+                    now.as_millis(),
+                    yunta_domain::merge_queue::MergeQueueEventKind::RepairSpawned,
+                    &format!(
+                        "merge-repair child run `{}` spawned (status: {})",
+                        child.id.as_str(),
+                        match child.status {
+                            RunStatus::Waiting => "waiting",
+                            RunStatus::Running => "running",
+                            RunStatus::Finished => "finished_no_commit",
+                            RunStatus::Stopped => "stopped",
+                            RunStatus::Closed => "closed",
+                        }
+                    ),
+                    Some(&repairing.pr_head_sha),
+                    repairing.rejudgment_receipt.as_ref(),
+                )
+                .map_err(store_err)?;
+            return Ok(repairing);
+        }
+
+        // No repair workflow installed: transition item to `Repairing` and record audit event.
+        let mut repairing = item;
+        repairing.state = yunta_domain::merge_queue::MergeQueueItemState::Repairing;
+        repairing.updated_at_ms = now.as_millis();
+        store
+            .upsert_merge_queue_item(&repairing)
+            .map_err(store_err)?;
+        store
+            .append_merge_queue_event(
+                &repairing.item_id,
+                now.as_millis(),
+                yunta_domain::merge_queue::MergeQueueEventKind::RepairSpawned,
+                failure_summary,
+                Some(&repairing.pr_head_sha),
+                repairing.rejudgment_receipt.as_ref(),
+            )
+            .map_err(store_err)?;
+        Ok(repairing)
+    }
+
+    fn record_merge_queue_outcome_hooks(
+        &self,
+        item: &yunta_domain::merge_queue::MergeQueueItem,
+        initial_head_sha: &str,
+    ) {
+        let mut had_external_commits = false;
+        let mut pack_key = "project/default".to_string();
+        if let Ok(run_id) = RunId::parse(&item.run_id) {
+            if let Ok(events) = self.events_for_run(&run_id) {
+                let mut state = RunState::default();
+                for ev in &events {
+                    state = fold(state, ev);
+                }
+                if let Some(wf) = state.workflow.as_ref() {
+                    let s = wf.as_str();
+                    pack_key = if s.contains('/') {
+                        s.to_string()
+                    } else {
+                        format!("project/{s}")
+                    };
+                }
+                // Detect human commits pushed onto the PR branch outside Yunta's authored head commit.
+                if item.repair_count == 0
+                    && !state.head_commit.is_empty()
+                    && state.head_commit != "0000000000000000000000000000000000000000"
+                    && !initial_head_sha.is_empty()
+                    && initial_head_sha != state.head_commit
+                {
+                    // Ignore purely synthetic test SHAs that do not look like hex commits when base_sha is real.
+                    let both_hex = initial_head_sha.len() >= 7
+                        && initial_head_sha.chars().all(|c| c.is_ascii_hexdigit())
+                        && state.head_commit.len() >= 7
+                        && state.head_commit.chars().all(|c| c.is_ascii_hexdigit());
+                    if both_hex {
+                        had_external_commits = true;
+                    }
+                }
+            }
+        }
+        let had_repair = item.repair_count > 0;
+        if had_external_commits || had_repair {
+            // best-effort: reset clean PR streak when repair or external rework occurred.
+            let _ = self
+                .store
+                .set_clean_pr_streak(&item.project_id, &pack_key, 0);
+        } else if let Ok(current) = self.store.get_clean_pr_streak(&item.project_id, &pack_key) {
+            // best-effort: increment clean PR streak after clean merge.
+            let _ = self.store.set_clean_pr_streak(
+                &item.project_id,
+                &pack_key,
+                current.saturating_add(1),
+            );
+        }
+        crate::learning::capture_merge_outcome_signal(
+            self,
+            &item.project_id,
+            &item.run_id,
+            item.pr_number,
+            had_repair,
+            had_external_commits,
+        );
     }
 
     /// Records a `yunta/merge-repair` child run attempt on a merge queue item.
@@ -3647,11 +4670,7 @@ impl Engine {
         spec: &yunta_domain::merge_queue::MergeRepairSpec,
         repaired_head_sha: &str,
     ) -> Result<yunta_domain::merge_queue::MergeQueueItem, ProtocolError> {
-        let cfg = self
-            .merge_queue_config
-            .lock()
-            .map_err(|_| lock_err())?
-            .clone();
+        let cfg = self.effective_merge_queue_config()?;
         let now = (self.clock)();
         let store = &*self.store;
         crate::merge_queue::record_merge_repair(
@@ -4698,17 +5717,52 @@ impl Engine {
         }))
     }
 
-    /// Validates a multi-repository [`yunta_domain::initiative::InitiativeSpec`].
+    /// Validates a multi-repository [`yunta_domain::initiative::InitiativeSpec`], including
+    /// DAG acyclicity, `${stages.<id>.*}` output visibility, and registered `(project_id, workflow)`
+    /// availability whenever projects are registered in the control store.
     pub fn initiative_check(
         &self,
         spec: &yunta_domain::initiative::InitiativeSpec,
     ) -> yunta_protocol::methods::InitiativeCheckResult {
-        match yunta_domain::initiative::check_initiative_spec(spec) {
-            Ok(()) => yunta_protocol::methods::InitiativeCheckResult {
-                ok: true,
-                errors: Vec::new(),
-            },
-            Err(errors) => yunta_protocol::methods::InitiativeCheckResult { ok: false, errors },
+        let mut errors = match yunta_domain::initiative::check_initiative_spec(spec) {
+            Ok(()) => Vec::new(),
+            Err(errs) => errs,
+        };
+        if let Ok(projects) = self.store.list_projects() {
+            if !projects.is_empty() {
+                let by_id: BTreeMap<String, String> = projects.into_iter().collect();
+                for stage in &spec.stages {
+                    if stage.project_id == "default" {
+                        if let Err(err) = self.workflows.get_with_path(&stage.workflow, None) {
+                            errors.push(format!(
+                                "stage `{}` workflow `{}` in `default` project invalid: {}",
+                                stage.id, stage.workflow, err.fix
+                            ));
+                        }
+                        continue;
+                    }
+                    match by_id.get(&stage.project_id) {
+                        None => errors.push(format!(
+                            "stage `{}` targets unregistered project `{}`",
+                            stage.id, stage.project_id
+                        )),
+                        Some(root) => {
+                            let ws =
+                                WorkflowStore::new(PathBuf::from(root), self.person_root.clone());
+                            if let Err(err) = ws.get_with_path(&stage.workflow, None) {
+                                errors.push(format!(
+                                    "stage `{}` workflow `{}` not found or invalid in project `{}`: {}",
+                                    stage.id, stage.workflow, stage.project_id, err.fix
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        yunta_protocol::methods::InitiativeCheckResult {
+            ok: errors.is_empty(),
+            errors,
         }
     }
 
@@ -4717,10 +5771,11 @@ impl Engine {
         &self,
         spec: &yunta_domain::initiative::InitiativeSpec,
     ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
-        if let Err(errors) = yunta_domain::initiative::check_initiative_spec(spec) {
+        let check = self.initiative_check(spec);
+        if !check.ok {
             return Err(ProtocolError::invalid(
                 "initiative_invalid",
-                errors.join("; "),
+                check.errors.join("; "),
             ));
         }
         let now_ms = (self.clock)().as_millis();
@@ -4729,6 +5784,34 @@ impl Engine {
         store.upsert_initiative(spec, &view).map_err(store_err)?;
         store
             .append_initiative_event(&spec.id, now_ms, "initiative defined")
+            .map_err(store_err)?;
+        Ok(view)
+    }
+
+    /// Associates a real spawned child `run_id` with a stage inside an initiative.
+    pub fn initiative_set_stage_run(
+        &self,
+        id: &str,
+        stage_id: &str,
+        run_id: &str,
+    ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
+        let now_ms = (self.clock)().as_millis();
+        let store = &*self.store;
+        let (spec, mut view) = store
+            .get_initiative(id)
+            .map_err(store_err)?
+            .ok_or_else(|| ProtocolError::not_found("initiative", id))?;
+        if let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) {
+            rt.run_id = Some(run_id.to_string());
+        }
+        view.updated_at_ms = now_ms;
+        store.upsert_initiative(&spec, &view).map_err(store_err)?;
+        store
+            .append_initiative_event(
+                id,
+                now_ms,
+                &format!("stage `{stage_id}` spawned child run `{run_id}`"),
+            )
             .map_err(store_err)?;
         Ok(view)
     }
@@ -4987,6 +6070,7 @@ impl Engine {
             if let EventBody::RunCreated {
                 workflow_digest,
                 config,
+                effective_level,
                 ..
             } = ev.body
             {
@@ -4996,6 +6080,16 @@ impl Engine {
                 if let Some(pol) = self.active_policy() {
                     let mut dummy_gates = BTreeMap::new();
                     enforce_ask_floor(&mut wf, &mut dummy_gates, &pol);
+                }
+                if let Some(lvl) = effective_level {
+                    let mut dummy_gates = BTreeMap::new();
+                    enforce_adoption_level_on_workflow(
+                        &mut wf,
+                        &mut dummy_gates,
+                        &config,
+                        AdoptionLevel::from_u8(lvl),
+                    )
+                    .ok()?;
                 }
                 let wf_path = self.run_workflow_path(run_id);
                 let ctx = self.workflows.build_check_context(
@@ -5221,6 +6315,114 @@ fn enforce_ask_floor(
             }
         }
     }
+}
+
+/// Enforces gradual adoption rules directly on a workflow AST before execution:
+/// - Level 0 (`ReproOnly`): every edit agent node must use `scope: test_paths`, and any
+///   editing workflow requires non-empty `workspace.test_paths`.
+/// - Levels 0–1 (`<= GuardedUnproven`): raises `ask` to `Always` on every non-`external`
+///   gate showing `tasks` or `changes` (leaving `external` gates untouched).
+fn enforce_adoption_level_on_workflow(
+    wf: &mut Workflow,
+    given_gates: &mut BTreeMap<yunta_domain::id::GateId, OptionId>,
+    cfg: &Config,
+    level: AdoptionLevel,
+) -> Result<(), ProtocolError> {
+    use yunta_domain::config::AskPolicy;
+    use yunta_domain::workflow::{PermissionsMode, ReadKind, ScopeSpec};
+
+    if level == AdoptionLevel::ReproOnly {
+        for (nid, node) in &wf.nodes {
+            match &node.kind {
+                NodeKind::Agent(agent) if agent.permissions == PermissionsMode::Edit => {
+                    if cfg.workspace.test_paths.is_empty() {
+                        return Err(ProtocolError::refused(
+                            "adoption_level_0_test_paths_required",
+                            format!(
+                                "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths` before running edit node `{nid}`"
+                            ),
+                        ));
+                    }
+                    if !matches!(agent.scope, Some((_, ScopeSpec::TestPaths))) {
+                        return Err(ProtocolError::refused(
+                            "adoption_level_0_scope_test_paths",
+                            format!(
+                                "Adoption Level 0 (repro_only) requires `scope: test_paths` on edit node `{nid}`"
+                            ),
+                        ));
+                    }
+                }
+                NodeKind::Tasks(_) if cfg.workspace.test_paths.is_empty() => {
+                    return Err(ProtocolError::refused(
+                        "adoption_level_0_test_paths_required",
+                        format!(
+                            "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths` before running tasks node `{nid}`"
+                        ),
+                    ));
+                }
+                NodeKind::Command(cmd) if cmd.permissions == PermissionsMode::Edit => {
+                    if cfg.workspace.test_paths.is_empty() {
+                        return Err(ProtocolError::refused(
+                            "adoption_level_0_test_paths_required",
+                            format!(
+                                "Adoption Level 0 (repro_only) requires non-empty `workspace.test_paths` before running edit command node `{nid}`"
+                            ),
+                        ));
+                    }
+                    if !matches!(cmd.scope, Some((_, ScopeSpec::TestPaths))) {
+                        return Err(ProtocolError::refused(
+                            "adoption_level_0_scope_test_paths",
+                            format!(
+                                "Adoption Level 0 (repro_only) requires `scope: test_paths` on edit command node `{nid}`"
+                            ),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if level <= AdoptionLevel::GuardedUnproven {
+        let task_doc_outputs: BTreeSet<(NodeId, yunta_domain::id::OutputName)> = wf
+            .nodes
+            .iter()
+            .flat_map(|(nid, node)| {
+                node.declared_outputs()
+                    .into_iter()
+                    .filter(|(_, ty)| {
+                        *ty == yunta_domain::workflow::OutputType::Document(
+                            yunta_domain::document::DocumentKind::Tasks,
+                        )
+                    })
+                    .map(move |(out, _)| (nid.clone(), out))
+            })
+            .collect();
+        for (nid, node) in &mut wf.nodes {
+            if let NodeKind::Gate(gate) = &mut node.kind {
+                if gate.external.is_some() {
+                    continue;
+                }
+                let shows_tasks_or_changes = gate.shows.iter().any(|r| match &r.kind {
+                    ReadKind::Changes => true,
+                    ReadKind::NodeOutput {
+                        node: prod, output, ..
+                    } => {
+                        output.as_str() == "tasks"
+                            || task_doc_outputs.contains(&(prod.clone(), output.clone()))
+                    }
+                    _ => false,
+                });
+                if shows_tasks_or_changes {
+                    gate.ask = Some(AskPolicy::Always);
+                    if let Ok(gid) = yunta_domain::id::GateId::parse(nid.as_str()) {
+                        given_gates.remove(&gid);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn resolve_question_answers(

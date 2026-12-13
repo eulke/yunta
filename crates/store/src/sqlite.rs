@@ -749,7 +749,8 @@ impl SqliteStore {
         Ok(out)
     }
 
-    /// Records or updates one flaky test observation in `flaky_tests`.
+    /// Records or updates one flaky test observation in `flaky_tests` using a 7-day rolling
+    /// window and the shared quarantine rule (`failures >= 3` and `rate >= 5%`).
     pub fn upsert_flaky_test(
         &self,
         project_id: &str,
@@ -757,27 +758,76 @@ impl SqliteStore {
         last_seen_ms: i64,
         quarantined: bool,
     ) -> Result<(), StoreError> {
+        /// Rolling 7-day window in milliseconds for flaky test failure-rate calculation.
+        const FLAKY_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
+
         let conn = self.lock()?;
+        let existing: Option<(i64, i64, i64, i64)> = conn
+            .prepare_cached(
+                "SELECT failures, total_runs, window_started_ms, quarantined
+                 FROM flaky_tests WHERE project_id = ?1 AND test_id = ?2",
+            )?
+            .query_row(params![project_id, test_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()?;
+
+        let (failures, total_runs, window_started_ms, prev_q) = match existing {
+            Some((prev_f, prev_t, prev_win, prev_q))
+                if prev_win > 0 && last_seen_ms.saturating_sub(prev_win) <= FLAKY_WINDOW_MS =>
+            {
+                (
+                    prev_f.saturating_add(1),
+                    prev_t.saturating_add(1),
+                    prev_win,
+                    prev_q != 0,
+                )
+            }
+            _ => (1, 1, last_seen_ms, false),
+        };
+
+        // Include recent project finished runs in the rolling window so failure rate reflects real volume.
+        let window_runs: i64 = conn
+            .prepare_cached(
+                "SELECT COUNT(*) FROM runs WHERE project_id = ?1 AND updated_at_ms >= ?2",
+            )?
+            .query_row(params![project_id, window_started_ms], |r| r.get(0))
+            .unwrap_or(0);
+        let eff_total = total_runs.max(window_runs).max(failures);
+        let f_u32 = u32::try_from(failures).unwrap_or(u32::MAX);
+        let t_u32 = u32::try_from(eff_total).unwrap_or(u32::MAX);
+        let (rule_quarantined, _) = yunta_domain::metrics::qualifies_for_quarantine(f_u32, t_u32);
+        let is_quarantined = quarantined || prev_q || rule_quarantined;
+
         conn.prepare_cached(
-            "INSERT OR REPLACE INTO flaky_tests (project_id, test_id, last_seen_ms, quarantined)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO flaky_tests (project_id, test_id, last_seen_ms, quarantined, failures, total_runs, window_started_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(project_id, test_id) DO UPDATE SET
+               last_seen_ms = excluded.last_seen_ms,
+               quarantined = excluded.quarantined,
+               failures = excluded.failures,
+               total_runs = excluded.total_runs,
+               window_started_ms = excluded.window_started_ms",
         )?
         .execute(params![
             project_id,
             test_id,
             last_seen_ms,
-            i64::from(u8::from(quarantined)),
+            i64::from(u8::from(is_quarantined)),
+            failures,
+            eff_total,
+            window_started_ms,
         ])?;
         Ok(())
     }
 
-    /// Lists flaky test rows from `flaky_tests`.
+    /// Lists flaky test rows from `flaky_tests` with real persisted failure counts and rates.
     pub fn list_flaky_tests(
         &self,
     ) -> Result<Vec<yunta_domain::metrics::FlakyTestRecord>, StoreError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare_cached(
-            "SELECT project_id, test_id, last_seen_ms, quarantined
+            "SELECT project_id, test_id, last_seen_ms, quarantined, failures, total_runs
              FROM flaky_tests ORDER BY project_id ASC, test_id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -786,18 +836,24 @@ impl SqliteStore {
                 r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
                 r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (project_id, test_id, last_seen_ms, q) = row?;
-            let quarantined = q != 0;
+            let (project_id, test_id, last_seen_ms, q, failures_i, total_i) = row?;
+            let failures = u32::try_from(failures_i.max(0)).unwrap_or(u32::MAX);
+            let total_runs = u32::try_from(total_i.max(failures_i).max(1)).unwrap_or(u32::MAX);
+            let (rule_q, failure_rate_bps) =
+                yunta_domain::metrics::qualifies_for_quarantine(failures, total_runs);
+            let quarantined = q != 0 || rule_q;
             out.push(yunta_domain::metrics::FlakyTestRecord {
                 project_id,
                 test_id,
-                failures: if quarantined { 3 } else { 1 },
-                total_runs: 10,
-                failure_rate_bps: if quarantined { 3_000 } else { 1_000 },
+                failures,
+                total_runs,
+                failure_rate_bps,
                 quarantined,
                 last_seen_ms,
             });
@@ -806,19 +862,48 @@ impl SqliteStore {
     }
 
     /// Computes a fast SQL-backed four-quadrant [`yunta_domain::metrics::MetricsSummaryView`]
-    /// over `runs` and `flaky_tests` (completes well under 200 ms even over 10,000 runs).
+    /// over `runs`, `flaky_tests`, and `audit` with a true SQL median duration
+    /// (completes well under 200 ms even over 10,000 runs).
     pub fn compute_metrics_summary(
         &self,
     ) -> Result<yunta_domain::metrics::MetricsSummaryView, StoreError> {
+        /// Reference baseline price in cents per 1M weighted tokens when per-run cost is unset.
+        const BASELINE_CENTS_PER_MILLION_TOKENS: u64 = 300;
+        /// One million tokens scaling divisor for cost estimation.
+        const ONE_MILLION_TOKENS: u64 = 1_000_000;
+
+        struct RunMetricsAgg {
+            total_runs: i64,
+            running_runs: i64,
+            waiting_runs: i64,
+            finished_runs: i64,
+            delivered_runs: i64,
+            total_reroutes: i64,
+            open_findings: i64,
+            confined_runs: i64,
+            untrusted_gated_runs: i64,
+            engine_faults: i64,
+            total_weighted_tokens: i64,
+            total_cache_read_tokens: i64,
+            recorded_cost_cents: i64,
+        }
+
         let conn = self.lock()?;
-        let (total_runs, running_runs, waiting_runs, finished_runs, delivered_runs, avg_dur_ms): (
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-        ) = conn
+        let RunMetricsAgg {
+            total_runs,
+            running_runs,
+            waiting_runs,
+            finished_runs,
+            delivered_runs,
+            total_reroutes,
+            open_findings,
+            confined_runs,
+            untrusted_gated_runs,
+            engine_faults,
+            total_weighted_tokens,
+            total_cache_read_tokens,
+            recorded_cost_cents,
+        } = conn
             .prepare_cached(
                 "SELECT
                 COUNT(*),
@@ -826,19 +911,53 @@ impl SqliteStore {
                 COALESCE(SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN status = 'finished' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN outcome = 'delivered' THEN 1 ELSE 0 END), 0),
-                COALESCE(CAST(AVG(CASE WHEN updated_at_ms >= created_at_ms THEN updated_at_ms - created_at_ms ELSE 0 END) AS INTEGER), 0)
+                COALESCE(SUM(reroutes), 0),
+                COALESCE(SUM(open_findings), 0),
+                COALESCE(SUM(CASE WHEN confined != 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN untrusted_gated != 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(engine_faults), 0),
+                COALESCE(SUM(weighted_tokens), 0),
+                COALESCE(SUM(cache_read_tokens), 0),
+                COALESCE(SUM(estimated_cost_cents), 0)
              FROM runs",
             )?
             .query_row([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
+                Ok(RunMetricsAgg {
+                    total_runs: r.get(0)?,
+                    running_runs: r.get(1)?,
+                    waiting_runs: r.get(2)?,
+                    finished_runs: r.get(3)?,
+                    delivered_runs: r.get(4)?,
+                    total_reroutes: r.get(5)?,
+                    open_findings: r.get(6)?,
+                    confined_runs: r.get(7)?,
+                    untrusted_gated_runs: r.get(8)?,
+                    engine_faults: r.get(9)?,
+                    total_weighted_tokens: r.get(10)?,
+                    total_cache_read_tokens: r.get(11)?,
+                    recorded_cost_cents: r.get(12)?,
+                })
             })?;
+
+        // True statistical median duration over finished runs in SQLite without loading rows into Rust.
+        let median_dur_ms: u64 = if finished_runs <= 0 {
+            0
+        } else {
+            let offset = (finished_runs - 1) / 2;
+            let limit: i64 = if finished_runs % 2 == 0 { 2 } else { 1 };
+            let mut stmt = conn.prepare_cached(
+                "SELECT CASE WHEN updated_at_ms >= created_at_ms THEN updated_at_ms - created_at_ms ELSE 0 END AS dur
+                 FROM runs WHERE status = 'finished' ORDER BY dur ASC LIMIT ?1 OFFSET ?2",
+            )?;
+            let vals: Vec<i64> = stmt
+                .query_map(params![limit, offset], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            match vals.as_slice() {
+                [a, b] => u64::try_from((*a + *b) / 2).unwrap_or(0),
+                [a] => u64::try_from(*a).unwrap_or(0),
+                _ => 0,
+            }
+        };
 
         let quarantined_flaky: i64 = conn
             .prepare_cached(
@@ -846,9 +965,22 @@ impl SqliteStore {
             )?
             .query_row([], |r| r.get(0))?;
 
+        let policy_refusals: i64 = conn
+            .prepare_cached("SELECT COUNT(*) FROM audit WHERE allowed = 0")?
+            .query_row([], |r| r.get(0))?;
+
         let total_u = u64::try_from(total_runs).unwrap_or(0);
         let finished_u = u64::try_from(finished_runs).unwrap_or(0);
         let delivered_u = u64::try_from(delivered_runs).unwrap_or(0);
+        let weighted_u = u64::try_from(total_weighted_tokens).unwrap_or(0);
+        let cache_u = u64::try_from(total_cache_read_tokens).unwrap_or(0);
+        let avg_tokens = weighted_u.checked_div(total_u).unwrap_or(0);
+        let recorded_cost_u = u64::try_from(recorded_cost_cents).unwrap_or(0);
+        let estimated_cost_cents = if recorded_cost_u > 0 {
+            recorded_cost_u
+        } else {
+            weighted_u.saturating_mul(BASELINE_CENTS_PER_MILLION_TOKENS) / ONE_MILLION_TOKENS
+        };
         let clean_bps = delivered_u
             .saturating_mul(10_000)
             .checked_div(finished_u)
@@ -862,25 +994,25 @@ impl SqliteStore {
                 waiting_runs: u64::try_from(waiting_runs).unwrap_or(0),
                 finished_runs: finished_u,
                 delivered_runs: delivered_u,
-                median_duration_ms: u64::try_from(avg_dur_ms).unwrap_or(0),
+                median_duration_ms: median_dur_ms,
             }),
             quality_rework: Some(yunta_domain::metrics::QualityReworkMetrics {
-                total_reroutes: 0,
-                open_findings: 0,
+                total_reroutes: u64::try_from(total_reroutes).unwrap_or(0),
+                open_findings: u64::try_from(open_findings).unwrap_or(0),
                 quarantined_flaky_tests: u64::try_from(quarantined_flaky).unwrap_or(0),
                 clean_delivery_rate_bps: clean_bps,
             }),
             harness_health: Some(yunta_domain::metrics::HarnessHealthMetrics {
-                confined_runs: total_u,
-                untrusted_gated_runs: 0,
-                policy_refusals: 0,
-                engine_faults: 0,
+                confined_runs: u64::try_from(confined_runs).unwrap_or(0),
+                untrusted_gated_runs: u64::try_from(untrusted_gated_runs).unwrap_or(0),
+                policy_refusals: u64::try_from(policy_refusals).unwrap_or(0),
+                engine_faults: u64::try_from(engine_faults).unwrap_or(0),
             }),
             economics: Some(yunta_domain::metrics::EconomicsMetrics {
-                total_weighted_tokens: 0,
-                total_cache_read_tokens: 0,
-                avg_weighted_tokens_per_run: 0,
-                estimated_cost_cents: 0,
+                total_weighted_tokens: weighted_u,
+                total_cache_read_tokens: cache_u,
+                avg_weighted_tokens_per_run: avg_tokens,
+                estimated_cost_cents,
             }),
         })
     }
@@ -2474,13 +2606,15 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
             project,
             workflow,
             workflow_digest,
+            config,
             ..
         } => {
+            let confined = i64::from(u8::from(!config.sandbox_external));
             tx.prepare_cached(
-                "INSERT INTO runs (run_id, project_id, workflow, status, outcome, last_seq, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, 'running', NULL, ?4, ?5, ?5)",
+                "INSERT INTO runs (run_id, project_id, workflow, status, outcome, last_seq, created_at_ms, updated_at_ms, confined)
+                 VALUES (?1, ?2, ?3, 'running', NULL, ?4, ?5, ?5, ?6)",
             )?
-            .execute(params![run_id, project.as_str(), workflow.as_str(), seq, at_ms])?;
+            .execute(params![run_id, project.as_str(), workflow.as_str(), seq, at_ms, confined])?;
             insert_run_object_ref(tx, run_id, workflow_digest)?;
         }
         EventBody::RunStopped { .. } => {
@@ -2589,11 +2723,15 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
                 at_ms,
                 expires_at.map(Timestamp::as_millis),
             ])?;
+            let is_untrusted_gate = i64::from(u8::from(
+                node.as_str() == yunta_domain::ingestion::UNTRUSTED_ENTRY_NODE_PATH,
+            ));
             tx.prepare_cached(
                 "UPDATE runs SET status = CASE WHEN status = 'running' THEN 'waiting' ELSE status END,
+                 untrusted_gated = CASE WHEN ?4 != 0 THEN 1 ELSE untrusted_gated END,
                  last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
             )?
-            .execute(params![run_id, seq, at_ms])?;
+            .execute(params![run_id, seq, at_ms, is_untrusted_gate])?;
         }
         EventBody::DecisionResolved { decision, text, .. } => {
             tx.prepare_cached("DELETE FROM decisions WHERE decision_id = ?1")?
@@ -2613,9 +2751,45 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
         }
         EventBody::EngineFault { .. } => {
             tx.prepare_cached(
-                "UPDATE runs SET status = 'stopped', last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
+                "UPDATE runs SET status = 'stopped', engine_faults = engine_faults + 1,
+                 last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
             )?
             .execute(params![run_id, seq, at_ms])?;
+        }
+        EventBody::NodeRouted { .. } => {
+            tx.prepare_cached(
+                "UPDATE runs SET reroutes = reroutes + 1, last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
+            )?
+            .execute(params![run_id, seq, at_ms])?;
+        }
+        EventBody::FindingPosted { .. } => {
+            tx.prepare_cached(
+                "UPDATE runs SET open_findings = open_findings + 1, last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
+            )?
+            .execute(params![run_id, seq, at_ms])?;
+            for digest in event_digests(&event.body) {
+                insert_run_object_ref(tx, run_id, digest)?;
+            }
+        }
+        EventBody::FindingWithdrawn { .. } | EventBody::FindingSettled { .. } => {
+            tx.prepare_cached(
+                "UPDATE runs SET open_findings = CASE WHEN open_findings > 0 THEN open_findings - 1 ELSE 0 END,
+                 last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
+            )?
+            .execute(params![run_id, seq, at_ms])?;
+            for digest in event_digests(&event.body) {
+                insert_run_object_ref(tx, run_id, digest)?;
+            }
+        }
+        EventBody::TurnFinished { usage, .. } => {
+            let wt = i64::try_from(usage.weighted_tokens).unwrap_or(i64::MAX);
+            let cr = i64::try_from(usage.cache_read).unwrap_or(i64::MAX);
+            tx.prepare_cached(
+                "UPDATE runs SET weighted_tokens = weighted_tokens + ?2,
+                 cache_read_tokens = cache_read_tokens + ?3,
+                 last_seq = ?4, updated_at_ms = ?5 WHERE run_id = ?1",
+            )?
+            .execute(params![run_id, wt, cr, seq, at_ms])?;
         }
         other => {
             tx.prepare_cached(
