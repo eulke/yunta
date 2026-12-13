@@ -53,9 +53,8 @@ pub fn truncate_slack_label(raw: &str, max_chars: usize) -> String {
 /// progress across Web and Slack.
 #[must_use]
 pub fn decision_review_places(decision: &DecisionView) -> Vec<String> {
-    let mut places = Vec::new();
+    let mut places = vec!["overview".to_string()];
     if let Some(plan) = &decision.plan {
-        places.push("overview".to_string());
         for task in &plan.tasks {
             places.push(format!("task:{}", task.id.as_str()));
         }
@@ -72,14 +71,15 @@ pub fn decision_review_places(decision: &DecisionView) -> Vec<String> {
     for path in decision.diff_files.keys() {
         places.push(format!("file:{path}"));
     }
-    if decision.questions.is_some() {
+    if decision
+        .questions
+        .as_ref()
+        .is_some_and(|q| !q.questions.is_empty())
+    {
         places.push("questions".to_string());
     }
     if !decision.findings.is_empty() {
         places.push("findings".to_string());
-    }
-    if places.is_empty() {
-        places.push("overview".to_string());
     }
     places
 }
@@ -223,7 +223,9 @@ pub fn build_confirmation_modal(
     let mut note_routing_lines = Vec::new();
     for line in &consequences {
         let lower = line.to_ascii_lowercase();
-        if lower.contains("note #")
+        let trimmed = lower.trim_start();
+        if (trimmed.starts_with("note ") && line.contains("->"))
+            || lower.contains("note #")
             || lower.contains("notes go to")
             || lower.contains("note goes to")
         {
@@ -349,4 +351,126 @@ fn messages_to_blocks(rendered: Vec<Message>) -> (String, Vec<Block<'static>>) {
         .map(|m| markdown_section_block(m.markdown))
         .collect();
     (plain, blocks)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use yunta_domain::document::{FindingSeverity, Part};
+    use yunta_domain::event::DecisionKind;
+    use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId};
+    use yunta_protocol::views::{
+        DecisionMenuEntry, DecisionView, FindingView, NoteDestination, NoteState, NoteView,
+    };
+
+    use super::*;
+
+    #[test]
+    fn confirmation_modal_separates_note_routing_so_mandatory_disclosures_never_truncate() {
+        let mut notes = Vec::new();
+        let mut note_routing = Vec::new();
+        for idx in 0..30 {
+            let part = Part::ChangedFile {
+                path: format!("src/deeply/nested/module_{idx}/implementation_file.rs"),
+            };
+            notes.push(NoteView {
+                index: idx + 1,
+                author: "alice".to_string(),
+                part: part.clone(),
+                passage: None,
+                quoted_lines: Vec::new(),
+                text: "Ensure careful review".to_string(),
+                state: NoteState::Pending,
+                answers: Vec::new(),
+                passage_status: None,
+            });
+            note_routing.push(NoteDestination {
+                part,
+                passage: None,
+                target_kind: "node".to_string(),
+                target_name: Some("plan".to_string()),
+                builder_cannot_edit_proof: false,
+            });
+        }
+        let mut diff_files = BTreeMap::new();
+        diff_files.insert(
+            "src/lib.rs".to_string(),
+            vec![(1, "pub fn x() {}".to_string())],
+        );
+        let mut settles_findings = BTreeMap::new();
+        settles_findings.insert("major".to_string(), 1);
+        let decision = DecisionView {
+            id: DecisionId::example(),
+            run: RunId::example(),
+            kind: DecisionKind::Gate,
+            node: NodePath::parse("approve").expect("node"),
+            open: true,
+            question: "Approve?".into(),
+            menu: vec![DecisionMenuEntry {
+                option: OptionId::parse("approve").expect("opt"),
+                offered: true,
+                not_offered_reason: None,
+                to_node: None,
+                next_round: None,
+                max_rounds: None,
+                next_nodes: Vec::new(),
+                next_task_count: None,
+                settles_findings,
+                note_routing,
+                recommended: false,
+            }],
+            recommendation: None,
+            plan: None,
+            questions: None,
+            document_deliverers: BTreeMap::new(),
+            base_criteria: Vec::new(),
+            proof_files: BTreeMap::new(),
+            diff_files,
+            findings: vec![FindingView {
+                id: "F-1".into(),
+                severity: FindingSeverity::Major,
+                summary: "Unverified TLS certificate pinning".into(),
+                location: Some("src/lib.rs:1".into()),
+                settled: false,
+                proposed_criterion: None,
+                answer: None,
+            }],
+            notes,
+            previous_round: None,
+            resolved_option: None,
+            resolved_text: None,
+        };
+        let places = decision_review_places(&decision);
+        assert_eq!(places.first().map(String::as_str), Some("overview"));
+        assert!(places.iter().any(|p| p == "file:src/lib.rs"));
+        assert!(places.iter().any(|p| p == "findings"));
+
+        let modal = build_confirmation_modal(
+            &decision,
+            &OptionId::parse("approve").expect("opt"),
+            7,
+            &BTreeSet::new(),
+            "{}",
+        );
+        let blocks = modal["blocks"].as_array().expect("blocks array");
+        assert!(
+            blocks.len() >= 3,
+            "expected summary + mandatory disclosures + separate note-routing block, got {blocks:?}"
+        );
+        let mandatory_text = blocks[1]["text"]["text"].as_str().expect("mandatory text");
+        let routing_text = blocks[2]["text"]["text"].as_str().expect("routing text");
+        assert!(
+            mandatory_text.contains("major") || mandatory_text.contains("findings"),
+            "mandatory block must retain major findings despite 30 long notes: {mandatory_text}"
+        );
+        assert!(
+            mandatory_text.contains("unopened") || mandatory_text.contains("overview"),
+            "mandatory block must retain unopened places despite 30 long notes: {mandatory_text}"
+        );
+        assert!(
+            routing_text.contains("Note routing:"),
+            "note routing must live in separate block: {routing_text}"
+        );
+    }
 }

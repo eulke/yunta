@@ -415,7 +415,15 @@ fn map_protocol_error(method: Method, err: &ProtocolError) -> McpError {
                     .get("entity")
                     .and_then(Value::as_str)
                     .is_some_and(|entity| {
-                        !matches!(entity, "run" | "decision" | "workflow" | "file")
+                        !matches!(
+                            entity,
+                            "run"
+                                | "decision"
+                                | "workflow"
+                                | "file"
+                                | "changed_file"
+                                | "proof_file"
+                        )
                     });
             if is_part_anchor_not_found {
                 McpError::new(JsonRpcErrorCode(JSONRPC_ANCHOR_REFUSED), msg, data)
@@ -509,7 +517,13 @@ fn validate_value_against_schema(
     depth: usize,
 ) -> Result<(), McpError> {
     if depth >= MAX_SCHEMA_VALIDATION_DEPTH {
-        return Ok(());
+        let label = if path.is_empty() { "arguments" } else { path };
+        return Err(McpError::invalid_params(
+            format!(
+                "`{tool_name}` parameter `{label}` exceeds maximum schema nesting depth ({MAX_SCHEMA_VALIDATION_DEPTH})"
+            ),
+            Some(json!({ "tool": tool_name, "parameter": label })),
+        ));
     }
     if let Some(ref_str) = node.get("$ref").and_then(Value::as_str) {
         if let Some(target) = resolve_schema_ref(root, ref_str) {
@@ -521,19 +535,38 @@ fn validate_value_against_schema(
             validate_value_against_schema(tool_name, path, root, sub, value, depth + 1)?;
         }
     }
-    for union_key in ["anyOf", "oneOf"] {
-        if let Some(variants) = node.get(union_key).and_then(Value::as_array) {
-            let subschemas: Vec<&JsonObject> =
-                variants.iter().filter_map(Value::as_object).collect();
-            if !subschemas.is_empty()
-                && !subschemas.iter().any(|sub| {
+    if let Some(variants) = node.get("anyOf").and_then(Value::as_array) {
+        let subschemas: Vec<&JsonObject> = variants.iter().filter_map(Value::as_object).collect();
+        if !subschemas.is_empty()
+            && !subschemas.iter().any(|sub| {
+                validate_value_against_schema(tool_name, path, root, sub, value, depth + 1).is_ok()
+            })
+        {
+            let label = if path.is_empty() { "arguments" } else { path };
+            return Err(McpError::invalid_params(
+                format!(
+                    "`{tool_name}` parameter `{label}` does not match any allowed schema variant"
+                ),
+                Some(json!({ "tool": tool_name, "parameter": label })),
+            ));
+        }
+    }
+    if let Some(variants) = node.get("oneOf").and_then(Value::as_array) {
+        let subschemas: Vec<&JsonObject> = variants.iter().filter_map(Value::as_object).collect();
+        if !subschemas.is_empty() {
+            let matches = subschemas
+                .iter()
+                .filter(|sub| {
                     validate_value_against_schema(tool_name, path, root, sub, value, depth + 1)
                         .is_ok()
                 })
-            {
+                .count();
+            if matches != 1 {
                 let label = if path.is_empty() { "arguments" } else { path };
                 return Err(McpError::invalid_params(
-                    format!("`{tool_name}` parameter `{label}` does not match any allowed schema variant"),
+                    format!(
+                        "`{tool_name}` parameter `{label}` must match exactly one allowed schema variant (matched {matches})"
+                    ),
                     Some(json!({ "tool": tool_name, "parameter": label })),
                 ));
             }
@@ -570,6 +603,45 @@ fn validate_value_against_schema(
                     "expected_type": expected_type
                 })),
             ));
+        }
+    }
+    if let Some(num) = value.as_f64() {
+        let label = if path.is_empty() { "arguments" } else { path };
+        if let Some(min) = node.get("minimum").and_then(Value::as_f64) {
+            if num < min {
+                return Err(McpError::invalid_params(
+                    format!("`{tool_name}` parameter `{label}` must be >= {min}"),
+                    Some(json!({ "tool": tool_name, "parameter": label, "minimum": min })),
+                ));
+            }
+        }
+        if let Some(max) = node.get("maximum").and_then(Value::as_f64) {
+            if num > max {
+                return Err(McpError::invalid_params(
+                    format!("`{tool_name}` parameter `{label}` must be <= {max}"),
+                    Some(json!({ "tool": tool_name, "parameter": label, "maximum": max })),
+                ));
+            }
+        }
+        if let Some(emin) = node.get("exclusiveMinimum").and_then(Value::as_f64) {
+            if num <= emin {
+                return Err(McpError::invalid_params(
+                    format!("`{tool_name}` parameter `{label}` must be > {emin}"),
+                    Some(
+                        json!({ "tool": tool_name, "parameter": label, "exclusiveMinimum": emin }),
+                    ),
+                ));
+            }
+        }
+        if let Some(emax) = node.get("exclusiveMaximum").and_then(Value::as_f64) {
+            if num >= emax {
+                return Err(McpError::invalid_params(
+                    format!("`{tool_name}` parameter `{label}` must be < {emax}"),
+                    Some(
+                        json!({ "tool": tool_name, "parameter": label, "exclusiveMaximum": emax }),
+                    ),
+                ));
+            }
         }
     }
     match value {
@@ -1038,6 +1110,74 @@ async fn handle_decision_resolve_call<T: McpTransport>(
         ));
     };
 
+    if let Some(qdoc) = &dec.questions {
+        use yunta_domain::document::QuestionType;
+        for (qid, ans) in &params.answers {
+            let Some(q) = qdoc.questions.iter().find(|q| q.id.as_str() == qid) else {
+                return Err(McpError::invalid_params(
+                    format!("`decision_resolve` unknown question answer `{qid}`"),
+                    Some(json!({ "parameter": format!("answers.{qid}") })),
+                ));
+            };
+            match q.kind {
+                QuestionType::Bool if !ans.is_boolean() => {
+                    return Err(McpError::invalid_params(
+                        format!(
+                            "`decision_resolve` answer `{qid}` must be a strict JSON boolean (`true` or `false`), not `{ans}`"
+                        ),
+                        Some(json!({ "parameter": format!("answers.{qid}"), "expected_type": "boolean" })),
+                    ));
+                }
+                QuestionType::Choice => {
+                    let Some(s) = ans.as_str() else {
+                        return Err(McpError::invalid_params(
+                            format!("`decision_resolve` answer `{qid}` must be a string choice"),
+                            Some(
+                                json!({ "parameter": format!("answers.{qid}"), "expected_type": "string" }),
+                            ),
+                        ));
+                    };
+                    if !q.values.is_empty() && !q.values.iter().any(|v| v == s) {
+                        return Err(McpError::invalid_params(
+                            format!(
+                                "`decision_resolve` answer `{qid}` must be one of [{}]",
+                                q.values.join(", ")
+                            ),
+                            Some(json!({ "parameter": format!("answers.{qid}") })),
+                        ));
+                    }
+                }
+                QuestionType::Text if !ans.is_string() => {
+                    return Err(McpError::invalid_params(
+                        format!("`decision_resolve` answer `{qid}` must be a JSON string"),
+                        Some(
+                            json!({ "parameter": format!("answers.{qid}"), "expected_type": "string" }),
+                        ),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        for q in &qdoc.questions {
+            if q.required && q.assumes.as_deref().is_none_or(|a| a.trim().is_empty()) {
+                let missing = match params.answers.get(q.id.as_str()) {
+                    None | Some(Value::Null) => true,
+                    Some(Value::String(s)) => s.trim().is_empty(),
+                    Some(_) => false,
+                };
+                if missing {
+                    return Err(McpError::invalid_params(
+                        format!(
+                            "`decision_resolve` missing required answer for question `{}`",
+                            q.id
+                        ),
+                        Some(json!({ "parameter": format!("answers.{}", q.id) })),
+                    ));
+                }
+            }
+        }
+    }
+
     let consequences =
         yunta_render::plan::format_confirm_consequences(ordinal + 1, entry, &dec, &[]);
 
@@ -1503,5 +1643,71 @@ mod tests {
         );
         assert!(md.contains(run.id.as_str()));
         assert!(md.contains(&run.workflow));
+    }
+
+    #[test]
+    fn schema_validator_enforces_depth_oneof_numeric_bounds_and_missing_file_code() {
+        // 1. Missing changed_file / proof_file maps to -32004 (JSONRPC_NOT_FOUND),
+        //    while missing plan task maps to -32001 (JSONRPC_ANCHOR_REFUSED).
+        let missing_file = map_protocol_error(
+            Method::DecisionNote,
+            &ProtocolError::not_found("changed_file", "src/missing.rs"),
+        );
+        assert_eq!(missing_file.code.0, JSONRPC_NOT_FOUND);
+        let missing_proof = map_protocol_error(
+            Method::DecisionNote,
+            &ProtocolError::not_found("proof_file", "proofs/missing.txt"),
+        );
+        assert_eq!(missing_proof.code.0, JSONRPC_NOT_FOUND);
+        let missing_task = map_protocol_error(
+            Method::DecisionNote,
+            &ProtocolError::not_found("task", "no-such-task"),
+        );
+        assert_eq!(missing_task.code.0, JSONRPC_ANCHOR_REFUSED);
+
+        // 2. Strict `oneOf` rejects values matching 2 variants.
+        let oneof_schema: JsonObject = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "x": { "oneOf": [{ "type": "integer", "minimum": 1 }, { "type": "integer", "maximum": 10 }] }
+            },
+            "required": ["x"]
+        }))
+        .unwrap();
+        let dup_args: Map<String, Value> = serde_json::from_value(json!({ "x": 5 })).unwrap();
+        assert!(validate_schema_types("test_tool", &oneof_schema, &dup_args).is_err());
+
+        // 3. Numeric bounds reject out-of-range numbers.
+        let bounds_schema: JsonObject = serde_json::from_value(json!({
+            "type": "object",
+            "properties": { "n": { "type": "integer", "minimum": 1, "maximum": 5 } }
+        }))
+        .unwrap();
+        let too_low: Map<String, Value> = serde_json::from_value(json!({ "n": 0 })).unwrap();
+        assert!(validate_schema_types("test_tool", &bounds_schema, &too_low).is_err());
+        let ok_bounds: Map<String, Value> = serde_json::from_value(json!({ "n": 3 })).unwrap();
+        assert!(validate_schema_types("test_tool", &bounds_schema, &ok_bounds).is_ok());
+
+        // 4. Excessive nesting depth fails closed instead of returning Ok(()).
+        let mut deep_val = json!({ "unknown": true });
+        for _ in 0..(MAX_SCHEMA_VALIDATION_DEPTH + 4) {
+            deep_val = json!({ "inner": deep_val });
+        }
+        let recursive_schema: JsonObject = serde_json::from_value(json!({
+            "$defs": {
+                "node": {
+                    "type": "object",
+                    "properties": { "inner": { "$ref": "#/$defs/node" } }
+                }
+            },
+            "type": "object",
+            "properties": { "inner": { "$ref": "#/$defs/node" } }
+        }))
+        .unwrap();
+        let deep_map = deep_val.as_object().unwrap().clone();
+        assert!(
+            validate_schema_types("test_tool", &recursive_schema, &deep_map).is_err(),
+            "schema validator must fail closed when depth limit is exceeded"
+        );
     }
 }

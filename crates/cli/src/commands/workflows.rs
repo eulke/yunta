@@ -114,7 +114,7 @@ pub(super) async fn handle_check(ctx: &CommandCtx<'_>, args: CheckArgs) -> CliOu
             }
             None => json!({ "path": null, "scope": scope_val }),
         };
-        let val = match ctx.invoke(Method::ConfigCheck, params).await {
+        let mut val = match ctx.invoke(Method::ConfigCheck, params).await {
             Ok(v) => v,
             Err(err) => {
                 let mut out = ctx.render_error(&err);
@@ -124,7 +124,7 @@ pub(super) async fn handle_check(ctx: &CommandCtx<'_>, args: CheckArgs) -> CliOu
                 return out;
             }
         };
-        if !ctx.flags.json && val.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+        if val.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
             if let Some((label, source)) = local_source {
                 let scope = match args.scope {
                     Some(ConfigScopeArg::Person) => yunta_tui::SettingsScope::Person,
@@ -132,23 +132,40 @@ pub(super) async fn handle_check(ctx: &CommandCtx<'_>, args: CheckArgs) -> CliOu
                 };
                 let diags = yunta_tui::editor::extract_config_span_diagnostics(&source, scope);
                 if !diags.is_empty() {
-                    let mut rendered = String::new();
-                    for d in &diags {
-                        for line in yunta_tui::editor::format_diagnostic_snippet(&label, &source, d)
+                    if ctx.flags.json {
+                        if let Some(arr) = val
+                            .get_mut("diagnostics")
+                            .and_then(serde_json::Value::as_array_mut)
                         {
-                            rendered.push_str(&line);
-                            rendered.push('\n');
+                            for (slot, diag) in arr.iter_mut().zip(diags.iter()) {
+                                if let Some(obj) = slot.as_object_mut() {
+                                    obj.insert("line".to_string(), json!(diag.line));
+                                    obj.insert("column".to_string(), json!(diag.column));
+                                    obj.insert("length".to_string(), json!(diag.length));
+                                }
+                            }
                         }
+                    } else {
+                        let mut rendered = String::new();
+                        for d in &diags {
+                            for line in
+                                yunta_tui::editor::format_diagnostic_snippet(&label, &source, d)
+                            {
+                                rendered.push_str(&line);
+                                rendered.push('\n');
+                            }
+                        }
+                        return CliOutput::err(rendered, 2);
                     }
-                    return CliOutput::err(rendered, 2);
                 }
             }
         }
         return ctx.format_output(Method::ConfigCheck, &val, None);
     }
     let Some(target) = args.workflow else {
-        return CliOutput::err(
-            "yunta check: specify `<workflow>` or `--config [path]`\n".into(),
+        return ctx.render_usage_error(
+            "missing_check_target",
+            "yunta check: specify `<workflow>` or `--config [path]`\n",
             2,
         );
     };
@@ -164,7 +181,11 @@ pub(super) async fn handle_check(ctx: &CommandCtx<'_>, args: CheckArgs) -> CliOu
                 json!({ "source": source, "profile": profile })
             }
             Err(err) => {
-                return CliOutput::err(format!("yunta check: cannot read `{target}`: {err}\n"), 2);
+                return ctx.render_usage_error(
+                    "unreadable_workflow_file",
+                    &format!("yunta check: cannot read `{target}`: {err}\n"),
+                    2,
+                );
             }
         }
     } else if target.contains('/')
@@ -179,8 +200,9 @@ pub(super) async fn handle_check(ctx: &CommandCtx<'_>, args: CheckArgs) -> CliOu
             && !target.ends_with(".yaml")
             && !target.ends_with(".yml");
         if !is_pack_ref {
-            return CliOutput::err(
-                format!("error[not-found]: workflow file `{target}` does not exist\nhelp: verify the file path and retry `yunta check <file>`\n"),
+            return ctx.render_usage_error(
+                "workflow_file_not_found",
+                &format!("error[not-found]: workflow file `{target}` does not exist\nhelp: verify the file path and retry `yunta check <file>`\n"),
                 2,
             );
         }
@@ -258,9 +280,9 @@ pub(super) async fn handle_graph(
         GraphFormat::Json => Some("json"),
     };
     if matches!(fmt, Some("mermaid" | "dot")) && (ctx.flags.json || ctx.flags.tsv) {
-        return CliOutput::err(
-            "yunta graph: `--format mermaid|dot` cannot be combined with `--json` or `--tsv`\n"
-                .into(),
+        return ctx.render_usage_error(
+            "conflicting_output_format",
+            "yunta graph: `--format mermaid|dot` cannot be combined with `--json` or `--tsv`\n",
             2,
         );
     }

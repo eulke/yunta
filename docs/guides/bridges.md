@@ -4,7 +4,7 @@ Yunta bridges sit outside the daemon and communicate strictly over the public JS
 
 ## Outward public event stream and webhooks
 
-External consumers read outward run lifecycle events (`run_started`, `decision_opened`, `decision_resolved`, `pull_request_opened`, `pull_request_changed`, `run_stopped`, `run_finished`, `run_closed`, `merge_queue_merged`, `merge_queue_evicted`) using named cursors:
+External consumers read outward run lifecycle events (`run_started`, `decision_opened`, `decision_resolved`, `pull_request_opened`, `pull_request_changed`, `run_stopped`, `run_finished`, `run_closed`, `merge_queue_merged`, `merge_queue_evicted`, `RunsPruned`) using named cursors:
 
 ```bash
 yunta events --public --reader github-bridge
@@ -19,7 +19,7 @@ All three runnable bridges parse `/yunta` commands through one shared command pa
 
 - `/yunta run [workflow] [prompt]` starts a new work item via `ingestion.submit`.
 - `/yunta note [--decision <id>] <address> <text>` appends a structured `decision.note` event identical to `yunta decide --note` (recording `actor.via: bridge`).
-- `/yunta decide [--decision <id>] <option> [text]` resolves the open decision via `decision.resolve`.
+- `/yunta decide [--decision <id>] <option> [text]` resolves the open decision via `decision.resolve` on GitHub and Jira; on Slack, 1-step `/yunta decide` resolution in threads is refused (`confirmation_modal_required`) and slash `/yunta decide` opens the 2-step Block Kit confirmation modal before committing.
 - `/yunta say [--interrupt] [--session <node>] <message>` steers or interrupts the live session via `session.steer` / `session.interrupt`.
 - `/yunta stop`, `/yunta resume [--runner <name>]`, `/yunta close`, and `/yunta grant <amount> [--cap <cap>]` control the correlated run.
 

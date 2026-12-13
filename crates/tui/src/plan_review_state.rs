@@ -189,8 +189,11 @@ pub struct PlanReviewState {
     pub visual_anchor: Option<usize>,
     pub visual_end: Option<usize>,
     pub note_draft: Option<ActiveNoteDraft>,
-    /// Exact anchor key of an in-flight note save so late replies never clear a different active draft.
-    pub submitted_draft_key: Option<NoteAnchorKey>,
+    /// Monotonic counter identifying each submitted note request so out-of-order replies
+    /// match only their own submission and never clobber a newer draft on any anchor.
+    pub next_note_submission_id: u64,
+    /// In-flight note submissions keyed by monotonic `submission_id -> (anchor, exact text)`.
+    pub in_flight_notes: BTreeMap<u64, (NoteAnchorKey, String)>,
     /// Unsent note drafts keyed strictly by exact `<part>:<start>-<end>` anchor.
     pub saved_drafts: BTreeMap<NoteAnchorKey, String>,
     pub question_answers: BTreeMap<String, String>,
@@ -241,7 +244,8 @@ impl PlanReviewState {
             visual_anchor: None,
             visual_end: None,
             note_draft: None,
-            submitted_draft_key: None,
+            next_note_submission_id: 0,
+            in_flight_notes: BTreeMap::new(),
             saved_drafts: BTreeMap::new(),
             question_answers,
             selected_question: 0,
@@ -874,7 +878,12 @@ impl PlanReviewState {
             return None;
         }
         let (part, passage) = Self::draft_anchor(&targets, draft)?;
-        self.submitted_draft_key = Some(NoteAnchorKey::from_part(&part, passage));
+        self.next_note_submission_id = self.next_note_submission_id.saturating_add(1);
+        let submission_id = self.next_note_submission_id;
+        self.in_flight_notes.insert(
+            submission_id,
+            (NoteAnchorKey::from_part(&part, passage), text.clone()),
+        );
         self.validation_error = None;
         Some(Effect::AddNote {
             run_id: self.decision.run.clone(),
@@ -882,6 +891,7 @@ impl PlanReviewState {
             part,
             passage,
             text,
+            submission_id,
         })
     }
 
@@ -960,19 +970,34 @@ impl PlanReviewState {
     }
 
     /// Applies a confirmed `News::NoteSaved`, clearing ONLY the draft matching the
-    /// exact anchor that was submitted so a late reply never clobbers a different composer.
-    pub fn apply_note_saved(&mut self, fresh: DecisionView, new_review_rev: u64) {
+    /// exact `submission_id` anchor AND submitted text so out-of-order replies or
+    /// subsequent edits to the same anchor never lose newer operator text.
+    pub fn apply_note_saved(
+        &mut self,
+        fresh: DecisionView,
+        new_review_rev: u64,
+        submission_id: u64,
+    ) {
         let targets = self.note_targets();
-        let submitted_key = self.submitted_draft_key.take();
-        if let Some(key) = &submitted_key {
-            self.saved_drafts.remove(key);
+        let submitted = self.in_flight_notes.remove(&submission_id);
+        if let Some((ref sub_key, ref sub_text)) = submitted {
+            if self
+                .saved_drafts
+                .get(sub_key)
+                .is_some_and(|saved| saved.trim() == sub_text.trim())
+            {
+                self.saved_drafts.remove(sub_key);
+            }
         }
-        let active_matches = match (&self.note_draft, &submitted_key) {
-            (Some(draft), Some(sub_key)) => Self::draft_anchor(&targets, draft)
-                .map(|(part, passage)| NoteAnchorKey::from_part(&part, passage) == *sub_key)
+        let active_matches = match (&self.note_draft, &submitted) {
+            (Some(draft), Some((sub_key, sub_text))) => Self::draft_anchor(&targets, draft)
+                .map(|(part, passage)| {
+                    NoteAnchorKey::from_part(&part, passage) == *sub_key
+                        && draft.buffer.as_str().trim() == sub_text.trim()
+                })
                 .unwrap_or(false),
-            (Some(_), None) => true,
-            (None, _) => false,
+            (Some(_), None) if submission_id == 0 => true,
+            _ => false,
         };
         if active_matches {
             if let Some(draft) = self.note_draft.take() {

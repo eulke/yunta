@@ -262,6 +262,9 @@ impl SlackBridge {
     }
 
     /// Handles one inbound Slack event with an optional [`DelegatedActor`].
+    ///
+    /// Decision resolutions are intentionally refused here because Slack requires the
+    /// 2-step Block Kit confirmation modal (`SlackBridgeServer`).
     pub async fn handle_inbound_with_actor(
         &mut self,
         event: SlackInboundEvent,
@@ -270,26 +273,16 @@ impl SlackBridge {
         match event {
             SlackInboundEvent::BlockAction {
                 slack_user,
-                run_id,
                 decision_id,
-                option,
+                ..
             } => {
                 self.require_allowed(&slack_user)?;
-                let _: RunView = self
-                    .client
-                    .call(
-                        "decision.resolve",
-                        &DecisionResolveParams {
-                            run_id,
-                            decision_id,
-                            option,
-                            text: None,
-                            answers: BTreeMap::new(),
-                            delegated_actor,
-                        },
-                    )
-                    .await?;
-                Ok(true)
+                Err(ProtocolError::refused(
+                    "confirmation_modal_required",
+                    format!(
+                        "Slack decisions require 2-step modal confirmation via SlackBridgeServer; direct resolve for `{decision_id}` is refused"
+                    ),
+                ))
             }
             SlackInboundEvent::SlashCommand {
                 slack_user,
@@ -303,6 +296,12 @@ impl SlackBridge {
                 };
                 if matches!(cmd, BridgeCommand::Run { .. }) {
                     return Ok(false);
+                }
+                if matches!(cmd, BridgeCommand::Decide { .. }) {
+                    return Err(ProtocolError::refused(
+                        "confirmation_modal_required",
+                        "Slack `/yunta decide` requires the 2-step confirmation modal via SlackBridgeServer",
+                    ));
                 }
                 execute_bridge_command(
                     &mut self.client,
@@ -543,6 +542,8 @@ struct PendingSlackConfirm {
     review_rev: u64,
     note_count: usize,
     opened_at_ms: i64,
+    daemon_build_id: Option<String>,
+    daemon_uptime_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -567,8 +568,10 @@ struct SlackServerState {
     run_to_thread: RunThreadMap,
     /// Shared per-actor `openedPlaces` state synced from GateLink clicks and Web sessions.
     opened_places: OpenedPlacesMap,
-    /// Per-`(actor, decision, option)` last accepted click timestamp for `>= 400 ms` duplicate-click protection.
+    /// Per-`(actor, decision, option)` last completed modal-open timestamp for `>= 400 ms` debounce.
     last_action_ms: Mutex<BTreeMap<(String, DecisionId, OptionId), i64>>,
+    /// Per-`(actor, decision, option)` in-flight modal open guard preventing concurrent clicks while `views.open` is pending.
+    in_flight_opens: Mutex<BTreeSet<(String, DecisionId, OptionId)>>,
     /// Single-use pending 2-step confirmation modals keyed by `confirm_id`.
     pending_confirms: Mutex<BTreeMap<String, PendingSlackConfirm>>,
     /// Monotonic sequence counter for unique confirmation identifiers.
@@ -636,6 +639,7 @@ impl SlackBridgeServer {
             run_to_thread: Arc::clone(&run_to_thread),
             opened_places: Arc::clone(&opened_places),
             last_action_ms: Mutex::new(BTreeMap::new()),
+            in_flight_opens: Mutex::new(BTreeSet::new()),
             pending_confirms: Mutex::new(BTreeMap::new()),
             confirm_seq: AtomicU64::new(1),
         });
@@ -1467,10 +1471,18 @@ async fn open_slack_confirmation_modal(
     action_suffix: &str,
 ) -> Response {
     let click_ms = (state.now_ms)();
+    let debounce_key = (user_id.clone(), decision_id.clone(), option.clone());
     {
-        let mut clicks = state.last_action_ms.lock().await;
-        let key = (user_id.clone(), decision_id.clone(), option.clone());
-        if let Some(&prev_ms) = clicks.get(&key) {
+        let mut in_flight = state.in_flight_opens.lock().await;
+        if in_flight.contains(&debounce_key) {
+            return map_err_response(ProtocolError::new(
+                ErrorCode::Conflict,
+                Some("duplicate_slack_action"),
+                "duplicate Slack click suppressed while confirmation modal is opening",
+            ));
+        }
+        let clicks = state.last_action_ms.lock().await;
+        if let Some(&prev_ms) = clicks.get(&debounce_key) {
             if click_ms.saturating_sub(prev_ms) < SLACK_CONFIRM_LOCK_MS {
                 return map_err_response(ProtocolError::new(
                     ErrorCode::Conflict,
@@ -1481,44 +1493,56 @@ async fn open_slack_confirmation_modal(
                 ));
             }
         }
-        clicks.insert(key, click_ms);
+        in_flight.insert(debounce_key.clone());
     }
 
-    let (run, decision, daemon_opened): (RunView, DecisionView, BTreeSet<String>) = {
+    let fetched = {
         let mut client = state.client.lock().await;
-        let run: RunView = match client
+        let run: Result<RunView, ProtocolError> = client
             .call(
                 "run.get",
                 &RunIdParams {
                     run_id: run_id.clone(),
                 },
             )
-            .await
-        {
-            Ok(r) => r,
-            Err(err) => return map_err_response(err),
-        };
-        let dec: DecisionView = match client
-            .call(
-                "decision.get",
-                &DecisionGetParams {
-                    run_id: run_id.clone(),
-                    decision_id: decision_id.clone(),
-                },
-            )
-            .await
-        {
-            Ok(d) => d,
-            Err(err) => return map_err_response(err),
-        };
-        let shared = client
-            .get_opened_places(&decision_id, Some("slack"), Some(&user_id))
-            .await
-            .unwrap_or_default();
-        (run, dec, shared)
+            .await;
+        match run {
+            Ok(r) => {
+                let dec: Result<DecisionView, ProtocolError> = client
+                    .call(
+                        "decision.get",
+                        &DecisionGetParams {
+                            run_id: run_id.clone(),
+                            decision_id: decision_id.clone(),
+                        },
+                    )
+                    .await;
+                match dec {
+                    Ok(d) => {
+                        let shared = client
+                            .get_opened_places(&decision_id, Some("slack"), Some(&user_id))
+                            .await
+                            .unwrap_or_default();
+                        let daemon_status: Option<yunta_protocol::views::DaemonStatusView> =
+                            client.call("daemon.status", &json!({})).await.ok();
+                        Ok((r, d, shared, daemon_status))
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    };
+    let (run, decision, daemon_opened, daemon_status) = match fetched {
+        Ok(v) => v,
+        Err(err) => {
+            state.in_flight_opens.lock().await.remove(&debounce_key);
+            return map_err_response(err);
+        }
     };
 
     if !decision.open {
+        state.in_flight_opens.lock().await.remove(&debounce_key);
         return map_err_response(ProtocolError::new(
             ErrorCode::Conflict,
             Some("decision_already_resolved"),
@@ -1530,6 +1554,7 @@ async fn open_slack_confirmation_modal(
         .iter()
         .any(|entry| entry.offered && entry.option == option)
     {
+        state.in_flight_opens.lock().await.remove(&debounce_key);
         return map_err_response(ProtocolError::invalid(
             "option_not_offered",
             format!("option `{option}` is not offered for decision `{decision_id}`"),
@@ -1544,6 +1569,11 @@ async fn open_slack_confirmation_modal(
         .cloned()
         .unwrap_or_default();
     actor_opened.extend(daemon_opened);
+    let canonical_places = crate::blocks::decision_review_places(&decision);
+    let opened_places_count = canonical_places
+        .iter()
+        .filter(|place| actor_opened.contains(place.as_str()))
+        .count();
 
     let seq = state.confirm_seq.fetch_add(1, Ordering::Relaxed);
     let confirm_id = format!("slack-confirm-{seq:020}-{}-{action_suffix}", run.revision);
@@ -1560,6 +1590,7 @@ async fn open_slack_confirmation_modal(
     let private_metadata = match serde_json::to_string(&meta) {
         Ok(s) => s,
         Err(err) => {
+            state.in_flight_opens.lock().await.remove(&debounce_key);
             return map_err_response(ProtocolError::internal(format!(
                 "failed to encode Slack modal metadata: {err}"
             )));
@@ -1578,13 +1609,20 @@ async fn open_slack_confirmation_modal(
         trigger_id.as_deref().filter(|t| !t.trim().is_empty()),
     ) {
         if let Err(err) = api.open_view(trig, &modal).await {
+            state.in_flight_opens.lock().await.remove(&debounce_key);
             return map_err_response(err);
         }
     }
 
-    // Start the >= 400 ms confirm lock AFTER views.open completes so network latency
-    // before the modal becomes visible never eats into the human confirmation window.
+    // Start BOTH the >= 400 ms post-open debounce window AND the >= 400 ms confirm lock
+    // AFTER views.open completes so slow network RTT never eats into either window.
     let lock_start_ms = (state.now_ms)();
+    {
+        let mut in_flight = state.in_flight_opens.lock().await;
+        let mut clicks = state.last_action_ms.lock().await;
+        clicks.insert(debounce_key.clone(), lock_start_ms);
+        in_flight.remove(&debounce_key);
+    }
     {
         let mut pending = state.pending_confirms.lock().await;
         if pending.len() >= MAX_PENDING_SLACK_CONFIRMS {
@@ -1603,6 +1641,8 @@ async fn open_slack_confirmation_modal(
                 review_rev: run.revision,
                 note_count: decision.notes.len(),
                 opened_at_ms: lock_start_ms,
+                daemon_build_id: daemon_status.as_ref().and_then(|s| s.build_id.clone()),
+                daemon_uptime_secs: daemon_status.as_ref().map(|s| s.uptime_secs),
             },
         );
     }
@@ -1614,7 +1654,7 @@ async fn open_slack_confirmation_modal(
             "modal_opened": true,
             "confirm_id": confirm_id,
             "review_rev": run.revision,
-            "opened_places_count": actor_opened.len(),
+            "opened_places_count": opened_places_count,
             "modal": modal,
         })),
     )
@@ -1680,7 +1720,11 @@ async fn handle_slack_view_submission(
     }
 
     // Re-check live run revision and decision state before consuming/committing.
-    let (live_run, live_dec): (RunView, DecisionView) = {
+    let (live_run, live_dec, live_status): (
+        RunView,
+        DecisionView,
+        Option<yunta_protocol::views::DaemonStatusView>,
+    ) = {
         let mut client = state.client.lock().await;
         let live_run: RunView = match client
             .call(
@@ -1707,10 +1751,19 @@ async fn handle_slack_view_submission(
             Ok(d) => d,
             Err(err) => return map_err_response(err),
         };
-        (live_run, live_dec)
+        let live_status: Option<yunta_protocol::views::DaemonStatusView> =
+            client.call("daemon.status", &json!({})).await.ok();
+        (live_run, live_dec, live_status)
+    };
+    let daemon_restarted = match (pending.daemon_uptime_secs, &live_status) {
+        (Some(prev_up), Some(cur)) => {
+            cur.uptime_secs < prev_up || cur.build_id != pending.daemon_build_id
+        }
+        _ => false,
     };
 
-    if !live_dec.open
+    if daemon_restarted
+        || !live_dec.open
         || live_run.revision != pending.review_rev
         || live_dec.notes.len() != pending.note_count
     {

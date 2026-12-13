@@ -341,7 +341,10 @@ mod tests {
         app.handle_key(KeyEvent::plain(KeyCode::Char('q')), false);
         assert_eq!(app.screen, ScreenId::Runs);
         let dec = app.plan_review.as_ref().unwrap().decision.clone();
-        let _ = app.apply_news(News::DecisionLoaded(dec));
+        let _ = app.apply_news(News::DecisionLoaded {
+            decision: dec,
+            revision: Some(4),
+        });
         assert_eq!(
             app.screen,
             ScreenId::Runs,
@@ -472,7 +475,10 @@ mod tests {
         assert!(after_run
             .iter()
             .any(|e| matches!(e, Effect::GetDecision { .. })));
-        let _ = dec_app.apply_news(News::DecisionLoaded(dec));
+        let _ = dec_app.apply_news(News::DecisionLoaded {
+            decision: dec,
+            revision: Some(4),
+        });
         assert_eq!(dec_app.screen, ScreenId::PlanReview);
     }
 
@@ -973,11 +979,28 @@ nodes:
             d.buffer.insert_paste("Draft B still in progress");
         }
         let dec_clone = pr.decision.clone();
-        pr.apply_note_saved(dec_clone, pr.review_rev + 1);
+        pr.apply_note_saved(dec_clone, pr.review_rev + 1, 1);
         assert_eq!(
             pr.note_draft.as_ref().map(|d| d.buffer.as_str()),
             Some("Draft B still in progress"),
             "late NoteSaved for anchor A must not clear active draft for anchor B"
+        );
+        // Submit B (submission_id = 2), then edit B further while save #2 is in flight ->
+        // late NoteSaved #2 must NOT clobber the newer text on anchor B!
+        let eff_b = pr.submit_note().expect("submit B");
+        let sub_b = match eff_b {
+            Effect::AddNote { submission_id, .. } => submission_id,
+            other => panic!("expected AddNote, got {other:?}"),
+        };
+        if let Some(d) = &mut pr.note_draft {
+            d.buffer.insert_paste(" + edited while in flight");
+        }
+        let dec_clone2 = pr.decision.clone();
+        pr.apply_note_saved(dec_clone2, pr.review_rev + 1, sub_b);
+        assert_eq!(
+            pr.note_draft.as_ref().map(|d| d.buffer.as_str()),
+            Some("Draft B still in progress + edited while in flight"),
+            "late NoteSaved must never clobber text edited on the same anchor while save was in flight"
         );
     }
 
@@ -1135,5 +1158,130 @@ nodes:
         let pasted = app.handle_paste("health");
         assert!(pasted.handled);
         assert_eq!(app.palette.query.as_str(), "health");
+    }
+
+    #[test]
+    fn conflict_reload_editor_save_failure_and_stale_snapshot_guards_hold() {
+        // 1. Conflict -> `r` reload -> non-blank Ready-to-Save view -> `w` saves directly and `e` sets `save_unchanged`.
+        let mut app = seeded_app();
+        app.editor_recovery = Some(crate::secondary_state::EditorRecoveryState {
+            target: EditorTarget::Workflow {
+                name: "ship".into(),
+                place: yunta_protocol::views::WorkflowPlace::Project,
+            },
+            label: "ship.yaml".into(),
+            source: "version: 1\ndescription: edited\nnodes:\n  step:\n    kind: command\n    script: echo ok\n    on_failure:\n      \"*\": ask\n".into(),
+            expected_revision: Some("rev-old".into()),
+            diagnostics: Vec::new(),
+            editor_error: None,
+            conflict_notice: Some("Save conflict (409)".into()),
+            ready_to_save: false,
+            confirm_discard: false,
+            scroll: 0,
+        });
+        app.screen = ScreenId::EditorDiagnostics;
+        let _ = app.apply_news(News::WorkflowLoaded(
+            yunta_protocol::views::WorkflowSourceView {
+                name: "ship".into(),
+                place: yunta_protocol::views::WorkflowPlace::Project,
+                source: "version: 1\n".into(),
+                revision: "rev-fresh".into(),
+                gates: std::collections::BTreeMap::new(),
+                inputs: Vec::new(),
+            },
+        ));
+        let rec = app.editor_recovery.as_ref().expect("recovery preserved");
+        assert!(rec.ready_to_save);
+        assert_eq!(rec.expected_revision.as_deref(), Some("rev-fresh"));
+        assert!(rec.source.contains("description: edited"));
+        let rendered =
+            crate::views::render_app_to_text(&mut app, 100, 30, &TuiTheme::plain_unicode());
+        assert!(
+            rendered.contains("Ready to save") && rendered.contains("Press w to save"),
+            "refreshed recovery screen must not render blank:\n{rendered}"
+        );
+        // Pressing `e` queues EditorRequest with save_unchanged=true.
+        app.handle_key(KeyEvent::plain(KeyCode::Char('e')), false);
+        let req = app.take_pending_editor_request().expect("editor request");
+        assert!(req.save_unchanged);
+        // Pressing `w` directly retries CheckWorkflow against refreshed revision.
+        let retry_out = app.handle_key(KeyEvent::plain(KeyCode::Char('w')), false);
+        assert!(retry_out.effects.iter().any(|e| matches!(
+            e,
+            Effect::CheckWorkflow { expected_revision: Some(r), .. } if r == "rev-fresh"
+        )));
+
+        // 2. Runtime EditorSaveFailed surfaces EditorDiagnostics instead of stranding the buffer.
+        app.screen = ScreenId::Runs;
+        let _ = app.apply_news(News::EditorSaveFailed {
+            label: "ship.yaml".into(),
+            error: yunta_protocol::error::ProtocolError::new(
+                yunta_protocol::error::ErrorCode::Unavailable,
+                Some("daemon_offline"),
+                "connection lost",
+            ),
+        });
+        assert_eq!(app.screen, ScreenId::EditorDiagnostics);
+        assert!(app
+            .editor_recovery
+            .as_ref()
+            .and_then(|r| r.editor_error.as_deref())
+            .is_some_and(|e| e.contains("connection lost")));
+
+        // 3. Stale DecisionLoaded (rev 4) arriving after rev-5 RunUpdated never inflates review_rev to 5.
+        let mut app2 = seeded_app();
+        app2.screen = ScreenId::PlanReview;
+        let mut live_run = app2.runs[0].clone();
+        live_run.revision = 5;
+        let _ = app2.apply_news(News::RunUpdated(live_run));
+        let stale_dec = app2.plan_review.as_ref().unwrap().decision.clone();
+        let follow = app2.apply_news(News::DecisionLoaded {
+            decision: stale_dec,
+            revision: Some(4),
+        });
+        assert_eq!(app2.plan_review.as_ref().unwrap().review_rev, 4);
+        assert!(follow
+            .iter()
+            .any(|e| matches!(e, Effect::GetDecision { .. })));
+
+        // 4. Late NoteSaved for a different decision never replaces active PlanReview!
+        let mut other_dec = app2.plan_review.as_ref().unwrap().decision.clone();
+        let active_id = other_dec.id.clone();
+        other_dec.id = yunta_domain::id::DecisionId::from_parts(1_700_000_009_999, 99);
+        let _ = app2.apply_news(News::NoteSaved {
+            decision: other_dec,
+            revision: Some(4),
+            submission_id: 99,
+        });
+        assert_eq!(app2.plan_review.as_ref().unwrap().decision.id, active_id);
+
+        // 5. Stale WorkflowGraphLoaded (rev 4 < live rev 5) is discarded and re-fetched.
+        let run_id = app2.runs[0].id.clone();
+        app2.run_graphs.remove(&run_id);
+        let graph_follow = app2.apply_news(News::WorkflowGraphLoaded {
+            run_id: Some(run_id.clone()),
+            graph: yunta_protocol::views::WorkflowGraphView {
+                workflow: "fragua".into(),
+                nodes: Vec::new(),
+                edges: Vec::new(),
+            },
+            revision: Some(4),
+        });
+        assert!(!app2.run_graphs.contains_key(&run_id));
+        assert!(graph_follow.iter().any(
+            |e| matches!(e, Effect::GetWorkflowGraph { run_id: Some(r), .. } if r == &run_id)
+        ));
+
+        // 6. RunsLoaded does NOT clear resyncing; ConnectionChanged { resyncing: false } clears it.
+        app2.connection.resyncing = true;
+        let runs_clone = app2.runs.clone();
+        let _ = app2.apply_news(News::RunsLoaded(runs_clone));
+        assert!(app2.connection.resyncing);
+        let _ = app2.apply_news(News::ConnectionChanged {
+            connected: true,
+            resyncing: false,
+            detail: None,
+        });
+        assert!(!app2.connection.resyncing);
     }
 }

@@ -69,18 +69,6 @@ nodes:
     script: \"true\"
 ";
 
-    const SLOW_WF: &str = "\
-version: 1
-description: Slow command workflow for SIGINT test
-defaults:
-  on_failure:
-    \"*\": ask
-nodes:
-  wait-step:
-    kind: command
-    script: \"sleep 8\"
-";
-
     async fn setup_daemon(root: &Path) -> (LocalDaemon, Arc<Engine>, PathBuf) {
         let proj = root.join("proj");
         let person = root.join("person");
@@ -92,9 +80,14 @@ nodes:
             "version: 1\nproject:\n  base: main\n",
         )
         .unwrap();
+        let stop_flag = root.join("stop-slow");
+        let slow_wf = format!(
+            "version: 1\ndescription: Deterministic command workflow for SIGINT test\ndefaults:\n  on_failure:\n    \"*\": ask\nnodes:\n  wait-step:\n    kind: command\n    script: \"while [ ! -f '{}' ]; do sleep 0.1; done\"\n",
+            stop_flag.display()
+        );
         std::fs::write(proj.join(".yunta/workflows/gated.yaml"), GATED_WF).unwrap();
         std::fs::write(proj.join(".yunta/workflows/other.yaml"), OTHER_WF).unwrap();
-        std::fs::write(proj.join(".yunta/workflows/slow.yaml"), SLOW_WF).unwrap();
+        std::fs::write(proj.join(".yunta/workflows/slow.yaml"), slow_wf).unwrap();
         std::fs::write(proj.join("README.md"), "cli runtime contract\n").unwrap();
 
         for git_args in [
@@ -517,10 +510,19 @@ nodes:
         .unwrap();
         assert_eq!(follow_node.status.code(), Some(3));
 
-        // 13. `--tsv` inside a real POSIX PTY must NEVER auto-open the TUI!
+        // 13. `--tsv` inside a real POSIX PTY (with CI unset) must NEVER auto-open the TUI!
         let sock_c = sock.clone();
         let proj_c = proj.clone();
         let pty_tsv_out = tokio::task::spawn_blocking(move || {
+            struct LocalPtyGuard(Box<dyn portable_pty::Child + Send + Sync>);
+            impl Drop for LocalPtyGuard {
+                fn drop(&mut self) {
+                    if self.0.try_wait().ok().flatten().is_none() {
+                        let _ = self.0.kill();
+                        let _ = self.0.wait();
+                    }
+                }
+            }
             let pty_system = native_pty_system();
             let pair = pty_system
                 .openpty(PtySize {
@@ -536,12 +538,16 @@ nodes:
             cmd.arg(&sock_c);
             cmd.arg("--tsv");
             cmd.env("TERM", "xterm-256color");
-            let mut child = pair.slave.spawn_command(cmd).expect("spawn --tsv in pty");
+            cmd.env_remove("CI");
+            cmd.env_remove("GITHUB_ACTIONS");
+            cmd.env_remove("YUNTA_NO_TUI");
+            let mut child =
+                LocalPtyGuard(pair.slave.spawn_command(cmd).expect("spawn --tsv in pty"));
             drop(pair.slave);
             let mut reader = pair.master.try_clone_reader().expect("reader");
             let mut buf = String::new();
             let _ = reader.read_to_string(&mut buf);
-            let status = child.wait().expect("wait --tsv pty exit");
+            let status = child.0.wait().expect("wait --tsv pty exit");
             (status.exit_code(), buf)
         })
         .await
@@ -551,6 +557,106 @@ nodes:
             !pty_tsv_out.1.contains("\x1b[?1049h") && pty_tsv_out.1.contains(&rec_id),
             "--tsv in real PTY must emit TSV without entering alt screen: {:?}",
             pty_tsv_out.1
+        );
+
+        // 13b. `--json check ./missing.yaml` emits pure JSON stderr (exit 2),
+        //      `--tsv status <run>` emits pure TSV with zero ANSI,
+        //      missing `run --input k=@missing.txt` exits 2, and
+        //      short run suffix works with atomic multi-`--note` batch + TSV output!
+        let missing_check_json = tokio::task::spawn_blocking({
+            let s = sock.clone();
+            let p = proj.clone();
+            move || run_bin(&s, &p, &["--json", "check", "./does-not-exist.yaml"], &[])
+        })
+        .await
+        .unwrap();
+        assert_eq!(missing_check_json.status.code(), Some(2));
+        let parsed_err: Value = serde_json::from_slice(&missing_check_json.stderr)
+            .expect("--json check missing file must emit pure valid JSON on stderr");
+        assert_eq!(parsed_err["code"], "invalid");
+
+        let tsv_status = tokio::task::spawn_blocking({
+            let s = sock.clone();
+            let p = proj.clone();
+            let rid = rec_id.clone();
+            move || run_bin(&s, &p, &["--tsv", "status", &rid], &[])
+        })
+        .await
+        .unwrap();
+        assert_eq!(tsv_status.status.code(), Some(0));
+        let tsv_status_str = String::from_utf8_lossy(&tsv_status.stdout);
+        assert!(
+            tsv_status_str.contains(&rec_id)
+                && tsv_status_str.contains('\t')
+                && !tsv_status_str.contains('\x1b'),
+            "--tsv status must emit clean tab-separated fields without ANSI: {tsv_status_str:?}"
+        );
+
+        let bad_input_file = tokio::task::spawn_blocking({
+            let s = sock.clone();
+            let p = proj.clone();
+            move || {
+                run_bin(
+                    &s,
+                    &p,
+                    &[
+                        "--json",
+                        "run",
+                        "gated",
+                        "--input",
+                        "k=@./no-such-input.txt",
+                    ],
+                    &[],
+                )
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            bad_input_file.status.code(),
+            Some(2),
+            "missing run --input @file must exit 2"
+        );
+        let _: Value = serde_json::from_slice(&bad_input_file.stderr)
+            .expect("--json run missing --input @file must emit valid JSON stderr");
+
+        let short_suffix = &rec_id[rec_id.len() - 6..];
+        let short_batch = tokio::task::spawn_blocking({
+            let s = sock.clone();
+            let p = proj.clone();
+            let suf = short_suffix.to_string();
+            move || {
+                run_bin(
+                    &s,
+                    &p,
+                    &[
+                        "--tsv",
+                        "decide",
+                        &suf,
+                        "--note",
+                        "plan",
+                        "Short-ID batch note 1",
+                        "--note",
+                        "risks",
+                        "Short-ID batch note 2",
+                    ],
+                    &[],
+                )
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            short_batch.status.code(),
+            Some(0),
+            "multi-note batch with short run suffix must succeed; stderr={}",
+            String::from_utf8_lossy(&short_batch.stderr)
+        );
+        let batch_tsv = String::from_utf8_lossy(&short_batch.stdout);
+        assert!(
+            batch_tsv.contains("Short-ID batch note 1")
+                && batch_tsv.contains("Short-ID batch note 2"),
+            "TSV batch output must include both submitted notes: {batch_tsv:?}"
         );
 
         // 14. `completions bash` with closed downstream pipe exits cleanly with zero panic.
@@ -813,19 +919,14 @@ nodes:
         .await
         .unwrap();
 
-        // Confirm the run stayed alive/unmutated by SIGINT on the observer, then stop cleanly.
+        // Confirm the run stayed alive/unmutated by SIGINT on the observer, then signal clean exit.
         let after_sigint = engine.get_run(&RunId::parse(&slow_id).unwrap()).unwrap();
         assert_eq!(
             after_sigint.status,
             yunta_domain::event::RunStatus::Running,
             "SIGINT on CLI observer must never stop the daemon run"
         );
-        let _ = engine
-            .stop_run(
-                &RunId::parse(&slow_id).unwrap(),
-                Actor::person("alice", Surface::Cli),
-            )
-            .await;
+        std::fs::write(tmp.path().join("stop-slow"), "done\n").unwrap();
         let _ = slow_task.await;
         daemon.stop().await;
     }

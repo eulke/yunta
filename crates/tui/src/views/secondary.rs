@@ -1157,6 +1157,11 @@ pub(crate) fn render_editor_diagnostics(
 
     let block_title = if recovery.conflict_notice.is_some() {
         format!(" Conflict {} {} ", theme.sep(), recovery.label)
+    } else if recovery.ready_to_save
+        && recovery.diagnostics.is_empty()
+        && recovery.editor_error.is_none()
+    {
+        format!(" Ready to save {} {} ", theme.sep(), recovery.label)
     } else {
         format!(" Diagnostics {} {} ", theme.sep(), recovery.label)
     };
@@ -1188,6 +1193,33 @@ pub(crate) fn render_editor_diagnostics(
         for chunk in hard_wrap_tokens(err_msg, w) {
             lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Danger))));
         }
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(
+                "Your edited buffer is preserved. Press w to retry save, e to reopen in $EDITOR, or q to discard.",
+                w,
+                theme.ellipsis(),
+            ),
+            theme.body(),
+        )));
+    } else if recovery.ready_to_save && recovery.diagnostics.is_empty() {
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(
+                "Latest revision loaded and your unsaved edits are preserved.",
+                w,
+                theme.ellipsis(),
+            ),
+            theme.tone(Tone::Info),
+        )));
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(
+                "Press w to save your preserved buffer now, e to review in $EDITOR, or q to discard.",
+                w,
+                theme.ellipsis(),
+            ),
+            theme.body(),
+        )));
     }
 
     if !recovery.diagnostics.is_empty() {
@@ -1258,6 +1290,8 @@ pub(crate) fn render_editor_diagnostics(
         "Enter discard edits | Esc keep buffer"
     } else if recovery.conflict_notice.is_some() {
         "e reopen editor | r reload latest | j/k scroll | q discard"
+    } else if recovery.ready_to_save || recovery.editor_error.is_some() {
+        "w save buffer | e reopen editor | j/k scroll | q discard"
     } else {
         "e reopen at line | j/k scroll | q discard | Ctrl+Z suspend"
     };

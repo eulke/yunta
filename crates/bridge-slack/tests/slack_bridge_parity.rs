@@ -263,8 +263,9 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
         other => panic!("unexpected bodies: {other:?}"),
     }
 
-    // Authorized user clicks Approve button -> run finishes.
-    slack
+    // Public SlackBridge adapter MUST refuse 1-step BlockAction and `/yunta decide` resolves
+    // so all Slack decisions flow through the 2-step confirmation modal (`SlackBridgeServer`).
+    let direct_btn_err = slack
         .handle_inbound(SlackInboundEvent::BlockAction {
             slack_user: "U_ALICE".into(),
             run_id: run_b.id.clone(),
@@ -272,9 +273,31 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
             option: OptionId::parse("approve").unwrap(),
         })
         .await
-        .unwrap();
-    let finished = disp_b.engine().get_run(&run_b.id).unwrap();
-    assert_eq!(finished.status, yunta_domain::event::RunStatus::Finished);
+        .unwrap_err();
+    assert_eq!(direct_btn_err.code, ErrorCode::Refused);
+    assert_eq!(
+        direct_btn_err.rule.as_deref(),
+        Some("confirmation_modal_required")
+    );
+    let direct_slash_err = slack
+        .handle_inbound(SlackInboundEvent::SlashCommand {
+            slack_user: "U_ALICE".into(),
+            run_id: run_b.id.clone(),
+            decision_id: None,
+            text: "/yunta decide approve".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(direct_slash_err.code, ErrorCode::Refused);
+    assert_eq!(
+        direct_slash_err.rule.as_deref(),
+        Some("confirmation_modal_required")
+    );
+    let still_waiting = disp_b.engine().get_run(&run_b.id).unwrap();
+    assert_eq!(
+        still_waiting.status,
+        yunta_domain::event::RunStatus::Waiting
+    );
 
     srv_a.stop().await;
     srv_b.stop().await;
@@ -612,6 +635,90 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         .await
         .unwrap();
     assert_eq!(web_visit.status().as_u16(), 200);
+
+    // 5a-i. Security isolation checks on `/internal/opened-places`:
+    //   (a) Viewer token MUST be refused 403 when attempting to read or poison another actor's places.
+    let viewer_spoof_get = http
+        .get(format!(
+            "http://{remote_endpoint}/internal/opened-places?decision_id={dec_id_from_btn}&provider=slack&external_user_id=U_ALICE"
+        ))
+        .header("authorization", format!("Bearer {bob_web_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        viewer_spoof_get.status().as_u16(),
+        403,
+        "Viewer must not read another external actor's opened_places"
+    );
+    let viewer_spoof_post = http
+        .post(format!("http://{remote_endpoint}/internal/opened-places"))
+        .header("authorization", format!("Bearer {bob_web_tok}"))
+        .json(&serde_json::json!({
+            "decision_id": dec_id_from_btn,
+            "place": "findings",
+            "provider": "slack",
+            "external_user_id": "U_ALICE",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        viewer_spoof_post.status().as_u16(),
+        403,
+        "Viewer must not poison another external actor's opened_places"
+    );
+
+    //   (b) Alice clicking a Slack GateLink for `findings` must NOT leak into Bob's `opened_places`!
+    let alice_gate_payload = serde_json::json!({
+        "type": "block_actions",
+        "trigger_id": "T_ALICE_GATE",
+        "user": { "id": "U_ALICE" },
+        "actions": [{
+            "action_id": gate_action_id,
+            "value": "findings",
+            "action_ts": "1700000000.000100"
+        }]
+    })
+    .to_string();
+    let alice_gate_form = format!(
+        "payload={}",
+        url::form_urlencoded::byte_serialize(alice_gate_payload.as_bytes()).collect::<String>()
+    );
+    let alice_gate_sig = sign_slack_request(signing_secret, now_secs, alice_gate_form.as_bytes());
+    let alice_gate_resp = http
+        .post(format!("{bridge_url}/slack/interactions"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-slack-request-timestamp", now_secs.to_string())
+        .header("x-slack-signature", alice_gate_sig)
+        .body(alice_gate_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_gate_resp.status().as_u16(), 200);
+    // Verify Bob's daemon opened_places still only has `overview` (NOT Alice's `findings`).
+    let bob_places_check: serde_json::Value = http
+        .get(format!(
+            "http://{remote_endpoint}/internal/opened-places?decision_id={dec_id_from_btn}"
+        ))
+        .header("authorization", format!("Bearer {bob_web_tok}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_places: Vec<&str> = bob_places_check["places"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert_eq!(
+        bob_places,
+        vec!["overview"],
+        "Alice's Slack GateLink click must never contaminate Bob's opened_places"
+    );
 
     // 5a-ii. Slack `/yunta decide approve` in a thread event MUST refuse 1-step commit!
     let direct_decide_ev = serde_json::to_vec(&serde_json::json!({

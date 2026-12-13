@@ -39,6 +39,10 @@ pub struct EditorRequest {
     pub initial_source: String,
     pub expected_revision: Option<String>,
     pub jump_line: Option<usize>,
+    /// When `true` (e.g. retrying a preserved recovery buffer after `r` refreshed
+    /// `expected_revision`), exiting `$EDITOR` with status 0 still submits the buffer
+    /// even if the user made no additional byte changes.
+    pub save_unchanged: bool,
 }
 
 /// Span-accurate source diagnostic extracted locally from exact edited YAML bytes.
@@ -231,7 +235,7 @@ pub fn run_external_editor_with_argv(req: &EditorRequest, base_argv: &[String]) 
         };
     }
 
-    if edited == req.initial_source {
+    if edited == req.initial_source && !req.save_unchanged {
         return EditorOutcome::Unchanged {
             label: req.label.clone(),
         };
@@ -339,11 +343,14 @@ fn locate_fallback_span(source: &str, message: &str) -> (usize, usize, usize) {
     if let Some(start) = message.find('`') {
         if let Some(rest) = message.get(start + 1..) {
             if let Some(end) = rest.find('`') {
-                let needle = &rest[..end];
+                let needle = rest.get(..end).unwrap_or("");
                 if !needle.is_empty() {
                     for (idx, raw_line) in source.lines().enumerate() {
                         if let Some(col_byte) = raw_line.find(needle) {
-                            let col = raw_line[..col_byte].chars().count() + 1;
+                            let col = raw_line
+                                .get(..col_byte)
+                                .map_or(0, |prefix| prefix.chars().count())
+                                + 1;
                             let len = needle.chars().count().max(1);
                             return (idx + 1, col, len);
                         }
@@ -579,6 +586,7 @@ nodes:
                 .to_string(),
             expected_revision: Some("rev-1".to_string()),
             jump_line: None,
+            save_unchanged: false,
         };
         let outcome = run_external_editor_with_argv(&req, &[script.to_string_lossy().to_string()]);
         match outcome {

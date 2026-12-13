@@ -646,8 +646,31 @@ impl Dispatcher {
         }
     }
 
-    /// Returns the union of canonical decision places opened by `actor_id` and any
-    /// mapped external identity `(provider, external_user_id)` on `decision_id`.
+    /// Records that external bridge actor `(provider, external_user_id)` opened `place`,
+    /// storing strictly under namespaced `"{provider}:{external_user_id}"` and the
+    /// server-resolved OIDC mapping (never under a shared relay service account or bare ID).
+    pub fn record_opened_place_for_external(
+        &self,
+        provider: &str,
+        external_user_id: &str,
+        decision_id: &DecisionId,
+        place: &str,
+    ) {
+        let prov = provider.trim();
+        let ext = external_user_id.trim();
+        if prov.is_empty() || ext.is_empty() {
+            return;
+        }
+        self.record_opened_place(&format!("{prov}:{ext}"), decision_id, place);
+        if let Ok(Some(mapped)) = self.engine.resolve_identity_mapping(prov, ext) {
+            self.record_opened_place(&mapped, decision_id, place);
+        }
+    }
+
+    /// Returns canonical decision places opened by `actor_id` (when `external` is `None`)
+    /// OR by namespaced external identity `(provider, external_user_id)` plus its mapped
+    /// OIDC identity (when `external` is `Some`, strictly excluding `actor_id` so shared
+    /// bridge relay accounts never leak across users).
     #[must_use]
     pub fn opened_places_for_actor(
         &self,
@@ -657,18 +680,18 @@ impl Dispatcher {
         decision_id: &DecisionId,
     ) -> BTreeSet<String> {
         let mut keys = Vec::new();
-        let trimmed_actor = actor_id.trim();
-        if !trimmed_actor.is_empty() {
-            keys.push(trimmed_actor.to_string());
-        }
         if let (Some(prov), Some(ext)) = (
             provider.map(str::trim).filter(|s| !s.is_empty()),
             external_user_id.map(str::trim).filter(|s| !s.is_empty()),
         ) {
-            keys.push(ext.to_string());
             keys.push(format!("{prov}:{ext}"));
             if let Ok(Some(mapped)) = self.engine.resolve_identity_mapping(prov, ext) {
                 keys.push(mapped);
+            }
+        } else {
+            let trimmed_actor = actor_id.trim();
+            if !trimmed_actor.is_empty() {
+                keys.push(trimmed_actor.to_string());
             }
         }
         let mut out = BTreeSet::new();
@@ -680,6 +703,35 @@ impl Dispatcher {
             }
         }
         out
+    }
+
+    /// Checks whether a project-scoped `auth` context is permitted to access `decision_id`.
+    pub fn check_decision_project_scope(
+        &self,
+        auth: &AuthContext,
+        decision_id: &DecisionId,
+    ) -> Result<(), ProtocolError> {
+        let Some(scoped) = auth.project.as_deref() else {
+            return Ok(());
+        };
+        if let Ok(open_rows) =
+            yunta_store::traits::EventStore::list_open_decisions(self.engine.store_arc().as_ref())
+        {
+            if let Some(row) = open_rows.into_iter().find(|r| r.decision == *decision_id) {
+                if let Some(run_proj) = self.resolve_run_spend_project(&row.run) {
+                    if run_proj != scoped {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Forbidden,
+                            Some("project_scope_denied"),
+                            format!(
+                                "actor is scoped to project `{scoped}` and cannot access decision in `{run_proj}`"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Stores an ephemeral voice frame in the ring buffer, broadcasts it to local
@@ -1028,16 +1080,29 @@ impl Dispatcher {
         let Some(obj) = params.as_object_mut() else {
             return Ok(());
         };
-        let Some(val) = obj.get_mut("run_id") else {
-            return Ok(());
-        };
-        let Some(raw) = val.as_str() else {
-            return Ok(());
-        };
-        let run_ref = RunRef::parse(raw)
-            .map_err(|e| ProtocolError::invalid("invalid_run_ref", e.to_string()))?;
-        let resolved = self.engine.resolve_run_ref(&run_ref)?;
-        *val = Value::String(resolved.as_str().to_string());
+        if let Some(val) = obj.get_mut("run_id") {
+            if let Some(raw) = val.as_str() {
+                let run_ref = RunRef::parse(raw)
+                    .map_err(|e| ProtocolError::invalid("invalid_run_ref", e.to_string()))?;
+                let resolved = self.engine.resolve_run_ref(&run_ref)?;
+                *val = Value::String(resolved.as_str().to_string());
+            }
+        }
+        if method == "decision.note" {
+            if let Some(batch) = obj.get_mut("batch").and_then(Value::as_array_mut) {
+                for item in batch {
+                    if let Some(val) = item.as_object_mut().and_then(|o| o.get_mut("run_id")) {
+                        if let Some(raw) = val.as_str() {
+                            let run_ref = RunRef::parse(raw).map_err(|e| {
+                                ProtocolError::invalid("invalid_run_ref", e.to_string())
+                            })?;
+                            let resolved = self.engine.resolve_run_ref(&run_ref)?;
+                            *val = Value::String(resolved.as_str().to_string());
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1561,33 +1626,45 @@ impl Dispatcher {
             "run.prune" => {
                 let p: RunPruneParams = parse_params(params)?;
                 self.policy.check_run_deletion_allowed()?;
-                let res = self
-                    .engine
-                    .prune_runs_with_resolver(&p, |rid| self.engine_for_run(rid))?;
+                let atomic_outbox = !p.dry_run && self.outbox.is_persistent();
+                let res = if atomic_outbox {
+                    self.engine.prune_runs_with_resolver_and_public_event(
+                        &p,
+                        |rid| self.engine_for_run(rid),
+                        "RunsPruned",
+                    )?
+                } else {
+                    self.engine
+                        .prune_runs_with_resolver(&p, |rid| self.engine_for_run(rid))?
+                };
                 if !p.dry_run {
                     if let Ok(mut tracker) = self.last_published_rev.lock() {
                         for rid in &res.deleted_runs {
                             tracker.remove(rid);
                         }
                     }
-                    let primary_run = res
-                        .deleted_runs
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(RunId::example);
-                    self.outbox.record_checked(
-                        "RunsPruned",
-                        primary_run,
-                        json!({
-                            "event": "RunsPruned",
-                            "include_finished": p.include_finished,
-                            "deleted_runs": res.deleted_runs,
-                            "removed_trees": res.removed_trees,
-                            "removed_branches": res.removed_branches,
-                            "removed_blobs": res.removed_blobs,
-                            "reclaimed_bytes": res.reclaimed_bytes,
-                        }),
-                    )?;
+                    if atomic_outbox {
+                        self.outbox.notify_deliveries();
+                    } else {
+                        let primary_run = res
+                            .deleted_runs
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(RunId::example);
+                        self.outbox.record_checked(
+                            "RunsPruned",
+                            primary_run,
+                            json!({
+                                "event": "RunsPruned",
+                                "include_finished": p.include_finished,
+                                "deleted_runs": res.deleted_runs,
+                                "removed_trees": res.removed_trees,
+                                "removed_branches": res.removed_branches,
+                                "removed_blobs": res.removed_blobs,
+                                "reclaimed_bytes": res.reclaimed_bytes,
+                            }),
+                        )?;
+                    }
                 }
                 to_val(res)
             }

@@ -357,11 +357,33 @@ async fn resync_after_lag(
             .await
         {
             if let Ok(run) = serde_json::from_value::<RunView>(val) {
-                // best-effort: refresh active_run and open plan_review after lag recovery.
+                let open_dec_id = run.decisions.iter().find(|d| d.open).map(|d| d.id.clone());
+                let rid = run.id.clone();
+                // best-effort: refresh active_run after lag recovery.
                 let _ = mail.send(News::RunUpdated(run));
+                if let Some(dec_id) = open_dec_id {
+                    let dec_news = execute_effect(
+                        tx,
+                        Effect::GetDecision {
+                            run_id: rid,
+                            decision_id: dec_id,
+                        },
+                    )
+                    .await;
+                    // best-effort: refresh open plan_review BEFORE clearing resyncing guard.
+                    let _ = mail.send(dec_news);
+                }
             }
         }
     }
+    // Clear `resyncing` ONLY AFTER run list, merge queue, watched run, and open decision
+    // snapshots have all been enqueued on the ordered FIFO channel.
+    // best-effort: receiver may close during shutdown.
+    let _ = mail.send(News::ConnectionChanged {
+        connected: true,
+        resyncing: false,
+        detail: None,
+    });
 }
 
 async fn forward_notification(
@@ -398,9 +420,122 @@ async fn forward_notification(
     }
 }
 
+async fn fetch_run_revision(
+    transport: &dyn TuiTransport,
+    run_id: &yunta_domain::id::RunId,
+) -> Option<u64> {
+    transport
+        .invoke(Method::RunGet, json!({ "run_id": run_id.as_str() }))
+        .await
+        .ok()
+        .and_then(|v| serde_json::from_value::<RunView>(v).ok())
+        .map(|r| r.revision)
+}
+
+/// Maximum snapshot-consistency retries when reading a decision alongside its run revision.
+const MAX_DECISION_SNAPSHOT_ATTEMPTS: usize = 2;
+
 /// Executes one [`Effect`] asynchronously against `transport` and decodes its
 /// protocol response into [`News`].
 pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> News {
+    // Snapshot-bound revision fetches guarantee out-of-order replies can never be stamped
+    // with a newer run revision than the payload they actually contain.
+    match &effect {
+        Effect::GetDecision {
+            run_id,
+            decision_id,
+        } => {
+            let params = effect.to_rpc_params();
+            let mut last_dec: Option<(yunta_protocol::views::DecisionView, Option<u64>)> = None;
+            for _ in 0..MAX_DECISION_SNAPSHOT_ATTEMPTS {
+                let rev_before = fetch_run_revision(transport, run_id).await;
+                let val = match transport.invoke(Method::DecisionGet, params.clone()).await {
+                    Ok(v) => v,
+                    Err(err) => return News::Error(err),
+                };
+                let dec: yunta_protocol::views::DecisionView = match serde_json::from_value(val) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        return News::Error(ProtocolError::new(
+                            ErrorCode::Internal,
+                            Some("decode_response"),
+                            format!("failed to decode decision `{decision_id}`: {err}"),
+                        ));
+                    }
+                };
+                let rev_after = fetch_run_revision(transport, run_id).await;
+                if rev_before.is_some() && rev_before == rev_after {
+                    return News::DecisionLoaded {
+                        decision: dec,
+                        revision: rev_before,
+                    };
+                }
+                // Fail-closed lower bound: never stamp with rev_after when revision moved mid-read.
+                last_dec = Some((dec, rev_before));
+            }
+            if let Some((decision, revision)) = last_dec {
+                return News::DecisionLoaded { decision, revision };
+            }
+        }
+        Effect::AddNote {
+            run_id,
+            submission_id,
+            ..
+        } => {
+            let rev_before = fetch_run_revision(transport, run_id).await;
+            let params = effect.to_rpc_params();
+            let val = match transport.invoke(Method::DecisionNote, params).await {
+                Ok(v) => v,
+                Err(err) => return News::Error(err),
+            };
+            let dec: yunta_protocol::views::DecisionView = match serde_json::from_value(val) {
+                Ok(d) => d,
+                Err(err) => {
+                    return News::Error(ProtocolError::new(
+                        ErrorCode::Internal,
+                        Some("decode_response"),
+                        format!("failed to decode saved note decision: {err}"),
+                    ));
+                }
+            };
+            let rev_after = fetch_run_revision(transport, run_id).await;
+            // Only advance the stamped review revision directly when exactly one event
+            // (our own note) landed; otherwise keep fail-closed `rev_before` so TUI refreshes.
+            let revision = match (rev_before, rev_after) {
+                (Some(before), Some(after)) if after == before.saturating_add(1) => Some(after),
+                (Some(before), _) => Some(before),
+                (None, after) => after,
+            };
+            return News::NoteSaved {
+                decision: dec,
+                revision,
+                submission_id: *submission_id,
+            };
+        }
+        Effect::GetWorkflowGraph {
+            run_id: Some(rid), ..
+        } => {
+            let rev_before = fetch_run_revision(transport, rid).await;
+            let params = effect.to_rpc_params();
+            return match transport.invoke(Method::WorkflowGraph, params).await {
+                Ok(val) => match serde_json::from_value(val) {
+                    Ok(graph) => News::WorkflowGraphLoaded {
+                        run_id: Some(rid.clone()),
+                        graph,
+                        revision: rev_before,
+                    },
+                    Err(err) => News::Error(ProtocolError::new(
+                        ErrorCode::Internal,
+                        Some("decode_response"),
+                        format!("failed to decode workflow graph: {err}"),
+                    )),
+                },
+                Err(err) => News::Error(err),
+            };
+        }
+        _ => {}
+    }
+
     let method = effect.method();
     let params = effect.to_rpc_params();
     match transport.invoke(method, params).await {
@@ -419,6 +554,18 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
                 scope: *scope,
                 message: err.fix,
             },
+            (Effect::CheckWorkflow { name, .. } | Effect::SaveWorkflow { name, .. }, _) => {
+                News::EditorSaveFailed {
+                    label: format!("{name}.yaml"),
+                    error: err,
+                }
+            }
+            (Effect::CheckConfig { scope, .. } | Effect::SaveConfig { scope, .. }, _) => {
+                News::EditorSaveFailed {
+                    label: format!("{}.config.yaml", scope.as_str()),
+                    error: err,
+                }
+            }
             _ => News::Error(err),
         },
     }

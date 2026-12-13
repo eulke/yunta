@@ -1130,6 +1130,19 @@ async fn handle_fallback(
             state
                 .disp
                 .record_opened_place(&auth.actor_id, &dec_id, &place);
+            if let Some(existing_cookie) = jar.get(WEB_SESSION_COOKIE_NAME) {
+                if let Ok((_, existing_ctx)) = state
+                    .disp
+                    .web_sessions()
+                    .authenticate_session_id(existing_cookie.value(), now_ms)
+                {
+                    if existing_ctx.actor_id != auth.actor_id {
+                        state
+                            .disp
+                            .record_opened_place(&existing_ctx.actor_id, &dec_id, &place);
+                    }
+                }
+            }
         }
         let sid = match state.disp.web_sessions().create_session(auth, now_ms) {
             Ok(s) => s,
@@ -1287,6 +1300,43 @@ async fn authenticate_opened_places_actor(
     ))
 }
 
+fn resolve_opened_places_target<'a>(
+    auth: &AuthContext,
+    provider: Option<&'a str>,
+    external_user_id: Option<&'a str>,
+) -> Result<Option<(&'a str, &'a str)>, Response> {
+    let prov = provider.map(str::trim).filter(|s| !s.is_empty());
+    let ext = external_user_id.map(str::trim).filter(|s| !s.is_empty());
+    let has_external = prov.is_some() || ext.is_some();
+    match auth.role {
+        yunta_protocol::methods::Role::BridgeRelay => match (prov, ext) {
+            (Some(p), Some(e)) => Ok(Some((p, e))),
+            _ => Err(json_bytes_response(
+                StatusCode::BAD_REQUEST,
+                b"{\"error\":\"bridge relay must specify both provider and external_user_id\"}",
+            )),
+        },
+        yunta_protocol::methods::Role::Admin => match (prov, ext) {
+            (Some(p), Some(e)) => Ok(Some((p, e))),
+            (None, None) => Ok(None),
+            _ => Err(json_bytes_response(
+                StatusCode::BAD_REQUEST,
+                b"{\"error\":\"provider and external_user_id must be specified together\"}",
+            )),
+        },
+        _ => {
+            if has_external {
+                Err(json_bytes_response(
+                    StatusCode::FORBIDDEN,
+                    b"{\"error\":\"delegated opened-places access requires bridge_relay or admin role\"}",
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
 async fn handle_opened_places_get(
     State(state): State<HttpAppState>,
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
@@ -1302,22 +1352,38 @@ async fn handle_opened_places_get(
         Ok(a) => a,
         Err(resp) => return resp,
     };
+    let target_ext = match resolve_opened_places_target(
+        &auth,
+        q.provider.as_deref(),
+        q.external_user_id.as_deref(),
+    ) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
     let Ok(dec_id) = DecisionId::parse(q.decision_id.trim()) else {
         return json_bytes_response(
             StatusCode::BAD_REQUEST,
             b"{\"error\":\"invalid decision_id\"}",
         );
     };
-    let places: Vec<String> = state
-        .disp
-        .opened_places_for_actor(
-            &auth.actor_id,
-            q.provider.as_deref(),
-            q.external_user_id.as_deref(),
-            &dec_id,
-        )
-        .into_iter()
-        .collect();
+    if let Err(err) = state.disp.check_decision_project_scope(&auth, &dec_id) {
+        return json_vec_response(
+            StatusCode::FORBIDDEN,
+            serde_json::to_vec(&err).unwrap_or_default(),
+        );
+    }
+    let places: Vec<String> = match target_ext {
+        Some((prov, ext)) => state
+            .disp
+            .opened_places_for_actor("", Some(prov), Some(ext), &dec_id)
+            .into_iter()
+            .collect(),
+        None => state
+            .disp
+            .opened_places_for_actor(&auth.actor_id, None, None, &dec_id)
+            .into_iter()
+            .collect(),
+    };
     let payload = serde_json::to_vec(&json!({
         "decision_id": dec_id.as_str(),
         "places": places,
@@ -1334,7 +1400,12 @@ async fn handle_opened_places_post(
     jar: CookieJar,
     body: Bytes,
 ) -> Response {
-    if let Some(resp) = check_common_host_origin(&state, peer_addr.ip(), &headers, &uri, false) {
+    let using_cookie = extract_bearer(header_str(&headers, AUTHORIZATION)).is_none()
+        && jar.get(WEB_SESSION_COOKIE_NAME).is_some();
+    let require_origin = state.mode == ServerMode::LocalWeb || using_cookie;
+    if let Some(resp) =
+        check_common_host_origin(&state, peer_addr.ip(), &headers, &uri, require_origin)
+    {
         return resp;
     }
     let auth = match authenticate_opened_places_actor(&state, &headers, &jar).await {
@@ -1347,47 +1418,52 @@ async fn handle_opened_places_post(
             b"{\"error\":\"invalid opened places payload\"}",
         );
     };
+    let target_ext = match resolve_opened_places_target(
+        &auth,
+        req.provider.as_deref(),
+        req.external_user_id.as_deref(),
+    ) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
     let Ok(dec_id) = DecisionId::parse(req.decision_id.trim()) else {
         return json_bytes_response(
             StatusCode::BAD_REQUEST,
             b"{\"error\":\"invalid decision_id\"}",
         );
     };
+    if let Err(err) = state.disp.check_decision_project_scope(&auth, &dec_id) {
+        return json_vec_response(
+            StatusCode::FORBIDDEN,
+            serde_json::to_vec(&err).unwrap_or_default(),
+        );
+    }
     let place = req.place.trim();
     if place.is_empty() {
         return json_bytes_response(StatusCode::BAD_REQUEST, b"{\"error\":\"empty place\"}");
     }
-    state
-        .disp
-        .record_opened_place(&auth.actor_id, &dec_id, place);
-    if let (Some(prov), Some(ext)) = (
-        req.provider
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-        req.external_user_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-    ) {
-        state.disp.record_opened_place(ext, &dec_id, place);
-        state
-            .disp
-            .record_opened_place(&format!("{prov}:{ext}"), &dec_id, place);
-        if let Ok(Some(mapped)) = state.disp.engine().resolve_identity_mapping(prov, ext) {
-            state.disp.record_opened_place(&mapped, &dec_id, place);
+    let places: Vec<String> = match target_ext {
+        Some((prov, ext)) => {
+            state
+                .disp
+                .record_opened_place_for_external(prov, ext, &dec_id, place);
+            state
+                .disp
+                .opened_places_for_actor("", Some(prov), Some(ext), &dec_id)
+                .into_iter()
+                .collect()
         }
-    }
-    let places: Vec<String> = state
-        .disp
-        .opened_places_for_actor(
-            &auth.actor_id,
-            req.provider.as_deref(),
-            req.external_user_id.as_deref(),
-            &dec_id,
-        )
-        .into_iter()
-        .collect();
+        None => {
+            state
+                .disp
+                .record_opened_place(&auth.actor_id, &dec_id, place);
+            state
+                .disp
+                .opened_places_for_actor(&auth.actor_id, None, None, &dec_id)
+                .into_iter()
+                .collect()
+        }
+    };
     let payload = serde_json::to_vec(&json!({
         "ok": true,
         "decision_id": dec_id.as_str(),

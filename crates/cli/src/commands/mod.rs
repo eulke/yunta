@@ -191,6 +191,22 @@ impl<'a> CommandCtx<'a> {
         render_error_output(err, self.flags, self.stream)
     }
 
+    pub(crate) fn render_usage_error(
+        &self,
+        rule: &str,
+        human_stderr: &str,
+        exit_code: u8,
+    ) -> CliOutput {
+        if self.flags.json {
+            let err = ProtocolError::invalid(rule, human_stderr.trim());
+            let mut out = render_error_output(&err, self.flags, self.stream);
+            out.exit_code = exit_code;
+            out
+        } else {
+            CliOutput::err(human_stderr.to_string(), exit_code)
+        }
+    }
+
     pub(crate) fn draw(&self, doc: &Document, is_stderr: bool) -> String {
         draw_doc(doc, self.flags, is_stderr, self.stream)
     }
@@ -487,15 +503,21 @@ async fn handle_list_runs(ctx: &CommandCtx<'_>, all: bool) -> CliOutput {
         >(val.clone())
         {
             if !page.items.is_empty() {
-                let all_ids: Vec<yunta_domain::id::RunId> =
-                    match ctx.invoke(Method::RunList, json!({ "all": true })).await {
-                        Ok(all_val) => serde_json::from_value::<
-                            yunta_protocol::views::Page<yunta_protocol::views::RunView>,
-                        >(all_val)
-                        .map(|p| p.items.into_iter().map(|r| r.id).collect())
-                        .unwrap_or_default(),
-                        Err(_) => Vec::new(),
-                    };
+                let all_val = match ctx.invoke(Method::RunList, json!({ "all": true })).await {
+                    Ok(v) => v,
+                    Err(err) => return ctx.render_error(&err),
+                };
+                let all_ids: Vec<yunta_domain::id::RunId> = match serde_json::from_value::<
+                    yunta_protocol::views::Page<yunta_protocol::views::RunView>,
+                >(all_val)
+                {
+                    Ok(p) => p.items.into_iter().map(|r| r.id).collect(),
+                    Err(err) => {
+                        return ctx.render_error(&ProtocolError::internal(format!(
+                            "failed to decode full run list for suffix disambiguation: {err}"
+                        )));
+                    }
+                };
                 let doc = yunta_render::views::render_run_list_with_all_ids(&page.items, &all_ids);
                 return CliOutput::ok(ctx.draw(&doc, false));
             }
@@ -583,9 +605,9 @@ pub async fn execute_parsed(
             apply,
         } => {
             if !dry_run && !apply {
-                return CliOutput::err(
-                    "yunta prune: specify `--dry-run` to preview or `--apply` to delete eligible runs\n"
-                        .into(),
+                return ctx.render_usage_error(
+                    "missing_prune_mode",
+                    "yunta prune: specify `--dry-run` to preview or `--apply` to delete eligible runs\n",
                     2,
                 );
             }
@@ -605,7 +627,11 @@ pub async fn execute_parsed(
                 ctx.exec(Method::RunVerify, json!({ "run_id": run_id }))
                     .await
             } else {
-                CliOutput::err("yunta verify: specify `<run>` or `--queue-item <id>`\n".into(), 2)
+                ctx.render_usage_error(
+                    "missing_verify_target",
+                    "yunta verify: specify `<run>` or `--queue-item <id>`\n",
+                    2,
+                )
             }
         }
         Command::Stats { run, workflow } => {
@@ -720,6 +746,15 @@ pub fn format_method_output(
 
     if method == Method::WorkflowGraph {
         if matches!(graph_format, Some("mermaid" | "dot")) && (flags.json || flags.tsv) {
+            if flags.json {
+                let err = ProtocolError::invalid(
+                    "conflicting_output_format",
+                    "`--format mermaid|dot` cannot be combined with `--json` or `--tsv`",
+                );
+                let mut out = render_error_output(&err, flags, stream);
+                out.exit_code = 2;
+                return out;
+            }
             return CliOutput::err(
                 "yunta graph: `--format mermaid|dot` cannot be combined with `--json` or `--tsv`\n"
                     .into(),
@@ -742,13 +777,15 @@ pub fn format_method_output(
     }
 
     if flags.tsv {
-        if let Some(tsv) = format_tsv_output(method, val) {
-            return CliOutput {
-                stdout: tsv,
-                stderr: String::new(),
-                exit_code,
-            };
-        }
+        let tsv = format_tsv_output(method, val).unwrap_or_else(|| {
+            let compact = serde_json::to_string(val).unwrap_or_else(|_| val.to_string());
+            tsv_line(&[compact])
+        });
+        return CliOutput {
+            stdout: tsv,
+            stderr: String::new(),
+            exit_code,
+        };
     }
 
     if method == Method::WorkflowGraph {
@@ -812,7 +849,7 @@ fn escape_tsv_field(raw: &str) -> String {
     out
 }
 
-fn tsv_line(fields: &[String]) -> String {
+pub(super) fn tsv_line(fields: &[String]) -> String {
     let escaped: Vec<String> = fields.iter().map(|f| escape_tsv_field(f)).collect();
     format!("{}\n", escaped.join("\t"))
 }
@@ -820,6 +857,25 @@ fn tsv_line(fields: &[String]) -> String {
 /// Formats protocol payloads into deterministic headerless TSV for `--tsv` pipelines.
 fn format_tsv_output(method: Method, val: &Value) -> Option<String> {
     match method {
+        Method::RunGet
+        | Method::RunStart
+        | Method::RunStop
+        | Method::RunResume
+        | Method::RunGrant
+        | Method::RunClose
+        | Method::RunSync
+        | Method::DecisionResolve => {
+            let run = serde_json::from_value::<yunta_protocol::views::RunView>(val.clone()).ok()?;
+            let status = yunta_render::views::run_status_label(run.status).to_string();
+            let req = run.request.as_deref().unwrap_or("");
+            Some(tsv_line(&[
+                run.id.as_str().to_string(),
+                status,
+                run.workflow,
+                run.revision.to_string(),
+                req.to_string(),
+            ]))
+        }
         Method::RunList => {
             let page = serde_json::from_value::<
                 yunta_protocol::views::Page<yunta_protocol::views::RunView>,

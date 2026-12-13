@@ -117,8 +117,12 @@ nodes:
             }
             cmd.env("TERM", "xterm-256color");
             cmd.env("YUNTA_GLYPHS", "unicode");
-            cmd.env("NO_COLOR", "");
             cmd.env_remove("NO_COLOR");
+            // Never inherit CI / YUNTA_NO_TUI from runner environments (GitHub Actions sets CI=true),
+            // which would disable bare-command TUI auto-open before PTY interactions run.
+            cmd.env_remove("CI");
+            cmd.env_remove("GITHUB_ACTIONS");
+            cmd.env_remove("YUNTA_NO_TUI");
             for (k, v) in extra_env {
                 cmd.env(k, v);
             }
@@ -217,19 +221,20 @@ nodes:
         }
 
         fn assert_cooked_termios_restored(&self) {
-            if let Some(tty_path) = self.master.tty_name() {
-                if let Ok(file) = std::fs::File::open(tty_path) {
-                    if let Ok(t) = nix::sys::termios::tcgetattr(&file) {
-                        assert!(
-                            t.local_flags
-                                .contains(nix::sys::termios::LocalFlags::ICANON)
-                                && t.local_flags.contains(nix::sys::termios::LocalFlags::ECHO),
-                            "termios ICANON|ECHO must be restored after exit; got {:?}",
-                            t.local_flags
-                        );
-                    }
-                }
-            }
+            let tty_path = self
+                .master
+                .tty_name()
+                .expect("PTY master must report slave tty path for termios verification");
+            let file = std::fs::File::open(&tty_path).expect("open PTY slave for termios check");
+            let t = nix::sys::termios::tcgetattr(&file)
+                .expect("inspect termios on PTY slave after exit");
+            assert!(
+                t.local_flags
+                    .contains(nix::sys::termios::LocalFlags::ICANON)
+                    && t.local_flags.contains(nix::sys::termios::LocalFlags::ECHO),
+                "termios ICANON|ECHO must be restored after exit; got {:?}",
+                t.local_flags
+            );
         }
 
         fn wait_exit_ok(mut self) {
@@ -422,6 +427,51 @@ nodes:
     async fn pty_plan_review_resize_reflow_preserves_open_gate() {
         let tmp = TempDir::new().unwrap();
         let (daemon, engine, proj, run_id) = setup_seeded_daemon(tmp.path()).await;
+        let parsed_run = yunta_domain::id::RunId::parse(&run_id).unwrap();
+        let initial_run = engine.get_run(&parsed_run).unwrap();
+        let dec_id = initial_run.decisions[0].id.clone();
+
+        // Seed anchored + line-ranged notes so option consequences strictly exceed the
+        // 3-row 60x24 CONFIRM footer and force real `Read remaining consequences` overflow.
+        for (part, passage, text) in [
+            (
+                yunta_domain::document::Part::Plan,
+                None,
+                "Confirm error handling strategy across retries",
+            ),
+            (
+                yunta_domain::document::Part::Risks,
+                Some(yunta_domain::document::Passage { start: 1, end: 1 }),
+                "Keep timeout budget explicit in risk mitigation",
+            ),
+            (
+                yunta_domain::document::Part::OutOfScope,
+                Some(yunta_domain::document::Passage { start: 1, end: 1 }),
+                "Ensure unrelated refactors remain excluded",
+            ),
+            (
+                yunta_domain::document::Part::Task {
+                    task: yunta_domain::id::TaskId::parse("implement-change").unwrap(),
+                },
+                None,
+                "Verify task scope touches only target file",
+            ),
+        ] {
+            engine
+                .note_decision(
+                    &yunta_protocol::methods::DecisionNoteParams {
+                        run_id: parsed_run.clone(),
+                        decision_id: dec_id.clone(),
+                        part,
+                        passage,
+                        text: text.to_string(),
+                        delegated_actor: None,
+                    },
+                    Actor::person("alice", Surface::Cli),
+                )
+                .unwrap();
+        }
+
         let sock = daemon.socket_path().to_path_buf();
         let run_id_c = run_id.clone();
 
@@ -431,45 +481,86 @@ nodes:
                 scr.contents().contains("Plan review") && scr.contents().contains("plan-gate")
             });
 
-            // Leave a live anchored note (`n` -> text -> Enter) and verify note persists.
-            pty.send(b"nLive PTY note\r");
-            pty.wait_for("note saved confirmation", |scr| {
-                scr.contents().contains("Note saved") || scr.contents().contains("1 note")
+            // Navigate to Task place, step cursor past Task(0) and Change header(1) onto line 1
+            // (`1| // updated` of `README.md`), and leave a live line-addressed note (`jj` -> `n` -> Enter).
+            pty.send(b"]");
+            pty.wait_for("switched to task place", |scr| {
+                let txt = scr.contents();
+                txt.contains("Apply requested change") && txt.contains("File: README.md")
+            });
+            pty.send(b"jj");
+            pty.send(b"nLive PTY line note\r");
+            pty.wait_for("line-addressed note saved confirmation", |scr| {
+                let txt = scr.contents();
+                txt.contains("Live PTY line note") && txt.contains("5 notes")
             });
 
-            // Arm option 1 (`approve`), then shrink PTY mid-CONFIRM from 120x35 -> 60x24.
-            pty.send(b"1");
+            // Arm option 2 (`adjust`, carrying all 5 notes to `plan`), clearing repeat guard via non-Enter key `2`.
+            pty.send(b"2");
             pty.wait_for("armed CONFIRM footer", |scr| {
                 scr.contents().contains("CONFIRM")
             });
+            // Shrink PTY mid-CONFIRM 120x35 -> 60x24 and explicitly verify unread overflow warning!
             pty.resize(60, 24);
-            pty.wait_for("reflowed 60x24 CONFIRM footer", |scr| {
+            pty.wait_for("unread consequence warning after resize reflow", |scr| {
                 scr.size() == (NonZeroU16::new(24).unwrap(), NonZeroU16::new(60).unwrap())
-                    && scr.contents().contains("CONFIRM")
+                    && scr.contents().contains("Read remaining consequences")
             });
 
-            // 1. Pressing Enter while unread after resize MUST NOT commit!
+            // 1. Pressing Enter while unread after resize (is_repeat == false) MUST NOT commit!
             pty.send(b"\r");
-            pty.wait_for(
-                "Enter blocked before reading overflowed consequences",
-                |scr| scr.contents().contains("CONFIRM") && scr.contents().contains("Plan review"),
+            // Pump PTY output so any accidental commit would have rendered by now.
+            let _ = pty.pump_once(Duration::from_millis(120));
+            assert!(
+                pty.screen_text().contains("Read remaining consequences"),
+                "Enter must remain blocked while consequences are unread:\n{}",
+                pty.screen_text()
             );
 
-            // 2. Scroll to bottom (`j` several times), then send CSI O (FocusLost) + Enter -> MUST NOT commit!
-            pty.send(b"jjjjjjjj\x1b[O\r");
-            pty.wait_for("Enter blocked while terminal unfocused", |scr| {
-                scr.contents().contains("CONFIRM") && scr.contents().contains("Plan review")
+            // 2. Scroll down (`j`) until EVERY consequence line is read and green Enter hint appears!
+            for _ in 0..20 {
+                if pty.screen_text().contains("Enter confirm decision") {
+                    break;
+                }
+                pty.send(b"j");
+                let _ = pty.pump_once(Duration::from_millis(30));
+            }
+            pty.wait_for("all consequences read", |scr| {
+                scr.contents().contains("Enter confirm decision")
             });
 
-            // 3. Disarm (`Esc`), send CSI I (FocusGained), and exit cleanly leaving gate open.
-            pty.send(b"\x1b\x1b[I");
-            pty.wait_for("disarmed PLAN mode", |scr| {
-                !scr.contents().contains("CONFIRM")
+            // 3. Send CSI O (FocusLost), explicitly wait for `"Terminal unfocused"`, then press Enter -> MUST NOT commit!
+            pty.send(b"\x1b[O");
+            pty.wait_for("Terminal unfocused warning", |scr| {
+                scr.contents().contains("Terminal unfocused")
             });
-            pty.send(b"q");
-            pty.wait_for("returned to RunMap", |scr| {
-                !scr.contents().contains("Plan review")
+            pty.send(b"\r");
+            let _ = pty.pump_once(Duration::from_millis(120));
+            assert!(
+                pty.screen_text().contains("Terminal unfocused"),
+                "Enter must remain blocked while terminal is unfocused:\n{}",
+                pty.screen_text()
+            );
+
+            // 4. Send CSI I (FocusGained) -> green Enter hint returns -> clear repeat guard (`k`, `j`) -> press Enter -> COMMITS!
+            pty.send(b"\x1b[I");
+            pty.wait_for("focused confirm ready after CSI I", |scr| {
+                scr.contents().contains("Enter confirm decision")
             });
+            // Toggle scroll up/down to guarantee `last_enter_at = None` (non-repeat Enter) while staying at bottom.
+            pty.send(b"kj");
+            pty.wait_for("bottom confirm ready", |scr| {
+                scr.contents().contains("Enter confirm decision")
+            });
+            pty.send(b"\r");
+            pty.wait_for(
+                "confirmed decision recorded and returned to RunMap",
+                |scr| {
+                    let txt = scr.contents();
+                    txt.contains("Decision recorded") || !txt.contains("Plan review")
+                },
+            );
+
             pty.send(b"q");
             pty.wait_for("returned to Runs", |scr| scr.contents().contains("Runs"));
             pty.send(b"q");
@@ -478,12 +569,32 @@ nodes:
         .await
         .unwrap();
 
-        // Confirm the gate stayed open across unread Enter and unfocused Enter, while the note was saved!
-        let run = engine
-            .get_run(&yunta_domain::id::RunId::parse(&run_id).unwrap())
-            .unwrap();
-        assert_eq!(run.status, yunta_domain::event::RunStatus::Waiting);
-        assert_eq!(run.decisions[0].note_count, 1);
+        // Confirm the live line-addressed note persisted AND the focused post-scroll Enter resolved the gate!
+        let events = engine.events_for_run(&parsed_run).unwrap();
+        let noted_count = events
+            .iter()
+            .filter(|e| matches!(e.body, yunta_domain::event::EventBody::DecisionNoted { .. }))
+            .count();
+        assert_eq!(noted_count, 5, "expected 4 seeded + 1 live PTY line note");
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.body,
+                yunta_domain::event::EventBody::DecisionNoted {
+                    part: yunta_domain::document::Part::Change { .. },
+                    passage: Some(yunta_domain::document::Passage { start: 1, end: 1 }),
+                    ..
+                }
+            )),
+            "live PTY note must target line 1-1 of the task's change snippet"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.body,
+                yunta_domain::event::EventBody::DecisionResolved { decision, option, .. }
+                    if decision == &dec_id && option.as_str() == "adjust"
+            )),
+            "focused post-scroll Enter must resolve the gate with `adjust`"
+        );
         daemon.stop().await;
     }
 
@@ -613,6 +724,9 @@ fi
             cmd.env("TERM", "xterm-256color");
             cmd.env("YUNTA_GLYPHS", "unicode");
             cmd.env_remove("NO_COLOR");
+            cmd.env_remove("CI");
+            cmd.env_remove("GITHUB_ACTIONS");
+            cmd.env_remove("YUNTA_NO_TUI");
             let child = pair.slave.spawn_command(cmd).expect("spawn job-control sh");
             drop(pair.slave);
 
@@ -649,9 +763,13 @@ fi
                 scr.contents().contains("YUNTA_SH>")
             });
 
-            // Launch compiled `yunta` from the interactive shell.
+            // Launch compiled `yunta` from the interactive shell with CI unset so TUI auto-opens on CI runners too.
             let bin = env!("CARGO_BIN_EXE_yunta");
-            let launch = format!("'{}' --socket '{}'\r", bin, sock.display());
+            let launch = format!(
+                "unset CI GITHUB_ACTIONS YUNTA_NO_TUI NO_COLOR; '{}' --socket '{}'\r",
+                bin,
+                sock.display()
+            );
             pty.send(launch.as_bytes());
             pty.wait_for("Runs cockpit active in alt screen", |scr| {
                 scr.alternate_screen() && scr.contents().contains("gated")

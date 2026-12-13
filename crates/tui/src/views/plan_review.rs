@@ -1261,9 +1261,14 @@ fn render_note_composer_footer(
     theme: &TuiTheme,
 ) {
     let targets = pr.note_targets();
-    let anchor_desc = targets
-        .get(draft.target_index)
-        .map_or_else(|| "plan".to_string(), |t| t.label.clone());
+    let anchor_desc = if draft.anchor_invalidated {
+        format!("{} [target changed]", draft.part)
+    } else {
+        targets
+            .get(draft.target_index)
+            .filter(|t| t.part == draft.part && t.line == draft.line)
+            .map_or_else(|| draft.part.to_string(), |t| t.label.clone())
+    };
     let span_desc = if draft.span_len > 1 {
         format!(" (+{} lines)", draft.span_len - 1)
     } else {
@@ -1353,6 +1358,11 @@ fn render_confirm_footer(
         (
             "Daemon offline: confirmation blocked.".to_string(),
             Tone::Danger,
+        )
+    } else if app.connection.resyncing {
+        (
+            "Resyncing live stream: wait for catch-up before confirming.".to_string(),
+            Tone::Warning,
         )
     } else if !app.terminal_focused {
         (

@@ -46,6 +46,7 @@ const MAX_SEEN_GITHUB_DELIVERIES: usize = 4_096;
 struct DeliveryReplayCache {
     order: VecDeque<String>,
     set: BTreeSet<String>,
+    in_flight: BTreeSet<String>,
     store_path: Option<PathBuf>,
 }
 
@@ -54,6 +55,7 @@ impl DeliveryReplayCache {
         let mut cache = Self {
             order: VecDeque::new(),
             set: BTreeSet::new(),
+            in_flight: BTreeSet::new(),
             store_path,
         };
         if let Some(ref path) = cache.store_path {
@@ -74,34 +76,78 @@ impl DeliveryReplayCache {
         cache
     }
 
-    fn contains(&self, delivery: &str) -> bool {
-        self.set.contains(delivery)
+    /// Atomically reserves `delivery` for single-flight processing, returning `false`
+    /// if `delivery` was already committed or is currently in flight.
+    fn try_begin(&mut self, delivery: &str) -> bool {
+        if self.set.contains(delivery) || self.in_flight.contains(delivery) {
+            return false;
+        }
+        self.in_flight.insert(delivery.to_string());
+        true
     }
 
-    fn record(&mut self, delivery: String) {
-        if !self.set.insert(delivery.clone()) {
-            return;
+    /// Releases an in-flight reservation on transient failure so retries remain possible.
+    fn abort(&mut self, delivery: &str) {
+        self.in_flight.remove(delivery);
+    }
+
+    /// Atomically commits `delivery` to the FIFO set and durably flushes `store_path`
+    /// via temp-file write + `sync_all` + atomic rename.
+    fn commit(&mut self, delivery: String) -> Result<(), ProtocolError> {
+        self.in_flight.remove(&delivery);
+        if self.set.contains(&delivery) {
+            return Ok(());
         }
-        self.order.push_back(delivery);
-        while self.order.len() > MAX_SEEN_GITHUB_DELIVERIES {
-            if let Some(oldest) = self.order.pop_front() {
-                self.set.remove(&oldest);
-            }
+        let mut next_order = self.order.clone();
+        next_order.push_back(delivery.clone());
+        while next_order.len() > MAX_SEEN_GITHUB_DELIVERIES {
+            next_order.pop_front();
         }
         if let Some(ref path) = self.store_path {
             if let Some(parent) = path.parent() {
-                // best-effort: create replay store directory before persisting cache.
-                let _ = std::fs::create_dir_all(parent);
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    ProtocolError::internal(format!(
+                        "failed to create GitHub replay store dir {}: {e}",
+                        parent.display()
+                    ))
+                })?;
             }
-            let body = self
-                .order
+            let body = next_order
                 .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>()
                 .join("\n");
-            // best-effort: write updated FIFO delivery replay cache to configured path.
-            let _ = std::fs::write(path, format!("{body}\n"));
+            let tmp_path = path.with_extension("tmp");
+            let mut f = std::fs::File::create(&tmp_path).map_err(|e| {
+                ProtocolError::internal(format!(
+                    "failed to create temp GitHub replay cache {}: {e}",
+                    tmp_path.display()
+                ))
+            })?;
+            std::io::Write::write_all(&mut f, format!("{body}\n").as_bytes()).map_err(|e| {
+                ProtocolError::internal(format!(
+                    "failed to write GitHub replay cache {}: {e}",
+                    tmp_path.display()
+                ))
+            })?;
+            f.sync_all().map_err(|e| {
+                ProtocolError::internal(format!(
+                    "failed to fsync GitHub replay cache {}: {e}",
+                    tmp_path.display()
+                ))
+            })?;
+            drop(f);
+            std::fs::rename(&tmp_path, path).map_err(|e| {
+                ProtocolError::internal(format!(
+                    "failed to atomically replace GitHub replay cache {}: {e}",
+                    path.display()
+                ))
+            })?;
         }
+        self.set.insert(delivery);
+        self.order = next_order;
+        self.set.retain(|id| self.order.iter().any(|x| x == id));
+        Ok(())
     }
 }
 
@@ -554,6 +600,18 @@ async fn dispatch_github_webhook(
         )
     })?;
 
+    if matches!(event_type, "pull_request" | "pull_request_review")
+        && delivery_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+    {
+        return Err(ProtocolError::invalid(
+            "missing_delivery_id",
+            "GitHub pull_request webhook requires a non-empty X-GitHub-Delivery header",
+        ));
+    }
+
     if payload
         .sender
         .as_ref()
@@ -794,11 +852,11 @@ async fn dispatch_github_webhook(
                         "GitHub pull_request webhook requires a non-empty X-GitHub-Delivery header",
                     )
                 })?;
-            if state.seen_deliveries.lock().await.contains(delivery) {
+            if !state.seen_deliveries.lock().await.try_begin(delivery) {
                 return Err(ProtocolError::new(
                     yunta_protocol::error::ErrorCode::Conflict,
                     Some("duplicate_webhook_delivery"),
-                    format!("GitHub delivery `{delivery}` was already processed"),
+                    format!("GitHub delivery `{delivery}` was already processed or is in flight"),
                 ));
             }
             let Some(pr) = payload.pull_request else {
@@ -806,7 +864,7 @@ async fn dispatch_github_webhook(
                     .seen_deliveries
                     .lock()
                     .await
-                    .record(delivery.to_string());
+                    .commit(delivery.to_string())?;
                 return Ok(json!({ "ok": true, "ignored": "missing_pull_request" }));
             };
             let is_fork = pr
@@ -826,34 +884,46 @@ async fn dispatch_github_webhook(
                     .seen_deliveries
                     .lock()
                     .await
-                    .record(delivery.to_string());
+                    .commit(delivery.to_string())?;
                 return Ok(json!({ "ok": true, "ignored": "fork_pull_request" }));
             }
-            let Some(run_id) =
-                resolve_run_for_issue_or_pr(state, pr.number, pr.body.as_deref()).await?
-            else {
+            let resolved =
+                match resolve_run_for_issue_or_pr(state, pr.number, pr.body.as_deref()).await {
+                    Ok(r) => r,
+                    Err(err) => {
+                        state.seen_deliveries.lock().await.abort(delivery);
+                        return Err(err);
+                    }
+                };
+            let Some(run_id) = resolved else {
                 state
                     .seen_deliveries
                     .lock()
                     .await
-                    .record(delivery.to_string());
+                    .commit(delivery.to_string())?;
                 return Ok(json!({ "ok": true, "ignored": "untracked_pr", "fork": false }));
             };
-            let mut client = state.client.lock().await;
-            let _: RunView = client
-                .call(
-                    "run.sync",
-                    &RunIdParams {
-                        run_id: run_id.clone(),
-                    },
-                )
-                .await?;
-            // Record completion ONLY after run.sync succeeds so transient failures remain retryable.
+            let sync_res: Result<RunView, ProtocolError> = {
+                let mut client = state.client.lock().await;
+                client
+                    .call(
+                        "run.sync",
+                        &RunIdParams {
+                            run_id: run_id.clone(),
+                        },
+                    )
+                    .await
+            };
+            if let Err(err) = sync_res {
+                state.seen_deliveries.lock().await.abort(delivery);
+                return Err(err);
+            }
+            // Commit durably ONLY after run.sync succeeds so transient failures remain retryable.
             state
                 .seen_deliveries
                 .lock()
                 .await
-                .record(delivery.to_string());
+                .commit(delivery.to_string())?;
             Ok(json!({ "ok": true, "synced": true, "run_id": run_id }))
         }
         _ => Ok(json!({ "ok": true, "ignored": "unsupported_event" })),

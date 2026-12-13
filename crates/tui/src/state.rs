@@ -1216,6 +1216,8 @@ impl TuiApp {
 
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
+                self.pending_workflow_edit = None;
+                self.pending_config_edit = None;
                 self.screen = ScreenId::Runs;
                 UpdateOutcome::handled(Vec::new())
             }
@@ -1924,6 +1926,8 @@ impl TuiApp {
 
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
+                self.pending_workflow_edit = None;
+                self.pending_config_edit = None;
                 self.screen = ScreenId::Runs;
                 UpdateOutcome::handled(Vec::new())
             }
@@ -1989,7 +1993,6 @@ impl TuiApp {
         match news {
             News::RunsLoaded(runs) => {
                 self.connection.connected = true;
-                self.connection.resyncing = false;
                 self.last_error = None;
                 let mut existing_by_id: BTreeMap<RunId, RunView> =
                     self.runs.drain(..).map(|r| (r.id.clone(), r)).collect();
@@ -2024,8 +2027,10 @@ impl TuiApp {
                     {
                         recovery.expected_revision = Some(wf.revision.clone());
                         recovery.conflict_notice = None;
+                        recovery.editor_error = None;
+                        recovery.ready_to_save = true;
                         self.notice = Some(format!(
-                            "Refreshed revision for {}.yaml (unsaved edits preserved; press e to review or save).",
+                            "Refreshed revision for {}.yaml (unsaved edits preserved; press w to save or e to review).",
                             wf.name
                         ));
                     }
@@ -2046,6 +2051,7 @@ impl TuiApp {
                         initial_source: wf.source.clone(),
                         expected_revision: Some(wf.revision.clone()),
                         jump_line: None,
+                        save_unchanged: false,
                     });
                 }
                 let matches_selected = self
@@ -2056,9 +2062,24 @@ impl TuiApp {
                     self.start_form.workflow_detail = Some(wf);
                 }
             }
-            News::WorkflowGraphLoaded { run_id, graph } => {
+            News::WorkflowGraphLoaded {
+                run_id,
+                graph,
+                revision,
+            } => {
                 if let Some(rid) = run_id {
-                    if let Some(rev) = self.run_revision_for(&rid) {
+                    let live_rev = self.run_revision_for(&rid);
+                    if let (Some(snap_rev), Some(live)) = (revision, live_rev) {
+                        if snap_rev < live {
+                            // Stale graph snapshot from an older run revision: do not cache under `live`.
+                            effects.push(Effect::GetWorkflowGraph {
+                                workflow: graph.workflow,
+                                run_id: Some(rid),
+                            });
+                            return effects;
+                        }
+                        self.run_graph_revisions.insert(rid.clone(), snap_rev);
+                    } else if let Some(rev) = revision.or(live_rev) {
                         self.run_graph_revisions.insert(rid.clone(), rev);
                     }
                     self.run_graphs.insert(rid, graph);
@@ -2234,8 +2255,15 @@ impl TuiApp {
             News::RunEventsLoaded { run_id, events } => {
                 self.active_events = Some((run_id, events));
             }
-            News::DecisionLoaded(dec) => {
-                let run_rev = self.run_revision_for(&dec.run);
+            News::DecisionLoaded {
+                decision: dec,
+                revision,
+            } => {
+                let live_run_rev = self.run_revision_for(&dec.run);
+                // Bind to the response's own snapshot revision when provided; NEVER over-stamp
+                // an older decision payload with a newer run cache revision.
+                let stamped_rev = revision.or(live_run_rev).unwrap_or(1);
+                let stale_against_live = live_run_rev.is_some_and(|live| live > stamped_rev);
                 let explicitly_requested = self.pending_open_decision.as_ref() == Some(&dec.id);
                 if explicitly_requested {
                     self.pending_open_decision = None;
@@ -2250,8 +2278,25 @@ impl TuiApp {
                         return effects;
                     }
                     if existing.decision.id == dec.id {
-                        let rev = run_rev.unwrap_or(existing.review_rev);
-                        existing.refresh_preserving_draft(dec, rev);
+                        if stamped_rev < existing.review_rev {
+                            // Out-of-order older reply: ignore and refresh if needed.
+                            effects.push(Effect::GetDecision {
+                                run_id: dec.run,
+                                decision_id: dec.id,
+                            });
+                            return effects;
+                        }
+                        existing.refresh_preserving_draft(dec.clone(), stamped_rev);
+                        if stale_against_live {
+                            existing.disarm_confirm(Some(
+                                "Review snapshot lags live run; refreshing latest decision."
+                                    .to_string(),
+                            ));
+                            effects.push(Effect::GetDecision {
+                                run_id: dec.run,
+                                decision_id: dec.id,
+                            });
+                        }
                         if explicitly_requested {
                             self.screen = ScreenId::PlanReview;
                         }
@@ -2266,24 +2311,44 @@ impl TuiApp {
                         self.active_run = Some(found);
                     }
                 }
-                let rev = run_rev.unwrap_or(1);
-                self.plan_review = Some(PlanReviewState::new(dec, rev, self.viewport));
-                self.screen = ScreenId::PlanReview;
-            }
-            News::NoteSaved(dec) => {
                 let run_id = dec.run.clone();
-                let run_rev = self.run_revision_for(&run_id);
-                effects.push(Effect::GetRun { run_id });
+                let dec_id = dec.id.clone();
+                self.plan_review = Some(PlanReviewState::new(dec, stamped_rev, self.viewport));
+                self.screen = ScreenId::PlanReview;
+                if stale_against_live {
+                    effects.push(Effect::GetDecision {
+                        run_id,
+                        decision_id: dec_id,
+                    });
+                }
+            }
+            News::NoteSaved {
+                decision: dec,
+                revision,
+                submission_id,
+            } => {
+                let run_id = dec.run.clone();
+                let live_run_rev = self.run_revision_for(&run_id);
+                effects.push(Effect::GetRun {
+                    run_id: run_id.clone(),
+                });
                 if let Some(pr) = &mut self.plan_review {
                     if pr.decision.id == dec.id {
-                        let rev = run_rev.unwrap_or(pr.review_rev);
-                        pr.apply_note_saved(dec, rev);
+                        let stamped_rev = revision.unwrap_or(pr.review_rev);
+                        pr.apply_note_saved(dec.clone(), stamped_rev, submission_id);
                         self.notice = Some("Note saved.".to_string());
+                        if live_run_rev.is_some_and(|live| live > stamped_rev) {
+                            effects.push(Effect::GetDecision {
+                                run_id,
+                                decision_id: dec.id,
+                            });
+                        }
                         return effects;
                     }
                 }
-                let rev = run_rev.unwrap_or(1);
-                self.plan_review = Some(PlanReviewState::new(dec, rev, self.viewport));
+                // Late NoteSaved for a decision that is no longer active must NEVER replace
+                // the currently open PlanReview or its draft composer.
+                self.notice = Some("Note saved.".to_string());
             }
             News::DecisionResolved(run) => {
                 self.last_error = None;
@@ -2396,8 +2461,10 @@ impl TuiApp {
                     {
                         recovery.expected_revision = revision.clone();
                         recovery.conflict_notice = None;
+                        recovery.editor_error = None;
+                        recovery.ready_to_save = true;
                         self.notice = Some(format!(
-                            "Refreshed revision for {} config (unsaved edits preserved; press e to review or save).",
+                            "Refreshed revision for {} config (unsaved edits preserved; press w to save or e to review).",
                             target_scope.as_str()
                         ));
                     }
@@ -2417,6 +2484,7 @@ impl TuiApp {
                         },
                         expected_revision: revision,
                         jump_line: None,
+                        save_unchanged: false,
                     });
                 }
             }
@@ -2477,6 +2545,7 @@ impl TuiApp {
                         diagnostics: diags,
                         editor_error: None,
                         conflict_notice: None,
+                        ready_to_save: false,
                         confirm_discard: false,
                         scroll: 0,
                     });
@@ -2501,6 +2570,7 @@ impl TuiApp {
                             "Save conflict (409) on {} config: {message}",
                             scope.as_str()
                         )),
+                        ready_to_save: false,
                         confirm_discard: false,
                         scroll: 0,
                     });
@@ -2534,6 +2604,7 @@ impl TuiApp {
                         diagnostics: diags,
                         editor_error: None,
                         conflict_notice: None,
+                        ready_to_save: false,
                         confirm_discard: false,
                         scroll: 0,
                     });
@@ -2598,6 +2669,7 @@ impl TuiApp {
                     diagnostics: Vec::new(),
                     editor_error: None,
                     conflict_notice: Some(format!("Save conflict (409) on {name}.yaml: {message}")),
+                    ready_to_save: false,
                     confirm_discard: false,
                     scroll: 0,
                 });
@@ -2687,7 +2759,19 @@ impl TuiApp {
                     run_id.short_id()
                 ));
             }
+            News::EditorSaveFailed { label, error } => {
+                self.pending_workflow_edit = None;
+                self.pending_config_edit = None;
+                self.last_error = Some(error.clone());
+                if let Some(recovery) = &mut self.editor_recovery {
+                    recovery.editor_error = Some(format!("Save failed for {label}: {}", error.fix));
+                    recovery.ready_to_save = true;
+                    self.screen = ScreenId::EditorDiagnostics;
+                }
+            }
             News::Error(err) => {
+                self.pending_workflow_edit = None;
+                self.pending_config_edit = None;
                 self.last_error = Some(err);
             }
         }
@@ -3053,6 +3137,7 @@ impl TuiApp {
                     diagnostics: Vec::new(),
                     editor_error: Some(message),
                     conflict_notice: None,
+                    ready_to_save: true,
                     confirm_discard: false,
                     scroll: 0,
                 });
@@ -3075,13 +3160,15 @@ impl TuiApp {
                         diagnostics: local_diagnostics,
                         editor_error: None,
                         conflict_notice: None,
+                        ready_to_save: false,
                         confirm_discard: false,
                         scroll: 0,
                     });
                     self.screen = ScreenId::EditorDiagnostics;
                     return Vec::new();
                 }
-                // Retain recovery buffer while daemon checks and performs CAS save so 409 conflicts never lose edits.
+                // Retain recovery buffer while daemon checks and performs CAS save so 409 conflicts
+                // and transient RPC failures never lose edits.
                 self.editor_recovery = Some(EditorRecoveryState {
                     target: target.clone(),
                     label,
@@ -3090,6 +3177,7 @@ impl TuiApp {
                     diagnostics: Vec::new(),
                     editor_error: None,
                     conflict_notice: None,
+                    ready_to_save: false,
                     confirm_discard: false,
                     scroll: 0,
                 });
@@ -3261,6 +3349,8 @@ impl TuiApp {
         self.pending_open_run = None;
         self.pending_open_decision_run = None;
         self.pending_open_decision = None;
+        self.pending_workflow_edit = None;
+        self.pending_config_edit = None;
         match key {
             '1' => {
                 self.screen = ScreenId::Runs;
@@ -3329,6 +3419,7 @@ impl TuiApp {
                 initial_source: detail.source.clone(),
                 expected_revision: Some(detail.revision.clone()),
                 jump_line: None,
+                save_unchanged: false,
             });
             return UpdateOutcome::handled(Vec::new());
         }
@@ -3353,6 +3444,7 @@ impl TuiApp {
                 initial_source: detail.source.clone(),
                 expected_revision: Some(detail.revision.clone()),
                 jump_line: None,
+                save_unchanged: false,
             });
             return UpdateOutcome::handled(Vec::new());
         }
@@ -3384,6 +3476,7 @@ impl TuiApp {
             },
             expected_revision: cfg.revision,
             jump_line: None,
+            save_unchanged: false,
         });
         UpdateOutcome::handled(Vec::new())
     }
@@ -3787,8 +3880,27 @@ impl TuiApp {
                     initial_source: recovery.source,
                     expected_revision: recovery.expected_revision,
                     jump_line,
+                    save_unchanged: recovery.ready_to_save || recovery.editor_error.is_some(),
                 });
                 UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('w') if recovery.ready_to_save || recovery.editor_error.is_some() => {
+                let local_diagnostics = match &recovery.target {
+                    EditorTarget::Workflow { .. } => {
+                        crate::editor::extract_workflow_syntax_diagnostics(&recovery.source)
+                    }
+                    EditorTarget::Config { scope } => {
+                        crate::editor::extract_config_span_diagnostics(&recovery.source, *scope)
+                    }
+                };
+                let effects = self.apply_editor_outcome(EditorOutcome::Edited {
+                    target: recovery.target,
+                    label: recovery.label,
+                    source: recovery.source,
+                    expected_revision: recovery.expected_revision,
+                    local_diagnostics,
+                });
+                UpdateOutcome::handled(effects)
             }
             KeyCode::Char('r') if recovery.conflict_notice.is_some() => match recovery.target {
                 EditorTarget::Workflow { name, .. } => {

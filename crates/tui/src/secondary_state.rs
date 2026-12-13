@@ -428,9 +428,10 @@ fn derive_run_buckets(runs: &[RunView]) -> RunBuckets {
             };
             *slot = Some(slot.unwrap_or(0.0) + add);
         }
-        if !run.delivery.is_empty() {
-            let passed = run.delivery.iter().filter(|d| d.passed).count() as f64;
-            let pct = (passed / (run.delivery.len() as f64) * 100.0).clamp(0.0, 100.0);
+        if run.outcome.is_some() || !run.delivery.is_empty() {
+            let clean = run.outcome == Some(yunta_domain::event::RunOutcome::Delivered)
+                || (!run.delivery.is_empty() && run.delivery.iter().all(|d| d.passed));
+            let pct = if clean { 100.0 } else { 0.0 };
             if let (Some(sum), Some(cnt)) =
                 (quality_sum.get_mut(bucket), quality_cnt.get_mut(bucket))
             {
@@ -449,18 +450,33 @@ fn derive_run_buckets(runs: &[RunView]) -> RunBuckets {
             *slot = Some(slot.unwrap_or(0.0) + open_findings + reroutes);
         }
         if !run.sessions.is_empty() {
-            let confined_sessions = run
+            // Count distinct confined runs (not raw sessions) so bucket matches "Confined runs".
+            let run_confined = if run
                 .sessions
                 .iter()
-                .filter(|s| !s.backend.eq_ignore_ascii_case("host"))
-                .count() as f64;
+                .any(|s| !s.backend.eq_ignore_ascii_case("host"))
+            {
+                1.0
+            } else {
+                0.0
+            };
             if let Some(slot) = harness_confined.get_mut(bucket) {
-                *slot = Some(slot.unwrap_or(0.0) + confined_sessions);
+                *slot = Some(slot.unwrap_or(0.0) + run_confined);
             }
         }
         if let Some(slot) = harness_faults.get_mut(bucket) {
-            let stopped_fault = if run.stop_reason.is_some() { 1.0 } else { 0.0 };
-            *slot = Some(slot.unwrap_or(0.0) + stopped_fault);
+            // Count actual faults/refusals, excluding normal operator stops (`StopReason::Person`).
+            let is_fault = matches!(
+                run.stop_reason,
+                Some(
+                    yunta_domain::event::StopReason::EngineFault { .. }
+                        | yunta_domain::event::StopReason::ProviderLimit { .. }
+                        | yunta_domain::event::StopReason::QuotaExhausted
+                        | yunta_domain::event::StopReason::Authentication
+                        | yunta_domain::event::StopReason::Cap { .. }
+                )
+            );
+            *slot = Some(slot.unwrap_or(0.0) + if is_fault { 1.0 } else { 0.0 });
         }
         if let Some(slot) = tokens.get_mut(bucket) {
             *slot = Some(slot.unwrap_or(0.0) + (run.usage.weighted_tokens as f64));
@@ -609,6 +625,9 @@ pub struct EditorRecoveryState {
     pub diagnostics: Vec<EditorSpanDiagnostic>,
     pub editor_error: Option<String>,
     pub conflict_notice: Option<String>,
+    /// `true` after `r` refreshed `expected_revision` or after a transient save error,
+    /// enabling direct `w` retry-save and `e` save-even-if-unchanged.
+    pub ready_to_save: bool,
     pub confirm_discard: bool,
     pub scroll: usize,
 }

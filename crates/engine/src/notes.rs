@@ -120,14 +120,39 @@ pub fn validate_part_exists(
     proof_files: &BTreeMap<String, String>,
     diff_files: &BTreeMap<String, Vec<(usize, String)>>,
 ) -> Result<(), ProtocolError> {
+    validate_part_exists_in_decision(part, plan, proof_files, diff_files, None, None)
+}
+
+/// Validates that `part` references an actual artifact present in the decision
+/// snapshot, including validating `Part::Finding` IDs against `finding_ids` and
+/// 1-based `Part::Shown` / `Part::QualifiedShown` indices against `shown_count`.
+pub fn validate_part_exists_in_decision(
+    part: &Part,
+    plan: Option<&TasksDocument>,
+    proof_files: &BTreeMap<String, String>,
+    diff_files: &BTreeMap<String, Vec<(usize, String)>>,
+    finding_ids: Option<&[&str]>,
+    shown_count: Option<usize>,
+) -> Result<(), ProtocolError> {
     match part {
-        Part::Plan
-        | Part::OutOfScope
-        | Part::Risks
-        | Part::Choices
-        | Part::Findings
-        | Part::Finding { .. }
-        | Part::Shown { .. } => Ok(()),
+        Part::Plan | Part::OutOfScope | Part::Risks | Part::Choices | Part::Findings => Ok(()),
+        Part::Finding { id } => {
+            if let Some(ids) = finding_ids {
+                if !ids.contains(&id.as_str()) {
+                    return Err(ProtocolError::not_found("finding", id.as_str()));
+                }
+            }
+            Ok(())
+        }
+        Part::Shown { index } => {
+            if let Some(count) = shown_count {
+                let idx = usize::try_from(*index).unwrap_or(usize::MAX);
+                if *index == 0 || idx > count {
+                    return Err(ProtocolError::not_found("shown", &index.to_string()));
+                }
+            }
+            Ok(())
+        }
         Part::Task { task } => {
             let Some(doc) = plan else {
                 return Err(ProtocolError::not_found("plan", "plan"));
@@ -153,8 +178,21 @@ pub fn validate_part_exists(
         | Part::Proof { .. }
         | Part::ProofFile { .. }
         | Part::ChangedFile { .. } => part_lines(part, plan, proof_files, diff_files).map(|_| ()),
-        Part::QualifiedShown { inner, .. } => {
-            validate_part_exists(inner, plan, proof_files, diff_files)
+        Part::QualifiedShown { index, inner } => {
+            if let Some(count) = shown_count {
+                let idx = usize::try_from(*index).unwrap_or(usize::MAX);
+                if *index == 0 || idx > count {
+                    return Err(ProtocolError::not_found("shown", &index.to_string()));
+                }
+            }
+            validate_part_exists_in_decision(
+                inner,
+                plan,
+                proof_files,
+                diff_files,
+                finding_ids,
+                shown_count,
+            )
         }
     }
 }

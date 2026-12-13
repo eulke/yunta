@@ -2950,103 +2950,150 @@ impl Engine {
             }
         }
 
-        let events = self.events_for_run(&first.run_id)?;
-        let mut state = RunState::default();
-        let mut ever_opened = false;
-        for ev in &events {
-            if matches!(
-                &ev.body,
-                EventBody::DecisionOpened { decision, .. } if decision == &first.decision_id
-            ) {
-                ever_opened = true;
+        /// Maximum compare-and-swap retry attempts for concurrent note batches on an open gate.
+        const MAX_NOTE_BATCH_CAS_ATTEMPTS: usize = 3;
+
+        for _attempt in 0..MAX_NOTE_BATCH_CAS_ATTEMPTS {
+            let events = self.events_for_run(&first.run_id)?;
+            let expected_last_seq = events.last().map_or(0, |e| e.seq.get());
+            let mut state = RunState::default();
+            let mut ever_opened = false;
+            for ev in &events {
+                if matches!(
+                    &ev.body,
+                    EventBody::DecisionOpened { decision, .. } if decision == &first.decision_id
+                ) {
+                    ever_opened = true;
+                }
+                state = fold(state, ev);
             }
-            state = fold(state, ev);
-        }
-        if state.status.is_final() {
-            return Err(ProtocolError::refused(
-                "run_closed",
-                "cannot leave a note on a finished or closed run",
-            ));
-        }
-        let open_dec = match state.open_decisions.get(&first.decision_id) {
-            Some(dec) => dec,
-            None if !ever_opened => {
+            if !ever_opened {
                 return Err(ProtocolError::not_found(
                     "decision",
                     first.decision_id.as_str(),
                 ));
             }
-            None => {
+            if state.status.is_final() {
+                return Err(ProtocolError::refused(
+                    "run_closed",
+                    "cannot leave a note on a finished or closed run",
+                ));
+            }
+            let Some(open_dec) = state.open_decisions.get(&first.decision_id) else {
                 return Err(ProtocolError::refused(
                     "decision_not_open",
                     "notes are accepted only on open gate decisions",
                 ));
+            };
+            if open_dec.kind != DecisionKind::Gate {
+                return Err(ProtocolError::refused(
+                    "not_a_gate",
+                    "notes are accepted only on `gate` decisions",
+                ));
             }
-        };
-        if open_dec.kind != DecisionKind::Gate {
-            return Err(ProtocolError::refused(
-                "not_a_gate",
-                "notes are accepted only on `gate` decisions",
-            ));
-        }
-        let wf = self.workflow_for_run(&first.run_id);
-        if let Some(w) = &wf {
-            if let Ok(nid) = NodeId::parse(open_dec.node.as_str()) {
-                if let Some(n) = w.nodes.get(&nid) {
-                    if matches!(&n.kind, NodeKind::Gate(g) if g.external.is_some()) {
-                        return Err(ProtocolError::refused(
-                            "external_gate_no_notes",
-                            "external gates do not accept notes; comment on the pull request instead",
-                        ));
+            let wf = self.workflow_for_run(&first.run_id);
+            let mut shown_count: usize = 0;
+            if let Some(w) = &wf {
+                if let Ok(nid) = NodeId::parse(open_dec.node.as_str()) {
+                    if let Some(n) = w.nodes.get(&nid) {
+                        if let NodeKind::Gate(g) = &n.kind {
+                            if g.external.is_some() {
+                                return Err(ProtocolError::refused(
+                                    "external_gate_no_notes",
+                                    "external gates do not accept notes; comment on the pull request instead",
+                                ));
+                            }
+                            shown_count = g.shows.len();
+                        }
                     }
                 }
             }
-        }
 
-        let current_view = project_decision_view(
-            &first.run_id,
-            &first.decision_id,
-            &events,
-            wf.as_ref(),
-            self.blobs.as_ref(),
-        )?;
-        let diff_files = decision_diff_files(&first.decision_id, &events, self.blobs.as_ref());
-
-        // Validate every note in the batch before persisting any blob or event.
-        for params in notes {
-            let _extracted = extract_passage(
-                &params.part,
-                params.passage,
-                current_view.plan.as_ref(),
-                &current_view.proof_files,
-                &diff_files,
+            let current_view = project_decision_view(
+                &first.run_id,
+                &first.decision_id,
+                &events,
+                wf.as_ref(),
+                self.blobs.as_ref(),
             )?;
+            let diff_files = decision_diff_files(&first.decision_id, &events, self.blobs.as_ref());
+            let finding_ids: Vec<&str> = current_view
+                .findings
+                .iter()
+                .map(|f| f.id.as_str())
+                .collect();
+
+            // Validate every note in the batch before persisting any blob or event.
+            for params in notes {
+                crate::notes::validate_part_exists_in_decision(
+                    &params.part,
+                    current_view.plan.as_ref(),
+                    &current_view.proof_files,
+                    &diff_files,
+                    Some(&finding_ids),
+                    Some(shown_count),
+                )?;
+                let _extracted = extract_passage(
+                    &params.part,
+                    params.passage,
+                    current_view.plan.as_ref(),
+                    &current_view.proof_files,
+                    &diff_files,
+                )?;
+            }
+
+            let mut items = Vec::with_capacity(notes.len());
+            for params in notes {
+                let text_digest = if params.text.trim().is_empty() {
+                    None
+                } else {
+                    let d = self
+                        .blobs
+                        .put(params.text.as_bytes(), DEFAULT_MAX_OBJECT_BYTES)
+                        .map_err(store_err)?;
+                    Some(d)
+                };
+                items.push((
+                    actor.clone(),
+                    EventBody::DecisionNoted {
+                        decision: params.decision_id.clone(),
+                        part: params.part.clone(),
+                        passage: params.passage,
+                        text: text_digest,
+                    },
+                ));
+            }
+
+            match self.store.append_checked_batch(
+                &first.run_id,
+                expected_last_seq,
+                (self.clock)(),
+                items,
+            ) {
+                Ok(Some(_)) => {
+                    self.emit_run_event(&first.run_id);
+                    return self.get_decision(&first.run_id, &first.decision_id);
+                }
+                Ok(None) => return Err(ProtocolError::not_found("run", first.run_id.as_str())),
+                Err(StoreError::SequenceMismatch { .. }) => {
+                    // Concurrent event landed (possibly resolving the gate); re-validate on fresh state.
+                    continue;
+                }
+                Err(StoreError::RunFinalized { .. }) => {
+                    return Err(ProtocolError::refused(
+                        "run_closed",
+                        "cannot leave a note on a finished or closed run",
+                    ));
+                }
+                Err(err) => return Err(store_err(err)),
+            }
         }
 
-        let mut items = Vec::with_capacity(notes.len());
-        for params in notes {
-            let text_digest = if params.text.trim().is_empty() {
-                None
-            } else {
-                let d = self
-                    .blobs
-                    .put(params.text.as_bytes(), DEFAULT_MAX_OBJECT_BYTES)
-                    .map_err(store_err)?;
-                Some(d)
-            };
-            items.push((
-                actor.clone(),
-                EventBody::DecisionNoted {
-                    decision: params.decision_id.clone(),
-                    part: params.part.clone(),
-                    passage: params.passage,
-                    text: text_digest,
-                },
-            ));
-        }
-
-        self.append_next_events(&first.run_id, items)?;
-        self.get_decision(&first.run_id, &first.decision_id)
+        Err(ProtocolError::conflict(
+            "concurrent_review_update",
+            serde_json::json!({ "decision_id": first.decision_id.as_str() }),
+            "concurrent updates changed the review while saving notes; retry",
+        ))
     }
 
     /// Resolves a decision idempotently and resumes the run.
@@ -3111,6 +3158,24 @@ impl Engine {
                     } else {
                         true
                     };
+                    if let Some(expected_rev) = expected_revision {
+                        let current_rev = events.last().map_or(0, |e| e.seq.get());
+                        if current_rev != expected_rev {
+                            return Err(ProtocolError::conflict(
+                                "stale_review_revision",
+                                serde_json::json!({
+                                    "expected_revision": expected_rev,
+                                    "current_revision": current_rev,
+                                    "resolved_by": ev.actor.id,
+                                    "option": option,
+                                }),
+                                format!(
+                                    "decision `{}` was already resolved at revision {current_rev} (expected {expected_rev}); reload before confirming",
+                                    params.decision_id
+                                ),
+                            ));
+                        }
+                    }
                     if same_answer {
                         return self.get_run(&params.run_id);
                     }
@@ -3420,9 +3485,22 @@ impl Engine {
             let forge = Arc::clone(&self.forge);
             let fetched = tokio::task::spawn_blocking(move || forge.get_pull_request(num))
                 .await
-                .ok()
-                .and_then(Result::ok);
-            if let Some(pr) = fetched {
+                .map_err(|e| {
+                    ProtocolError::new(
+                        ErrorCode::Unavailable,
+                        Some("forge_sync_failed"),
+                        format!("forge sync task failed for PR #{num}: {e}"),
+                    )
+                })?
+                .map_err(|e| {
+                    ProtocolError::new(
+                        ErrorCode::Unavailable,
+                        Some("forge_sync_failed"),
+                        format!("failed to query forge PR #{num}: {e}"),
+                    )
+                })?;
+            {
+                let pr = fetched;
                 if let Some(opt_name) = pr.state.gate_option_name() {
                     let events = self.events_for_run(run_id)?;
                     let mut state = RunState::default();
@@ -4050,7 +4128,7 @@ impl Engine {
     /// one atomic lock-guarded pass. When `params.dry_run` is `true`, returns the exact
     /// preview without mutating state.
     pub fn prune_runs(&self, params: &RunPruneParams) -> Result<RunPruneResult, ProtocolError> {
-        self.prune_runs_inner(params, |_| None)
+        self.prune_runs_inner(params, |_| None, None)
     }
 
     /// Multi-project variant of [`Self::prune_runs`] that resolves each run's owning
@@ -4065,13 +4143,33 @@ impl Engine {
     where
         F: Fn(&RunId) -> Arc<Engine>,
     {
-        self.prune_runs_inner(params, |rid| Some(resolve_owner(rid)))
+        self.prune_runs_inner(params, |rid| Some(resolve_owner(rid)), None)
+    }
+
+    /// Prunes eligible runs and atomically records `public_event_kind` (`"RunsPruned"`) in the
+    /// same database transaction as run record deletion when `!params.dry_run`, ensuring
+    /// deletions can never commit without their audit/outbox event.
+    pub fn prune_runs_with_resolver_and_public_event<F>(
+        &self,
+        params: &RunPruneParams,
+        resolve_owner: F,
+        public_event_kind: &str,
+    ) -> Result<RunPruneResult, ProtocolError>
+    where
+        F: Fn(&RunId) -> Arc<Engine>,
+    {
+        self.prune_runs_inner(
+            params,
+            |rid| Some(resolve_owner(rid)),
+            Some(public_event_kind),
+        )
     }
 
     fn prune_runs_inner<F>(
         &self,
         params: &RunPruneParams,
         resolve_owner: F,
+        public_event_kind: Option<&str>,
     ) -> Result<RunPruneResult, ProtocolError>
     where
         F: Fn(&RunId) -> Option<Arc<Engine>>,
@@ -4232,9 +4330,43 @@ impl Engine {
             });
         }
 
-        let deleted_runs = self
+        let planned_trees: Vec<String> = {
+            let mut t: Vec<String> = repo_plans
+                .values()
+                .flat_map(|p| p.target_trees.iter().map(|p| p.display().to_string()))
+                .collect();
+            t.sort();
+            t
+        };
+        let planned_branches: Vec<String> = {
+            let mut b: Vec<String> = repo_plans
+                .values()
+                .flat_map(|p| p.target_branches.iter().cloned())
+                .collect();
+            b.sort();
+            b
+        };
+        let planned_reclaimed_bytes = candidate_blobs
+            .iter()
+            .fold(0u64, |acc, (_, sz)| acc.saturating_add(*sz));
+        let event_meta = public_event_kind.map(|kind| {
+            let at_ms = (self.clock)().as_millis();
+            (
+                at_ms,
+                kind,
+                serde_json::json!({
+                    "event": kind,
+                    "include_finished": params.include_finished,
+                    "removed_trees": planned_trees,
+                    "removed_branches": planned_branches,
+                    "removed_blobs": candidate_blobs.len(),
+                    "reclaimed_bytes": planned_reclaimed_bytes,
+                }),
+            )
+        });
+        let (deleted_runs, _) = self
             .store
-            .delete_runs_records(&candidates)
+            .delete_runs_records_with_public_event(&candidates, event_meta)
             .map_err(store_err)?;
         let deleted_set: BTreeSet<&RunId> = deleted_runs.iter().collect();
 

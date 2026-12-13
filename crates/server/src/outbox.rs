@@ -180,6 +180,12 @@ impl OutboxHub {
             .map_or_else(SecretRedactor::default, |f| f())
     }
 
+    /// Returns `true` when this outbox persists events to a durable [`ControlStore`].
+    #[must_use]
+    pub fn is_persistent(&self) -> bool {
+        self.store.is_some()
+    }
+
     /// Wakes the background HTTP webhook delivery worker immediately.
     pub fn notify_deliveries(&self) {
         self.notify.notify_one();

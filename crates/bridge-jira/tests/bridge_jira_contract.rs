@@ -793,3 +793,56 @@ async fn jira_bridge_http_server_validates_jwt_qsh_delivers_adf_and_transitions_
     jira_task.abort();
     server.stop().await;
 }
+
+#[test]
+fn jira_truncation_closes_open_code_fence_so_adf_preserves_clickable_gatelink() {
+    use std::collections::BTreeMap;
+    use yunta_bridge_jira::{format_jira_decision_markdown, markdown_to_adf, JIRA_COMMENT_LIMIT};
+    use yunta_domain::event::DecisionKind;
+    use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId};
+    use yunta_protocol::views::{DecisionMenuEntry, DecisionView};
+
+    let huge_code_block = format!("```rust\n{}\n```", "let x = 1;\n".repeat(4_000));
+    let dec = DecisionView {
+        id: DecisionId::example(),
+        run: RunId::example(),
+        kind: DecisionKind::Gate,
+        node: NodePath::parse("approve").unwrap(),
+        open: true,
+        question: huge_code_block,
+        menu: vec![DecisionMenuEntry {
+            option: OptionId::parse("approve").unwrap(),
+            offered: true,
+            not_offered_reason: None,
+            to_node: None,
+            next_round: None,
+            max_rounds: None,
+            next_nodes: Vec::new(),
+            next_task_count: None,
+            settles_findings: BTreeMap::new(),
+            note_routing: Vec::new(),
+            recommended: false,
+        }],
+        recommendation: None,
+        plan: None,
+        questions: None,
+        document_deliverers: BTreeMap::new(),
+        base_criteria: Vec::new(),
+        proof_files: BTreeMap::new(),
+        diff_files: BTreeMap::new(),
+        findings: Vec::new(),
+        notes: Vec::new(),
+        previous_round: None,
+        resolved_option: None,
+        resolved_text: None,
+    };
+    let gate_url = "https://yunta.example/runs/run-01/decisions/dec-01?t=secret123&place=overview";
+    let md = format_jira_decision_markdown(&dec, Some(gate_url));
+    assert!(md.len() <= JIRA_COMMENT_LIMIT);
+    let adf = markdown_to_adf(&md);
+    let adf_json = serde_json::to_string(&adf).unwrap();
+    assert!(
+        adf_json.contains("\"type\":\"link\"") && adf_json.contains(gate_url),
+        "ADF output must preserve GateLink as a clickable link node after code-fence truncation: {adf_json}"
+    );
+}

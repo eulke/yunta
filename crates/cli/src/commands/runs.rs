@@ -48,9 +48,10 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
                     inputs.insert(kv.key, content);
                 }
                 Err(err) => {
-                    return CliOutput::err(
-                        format!("yunta run: cannot read input file `{path}`: {err}\n"),
-                        1,
+                    return ctx.render_usage_error(
+                        "unreadable_input_file",
+                        &format!("yunta run: cannot read input file `{path}`: {err}\n"),
+                        2,
                     );
                 }
             }
@@ -442,7 +443,7 @@ pub(super) async fn handle_say(
 ) -> CliOutput {
     let msg_text = message.join(" ");
     if !interrupt && msg_text.trim().is_empty() {
-        return CliOutput::err("yunta say: missing `<message>`\n".into(), 2);
+        return ctx.render_usage_error("missing_message", "yunta say: missing `<message>`\n", 2);
     }
     let method = if interrupt {
         Method::SessionInterrupt
@@ -531,8 +532,9 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
         let raw = match tokio::fs::read_to_string(&path).await {
             Ok(s) => s,
             Err(err) => {
-                return CliOutput::err(
-                    format!(
+                return ctx.render_usage_error(
+                    "unreadable_answers_file",
+                    &format!(
                         "yunta decide: cannot read answers `{}`: {err}\n",
                         path.display()
                     ),
@@ -543,7 +545,11 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
         match serde_json::from_str(&raw) {
             Ok(map) => map,
             Err(err) => {
-                return CliOutput::err(format!("yunta decide: invalid answers JSON: {err}\n"), 2);
+                return ctx.render_usage_error(
+                    "invalid_answers_json",
+                    &format!("yunta decide: invalid answers JSON: {err}\n"),
+                    2,
+                );
             }
         }
     } else {
@@ -593,8 +599,9 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
             match page.items.first() {
                 Some(d) => d.id.as_str().to_string(),
                 None => {
-                    return CliOutput::err(
-                        format!("yunta decide: no open decision on run `{}`\n", args.run),
+                    return ctx.render_usage_error(
+                        "no_open_decision",
+                        &format!("yunta decide: no open decision on run `{}`\n", args.run),
                         1,
                     );
                 }
@@ -602,6 +609,7 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
         }
     };
 
+    let mut canonical_run = args.run.clone();
     // 3. When mutating notes or resolving, fetch DecisionView up front and validate EVERY anchor,
     //    passage bound, answer type, required question, and option BEFORE writing note #1 or bumping reviewRev.
     if !parsed_notes.is_empty() || args.option.is_some() || !answers.is_empty() {
@@ -628,6 +636,7 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
                 ));
             }
         };
+        canonical_run = dec_view.run.as_str().to_string();
         if let Err(err) = validate_decide_batch_against_view(
             &dec_view,
             &parsed_notes,
@@ -638,13 +647,13 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
         }
     }
 
-    let submitted_note_count = parsed_notes.len();
+    let submitted_notes = parsed_notes.clone();
     let last_decision_val: Option<Value> = if parsed_notes.len() > 1 {
         let batch: Vec<Value> = parsed_notes
             .into_iter()
             .map(|(part, passage, body)| {
                 json!({
-                    "run_id": args.run,
+                    "run_id": canonical_run,
                     "decision_id": target_decision,
                     "part": part,
                     "passage": passage,
@@ -664,7 +673,7 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
             .invoke(
                 Method::DecisionNote,
                 json!({
-                    "run_id": args.run,
+                    "run_id": canonical_run,
                     "decision_id": target_decision,
                     "part": part,
                     "passage": passage,
@@ -684,7 +693,7 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
         ctx.exec(
             Method::DecisionResolve,
             json!({
-                "run_id": args.run,
+                "run_id": canonical_run,
                 "decision_id": target_decision,
                 "option": opt,
                 "text": args.text,
@@ -693,25 +702,21 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
         )
         .await
     } else if let Some(val) = last_decision_val {
-        if ctx.flags.tsv && submitted_note_count > 1 {
+        if ctx.flags.tsv && !submitted_notes.is_empty() {
             if let Ok(dec) = serde_json::from_value::<DecisionView>(val.clone()) {
-                let start = dec.notes.len().saturating_sub(submitted_note_count);
                 let mut out = String::new();
-                for note in dec.notes.get(start..).unwrap_or(&[]) {
-                    let (p_start, p_end) =
-                        note.passage.map_or((String::new(), String::new()), |p| {
-                            (p.start.to_string(), p.end.to_string())
-                        });
-                    let clean_text = note.text.replace(['\t', '\n', '\r'], " ");
-                    out.push_str(&format!(
-                        "{}\t{}\t{}\t{}\t{}\t{}\n",
-                        dec.run.as_str(),
-                        dec.id.as_str(),
-                        note.part,
+                for (part, passage, body) in &submitted_notes {
+                    let (p_start, p_end) = passage.map_or((String::new(), String::new()), |p| {
+                        (p.start.to_string(), p.end.to_string())
+                    });
+                    out.push_str(&super::tsv_line(&[
+                        dec.run.as_str().to_string(),
+                        dec.id.as_str().to_string(),
+                        part.to_string(),
                         p_start,
                         p_end,
-                        clean_text,
-                    ));
+                        body.clone(),
+                    ]));
                 }
                 return CliOutput::ok(out);
             }
@@ -784,7 +789,7 @@ fn validate_decide_batch_against_view(
         }
         if option.is_some() {
             for q in &qdoc.questions {
-                if q.required && q.assumes.is_none() {
+                if q.required && q.assumes.as_deref().is_none_or(|a| a.trim().is_empty()) {
                     let missing = match answers.get(q.id.as_str()) {
                         None | Some(Value::Null) => true,
                         Some(Value::String(s)) => s.trim().is_empty(),
@@ -995,8 +1000,9 @@ pub(super) async fn handle_events(ctx: &CommandCtx<'_>, args: EventsArgs) -> Cli
             .await;
     }
     let Some(run_id) = args.run else {
-        return CliOutput::err(
-            "yunta events: specify `<run>`, `--public`, or `ack <reader> <cursor>`\n".into(),
+        return ctx.render_usage_error(
+            "missing_events_target",
+            "yunta events: specify `<run>`, `--public`, or `ack <reader> <cursor>`\n",
             2,
         );
     };

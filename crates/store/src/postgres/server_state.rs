@@ -2586,45 +2586,7 @@ impl PostgresStore {
         self.block_on(async move {
             let mut client = get_client(&pool).await?;
             let tx = client.transaction().await.map_err(pg_err)?;
-            tx.execute(
-                "SELECT pg_advisory_xact_lock($1)",
-                &[&crate::postgres::POSTGRES_PUBLIC_EVENTS_LOCK_KEY],
-            )
-            .await
-            .map_err(pg_err)?;
-            let row = tx
-                .query_one(
-                    "INSERT INTO public_events (at_ms, kind, run_id, body_json)
-                     VALUES ($1, $2, $3, $4) RETURNING position",
-                    &[&at_ms, &k, &rid, &body_val],
-                )
-                .await
-                .map_err(pg_err)?;
-            let pos_i: i64 = row.get(0);
-            let pos = u64::try_from(pos_i).unwrap_or(0);
-            let mut inner_payload = body_val;
-            crate::server_state::mirror_decision_id_field(&mut inner_payload);
-            let payload_str = serde_json::to_string(&serde_json::json!({
-                "position": pos,
-                "kind": k,
-                "run_id": rid,
-                "payload": inner_payload,
-            }))?;
-            let webhooks = tx
-                .query("SELECT name FROM webhooks ORDER BY name ASC", &[])
-                .await
-                .map_err(pg_err)?;
-            for wh in webhooks {
-                let name: String = wh.get(0);
-                tx.execute(
-                    "INSERT INTO outbox
-                     (topic, payload, created_at_ms, attempts, webhook_name, event_position, next_attempt_at_ms, status)
-                     VALUES ($1, $2, $3, 0, $4, $5, $3, 'pending')",
-                    &[&k, &payload_str, &at_ms, &name, &pos_i],
-                )
-                .await
-                .map_err(pg_err)?;
-            }
+            let pos = append_public_event_in_pg_tx(&tx, at_ms, &k, &rid, body_val).await?;
             tx.commit().await.map_err(pg_err)?;
             Ok(pos)
         })
@@ -2975,4 +2937,53 @@ fn map_pg_token_row(row: &tokio_postgres::Row) -> PersistedTokenRow {
         local_person: row.get(8),
         expires_at_ms: row.get(9),
     }
+}
+
+pub(crate) async fn append_public_event_in_pg_tx(
+    tx: &tokio_postgres::Transaction<'_>,
+    at_ms: i64,
+    kind: &str,
+    run_id: &str,
+    body_val: serde_json::Value,
+) -> Result<u64, StoreError> {
+    tx.execute(
+        "SELECT pg_advisory_xact_lock($1)",
+        &[&crate::postgres::POSTGRES_PUBLIC_EVENTS_LOCK_KEY],
+    )
+    .await
+    .map_err(pg_err)?;
+    let row = tx
+        .query_one(
+            "INSERT INTO public_events (at_ms, kind, run_id, body_json)
+             VALUES ($1, $2, $3, $4) RETURNING position",
+            &[&at_ms, &kind, &run_id, &body_val],
+        )
+        .await
+        .map_err(pg_err)?;
+    let pos_i: i64 = row.get(0);
+    let pos = u64::try_from(pos_i).unwrap_or(0);
+    let mut inner_payload = body_val;
+    crate::server_state::mirror_decision_id_field(&mut inner_payload);
+    let payload_str = serde_json::to_string(&serde_json::json!({
+        "position": pos,
+        "kind": kind,
+        "run_id": run_id,
+        "payload": inner_payload,
+    }))?;
+    let webhooks = tx
+        .query("SELECT name FROM webhooks ORDER BY name ASC", &[])
+        .await
+        .map_err(pg_err)?;
+    for wh in webhooks {
+        let name: String = wh.get(0);
+        tx.execute(
+            "INSERT INTO outbox
+             (topic, payload, created_at_ms, attempts, webhook_name, event_position, next_attempt_at_ms, status)
+             VALUES ($1, $2, $3, 0, $4, $5, $3, 'pending')",
+            &[&kind, &payload_str, &at_ms, &name, &pos_i],
+        )
+        .await
+        .map_err(pg_err)?;
+    }
+    Ok(pos)
 }

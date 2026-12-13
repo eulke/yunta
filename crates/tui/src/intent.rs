@@ -155,6 +155,7 @@ pub enum Effect {
         part: Part,
         passage: Option<Passage>,
         text: String,
+        submission_id: u64,
     },
     ResolveDecision {
         run_id: RunId,
@@ -388,6 +389,7 @@ impl Effect {
                 part,
                 passage,
                 text,
+                ..
             } => to_json(DecisionNoteParams {
                 run_id: run_id.clone(),
                 decision_id: decision_id.clone(),
@@ -521,6 +523,7 @@ impl Effect {
                 decode_or_err::<WorkflowGraphView>(val, |graph| News::WorkflowGraphLoaded {
                     run_id: rid,
                     graph,
+                    revision: None,
                 })
             }
             Self::GetRun { .. } => decode_or_err::<RunView>(val, News::RunLoaded),
@@ -546,8 +549,20 @@ impl Effect {
             | Self::SyncRun { .. } => decode_or_err::<RunView>(val, News::RunUpdated),
             Self::DeleteRun { run_id, .. } => News::RunDeleted(run_id.clone()),
             Self::PruneRuns { .. } => decode_or_err::<RunPruneResult>(val, News::PruneCompleted),
-            Self::GetDecision { .. } => decode_or_err::<DecisionView>(val, News::DecisionLoaded),
-            Self::AddNote { .. } => decode_or_err::<DecisionView>(val, News::NoteSaved),
+            Self::GetDecision { .. } => {
+                decode_or_err::<DecisionView>(val, |decision| News::DecisionLoaded {
+                    decision,
+                    revision: None,
+                })
+            }
+            Self::AddNote { submission_id, .. } => {
+                let sub_id = *submission_id;
+                decode_or_err::<DecisionView>(val, |decision| News::NoteSaved {
+                    decision,
+                    revision: None,
+                    submission_id: sub_id,
+                })
+            }
             Self::ResolveDecision { .. } => decode_or_err::<RunView>(val, News::DecisionResolved),
             Self::SteerSession { .. } => News::SessionSteered,
             Self::InterruptSession { .. } => News::SessionInterrupted,
@@ -691,6 +706,7 @@ pub enum News {
     WorkflowGraphLoaded {
         run_id: Option<RunId>,
         graph: WorkflowGraphView,
+        revision: Option<u64>,
     },
     RunStarted(RunView),
     RunLoaded(RunView),
@@ -705,8 +721,19 @@ pub enum News {
         run_id: RunId,
         events: Vec<Event>,
     },
-    DecisionLoaded(DecisionView),
-    NoteSaved(DecisionView),
+    DecisionLoaded {
+        decision: DecisionView,
+        revision: Option<u64>,
+    },
+    NoteSaved {
+        decision: DecisionView,
+        revision: Option<u64>,
+        submission_id: u64,
+    },
+    EditorSaveFailed {
+        label: String,
+        error: ProtocolError,
+    },
     DecisionResolved(RunView),
     DecisionRequested {
         run_id: RunId,

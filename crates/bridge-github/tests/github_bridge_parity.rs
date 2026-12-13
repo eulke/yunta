@@ -832,15 +832,16 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         "spoofed HTML run marker on unrelated issue must not resolve victim run"
     );
 
-    // 7. Missing X-GitHub-Delivery on `pull_request` fails 400; replayed delivery is rejected 409 both
-    //    live and across a full GitHubBridgeServer restart using durable `replay_store_path`!
+    // 7. Missing X-GitHub-Delivery on `pull_request` fails 400 (even for bot senders);
+    //    valid delivery targeting tracked issue/PR #42 actually executes `run.sync` (`synced: true`),
+    //    and replayed delivery is rejected 409 both live and across a full GitHubBridgeServer restart!
     let pr_sync_payload = serde_json::to_vec(&serde_json::json!({
         "action": "synchronize",
         "repository": { "full_name": "acme/app" },
         "sender": { "id": 99, "login": "octocat", "type": "User" },
         "pull_request": {
-            "number": 555,
-            "body": "Regular PR update",
+            "number": 42,
+            "body": "Tracked PR update for run",
             "head": { "repo": { "full_name": "acme/app", "fork": false } },
             "base": { "repo": { "full_name": "acme/app", "fork": false } }
         }
@@ -857,6 +858,28 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         .unwrap();
     assert_eq!(pr_missing_del.status().as_u16(), 400);
 
+    let bot_pr_payload = serde_json::to_vec(&serde_json::json!({
+        "action": "synchronize",
+        "repository": { "full_name": "acme/app" },
+        "sender": { "id": 1, "login": "yunta-bot", "type": "Bot" },
+        "pull_request": { "number": 42 }
+    }))
+    .unwrap();
+    let bot_pr_sig = sign_github_webhook(secret, &bot_pr_payload);
+    let bot_pr_missing_del = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-github-event", "pull_request")
+        .header("x-hub-signature-256", bot_pr_sig)
+        .body(bot_pr_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bot_pr_missing_del.status().as_u16(),
+        400,
+        "missing X-GitHub-Delivery must fail 400 even for bot PR callbacks"
+    );
+
     let pr_first = http
         .post(format!("{bridge_url}/webhook"))
         .header("x-github-event", "pull_request")
@@ -867,6 +890,13 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         .await
         .unwrap();
     assert_eq!(pr_first.status().as_u16(), 200);
+    let pr_first_json: serde_json::Value = pr_first.json().await.unwrap();
+    assert_eq!(
+        pr_first_json["synced"],
+        serde_json::json!(true),
+        "pull_request webhook for tracked #42 must actually execute run.sync: {pr_first_json}"
+    );
+    assert_eq!(pr_first_json["run_id"], serde_json::json!(run_id_str));
     let pr_replay = http
         .post(format!("{bridge_url}/webhook"))
         .header("x-github-event", "pull_request")

@@ -216,6 +216,7 @@ pub fn format_jira_decision_markdown(decision: &DecisionView, gate_link: Option<
     let footer = gate_link
         .map(|link| format!("\n\n[Review and decide in Yunta]({link})"))
         .unwrap_or_default();
+    const FENCE_CLOSE: &str = "\n```";
     let max_body = JIRA_COMMENT_LIMIT.saturating_sub(footer.len());
     if md.len() > max_body {
         let mut end = max_body;
@@ -223,6 +224,27 @@ pub fn format_jira_decision_markdown(decision: &DecisionView, gate_link: Option<
             end -= 1;
         }
         md.truncate(end);
+        // If truncation cut inside an open Markdown code fence, close it so ADF renders
+        // the appended GateLink footer as a clickable link rather than literal code text.
+        let open_fence = md
+            .lines()
+            .filter(|line| line.trim_start().starts_with("```"))
+            .count()
+            % 2
+            == 1;
+        if open_fence {
+            let max_with_fence = JIRA_COMMENT_LIMIT
+                .saturating_sub(footer.len())
+                .saturating_sub(FENCE_CLOSE.len());
+            if md.len() > max_with_fence {
+                let mut fenced_end = max_with_fence;
+                while fenced_end > 0 && !md.is_char_boundary(fenced_end) {
+                    fenced_end -= 1;
+                }
+                md.truncate(fenced_end);
+            }
+            md.push_str(FENCE_CLOSE);
+        }
     }
     md.push_str(&footer);
     md
