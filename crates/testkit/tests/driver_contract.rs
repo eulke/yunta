@@ -2298,7 +2298,8 @@ case "$0" in
   */codex) ;;
   *) echo "volta-shim: unexpected argv[0]=$0" >&2; exit 42 ;;
 esac
-if cat "$HOME/.cargo/credentials.toml" >/dev/null 2>&1; then
+creds="$(cat "$HOME/.cargo/credentials.toml" 2>/dev/null || true)"
+if [ -n "$creds" ]; then
   echo "volta-shim: unexpected access to ~/.cargo/credentials.toml" >&2
   exit 43
 fi
@@ -2389,15 +2390,21 @@ case "$0" in
   */codex) ;;
   *) echo "mise-shim: unexpected argv[0]=$0" >&2; exit 42 ;;
 esac
-if cat "$HOME/.config/gh/hosts.yml" >/dev/null 2>&1; then
+gh_secret="$(cat "$HOME/.config/gh/hosts.yml" 2>/dev/null || true)"
+if [ -n "$gh_secret" ]; then
   echo "mise-shim: unexpected access to ~/.config/gh/hosts.yml" >&2
   exit 43
 fi
-if cat "$HOME/.cargo/credentials.toml" >/dev/null 2>&1; then
+creds="$(cat "$HOME/.cargo/credentials.toml" 2>/dev/null || true)"
+if [ -n "$creds" ]; then
   echo "mise-shim: nested read_deny ~/.cargo/credentials.toml was readable" >&2
   exit 44
 fi
-cat "$HOME/.cargo/other.txt" >/dev/null
+other="$(cat "$HOME/.cargo/other.txt")"
+if [ "$other" != "allowed" ]; then
+  echo "mise-shim: expected ~/.cargo/other.txt=allowed, got=$other" >&2
+  exit 45
+fi
 target="$(cat "$HOME/.config/mise/config.toml")"
 exec "$target" "$@"
 "#;

@@ -805,6 +805,32 @@ fn is_path_denied(raw: &Path, canon: &Path, denied: &[(PathBuf, PathBuf)]) -> bo
     })
 }
 
+fn push_safe_readable(
+    path: &Path,
+    home: &Path,
+    canon_home: &Path,
+    extra_denied: &[(PathBuf, PathBuf)],
+    readable: &mut Vec<PathBuf>,
+) {
+    if !path.is_absolute() {
+        return;
+    }
+    let canon = canonicalize_best_effort(path);
+    let safe = path != home
+        && path != canon_home
+        && canon != home
+        && canon != canon_home
+        && !canon_home.starts_with(&canon)
+        && !home.starts_with(path)
+        && !is_path_denied(path, &canon, extra_denied);
+    if safe {
+        readable.push(path.to_path_buf());
+        if canon != path {
+            readable.push(canon);
+        }
+    }
+}
+
 fn prepare_codex_discovery(input: &CodexDiscoveryInput) -> Result<PreparedCodexDiscovery, String> {
     let temp_dir = tempfile::Builder::new()
         .prefix("yunta-codex-disc-")
@@ -834,7 +860,8 @@ fn prepare_codex_discovery(input: &CodexDiscoveryInput) -> Result<PreparedCodexD
     let codex_dir_safe = host_codex_dir != input.home
         && host_codex_dir != canon_home
         && !canon_home.starts_with(&host_codex_dir)
-        && !input.home.starts_with(&host_codex_dir);
+        && !input.home.starts_with(&host_codex_dir)
+        && !is_path_denied(&raw_codex_dir, &host_codex_dir, &extra_denied);
 
     let mut readable = vec![temp_dir.path().to_path_buf()];
     if codex_dir_safe {
@@ -888,23 +915,13 @@ fn prepare_codex_discovery(input: &CodexDiscoveryInput) -> Result<PreparedCodexD
     }
 
     for extra in &input.extra_readable {
-        if !extra.is_absolute() {
-            continue;
-        }
-        let extra_canon = canonicalize_best_effort(extra);
-        let safe = extra != &input.home
-            && extra != &canon_home
-            && extra_canon != input.home
-            && extra_canon != canon_home
-            && !canon_home.starts_with(&extra_canon)
-            && !input.home.starts_with(extra)
-            && !is_path_denied(extra, &extra_canon, &extra_denied);
-        if safe {
-            readable.push(extra.clone());
-            if extra_canon != *extra {
-                readable.push(extra_canon);
-            }
-        }
+        push_safe_readable(
+            extra,
+            &input.home,
+            &canon_home,
+            &extra_denied,
+            &mut readable,
+        );
     }
     if let Some(ref helper) = input.helper_binary {
         readable.push(helper.clone());
@@ -916,7 +933,9 @@ fn prepare_codex_discovery(input: &CodexDiscoveryInput) -> Result<PreparedCodexD
         readable.push(canon.clone());
         if let Some(resolved) = resolve_provider_binary(override_prog, &input.path_var, &input.home)
         {
-            readable.extend(resolved.readable_toolchain_dirs);
+            for dir in &resolved.readable_toolchain_dirs {
+                push_safe_readable(dir, &input.home, &canon_home, &extra_denied, &mut readable);
+            }
         }
         override_prog.clone()
     } else {
@@ -924,7 +943,9 @@ fn prepare_codex_discovery(input: &CodexDiscoveryInput) -> Result<PreparedCodexD
             .ok_or_else(|| "codex CLI binary not found on PATH".to_string())?;
         readable.push(resolved.launch_path.clone());
         readable.push(resolved.canonical_path.clone());
-        readable.extend(resolved.readable_toolchain_dirs);
+        for dir in &resolved.readable_toolchain_dirs {
+            push_safe_readable(dir, &input.home, &canon_home, &extra_denied, &mut readable);
+        }
         resolved.launch_path
     };
 
@@ -1672,6 +1693,41 @@ base_url = "https://meta.internal./api"
             .readable
             .contains(&canonicalize_best_effort(&denied_secret)));
         assert!(prep.unreadable.contains(&denied_secret));
+
+        // Ancestor `extra_unreadable` also suppresses synthetic mise config grants and symlinked `~/.codex`.
+        let dotfiles_codex = home.join(".dotfiles/codex");
+        std::fs::create_dir_all(&dotfiles_codex).unwrap();
+        symlink(&dotfiles_codex, home.join(".codex")).unwrap();
+        let prep_mise_denied = prepare_codex_discovery(&CodexDiscoveryInput {
+            home: home.clone(),
+            path_var: mise_shims.to_string_lossy().into_owned(),
+            program_override: None,
+            extra_args: Vec::new(),
+            extra_readable: Vec::new(),
+            extra_unreadable: vec![home.join(".config"), home.join(".dotfiles")],
+            helper_binary: None,
+            external_sandbox: false,
+            policy: None,
+            gateway_host: None,
+            upstream_proxy: None,
+        })
+        .expect("prepare denied mise discovery");
+        assert!(
+            !prep_mise_denied
+                .readable
+                .iter()
+                .any(|p| p.ends_with(".config/mise/config.toml")),
+            "explicit read_deny on ~/.config must suppress mise config.toml grant: {:?}",
+            prep_mise_denied.readable
+        );
+        assert!(
+            !prep_mise_denied
+                .readable
+                .iter()
+                .any(|p| p.ends_with(".dotfiles/codex") || p.ends_with(".codex")),
+            "explicit read_deny on ~/.dotfiles must suppress symlinked ~/.codex grant: {:?}",
+            prep_mise_denied.readable
+        );
 
         // `~/.cargo/bin/codex` grants `~/.cargo/bin` only, never `~/.cargo` (protecting credentials.toml).
         let cargo_codex = cargo_bin.join("codex");
