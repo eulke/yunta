@@ -23,11 +23,15 @@ use yunta_domain::initiative::InitiativeView;
 use yunta_domain::knowledge::KnowledgeSourceSpec;
 use yunta_domain::learning::LearningProposal;
 use yunta_domain::metrics::MetricsSummaryView;
-use yunta_protocol::methods::{KnowledgeSearchHit, MergeQueueStatusView};
+use yunta_protocol::error::ProtocolError;
+use yunta_protocol::methods::{KnowledgeSearchHit, MergeQueueStatusView, Method, Role};
 use yunta_protocol::views::{
-    ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, NoteDestination,
-    PackSummary, ProviderStatusView, RunView, SubscriptionEvent, VoiceMessage, WorkflowCheckView,
-    WorkflowDiagnosticView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
+    ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, MigrationDomain,
+    MigrationPlanView, MigrationRisk, MigrationSeverity, NoteDestination, PackSummary,
+    PendingMigrationView, PreflightIssueKind, PreflightReport, ProjectInitView,
+    ProviderModelCatalogView, ProviderStatusView, RunView, SubscriptionEvent, VoiceMessage,
+    WorkflowCheckView, WorkflowDiagnosticView, WorkflowPlace, WorkflowSourceView,
+    WorkflowSummaryView,
 };
 
 use crate::actions::PRIMARY_MOD_LABEL;
@@ -63,24 +67,28 @@ const MAX_WORKFLOW_UNDO_DEPTH: usize = 64;
 /// Synthetic session identifier used when no runs exist yet.
 pub const OVERVIEW_SESSION_ID: &str = "workspace";
 
-/// On-demand control-plane sections reachable instantaneously via `Cmd+K` or `Cmd+,`.
+/// On-demand control-plane sections reachable instantaneously via `Cmd+K`, `Cmd+N`, or `Cmd+,`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FactorySection {
+    StartRun,
     Work,
     Health,
     Knowledge,
     Settings,
+    Migrations,
     Packs,
     Providers,
 }
 
 impl FactorySection {
-    /// Ordered list of all six on-demand control-plane sections.
-    pub const ALL: [Self; 6] = [
+    /// Ordered list of all eight on-demand control-plane sections.
+    pub const ALL: [Self; 8] = [
+        Self::StartRun,
         Self::Work,
         Self::Health,
         Self::Knowledge,
         Self::Settings,
+        Self::Migrations,
         Self::Packs,
         Self::Providers,
     ];
@@ -89,10 +97,12 @@ impl FactorySection {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::StartRun => "Start Run",
             Self::Work => "Work",
             Self::Health => "Health",
             Self::Knowledge => "Knowledge",
             Self::Settings => "Settings",
+            Self::Migrations => "Migrations",
             Self::Packs => "Packs",
             Self::Providers => "Providers",
         }
@@ -102,12 +112,14 @@ impl FactorySection {
     #[must_use]
     pub const fn subtitle(self) -> &'static str {
         match self {
+            Self::StartRun => "Preflight readiness check, project setup, and workflow launch",
             Self::Work => "Runs, merge queue, and multi-repository initiatives",
             Self::Health => "Four-quadrant flow, quality, harness, and token telemetry",
             Self::Knowledge => "Federated knowledge sources, search, and learning proposals",
             Self::Settings => "Three-scope Person, Project, and Organization configuration",
+            Self::Migrations => "Storage schema, projections, and configuration migrations",
             Self::Packs => "Installed workflow and prompt packs",
-            Self::Providers => "Configured provider CLIs, egress hosts, and IPC status",
+            Self::Providers => "Configured provider CLIs, auto defaults, and model catalogs",
         }
     }
 
@@ -115,10 +127,12 @@ impl FactorySection {
     #[must_use]
     pub const fn glyph(self) -> &'static str {
         match self {
+            Self::StartRun => "▶",
             Self::Work => "▤",
             Self::Health => "◈",
             Self::Knowledge => "✦",
             Self::Settings => "⚙",
+            Self::Migrations => "⇅",
             Self::Packs => "⊞",
             Self::Providers => "◉",
         }
@@ -626,8 +640,9 @@ impl EditorTab {
     /// Creates an on-demand factory control-plane view tab for `section`.
     #[must_use]
     pub fn factory_view(section: FactorySection) -> Self {
+        let slug = section.label().to_ascii_lowercase().replace(' ', "-");
         Self {
-            id: format!("factory:{}", section.label().to_ascii_lowercase()),
+            id: format!("factory:{slug}"),
             title: section.label().to_string(),
             kind: TabKind::FactoryView { section },
             dirty: false,
@@ -904,6 +919,42 @@ pub struct ArmedConfirmation {
     pub submitting: bool,
 }
 
+/// Armed Layer 2 confirmation waiting for explicit signed submission before `migration.apply`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArmedMigrationConfirmation {
+    pub items: Vec<PendingMigrationView>,
+    pub include_advisory: bool,
+    pub expected_revisions: BTreeMap<String, String>,
+    pub source_window: WindowOrigin,
+    pub daemon_id: String,
+    pub armed_at: Instant,
+    pub submitting: bool,
+}
+
+/// Returns `true` when `role` is a non-writer role that maps to workstation `ReadOnly` mode.
+#[must_use]
+pub const fn is_read_only_role(role: Option<Role>) -> bool {
+    matches!(
+        role,
+        Some(Role::Viewer | Role::Worker | Role::BridgeRelay | Role::Deployer)
+    )
+}
+
+/// Returns a calm workstation read-only notice for any non-writer [`Role`].
+#[must_use]
+pub fn read_only_role_notice(role: Role) -> Option<String> {
+    let label = match role {
+        Role::Viewer => "viewer",
+        Role::Worker => "worker",
+        Role::BridgeRelay => "bridge relay",
+        Role::Deployer => "deployer",
+        Role::Runner | Role::Approver | Role::Admin => return None,
+    };
+    Some(format!(
+        "Read-only role ({label}): mutations are disabled."
+    ))
+}
+
 /// Exact reason why a Layer 2 confirmation submission was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmationBlockReason {
@@ -1044,6 +1095,21 @@ pub struct DesktopStore {
     pub connection_state: ConnectionState,
     pub latency_ms: Option<u64>,
     pub daemon_status: Option<DaemonStatusView>,
+    pub connected_role: Option<Role>,
+    pub maintenance_reason: Option<String>,
+    pub migration_plan: Option<MigrationPlanView>,
+    pub migration_plan_error: Option<String>,
+    pub start_preflight: Option<PreflightReport>,
+    pub start_run_workflow: String,
+    pub start_run_request: String,
+    pub start_run_preflight_loading: bool,
+    pub start_run_submitting: bool,
+    pub start_run_error: Option<ProtocolError>,
+    pub init_preview: Option<ProjectInitView>,
+    pub init_preview_loading: bool,
+    pub init_submitting: bool,
+    pub init_show_yaml: bool,
+    pub migration_applying: bool,
     pub operational_state: OperationalState,
     pub status_notice: Option<StatusNotice>,
 
@@ -1082,6 +1148,7 @@ pub struct DesktopStore {
     pub torn_off_tabs: BTreeMap<u64, TornOffTab>,
     pub review_rev: u64,
     pub armed_confirmation: Option<ArmedConfirmation>,
+    pub armed_migration_confirmation: Option<ArmedMigrationConfirmation>,
 
     pub plan_review_ui: PlanReviewUiState,
     pub pending_plan_jump: Option<(WindowOrigin, PlanPlace, Option<String>)>,
@@ -1100,6 +1167,7 @@ pub struct DesktopStore {
     pub initiatives: Vec<InitiativeView>,
     pub packs: Vec<PackSummary>,
     pub providers: Vec<ProviderStatusView>,
+    pub provider_models: Vec<ProviderModelCatalogView>,
     pub work_subtab: WorkSubtab,
     pub work_status_filter: Option<RunStatus>,
 }
@@ -1133,6 +1201,21 @@ impl DesktopStore {
             },
             latency_ms: if is_preview { Some(1) } else { None },
             daemon_status: None,
+            connected_role: None,
+            maintenance_reason: None,
+            migration_plan: None,
+            migration_plan_error: None,
+            start_preflight: None,
+            start_run_workflow: String::new(),
+            start_run_request: String::new(),
+            start_run_preflight_loading: false,
+            start_run_submitting: false,
+            start_run_error: None,
+            init_preview: None,
+            init_preview_loading: false,
+            init_submitting: false,
+            init_show_yaml: false,
+            migration_applying: false,
             operational_state: if is_preview {
                 OperationalState::Normal
             } else {
@@ -1170,6 +1253,7 @@ impl DesktopStore {
             torn_off_tabs: BTreeMap::new(),
             review_rev: 1,
             armed_confirmation: None,
+            armed_migration_confirmation: None,
             plan_review_ui: PlanReviewUiState::default(),
             pending_plan_jump: None,
             stale_decisions: BTreeSet::new(),
@@ -1187,6 +1271,7 @@ impl DesktopStore {
             initiatives: Vec::new(),
             packs: Vec::new(),
             providers: Vec::new(),
+            provider_models: Vec::new(),
             work_subtab: WorkSubtab::Runs,
             work_status_filter: None,
         };
@@ -1248,9 +1333,133 @@ impl DesktopStore {
         self.initiatives = data.initiatives;
         self.packs = data.packs;
         self.providers = data.providers;
+        self.provider_models = data.provider_models;
+        self.connected_role = Some(Role::Admin);
+        self.maintenance_reason = None;
+        self.migration_plan = Some(data.migration_plan);
+        self.migration_plan_error = None;
+        self.start_run_workflow = self
+            .workflows
+            .first()
+            .map(|w| w.name.clone())
+            .unwrap_or_default();
         self.apply_runs_snapshot(data.runs);
         self.connection_state = ConnectionState::Preview;
         self.operational_state = OperationalState::Normal;
+    }
+
+    /// Returns `true` when the active session is constrained to read-only access.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        matches!(self.operational_state, OperationalState::ReadOnly(_))
+            || is_read_only_role(self.connected_role)
+    }
+
+    /// Returns `true` when the connected actor holds `Role::Admin` and is not in read-only mode.
+    #[must_use]
+    pub fn is_admin(&self) -> bool {
+        !self.is_read_only() && matches!(self.connected_role, Some(Role::Admin))
+    }
+
+    /// Returns `true` when the active session can invoke `run.preflight` and `run.start`.
+    #[must_use]
+    pub fn can_start_run(&self) -> bool {
+        !self.is_read_only()
+            && self.maintenance_reason.is_none()
+            && self
+                .connected_role
+                .is_some_and(|r| r.can_invoke(Method::RunStart))
+    }
+
+    /// Returns `true` when the active actor can edit and save `scope` via `config.save`.
+    #[must_use]
+    pub fn can_edit_config(&self, scope: ConfigScope) -> bool {
+        scope != ConfigScope::Organization
+            && !(scope == ConfigScope::Person && self.active_daemon.is_remote)
+            && self.maintenance_reason.is_none()
+            && self.is_admin()
+    }
+
+    /// Resolves the workflow name targeted by the Start Run preflight and launch form.
+    #[must_use]
+    pub fn effective_start_workflow(&self) -> String {
+        let trimmed = self.start_run_workflow.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+        self.workflows
+            .first()
+            .map(|w| w.name.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns any pending advisory `ConfigYaml` migration items targeting `scope`.
+    #[must_use]
+    pub fn pending_config_migrations_for_scope(
+        &self,
+        scope: ConfigScope,
+    ) -> Vec<PendingMigrationView> {
+        let prefix = match scope {
+            ConfigScope::Project => "config.project.",
+            ConfigScope::Person if !self.active_daemon.is_remote => "config.person.",
+            ConfigScope::Person | ConfigScope::Organization => return Vec::new(),
+        };
+        self.migration_plan
+            .as_ref()
+            .map(|plan| {
+                plan.items
+                    .iter()
+                    .filter(|item| {
+                        item.domain == MigrationDomain::ConfigYaml
+                            && item.severity == MigrationSeverity::Advisory
+                            && item.id.starts_with(prefix)
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Replaces `migration_plan` and disarms any Layer 2 migration confirmation whose armed
+    /// items no longer match the refreshed plan verbatim.
+    pub fn apply_migration_plan(&mut self, plan: Option<MigrationPlanView>) {
+        if let Some(ref next_plan) = plan {
+            if let Some(ref armed) = self.armed_migration_confirmation {
+                let still_matches = armed
+                    .items
+                    .iter()
+                    .all(|armed_item| next_plan.items.iter().any(|fresh| fresh == armed_item));
+                if !still_matches {
+                    self.armed_migration_confirmation = None;
+                }
+            }
+            self.migration_plan_error = None;
+        } else {
+            self.armed_migration_confirmation = None;
+        }
+        self.migration_plan = plan;
+    }
+
+    /// Clears synthetic maintenance-mode preflight blockers and `migration_required`
+    /// start errors once the daemon returns to Ready mode so open background `Start Run`
+    /// tabs re-validate cleanly instead of displaying stale maintenance prompts.
+    pub fn clear_stale_maintenance_start_state(&mut self) {
+        if self.start_preflight.as_ref().is_some_and(|report| {
+            report
+                .issues
+                .iter()
+                .any(|issue| matches!(issue.kind, PreflightIssueKind::MaintenanceRequired))
+        }) {
+            self.start_preflight = None;
+        }
+        if self
+            .start_run_error
+            .as_ref()
+            .and_then(|err| err.rule.as_deref())
+            == Some("migration_required")
+        {
+            self.start_run_error = None;
+        }
     }
 
     /// Exports current layout and bounds for atomic persistence.
@@ -1548,7 +1757,7 @@ impl DesktopStore {
         decision_id: &DecisionId,
         option: &OptionId,
     ) -> Result<(), String> {
-        if matches!(self.operational_state, OperationalState::ReadOnly(_)) {
+        if self.is_read_only() {
             return Err("Read-only role: signing decisions is disabled.".to_string());
         }
         if let Some(dec) = self.loaded_decisions.get(decision_id) {
@@ -1664,10 +1873,30 @@ impl DesktopStore {
             .collect();
         self.session_tabs.retain(|id| live_ids.contains(id));
 
-        if self.active_session_id == OVERVIEW_SESSION_ID
-            || !live_ids.contains(&self.active_session_id)
+        let overview_has_active_tab = self.active_session_id == OVERVIEW_SESSION_ID
+            && self
+                .sessions
+                .get(OVERVIEW_SESSION_ID)
+                .is_some_and(|sess| !sess.open_tabs.is_empty());
+
+        if !overview_has_active_tab
+            && (self.active_session_id == OVERVIEW_SESSION_ID
+                || !live_ids.contains(&self.active_session_id))
         {
-            if let Some(first_waiting) = self
+            let preserved_factory_tab = self
+                .sessions
+                .get(&self.active_session_id)
+                .and_then(|sess| sess.active_tab())
+                .filter(|tab| matches!(tab.kind, TabKind::FactoryView { .. }))
+                .cloned();
+            if let Some(factory_tab) = preserved_factory_tab {
+                let overview = self
+                    .sessions
+                    .entry(OVERVIEW_SESSION_ID.to_string())
+                    .or_insert_with(|| SessionContinuity::new(OVERVIEW_SESSION_ID));
+                overview.open_or_focus_tab(factory_tab);
+                self.active_session_id = OVERVIEW_SESSION_ID.to_string();
+            } else if let Some(first_waiting) = self
                 .runs
                 .iter()
                 .find(|r| r.status == RunStatus::Waiting)
@@ -1679,8 +1908,10 @@ impl DesktopStore {
             }
         }
 
-        if self.runs.is_empty() && !self.active_daemon.is_preview {
-            if !matches!(self.operational_state, OperationalState::ReadOnly(_)) {
+        if let Some(msg) = self.connected_role.and_then(read_only_role_notice) {
+            self.operational_state = OperationalState::ReadOnly(msg);
+        } else if self.runs.is_empty() && !self.active_daemon.is_preview {
+            if !self.is_read_only() {
                 self.operational_state = OperationalState::Empty;
             }
         } else if matches!(
@@ -1748,7 +1979,12 @@ impl DesktopStore {
         if !self.session_tabs.iter().any(|s| s == &key) {
             self.session_tabs.push(key);
         }
-        if self.active_session_id == OVERVIEW_SESSION_ID {
+        let overview_has_active_tab = self.active_session_id == OVERVIEW_SESSION_ID
+            && self
+                .sessions
+                .get(OVERVIEW_SESSION_ID)
+                .is_some_and(|sess| !sess.open_tabs.is_empty());
+        if self.active_session_id == OVERVIEW_SESSION_ID && !overview_has_active_tab {
             self.active_session_id = run.id.as_str().to_string();
         }
         if matches!(
@@ -1858,7 +2094,24 @@ impl DesktopStore {
             .collect();
         self.torn_off_tabs.clear();
         self.invalidate_review_arm();
+        self.armed_migration_confirmation = None;
         self.active_daemon = daemon.clone();
+        self.daemon_status = None;
+        self.connected_role = None;
+        self.maintenance_reason = None;
+        self.migration_plan = None;
+        self.migration_plan_error = None;
+        self.start_preflight = None;
+        self.start_run_workflow.clear();
+        self.start_run_request.clear();
+        self.start_run_preflight_loading = false;
+        self.start_run_submitting = false;
+        self.start_run_error = None;
+        self.init_preview = None;
+        self.init_preview_loading = false;
+        self.init_submitting = false;
+        self.init_show_yaml = false;
+        self.migration_applying = false;
         self.daemon_popover_open = false;
         self.pending_popover_open = false;
         self.context_menu_run = None;
@@ -1883,6 +2136,7 @@ impl DesktopStore {
         self.initiatives.clear();
         self.packs.clear();
         self.providers.clear();
+        self.provider_models.clear();
         self.sessions.clear();
         self.session_tabs.clear();
         self.sessions.insert(
@@ -2028,6 +2282,13 @@ impl DesktopStore {
             .is_some_and(|arm| arm.source_window == origin)
         {
             self.armed_confirmation = None;
+        }
+        if self
+            .armed_migration_confirmation
+            .as_ref()
+            .is_some_and(|arm| arm.source_window == origin)
+        {
+            self.armed_migration_confirmation = None;
         }
         if self.palette_window == Some(origin) {
             self.close_palette();
@@ -2209,6 +2470,7 @@ impl DesktopStore {
             .iter()
             .find(|r| r.id == run_id)
             .map(|r| r.revision);
+        self.armed_migration_confirmation = None;
         self.armed_confirmation = Some(ArmedConfirmation {
             run_id,
             decision_id,
@@ -2274,6 +2536,104 @@ impl DesktopStore {
         self.armed_confirmation = None;
     }
 
+    /// Arms Layer 2 confirmation for applying `items` via `migration.apply`, scoped strictly
+    /// to `source_window` and the active daemon.
+    pub fn arm_migration_confirmation(
+        &mut self,
+        items: Vec<PendingMigrationView>,
+        include_advisory: bool,
+        source_window: WindowOrigin,
+        now: Instant,
+    ) {
+        if !self.is_admin() {
+            self.status_notice = Some(StatusNotice {
+                message: "Administrator role is required to apply migrations.".to_string(),
+                is_error: true,
+            });
+            return;
+        }
+        if self.migration_applying || items.is_empty() {
+            return;
+        }
+        let mut expected_revisions = BTreeMap::new();
+        for item in &items {
+            if let Some(ref rev) = item.expected_revision {
+                expected_revisions.insert(item.id.clone(), rev.clone());
+            }
+        }
+        self.armed_confirmation = None;
+        self.armed_migration_confirmation = Some(ArmedMigrationConfirmation {
+            items,
+            include_advisory,
+            expected_revisions,
+            source_window,
+            daemon_id: self.active_daemon.id.clone(),
+            armed_at: now,
+            submitting: false,
+        });
+    }
+
+    /// Dismisses any armed migration confirmation cleanly.
+    pub fn disarm_migration_confirmation(&mut self) {
+        self.armed_migration_confirmation = None;
+    }
+
+    /// Marks the armed migration confirmation as submitting to prevent duplicate RPCs.
+    pub fn begin_submit_migration_confirmation(&mut self) -> bool {
+        if let Some(ref mut arm) = self.armed_migration_confirmation {
+            if arm.submitting {
+                return false;
+            }
+            arm.submitting = true;
+            return true;
+        }
+        false
+    }
+
+    /// Clears the in-flight submitting guard when a live `migration.apply` RPC fails.
+    pub fn cancel_submit_migration_confirmation(&mut self) {
+        if let Some(ref mut arm) = self.armed_migration_confirmation {
+            arm.submitting = false;
+        }
+    }
+
+    /// Enforces Layer 2 safety invariants before allowing `migration.apply`.
+    pub fn can_submit_migration_confirmation(
+        &self,
+        active_window: WindowOrigin,
+        dialog_focused: bool,
+        is_repeat: bool,
+        now: Instant,
+    ) -> Result<&ArmedMigrationConfirmation, ConfirmationBlockReason> {
+        let Some(ref arm) = self.armed_migration_confirmation else {
+            return Err(ConfirmationBlockReason::NotArmed);
+        };
+        if !self.is_admin() {
+            return Err(ConfirmationBlockReason::ReadOnlyAccess);
+        }
+        if arm.submitting || self.migration_applying {
+            return Err(ConfirmationBlockReason::AlreadySubmitting);
+        }
+        if arm.daemon_id != self.active_daemon.id {
+            return Err(ConfirmationBlockReason::DaemonSwitched);
+        }
+        if active_window != arm.source_window {
+            return Err(ConfirmationBlockReason::WrongSourceWindow);
+        }
+        if !dialog_focused {
+            return Err(ConfirmationBlockReason::FocusOutsideDialog);
+        }
+        if is_repeat {
+            return Err(ConfirmationBlockReason::KeyRepeatIgnored);
+        }
+        if now.saturating_duration_since(arm.armed_at)
+            < Duration::from_millis(CONFIRMATION_ARM_LOCK_MS)
+        {
+            return Err(ConfirmationBlockReason::ArmLockActive);
+        }
+        Ok(arm)
+    }
+
     /// Advances `review_rev` and immediately dismisses any armed confirmation (called on
     /// note edits, answer edits, decision revisions, or daemon switches).
     pub fn invalidate_review_arm(&mut self) {
@@ -2292,10 +2652,10 @@ impl DesktopStore {
         let Some(ref arm) = self.armed_confirmation else {
             return Err(ConfirmationBlockReason::NotArmed);
         };
-        if matches!(self.operational_state, OperationalState::ReadOnly(_)) {
+        if self.is_read_only() {
             return Err(ConfirmationBlockReason::ReadOnlyAccess);
         }
-        if arm.submitting {
+        if arm.submitting || self.migration_applying {
             return Err(ConfirmationBlockReason::AlreadySubmitting);
         }
         if let Some(dec) = self.loaded_decisions.get(&arm.decision_id) {
@@ -2481,24 +2841,40 @@ impl DesktopStore {
         }
 
         for section in FactorySection::ALL {
-            let shortcut = if section == FactorySection::Settings {
-                format!("{PRIMARY_MOD_LABEL}+,")
-            } else {
-                "View".to_string()
+            let shortcut = match section {
+                FactorySection::Settings => format!("{PRIMARY_MOD_LABEL}+,"),
+                FactorySection::StartRun => format!("{PRIMARY_MOD_LABEL}+N"),
+                FactorySection::Migrations if self.maintenance_reason.is_some() => {
+                    "Maintenance".to_string()
+                }
+                _ => "View".to_string(),
             };
+            let mut preview_lines = vec![section.subtitle().to_string()];
+            if section == FactorySection::Migrations {
+                if let Some(ref reason) = self.maintenance_reason {
+                    preview_lines.push(format!("Maintenance: {reason}"));
+                }
+                if let Some(ref plan) = self.migration_plan {
+                    let count = plan.items.len();
+                    let noun = if count == 1 { "item" } else { "items" };
+                    preview_lines.push(format!("Pending migrations: {count} {noun}"));
+                }
+            } else {
+                preview_lines.push(
+                    "Opens as a native workstation tab (tearable via Cmd/Ctrl+Shift+O)."
+                        .to_string(),
+                );
+            }
+            let slug = section.label().to_ascii_lowercase().replace(' ', "-");
             candidates.push(PaletteItem {
-                id: format!("view:{}", section.label().to_ascii_lowercase()),
+                id: format!("view:{slug}"),
                 group: PaletteGroup::Views,
                 title: section.label().to_string(),
                 subtitle: section.subtitle().to_string(),
                 accessory: shortcut,
                 match_indices: Vec::new(),
                 preview_title: format!("{} View", section.label()),
-                preview_lines: vec![
-                    section.subtitle().to_string(),
-                    "Opens as a native workstation tab (tearable via Cmd/Ctrl+Shift+O)."
-                        .to_string(),
-                ],
+                preview_lines,
                 target: PaletteTarget::OpenFactoryView(section),
             });
         }
@@ -2803,6 +3179,30 @@ fn scan_worktree_files(root: &Path) -> Vec<WorktreeFileEntry> {
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out
+}
+
+/// Formats a protocol [`MigrationDomain`] as a lowercase label for cards and confirmation sheets.
+#[must_use]
+pub fn format_migration_domain(domain: MigrationDomain) -> &'static str {
+    match domain {
+        MigrationDomain::StoreSchema => "store schema",
+        MigrationDomain::StoreProjections => "store projections",
+        MigrationDomain::PolicyState => "policy state",
+        MigrationDomain::ConfigYaml => "config yaml",
+        MigrationDomain::WorkflowYaml => "workflow yaml",
+        MigrationDomain::PacksLock => "packs lock",
+    }
+}
+
+/// Formats a protocol [`MigrationRisk`] as a lowercase label for cards and confirmation sheets.
+#[must_use]
+pub fn format_migration_risk(risk: MigrationRisk) -> &'static str {
+    match risk {
+        MigrationRisk::DerivedRebuild => "derived rebuild",
+        MigrationRisk::SchemaRepair => "schema repair",
+        MigrationRisk::PolicyReset => "policy reset",
+        MigrationRisk::UserFileEdit => "user file edit",
+    }
 }
 
 #[cfg(test)]

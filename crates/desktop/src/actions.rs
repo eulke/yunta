@@ -162,7 +162,7 @@ pub fn build_app_menus() -> Vec<Menu> {
             MenuItem::action("Quit Yunta", QuitApp),
         ]),
         Menu::new("File").items(vec![
-            MenuItem::action("New Session...", NewSession),
+            MenuItem::action("Start Run...", NewSession),
             MenuItem::action("Open in Local Editor", OpenInEditor),
             MenuItem::separator(),
             MenuItem::action("Close Active Tab", CloseTab),

@@ -24,10 +24,10 @@ use yunta_domain::metrics::{
 use yunta_protocol::methods::MergeQueueStatusView;
 use yunta_protocol::views::{
     BaseCriterionView, ConfigSourceView, DecisionMenuEntry, DecisionSummaryView, DecisionView,
-    DocumentDelivererView, FindingView, NodeRouteView, NoteDestination, NoteState, NoteView,
-    PackSummary, PartDiffState, ProviderStatusView, RecommendationView, RoundComparisonView,
-    RouteView, RunView, SessionView, TaskView, TreeView, UsageView, WorkflowPlace,
-    WorkflowSourceView, WorkflowSummaryView,
+    DocumentDelivererView, FindingView, MigrationPlanView, ModelDiscoverySource, NodeRouteView,
+    NoteDestination, NoteState, NoteView, PackSummary, PartDiffState, ProviderModelCatalogView,
+    ProviderStatusView, RecommendationView, RoundComparisonView, RouteView, RunView, SessionView,
+    TaskView, TreeView, UsageView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
 
 use crate::workspace::{
@@ -52,6 +52,8 @@ pub struct PreviewDataset {
     pub initiatives: Vec<InitiativeView>,
     pub packs: Vec<PackSummary>,
     pub providers: Vec<ProviderStatusView>,
+    pub provider_models: Vec<ProviderModelCatalogView>,
+    pub migration_plan: MigrationPlanView,
 }
 
 /// Builds the deterministic offline preview dataset.
@@ -834,6 +836,53 @@ nodes:
         },
     ];
 
+    let provider_models = vec![
+        ProviderModelCatalogView {
+            provider: "claude".to_string(),
+            source: ModelDiscoverySource::RollingAliases,
+            supports_auto: true,
+            default_model: None,
+            models: vec![
+                "sonnet".to_string(),
+                "opus".to_string(),
+                "haiku".to_string(),
+            ],
+            note: Some(
+                "Uses Claude CLI rolling aliases; omit model in config to follow the provider default."
+                    .to_string(),
+            ),
+        },
+        ProviderModelCatalogView {
+            provider: "codex".to_string(),
+            source: ModelDiscoverySource::Live,
+            supports_auto: true,
+            default_model: Some("codex-auto".to_string()),
+            models: vec!["codex-auto".to_string()],
+            note: None,
+        },
+        ProviderModelCatalogView {
+            provider: "acp".to_string(),
+            source: ModelDiscoverySource::Observed,
+            supports_auto: true,
+            default_model: None,
+            models: Vec::new(),
+            note: Some(
+                "Models are recorded passively from confined sessions without spawning extra handshakes."
+                    .to_string(),
+            ),
+        },
+    ];
+
+    let migration_plan = MigrationPlanView {
+        ready: true,
+        maintenance_mode: false,
+        schema_version: 7,
+        supported_schema_version: 7,
+        projection_version: 1,
+        supported_projection_version: 1,
+        items: Vec::new(),
+    };
+
     PreviewDataset {
         projects: vec![
             ProjectEntry {
@@ -876,5 +925,7 @@ nodes:
         initiatives,
         packs,
         providers,
+        provider_models,
+        migration_plan,
     }
 }

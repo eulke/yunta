@@ -190,10 +190,7 @@ impl PlanReviewView {
         cx.observe(&store, |this, store, cx| {
             let (theme, is_readonly) = {
                 let s = store.read(cx);
-                (
-                    s.theme,
-                    matches!(s.operational_state, OperationalState::ReadOnly(_)),
-                )
+                (s.theme, s.is_read_only())
             };
             let dec_closed = this
                 .decision_id
@@ -324,10 +321,7 @@ impl PlanReviewView {
         else {
             return;
         };
-        if matches!(
-            self.store.read(cx).operational_state,
-            OperationalState::ReadOnly(_)
-        ) {
+        if self.store.read(cx).is_read_only() {
             return;
         }
         let text = self.note_composer_text.trim().to_string();
@@ -451,10 +445,7 @@ impl PlanReviewView {
         };
         let (theme, is_readonly) = {
             let s = self.store.read(cx);
-            (
-                s.theme,
-                matches!(s.operational_state, OperationalState::ReadOnly(_)),
-            )
+            (s.theme, s.is_read_only())
         };
         let disabled = is_readonly || !dec.open;
 
@@ -575,6 +566,7 @@ impl Render for PlanReviewView {
             diff_mode,
             show_proof,
             op_state,
+            is_readonly,
             is_remote,
             worktree,
             opened_places,
@@ -595,6 +587,7 @@ impl Render for PlanReviewView {
                 s.plan_review_ui.diff_mode,
                 s.plan_review_ui.show_proof,
                 s.operational_state.clone(),
+                s.is_read_only(),
                 s.active_daemon.is_remote,
                 s.active_local_worktree(),
                 opened,
@@ -857,8 +850,6 @@ impl Render for PlanReviewView {
                     })),
             );
         }
-
-        let is_readonly = matches!(op_state, OperationalState::ReadOnly(_));
 
         let place_body: gpui::AnyElement = match self.active_place {
             PlanPlace::Summary => render_summary_place(&dec, &theme, &op_state),

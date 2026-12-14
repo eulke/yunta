@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use gpui::{App, Context, Entity};
@@ -32,24 +32,30 @@ use yunta_protocol::methods::{
     DecisionResolveParams, InitiativeIdParams, InitiativeListResult, KnowledgeSearchParams,
     KnowledgeSearchResult, KnowledgeSourcesResult, KnowledgeSyncParams, LearningDismissParams,
     LearningProposalsResult, MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams,
-    MergeQueueStatusView, Method, ProjectParams, Role, RunActionParams, RunDeleteParams,
-    RunIdParams, RunListParams, RunRequest, RunResumeParams, SessionMessageParams,
-    WorkflowCheckParams, WorkflowGetParams, WorkflowSaveParams, WorkflowSaveResult,
+    MergeQueueStatusView, Method, PolicyStatusView, ProjectInitParams, ProjectParams, Role,
+    RunActionParams, RunDeleteParams, RunIdParams, RunListParams, RunRequest, RunResumeParams,
+    SessionMessageParams, WorkflowCheckParams, WorkflowGetParams, WorkflowSaveParams,
+    WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
     ConfigGetResult, ConfigSourceView, DaemonStatusView, DecisionView, ExpectedRevision,
-    PackSummary, Page, ProviderStatusView, RunView, RunViewSurface, SubscriptionEvent,
-    WorkflowCheckView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
+    MigrationApplyParams, MigrationApplyResult, MigrationPlanParams, MigrationPlanView,
+    PackSummary, Page, PreflightIssue, PreflightIssueKind, PreflightReport, ProjectInitView,
+    ProviderModelCatalogView, ProviderStatusView, RemediationAction, RunView, RunViewSurface,
+    SubscriptionEvent, WorkflowCheckView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
 
 use crate::workspace::{
-    ConfigScope, ConfigScopeEditorState, ConnectionState, DaemonOption, DesktopStore,
-    FactorySection, OperationalState, StatusNotice, TabKind, WorkflowEditorState,
+    read_only_role_notice, ConfigScope, ConfigScopeEditorState, ConnectionState, DaemonOption,
+    DesktopStore, FactorySection, OperationalState, StatusNotice, TabKind, WorkflowEditorState,
 };
 
 /// Capacity of the epoch-tagged broadcast bus carrying daemon push notifications.
 const DESKTOP_NOTIFICATION_CAPACITY: usize = 256;
+
+/// Balances rapid detection of external migration recovery against low idle daemon traffic (`5s`).
+const MAINTENANCE_POLL_INTERVAL_SECS: u64 = 5;
 
 /// Sentinel generation indicating stale-daemon handoff has not yet completed for the active target.
 #[cfg(unix)]
@@ -206,8 +212,10 @@ type UnixSlot = Option<(u64, PathBuf, yunta_client::socket::UnixSocketClient)>;
 
 type WssSlot = Option<(u64, String, WssClient)>;
 
+type HttpSlot = Option<(u64, String, Arc<tokio::sync::Mutex<HttpClient>>)>;
+
 /// Persistent, epoch-fenced desktop transport supporting local Unix sockets (with
-/// auto-start) and authenticated remote WSS push subscriptions (with HTTP fallback).
+/// auto-start) and authenticated remote WSS push subscriptions (with pooled HTTP fallback).
 pub struct TargetDesktopTransport {
     active: RwLock<(u64, DaemonTarget)>,
     targets: RwLock<Vec<DaemonTarget>>,
@@ -222,6 +230,8 @@ pub struct TargetDesktopTransport {
     #[cfg(unix)]
     upgrade_checked_gen: AtomicU64,
     wss_client: tokio::sync::Mutex<WssSlot>,
+    http_client: tokio::sync::Mutex<HttpSlot>,
+    http_connect_lock: tokio::sync::Mutex<()>,
     subscribed_topics: Mutex<BTreeSet<String>>,
     connected_role: RwLock<Option<Role>>,
     handoff_notice: RwLock<Option<(u64, String)>>,
@@ -262,6 +272,8 @@ impl TargetDesktopTransport {
             #[cfg(unix)]
             upgrade_checked_gen: AtomicU64::new(UNCHECKED_HANDOFF_GEN),
             wss_client: tokio::sync::Mutex::new(None),
+            http_client: tokio::sync::Mutex::new(None),
+            http_connect_lock: tokio::sync::Mutex::new(()),
             subscribed_topics: Mutex::new(BTreeSet::new()),
             connected_role: RwLock::new(None),
             handoff_notice: RwLock::new(None),
@@ -479,7 +491,9 @@ impl TargetDesktopTransport {
             return Err(Box::new(daemon_switched_err("during remote handshake")));
         }
         if let Ok(mut guard) = self.connected_role.write() {
-            *guard = Some(client.server_info().role);
+            if self.generation.load(Ordering::Acquire) == expected_gen {
+                *guard = Some(client.server_info().role);
+            }
         }
 
         self.spawn_notification_forwarder(expected_gen, client.subscribe_notifications());
@@ -500,6 +514,72 @@ impl TargetDesktopTransport {
 
         *slot = Some((expected_gen, endpoint.to_string(), client.clone()));
         Ok(client)
+    }
+
+    async fn http_connection(
+        &self,
+        expected_gen: u64,
+        endpoint: &str,
+        token: &str,
+    ) -> Result<Arc<tokio::sync::Mutex<HttpClient>>, Box<ProtocolError>> {
+        // 1. Fast-path check under short-lived `http_client` lock.
+        {
+            let mut slot = self.http_client.lock().await;
+            if self.generation.load(Ordering::Acquire) != expected_gen {
+                return Err(Box::new(daemon_switched_err("before HTTP fallback")));
+            }
+            if let Some((slot_gen, existing_ep, existing)) = slot.as_ref() {
+                if *slot_gen == expected_gen && existing_ep == endpoint {
+                    return Ok(Arc::clone(existing));
+                }
+                *slot = None;
+            }
+        }
+
+        // 2. Coalesce concurrent HTTP fallback handshakes without blocking `switch_target`.
+        let _connect_guard = self.http_connect_lock.lock().await;
+
+        {
+            let mut slot = self.http_client.lock().await;
+            if self.generation.load(Ordering::Acquire) != expected_gen {
+                return Err(Box::new(daemon_switched_err("before HTTP fallback")));
+            }
+            if let Some((slot_gen, existing_ep, existing)) = slot.as_ref() {
+                if *slot_gen == expected_gen && existing_ep == endpoint {
+                    return Ok(Arc::clone(existing));
+                }
+                *slot = None;
+            }
+        }
+
+        let client = HttpClient::connect(
+            endpoint,
+            token,
+            "yunta-desktop",
+            env!("CARGO_PKG_VERSION"),
+            Surface::Desktop,
+        )
+        .await
+        .map_err(Box::new)?;
+
+        if self.generation.load(Ordering::Acquire) != expected_gen {
+            return Err(Box::new(daemon_switched_err("during HTTP handshake")));
+        }
+        if let Ok(mut guard) = self.connected_role.write() {
+            if self.generation.load(Ordering::Acquire) == expected_gen {
+                *guard = Some(client.server_info().role);
+            }
+        }
+
+        let pooled = Arc::new(tokio::sync::Mutex::new(client));
+        {
+            let mut slot = self.http_client.lock().await;
+            if self.generation.load(Ordering::Acquire) != expected_gen {
+                return Err(Box::new(daemon_switched_err("before HTTP activation")));
+            }
+            *slot = Some((expected_gen, endpoint.to_string(), Arc::clone(&pooled)));
+        }
+        Ok(pooled)
     }
 }
 
@@ -573,18 +653,28 @@ impl DesktopTransport for TargetDesktopTransport {
                     if self.generation.load(Ordering::Acquire) != expected_gen {
                         return Err(daemon_switched_err("before HTTP fallback"));
                     }
-                    let mut client = HttpClient::connect(
-                        &endpoint,
-                        &token,
-                        "yunta-desktop",
-                        env!("CARGO_PKG_VERSION"),
-                        Surface::Desktop,
-                    )
-                    .await?;
-                    if self.generation.load(Ordering::Acquire) != expected_gen {
-                        return Err(daemon_switched_err("during HTTP handshake"));
+                    let http = self
+                        .http_connection(expected_gen, &endpoint, &token)
+                        .await
+                        .map_err(|e| *e)?;
+                    let res = {
+                        let mut guard = http.lock().await;
+                        guard.call_raw(method.name(), params).await
+                    };
+                    if let Err(ref err) = res {
+                        if err.code == ErrorCode::Unavailable
+                            && err.rule.as_deref() != Some("migration_required")
+                            && self.generation.load(Ordering::Acquire) == expected_gen
+                        {
+                            let mut slot = self.http_client.lock().await;
+                            if slot.as_ref().is_some_and(|(g, _, existing)| {
+                                *g == expected_gen && Arc::ptr_eq(existing, &http)
+                            }) {
+                                *slot = None;
+                            }
+                        }
                     }
-                    client.call_raw(method.name(), params).await
+                    res
                 }
             }
         })
@@ -725,6 +815,7 @@ impl DesktopTransport for TargetDesktopTransport {
             if let Some((_, _, old_ws)) = self.wss_client.lock().await.take() {
                 old_ws.close();
             }
+            *self.http_client.lock().await = None;
             Ok((next_gen, opt))
         })
     }
@@ -737,8 +828,13 @@ pub struct DaemonConnection {
     runtime: tokio::runtime::Handle,
     store: Entity<DesktopStore>,
     epoch: Arc<AtomicU64>,
+    refresh_seq: Arc<AtomicU64>,
+    preflight_seq: Arc<AtomicU64>,
+    migration_plan_seq: Arc<AtomicU64>,
+    init_preview_seq: Arc<AtomicU64>,
     watched_run: Arc<Mutex<Option<String>>>,
     loading_decisions: Arc<Mutex<BTreeSet<DecisionId>>>,
+    _maintenance_poll_task: Option<gpui::Task<()>>,
 }
 
 impl DaemonConnection {
@@ -756,8 +852,13 @@ impl DaemonConnection {
             runtime,
             store,
             epoch: Arc::new(AtomicU64::new(initial_gen)),
+            refresh_seq: Arc::new(AtomicU64::new(0)),
+            preflight_seq: Arc::new(AtomicU64::new(0)),
+            migration_plan_seq: Arc::new(AtomicU64::new(0)),
+            init_preview_seq: Arc::new(AtomicU64::new(0)),
             watched_run: Arc::new(Mutex::new(None)),
             loading_decisions: Arc::new(Mutex::new(BTreeSet::new())),
+            _maintenance_poll_task: None,
         };
         conn.start_subscription_pump(cx);
         if !conn.store.read(cx).active_daemon.is_preview {
@@ -905,9 +1006,9 @@ impl DaemonConnection {
                         cx.notify();
                     });
                     if applied {
-                        // best-effort: auto-load newly active waiting decision or voice stream.
+                        // best-effort: sync active run watches and review docs without clobbering open control-plane tabs.
                         let _ = entity.update(cx, |conn, cx| {
-                            conn.sync_active_session_data(cx);
+                            conn.sync_active_session_for_push(cx);
                             if refresh_mq {
                                 conn.load_merge_queue(cx);
                             }
@@ -922,8 +1023,17 @@ impl DaemonConnection {
         .detach();
     }
 
-    /// Refreshes projects, runs, workflows, daemon status, and attaches global push topics.
+    /// Refreshes daemon status first, handling Maintenance Mode cleanly without dropping to
+    /// `Disconnected`, and otherwise hydrates runs, workflows, projects, migrations, and push topics.
     pub fn refresh_all(&self, cx: &mut Context<Self>) {
+        self.refresh_all_with_notice(None, cx);
+    }
+
+    fn refresh_all_with_notice(
+        &self,
+        preserved_notice: Option<StatusNotice>,
+        cx: &mut Context<Self>,
+    ) {
         if self.store.read(cx).active_daemon.is_preview {
             return;
         }
@@ -931,99 +1041,246 @@ impl DaemonConnection {
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let refresh_seq_ref = Arc::clone(&self.refresh_seq);
+        let req_refresh_seq = refresh_seq_ref.fetch_add(1, Ordering::AcqRel) + 1;
+        let plan_seq_ref = Arc::clone(&self.migration_plan_seq);
+        let req_plan_seq = plan_seq_ref.fetch_add(1, Ordering::AcqRel) + 1;
         let store = self.store.clone();
 
         cx.spawn(async move |entity, cx| {
             let started = Instant::now();
             let result = runtime
                 .spawn(async move {
-                    let runs_val = transport
-                        .invoke(
-                            Method::RunList,
-                            json!(RunListParams {
-                                cursor: None,
-                                limit: None,
-                                all: true,
-                            }),
-                        )
-                        .await?;
-                    let runs: Page<RunView> = serde_json::from_value(runs_val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })?;
-
-                    let workflows = transport
-                        .invoke(Method::WorkflowList, json!({}))
-                        .await
-                        .ok()
-                        .and_then(|v| serde_json::from_value::<Page<WorkflowSummaryView>>(v).ok())
-                        .map(|p| p.items)
-                        .unwrap_or_default();
-
-                    let projects = transport
-                        .invoke(Method::ProjectList, json!({}))
-                        .await
-                        .ok()
-                        .and_then(|v| serde_json::from_value::<Page<String>>(v).ok())
-                        .map(|p| p.items)
-                        .unwrap_or_default();
-
-                    let daemon_status = transport
-                        .invoke(Method::DaemonStatus, json!({}))
-                        .await
-                        .ok()
-                        .and_then(|v| serde_json::from_value::<DaemonStatusView>(v).ok());
-
-                    // best-effort: attach global push streams once connected.
-                    let _ = transport.subscribe("runs", None).await;
-                    // best-effort: attach global decision push stream.
-                    let _ = transport.subscribe("decisions", None).await;
-                    // best-effort: attach merge queue push stream.
-                    let _ = transport.subscribe("merge_queue", None).await;
-                    // best-effort: attach initiatives push stream.
-                    let _ = transport.subscribe("initiatives", None).await;
+                    // 1. Check `daemon.status` BEFORE `run.list` so Maintenance Mode stays
+                    //    `Connected` and skips run/workflow queries until `maintenance_cleared`.
+                    let status_val = transport.invoke(Method::DaemonStatus, json!({})).await?;
+                    let daemon_status = serde_json::from_value::<DaemonStatusView>(status_val).ok();
                     let role = transport.connected_role();
                     let handoff_notice = transport.handoff_notice();
 
-                    Ok::<_, ProtocolError>((
-                        runs.items,
+                    if let Some(reason) = daemon_status
+                        .as_ref()
+                        .and_then(|st| st.maintenance_reason.clone())
+                    {
+                        let migration_plan =
+                            fetch_migration_plan_for_role(transport.as_ref(), role).await;
+                        return Ok::<_, ProtocolError>(RefreshOutcome::Maintenance {
+                            daemon_status,
+                            reason,
+                            migration_plan,
+                            role,
+                            handoff_notice,
+                        });
+                    }
+
+                    let runs_items = if role.is_none_or(|r| r.can_invoke(Method::RunList)) {
+                        match transport
+                            .invoke(
+                                Method::RunList,
+                                json!(RunListParams {
+                                    cursor: None,
+                                    limit: None,
+                                    all: true,
+                                }),
+                            )
+                            .await
+                        {
+                            Ok(val) => {
+                                let page: Page<RunView> =
+                                    serde_json::from_value(val).map_err(|e| {
+                                        ProtocolError::new(
+                                            ErrorCode::Internal,
+                                            Some("decode"),
+                                            e.to_string(),
+                                        )
+                                    })?;
+                                page.items
+                            }
+                            Err(err) if err.rule.as_deref() == Some("migration_required") => {
+                                let fresh_status = transport
+                                    .invoke(Method::DaemonStatus, json!({}))
+                                    .await
+                                    .ok()
+                                    .and_then(|v| {
+                                        serde_json::from_value::<DaemonStatusView>(v).ok()
+                                    })
+                                    .or(daemon_status);
+                                let reason = fresh_status
+                                    .as_ref()
+                                    .and_then(|st| st.maintenance_reason.clone())
+                                    .unwrap_or_else(|| err.to_string());
+                                let eff_role = transport.connected_role().or(role);
+                                let migration_plan =
+                                    fetch_migration_plan_for_role(transport.as_ref(), eff_role)
+                                        .await;
+                                return Ok(RefreshOutcome::Maintenance {
+                                    daemon_status: fresh_status,
+                                    reason,
+                                    migration_plan,
+                                    role: eff_role,
+                                    handoff_notice: transport.handoff_notice().or(handoff_notice),
+                                });
+                            }
+                            Err(err)
+                                if err.code == ErrorCode::Forbidden
+                                    && crate::workspace::is_read_only_role(
+                                        transport.connected_role().or(role),
+                                    ) =>
+                            {
+                                Vec::new()
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    } else {
+                        Vec::new()
+                    };
+
+                    let eff_role = transport.connected_role().or(role);
+                    let workflows = if eff_role.is_none_or(|r| r.can_invoke(Method::WorkflowList)) {
+                        transport
+                            .invoke(Method::WorkflowList, json!({}))
+                            .await
+                            .ok()
+                            .and_then(|v| {
+                                serde_json::from_value::<Page<WorkflowSummaryView>>(v).ok()
+                            })
+                            .map(|p| p.items)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+
+                    let projects = if eff_role.is_none_or(|r| r.can_invoke(Method::ProjectList)) {
+                        transport
+                            .invoke(Method::ProjectList, json!({}))
+                            .await
+                            .ok()
+                            .and_then(|v| serde_json::from_value::<Page<String>>(v).ok())
+                            .map(|p| p.items)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+
+                    let migration_plan =
+                        fetch_migration_plan_for_role(transport.as_ref(), eff_role).await;
+
+                    // Attach each global push stream only when the connected role can invoke its
+                    // server-authorized topic method (`runs`->RunGet, `decisions`->DecisionList,
+                    // `merge_queue`->MergeQueueStatus, `initiatives`->InitiativeList).
+                    if eff_role.is_none_or(|r| r.can_invoke(Method::RunGet)) {
+                        // best-effort: attach global run push stream once connected in Ready mode.
+                        let _ = transport.subscribe("runs", None).await;
+                    }
+                    if eff_role.is_none_or(|r| r.can_invoke(Method::DecisionList)) {
+                        // best-effort: attach global decision push stream.
+                        let _ = transport.subscribe("decisions", None).await;
+                    }
+                    if eff_role.is_none_or(|r| r.can_invoke(Method::MergeQueueStatus)) {
+                        // best-effort: attach merge queue push stream.
+                        let _ = transport.subscribe("merge_queue", None).await;
+                    }
+                    if eff_role.is_none_or(|r| r.can_invoke(Method::InitiativeList)) {
+                        // best-effort: attach initiatives push stream.
+                        let _ = transport.subscribe("initiatives", None).await;
+                    }
+                    let final_role = transport.connected_role().or(eff_role);
+                    let final_handoff = transport.handoff_notice().or(handoff_notice);
+
+                    Ok::<_, ProtocolError>(RefreshOutcome::Ready {
+                        runs: runs_items,
                         workflows,
                         projects,
                         daemon_status,
-                        role,
-                        handoff_notice,
-                    ))
+                        migration_plan,
+                        role: final_role,
+                        handoff_notice: final_handoff,
+                    })
                 })
                 .await;
 
             let latency = started.elapsed().as_millis() as u64;
-            if epoch_ref.load(Ordering::Acquire) != req_epoch {
+            if epoch_ref.load(Ordering::Acquire) != req_epoch
+                || refresh_seq_ref.load(Ordering::Acquire) != req_refresh_seq
+            {
                 return;
             }
             cx.update(|cx: &mut App| {
-                let mut synced = false;
+                let mut synced_ready = false;
+                let mut in_maintenance = false;
+                let plan_is_latest = plan_seq_ref.load(Ordering::Acquire) == req_plan_seq;
                 store.update(cx, |s, cx| match result {
-                    Ok(Ok((runs, workflows, projects, status, role, handoff_notice))) => {
+                    Ok(Ok(RefreshOutcome::Maintenance {
+                        daemon_status,
+                        reason,
+                        migration_plan,
+                        role,
+                        handoff_notice,
+                    })) => {
                         s.connection_state = ConnectionState::Connected;
                         s.latency_ms = Some(latency);
-                        s.daemon_status = status;
-                        s.workflows = workflows;
-                        s.apply_projects_list(projects);
-                        if matches!(role, Some(Role::Viewer)) {
-                            s.operational_state = OperationalState::ReadOnly(
-                                "Read-only role (viewer): mutations are disabled.".to_string(),
-                            );
-                        } else if matches!(s.operational_state, OperationalState::Error(_)) {
-                            s.operational_state = OperationalState::Normal;
+                        s.daemon_status = daemon_status;
+                        s.connected_role = role;
+                        s.maintenance_reason = Some(reason);
+                        if plan_is_latest {
+                            apply_migration_plan_fetch(s, migration_plan);
                         }
+                        apply_role_operational_state(s, role);
+                        if s.active_session()
+                            .and_then(crate::workspace::SessionContinuity::active_tab)
+                            .is_none()
+                        {
+                            s.open_factory_tab(FactorySection::Migrations);
+                        }
+                        s.status_notice = handoff_notice
+                            .filter(|(g, _)| *g == req_epoch)
+                            .map(|(_, message)| StatusNotice {
+                                message,
+                                is_error: false,
+                            })
+                            .or_else(|| preserved_notice.clone());
+                        in_maintenance = true;
+                        cx.notify();
+                    }
+                    Ok(Ok(RefreshOutcome::Ready {
+                        runs,
+                        workflows,
+                        projects,
+                        daemon_status,
+                        migration_plan,
+                        role,
+                        handoff_notice,
+                    })) => {
+                        let was_in_maintenance = s.maintenance_reason.is_some();
+                        s.connection_state = ConnectionState::Connected;
+                        s.latency_ms = Some(latency);
+                        s.daemon_status = daemon_status;
+                        s.connected_role = role;
+                        s.maintenance_reason = None;
+                        if was_in_maintenance {
+                            s.disarm_migration_confirmation();
+                        }
+                        s.clear_stale_maintenance_start_state();
+                        if plan_is_latest {
+                            apply_migration_plan_fetch(s, migration_plan);
+                        }
+                        s.workflows = workflows;
+                        if s.start_run_workflow.trim().is_empty() {
+                            if let Some(first) = s.workflows.first() {
+                                s.start_run_workflow = first.name.clone();
+                            }
+                        }
+                        s.apply_projects_list(projects);
+                        apply_role_operational_state(s, role);
                         s.apply_runs_snapshot(runs);
-                        s.status_notice =
-                            handoff_notice
-                                .filter(|(g, _)| *g == req_epoch)
-                                .map(|(_, message)| StatusNotice {
-                                    message,
-                                    is_error: false,
-                                });
-                        synced = true;
+                        s.status_notice = handoff_notice
+                            .filter(|(g, _)| *g == req_epoch)
+                            .map(|(_, message)| StatusNotice {
+                                message,
+                                is_error: false,
+                            })
+                            .or_else(|| preserved_notice.clone());
+                        synced_ready = true;
                         cx.notify();
                     }
                     Ok(Err(err)) => {
@@ -1047,19 +1304,226 @@ impl DaemonConnection {
                         cx.notify();
                     }
                 });
-                if synced {
-                    // best-effort: hydrate active session voice stream and plan decision.
-                    let _ = entity.update(cx, |conn, cx| conn.sync_active_session_data(cx));
+                if in_maintenance {
+                    // best-effort: poll daemon status periodically so external recovery auto-clears.
+                    let _ = entity.update(cx, |conn, cx| {
+                        conn.schedule_maintenance_poll(req_epoch, cx);
+                    });
+                } else if synced_ready {
+                    // best-effort: stop maintenance poll and hydrate active session data.
+                    let _ = entity.update(cx, |conn, cx| {
+                        conn._maintenance_poll_task = None;
+                        conn.sync_active_session_data(cx);
+                    });
+                } else {
+                    // best-effort: cancel maintenance polling when daemon refresh fails.
+                    let _ = entity.update(cx, |conn, _| {
+                        conn._maintenance_poll_task = None;
+                    });
                 }
             });
         })
         .detach();
     }
 
+    fn schedule_maintenance_poll(&mut self, expected_epoch: u64, cx: &mut Context<Self>) {
+        if self.store.read(cx).active_daemon.is_preview
+            || self.store.read(cx).maintenance_reason.is_none()
+        {
+            self._maintenance_poll_task = None;
+            return;
+        }
+        let transport = Arc::clone(&self.transport);
+        let runtime = self.runtime.clone();
+        let epoch_ref = Arc::clone(&self.epoch);
+        let plan_seq_ref = Arc::clone(&self.migration_plan_seq);
+        let store = self.store.clone();
+        self._maintenance_poll_task = Some(cx.spawn(async move |entity, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(MAINTENANCE_POLL_INTERVAL_SECS))
+                .await;
+            if epoch_ref.load(Ordering::Acquire) != expected_epoch {
+                return;
+            }
+            let req_plan_seq = plan_seq_ref.fetch_add(1, Ordering::AcqRel) + 1;
+            let status_res = runtime
+                .spawn(async move {
+                    let val = transport.invoke(Method::DaemonStatus, json!({})).await?;
+                    let status = serde_json::from_value::<DaemonStatusView>(val).map_err(|e| {
+                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
+                    })?;
+                    let plan_fetch = if status.maintenance_reason.is_some() {
+                        Some(
+                            fetch_migration_plan_for_role(
+                                transport.as_ref(),
+                                transport.connected_role(),
+                            )
+                            .await,
+                        )
+                    } else {
+                        None
+                    };
+                    Ok::<_, ProtocolError>((status, plan_fetch))
+                })
+                .await;
+            if epoch_ref.load(Ordering::Acquire) != expected_epoch {
+                return;
+            }
+            cx.update(|cx: &mut App| {
+                match status_res {
+                    Ok(Ok((status, _))) if status.maintenance_reason.is_none() => {
+                        store.update(cx, |s, cx| {
+                            s.daemon_status = Some(status);
+                            s.maintenance_reason = None;
+                            s.disarm_migration_confirmation();
+                            s.clear_stale_maintenance_start_state();
+                            cx.notify();
+                        });
+                        // best-effort: reload full workspace after maintenance clears externally.
+                        let _ = entity.update(cx, |conn, cx| {
+                            conn._maintenance_poll_task = None;
+                            conn.refresh_all(cx);
+                        });
+                    }
+                    Ok(Ok((status, plan_fetch))) => {
+                        let plan_is_latest = plan_seq_ref.load(Ordering::Acquire) == req_plan_seq;
+                        store.update(cx, |s, cx| {
+                            s.maintenance_reason = status.maintenance_reason.clone();
+                            s.daemon_status = Some(status);
+                            if plan_is_latest {
+                                if let Some(fetch) = plan_fetch {
+                                    apply_migration_plan_fetch(s, fetch);
+                                }
+                            }
+                            cx.notify();
+                        });
+                        // best-effort: continue polling while maintenance remains active.
+                        let _ = entity.update(cx, |conn, cx| {
+                            conn.schedule_maintenance_poll(expected_epoch, cx);
+                        });
+                    }
+                    Ok(Err(err))
+                        if matches!(err.code, ErrorCode::Unauthenticated | ErrorCode::Forbidden) =>
+                    {
+                        let msg = err.to_string();
+                        store.update(cx, |s, cx| {
+                            s.connection_state = ConnectionState::Disconnected(msg.clone());
+                            s.operational_state = OperationalState::Error(msg.clone());
+                            s.status_notice = Some(StatusNotice {
+                                message: msg,
+                                is_error: true,
+                            });
+                            cx.notify();
+                        });
+                        // best-effort: stop polling on terminal authentication or role rejection.
+                        let _ = entity.update(cx, |conn, _| {
+                            conn._maintenance_poll_task = None;
+                        });
+                    }
+                    _ => {
+                        // best-effort: keep polling if transient status check failed.
+                        let _ = entity.update(cx, |conn, cx| {
+                            conn.schedule_maintenance_poll(expected_epoch, cx);
+                        });
+                    }
+                }
+            });
+        }));
+    }
+
     /// Synchronizes live subscriptions and on-demand documents (Plan Review decisions,
     /// workflow YAML sources, and factory views) for the active session and tab.
     pub fn sync_active_session_data(&self, cx: &mut Context<Self>) {
+        self.sync_active_session_inner(true, cx);
+    }
+
+    /// Synchronizes live run watches and missing/stale review documents after a push event
+    /// without re-hydrating open control-plane tabs (so dirty Settings drafts and in-progress
+    /// Start Run edits are never overwritten or spammed).
+    fn sync_active_session_for_push(&self, cx: &mut Context<Self>) {
+        self.sync_active_session_inner(false, cx);
+    }
+
+    /// Hydrates the newly revealed active center tab only when its backing data is absent
+    /// (for example after closing or switching away from `Migrations` once Maintenance Mode clears).
+    pub fn hydrate_active_tab_if_missing(&self, cx: &mut Context<Self>) {
         if self.store.read(cx).active_daemon.is_preview {
+            return;
+        }
+        self.sync_active_session_inner(false, cx);
+        let section_to_hydrate = {
+            let s = self.store.read(cx);
+            match s
+                .active_session()
+                .and_then(crate::workspace::SessionContinuity::active_tab)
+                .map(|t| &t.kind)
+            {
+                Some(TabKind::FactoryView { section }) => {
+                    let missing = match section {
+                        FactorySection::StartRun => {
+                            s.start_preflight.is_none()
+                                && !s.start_run_preflight_loading
+                                && s.start_run_error.is_none()
+                        }
+                        FactorySection::Settings => {
+                            s.maintenance_reason.is_none()
+                                && !s.config_editors.contains_key(&s.active_settings_scope)
+                        }
+                        FactorySection::Migrations => {
+                            s.migration_plan.is_none() && s.migration_plan_error.is_none()
+                        }
+                        FactorySection::Work => {
+                            s.maintenance_reason.is_none() && s.merge_queue.is_none()
+                        }
+                        FactorySection::Health => {
+                            s.maintenance_reason.is_none() && s.metrics_summary.is_none()
+                        }
+                        FactorySection::Knowledge => {
+                            s.maintenance_reason.is_none() && s.knowledge_sources.is_empty()
+                        }
+                        FactorySection::Packs => {
+                            s.maintenance_reason.is_none() && s.packs.is_empty()
+                        }
+                        FactorySection::Providers => {
+                            s.maintenance_reason.is_none()
+                                && s.providers.is_empty()
+                                && s.provider_models.is_empty()
+                        }
+                    };
+                    missing.then_some(*section)
+                }
+                _ => None,
+            }
+        };
+        if let Some(section) = section_to_hydrate {
+            self.hydrate_factory_section(section, cx);
+        }
+    }
+
+    fn sync_active_session_inner(&self, hydrate_factory: bool, cx: &mut Context<Self>) {
+        if self.store.read(cx).active_daemon.is_preview {
+            return;
+        }
+        let in_maintenance = self.store.read(cx).maintenance_reason.is_some();
+        if in_maintenance {
+            if hydrate_factory {
+                let is_migrations = self
+                    .store
+                    .read(cx)
+                    .active_session()
+                    .and_then(crate::workspace::SessionContinuity::active_tab)
+                    .is_some_and(|t| {
+                        matches!(
+                            t.kind,
+                            TabKind::FactoryView {
+                                section: FactorySection::Migrations
+                            }
+                        )
+                    });
+                if is_migrations {
+                    self.load_migration_plan(cx);
+                }
+            }
             return;
         }
         let (active_run_id, decisions_to_load, missing_workflow, factory_section) = {
@@ -1101,9 +1565,13 @@ impl DaemonConnection {
                 }
                 _ => None,
             };
-            let factory = match tab_kind {
-                Some(TabKind::FactoryView { section }) => Some(*section),
-                _ => None,
+            let factory = if hydrate_factory {
+                match tab_kind {
+                    Some(TabKind::FactoryView { section }) => Some(*section),
+                    _ => None,
+                }
+            } else {
+                None
             };
             (run_id, decs, missing_wf, factory)
         };
@@ -1223,10 +1691,7 @@ impl DaemonConnection {
     }
 
     fn reject_if_read_only(&self, action: &str, cx: &mut Context<Self>) -> bool {
-        if matches!(
-            self.store.read(cx).operational_state,
-            OperationalState::ReadOnly(_)
-        ) {
+        if self.store.read(cx).is_read_only() {
             self.store.update(cx, |s, cx| {
                 s.status_notice = Some(StatusNotice {
                     message: format!("Read-only role: `{action}` is disabled."),
@@ -1236,6 +1701,20 @@ impl DaemonConnection {
             });
             return true;
         }
+        false
+    }
+
+    fn require_admin(&self, action: &str, cx: &mut Context<Self>) -> bool {
+        if self.store.read(cx).is_admin() {
+            return true;
+        }
+        self.store.update(cx, |s, cx| {
+            s.status_notice = Some(StatusNotice {
+                message: format!("Administrator role is required for `{action}`."),
+                is_error: true,
+            });
+            cx.notify();
+        });
         false
     }
 
@@ -1702,9 +2181,757 @@ impl DaemonConnection {
         .detach();
     }
 
-    /// Starts a new run via `run.start`.
+    /// Updates the Start Run workflow text and invalidates any stale or in-flight preflight
+    /// check so an unvalidated workflow can never be launched.
+    pub fn invalidate_preflight_for_workflow_edit(&self, workflow: String, cx: &mut Context<Self>) {
+        self.preflight_seq.fetch_add(1, Ordering::AcqRel);
+        self.store.update(cx, |s, cx| {
+            s.start_run_workflow = workflow;
+            s.start_run_preflight_loading = false;
+            s.start_preflight = None;
+            s.start_run_error = None;
+            cx.notify();
+        });
+    }
+
+    /// Runs generation-fenced `run.preflight` for `workflow` and triggers an inline
+    /// `project.init` dry-run preview automatically for administrators when uninitialized.
+    pub fn run_preflight(&self, workflow: String, cx: &mut Context<Self>) {
+        let trimmed = workflow.trim();
+        let target_workflow = if trimmed.is_empty() {
+            self.store.read(cx).effective_start_workflow()
+        } else {
+            trimmed.to_string()
+        };
+        if self.store.read(cx).active_daemon.is_preview {
+            self.preflight_seq.fetch_add(1, Ordering::AcqRel);
+            self.store.update(cx, |s, cx| {
+                s.start_run_workflow = target_workflow.clone();
+                s.start_run_preflight_loading = false;
+                s.start_run_error = None;
+                s.start_preflight = Some(PreflightReport {
+                    ok: true,
+                    workflow: target_workflow,
+                    base_sha: "4a91c8e".to_string(),
+                    errors: Vec::new(),
+                    warnings: Vec::new(),
+                    issues: Vec::new(),
+                    project_initialized: true,
+                });
+                cx.notify();
+            });
+            return;
+        }
+        if let Some(reason) = self.store.read(cx).maintenance_reason.clone() {
+            self.preflight_seq.fetch_add(1, Ordering::AcqRel);
+            self.store.update(cx, |s, cx| {
+                s.start_run_workflow = target_workflow.clone();
+                s.start_run_preflight_loading = false;
+                s.start_run_error = None;
+                s.start_preflight = Some(PreflightReport {
+                    ok: false,
+                    workflow: target_workflow,
+                    base_sha: String::new(),
+                    errors: vec![reason.clone()],
+                    warnings: Vec::new(),
+                    issues: vec![PreflightIssue {
+                        kind: PreflightIssueKind::MaintenanceRequired,
+                        message: reason,
+                        fix: "Open Migrations and apply blocking migrations before starting runs."
+                            .to_string(),
+                        remediation: Some(RemediationAction::RunMigrate),
+                    }],
+                    project_initialized: false,
+                });
+                cx.notify();
+            });
+            return;
+        }
+        if self
+            .store
+            .read(cx)
+            .connected_role
+            .is_none_or(|r| !r.can_invoke(Method::RunPreflight))
+            || self.store.read(cx).is_read_only()
+        {
+            self.preflight_seq.fetch_add(1, Ordering::AcqRel);
+            self.store.update(cx, |s, cx| {
+                s.start_run_workflow = target_workflow;
+                s.start_run_preflight_loading = false;
+                s.start_preflight = None;
+                s.start_run_error = None;
+                cx.notify();
+            });
+            return;
+        }
+
+        let seq = self.preflight_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let seq_ref = Arc::clone(&self.preflight_seq);
+        self.store.update(cx, |s, cx| {
+            s.start_run_workflow = target_workflow.clone();
+            s.start_run_preflight_loading = true;
+            cx.notify();
+        });
+
+        let transport = Arc::clone(&self.transport);
+        let runtime = self.runtime.clone();
+        let epoch_ref = Arc::clone(&self.epoch);
+        let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let store = self.store.clone();
+        cx.spawn(async move |entity, cx| {
+            let res = runtime
+                .spawn(async move {
+                    let val = transport
+                        .invoke(
+                            Method::RunPreflight,
+                            json!(RunRequest {
+                                workflow: target_workflow,
+                                ..RunRequest::default()
+                            }),
+                        )
+                        .await?;
+                    serde_json::from_value::<PreflightReport>(val).map_err(|e| {
+                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
+                    })
+                })
+                .await;
+            if epoch_ref.load(Ordering::Acquire) != req_epoch
+                || seq_ref.load(Ordering::Acquire) != seq
+            {
+                return;
+            }
+            cx.update(|cx: &mut App| {
+                let mut should_preview_init = false;
+                let mut should_refresh_maintenance = false;
+                store.update(cx, |s, cx| {
+                    s.start_run_preflight_loading = false;
+                    match res {
+                        Ok(Ok(report)) => {
+                            let needs_init = report.issues.iter().any(|issue| {
+                                matches!(issue.kind, PreflightIssueKind::ProjectNotInitialized)
+                                    || matches!(
+                                        issue.remediation,
+                                        Some(RemediationAction::InitProject)
+                                    )
+                            });
+                            if needs_init && s.is_admin() && s.init_preview.is_none() {
+                                should_preview_init = true;
+                            }
+                            if report.ok {
+                                s.start_run_error = None;
+                            }
+                            s.start_preflight = Some(report);
+                        }
+                        Ok(Err(err)) => {
+                            if err.rule.as_deref() == Some("migration_required") {
+                                should_refresh_maintenance = true;
+                            }
+                            s.start_preflight = None;
+                            s.start_run_error = Some(err.clone());
+                            s.status_notice = Some(StatusNotice {
+                                message: err.to_string(),
+                                is_error: true,
+                            });
+                        }
+                        Err(_) => {}
+                    }
+                    cx.notify();
+                });
+                if should_refresh_maintenance {
+                    // best-effort: synchronize maintenance status and migration plan.
+                    let _ = entity.update(cx, |conn, cx| conn.refresh_all(cx));
+                } else if should_preview_init {
+                    // best-effort: load inline dry-run init preview for administrators.
+                    let _ = entity.update(cx, |conn, cx| conn.preview_project_init(cx));
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Runs generation-fenced `project.init { dry_run: true }` for administrators to preview
+    /// detected providers, test command, and starter `.yunta/config.yaml`.
+    pub fn preview_project_init(&self, cx: &mut Context<Self>) {
+        if !self.store.read(cx).is_admin() || self.store.read(cx).maintenance_reason.is_some() {
+            return;
+        }
+        if self.store.read(cx).active_daemon.is_preview {
+            self.store.update(cx, |s, cx| {
+                s.init_preview_loading = false;
+                s.init_preview = Some(ProjectInitView {
+                    ok: true,
+                    dry_run: true,
+                    wrote_config: false,
+                    project_root: "/tmp/yunta-preview/payments-api".to_string(),
+                    primary_provider: "claude".to_string(),
+                    secondary_provider: Some("codex".to_string()),
+                    detected_providers: vec!["claude".to_string(), "codex".to_string()],
+                    test_command: "cargo test".to_string(),
+                    read_allow: vec![".".to_string()],
+                    config_yaml: "runners:\n  builder:\n    provider: claude\n    effort: medium\n"
+                        .to_string(),
+                    starter_pack: Some("fragua".to_string()),
+                    detail: Some("Preview starter configuration ready.".to_string()),
+                });
+                cx.notify();
+            });
+            return;
+        }
+        let preview_seq_ref = Arc::clone(&self.init_preview_seq);
+        let req_preview_seq = preview_seq_ref.fetch_add(1, Ordering::AcqRel) + 1;
+        self.store.update(cx, |s, cx| {
+            s.init_preview_loading = true;
+            cx.notify();
+        });
+        let transport = Arc::clone(&self.transport);
+        let runtime = self.runtime.clone();
+        let epoch_ref = Arc::clone(&self.epoch);
+        let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let store = self.store.clone();
+        cx.spawn(async move |_entity, cx| {
+            let res = runtime
+                .spawn(async move {
+                    let val = transport
+                        .invoke(
+                            Method::ProjectInit,
+                            json!(ProjectInitParams {
+                                force: false,
+                                dry_run: true,
+                            }),
+                        )
+                        .await?;
+                    serde_json::from_value::<ProjectInitView>(val).map_err(|e| {
+                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
+                    })
+                })
+                .await;
+            if epoch_ref.load(Ordering::Acquire) != req_epoch
+                || preview_seq_ref.load(Ordering::Acquire) != req_preview_seq
+            {
+                return;
+            }
+            cx.update(|cx: &mut App| {
+                store.update(cx, |s, cx| {
+                    s.init_preview_loading = false;
+                    match res {
+                        Ok(Ok(view)) => {
+                            s.init_preview = Some(view);
+                        }
+                        Ok(Err(err)) => {
+                            s.status_notice = Some(StatusNotice {
+                                message: err.to_string(),
+                                is_error: true,
+                            });
+                        }
+                        Err(_) => {}
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Runs generation-fenced `project.init { dry_run: false }` (Admin-only) and immediately
+    /// reloads workflows, project config, migration plan, and `run.preflight` in place.
+    pub fn init_project(&self, force: bool, cx: &mut Context<Self>) {
+        if !self.require_admin("project.init", cx) {
+            return;
+        }
+        if self.store.read(cx).maintenance_reason.is_some() {
+            self.store.update(cx, |s, cx| {
+                s.status_notice = Some(StatusNotice {
+                    message:
+                        "Daemon is in maintenance mode; apply blocking migrations before initializing project configuration."
+                            .to_string(),
+                    is_error: true,
+                });
+                cx.notify();
+            });
+            return;
+        }
+        if self.store.read(cx).init_submitting {
+            return;
+        }
+        self.init_preview_seq.fetch_add(1, Ordering::AcqRel);
+        if self.store.read(cx).active_daemon.is_preview {
+            let wf = self.store.read(cx).effective_start_workflow();
+            self.store.update(cx, |s, cx| {
+                s.init_submitting = false;
+                s.start_run_error = None;
+                let yaml = s
+                    .init_preview
+                    .as_ref()
+                    .map(|p| p.config_yaml.clone())
+                    .unwrap_or_else(|| {
+                        "runners:\n  builder:\n    provider: claude\n    effort: medium\n"
+                            .to_string()
+                    });
+                s.config_editors.insert(
+                    ConfigScope::Project,
+                    ConfigScopeEditorState::from_source_view(
+                        ConfigScope::Project,
+                        ConfigSourceView {
+                            scope: "project".to_string(),
+                            source: yaml,
+                            revision: Some("rev-project-init-preview".to_string()),
+                        },
+                    ),
+                );
+                s.start_preflight = Some(PreflightReport {
+                    ok: true,
+                    workflow: wf,
+                    base_sha: "4a91c8e".to_string(),
+                    errors: Vec::new(),
+                    warnings: Vec::new(),
+                    issues: Vec::new(),
+                    project_initialized: true,
+                });
+                s.status_notice = Some(StatusNotice {
+                    message: "Initialized preview .yunta/config.yaml".to_string(),
+                    is_error: false,
+                });
+                cx.notify();
+            });
+            return;
+        }
+
+        let initial_workflow = self.store.read(cx).effective_start_workflow();
+        self.store.update(cx, |s, cx| {
+            s.init_submitting = true;
+            s.start_run_error = None;
+            cx.notify();
+        });
+        let transport = Arc::clone(&self.transport);
+        let runtime = self.runtime.clone();
+        let epoch_ref = Arc::clone(&self.epoch);
+        let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let store = self.store.clone();
+        cx.spawn(async move |entity, cx| {
+            let res = runtime
+                .spawn(async move {
+                    let val = transport
+                        .invoke(
+                            Method::ProjectInit,
+                            json!(ProjectInitParams {
+                                force,
+                                dry_run: false,
+                            }),
+                        )
+                        .await?;
+                    let init_view = serde_json::from_value::<ProjectInitView>(val).map_err(|e| {
+                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
+                    })?;
+
+                    let workflows = transport
+                        .invoke(Method::WorkflowList, json!({}))
+                        .await
+                        .ok()
+                        .and_then(|v| serde_json::from_value::<Page<WorkflowSummaryView>>(v).ok())
+                        .map(|p| p.items);
+                    let projects = transport
+                        .invoke(Method::ProjectList, json!({}))
+                        .await
+                        .ok()
+                        .and_then(|v| serde_json::from_value::<Page<String>>(v).ok())
+                        .map(|p| p.items);
+                    let project_config = transport
+                        .invoke(
+                            Method::ConfigGet,
+                            json!(ConfigGetParams {
+                                scope: Some("project".to_string()),
+                            }),
+                        )
+                        .await
+                        .ok()
+                        .and_then(|v| serde_json::from_value::<ConfigGetResult>(v).ok())
+                        .and_then(|r| match r {
+                            ConfigGetResult::Source(src) => Some(src),
+                            ConfigGetResult::Resolved(_) => None,
+                        });
+                    let migration_plan = transport
+                        .invoke(Method::MigrationPlan, json!(MigrationPlanParams::default()))
+                        .await
+                        .ok()
+                        .and_then(|v| serde_json::from_value::<MigrationPlanView>(v).ok());
+
+                    Ok::<_, ProtocolError>((
+                        init_view,
+                        workflows,
+                        projects,
+                        project_config,
+                        migration_plan,
+                    ))
+                })
+                .await;
+            if epoch_ref.load(Ordering::Acquire) != req_epoch {
+                return;
+            }
+            cx.update(|cx: &mut App| {
+                let mut recheck_workflow: Option<String> = None;
+                store.update(cx, |s, cx| {
+                    s.init_submitting = false;
+                    match res {
+                        Ok(Ok((
+                            init_view,
+                            workflows_opt,
+                            projects_opt,
+                            project_cfg_opt,
+                            plan_opt,
+                        ))) => {
+                            if let Some(wfs) = workflows_opt {
+                                s.workflows = wfs;
+                            }
+                            if let Some(projs) = projects_opt {
+                                s.apply_projects_list(projs);
+                            }
+                            if let Some(cfg) = project_cfg_opt {
+                                s.config_editors.insert(
+                                    ConfigScope::Project,
+                                    ConfigScopeEditorState::from_source_view(
+                                        ConfigScope::Project,
+                                        cfg,
+                                    ),
+                                );
+                            }
+                            if let Some(plan) = plan_opt {
+                                s.apply_migration_plan(Some(plan));
+                            }
+                            let next_wf = if !initial_workflow.is_empty()
+                                && (s.workflows.is_empty()
+                                    || s.workflows.iter().any(|w| w.name == initial_workflow))
+                            {
+                                initial_workflow.clone()
+                            } else {
+                                s.workflows
+                                    .first()
+                                    .map(|w| w.name.clone())
+                                    .unwrap_or_default()
+                            };
+                            s.start_run_workflow = next_wf.clone();
+                            s.start_run_error = None;
+                            s.status_notice = Some(StatusNotice {
+                                message: init_view
+                                    .detail
+                                    .clone()
+                                    .unwrap_or_else(|| "Initialized .yunta/config.yaml".to_string()),
+                                is_error: false,
+                            });
+                            s.init_preview = Some(init_view);
+                            recheck_workflow = Some(next_wf);
+                        }
+                        Ok(Err(err)) => {
+                            s.status_notice = Some(StatusNotice {
+                                message: err.to_string(),
+                                is_error: true,
+                            });
+                        }
+                        Err(_) => {}
+                    }
+                    cx.notify();
+                });
+                if let Some(wf) = recheck_workflow {
+                    // best-effort: re-run preflight immediately so user can launch right away.
+                    let _ = entity.update(cx, |conn, cx| conn.run_preflight(wf, cx));
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Loads the current storage, projection, policy, and config migration plan via `migration.plan`.
+    pub fn load_migration_plan(&self, cx: &mut Context<Self>) {
+        if self.store.read(cx).active_daemon.is_preview {
+            return;
+        }
+        if self
+            .store
+            .read(cx)
+            .connected_role
+            .is_some_and(|r| !r.can_invoke(Method::MigrationPlan))
+        {
+            self.store.update(cx, |s, cx| {
+                s.migration_plan_error = Some(
+                    "Current role cannot inspect migration plans; ask an administrator to run `yunta migrate --plan`."
+                        .to_string(),
+                );
+                cx.notify();
+            });
+            return;
+        }
+        let transport = Arc::clone(&self.transport);
+        let runtime = self.runtime.clone();
+        let epoch_ref = Arc::clone(&self.epoch);
+        let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let plan_seq_ref = Arc::clone(&self.migration_plan_seq);
+        let req_plan_seq = plan_seq_ref.fetch_add(1, Ordering::AcqRel) + 1;
+        let store = self.store.clone();
+        cx.spawn(async move |entity, cx| {
+            let res = runtime
+                .spawn(async move {
+                    let val = transport
+                        .invoke(Method::MigrationPlan, json!(MigrationPlanParams::default()))
+                        .await?;
+                    serde_json::from_value::<MigrationPlanView>(val).map_err(|e| {
+                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
+                    })
+                })
+                .await;
+            if epoch_ref.load(Ordering::Acquire) != req_epoch
+                || plan_seq_ref.load(Ordering::Acquire) != req_plan_seq
+            {
+                return;
+            }
+            cx.update(|cx: &mut App| {
+                let mut cleared_externally = false;
+                store.update(cx, |s, cx| {
+                    match res {
+                        Ok(Ok(plan)) => {
+                            if !plan.maintenance_mode && s.maintenance_reason.is_some() {
+                                cleared_externally = true;
+                                s.disarm_migration_confirmation();
+                                s.clear_stale_maintenance_start_state();
+                            }
+                            s.apply_migration_plan(Some(plan));
+                        }
+                        Ok(Err(err)) => {
+                            let msg = err.to_string();
+                            s.migration_plan_error = Some(msg.clone());
+                            s.status_notice = Some(StatusNotice {
+                                message: msg,
+                                is_error: true,
+                            });
+                        }
+                        Err(_) => {}
+                    }
+                    cx.notify();
+                });
+                if cleared_externally {
+                    // best-effort: hydrate full workspace now that maintenance cleared.
+                    let _ = entity.update(cx, |conn, cx| conn.refresh_all(cx));
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Applies selected or blocking migrations via `migration.apply` (Admin-only) after Layer 2
+    /// confirmation, refreshing the entire workspace automatically when `maintenance_cleared` holds.
+    pub fn apply_migrations(
+        &self,
+        ids: Vec<String>,
+        include_advisory: bool,
+        expected_revisions: BTreeMap<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.require_admin("migration.apply", cx) {
+            self.store.update(cx, |s, cx| {
+                s.cancel_submit_migration_confirmation();
+                cx.notify();
+            });
+            return;
+        }
+        if self.store.read(cx).migration_applying {
+            return;
+        }
+        if self.store.read(cx).active_daemon.is_preview {
+            self.store.update(cx, |s, cx| {
+                s.migration_applying = false;
+                s.disarm_migration_confirmation();
+                let applied_count = if let Some(ref mut plan) = s.migration_plan {
+                    let before = plan.items.len();
+                    if ids.is_empty() {
+                        plan.items.retain(|item| {
+                            !include_advisory
+                                && item.severity
+                                    != yunta_protocol::views::MigrationSeverity::Blocking
+                        });
+                    } else {
+                        plan.items.retain(|item| !ids.contains(&item.id));
+                    }
+                    plan.maintenance_mode = false;
+                    plan.ready = true;
+                    before.saturating_sub(plan.items.len())
+                } else {
+                    0
+                };
+                s.maintenance_reason = None;
+                let noun = if applied_count == 1 {
+                    "migration"
+                } else {
+                    "migrations"
+                };
+                s.status_notice = Some(StatusNotice {
+                    message: format!("Applied {applied_count} preview {noun}."),
+                    is_error: false,
+                });
+                cx.notify();
+            });
+            return;
+        }
+
+        self.store.update(cx, |s, cx| {
+            s.migration_applying = true;
+            cx.notify();
+        });
+        self.migration_plan_seq.fetch_add(1, Ordering::AcqRel);
+        let transport = Arc::clone(&self.transport);
+        let runtime = self.runtime.clone();
+        let epoch_ref = Arc::clone(&self.epoch);
+        let req_epoch = epoch_ref.load(Ordering::Acquire);
+        let plan_seq_ref = Arc::clone(&self.migration_plan_seq);
+        let store = self.store.clone();
+        cx.spawn(async move |entity, cx| {
+            let res = runtime
+                .spawn(async move {
+                    let val = transport
+                        .invoke(
+                            Method::MigrationApply,
+                            json!(MigrationApplyParams {
+                                ids,
+                                include_advisory,
+                                expected_revisions,
+                            }),
+                        )
+                        .await?;
+                    serde_json::from_value::<MigrationApplyResult>(val).map_err(|e| {
+                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
+                    })
+                })
+                .await;
+            if epoch_ref.load(Ordering::Acquire) != req_epoch {
+                return;
+            }
+            plan_seq_ref.fetch_add(1, Ordering::AcqRel);
+            cx.update(|cx: &mut App| {
+                let mut should_refresh_all = false;
+                let mut cleared_notice: Option<StatusNotice> = None;
+                let mut should_reload_plan = false;
+                let mut reload_project_cfg = false;
+                let mut reload_person_cfg = false;
+                let mut preflight_wf: Option<String> = None;
+                store.update(cx, |s, cx| {
+                    s.migration_applying = false;
+                    match res {
+                        Ok(Ok(applied)) => {
+                            s.disarm_migration_confirmation();
+                            if let Some(ref mut plan) = s.migration_plan {
+                                plan.items = applied.remaining.clone();
+                                if applied.maintenance_cleared {
+                                    plan.maintenance_mode = false;
+                                    plan.ready = true;
+                                }
+                            }
+                            let count = applied.applied.len();
+                            let noun = if count == 1 {
+                                "migration"
+                            } else {
+                                "migrations"
+                            };
+                            if applied.maintenance_cleared {
+                                s.maintenance_reason = None;
+                                s.clear_stale_maintenance_start_state();
+                                should_refresh_all = true;
+                                let notice = StatusNotice {
+                                    message: format!(
+                                        "Applied {count} {noun}; maintenance mode cleared."
+                                    ),
+                                    is_error: false,
+                                };
+                                cleared_notice = Some(notice.clone());
+                                s.status_notice = Some(notice);
+                            } else {
+                                let still_in_maintenance = s.maintenance_reason.is_some();
+                                should_reload_plan = true;
+                                if !still_in_maintenance {
+                                    reload_project_cfg = s
+                                        .config_editors
+                                        .get(&ConfigScope::Project)
+                                        .is_none_or(|ed| !ed.is_dirty());
+                                    reload_person_cfg = !s.active_daemon.is_remote
+                                        && s.config_editors
+                                            .get(&ConfigScope::Person)
+                                            .is_none_or(|ed| !ed.is_dirty());
+                                    if s.start_preflight.is_some() {
+                                        preflight_wf = Some(s.effective_start_workflow());
+                                    }
+                                }
+                                s.status_notice = Some(StatusNotice {
+                                    message: format!("Applied {count} {noun}."),
+                                    is_error: false,
+                                });
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            if err.code == ErrorCode::Conflict {
+                                s.disarm_migration_confirmation();
+                            } else {
+                                s.cancel_submit_migration_confirmation();
+                            }
+                            should_reload_plan = true;
+                            s.status_notice = Some(StatusNotice {
+                                message: err.to_string(),
+                                is_error: true,
+                            });
+                        }
+                        Err(err) => {
+                            s.cancel_submit_migration_confirmation();
+                            s.status_notice = Some(StatusNotice {
+                                message: format!("migration apply failed: {err}"),
+                                is_error: true,
+                            });
+                        }
+                    }
+                    cx.notify();
+                });
+                if should_refresh_all {
+                    // best-effort: refresh full workspace now that maintenance cleared.
+                    let _ = entity.update(cx, |conn, cx| {
+                        conn._maintenance_poll_task = None;
+                        conn.refresh_all_with_notice(cleared_notice, cx);
+                    });
+                } else if should_reload_plan {
+                    // best-effort: refresh migration plan and, in Ready mode, clean config layers.
+                    let _ = entity.update(cx, |conn, cx| {
+                        conn.load_migration_plan(cx);
+                        if reload_project_cfg {
+                            conn.load_config_scope(ConfigScope::Project, cx);
+                        }
+                        if reload_person_cfg {
+                            conn.load_config_scope(ConfigScope::Person, cx);
+                        }
+                        if let Some(wf) = preflight_wf {
+                            conn.run_preflight(wf, cx);
+                        }
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Starts a new run via `run.start`, surfacing typed remediation errors on raced failures.
     pub fn start_run(&self, workflow: String, request: String, cx: &mut Context<Self>) {
         if self.reject_if_read_only("run.start", cx) {
+            return;
+        }
+        if self.store.read(cx).maintenance_reason.is_some() {
+            self.store.update(cx, |s, cx| {
+                let err = ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("migration_required"),
+                    "Daemon is in maintenance mode; apply blocking migrations before starting runs.",
+                );
+                s.start_run_error = Some(err.clone());
+                s.status_notice = Some(StatusNotice {
+                    message: err.to_string(),
+                    is_error: true,
+                });
+                cx.notify();
+            });
+            return;
+        }
+        if self.store.read(cx).start_run_submitting {
             return;
         }
         if self.store.read(cx).active_daemon.is_preview {
@@ -1717,6 +2944,12 @@ impl DaemonConnection {
             });
             return;
         }
+        let wf_for_recheck = workflow.clone();
+        self.store.update(cx, |s, cx| {
+            s.start_run_submitting = true;
+            s.start_run_error = None;
+            cx.notify();
+        });
         let transport = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
@@ -1745,27 +2978,60 @@ impl DaemonConnection {
             }
             cx.update(|cx: &mut App| {
                 let mut started_ok = false;
+                let mut recheck_preflight = false;
+                let mut refresh_maint = false;
+                let mut maint_notice: Option<StatusNotice> = None;
                 store.update(cx, |s, cx| {
+                    s.start_run_submitting = false;
                     match res {
                         Ok(Ok(run)) => {
                             let id_s = run.id.as_str().to_string();
+                            s.start_run_error = None;
+                            s.start_run_request.clear();
                             s.apply_run_update(run);
                             s.switch_session(&id_s);
                             started_ok = true;
                         }
                         Ok(Err(err)) => {
-                            s.status_notice = Some(StatusNotice {
+                            let notice = StatusNotice {
                                 message: err.to_string(),
+                                is_error: true,
+                            };
+                            match err.rule.as_deref() {
+                                Some("project_not_initialized" | "config_invalid") => {
+                                    s.start_preflight = None;
+                                    recheck_preflight = true;
+                                }
+                                Some("migration_required") => {
+                                    s.start_preflight = None;
+                                    refresh_maint = true;
+                                    maint_notice = Some(notice.clone());
+                                }
+                                _ => {}
+                            }
+                            s.start_run_error = Some(err);
+                            s.status_notice = Some(notice);
+                        }
+                        Err(join_err) => {
+                            s.status_notice = Some(StatusNotice {
+                                message: format!("run start task failed: {join_err}"),
                                 is_error: true,
                             });
                         }
-                        Err(_) => {}
                     }
                     cx.notify();
                 });
                 if started_ok {
                     // best-effort: watch the newly started run immediately.
                     let _ = entity.update(cx, |conn, cx| conn.sync_active_session_data(cx));
+                } else if refresh_maint {
+                    // best-effort: sync maintenance mode status and migration plan.
+                    let _ = entity.update(cx, |conn, cx| {
+                        conn.refresh_all_with_notice(maint_notice, cx);
+                    });
+                } else if recheck_preflight {
+                    // best-effort: re-run preflight so stale green status clears and init preview loads.
+                    let _ = entity.update(cx, |conn, cx| conn.run_preflight(wf_for_recheck, cx));
                 }
             });
         })
@@ -1775,11 +3041,16 @@ impl DaemonConnection {
     /// Switches to another daemon target at runtime with strict epoch fencing, closing
     /// stale tear-off windows and immediately disarming any armed confirmation before the
     /// transport switch begins.
-    pub fn switch_daemon(&self, target_id: String, cx: &mut Context<Self>) {
+    pub fn switch_daemon(&mut self, target_id: String, cx: &mut Context<Self>) {
         // Immediately disarm any pending confirmation synchronously so a confirmation armed
         // against the previous daemon can never submit while switch_target is in flight.
+        self._maintenance_poll_task = None;
+        self.preflight_seq.fetch_add(1, Ordering::AcqRel);
+        self.migration_plan_seq.fetch_add(1, Ordering::AcqRel);
+        self.init_preview_seq.fetch_add(1, Ordering::AcqRel);
         self.store.update(cx, |s, cx| {
             s.invalidate_review_arm();
+            s.disarm_migration_confirmation();
             s.daemon_popover_open = false;
             cx.notify();
         });
@@ -1787,6 +3058,7 @@ impl DaemonConnection {
         let transport_check = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
+        let refresh_seq_ref = Arc::clone(&self.refresh_seq);
         let watched = Arc::clone(&self.watched_run);
         let loading_ref = Arc::clone(&self.loading_decisions);
         let store = self.store.clone();
@@ -1796,49 +3068,85 @@ impl DaemonConnection {
                 .spawn(async move { transport.switch_target(&target_id).await })
                 .await;
 
-            if let Ok(Ok((new_gen, opt))) = res {
-                // Guard against overlapping daemon switches completing out of order:
-                // only commit if this generation is still the latest active transport epoch.
-                if new_gen != transport_check.current_generation() {
-                    return;
-                }
-                let prev = epoch_ref.fetch_max(new_gen, Ordering::AcqRel);
-                if prev > new_gen {
-                    return;
-                }
-                if let Ok(mut g) = watched.lock() {
-                    *g = None;
-                }
-                if let Ok(mut g) = loading_ref.lock() {
-                    g.clear();
-                }
-                // best-effort: UI context may be closing during shutdown.
-                cx.update(|cx: &mut App| {
-                    let handles = store.update(cx, |s, cx| {
-                        let h = s.apply_daemon_switched(opt.clone());
-                        cx.notify();
-                        h
-                    });
-                    for handle in handles {
-                        // best-effort: torn-off window may already have closed.
-                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+            match res {
+                Ok(Ok((new_gen, opt))) => {
+                    // Guard against overlapping daemon switches completing out of order:
+                    // only commit if this generation is still the latest active transport epoch.
+                    if new_gen != transport_check.current_generation() {
+                        return;
                     }
-                    if !opt.is_preview {
-                        // best-effort: refresh newly selected daemon state.
-                        let _ = entity.update(cx, |conn, cx| conn.refresh_all(cx));
+                    let prev = epoch_ref.fetch_max(new_gen, Ordering::AcqRel);
+                    if prev > new_gen {
+                        return;
                     }
-                });
-            } else if let Ok(Err(err)) = res {
-                // best-effort: UI context may be closing during shutdown.
-                cx.update(|cx: &mut App| {
-                    store.update(cx, |s, cx| {
-                        s.status_notice = Some(StatusNotice {
-                            message: err.to_string(),
-                            is_error: true,
+                    refresh_seq_ref.fetch_add(1, Ordering::AcqRel);
+                    if let Ok(mut g) = watched.lock() {
+                        *g = None;
+                    }
+                    if let Ok(mut g) = loading_ref.lock() {
+                        g.clear();
+                    }
+                    // best-effort: UI context may be closing during shutdown.
+                    cx.update(|cx: &mut App| {
+                        let handles = store.update(cx, |s, cx| {
+                            let h = s.apply_daemon_switched(opt.clone());
+                            cx.notify();
+                            h
                         });
-                        cx.notify();
+                        for handle in handles {
+                            // best-effort: torn-off window may already have closed.
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        }
+                        if !opt.is_preview {
+                            // best-effort: refresh newly selected daemon state.
+                            let _ = entity.update(cx, |conn, cx| conn.refresh_all(cx));
+                        }
                     });
-                });
+                }
+                Ok(Err(err)) => {
+                    let msg = err.to_string();
+                    // best-effort: UI context may be closing during shutdown.
+                    cx.update(|cx: &mut App| {
+                        let notice = StatusNotice {
+                            message: msg,
+                            is_error: true,
+                        };
+                        let still_maintenance = store.update(cx, |s, cx| {
+                            s.start_run_preflight_loading = false;
+                            s.status_notice = Some(notice.clone());
+                            cx.notify();
+                            s.maintenance_reason.is_some()
+                        });
+                        if still_maintenance {
+                            // best-effort: re-arm maintenance polling on the unchanged daemon.
+                            let _ = entity.update(cx, |conn, cx| {
+                                conn.refresh_all_with_notice(Some(notice), cx);
+                            });
+                        }
+                    });
+                }
+                Err(join_err) => {
+                    let msg = format!("daemon switch failed: {join_err}");
+                    // best-effort: UI context may be closing during shutdown.
+                    cx.update(|cx: &mut App| {
+                        let notice = StatusNotice {
+                            message: msg,
+                            is_error: true,
+                        };
+                        let still_maintenance = store.update(cx, |s, cx| {
+                            s.start_run_preflight_loading = false;
+                            s.status_notice = Some(notice.clone());
+                            cx.notify();
+                            s.maintenance_reason.is_some()
+                        });
+                        if still_maintenance {
+                            // best-effort: re-arm maintenance polling on the unchanged daemon.
+                            let _ = entity.update(cx, |conn, cx| {
+                                conn.refresh_all_with_notice(Some(notice), cx);
+                            });
+                        }
+                    });
+                }
             }
         })
         .detach();
@@ -2102,9 +3410,31 @@ impl DaemonConnection {
         .detach();
     }
 
-    /// Loads one configuration layer (`Person`, `Project`, or `Organization`) via `config.get`.
+    /// Loads one configuration layer (`Person`, `Project`, or `Organization`).
+    ///
+    /// `Organization` fetches authoritative signed policy status via `policy.status`
+    /// rather than unscoped `config.get`.
     pub fn load_config_scope(&self, scope: ConfigScope, cx: &mut Context<Self>) {
-        if self.store.read(cx).active_daemon.is_preview {
+        if self.store.read(cx).active_daemon.is_preview
+            || self.store.read(cx).maintenance_reason.is_some()
+        {
+            return;
+        }
+        if scope == ConfigScope::Person && self.store.read(cx).active_daemon.is_remote {
+            self.store.update(cx, |s, cx| {
+                let mut ed = ConfigScopeEditorState::from_source_view(
+                    ConfigScope::Person,
+                    ConfigSourceView {
+                        scope: "person".to_string(),
+                        source: "# Remote servers do not expose personal host configuration.\n"
+                            .to_string(),
+                        revision: None,
+                    },
+                );
+                ed.read_only = true;
+                s.config_editors.insert(ConfigScope::Person, ed);
+                cx.notify();
+            });
             return;
         }
         let transport = Arc::clone(&self.transport);
@@ -2112,16 +3442,24 @@ impl DaemonConnection {
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
         let store = self.store.clone();
-        cx.spawn(async move |_entity, cx| {
+        cx.spawn(async move |entity, cx| {
             let res: Result<Result<ConfigSourceView, ProtocolError>, _> = runtime
                 .spawn(async move {
-                    let params = if scope == ConfigScope::Organization {
-                        json!(ConfigGetParams { scope: None })
-                    } else {
-                        json!(ConfigGetParams {
-                            scope: Some(scope.api_scope().to_string()),
-                        })
-                    };
+                    if scope == ConfigScope::Organization {
+                        let val = transport.invoke(Method::PolicyStatus, json!({})).await?;
+                        let source = match serde_json::from_value::<PolicyStatusView>(val.clone()) {
+                            Ok(status) => serde_json::to_string_pretty(&status).unwrap_or_default(),
+                            Err(_) => serde_json::to_string_pretty(&val).unwrap_or_default(),
+                        };
+                        return Ok(ConfigSourceView {
+                            scope: scope.api_scope().to_string(),
+                            source,
+                            revision: None,
+                        });
+                    }
+                    let params = json!(ConfigGetParams {
+                        scope: Some(scope.api_scope().to_string()),
+                    });
                     let val = transport.invoke(Method::ConfigGet, params).await?;
                     let view = match serde_json::from_value::<ConfigGetResult>(val.clone()) {
                         Ok(ConfigGetResult::Source(src)) => src,
@@ -2143,9 +3481,18 @@ impl DaemonConnection {
                 return;
             }
             cx.update(|cx: &mut App| {
+                let mut should_preview_init = false;
                 store.update(cx, |s, cx| {
                     match res {
                         Ok(Ok(view)) => {
+                            if scope == ConfigScope::Project
+                                && view.revision.is_none()
+                                && s.is_admin()
+                                && s.init_preview.is_none()
+                                && s.maintenance_reason.is_none()
+                            {
+                                should_preview_init = true;
+                            }
                             s.config_editors.insert(
                                 scope,
                                 ConfigScopeEditorState::from_source_view(scope, view),
@@ -2161,12 +3508,16 @@ impl DaemonConnection {
                     }
                     cx.notify();
                 });
+                if should_preview_init {
+                    // best-effort: populate empty-project init preview in Settings for Admins.
+                    let _ = entity.update(cx, |conn, cx| conn.preview_project_init(cx));
+                }
             });
         })
         .detach();
     }
 
-    /// Saves an editable configuration layer (`Person` or `Project`) via CAS `config.save`.
+    /// Saves an editable configuration layer (`Person` or `Project`) via CAS `config.save` (Admin-only).
     pub fn save_config_scope(
         &self,
         scope: ConfigScope,
@@ -2174,7 +3525,30 @@ impl DaemonConnection {
         expected: ExpectedRevision,
         cx: &mut Context<Self>,
     ) {
-        if scope == ConfigScope::Organization || self.reject_if_read_only("config.save", cx) {
+        if scope == ConfigScope::Organization || !self.require_admin("config.save", cx) {
+            return;
+        }
+        if self.store.read(cx).maintenance_reason.is_some() {
+            self.store.update(cx, |s, cx| {
+                s.status_notice = Some(StatusNotice {
+                    message:
+                        "Daemon is in maintenance mode; apply blocking migrations before saving settings."
+                            .to_string(),
+                    is_error: true,
+                });
+                cx.notify();
+            });
+            return;
+        }
+        if scope == ConfigScope::Person && self.store.read(cx).active_daemon.is_remote {
+            self.store.update(cx, |s, cx| {
+                s.status_notice = Some(StatusNotice {
+                    message: "Personal host configuration cannot be modified on a remote server."
+                        .to_string(),
+                    is_error: true,
+                });
+                cx.notify();
+            });
             return;
         }
         if self.store.read(cx).active_daemon.is_preview {
@@ -2199,7 +3573,7 @@ impl DaemonConnection {
         let req_epoch = epoch_ref.load(Ordering::Acquire);
         let store = self.store.clone();
         let saved_copy = source.clone();
-        cx.spawn(async move |_entity, cx| {
+        cx.spawn(async move |entity, cx| {
             let res: Result<Result<Option<String>, ProtocolError>, _> = runtime
                 .spawn(async move {
                     transport
@@ -2236,6 +3610,8 @@ impl DaemonConnection {
                 return;
             }
             cx.update(|cx: &mut App| {
+                let mut saved_ok = false;
+                let mut preflight_wf: Option<String> = None;
                 store.update(cx, |s, cx| {
                     match res {
                         Ok(Ok(new_rev)) => {
@@ -2247,6 +3623,10 @@ impl DaemonConnection {
                                 ed.conflict_notice = None;
                                 ed.conflict_found_revision = None;
                             }
+                            if s.start_preflight.is_some() {
+                                preflight_wf = Some(s.effective_start_workflow());
+                            }
+                            saved_ok = true;
                             s.status_notice = Some(StatusNotice {
                                 message: format!("Saved {} settings", scope.label()),
                                 is_error: false,
@@ -2274,18 +3654,38 @@ impl DaemonConnection {
                     }
                     cx.notify();
                 });
+                if saved_ok {
+                    // best-effort: refresh advisory config migration plan and any active preflight.
+                    let _ = entity.update(cx, |conn, cx| {
+                        conn.load_migration_plan(cx);
+                        if let Some(wf) = preflight_wf {
+                            conn.run_preflight(wf, cx);
+                        }
+                    });
+                }
             });
         })
         .detach();
     }
 
-    /// Hydrates live daemon data for an on-demand factory view (`Work`, `Health`,
-    /// `Knowledge`, `Settings`, `Packs`, or `Providers`).
+    /// Hydrates live daemon data for an on-demand factory view (`StartRun`, `Work`, `Health`,
+    /// `Knowledge`, `Settings`, `Migrations`, `Packs`, or `Providers`).
     pub fn hydrate_factory_section(&self, section: FactorySection, cx: &mut Context<Self>) {
         if self.store.read(cx).active_daemon.is_preview {
+            if section == FactorySection::StartRun {
+                let wf = self.store.read(cx).effective_start_workflow();
+                self.run_preflight(wf, cx);
+            }
             return;
         }
+        let in_maintenance = self.store.read(cx).maintenance_reason.is_some();
         match section {
+            FactorySection::Migrations => self.load_migration_plan(cx),
+            FactorySection::StartRun => {
+                let wf = self.store.read(cx).effective_start_workflow();
+                self.run_preflight(wf, cx);
+            }
+            _ if in_maintenance => {}
             FactorySection::Work => {
                 self.load_merge_queue(cx);
                 self.load_initiatives(cx);
@@ -2293,8 +3693,19 @@ impl DaemonConnection {
             FactorySection::Health => self.load_health_metrics(cx),
             FactorySection::Knowledge => self.load_knowledge_data(cx),
             FactorySection::Settings => {
-                let active = self.store.read(cx).active_settings_scope;
-                self.load_config_scope(active, cx);
+                let (active, preserve_local_draft) = {
+                    let s = self.store.read(cx);
+                    let sc = s.active_settings_scope;
+                    let keep = s
+                        .config_editors
+                        .get(&sc)
+                        .is_some_and(|ed| ed.is_dirty() || ed.conflict_notice.is_some());
+                    (sc, keep)
+                };
+                if !preserve_local_draft {
+                    self.load_config_scope(active, cx);
+                }
+                self.load_migration_plan(cx);
             }
             FactorySection::Packs => self.load_packs(cx),
             FactorySection::Providers => self.load_providers(cx),
@@ -2840,7 +4251,8 @@ impl DaemonConnection {
         .detach();
     }
 
-    /// Loads configured provider CLI statuses via `provider.status`.
+    /// Loads configured provider CLI statuses (`provider.status`) and truthful model catalogs
+    /// (`provider.models`).
     pub fn load_providers(&self, cx: &mut Context<Self>) {
         let transport = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
@@ -2850,10 +4262,33 @@ impl DaemonConnection {
         cx.spawn(async move |_entity, cx| {
             let res = runtime
                 .spawn(async move {
-                    let val = transport.invoke(Method::ProviderStatus, json!({})).await?;
-                    serde_json::from_value::<Vec<ProviderStatusView>>(val).map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string())
-                    })
+                    let status_res = transport
+                        .invoke(Method::ProviderStatus, json!({}))
+                        .await
+                        .and_then(|val| {
+                            serde_json::from_value::<Vec<ProviderStatusView>>(val).map_err(|e| {
+                                ProtocolError::new(
+                                    ErrorCode::Internal,
+                                    Some("decode"),
+                                    e.to_string(),
+                                )
+                            })
+                        });
+                    let models_res = transport
+                        .invoke(Method::ProviderModels, json!({}))
+                        .await
+                        .and_then(|val| {
+                            serde_json::from_value::<Vec<ProviderModelCatalogView>>(val).map_err(
+                                |e| {
+                                    ProtocolError::new(
+                                        ErrorCode::Internal,
+                                        Some("decode"),
+                                        e.to_string(),
+                                    )
+                                },
+                            )
+                        });
+                    (status_res, models_res)
                 })
                 .await;
             if epoch_ref.load(Ordering::Acquire) != req_epoch {
@@ -2861,15 +4296,25 @@ impl DaemonConnection {
             }
             cx.update(|cx: &mut App| {
                 store.update(cx, |s, cx| {
-                    match res {
-                        Ok(Ok(list)) => s.providers = list,
-                        Ok(Err(err)) => {
-                            s.status_notice = Some(StatusNotice {
-                                message: err.to_string(),
-                                is_error: true,
-                            });
+                    if let Ok((status_res, models_res)) = res {
+                        match status_res {
+                            Ok(list) => s.providers = list,
+                            Err(err) => {
+                                s.status_notice = Some(StatusNotice {
+                                    message: err.to_string(),
+                                    is_error: true,
+                                });
+                            }
                         }
-                        Err(_) => {}
+                        match models_res {
+                            Ok(catalogs) => s.provider_models = catalogs,
+                            Err(err) => {
+                                s.status_notice = Some(StatusNotice {
+                                    message: err.to_string(),
+                                    is_error: true,
+                                });
+                            }
+                        }
                     }
                     cx.notify();
                 });
@@ -2877,6 +4322,85 @@ impl DaemonConnection {
         })
         .detach();
     }
+}
+
+fn apply_role_operational_state(store: &mut DesktopStore, role: Option<Role>) {
+    if let Some(msg) = role.and_then(read_only_role_notice) {
+        store.operational_state = OperationalState::ReadOnly(msg);
+    } else if matches!(
+        store.operational_state,
+        OperationalState::Error(_) | OperationalState::ReadOnly(_) | OperationalState::Loading
+    ) {
+        store.operational_state = OperationalState::Normal;
+    }
+}
+
+enum MigrationPlanFetch {
+    Loaded(MigrationPlanView),
+    RoleDenied(String),
+    TransientError(String),
+}
+
+fn apply_migration_plan_fetch(store: &mut DesktopStore, fetch: MigrationPlanFetch) {
+    match fetch {
+        MigrationPlanFetch::Loaded(plan) => {
+            store.apply_migration_plan(Some(plan));
+        }
+        MigrationPlanFetch::RoleDenied(msg) => {
+            store.apply_migration_plan(None);
+            store.migration_plan_error = Some(msg);
+        }
+        MigrationPlanFetch::TransientError(msg) => {
+            // Preserve the last valid plan and any open confirmation sheet across transient RPC errors.
+            store.migration_plan_error = Some(msg);
+        }
+    }
+}
+
+async fn fetch_migration_plan_for_role(
+    transport: &dyn DesktopTransport,
+    role: Option<Role>,
+) -> MigrationPlanFetch {
+    if role.is_some_and(|r| !r.can_invoke(Method::MigrationPlan)) {
+        return MigrationPlanFetch::RoleDenied(
+            "Current role cannot inspect migration plans; ask an administrator to run `yunta migrate --plan`."
+                .to_string(),
+        );
+    }
+    match transport
+        .invoke(Method::MigrationPlan, json!(MigrationPlanParams::default()))
+        .await
+    {
+        Ok(val) => match serde_json::from_value::<MigrationPlanView>(val) {
+            Ok(plan) => MigrationPlanFetch::Loaded(plan),
+            Err(err) => {
+                MigrationPlanFetch::TransientError(format!("failed decoding migration plan: {err}"))
+            }
+        },
+        Err(err) if err.code == ErrorCode::Forbidden => {
+            MigrationPlanFetch::RoleDenied(err.to_string())
+        }
+        Err(err) => MigrationPlanFetch::TransientError(err.to_string()),
+    }
+}
+
+enum RefreshOutcome {
+    Maintenance {
+        daemon_status: Option<DaemonStatusView>,
+        reason: String,
+        migration_plan: MigrationPlanFetch,
+        role: Option<Role>,
+        handoff_notice: Option<(u64, String)>,
+    },
+    Ready {
+        runs: Vec<RunView>,
+        workflows: Vec<WorkflowSummaryView>,
+        projects: Vec<String>,
+        daemon_status: Option<DaemonStatusView>,
+        migration_plan: MigrationPlanFetch,
+        role: Option<Role>,
+        handoff_notice: Option<(u64, String)>,
+    },
 }
 
 enum PumpUpdate {

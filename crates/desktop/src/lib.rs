@@ -51,10 +51,10 @@ pub use tray::{
 };
 pub use windows::{FrameStats, MainWindow, TearOffWindow};
 pub use workspace::{
-    ConfigScope, ConfirmationBlockReason, DaemonOption, DesktopStore, DiffViewMode, EditorTab,
-    FactorySection, FocusedPane, OperationalState, PaletteCommand, PaletteGroup, PaletteItem,
-    PaletteTarget, PlanPlace, SessionContinuity, TabKind, TearOffToggleOutcome, WindowOrigin,
-    WorkSubtab,
+    ArmedMigrationConfirmation, ConfigScope, ConfirmationBlockReason, DaemonOption, DesktopStore,
+    DiffViewMode, EditorTab, FactorySection, FocusedPane, OperationalState, PaletteCommand,
+    PaletteGroup, PaletteItem, PaletteTarget, PlanPlace, SessionContinuity, TabKind,
+    TearOffToggleOutcome, WindowOrigin, WorkSubtab,
 };
 
 /// Minimum window width enforced by the OS window manager (`728px` Focus Frame floor).

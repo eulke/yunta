@@ -28,7 +28,7 @@ use crate::connection::DaemonConnection;
 use crate::syntax::{highlight_lines_for_language, LanguageId};
 use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::text_input::{TextInput, TextInputEvent};
-use crate::workspace::{DesktopStore, OperationalState, StatusNotice, CONFIRMATION_ARM_LOCK_MS};
+use crate::workspace::{DesktopStore, StatusNotice, CONFIRMATION_ARM_LOCK_MS};
 
 /// Maximum node columns rendered in a single horizontal row before wrapping to a new row.
 pub const MAX_CANVAS_COLUMNS: usize = 5;
@@ -626,10 +626,7 @@ impl WorkflowCanvasView {
                 if wf.is_empty() {
                     return;
                 }
-                if matches!(
-                    store_for_yaml.read(cx).operational_state,
-                    OperationalState::ReadOnly(_)
-                ) {
+                if store_for_yaml.read(cx).is_read_only() {
                     return;
                 }
                 this.last_synced_yaml = next_yaml.clone();
@@ -683,7 +680,7 @@ impl WorkflowCanvasView {
             let ed = s.workflow_editors.get(&self.workflow_name);
             (
                 s.theme,
-                matches!(s.operational_state, OperationalState::ReadOnly(_)),
+                s.is_read_only(),
                 ed.map(|e| e.draft_source.clone()),
                 ed.is_some_and(|e| e.conflict_notice.is_some()),
             )
@@ -733,10 +730,7 @@ impl WorkflowCanvasView {
     }
 
     fn perform_undo(&mut self, cx: &mut Context<Self>) {
-        if matches!(
-            self.store.read(cx).operational_state,
-            OperationalState::ReadOnly(_)
-        ) {
+        if self.store.read(cx).is_read_only() {
             return;
         }
         let wf = self.workflow_name.clone();
@@ -755,10 +749,7 @@ impl WorkflowCanvasView {
     }
 
     fn perform_redo(&mut self, cx: &mut Context<Self>) {
-        if matches!(
-            self.store.read(cx).operational_state,
-            OperationalState::ReadOnly(_)
-        ) {
+        if self.store.read(cx).is_read_only() {
             return;
         }
         let wf = self.workflow_name.clone();
@@ -831,7 +822,7 @@ impl WorkflowCanvasView {
         }
         let can_overwrite = {
             let s = self.store.read(cx);
-            !matches!(s.operational_state, OperationalState::ReadOnly(_))
+            !s.is_read_only()
                 && s.workflow_editors
                     .get(&self.workflow_name)
                     .is_some_and(|e| e.conflict_notice.is_some())
@@ -854,7 +845,7 @@ impl WorkflowCanvasView {
         }
         let mut updated_yaml = None;
         self.store.update(cx, |s, cx| {
-            if matches!(s.operational_state, OperationalState::ReadOnly(_)) {
+            if s.is_read_only() {
                 s.status_notice = Some(StatusNotice {
                     message: "Read-only role: workflow edits are disabled".to_string(),
                     is_error: true,
@@ -1152,7 +1143,7 @@ impl WorkflowCanvasView {
         let wf = self.workflow_name.clone();
         let save_req = {
             let s = self.store.read(cx);
-            if matches!(s.operational_state, OperationalState::ReadOnly(_)) {
+            if s.is_read_only() {
                 return;
             }
             s.workflow_editors.get(&wf).map(|ed| {
@@ -2582,11 +2573,7 @@ impl Render for WorkflowCanvasView {
                     pan_y: ed.pan_y,
                     show_yaml_pane: ed.show_yaml_pane,
                 });
-            (
-                s.theme,
-                matches!(s.operational_state, OperationalState::ReadOnly(_)),
-                snap,
-            )
+            (s.theme, s.is_read_only(), snap)
         };
 
         let Some(ed) = editor_opt else {

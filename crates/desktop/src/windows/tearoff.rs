@@ -20,9 +20,9 @@ use gpui::{
 use surco_tokens::{RadiusStep, Space, TypeRole};
 
 use crate::actions::{
-    ArmAdjust, ArmApprove, CloseTab, CycleTheme, DismissOverlay, OpenPalette, OpenSettings,
-    QuitApp, RefreshDaemon, ToggleDiffMode, ToggleProofFold, ToggleTearOff, ZoomIn, ZoomOut,
-    ZoomReset, PRIMARY_MOD_LABEL,
+    ArmAdjust, ArmApprove, CloseTab, CycleTheme, DismissOverlay, NewSession, OpenPalette,
+    OpenSettings, QuitApp, RefreshDaemon, ToggleDiffMode, ToggleProofFold, ToggleTearOff, ZoomIn,
+    ZoomOut, ZoomReset, PRIMARY_MOD_LABEL,
 };
 use crate::connection::DaemonConnection;
 use crate::theme::{mono_font_family, ui_font_family, DesktopTheme, ZOOM_STEP};
@@ -110,8 +110,10 @@ impl TearOffWindow {
         });
         let workflow_canvas =
             cx.new(|cx| WorkflowCanvasView::new(store.clone(), connection.clone(), cx));
-        let factory_view =
-            cx.new(|cx| FactoryWorkspaceView::new(store.clone(), connection.clone(), cx));
+        let factory_view = cx.new(|cx| {
+            FactoryWorkspaceView::new(store.clone(), connection.clone(), cx)
+                .with_confirmation(confirmation.clone(), origin)
+        });
 
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
 
@@ -229,7 +231,10 @@ impl TearOffWindow {
 
 impl Render for TearOffWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.store.read(cx).theme;
+        let (theme, maintenance_reason) = {
+            let s = self.store.read(cx);
+            (s.theme, s.maintenance_reason.clone())
+        };
 
         let header = div()
             .flex()
@@ -295,6 +300,49 @@ impl Render for TearOffWindow {
             factory_view: &self.factory_view,
         };
         let body = render_tab_body(&self.tab, &self.store, &self.connection, hosts, cx);
+        let maintenance_banner = maintenance_reason.map(|reason| {
+            div()
+                .id("tearoff-maintenance-banner")
+                .px(theme.space(Space::Md))
+                .py(theme.space(Space::Xs))
+                .bg(theme.tone_warning_bg())
+                .border_b_1()
+                .border_color(theme.tone_warning_fg())
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(theme.space(Space::Sm))
+                .child(
+                    div()
+                        .text_size(theme.type_px(TypeRole::Caption))
+                        .text_color(theme.tone_warning_fg())
+                        .child(SharedString::from(format!("Maintenance mode: {reason}"))),
+                )
+                .child(
+                    div()
+                        .id("tearoff-open-migrations-btn")
+                        .cursor_pointer()
+                        .px(theme.space(Space::Sm))
+                        .py(theme.space(Space::Xxs))
+                        .rounded(theme.radius(RadiusStep::Xs))
+                        .bg(theme.surface_base())
+                        .border_1()
+                        .border_color(theme.tone_warning_fg())
+                        .text_size(theme.type_px(TypeRole::Caption))
+                        .text_color(theme.tone_warning_fg())
+                        .child("Open Migrations")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.store.update(cx, |s, cx| {
+                                s.open_factory_tab(FactorySection::Migrations);
+                                cx.notify();
+                            });
+                            this.connection.update(cx, |c, cx| {
+                                c.hydrate_factory_section(FactorySection::Migrations, cx);
+                            });
+                        })),
+                )
+        });
 
         div()
             .id("tearoff-window-root")
@@ -333,6 +381,20 @@ impl Render for TearOffWindow {
                     cx.notify();
                 });
             }))
+            .on_action(cx.listener(|this, _: &NewSession, _, cx| {
+                let target_section = if this.store.read(cx).maintenance_reason.is_some() {
+                    FactorySection::Migrations
+                } else {
+                    FactorySection::StartRun
+                };
+                this.store.update(cx, |s, cx| {
+                    s.open_factory_tab(target_section);
+                    cx.notify();
+                });
+                this.connection.update(cx, |c, cx| {
+                    c.hydrate_factory_section(target_section, cx);
+                });
+            }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 this.store.update(cx, |s, cx| {
                     s.open_factory_tab(FactorySection::Settings);
@@ -360,6 +422,14 @@ impl Render for TearOffWindow {
                         .is_some_and(|a| a.source_window == origin)
                     {
                         s.disarm_confirmation();
+                        handled = true;
+                        cx.notify();
+                    } else if s
+                        .armed_migration_confirmation
+                        .as_ref()
+                        .is_some_and(|a| a.source_window == origin)
+                    {
+                        s.disarm_migration_confirmation();
                         handled = true;
                         cx.notify();
                     }
@@ -405,6 +475,7 @@ impl Render for TearOffWindow {
                 cx.quit();
             }))
             .child(header)
+            .children(maintenance_banner)
             .child(body)
             .child(self.palette.clone())
             .child(self.confirmation.clone())
@@ -529,8 +600,9 @@ pub fn render_tab_body(
         (s.theme, s.operational_state.clone())
     };
 
+    let is_control_plane = matches!(tab.kind, TabKind::FactoryView { .. });
     match op_state {
-        OperationalState::Loading => {
+        OperationalState::Loading if !is_control_plane => {
             return render_state_panel(
                 &theme,
                 "Loading daemon state...",
@@ -545,19 +617,29 @@ pub fn render_tab_body(
                 TabKind::FactoryView { .. } | TabKind::Workflow { .. }
             ) =>
         {
+            let st_open = store.clone();
             let conn = connection.clone();
             return render_state_panel(
                 &theme,
                 "No active runs",
                 "Start a workflow run or drag a local git repository folder onto the left dock.",
-                Some("Refresh"),
+                Some("Start Run"),
                 Some(std::rc::Rc::new(move |cx: &mut App| {
-                    conn.update(cx, |c, cx| c.refresh_all(cx));
+                    st_open.update(cx, |s, cx| {
+                        s.open_factory_tab(FactorySection::StartRun);
+                        cx.notify();
+                    });
+                    conn.update(cx, |c, cx| {
+                        c.hydrate_factory_section(FactorySection::StartRun, cx)
+                    });
                 })),
             );
         }
         OperationalState::Error(ref msg)
-            if !matches!(tab.kind, TabKind::File { .. } | TabKind::Workflow { .. }) =>
+            if !matches!(
+                tab.kind,
+                TabKind::File { .. } | TabKind::Workflow { .. } | TabKind::FactoryView { .. }
+            ) =>
         {
             let conn = connection.clone();
             return render_state_panel(

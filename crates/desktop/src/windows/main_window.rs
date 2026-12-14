@@ -49,8 +49,8 @@ use crate::views::palette::PaletteOverlay;
 use crate::views::session_view::AgentDockView;
 use crate::windows::tearoff::{execute_canonical_tear_off, render_tab_body, TabViewHosts};
 use crate::workspace::{
-    run_status_glyph, DesktopStore, FactorySection, FocusedPane, OperationalState, TabKind,
-    WindowOrigin, WorktreeFileStatus,
+    run_status_glyph, DesktopStore, FactorySection, FocusedPane, TabKind, WindowOrigin,
+    WorktreeFileStatus,
 };
 
 /// Unified custom titlebar height in logical pixels (`38px`).
@@ -184,8 +184,10 @@ impl MainWindow {
         });
         let workflow_canvas =
             cx.new(|cx| WorkflowCanvasView::new(store.clone(), connection.clone(), cx));
-        let factory_view =
-            cx.new(|cx| FactoryWorkspaceView::new(store.clone(), connection.clone(), cx));
+        let factory_view = cx.new(|cx| {
+            FactoryWorkspaceView::new(store.clone(), connection.clone(), cx)
+                .with_confirmation(confirmation.clone(), WindowOrigin::Main)
+        });
         let split_plan_review = cx.new(|cx| {
             PlanReviewView::new(
                 store.clone(),
@@ -197,8 +199,10 @@ impl MainWindow {
         });
         let split_workflow_canvas =
             cx.new(|cx| WorkflowCanvasView::new(store.clone(), connection.clone(), cx));
-        let split_factory_view =
-            cx.new(|cx| FactoryWorkspaceView::new(store.clone(), connection.clone(), cx));
+        let split_factory_view = cx.new(|cx| {
+            FactoryWorkspaceView::new(store.clone(), connection.clone(), cx)
+                .with_confirmation(confirmation.clone(), WindowOrigin::Main)
+        });
 
         let store_for_tear = store.clone();
         let conn_for_tear = connection.clone();
@@ -690,7 +694,7 @@ impl MainWindow {
             .unwrap_or_default();
         let active_file = s.active_session().and_then(|sess| sess.open_file.clone());
         let ctx_menu_run = s.context_menu_run.clone();
-        let is_readonly = matches!(s.operational_state, OperationalState::ReadOnly(_));
+        let is_readonly = s.is_read_only();
 
         let mut sessions_list = div()
             .flex()
@@ -1032,10 +1036,7 @@ impl MainWindow {
             .border_r_1()
             .border_color(theme.border_subtle())
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                if matches!(
-                    this.store.read(cx).operational_state,
-                    OperationalState::ReadOnly(_)
-                ) {
+                if this.store.read(cx).is_read_only() {
                     return;
                 }
                 for path in paths.paths() {
@@ -1121,11 +1122,9 @@ impl MainWindow {
                     .flex_wrap()
                     .gap(theme.space(surco_tokens::Space::Xs))
                     .children(FactorySection::ALL.into_iter().map(|sec| {
+                        let slug = sec.label().to_ascii_lowercase().replace(' ', "-");
                         div()
-                            .id(SharedString::from(format!(
-                                "left-dock-sec-{}",
-                                sec.label().to_ascii_lowercase()
-                            )))
+                            .id(SharedString::from(format!("left-dock-sec-{slug}")))
                             .cursor_pointer()
                             .px(theme.space(surco_tokens::Space::Sm))
                             .py(theme.space(surco_tokens::Space::Xxs))
@@ -1234,6 +1233,8 @@ impl MainWindow {
                             st.focused_pane = FocusedPane::Center;
                             cx.notify();
                         });
+                        this.connection
+                            .update(cx, |c, cx| c.hydrate_active_tab_if_missing(cx));
                     }))
                     .child(
                         div()
@@ -1265,6 +1266,8 @@ impl MainWindow {
                                     st.active_session_mut().close_tab(idx);
                                     cx.notify();
                                 });
+                                this.connection
+                                    .update(cx, |c, cx| c.hydrate_active_tab_if_missing(cx));
                             })),
                     ),
             );
@@ -1415,16 +1418,116 @@ impl MainWindow {
             .as_ref()
             .map(|tab| render_tab_body(tab, &self.store, &self.connection, primary_hosts, cx))
             .unwrap_or_else(|| {
+                let maintenance_msg = self.store.read(cx).maintenance_reason.clone();
                 div()
                     .flex_1()
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
-                    .text_size(theme.scaled(12.5))
-                    .text_color(theme.ink_muted())
-                    .child(SharedString::from(format!(
-                        "Press {PRIMARY_MOD_LABEL}+K to switch sessions or open a file."
-                    )))
+                    .gap(theme.space(Space::Md))
+                    .p(theme.space(Space::Xl))
+                    .child(
+                        div()
+                            .text_size(theme.scaled(13.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.ink_primary())
+                            .child(if let Some(ref reason) = maintenance_msg {
+                                SharedString::from(format!("Maintenance mode: {reason}"))
+                            } else {
+                                SharedString::from(format!(
+                                    "Press {PRIMARY_MOD_LABEL}+K to switch sessions or launch a run."
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(theme.space(Space::Sm))
+                            .child(
+                                div()
+                                    .id("empty-center-start-run-btn")
+                                    .cursor_pointer()
+                                    .px(theme.space(Space::Md))
+                                    .py(theme.space(Space::Xs))
+                                    .rounded(theme.radius(RadiusStep::Sm))
+                                    .bg(theme.control_primary_bg())
+                                    .hover(|st| st.bg(theme.control_primary_highlight()))
+                                    .text_size(theme.scaled(12.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.control_primary_ink())
+                                    .child(if maintenance_msg.is_some() {
+                                        "Open Migrations"
+                                    } else {
+                                        "Start Run"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let target = if maintenance_msg.is_some() {
+                                            FactorySection::Migrations
+                                        } else {
+                                            FactorySection::StartRun
+                                        };
+                                        this.store.update(cx, |st, cx| {
+                                            st.open_factory_tab(target);
+                                            cx.notify();
+                                        });
+                                        this.connection
+                                            .update(cx, |c, cx| c.hydrate_factory_section(target, cx));
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("empty-center-settings-btn")
+                                    .cursor_pointer()
+                                    .px(theme.space(Space::Md))
+                                    .py(theme.space(Space::Xs))
+                                    .rounded(theme.radius(RadiusStep::Sm))
+                                    .border_1()
+                                    .border_color(theme.border_default())
+                                    .bg(theme.surface_raised())
+                                    .hover(|st| st.bg(theme.control_highlight()))
+                                    .text_size(theme.scaled(12.5))
+                                    .text_color(theme.ink_primary())
+                                    .child("Settings")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.store.update(cx, |st, cx| {
+                                            st.open_factory_tab(FactorySection::Settings);
+                                            cx.notify();
+                                        });
+                                        this.connection.update(cx, |c, cx| {
+                                            c.hydrate_factory_section(FactorySection::Settings, cx);
+                                        });
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("empty-center-migrations-btn")
+                                    .cursor_pointer()
+                                    .px(theme.space(Space::Md))
+                                    .py(theme.space(Space::Xs))
+                                    .rounded(theme.radius(RadiusStep::Sm))
+                                    .border_1()
+                                    .border_color(theme.border_default())
+                                    .bg(theme.surface_raised())
+                                    .hover(|st| st.bg(theme.control_highlight()))
+                                    .text_size(theme.scaled(12.5))
+                                    .text_color(theme.ink_primary())
+                                    .child("Migrations")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.store.update(cx, |st, cx| {
+                                            st.open_factory_tab(FactorySection::Migrations);
+                                            cx.notify();
+                                        });
+                                        this.connection.update(cx, |c, cx| {
+                                            c.hydrate_factory_section(
+                                                FactorySection::Migrations,
+                                                cx,
+                                            );
+                                        });
+                                    })),
+                            ),
+                    )
                     .into_any_element()
             });
 
@@ -1558,6 +1661,7 @@ impl MainWindow {
         let zoom_label = theme.zoom_percent_label();
         let theme_label = theme.mode.label();
         let op_badge = s.operational_state.badge_label();
+        let in_maintenance = s.maintenance_reason.is_some();
         let notice = s.status_notice.clone();
 
         div()
@@ -1593,6 +1697,13 @@ impl MainWindow {
                             div()
                                 .text_color(theme.tone_warning_fg())
                                 .child(SharedString::from(format!("◆ {pending} pending"))),
+                        )
+                    })
+                    .when(in_maintenance, |row| {
+                        row.child(
+                            div()
+                                .text_color(theme.tone_warning_fg())
+                                .child("[Maintenance]"),
                         )
                     })
                     .when_some(op_badge, |row, badge| {
@@ -1725,6 +1836,8 @@ impl MainWindow {
                                 st.focused_pane = FocusedPane::Center;
                                 cx.notify();
                             });
+                            this.connection
+                                .update(cx, |c, cx| c.hydrate_active_tab_if_missing(cx));
                             cx.notify();
                         }))
                         .child(
@@ -1997,14 +2110,26 @@ impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let frame_start = Instant::now();
 
-        let (theme, left_open, left_px, right_open, right_px) = {
+        let (theme, left_open, left_px, right_open, right_px, maintenance_banner_info) = {
             let s = self.store.read(cx);
+            let maint_info = s.maintenance_reason.clone().map(|reason| {
+                let blocking = s.migration_plan.as_ref().map_or(0, |plan| {
+                    plan.items
+                        .iter()
+                        .filter(|i| {
+                            i.severity == yunta_protocol::views::MigrationSeverity::Blocking
+                        })
+                        .count()
+                });
+                (reason, blocking)
+            });
             (
                 s.theme,
                 s.left_dock_open,
                 s.left_dock_px,
                 s.right_dock_open,
                 s.right_dock_px,
+                maint_info,
             )
         };
         let compact_focus_frame = f32::from(window.bounds().size.width) < FOCUS_FRAME_BREAKPOINT_PX;
@@ -2014,6 +2139,61 @@ impl Render for MainWindow {
         let show_right_drawer = right_open && compact_focus_frame;
 
         let titlebar = self.render_titlebar(cx);
+        let maintenance_banner = maintenance_banner_info.map(|(reason, blocking_count)| {
+            let suffix = if blocking_count == 1 {
+                " (1 blocking migration)".to_string()
+            } else if blocking_count > 1 {
+                format!(" ({blocking_count} blocking migrations)")
+            } else {
+                String::new()
+            };
+            div()
+                .id("main-maintenance-banner")
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(theme.space(Space::Md))
+                .px(theme.space(Space::Md))
+                .py(theme.space(Space::Xs))
+                .bg(theme.tone_warning_bg())
+                .border_b_1()
+                .border_color(theme.tone_warning_fg())
+                .child(
+                    div()
+                        .text_size(theme.scaled(12.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.tone_warning_fg())
+                        .child(SharedString::from(format!(
+                            "Maintenance mode active{suffix}: {reason}"
+                        ))),
+                )
+                .child(
+                    div()
+                        .id("main-maintenance-open-migrations-btn")
+                        .cursor_pointer()
+                        .px(theme.space(Space::Sm))
+                        .py(theme.space(Space::Xxs))
+                        .rounded(theme.radius(RadiusStep::Xs))
+                        .bg(theme.surface_base())
+                        .border_1()
+                        .border_color(theme.tone_warning_fg())
+                        .hover(|st| st.bg(theme.control_highlight()))
+                        .text_size(theme.type_px(TypeRole::Caption))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.ink_primary())
+                        .child("Open Migrations")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.store.update(cx, |st, cx| {
+                                st.open_factory_tab(FactorySection::Migrations);
+                                cx.notify();
+                            });
+                            this.connection.update(cx, |c, cx| {
+                                c.hydrate_factory_section(FactorySection::Migrations, cx);
+                            });
+                        })),
+                )
+        });
         let left_dock = show_left_inline.then(|| self.render_left_dock(cx));
         let left_splitter = show_left_inline.then(|| {
             div()
@@ -2157,6 +2337,8 @@ impl Render for MainWindow {
                     sess.close_tab(idx);
                     cx.notify();
                 });
+                this.connection
+                    .update(cx, |c, cx| c.hydrate_active_tab_if_missing(cx));
             }))
             .on_action(cx.listener(|this, _: &NextTab, _, cx| {
                 this.store.update(cx, |s, cx| {
@@ -2166,6 +2348,8 @@ impl Render for MainWindow {
                     }
                     cx.notify();
                 });
+                this.connection
+                    .update(cx, |c, cx| c.hydrate_active_tab_if_missing(cx));
             }))
             .on_action(cx.listener(|this, _: &PrevTab, _, cx| {
                 this.store.update(cx, |s, cx| {
@@ -2179,6 +2363,8 @@ impl Render for MainWindow {
                     }
                     cx.notify();
                 });
+                this.connection
+                    .update(cx, |c, cx| c.hydrate_active_tab_if_missing(cx));
             }))
             .on_action(cx.listener(|this, _: &FocusSessions, _, cx| {
                 this.store.update(cx, |s, cx| {
@@ -2210,10 +2396,7 @@ impl Render for MainWindow {
                     .update(cx, |dock, cx| dock.focus_composer(window, cx));
             }))
             .on_action(cx.listener(|this, _: &InterruptSession, _, cx| {
-                if matches!(
-                    this.store.read(cx).operational_state,
-                    OperationalState::ReadOnly(_)
-                ) {
+                if this.store.read(cx).is_read_only() {
                     return;
                 }
                 if let Some(rid) = this.store.read(cx).active_run().map(|r| r.id.clone()) {
@@ -2255,8 +2438,19 @@ impl Render for MainWindow {
                     cx.notify();
                 });
             }))
-            .on_action(cx.listener(|this, _: &NewSession, window, cx| {
-                this.toggle_palette(window, cx);
+            .on_action(cx.listener(|this, _: &NewSession, _, cx| {
+                let target_section = if this.store.read(cx).maintenance_reason.is_some() {
+                    FactorySection::Migrations
+                } else {
+                    FactorySection::StartRun
+                };
+                this.store.update(cx, |s, cx| {
+                    s.open_factory_tab(target_section);
+                    cx.notify();
+                });
+                this.connection.update(cx, |c, cx| {
+                    c.hydrate_factory_section(target_section, cx);
+                });
             }))
             .on_action(cx.listener(|this, _: &ArmApprove, window, cx| {
                 this.arm_active_decision(false, window, cx);
@@ -2318,6 +2512,13 @@ impl Render for MainWindow {
                     {
                         s.disarm_confirmation();
                         handled = true;
+                    } else if s
+                        .armed_migration_confirmation
+                        .as_ref()
+                        .is_some_and(|a| a.source_window == WindowOrigin::Main)
+                    {
+                        s.disarm_migration_confirmation();
+                        handled = true;
                     }
                     if handled {
                         cx.notify();
@@ -2332,6 +2533,7 @@ impl Render for MainWindow {
                 cx.quit();
             }))
             .child(titlebar)
+            .children(maintenance_banner)
             .child(
                 div()
                     .flex_1()

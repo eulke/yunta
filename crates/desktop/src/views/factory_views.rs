@@ -1,9 +1,10 @@
-//! On-demand control-plane workstation views (`Work`, `Health`, `Knowledge`,
-//! `Settings`, `Packs`, and `Providers`) reachable via `Cmd+K` or `Cmd+,`.
+//! On-demand control-plane workstation views (`Start Run`, `Work`, `Health`,
+//! `Knowledge`, `Settings`, `Migrations`, `Packs`, and `Providers`) reachable
+//! via `Cmd+K`, `Cmd+N`, or `Cmd+,`.
 //!
 //! Every view honors all seven [`OperationalState`] modes (including calm
-//! `PolicyOff` notices and `ReadOnly` mutation locks) and renders Health
-//! telemetry with GPU `PathBuilder` charts paired with a tabular toggle.
+//! `PolicyOff` notices and `ReadOnly` / non-Admin mutation locks) and renders
+//! Health telemetry with GPU `PathBuilder` charts paired with a tabular toggle.
 
 use std::time::{Duration, Instant};
 
@@ -22,15 +23,21 @@ use yunta_domain::metrics::{
     EconomicsMetrics, FlowMetrics, HarnessHealthMetrics, QualityReworkMetrics,
 };
 use yunta_protocol::methods::Method;
-use yunta_protocol::views::ExpectedRevision;
+use yunta_protocol::views::{
+    ExpectedRevision, MigrationSeverity, ModelDiscoverySource, PendingMigrationView,
+    PreflightIssue, PreflightIssueKind, ProjectInitView, ProviderModelCatalogView,
+    RemediationAction,
+};
 
 use crate::connection::DaemonConnection;
 use crate::syntax::{build_unified_diff, highlight_lines_for_language, DiffLineKind, LanguageId};
 use crate::theme::{mono_font_family, DesktopTheme};
+use crate::views::confirmation::ConfirmationSheet;
 use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::workspace::{
-    format_run_status, run_status_glyph, ConfigScope, DesktopStore, FactorySection,
-    OperationalState, WorkSubtab, CONFIRMATION_ARM_LOCK_MS,
+    format_migration_domain, format_migration_risk, format_run_status, run_status_glyph,
+    ConfigScope, DesktopStore, FactorySection, OperationalState, WindowOrigin, WorkSubtab,
+    CONFIRMATION_ARM_LOCK_MS,
 };
 
 /// Top header strip height inside factory control-plane views (`36px`).
@@ -41,6 +48,9 @@ const HEALTH_CHART_HEIGHT_PX: f32 = 64.0;
 
 /// Maximum highlighted lines displayed in the Settings YAML preview (`300` lines).
 const MAX_SETTINGS_PREVIEW_LINES: usize = 300;
+
+/// Caps diff/SQL preview lines per migration card so large patches remain scannable without layout lag.
+const MAX_MIGRATION_CARD_PREVIEW_LINES: usize = 80;
 
 /// Two-step inline confirmation arm for destructive control-plane mutations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,12 +65,18 @@ pub enum PendingDestructiveAction {
     OverwriteConfig(ConfigScope),
 }
 
-/// Stateful GPUI entity rendering all six on-demand factory control-plane views.
+/// Stateful GPUI entity rendering all eight on-demand factory control-plane views.
 pub struct FactoryWorkspaceView {
     store: Entity<DesktopStore>,
     connection: Entity<DaemonConnection>,
+    confirmation: Option<Entity<ConfirmationSheet>>,
+    origin: WindowOrigin,
     active_section: FactorySection,
     focus: FocusHandle,
+    start_workflow_input: Entity<TextInput>,
+    start_request_input: Entity<TextInput>,
+    last_start_workflow: String,
+    last_start_request: String,
     knowledge_search_input: Entity<TextInput>,
     settings_input: Entity<TextInput>,
     last_settings_scope: ConfigScope,
@@ -83,6 +99,23 @@ impl FactoryWorkspaceView {
         cx: &mut Context<Self>,
     ) -> Self {
         let theme = store.read(cx).theme;
+        let start_workflow_input = cx.new(|cx| {
+            TextInput::new(
+                "Workflow name (Enter to check preflight)...",
+                false,
+                theme,
+                cx,
+            )
+        });
+        let start_request_input = cx.new(|cx| {
+            TextInput::new(
+                "Describe the change or task for this run...",
+                true,
+                theme,
+                cx,
+            )
+            .with_submit_on_enter(false)
+        });
         let knowledge_search_input = cx.new(|cx| {
             TextInput::new(
                 "Search authorized knowledge sources (Enter to search)...",
@@ -94,6 +127,36 @@ impl FactoryWorkspaceView {
         let settings_input = cx.new(|cx| {
             TextInput::new("YAML configuration...", true, theme, cx).with_submit_on_enter(false)
         });
+
+        let conn_wf = connection.clone();
+        cx.subscribe(
+            &start_workflow_input,
+            move |this, _, event, cx| match event {
+                TextInputEvent::Changed(wf) => {
+                    this.last_start_workflow = wf.clone();
+                    conn_wf.update(cx, |c, cx| {
+                        c.invalidate_preflight_for_workflow_edit(wf.clone(), cx);
+                    });
+                }
+                TextInputEvent::Submitted(wf) => {
+                    this.last_start_workflow = wf.clone();
+                    conn_wf.update(cx, |c, cx| c.run_preflight(wf.clone(), cx));
+                }
+                TextInputEvent::Cancelled => {}
+            },
+        )
+        .detach();
+
+        let store_req = store.clone();
+        cx.subscribe(&start_request_input, move |this, _, event, cx| {
+            if let TextInputEvent::Changed(req) = event {
+                this.last_start_request = req.clone();
+                store_req.update(cx, |s, _| {
+                    s.start_run_request = req.clone();
+                });
+            }
+        })
+        .detach();
 
         let store_k = store.clone();
         let conn_k = connection.clone();
@@ -115,14 +178,12 @@ impl FactoryWorkspaceView {
         let store_s = store.clone();
         cx.subscribe(&settings_input, move |this, _, event, cx| {
             if let TextInputEvent::Changed(text) = event {
-                let (scope, is_readonly) = {
+                let (scope, can_edit) = {
                     let s = store_s.read(cx);
-                    (
-                        s.active_settings_scope,
-                        matches!(s.operational_state, OperationalState::ReadOnly(_)),
-                    )
+                    let sc = s.active_settings_scope;
+                    (sc, s.can_edit_config(sc))
                 };
-                if is_readonly {
+                if !can_edit {
                     return;
                 }
                 this.last_settings_yaml = text.clone();
@@ -142,10 +203,15 @@ impl FactoryWorkspaceView {
 
         cx.observe(&store, |this, store, cx| {
             let theme = store.read(cx).theme;
+            this.start_workflow_input
+                .update(cx, |i, _| i.set_theme(theme));
+            this.start_request_input
+                .update(cx, |i, _| i.set_theme(theme));
             this.knowledge_search_input
                 .update(cx, |i, _| i.set_theme(theme));
             this.settings_input.update(cx, |i, _| i.set_theme(theme));
             this.sync_settings_input(cx);
+            this.sync_start_run_inputs(cx);
             this.prune_stale_destructive_arm(cx);
             cx.notify();
         })
@@ -154,8 +220,14 @@ impl FactoryWorkspaceView {
         Self {
             store,
             connection,
+            confirmation: None,
+            origin: WindowOrigin::Main,
             active_section: FactorySection::Work,
             focus: cx.focus_handle(),
+            start_workflow_input,
+            start_request_input,
+            last_start_workflow: String::new(),
+            last_start_request: String::new(),
             knowledge_search_input,
             settings_input,
             last_settings_scope: ConfigScope::Project,
@@ -165,7 +237,20 @@ impl FactoryWorkspaceView {
         }
     }
 
-    /// Binds this entity to `section` and keeps Settings editor state synchronized.
+    /// Attaches the owning window's Layer 2 [`ConfirmationSheet`] so migration actions
+    /// arm and focus the confirmation dialog directly in the originating window.
+    #[must_use]
+    pub fn with_confirmation(
+        mut self,
+        confirmation: Entity<ConfirmationSheet>,
+        origin: WindowOrigin,
+    ) -> Self {
+        self.confirmation = Some(confirmation);
+        self.origin = origin;
+        self
+    }
+
+    /// Binds this entity to `section` and keeps Settings and Start Run inputs synchronized.
     pub fn bind_section(&mut self, section: FactorySection, cx: &mut Context<Self>) {
         if self.active_section != section {
             self.disarm_destructive();
@@ -173,6 +258,64 @@ impl FactoryWorkspaceView {
         self.active_section = section;
         if section == FactorySection::Settings {
             self.sync_settings_input(cx);
+        } else if section == FactorySection::StartRun {
+            self.sync_start_run_inputs(cx);
+        }
+    }
+
+    /// Returns the Start Run workflow text input entity.
+    #[must_use]
+    pub fn start_workflow_input(&self) -> &Entity<TextInput> {
+        &self.start_workflow_input
+    }
+
+    /// Returns the Start Run request text input entity.
+    #[must_use]
+    pub fn start_request_input(&self) -> &Entity<TextInput> {
+        &self.start_request_input
+    }
+
+    /// Launches the currently preflight-validated Start Run workflow using live store inputs.
+    pub fn trigger_start_run(&self, cx: &mut Context<Self>) {
+        let (wf_live, req_live, allowed) = {
+            let s = self.store.read(cx);
+            let wf = s.effective_start_workflow();
+            let ready = !wf.is_empty()
+                && s.start_preflight
+                    .as_ref()
+                    .is_some_and(|p| p.ok && p.workflow == wf);
+            let ok = s.can_start_run()
+                && !s.start_run_preflight_loading
+                && !s.start_run_submitting
+                && ready;
+            (wf, s.start_run_request.clone(), ok)
+        };
+        if allowed {
+            self.connection.update(cx, |c, cx| {
+                c.start_run(wf_live, req_live, cx);
+            });
+        }
+    }
+
+    fn arm_migration_sheet(
+        &self,
+        items: Vec<PendingMigrationView>,
+        include_advisory: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let origin = self.origin;
+        let armed = self.store.update(cx, |s, cx| {
+            s.arm_migration_confirmation(items, include_advisory, origin, Instant::now());
+            cx.notify();
+            s.armed_migration_confirmation
+                .as_ref()
+                .is_some_and(|a| a.source_window == origin)
+        });
+        if armed {
+            if let Some(ref sheet) = self.confirmation {
+                sheet.update(cx, |sh, cx| sh.focus_dialog(window, cx));
+            }
         }
     }
 
@@ -214,7 +357,7 @@ impl FactoryWorkspaceView {
 
     fn is_destructive_target_valid(&self, action: &PendingDestructiveAction, cx: &App) -> bool {
         let s = self.store.read(cx);
-        if matches!(s.operational_state, OperationalState::ReadOnly(_)) {
+        if s.is_read_only() {
             return false;
         }
         match action {
@@ -240,6 +383,7 @@ impl FactoryWorkspaceView {
             PendingDestructiveAction::OverwriteConfig(scope) => {
                 self.active_section == FactorySection::Settings
                     && s.active_settings_scope == *scope
+                    && s.can_edit_config(*scope)
                     && s.config_editors
                         .get(scope)
                         .is_some_and(|e| !e.read_only && e.conflict_notice.is_some())
@@ -319,7 +463,7 @@ impl FactoryWorkspaceView {
     }
 
     fn sync_settings_input(&mut self, cx: &mut Context<Self>) {
-        let (scope, text, read_only, global_readonly) = {
+        let (scope, text, read_only, can_edit, is_remote) = {
             let s = self.store.read(cx);
             let sc = s.active_settings_scope;
             let ed = s.config_editors.get(&sc);
@@ -327,28 +471,878 @@ impl FactoryWorkspaceView {
                 sc,
                 ed.map(|e| e.draft_source.clone()).unwrap_or_default(),
                 ed.is_none_or(|e| e.read_only),
-                matches!(s.operational_state, OperationalState::ReadOnly(_)),
+                s.can_edit_config(sc),
+                s.active_daemon.is_remote,
             )
         };
-        let disabled = read_only || global_readonly;
+        let disabled = read_only || !can_edit;
+        let placeholder = if scope == ConfigScope::Organization {
+            "Read-only organization ceiling"
+        } else if scope == ConfigScope::Person && is_remote {
+            "Personal config is available only on a local daemon"
+        } else if !can_edit {
+            "Administrator role is required to edit configuration"
+        } else {
+            "YAML configuration..."
+        };
         if scope != self.last_settings_scope || text != self.last_settings_yaml {
             self.last_settings_scope = scope;
             self.last_settings_yaml = text.clone();
             self.settings_input.update(cx, |inp, cx| {
-                inp.set_disabled(
-                    disabled,
-                    Some(if scope == ConfigScope::Organization {
-                        "Read-only organization ceiling".to_string()
-                    } else {
-                        "YAML configuration...".to_string()
-                    }),
-                );
+                inp.set_disabled(disabled, Some(placeholder.to_string()));
                 inp.set_text(text, cx);
             });
         } else {
             self.settings_input
-                .update(cx, |inp, _| inp.set_disabled(disabled, None));
+                .update(cx, |inp, _| inp.set_disabled(disabled, Some(placeholder.to_string())));
         }
+    }
+
+    fn sync_start_run_inputs(&mut self, cx: &mut Context<Self>) {
+        let (wf, req, can_start) = {
+            let s = self.store.read(cx);
+            (
+                s.start_run_workflow.clone(),
+                s.start_run_request.clone(),
+                s.can_start_run(),
+            )
+        };
+        if wf != self.last_start_workflow {
+            self.last_start_workflow = wf.clone();
+            self.start_workflow_input.update(cx, |inp, cx| {
+                inp.set_disabled(!can_start, None);
+                inp.set_text(wf, cx);
+            });
+        } else {
+            self.start_workflow_input
+                .update(cx, |inp, _| inp.set_disabled(!can_start, None));
+        }
+        if req != self.last_start_request {
+            self.last_start_request = req.clone();
+            self.start_request_input.update(cx, |inp, cx| {
+                inp.set_disabled(!can_start, None);
+                inp.set_text(req, cx);
+            });
+        } else {
+            self.start_request_input
+                .update(cx, |inp, _| inp.set_disabled(!can_start, None));
+        }
+    }
+
+    fn render_start_run(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let (
+            workflows,
+            active_wf,
+            preflight_opt,
+            preflight_loading,
+            start_submitting,
+            start_err,
+            init_preview,
+            init_preview_loading,
+            init_submitting,
+            init_show_yaml,
+            can_start,
+            is_read_only,
+            connected_role_known,
+            is_admin,
+            maintenance_reason,
+        ) = {
+            let s = self.store.read(cx);
+            (
+                s.workflows.clone(),
+                s.effective_start_workflow(),
+                s.start_preflight.clone(),
+                s.start_run_preflight_loading,
+                s.start_run_submitting,
+                s.start_run_error.clone(),
+                s.init_preview.clone(),
+                s.init_preview_loading,
+                s.init_submitting,
+                s.init_show_yaml,
+                s.can_start_run(),
+                s.is_read_only(),
+                s.connected_role.is_some(),
+                s.is_admin(),
+                s.maintenance_reason.clone(),
+            )
+        };
+
+        let preflight_matches_wf = preflight_opt
+            .as_ref()
+            .is_some_and(|p| p.workflow == active_wf);
+        let preflight_ready = !active_wf.is_empty()
+            && preflight_matches_wf
+            && preflight_opt.as_ref().is_some_and(|p| p.ok);
+        let can_launch = can_start && !preflight_loading && !start_submitting && preflight_ready;
+
+        let mut col = div()
+            .id("factory-start-run-scroll")
+            .flex_1()
+            .overflow_y_scroll()
+            .p(theme.space(Space::Lg))
+            .flex()
+            .flex_col()
+            .gap(theme.space(Space::Md));
+
+        col = col.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(section_label("START WORKFLOW RUN", theme))
+                .child(small_btn(
+                    "start-run-recheck-btn",
+                    "Recheck Preflight",
+                    can_start && !preflight_loading && !start_submitting,
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        let wf = this.store.read(cx).effective_start_workflow();
+                        this.connection
+                            .update(cx, |c, cx| c.run_preflight(wf, cx));
+                    }),
+                )),
+        );
+
+        if !can_start && maintenance_reason.is_none() {
+            let role_msg = if !connected_role_known && !is_read_only {
+                "Connecting to daemon and checking role permissions..."
+            } else {
+                "Read-only role: starting workflow runs is disabled."
+            };
+            col = col.child(
+                div()
+                    .p(theme.space(Space::Md))
+                    .rounded(theme.radius(RadiusStep::Sm))
+                    .bg(theme.tone_warning_bg())
+                    .border_1()
+                    .border_color(theme.tone_warning_fg())
+                    .text_size(theme.scaled(12.5))
+                    .text_color(theme.tone_warning_fg())
+                    .child(role_msg),
+            );
+        }
+
+        // Workflow selector pills + custom workflow input
+        let mut wf_card = div()
+            .p(theme.space(Space::Md))
+            .rounded(theme.radius(RadiusStep::Sm))
+            .bg(theme.surface_raised())
+            .border_1()
+            .border_color(theme.border_subtle())
+            .flex()
+            .flex_col()
+            .gap(theme.space(Space::Sm))
+            .child(section_label("WORKFLOW", theme));
+
+        if !workflows.is_empty() {
+            wf_card = wf_card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(theme.space(Space::Xs))
+                    .children(workflows.iter().map(|wf| {
+                        let wf_name = wf.name.clone();
+                        let selected = wf.name == active_wf;
+                        div()
+                            .id(SharedString::from(format!("start-wf-chip-{}", wf.name)))
+                            .cursor_pointer()
+                            .px(theme.space(Space::Sm))
+                            .py(theme.space(Space::Xxs))
+                            .rounded(theme.radius(RadiusStep::Xs))
+                            .bg(if selected {
+                                theme.control_selected()
+                            } else {
+                                theme.surface_base()
+                            })
+                            .border_1()
+                            .border_color(if selected {
+                                theme.control_selected_border()
+                            } else {
+                                theme.border_subtle()
+                            })
+                            .font_family(mono_font_family())
+                            .text_size(theme.type_px(TypeRole::Caption))
+                            .text_color(theme.ink_primary())
+                            .child(SharedString::from(wf.name.clone()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.connection
+                                    .update(cx, |c, cx| c.run_preflight(wf_name.clone(), cx));
+                            }))
+                    })),
+            );
+        }
+
+        wf_card = wf_card
+            .child(self.start_workflow_input.clone())
+            .child(section_label("REQUEST", theme))
+            .child(self.start_request_input.clone())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .pt(theme.space(Space::Xs))
+                    .child(
+                        div()
+                            .text_size(theme.type_px(TypeRole::Caption))
+                            .text_color(theme.ink_muted())
+                            .child(if start_submitting {
+                                "Starting workflow run..."
+                            } else if preflight_loading {
+                                "Checking workflow readiness..."
+                            } else if preflight_ready {
+                                "Preflight passed; ready to launch."
+                            } else if preflight_opt.is_none() {
+                                "Press Enter or click Recheck Preflight to check readiness."
+                            } else if !preflight_matches_wf {
+                                "Press Enter or click Recheck Preflight to validate this workflow."
+                            } else {
+                                "Resolve preflight blockers below before launching."
+                            }),
+                    )
+                    .child(primary_btn(
+                        "start-run-submit-btn",
+                        if start_submitting {
+                            "Starting Run..."
+                        } else {
+                            "Start Run"
+                        },
+                        can_launch,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.trigger_start_run(cx);
+                        }),
+                    )),
+            );
+        col = col.child(wf_card);
+
+        // Defensive raced `run.start` error banner with typed remediation CTA
+        if let Some(err) = start_err {
+            col = col.child(self.render_raced_start_error(&err, is_admin, init_submitting, theme, cx));
+        }
+
+        // Preflight status / structured blockers & inline remediations
+        if preflight_loading {
+            col = col.child(
+                div()
+                    .p(theme.space(Space::Md))
+                    .rounded(theme.radius(RadiusStep::Sm))
+                    .bg(theme.surface_raised())
+                    .border_1()
+                    .border_color(theme.border_subtle())
+                    .text_size(theme.scaled(12.5))
+                    .text_color(theme.ink_muted())
+                    .child("Running repository and workflow preflight check..."),
+            );
+        } else if let Some(report) = preflight_opt {
+            if !preflight_matches_wf {
+                col = col.child(
+                    div()
+                        .p(theme.space(Space::Md))
+                        .rounded(theme.radius(RadiusStep::Sm))
+                        .bg(theme.surface_raised())
+                        .border_1()
+                        .border_color(theme.border_subtle())
+                        .text_size(theme.scaled(12.0))
+                        .text_color(theme.ink_muted())
+                        .child("Workflow selection changed; press Enter or click Recheck Preflight to validate."),
+                );
+            } else if report.ok {
+                let mut ok_card = div()
+                    .p(theme.space(Space::Md))
+                    .rounded(theme.radius(RadiusStep::Sm))
+                    .bg(theme.tone_success_bg())
+                    .border_1()
+                    .border_color(theme.tone_success_fg())
+                    .flex()
+                    .flex_col()
+                    .gap(theme.space(Space::Xs))
+                    .child(
+                        div()
+                            .text_size(theme.scaled(12.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.tone_success_fg())
+                            .child(SharedString::from(format!(
+                                "Preflight ready for `{}` (base {})",
+                                report.workflow,
+                                if report.base_sha.is_empty() {
+                                    "HEAD"
+                                } else {
+                                    report.base_sha.as_str()
+                                }
+                            ))),
+                    );
+                for warn in &report.warnings {
+                    ok_card = ok_card.child(
+                        div()
+                            .text_size(theme.type_px(TypeRole::Caption))
+                            .text_color(theme.tone_warning_fg())
+                            .child(SharedString::from(format!("Warning: {warn}"))),
+                    );
+                }
+                col = col.child(ok_card);
+            } else {
+                let mut issues_col = div()
+                    .flex()
+                    .flex_col()
+                    .gap(theme.space(Space::Sm))
+                    .child(section_label("PREFLIGHT BLOCKERS", theme));
+
+                if report.issues.is_empty() {
+                    for err_line in &report.errors {
+                        issues_col = issues_col.child(
+                            div()
+                                .p(theme.space(Space::Md))
+                                .rounded(theme.radius(RadiusStep::Sm))
+                                .bg(theme.tone_danger_bg())
+                                .border_1()
+                                .border_color(theme.tone_danger_fg())
+                                .text_size(theme.scaled(12.0))
+                                .text_color(theme.tone_danger_fg())
+                                .child(SharedString::from(err_line.clone())),
+                        );
+                    }
+                } else {
+                    let mut rendered_init_preview = false;
+                    for (idx, issue) in report.issues.iter().enumerate() {
+                        let is_init_issue = matches!(
+                            issue.remediation,
+                            Some(RemediationAction::InitProject)
+                        ) || matches!(issue.kind, PreflightIssueKind::ProjectNotInitialized);
+                        let expand_init_box = is_init_issue && !rendered_init_preview;
+                        if expand_init_box {
+                            rendered_init_preview = true;
+                        }
+                        issues_col = issues_col.child(self.render_preflight_issue_card(
+                            idx,
+                            issue,
+                            is_admin,
+                            expand_init_box,
+                            init_preview.as_ref(),
+                            init_preview_loading,
+                            init_submitting,
+                            init_show_yaml,
+                            theme,
+                            cx,
+                        ));
+                    }
+                }
+                col = col.child(issues_col);
+            }
+        }
+
+        col.into_any_element()
+    }
+
+    fn render_raced_start_error(
+        &self,
+        err: &yunta_protocol::error::ProtocolError,
+        is_admin: bool,
+        init_submitting: bool,
+        theme: &DesktopTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut banner = div()
+            .p(theme.space(Space::Md))
+            .rounded(theme.radius(RadiusStep::Sm))
+            .bg(theme.tone_danger_bg())
+            .border_1()
+            .border_color(theme.tone_danger_fg())
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(theme.space(Space::Md))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(theme.space(Space::Xxs))
+                    .child(
+                        div()
+                            .text_size(theme.scaled(12.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.tone_danger_fg())
+                            .child("Run start blocked"),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.type_px(TypeRole::Caption))
+                            .text_color(theme.tone_danger_fg())
+                            .child(SharedString::from(err.to_string())),
+                    ),
+            );
+
+        match err.rule.as_deref() {
+            Some("project_not_initialized") => {
+                if is_admin {
+                    banner = banner.child(primary_btn(
+                        "start-raced-init-btn",
+                        if init_submitting {
+                            "Initializing..."
+                        } else {
+                            "Initialize Project"
+                        },
+                        !init_submitting,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.connection
+                                .update(cx, |c, cx| c.init_project(false, cx));
+                        }),
+                    ));
+                } else {
+                    banner = banner.child(small_btn(
+                        "start-raced-view-settings-btn",
+                        "View Project Settings",
+                        true,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.jump_to_settings_scope(ConfigScope::Project, cx);
+                        }),
+                    ));
+                }
+            }
+            Some("config_invalid") => {
+                let target_scope = err
+                    .data
+                    .get("scope")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(parse_config_scope)
+                    .unwrap_or(ConfigScope::Project);
+                let label = match target_scope {
+                    ConfigScope::Person => "Open Person Settings",
+                    ConfigScope::Organization => "View Organization Policy",
+                    ConfigScope::Project => "Open Project Settings",
+                };
+                banner = banner.child(small_btn(
+                    "start-raced-edit-settings-btn",
+                    label,
+                    true,
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        this.jump_to_settings_scope(target_scope, cx);
+                    }),
+                ));
+            }
+            Some("migration_required") => {
+                banner = banner.child(small_btn(
+                    "start-raced-migrations-btn",
+                    "Open Migrations",
+                    true,
+                    theme,
+                    cx.listener(|this, _, _, cx| {
+                        this.jump_to_factory_section(FactorySection::Migrations, cx);
+                    }),
+                ));
+            }
+            _ => {}
+        }
+        banner
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_preflight_issue_card(
+        &self,
+        idx: usize,
+        issue: &PreflightIssue,
+        is_admin: bool,
+        expand_init_box: bool,
+        init_preview: Option<&ProjectInitView>,
+        init_preview_loading: bool,
+        init_submitting: bool,
+        init_show_yaml: bool,
+        theme: &DesktopTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut card = div()
+            .p(theme.space(Space::Md))
+            .rounded(theme.radius(RadiusStep::Sm))
+            .bg(theme.surface_raised())
+            .border_1()
+            .border_color(theme.tone_warning_fg())
+            .flex()
+            .flex_col()
+            .gap(theme.space(Space::Sm));
+
+        let heading = match &issue.kind {
+            PreflightIssueKind::ProjectNotInitialized => "Project configuration missing".to_string(),
+            PreflightIssueKind::ConfigInvalid {
+                scope,
+                path,
+                line,
+                column,
+            } => {
+                let loc = match (line, column) {
+                    (Some(l), Some(c)) => format!("{path}:{l}:{c}"),
+                    (Some(l), None) => format!("{path}:{l}"),
+                    _ => path.clone(),
+                };
+                format!("Invalid {scope} configuration ({loc})")
+            }
+            PreflightIssueKind::MissingRunners { runners } => {
+                format!("Missing runners: {}", runners.join(", "))
+            }
+            PreflightIssueKind::MissingCommands { commands } => {
+                format!("Missing commands: {}", commands.join(", "))
+            }
+            PreflightIssueKind::NoProvidersAvailable => "No provider CLIs available".to_string(),
+            PreflightIssueKind::WorkflowNotFound { workflow } => {
+                format!("Workflow not found: {workflow}")
+            }
+            PreflightIssueKind::WorkflowInvalid { rule } => {
+                format!("Workflow check failed ({rule})")
+            }
+            PreflightIssueKind::PolicyDenied { rule } => {
+                format!("Denied by organization policy ({rule})")
+            }
+            PreflightIssueKind::ParallelRunsCap { active, limit } => {
+                format!("Parallel run limit reached ({active} of {limit})")
+            }
+            PreflightIssueKind::BaseRefInvalid => "Invalid base git reference".to_string(),
+            PreflightIssueKind::MaintenanceRequired => "Daemon maintenance required".to_string(),
+        };
+
+        card = card
+            .child(
+                div()
+                    .text_size(theme.scaled(12.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.tone_warning_fg())
+                    .child(SharedString::from(heading)),
+            )
+            .child(
+                div()
+                    .text_size(theme.scaled(12.0))
+                    .text_color(theme.ink_primary())
+                    .child(SharedString::from(issue.message.clone())),
+            );
+
+        if !issue.fix.trim().is_empty() {
+            card = card.child(
+                div()
+                    .text_size(theme.type_px(TypeRole::Caption))
+                    .text_color(theme.ink_muted())
+                    .child(SharedString::from(issue.fix.clone())),
+            );
+        }
+
+        let effective_remediation = issue.remediation.clone().or(match &issue.kind {
+            PreflightIssueKind::ProjectNotInitialized => Some(RemediationAction::InitProject),
+            PreflightIssueKind::MaintenanceRequired => Some(RemediationAction::RunMigrate),
+            PreflightIssueKind::NoProvidersAvailable => Some(RemediationAction::CheckProviders),
+            _ => None,
+        });
+
+        match effective_remediation {
+            Some(RemediationAction::InitProject) => {
+                if !expand_init_box {
+                    // The primary initialization preview card is already expanded above.
+                } else if is_admin {
+                    card = card.child(self.render_inline_init_preview_box(
+                        &format!("start-init-{idx}"),
+                        "Initialize Project",
+                        init_preview,
+                        init_preview_loading,
+                        init_submitting,
+                        init_show_yaml,
+                        theme,
+                        cx,
+                    ));
+                } else {
+                    card = card.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(theme.space(Space::Sm))
+                            .p(theme.space(Space::Sm))
+                            .rounded(theme.radius(RadiusStep::Xs))
+                            .bg(theme.surface_base())
+                            .border_1()
+                            .border_color(theme.border_subtle())
+                            .child(
+                                div()
+                                    .text_size(theme.type_px(TypeRole::Caption))
+                                    .text_color(theme.ink_muted())
+                                    .child(
+                                        "Ask a project Admin to initialize .yunta/config.yaml.",
+                                    ),
+                            )
+                            .child(small_btn(
+                                &format!("preflight-view-settings-{idx}"),
+                                "View Project Settings",
+                                true,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.jump_to_settings_scope(ConfigScope::Project, cx);
+                                }),
+                            )),
+                    );
+                }
+            }
+            Some(RemediationAction::EditConfig { scope }) => {
+                if let Some(target_scope) = parse_config_scope(&scope) {
+                    let btn_label = match target_scope {
+                        ConfigScope::Person => "Open Person Settings",
+                        ConfigScope::Organization => "View Organization Policy",
+                        ConfigScope::Project => "Open Project Settings",
+                    };
+                    card = card.child(
+                        div().flex().flex_row().child(small_btn(
+                            &format!("preflight-edit-config-{idx}"),
+                            btn_label,
+                            true,
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.jump_to_settings_scope(target_scope, cx);
+                            }),
+                        )),
+                    );
+                }
+            }
+            Some(RemediationAction::RunMigrate) => {
+                card = card.child(
+                    div().flex().flex_row().child(primary_btn(
+                        &format!("preflight-open-migrations-{idx}"),
+                        "Open Migrations",
+                        true,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.jump_to_factory_section(FactorySection::Migrations, cx);
+                        }),
+                    )),
+                );
+            }
+            Some(RemediationAction::CheckProviders) => {
+                card = card.child(
+                    div().flex().flex_row().child(small_btn(
+                        &format!("preflight-check-providers-{idx}"),
+                        "Open Providers",
+                        true,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.jump_to_factory_section(FactorySection::Providers, cx);
+                        }),
+                    )),
+                );
+            }
+            Some(RemediationAction::InspectWorkflow { workflow })
+                if !workflow.trim().is_empty() =>
+            {
+                card = card.child(
+                    div().flex().flex_row().child(small_btn(
+                        &format!("preflight-inspect-wf-{idx}"),
+                        "Inspect Workflow",
+                        true,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            let wf = workflow.clone();
+                            let needs_load =
+                                !this.store.read(cx).workflow_editors.contains_key(&wf);
+                            this.store.update(cx, |s, cx| {
+                                s.open_workflow_tab(wf.clone());
+                                cx.notify();
+                            });
+                            if needs_load {
+                                this.connection
+                                    .update(cx, |c, cx| c.load_workflow_source(wf, cx));
+                            }
+                        }),
+                    )),
+                );
+            }
+            Some(RemediationAction::InspectWorkflow { .. }) | None => {}
+        }
+
+        card
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_inline_init_preview_box(
+        &self,
+        id_prefix: &str,
+        cta_label: &str,
+        init_preview: Option<&ProjectInitView>,
+        init_preview_loading: bool,
+        init_submitting: bool,
+        init_show_yaml: bool,
+        theme: &DesktopTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut box_div = div()
+            .p(theme.space(Space::Sm))
+            .rounded(theme.radius(RadiusStep::Xs))
+            .bg(theme.surface_base())
+            .border_1()
+            .border_color(theme.border_subtle())
+            .flex()
+            .flex_col()
+            .gap(theme.space(Space::Xs));
+
+        if init_preview_loading {
+            box_div = box_div.child(
+                div()
+                    .text_size(theme.type_px(TypeRole::Caption))
+                    .text_color(theme.ink_muted())
+                    .child("Detecting local provider CLIs and test commands..."),
+            );
+        } else if let Some(preview) = init_preview {
+            let providers_text = if preview.detected_providers.is_empty() {
+                "none detected".to_string()
+            } else {
+                preview.detected_providers.join(", ")
+            };
+            box_div = box_div
+                .child(
+                    div()
+                        .font_family(mono_font_family())
+                        .text_size(theme.type_px(TypeRole::Caption))
+                        .text_color(theme.ink_body())
+                        .child(SharedString::from(format!(
+                            "Detected providers: {providers_text} | primary: {}",
+                            preview.primary_provider
+                        ))),
+                )
+                .child(
+                    div()
+                        .font_family(mono_font_family())
+                        .text_size(theme.type_px(TypeRole::Caption))
+                        .text_color(theme.ink_muted())
+                        .child(SharedString::from(format!(
+                            "Test command: {}",
+                            preview.test_command
+                        ))),
+                );
+
+            if init_show_yaml {
+                let highlighted =
+                    highlight_lines_for_language(LanguageId::Yaml, &preview.config_yaml);
+                let total_lines = highlighted.len();
+                let omitted = total_lines.saturating_sub(MAX_MIGRATION_CARD_PREVIEW_LINES);
+                let mut yaml_col = div()
+                    .p(theme.space(Space::Sm))
+                    .rounded(theme.radius(RadiusStep::Xs))
+                    .bg(theme.surface_subtle())
+                    .border_1()
+                    .border_color(theme.border_subtle())
+                    .font_family(mono_font_family())
+                    .text_size(theme.type_px(TypeRole::Caption))
+                    .flex()
+                    .flex_col();
+                for spans in highlighted.into_iter().take(MAX_MIGRATION_CARD_PREVIEW_LINES) {
+                    let mut line_runs = div().flex().flex_row();
+                    for sp in spans {
+                        let col = sp
+                            .role
+                            .map(|r| theme.syntax_color(r))
+                            .unwrap_or_else(|| theme.ink_body());
+                        line_runs = line_runs
+                            .child(div().text_color(col).child(SharedString::from(sp.text)));
+                    }
+                    yaml_col = yaml_col.child(line_runs);
+                }
+                if omitted > 0 {
+                    let noun = if omitted == 1 { "line" } else { "lines" };
+                    yaml_col = yaml_col.child(
+                        div()
+                            .pt(theme.space(Space::Xxs))
+                            .text_color(theme.ink_muted())
+                            .child(SharedString::from(format!(
+                                "... {omitted} more {noun} omitted"
+                            ))),
+                    );
+                }
+                box_div = box_div.child(yaml_col);
+            }
+        }
+
+        let mut actions = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(theme.space(Space::Sm))
+            .child(primary_btn(
+                &format!("{id_prefix}-apply-btn"),
+                if init_submitting {
+                    "Initializing..."
+                } else {
+                    cta_label
+                },
+                !init_submitting,
+                theme,
+                cx.listener(|this, _, _, cx| {
+                    this.connection
+                        .update(cx, |c, cx| c.init_project(false, cx));
+                }),
+            ));
+
+        if init_preview.is_some() {
+            actions = actions.child(small_btn(
+                &format!("{id_prefix}-toggle-yaml-btn"),
+                if init_show_yaml {
+                    "Hide Config YAML"
+                } else {
+                    "Preview Config YAML"
+                },
+                true,
+                theme,
+                cx.listener(|this, _, _, cx| {
+                    this.store.update(cx, |s, cx| {
+                        s.init_show_yaml = !s.init_show_yaml;
+                        cx.notify();
+                    });
+                }),
+            ));
+        } else if !init_preview_loading {
+            actions = actions.child(small_btn(
+                &format!("{id_prefix}-load-preview-btn"),
+                "Preview Starter Config",
+                true,
+                theme,
+                cx.listener(|this, _, _, cx| {
+                    this.connection
+                        .update(cx, |c, cx| c.preview_project_init(cx));
+                }),
+            ));
+        }
+
+        box_div.child(actions)
+    }
+
+    fn jump_to_settings_scope(&self, scope: ConfigScope, cx: &mut Context<Self>) {
+        let (in_maintenance, should_load_scope) = {
+            let s = self.store.read(cx);
+            let maint = s.maintenance_reason.is_some();
+            let load = !maint && s.config_editors.get(&scope).is_none_or(|ed| !ed.is_dirty());
+            (maint, load)
+        };
+        self.store.update(cx, |s, cx| {
+            s.active_settings_scope = scope;
+            s.open_factory_tab(FactorySection::Settings);
+            cx.notify();
+        });
+        self.connection.update(cx, |c, cx| {
+            if should_load_scope {
+                c.load_config_scope(scope, cx);
+            }
+            if !in_maintenance {
+                c.load_migration_plan(cx);
+            }
+        });
+    }
+
+    fn jump_to_factory_section(&self, section: FactorySection, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, cx| {
+            s.open_factory_tab(section);
+            cx.notify();
+        });
+        self.connection
+            .update(cx, |c, cx| c.hydrate_factory_section(section, cx));
     }
 
     fn render_header(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -371,11 +1365,9 @@ impl FactoryWorkspaceView {
                     .gap(theme.space(surco_tokens::Space::Xs))
                     .children(FactorySection::ALL.into_iter().map(|sec| {
                         let active = sec == cur;
+                        let slug = sec.label().to_ascii_lowercase().replace(' ', "-");
                         div()
-                            .id(SharedString::from(format!(
-                                "factory-nav-{}",
-                                sec.label().to_ascii_lowercase()
-                            )))
+                            .id(SharedString::from(format!("factory-nav-{slug}")))
                             .cursor_pointer()
                             .px(theme.space(surco_tokens::Space::Sm))
                             .py(theme.space(surco_tokens::Space::Xs))
@@ -434,7 +1426,7 @@ impl FactoryWorkspaceView {
                 s.runs.clone(),
                 s.merge_queue.clone(),
                 s.initiatives.clone(),
-                matches!(s.operational_state, OperationalState::ReadOnly(_)),
+                s.is_read_only(),
             )
         };
 
@@ -509,35 +1501,52 @@ impl FactoryWorkspaceView {
                 let filter_bar = div()
                     .flex()
                     .flex_row()
+                    .items_center()
+                    .justify_between()
                     .gap(theme.space(surco_tokens::Space::Sm))
                     .pb(theme.space(surco_tokens::Space::Sm))
-                    .children(filters.into_iter().map(|(st_opt, lbl)| {
-                        let active = status_filter == st_opt;
+                    .child(
                         div()
-                            .id(SharedString::from(format!("work-filter-{lbl}")))
-                            .cursor_pointer()
-                            .px(theme.space(surco_tokens::Space::Sm))
-                            .py(theme.space(surco_tokens::Space::Xxs))
-                            .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                            .bg(if active {
-                                theme.control_selected()
-                            } else {
-                                theme.surface_subtle()
-                            })
-                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                            .text_color(if active {
-                                theme.ink_primary()
-                            } else {
-                                theme.ink_muted()
-                            })
-                            .child(lbl)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.store.update(cx, |s, cx| {
-                                    s.work_status_filter = st_opt;
-                                    cx.notify();
-                                });
-                            }))
-                    }));
+                            .flex()
+                            .flex_row()
+                            .gap(theme.space(surco_tokens::Space::Sm))
+                            .children(filters.into_iter().map(|(st_opt, lbl)| {
+                                let active = status_filter == st_opt;
+                                div()
+                                    .id(SharedString::from(format!("work-filter-{lbl}")))
+                                    .cursor_pointer()
+                                    .px(theme.space(surco_tokens::Space::Sm))
+                                    .py(theme.space(surco_tokens::Space::Xxs))
+                                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                                    .bg(if active {
+                                        theme.control_selected()
+                                    } else {
+                                        theme.surface_subtle()
+                                    })
+                                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                                    .text_color(if active {
+                                        theme.ink_primary()
+                                    } else {
+                                        theme.ink_muted()
+                                    })
+                                    .child(lbl)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.store.update(cx, |s, cx| {
+                                            s.work_status_filter = st_opt;
+                                            cx.notify();
+                                        });
+                                    }))
+                            })),
+                    )
+                    .child(primary_btn(
+                        "work-open-start-run-btn",
+                        "Start Run",
+                        !is_readonly,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.jump_to_factory_section(FactorySection::StartRun, cx);
+                        }),
+                    ));
 
                 let filtered: Vec<_> = runs
                     .into_iter()
@@ -1304,7 +2313,7 @@ impl FactoryWorkspaceView {
                 s.knowledge_sources.clone(),
                 s.knowledge_hits.clone(),
                 s.learning_proposals.clone(),
-                matches!(s.operational_state, OperationalState::ReadOnly(_)),
+                s.is_read_only(),
             )
         };
 
@@ -1580,13 +2589,35 @@ impl FactoryWorkspaceView {
     }
 
     fn render_settings(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let (scope, ed_opt, global_readonly) = {
+        let (
+            scope,
+            ed_opt,
+            is_admin,
+            can_edit,
+            is_remote,
+            maintenance_reason,
+            migration_applying,
+            init_preview,
+            init_preview_loading,
+            init_submitting,
+            init_show_yaml,
+            scope_migrations,
+        ) = {
             let s = self.store.read(cx);
             let sc = s.active_settings_scope;
             (
                 sc,
                 s.config_editors.get(&sc).cloned(),
-                matches!(s.operational_state, OperationalState::ReadOnly(_)),
+                s.is_admin(),
+                s.can_edit_config(sc),
+                s.active_daemon.is_remote,
+                s.maintenance_reason.clone(),
+                s.migration_applying,
+                s.init_preview.clone(),
+                s.init_preview_loading,
+                s.init_submitting,
+                s.init_show_yaml,
+                s.pending_config_migrations_for_scope(sc),
             )
         };
 
@@ -1645,55 +2676,132 @@ impl FactoryWorkspaceView {
                                 if needs_load {
                                     this.connection
                                         .update(cx, |c, cx| c.load_config_scope(sc, cx));
+                                } else if sc == ConfigScope::Project {
+                                    let should_preview = {
+                                        let s = this.store.read(cx);
+                                        s.is_admin()
+                                            && s.init_preview.is_none()
+                                            && s.maintenance_reason.is_none()
+                                            && s.config_editors
+                                                .get(&ConfigScope::Project)
+                                                .is_some_and(|e| e.revision.is_none())
+                                    };
+                                    if should_preview {
+                                        this.connection
+                                            .update(cx, |c, cx| c.preview_project_init(cx));
+                                    }
                                 }
                             }))
                     })),
             )
-            .when_some(ed_opt.as_ref(), |row, ed| {
-                let can_save = !ed.read_only && !global_readonly && ed.is_dirty();
-                let show_diff = ed.show_diff_preview;
-                let draft_for_save = ed.draft_source.clone();
-                let rev_for_save = ed.revision.clone();
-                row.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(theme.space(surco_tokens::Space::Sm))
-                        .child(small_btn(
-                            "settings-diff-toggle",
-                            if show_diff {
-                                "Hide Diff"
-                            } else {
-                                "Preview Diff"
-                            },
-                            true,
-                            theme,
-                            cx.listener(move |this, _, _, cx| {
-                                this.store.update(cx, |s, cx| {
-                                    if let Some(e) = s.config_editors.get_mut(&scope) {
-                                        e.show_diff_preview = !e.show_diff_preview;
-                                        cx.notify();
-                                    }
-                                });
+            .when(maintenance_reason.is_none(), |row| {
+                row.when_some(ed_opt.as_ref(), |row, ed| {
+                    let can_save = !ed.read_only && can_edit && ed.is_dirty();
+                    let show_diff = ed.show_diff_preview;
+                    let draft_for_save = ed.draft_source.clone();
+                    let rev_for_save = ed.revision.clone();
+                    row.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(theme.space(surco_tokens::Space::Sm))
+                            .child(small_btn(
+                                "settings-diff-toggle",
+                                if show_diff {
+                                    "Hide Diff"
+                                } else {
+                                    "Preview Diff"
+                                },
+                                true,
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.store.update(cx, |s, cx| {
+                                        if let Some(e) = s.config_editors.get_mut(&scope) {
+                                            e.show_diff_preview = !e.show_diff_preview;
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                            ))
+                            .when(can_edit, |actions| {
+                                actions.child(small_btn(
+                                    "settings-save-btn",
+                                    "Save",
+                                    can_save,
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let expected = match rev_for_save.clone() {
+                                            Some(r) => ExpectedRevision::Revision { sha256: r },
+                                            None => ExpectedRevision::Absent,
+                                        };
+                                        this.connection.update(cx, |c, cx| {
+                                            c.save_config_scope(
+                                                scope,
+                                                draft_for_save.clone(),
+                                                expected,
+                                                cx,
+                                            )
+                                        });
+                                    }),
+                                ))
                             }),
-                        ))
-                        .child(small_btn(
-                            "settings-save-btn",
-                            "Save",
-                            can_save,
-                            theme,
-                            cx.listener(move |this, _, _, cx| {
-                                let expected = match rev_for_save.clone() {
-                                    Some(r) => ExpectedRevision::Revision { sha256: r },
-                                    None => ExpectedRevision::Absent,
-                                };
-                                this.connection.update(cx, |c, cx| {
-                                    c.save_config_scope(scope, draft_for_save.clone(), expected, cx)
-                                });
-                            }),
-                        )),
-                )
+                    )
+                })
             });
+
+        if let Some(reason) = maintenance_reason {
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .child(scope_bar)
+                .child(
+                    div()
+                        .flex_1()
+                        .p(theme.space(Space::Lg))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .max_w(theme.scaled(520.0))
+                                .p(theme.space(Space::Lg))
+                                .rounded(theme.radius(RadiusStep::Sm))
+                                .bg(theme.surface_raised())
+                                .border_1()
+                                .border_color(theme.tone_warning_fg())
+                                .flex()
+                                .flex_col()
+                                .gap(theme.space(Space::Sm))
+                                .child(
+                                    div()
+                                        .text_size(theme.scaled(13.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.tone_warning_fg())
+                                        .child("Settings paused during Maintenance Mode"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme.scaled(12.0))
+                                        .text_color(theme.ink_body())
+                                        .child(SharedString::from(reason)),
+                                )
+                                .child(div().flex().flex_row().child(primary_btn(
+                                    "settings-maint-open-migrations-btn",
+                                    "Open Migrations",
+                                    true,
+                                    theme,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.jump_to_factory_section(
+                                            FactorySection::Migrations,
+                                            cx,
+                                        );
+                                    }),
+                                ))),
+                        ),
+                )
+                .into_any_element();
+        }
 
         let Some(ed) = ed_opt else {
             return div()
@@ -1717,8 +2825,148 @@ impl FactoryWorkspaceView {
                 .into_any_element();
         };
 
+        let role_readonly_banner = (scope != ConfigScope::Organization && !can_edit).then(|| {
+            let msg = if scope == ConfigScope::Person && is_remote {
+                "Remote servers do not maintain a personal host configuration layer."
+            } else {
+                "Read-only view: administrator role is required to edit or save configuration."
+            };
+            div()
+                .px(theme.space(Space::Lg))
+                .py(theme.space(Space::Sm))
+                .bg(theme.surface_subtle())
+                .border_b_1()
+                .border_color(theme.border_subtle())
+                .text_size(theme.type_px(TypeRole::Caption))
+                .text_color(theme.ink_muted())
+                .child(msg)
+        });
+
+        let empty_project_banner = (scope == ConfigScope::Project && ed.revision.is_none()).then(
+            || {
+                let mut callout = div()
+                    .px(theme.space(Space::Lg))
+                    .py(theme.space(Space::Md))
+                    .bg(theme.surface_raised())
+                    .border_b_1()
+                    .border_color(theme.border_subtle())
+                    .flex()
+                    .flex_col()
+                    .gap(theme.space(Space::Sm))
+                    .child(
+                        div()
+                            .text_size(theme.scaled(12.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.ink_primary())
+                            .child("Project configuration (.yunta/config.yaml) is not initialized"),
+                    );
+                if is_admin {
+                    callout = callout.child(self.render_inline_init_preview_box(
+                        "settings-init",
+                        "Initialize Starter Config",
+                        init_preview.as_ref(),
+                        init_preview_loading,
+                        init_submitting,
+                        init_show_yaml,
+                        theme,
+                        cx,
+                    ));
+                } else {
+                    callout = callout.child(
+                        div()
+                            .text_size(theme.type_px(TypeRole::Caption))
+                            .text_color(theme.ink_muted())
+                            .child(
+                                "Ask a project Admin to initialize .yunta/config.yaml for this repository.",
+                            ),
+                    );
+                }
+                callout
+            },
+        );
+
+        let advisory_migration_banner = (!scope_migrations.is_empty()).then(|| {
+            let mut banner = div()
+                .px(theme.space(Space::Lg))
+                .py(theme.space(Space::Md))
+                .bg(theme.tone_info_bg())
+                .border_b_1()
+                .border_color(theme.tone_info_fg())
+                .flex()
+                .flex_col()
+                .gap(theme.space(Space::Sm));
+            for item in scope_migrations {
+                let item_apply = item.clone();
+                banner = banner
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(theme.space(Space::Sm))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(theme.space(Space::Xxs))
+                                    .child(
+                                        div()
+                                            .text_size(theme.scaled(12.5))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.tone_info_fg())
+                                            .child(SharedString::from(format!(
+                                                "Advisory config update: {}",
+                                                item.summary
+                                            ))),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(mono_font_family())
+                                            .text_size(theme.type_px(TypeRole::Caption))
+                                            .text_color(theme.ink_muted())
+                                            .child(SharedString::from(format!(
+                                                "{} | {}",
+                                                item.target, item.id
+                                            ))),
+                                    ),
+                            )
+                            .child(if is_admin {
+                                primary_btn(
+                                    &format!("settings-apply-mig-{}", item.id),
+                                    if migration_applying {
+                                        "Applying..."
+                                    } else {
+                                        "Apply Migration"
+                                    },
+                                    !migration_applying,
+                                    theme,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.arm_migration_sheet(
+                                            vec![item_apply.clone()],
+                                            true,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .into_any_element()
+                            } else {
+                                div()
+                                    .font_family(mono_font_family())
+                                    .text_size(theme.type_px(TypeRole::Caption))
+                                    .text_color(theme.ink_muted())
+                                    .child("Admin required (yunta migrate --apply --include-advisory)")
+                                    .into_any_element()
+                            }),
+                    )
+                    .child(render_migration_preview_text(&item.preview, theme));
+            }
+            banner
+        });
+
         let conflict_banner = ed.conflict_notice.as_ref().map(|msg| {
-            let can_overwrite = !ed.read_only && !global_readonly;
+            let can_overwrite = !ed.read_only && can_edit;
             let overwrite_action = PendingDestructiveAction::OverwriteConfig(scope);
             let overwrite_armed = self.armed_state_for(&overwrite_action);
             div()
@@ -1892,6 +3140,9 @@ impl FactoryWorkspaceView {
             .flex_col()
             .overflow_hidden()
             .child(scope_bar)
+            .children(role_readonly_banner)
+            .children(empty_project_banner)
+            .children(advisory_migration_banner)
             .children(conflict_banner)
             .child(
                 div()
@@ -1998,8 +3249,398 @@ impl FactoryWorkspaceView {
         col.into_any_element()
     }
 
+    fn render_migrations(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let (plan_opt, plan_err, maintenance_reason, is_admin, applying) = {
+            let s = self.store.read(cx);
+            (
+                s.migration_plan.clone(),
+                s.migration_plan_error.clone(),
+                s.maintenance_reason.clone(),
+                s.is_admin(),
+                s.migration_applying,
+            )
+        };
+
+        let mut col = div()
+            .id("factory-migrations-scroll")
+            .flex_1()
+            .overflow_y_scroll()
+            .p(theme.space(Space::Lg))
+            .flex()
+            .flex_col()
+            .gap(theme.space(Space::Md));
+
+        let blocking_items: Vec<PendingMigrationView> = plan_opt
+            .as_ref()
+            .map(|p| {
+                p.items
+                    .iter()
+                    .filter(|item| item.severity == MigrationSeverity::Blocking)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let advisory_items: Vec<PendingMigrationView> = plan_opt
+            .as_ref()
+            .map(|p| {
+                p.items
+                    .iter()
+                    .filter(|item| item.severity == MigrationSeverity::Advisory)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let (status_label, status_bg, status_fg) = if maintenance_reason.is_some()
+            || !blocking_items.is_empty()
+        {
+            (
+                "Maintenance mode",
+                theme.tone_warning_bg(),
+                theme.tone_warning_fg(),
+            )
+        } else if plan_opt.is_none() {
+            if plan_err.is_some() {
+                (
+                    "Unavailable",
+                    theme.tone_warning_bg(),
+                    theme.tone_warning_fg(),
+                )
+            } else {
+                ("Loading", theme.surface_subtle(), theme.ink_muted())
+            }
+        } else if !advisory_items.is_empty() {
+            (
+                "Advisory updates available",
+                theme.tone_info_bg(),
+                theme.tone_info_fg(),
+            )
+        } else {
+            ("Up to date", theme.tone_success_bg(), theme.tone_success_fg())
+        };
+
+        let mut summary_card = div()
+            .p(theme.space(Space::Md))
+            .rounded(theme.radius(RadiusStep::Sm))
+            .bg(theme.surface_raised())
+            .border_1()
+            .border_color(if maintenance_reason.is_some() {
+                theme.tone_warning_fg()
+            } else {
+                theme.border_subtle()
+            })
+            .flex()
+            .flex_col()
+            .gap(theme.space(Space::Sm))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme.space(Space::Sm))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(theme.space(Space::Sm))
+                            .child(section_label("STORAGE & CONFIG MIGRATIONS", theme))
+                            .child(
+                                div()
+                                    .px(theme.space(Space::Sm))
+                                    .py(theme.space(Space::Xxs))
+                                    .rounded(theme.radius(RadiusStep::Xs))
+                                    .bg(status_bg)
+                                    .font_family(mono_font_family())
+                                    .text_size(theme.type_px(TypeRole::Caption))
+                                    .text_color(status_fg)
+                                    .child(status_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(theme.space(Space::Xs))
+                            .when(!blocking_items.is_empty() && is_admin, |row| {
+                                let items = blocking_items.clone();
+                                row.child(primary_btn(
+                                    "migrations-apply-blocking-btn",
+                                    if applying {
+                                        "Applying..."
+                                    } else {
+                                        "Apply Blocking Migrations"
+                                    },
+                                    !applying,
+                                    theme,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.arm_migration_sheet(
+                                            items.clone(),
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                            })
+                            .when(
+                                blocking_items.is_empty() && !advisory_items.is_empty() && is_admin,
+                                |row| {
+                                    let items = advisory_items.clone();
+                                    row.child(primary_btn(
+                                        "migrations-apply-advisory-btn",
+                                        if applying {
+                                            "Applying..."
+                                        } else {
+                                            "Apply Advisory Migrations"
+                                        },
+                                        !applying,
+                                        theme,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.arm_migration_sheet(
+                                                items.clone(),
+                                                true,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                },
+                            ),
+                    ),
+            );
+
+        if let Some(ref reason) = maintenance_reason {
+            summary_card = summary_card.child(
+                div()
+                    .text_size(theme.scaled(12.5))
+                    .text_color(theme.tone_warning_fg())
+                    .child(SharedString::from(format!("Maintenance reason: {reason}"))),
+            );
+        }
+
+        if let Some(ref plan) = plan_opt {
+            summary_card = summary_card.child(
+                div()
+                    .font_family(mono_font_family())
+                    .text_size(theme.type_px(TypeRole::Caption))
+                    .text_color(theme.ink_muted())
+                    .child(SharedString::from(format!(
+                        "schema: {} / {} | projections: {} / {} | pending: {}",
+                        plan.schema_version,
+                        plan.supported_schema_version,
+                        plan.projection_version,
+                        plan.supported_projection_version,
+                        plan.items.len()
+                    ))),
+            );
+        }
+
+        if !is_admin && (!blocking_items.is_empty() || maintenance_reason.is_some()) {
+            summary_card = summary_card.child(
+                div()
+                    .p(theme.space(Space::Sm))
+                    .rounded(theme.radius(RadiusStep::Xs))
+                    .bg(theme.surface_base())
+                    .border_1()
+                    .border_color(theme.border_subtle())
+                    .font_family(mono_font_family())
+                    .text_size(theme.type_px(TypeRole::Caption))
+                    .text_color(theme.ink_body())
+                    .child(
+                        "Administrator role is required to apply migrations. Ask an administrator to run: yunta migrate --apply",
+                    ),
+            );
+        }
+
+        col = col.child(summary_card);
+
+        let Some(plan) = plan_opt else {
+            if let Some(err_msg) = plan_err {
+                return col
+                    .child(
+                        div()
+                            .p(theme.space(Space::Md))
+                            .rounded(theme.radius(RadiusStep::Sm))
+                            .bg(theme.surface_raised())
+                            .border_1()
+                            .border_color(theme.border_subtle())
+                            .flex()
+                            .flex_col()
+                            .gap(theme.space(Space::Xs))
+                            .child(
+                                div()
+                                    .text_size(theme.scaled(12.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.ink_primary())
+                                    .child("Migration plan unavailable"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.type_px(TypeRole::Caption))
+                                    .text_color(theme.ink_muted())
+                                    .child(SharedString::from(err_msg)),
+                            ),
+                    )
+                    .into_any_element();
+            }
+            return col
+                .child(
+                    div()
+                        .text_size(theme.scaled(12.5))
+                        .text_color(theme.ink_muted())
+                        .child("Loading migration plan..."),
+                )
+                .into_any_element();
+        };
+
+        if plan.items.is_empty() {
+            return col
+                .child(
+                    div()
+                        .p(theme.space(Space::Md))
+                        .rounded(theme.radius(RadiusStep::Sm))
+                        .bg(theme.surface_raised())
+                        .border_1()
+                        .border_color(theme.border_subtle())
+                        .text_size(theme.scaled(12.5))
+                        .text_color(theme.ink_muted())
+                        .child("Storage schema, projections, and configuration are up to date."),
+                )
+                .into_any_element();
+        }
+
+        for item in plan.items {
+            let item_apply = item.clone();
+            let is_blocking = item.severity == MigrationSeverity::Blocking;
+            let sev_label = if is_blocking { "blocking" } else { "advisory" };
+            let dom_label = format_migration_domain(item.domain);
+            let risk_label = format_migration_risk(item.risk);
+            let rev_label = if item.reversible {
+                "reversible"
+            } else {
+                "irreversible"
+            };
+            let backup_row = item.backup_path.as_ref().map(|bp| {
+                div()
+                    .px(theme.space(Space::Sm))
+                    .py(theme.space(Space::Xxs))
+                    .rounded(theme.radius(RadiusStep::Xs))
+                    .bg(theme.tone_info_bg())
+                    .font_family(mono_font_family())
+                    .text_size(theme.type_px(TypeRole::Caption))
+                    .text_color(theme.tone_info_fg())
+                    .child(SharedString::from(format!("Backup path: {bp}")))
+            });
+
+            col = col.child(
+                div()
+                    .p(theme.space(Space::Md))
+                    .rounded(theme.radius(RadiusStep::Sm))
+                    .bg(theme.surface_raised())
+                    .border_1()
+                    .border_color(if is_blocking {
+                        theme.tone_warning_fg()
+                    } else {
+                        theme.border_subtle()
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap(theme.space(Space::Xs))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(theme.space(Space::Sm))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(theme.space(Space::Sm))
+                                    .child(
+                                        div()
+                                            .text_size(theme.scaled(12.5))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.ink_primary())
+                                            .child(SharedString::from(item.summary)),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(theme.space(Space::Xs))
+                                            .py(theme.space(Space::Xxs))
+                                            .rounded(theme.radius(RadiusStep::Xs))
+                                            .bg(if is_blocking {
+                                                theme.tone_warning_bg()
+                                            } else {
+                                                theme.tone_info_bg()
+                                            })
+                                            .font_family(mono_font_family())
+                                            .text_size(theme.type_px(TypeRole::Caption))
+                                            .text_color(if is_blocking {
+                                                theme.tone_warning_fg()
+                                            } else {
+                                                theme.tone_info_fg()
+                                            })
+                                            .child(sev_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(mono_font_family())
+                                            .text_size(theme.type_px(TypeRole::Caption))
+                                            .text_color(theme.ink_muted())
+                                            .child(SharedString::from(format!(
+                                                "{dom_label} | {risk_label} | {rev_label}"
+                                            ))),
+                                    ),
+                            )
+                            .when(is_admin, |row| {
+                                row.child(small_btn(
+                                    &format!("migration-apply-item-{}", item.id),
+                                    "Apply",
+                                    !applying,
+                                    theme,
+                                    cx.listener(move |this, _, window, cx| {
+                                        let include_adv = item_apply.severity
+                                            == MigrationSeverity::Advisory;
+                                        this.arm_migration_sheet(
+                                            vec![item_apply.clone()],
+                                            include_adv,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono_font_family())
+                            .text_size(theme.type_px(TypeRole::Caption))
+                            .text_color(theme.ink_muted())
+                            .child(SharedString::from(format!(
+                                "Target: {} | ID: {}",
+                                item.target, item.id
+                            ))),
+                    )
+                    .children(backup_row)
+                    .when(!item.preview.trim().is_empty(), |card| {
+                        card.child(render_migration_preview_text(&item.preview, theme))
+                    }),
+            );
+        }
+
+        col.into_any_element()
+    }
+
     fn render_providers(&self, theme: &DesktopTheme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let providers = self.store.read(cx).providers.clone();
+        let (providers, catalogs) = {
+            let s = self.store.read(cx);
+            (s.providers.clone(), s.provider_models.clone())
+        };
         let mut col = div()
             .id("factory-providers-scroll")
             .flex_1()
@@ -2007,13 +3648,13 @@ impl FactoryWorkspaceView {
             .p(theme.space(surco_tokens::Space::Lg))
             .flex()
             .flex_col()
-            .gap(theme.space(surco_tokens::Space::Sm))
+            .gap(theme.space(surco_tokens::Space::Md))
             .child(section_label(
                 &format!("CONFIGURED PROVIDERS ({})", providers.len()),
                 theme,
             ));
 
-        if providers.is_empty() {
+        if providers.is_empty() && catalogs.is_empty() {
             col = col.child(
                 div()
                     .text_size(theme.scaled(12.5))
@@ -2021,78 +3662,125 @@ impl FactoryWorkspaceView {
                     .child("No provider binaries discovered."),
             );
         }
+
+        let mut rendered_catalogs = std::collections::BTreeSet::new();
         for prov in providers {
+            let catalog_opt = catalogs
+                .iter()
+                .find(|c| c.provider == prov.id)
+                .cloned();
+            if let Some(ref cat) = catalog_opt {
+                rendered_catalogs.insert(cat.provider.clone());
+            }
             let hosts = if prov.hosts.is_empty() {
                 "no network egress".to_string()
             } else {
                 prov.hosts.join(", ")
             };
-            col = col.child(
-                div()
-                    .p(theme.space(surco_tokens::Space::Md))
-                    .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
-                    .bg(theme.surface_raised())
-                    .border_1()
-                    .border_color(theme.border_subtle())
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(theme.space(surco_tokens::Space::Xxs))
-                            .child(
-                                div()
-                                    .font_family(mono_font_family())
-                                    .text_size(theme.scaled(12.5))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.ink_primary())
-                                    .child(SharedString::from(format!(
-                                        "{} ({})",
-                                        prov.id, prov.binary
-                                    ))),
-                            )
-                            .child(
-                                div()
-                                    .font_family(mono_font_family())
-                                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                                    .text_color(theme.ink_muted())
-                                    .child(SharedString::from(format!(
-                                        "egress: {hosts}{}",
-                                        if prov.loopback_ipc {
-                                            " | loopback IPC"
-                                        } else {
-                                            ""
-                                        }
-                                    ))),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px(theme.space(surco_tokens::Space::Sm))
-                            .py(theme.space(surco_tokens::Space::Xxs))
-                            .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                            .bg(if prov.available {
-                                theme.tone_success_bg()
-                            } else {
-                                theme.tone_danger_bg()
-                            })
-                            .font_family(mono_font_family())
-                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
-                            .text_color(if prov.available {
-                                theme.tone_success_fg()
-                            } else {
-                                theme.tone_danger_fg()
-                            })
-                            .child(if prov.available {
-                                "available"
-                            } else {
-                                "missing"
-                            }),
-                    ),
-            );
+            let mut card = div()
+                .p(theme.space(surco_tokens::Space::Md))
+                .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
+                .bg(theme.surface_raised())
+                .border_1()
+                .border_color(theme.border_subtle())
+                .flex()
+                .flex_col()
+                .gap(theme.space(surco_tokens::Space::Sm))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(theme.space(surco_tokens::Space::Xxs))
+                                .child(
+                                    div()
+                                        .font_family(mono_font_family())
+                                        .text_size(theme.scaled(12.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.ink_primary())
+                                        .child(SharedString::from(format!(
+                                            "{} ({})",
+                                            prov.id, prov.binary
+                                        ))),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono_font_family())
+                                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                                        .text_color(theme.ink_muted())
+                                        .child(SharedString::from(format!(
+                                            "egress: {hosts}{}",
+                                            if prov.loopback_ipc {
+                                                " | loopback IPC"
+                                            } else {
+                                                ""
+                                            }
+                                        ))),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(theme.space(surco_tokens::Space::Sm))
+                                .py(theme.space(surco_tokens::Space::Xxs))
+                                .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                                .bg(if prov.available {
+                                    theme.tone_success_bg()
+                                } else {
+                                    theme.tone_danger_bg()
+                                })
+                                .font_family(mono_font_family())
+                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                                .text_color(if prov.available {
+                                    theme.tone_success_fg()
+                                } else {
+                                    theme.tone_danger_fg()
+                                })
+                                .child(if prov.available {
+                                    "available"
+                                } else {
+                                    "missing"
+                                }),
+                        ),
+                );
+            if let Some(cat) = catalog_opt {
+                card = card.child(render_provider_catalog_block(&cat, theme));
+            }
+            col = col.child(card);
+        }
+
+        let extra_catalogs: Vec<ProviderModelCatalogView> = catalogs
+            .into_iter()
+            .filter(|c| !rendered_catalogs.contains(&c.provider))
+            .collect();
+        if !extra_catalogs.is_empty() {
+            col = col.child(section_label("DISCOVERED MODEL CATALOGS", theme));
+            for cat in extra_catalogs {
+                col = col.child(
+                    div()
+                        .p(theme.space(Space::Md))
+                        .rounded(theme.radius(RadiusStep::Sm))
+                        .bg(theme.surface_raised())
+                        .border_1()
+                        .border_color(theme.border_subtle())
+                        .flex()
+                        .flex_col()
+                        .gap(theme.space(Space::Sm))
+                        .child(
+                            div()
+                                .font_family(mono_font_family())
+                                .text_size(theme.scaled(12.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.ink_primary())
+                                .child(SharedString::from(cat.provider.clone())),
+                        )
+                        .child(render_provider_catalog_block(&cat, theme)),
+                );
+            }
         }
         col.into_any_element()
     }
@@ -2104,10 +3792,12 @@ impl Render for FactoryWorkspaceView {
         let theme = self.store.read(cx).theme;
         let header = self.render_header(&theme, cx);
         let body = match self.active_section {
+            FactorySection::StartRun => self.render_start_run(&theme, cx),
             FactorySection::Work => self.render_work(&theme, cx),
             FactorySection::Health => self.render_health(&theme, cx),
             FactorySection::Knowledge => self.render_knowledge(&theme, cx),
             FactorySection::Settings => self.render_settings(&theme, cx),
+            FactorySection::Migrations => self.render_migrations(&theme, cx),
             FactorySection::Packs => self.render_packs(&theme, cx),
             FactorySection::Providers => self.render_providers(&theme, cx),
         };
@@ -2557,4 +4247,202 @@ fn small_btn(
             .on_click(on_click);
     }
     btn
+}
+
+fn primary_btn(
+    id: &str,
+    label: &str,
+    enabled: bool,
+    theme: &DesktopTheme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let mut btn = div()
+        .id(SharedString::from(id.to_string()))
+        .px(theme.space(Space::Md))
+        .py(theme.space(Space::Xxs))
+        .rounded(theme.radius(RadiusStep::Xs))
+        .bg(if enabled {
+            theme.control_primary_bg()
+        } else {
+            theme.surface_subtle()
+        })
+        .text_size(theme.type_px(TypeRole::Caption))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(if enabled {
+            theme.control_primary_ink()
+        } else {
+            theme.ink_disabled()
+        })
+        .child(SharedString::from(label.to_string()));
+    if enabled {
+        btn = btn
+            .cursor_pointer()
+            .hover(|st| st.bg(theme.control_primary_highlight()))
+            .on_click(on_click);
+    }
+    btn
+}
+
+fn parse_config_scope(scope: &str) -> Option<ConfigScope> {
+    match scope.trim().to_ascii_lowercase().as_str() {
+        "person" | "user" => Some(ConfigScope::Person),
+        "project" => Some(ConfigScope::Project),
+        "org" | "organization" => Some(ConfigScope::Organization),
+        _ => None,
+    }
+}
+
+fn render_migration_preview_text(preview: &str, theme: &DesktopTheme) -> gpui::Div {
+    let mut box_div = div()
+        .p(theme.space(Space::Sm))
+        .rounded(theme.radius(RadiusStep::Xs))
+        .bg(theme.surface_base())
+        .border_1()
+        .border_color(theme.border_subtle())
+        .font_family(mono_font_family())
+        .text_size(theme.type_px(TypeRole::Caption))
+        .flex()
+        .flex_col();
+    let total_lines = preview.lines().count();
+    let shown_lines = total_lines.min(MAX_MIGRATION_CARD_PREVIEW_LINES);
+    for line in preview.lines().take(MAX_MIGRATION_CARD_PREVIEW_LINES) {
+        let (bg, fg) = if line.starts_with('+') && !line.starts_with("+++") {
+            (theme.tone_success_bg(), theme.tone_success_fg())
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            (theme.tone_danger_bg(), theme.tone_danger_fg())
+        } else if line.starts_with("@@") {
+            (theme.tone_info_bg(), theme.tone_info_fg())
+        } else {
+            (gpui::transparent_black(), theme.ink_body())
+        };
+        box_div = box_div.child(
+            div()
+                .px(theme.space(Space::Xxs))
+                .bg(bg)
+                .text_color(fg)
+                .child(SharedString::from(line.to_string())),
+        );
+    }
+    let omitted = total_lines.saturating_sub(shown_lines);
+    if omitted > 0 {
+        let noun = if omitted == 1 { "line" } else { "lines" };
+        box_div = box_div.child(
+            div()
+                .px(theme.space(Space::Xxs))
+                .pt(theme.space(Space::Xxs))
+                .text_color(theme.ink_muted())
+                .child(SharedString::from(format!(
+                    "... {omitted} more {noun} omitted"
+                ))),
+        );
+    }
+    box_div
+}
+
+fn render_provider_catalog_block(
+    catalog: &ProviderModelCatalogView,
+    theme: &DesktopTheme,
+) -> gpui::Div {
+    let (source_label, source_bg, source_fg) = match catalog.source {
+        ModelDiscoverySource::Live => ("Live", theme.tone_success_bg(), theme.tone_success_fg()),
+        ModelDiscoverySource::Observed => ("Observed", theme.tone_info_bg(), theme.tone_info_fg()),
+        ModelDiscoverySource::RollingAliases => (
+            "Rolling aliases",
+            theme.surface_base(),
+            theme.tone_accent_fg(),
+        ),
+        ModelDiscoverySource::Unavailable => (
+            "Unavailable",
+            theme.tone_warning_bg(),
+            theme.tone_warning_fg(),
+        ),
+    };
+
+    let mut badges = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(theme.space(Space::Xs));
+
+    if catalog.supports_auto {
+        badges = badges.child(
+            div()
+                .px(theme.space(Space::Sm))
+                .py(theme.space(Space::Xxs))
+                .rounded(theme.radius(RadiusStep::Xs))
+                .bg(theme.tone_success_bg())
+                .font_family(mono_font_family())
+                .text_size(theme.type_px(TypeRole::Caption))
+                .text_color(theme.tone_success_fg())
+                .child("Auto (provider default)"),
+        );
+    }
+
+    badges = badges.child(
+        div()
+            .px(theme.space(Space::Sm))
+            .py(theme.space(Space::Xxs))
+            .rounded(theme.radius(RadiusStep::Xs))
+            .bg(source_bg)
+            .border_1()
+            .border_color(theme.border_subtle())
+            .font_family(mono_font_family())
+            .text_size(theme.type_px(TypeRole::Caption))
+            .text_color(source_fg)
+            .child(source_label),
+    );
+
+    if let Some(ref default_model) = catalog.default_model {
+        badges = badges.child(
+            div()
+                .font_family(mono_font_family())
+                .text_size(theme.type_px(TypeRole::Caption))
+                .text_color(theme.ink_muted())
+                .child(SharedString::from(format!("default: {default_model}"))),
+        );
+    }
+
+    let mut block = div()
+        .pt(theme.space(Space::Xs))
+        .border_t_1()
+        .border_color(theme.border_subtle())
+        .flex()
+        .flex_col()
+        .gap(theme.space(Space::Xs))
+        .child(badges);
+
+    if !catalog.models.is_empty() {
+        block = block.child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(theme.space(Space::Xs))
+                .children(catalog.models.iter().map(|model| {
+                    div()
+                        .px(theme.space(Space::Sm))
+                        .py(theme.space(Space::Xxs))
+                        .rounded(theme.radius(RadiusStep::Xs))
+                        .bg(theme.surface_base())
+                        .border_1()
+                        .border_color(theme.border_subtle())
+                        .font_family(mono_font_family())
+                        .text_size(theme.type_px(TypeRole::Caption))
+                        .text_color(theme.ink_body())
+                        .child(SharedString::from(model.clone()))
+                })),
+        );
+    }
+
+    if let Some(ref note) = catalog.note {
+        block = block.child(
+            div()
+                .text_size(theme.type_px(TypeRole::Caption))
+                .text_color(theme.ink_muted())
+                .child(SharedString::from(note.clone())),
+        );
+    }
+
+    block
 }
