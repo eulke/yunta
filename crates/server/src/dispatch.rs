@@ -1735,17 +1735,7 @@ impl Dispatcher {
                             if !exists {
                                 return Err(ProtocolError::not_found("project", project));
                             }
-                            if let Some(scoped) = auth.project.as_deref() {
-                                if scoped != project {
-                                    return Err(ProtocolError::new(
-                                        ErrorCode::Forbidden,
-                                        Some("project_scope_denied"),
-                                        format!(
-                                            "actor is scoped to project `{scoped}` and cannot save workflows in `{project}`"
-                                        ),
-                                    ));
-                                }
-                            }
+                            enforce_auth_project_scope(auth, project, "save workflows in project")?;
                             let eng = self.engine_for_project(project)?;
                             (project.clone(), eng)
                         }
@@ -3409,26 +3399,46 @@ impl Dispatcher {
                 Ok(val)
             }
             "adoption.status" => {
-                let p: AdoptionStatusParams = parse_params(params)?;
+                let mut p: AdoptionStatusParams = parse_params(params)?;
+                let (_, target_engine) = self.resolve_optional_project_target(
+                    auth,
+                    local_ctx,
+                    &mut p.project_id,
+                    false,
+                    "inspect adoption status for project",
+                )?;
                 let active_policy = self.policy.active_policy();
-                to_val(self.engine.adoption_status(&p, active_policy.as_ref())?)
+                to_val(target_engine.adoption_status(&p, active_policy.as_ref())?)
             }
             "adoption.promote" => {
-                let p: AdoptionPromoteParams = parse_params(params)?;
+                let mut p: AdoptionPromoteParams = parse_params(params)?;
+                let (_, target_engine) = self.resolve_optional_project_target(
+                    auth,
+                    local_ctx,
+                    &mut p.project_id,
+                    true,
+                    "promote adoption level for project",
+                )?;
                 let active_policy = self.policy.active_policy();
-                to_val(self.engine.adoption_promote(&p, active_policy.as_ref())?)
+                to_val(target_engine.adoption_promote(&p, active_policy.as_ref())?)
             }
             "metrics.summary" => {
+                let (_, target_engine) =
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?;
                 let active_policy = self.policy.active_policy();
-                to_val(self.engine.metrics_summary(active_policy.as_ref())?)
+                to_val(target_engine.metrics_summary(active_policy.as_ref())?)
             }
             "metrics.flaky" => {
+                let (_, target_engine) =
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?;
                 let active_policy = self.policy.active_policy();
-                to_val(self.engine.metrics_flaky(active_policy.as_ref())?)
+                to_val(target_engine.metrics_flaky(active_policy.as_ref())?)
             }
             "metrics.export" => {
+                let (_, target_engine) =
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?;
                 let active_policy = self.policy.active_policy();
-                to_val(self.engine.metrics_export(active_policy.as_ref())?)
+                to_val(target_engine.metrics_export(active_policy.as_ref())?)
             }
             "learning.signals" => {
                 let p: LearningSignalsParams = parse_params(params)?;
@@ -3621,8 +3631,15 @@ impl Dispatcher {
                 to_val(view)
             }
             "deployment.status" => {
-                let p: DeploymentStatusParams = parse_params(params)?;
-                to_val(self.engine.record_deployment_status(&p)?)
+                let mut p: DeploymentStatusParams = parse_params(params)?;
+                let (_, target_engine) = self.resolve_optional_project_target(
+                    auth,
+                    local_ctx,
+                    &mut p.project_id,
+                    true,
+                    "record deployment status for project",
+                )?;
+                to_val(target_engine.record_deployment_status(&p)?)
             }
             "worker.register" => {
                 let p: WorkerRegisterParams = parse_params(params)?;
@@ -3987,7 +4004,8 @@ impl Dispatcher {
         let actor = Actor::person(&auth.actor_id, surface);
         let active_policy = self.policy.active_policy();
         let ingest_actor = self.resolve_ingestion_actor(auth, actor, &p.envelope)?;
-        let target_proj_trimmed = p.envelope.target.project_id.trim();
+        let target_proj_trimmed = p.envelope.target.project_id.trim().to_string();
+        p.envelope.target.project_id = target_proj_trimmed.clone();
         let scoped_project = auth.project.as_deref();
         if let Some(scoped) = scoped_project {
             if !target_proj_trimmed.is_empty()
@@ -4043,15 +4061,13 @@ impl Dispatcher {
             let allow_person = !auth.remote;
             let is_remote = auth.remote;
             let route_engine = Arc::clone(&root_engine);
-            let (resolved_project, resolved_wf, resolved_prio) =
+            let (resolved_project, resolved_wf, resolved_prio, resolved_input_map) =
                 tokio::task::spawn_blocking(move || {
                     let report = route_engine.load_config_report_scoped(allow_person);
-                    let (proj, wf, prio, _) =
-                        yunta_engine::engine::Engine::resolve_envelope_with_config(
-                            &report.effective,
-                            &env_for_route,
-                        );
-                    (proj, wf, prio)
+                    yunta_engine::engine::Engine::resolve_envelope_with_config(
+                        &report.effective,
+                        &env_for_route,
+                    )
                 })
                 .await
                 .map_err(|e| {
@@ -4108,12 +4124,19 @@ impl Dispatcher {
                 )?;
             }
             let preloaded = Some(target_validated);
+            let resolved_route = yunta_engine::engine::ResolvedIngestionRoute {
+                project_id: resolved_project,
+                workflow: resolved_wf,
+                priority: resolved_prio,
+                input_map: resolved_input_map,
+            };
             target_engine
-                .ingest_work_item_with_config_scoped(
+                .ingest_work_item_with_resolved_route(
                     &p,
                     active_policy.as_ref(),
                     ingest_actor,
                     preloaded,
+                    Some(resolved_route),
                     audit_row,
                     !auth.remote,
                 )
@@ -4737,6 +4760,27 @@ impl Dispatcher {
             .into_notification();
             // best-effort: broadcast merge queue state to any active subscribers.
             let _ = self.shared.events_tx.send(notif);
+        }
+    }
+
+    fn resolve_optional_project_target(
+        &self,
+        auth: &AuthContext,
+        local_ctx: Option<&LocalProjectContext>,
+        project_id: &mut Option<String>,
+        register_if_new: bool,
+        action: &str,
+    ) -> Result<(String, Arc<yunta_engine::engine::Engine>), ProtocolError> {
+        if let Some(exp) = normalize_optional_project_id(project_id) {
+            enforce_auth_project_scope(auth, &exp, action)?;
+            let eng = self.engine_for_project(&exp)?;
+            *project_id = Some(exp.clone());
+            Ok((exp, eng))
+        } else {
+            let (proj, eng) =
+                self.resolve_request_project_engine(auth, local_ctx, register_if_new)?;
+            *project_id = Some(proj.clone());
+            Ok((proj, eng))
         }
     }
 

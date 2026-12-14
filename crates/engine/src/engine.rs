@@ -456,6 +456,21 @@ pub fn load_effective_config_with_machine_path(
     load_config_layers(&spec, "during daemon startup")
 }
 
+/// Pre-resolved ingestion routing decision passed from a dispatcher into
+/// [`Engine::ingest_work_item_with_resolved_route`] so routing rules evaluate once on the
+/// originating engine and target engines never re-route or drop `input_map`.
+#[derive(Debug, Clone)]
+pub struct ResolvedIngestionRoute {
+    /// Resolved target project identifier recorded in `RunCreated.spend_project`.
+    pub project_id: String,
+    /// Resolved workflow name to validate and execute.
+    pub workflow: String,
+    /// Resolved queue priority.
+    pub priority: yunta_domain::ingestion::WorkItemPriority,
+    /// Resolved rule `input_map` applied to workflow inputs.
+    pub input_map: BTreeMap<String, String>,
+}
+
 /// Resolved per-stage input maps produced when an initiative stage unlocks downstream stages.
 pub type StageInputMap = BTreeMap<String, BTreeMap<String, String>>;
 
@@ -2230,6 +2245,32 @@ impl Engine {
         audit_row: Option<(i64, String, String, String)>,
         allow_person: bool,
     ) -> Result<(IngestionSubmitResult, bool), ProtocolError> {
+        self.ingest_work_item_with_resolved_route(
+            params,
+            policy,
+            actor,
+            preloaded_config,
+            None,
+            audit_row,
+            allow_person,
+        )
+        .await
+    }
+
+    /// Variant of [`Self::ingest_work_item_with_config_scoped`] accepting a pre-resolved
+    /// [`ResolvedIngestionRoute`] so cross-project dispatches evaluate routing rules once on the
+    /// originating engine without dropping `input_map` or re-routing on the target engine.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ingest_work_item_with_resolved_route(
+        self: &Arc<Self>,
+        params: &IngestionSubmitParams,
+        policy: Option<&OrgPolicy>,
+        actor: Actor,
+        preloaded_config: Option<(Arc<Config>, Option<u64>)>,
+        resolved_route: Option<ResolvedIngestionRoute>,
+        audit_row: Option<(i64, String, String, String)>,
+        allow_person: bool,
+    ) -> Result<(IngestionSubmitResult, bool), ProtocolError> {
         let permit = Arc::clone(&self.ingest_permits)
             .acquire_owned()
             .await
@@ -2245,6 +2286,7 @@ impl Engine {
                 policy_owned.as_ref(),
                 &actor_for_prep,
                 preloaded_config,
+                resolved_route,
                 allow_person,
             )
         })
@@ -2484,6 +2526,7 @@ impl Engine {
         policy: Option<&OrgPolicy>,
         actor: &Actor,
         preloaded_config: Option<(Arc<Config>, Option<u64>)>,
+        resolved_route: Option<ResolvedIngestionRoute>,
         allow_person: bool,
     ) -> Result<PreparedIngestion, ProtocolError> {
         let env = &params.envelope;
@@ -2495,8 +2538,10 @@ impl Engine {
                 (report.effective, report.revision)
             }
         };
-        let (project_id, wf_name_resolved, _priority, input_map) =
-            Self::resolve_envelope_with_config(&raw_cfg_arc, env);
+        let (project_id, wf_name_resolved, _priority, input_map) = match resolved_route {
+            Some(r) => (r.project_id, r.workflow, r.priority, r.input_map),
+            None => Self::resolve_envelope_with_config(&raw_cfg_arc, env),
+        };
         let wf_name_raw = wf_name_resolved.trim();
         if wf_name_raw.is_empty() {
             return Err(ProtocolError::invalid(

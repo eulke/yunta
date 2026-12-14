@@ -2847,7 +2847,28 @@ server:
         AuthContext::remote_principal("viewer-a".into(), Role::Viewer, Some("proj-a".into()));
 
     // 9a. `merge_queue.status` with scoped `proj-a` token rejects explicit `proj-b` AND filters
-    //     omitted `project_id: None` strictly to `proj-a` (never returning `proj-b` items).
+    //     omitted `project_id: None` strictly to `proj-a` (returning `proj-a`'s own item while
+    //     never leaking `proj-b` items).
+    evict_disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(545),
+                "merge_queue.enqueue",
+                json!({
+                    "project_id": "proj-a",
+                    "pr_number": pr_a.number,
+                    "run_id": RunId::from_parts(1_760_000_000_545, 0x545).to_string(),
+                    "branch_name": "feat-a-scoped",
+                    "target_branch": "main",
+                    "pr_head_sha": "aaaabbbb"
+                }),
+            ),
+            Surface::Cli,
+            &proj_a_runner,
+        )
+        .await
+        .result
+        .unwrap();
     let mq_status_cross = evict_disp
         .handle_with_auth(
             RpcRequest::new(
@@ -2883,10 +2904,11 @@ server:
         .and_then(Value::as_array)
         .expect("merge_queue.status must return items array");
     assert!(
-        omitted_items
-            .iter()
-            .all(|it| it.get("project_id").and_then(Value::as_str) == Some("proj-a")),
-        "omitted project_id for proj-a token must never leak proj-b queue items: {omitted_items:?}"
+        !omitted_items.is_empty()
+            && omitted_items
+                .iter()
+                .all(|it| it.get("project_id").and_then(Value::as_str) == Some("proj-a")),
+        "omitted project_id for proj-a token must return proj-a items and never leak proj-b: {omitted_items:?}"
     );
 
     // 9b. `merge_queue.pause`, `resume`, `evict`, and `verify` reject `proj-a` token on `proj-b` item,
@@ -3001,4 +3023,239 @@ server:
             "{method}"
         );
     }
+
+    // 10. `adoption.status`, `adoption.promote`, `deployment.status`, `metrics.*`, and
+    //     cross-project `ingestion.submit` (`input_map` preservation without target re-routing).
+    let adopt_local = evict_disp
+        .handle_with_local_context(
+            RpcRequest::new(
+                RpcId::Number(65),
+                "adoption.status",
+                json!({ "pack": "project/wf-a" }),
+            ),
+            Surface::Cli,
+            &admin,
+            Some(&repo_a_ctx),
+            true,
+        )
+        .await;
+    assert!(
+        adopt_local.error.is_none(),
+        "local adoption.status failed: {:?}",
+        adopt_local.error
+    );
+    assert_eq!(
+        adopt_local
+            .result
+            .as_ref()
+            .and_then(|v| v.get("project_id"))
+            .and_then(Value::as_str),
+        Some("proj-a"),
+        "local adoption.status must resolve to the bound repo's registered slug"
+    );
+
+    let proj_a_admin =
+        AuthContext::remote_principal("admin-a".into(), Role::Admin, Some("proj-a".into()));
+    let proj_a_deployer =
+        AuthContext::remote_principal("deploy-a".into(), Role::Deployer, Some("proj-a".into()));
+    for (rpc_id, method, payload, caller) in [
+        (
+            66,
+            "adoption.status",
+            json!({ "project_id": "proj-b", "pack": "project/wf-b" }),
+            &proj_a_viewer,
+        ),
+        (
+            67,
+            "adoption.promote",
+            json!({ "project_id": "proj-b", "pack_ref": "project/wf-b", "target_level": 1 }),
+            &proj_a_admin,
+        ),
+        (
+            68,
+            "deployment.status",
+            json!({
+                "project_id": "proj-b",
+                "environment": "prod",
+                "merge_sha": "deadbeef",
+                "outcome": "rolled_back"
+            }),
+            &proj_a_deployer,
+        ),
+    ] {
+        let err = evict_disp
+            .handle_with_auth(
+                RpcRequest::new(RpcId::Number(rpc_id), method, payload),
+                Surface::Cli,
+                caller,
+            )
+            .await
+            .error
+            .unwrap_or_else(|| panic!("{method} must reject cross-project token"))
+            .data;
+        assert_eq!(err.code, ErrorCode::Forbidden, "{method}");
+        assert_eq!(
+            err.rule.as_deref(),
+            Some("project_scope_denied"),
+            "{method}"
+        );
+    }
+
+    // 10b. Per-project `metrics.enabled: false` in `repo_b` opts out `proj-b` without affecting `proj-a`.
+    std::fs::write(
+        repo_b.join(".yunta/config.yaml"),
+        "version: 1\ncommands:\n  ok-b: \"true\"\nmetrics:\n  enabled: false\n",
+    )
+    .unwrap();
+    let proj_b_viewer =
+        AuthContext::remote_principal("viewer-b".into(), Role::Viewer, Some("proj-b".into()));
+    let metrics_b_err = evict_disp
+        .handle_with_auth(
+            RpcRequest::new(RpcId::Number(69), "metrics.summary", json!({})),
+            Surface::Cli,
+            &proj_b_viewer,
+        )
+        .await
+        .error
+        .expect("proj-b with metrics.enabled=false must refuse metrics.summary")
+        .data;
+    assert_eq!(metrics_b_err.code, ErrorCode::Refused);
+    assert_eq!(metrics_b_err.rule.as_deref(), Some("feature_disabled"));
+    let metrics_a_ok = evict_disp
+        .handle_with_auth(
+            RpcRequest::new(RpcId::Number(70), "metrics.summary", json!({})),
+            Surface::Cli,
+            &proj_a_viewer,
+        )
+        .await;
+    assert!(
+        metrics_a_ok.error.is_none(),
+        "proj-a metrics.summary must stay enabled when only proj-b opts out: {:?}",
+        metrics_a_ok.error
+    );
+
+    // 10c. Cross-project `ingestion.submit` preserves `rule.input_map` and does NOT re-evaluate
+    //      `target_engine`'s routing rules (even when `target_engine` has a competing catch-all rule).
+    let wf_b_with_input = "\
+version: 1
+description: Repo B workflow with mapped input
+inputs:
+  ticket-ref:
+    type: text
+defaults:
+  on_failure: { \"*\": ask }
+nodes:
+  step-b:
+    kind: command
+    run: ok-b
+";
+    std::fs::write(repo_b.join(".yunta/workflows/wf-b.yaml"), wf_b_with_input).unwrap();
+    std::fs::write(
+        repo_b.join(".yunta/config.yaml"),
+        "\
+version: 1
+commands:
+  ok-b: \"true\"
+server:
+  ingestion:
+    routing:
+      - match:
+          source: github
+        project_id: proj-a
+        workflow: nonexistent-hijack
+        priority: low
+",
+    )
+    .unwrap();
+    std::fs::write(
+        refresh_repo.join(".yunta/config.yaml"),
+        "\
+version: 1
+commands:
+  ok-a: \"true\"
+server:
+  ingestion:
+    routing:
+      - match:
+          labels: [mapped]
+        project_id: proj-b
+        workflow: wf-b
+        priority: high
+        input_map:
+          ticket-ref: external_id
+",
+    )
+    .unwrap();
+    let mapped_params = serde_json::to_value(yunta_protocol::methods::IngestionSubmitParams {
+        envelope: yunta_domain::ingestion::WorkItemEnvelope {
+            source: yunta_domain::ingestion::WorkItemSource::Github,
+            external_id: "acme/app#888".into(),
+            fingerprint: yunta_domain::ingestion::WorkItemEnvelope::github_fingerprint(
+                "acme", "app", 888,
+            ),
+            idempotency_key: "route-mapped-888".into(),
+            target: yunta_domain::ingestion::WorkItemTarget {
+                project_id: "default".into(),
+                workflow: "triage".into(),
+                priority: yunta_domain::ingestion::WorkItemPriority::Normal,
+            },
+            trigger_actor: yunta_domain::ingestion::WorkItemTriggerActor {
+                external_account_id: "alice".into(),
+            },
+            content_trust: yunta_domain::ingestion::ContentTrust::Internal,
+            payload: yunta_domain::ingestion::WorkItemPayload {
+                title: "Mapped input test".into(),
+                body_markdown: "Verify single-pass cross-project route".into(),
+                issue_type: Some("Bug".into()),
+                labels: vec!["mapped".into()],
+                acceptance_criteria: Vec::new(),
+                artifacts: Vec::new(),
+            },
+            callback: None,
+        },
+        cooldown_ms: None,
+    })
+    .unwrap();
+    let mapped_res = refresh_disp
+        .handle_with_auth(
+            RpcRequest::new(RpcId::Number(71), "ingestion.submit", mapped_params),
+            Surface::Bridge,
+            &admin,
+        )
+        .await;
+    assert!(
+        mapped_res.error.is_none(),
+        "cross-project route must not be hijacked by target_engine's catch-all rule: {:?}",
+        mapped_res.error
+    );
+    let mapped_run_id = RunId::parse(
+        mapped_res
+            .result
+            .as_ref()
+            .and_then(|v| v.get("run_id"))
+            .and_then(Value::as_str)
+            .expect("ingestion.submit must return run_id"),
+    )
+    .unwrap();
+    let mapped_evs = refresh_eng
+        .store_arc()
+        .events_for_run(&mapped_run_id)
+        .unwrap();
+    let (mapped_spend_proj, mapped_inputs) = mapped_evs
+        .iter()
+        .find_map(|ev| match &ev.body {
+            EventBody::RunCreated {
+                spend_project,
+                inputs,
+                ..
+            } => Some((spend_project.clone(), inputs.clone())),
+            _ => None,
+        })
+        .expect("RunCreated event must exist");
+    assert_eq!(mapped_spend_proj.as_deref(), Some("proj-b"));
+    assert_eq!(
+        mapped_inputs.get("ticket-ref").map(String::as_str),
+        Some("acme/app#888"),
+        "rule.input_map must survive cross-project forwarding: {mapped_inputs:?}"
+    );
 }
