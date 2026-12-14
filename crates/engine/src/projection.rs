@@ -56,6 +56,7 @@ pub fn project_run_view(
                 visit,
                 provider,
                 model,
+                runner_name,
                 ..
             } => {
                 sessions_map.insert(
@@ -64,7 +65,10 @@ pub fn project_run_view(
                         id: session.clone(),
                         node: node.clone(),
                         visit: *visit,
-                        runner: provider.to_string(),
+                        runner: runner_name
+                            .as_ref()
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| provider.to_string()),
                         provider: provider.to_string(),
                         model: model.clone(),
                         active: true,
@@ -72,6 +76,11 @@ pub fn project_run_view(
                         backend: "os-sandbox".to_string(),
                     },
                 );
+            }
+            EventBody::SessionModelResolved { session, model } => {
+                if let Some(s) = sessions_map.get_mut(session) {
+                    s.model = model.clone();
+                }
             }
             EventBody::SessionClosed { session, .. } | EventBody::SessionLost { session, .. } => {
                 if let Some(s) = sessions_map.get_mut(session) {
@@ -432,6 +441,18 @@ pub fn project_decision_view<B: BlobStore>(
                     (node.clone(), *visit),
                     (session.clone(), provider.to_string(), model.clone()),
                 );
+            }
+            EventBody::SessionModelResolved { session, model } => {
+                for (sid, _, m) in sessions_by_node_visit.values_mut() {
+                    if sid == session {
+                        *m = model.clone();
+                    }
+                }
+                for deliverer in document_deliverers.values_mut() {
+                    if deliverer.session_id.as_ref() == Some(session) {
+                        deliverer.model = Some(model.clone());
+                    }
+                }
             }
             EventBody::NodeFailed { node, visit, .. } => {
                 if let Some((sid, _, _)) = sessions_by_node_visit.get(&(node.clone(), *visit)) {

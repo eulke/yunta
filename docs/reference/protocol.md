@@ -30,6 +30,14 @@ Every event recorded by the daemon carries the originating `surface` in `actor.v
 | PR-Only Merge Queue | `merge_queue.enqueue`, `merge_queue.status`, `merge_queue.pause`, `merge_queue.resume`, `merge_queue.evict`, `merge_queue.verify` |
 | Initiatives & Deployment | `initiative.define`, `initiative.check`, `initiative.start`, `initiative.get`, `initiative.list`, `initiative.pause`, `initiative.resume`, `initiative.abort`, `deployment.status` |
 
+### Readiness, initialization, and provider model catalogs
+
+- `project.init` accepts `{ force, dry_run }` (`ProjectInitParams`) and returns a typed `ProjectInitView` describing detected providers, test command, toolchain read paths, and generated YAML. Setting `dry_run: true` performs zero disk writes. On remote calls, `project_root` is redacted to the logical project name.
+- `run.preflight` returns a `PreflightReport` containing both `errors` strings and structured `issues` (`PreflightIssue` with `PreflightIssueKind` and optional `RemediationAction`) alongside `project_initialized`. Invalid configuration layers and uninitialized repositories fail closed on both `run.preflight` and `run.start`; remote responses redact project paths to `.yunta/config.yaml` and collapse server-side (`machine` / `person`) errors to scope `server` and path `<redacted>`.
+- `config.check` returns `WorkflowCheckView` (`ok: false` with diagnostics including `project_not_initialized` or remote-redacted layer errors) rather than throwing transport errors, and `config.save` requires the `admin` role (rejecting `scope: "person"` on remote servers).
+- `provider.models` returns `Vec<ProviderModelCatalogView>` tagged with `source` (`live`, `observed`, `rolling_aliases`, `unavailable`), `supports_auto`, `default_model`, `models`, and `note`. Claude reports rolling aliases with passively observed defaults, ACP providers report passively observed models from confined sessions without spawning probes, and Codex runs confined `model/list` discovery inside the OS sandbox (cached with binary-fingerprint invalidation; remote `viewer` callers receive cached or passive results only).
+- `migration.plan` and `migration.apply` expose advisory lossless configuration upgrades (`config.project.auto_models` and local-only `config.person.auto_models`) under `config_write_lock` with compare-and-swap `expected_revisions`, removing starter pinned model strings while preserving comments, formatting, and deliberate user pins.
+
 ### Decision note batches and revision checks
 
 - `decision.note` accepts either a single note object (`run_id`, `decision_id`, `part`, optional `passage`, `text`) or an atomic `batch` array of note objects (`{ "batch": [...] }`). Every item in `batch` is validated against the live decision before any event appends; if any item fails validation, zero notes are persisted.
@@ -80,7 +88,7 @@ Hardened MCP safeguards and JSON-RPC 2.0 error codes:
 The CLI supports four deterministic output modes: TTY ANSI (with shortest unique run suffix highlighted), live TTY (`--follow` using an ANSI stderr live region), headerless tab-separated machine output (`--tsv`, zero ANSI escapes), and typed JSON (`--json`). Process exit codes are:
 
 - `0` — success.
-- `1` — policy, retention, verification, or runtime refusal.
+- `1` — policy, retention, verification, doctor readiness, blocked preflight, or runtime refusal (`doctor --box -- <cmd>` propagates the confined command's non-zero exit code).
 - `2` — invalid arguments, validation failure, ambiguous run ID, unknown workflow/file, or non-interactive `prune` without `--dry-run`/`--apply`.
 - `3` — attached run or `status --follow` settled on a waiting gate.
 - `130` — interrupted by `SIGINT`.

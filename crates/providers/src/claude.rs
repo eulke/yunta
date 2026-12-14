@@ -48,6 +48,7 @@ struct ClaudeControl {
     writer: StdioWriter,
     child: Arc<AsyncMutex<Option<ConfinedChild>>>,
     resume_handle: Arc<Mutex<Option<String>>>,
+    resolved_model: Arc<Mutex<Option<String>>>,
     current_turn_id: Arc<Mutex<String>>,
     next_req_id: Arc<AtomicU64>,
     activity: ActivityTracker,
@@ -103,6 +104,10 @@ impl SessionControl for ClaudeControl {
 
     fn resume_handle(&self) -> Option<String> {
         self.resume_handle.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn resolved_model(&self) -> Option<String> {
+        self.resolved_model.lock().ok().and_then(|g| g.clone())
     }
 }
 
@@ -174,6 +179,11 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
         args.push(model.clone());
     }
 
+    if let Some(effort) = &spec.effort {
+        args.push("--effort".to_string());
+        args.push(effort.clone());
+    }
+
     let mut sys_prompt = spec.system_prompt.clone().unwrap_or_default();
     if let Some(extra) = &materialized.prompt_appendix {
         sys_prompt.push_str(extra);
@@ -185,10 +195,11 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
 
     args.extend(spec.extra_args.iter().cloned());
 
-    let program = spec
-        .program_override
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(&spec.provider.binary));
+    let program = crate::discovery::resolve_session_program(
+        spec.program_override.as_deref(),
+        &spec.provider.binary,
+        &spec.confinement,
+    );
     let wrapped = wrap_command(&spec.confinement, &program, &args)?;
     let backend = wrapped.backend;
     let mut confined = ConfinedChild::spawn(wrapped, spec.session_id.clone())?;
@@ -212,6 +223,7 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
     let writer = StdioWriter::new(stdin);
     let child_arc = Arc::new(AsyncMutex::new(Some(confined)));
     let resume_arc = Arc::new(Mutex::new(spec.resume_handle.clone()));
+    let resolved_model_arc = Arc::new(Mutex::new(None::<String>));
     let turn_id_arc = Arc::new(Mutex::new(String::from("turn-0")));
     let next_req_arc = Arc::new(AtomicU64::new(1));
     let closed_arc = Arc::new(Mutex::new(false));
@@ -236,6 +248,7 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
     let writer_bg = writer.clone();
     let child_bg = Arc::clone(&child_arc);
     let resume_bg = Arc::clone(&resume_arc);
+    let resolved_model_bg = Arc::clone(&resolved_model_arc);
     let turn_id_bg = Arc::clone(&turn_id_arc);
     let closed_bg = Arc::clone(&closed_arc);
     let terminal_bg = Arc::clone(&terminal_emitted_arc);
@@ -285,7 +298,36 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
 
             match msg_type {
                 "system" => {
-                    if val.get("subtype").and_then(Value::as_str) == Some("notice") {
+                    let subtype = val.get("subtype").and_then(Value::as_str);
+                    if subtype == Some("init") {
+                        if let Some(model) = val
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let changed = resolved_model_bg
+                                .lock()
+                                .ok()
+                                .map(|mut g| {
+                                    let prev = g.as_deref();
+                                    let diff = prev != Some(model);
+                                    if diff {
+                                        *g = Some(model.to_string());
+                                    }
+                                    diff
+                                })
+                                .unwrap_or(false);
+                            if changed {
+                                // best-effort: notify session loop of concrete resolved model.
+                                let _ = tx
+                                    .send(SessionEvent::ModelResolved {
+                                        model: model.to_string(),
+                                    })
+                                    .await;
+                            }
+                        }
+                    } else if subtype == Some("notice") {
                         let msg = val
                             .get("message")
                             .and_then(Value::as_str)
@@ -323,6 +365,34 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
                     .await;
                 }
                 "assistant" => {
+                    if let Some(model) = val
+                        .get("message")
+                        .and_then(|m| m.get("model"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let should_emit = resolved_model_bg
+                            .lock()
+                            .ok()
+                            .map(|mut g| {
+                                if g.is_none() {
+                                    *g = Some(model.to_string());
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                        if should_emit {
+                            // best-effort: notify session loop of concrete model from assistant frame.
+                            let _ = tx
+                                .send(SessionEvent::ModelResolved {
+                                    model: model.to_string(),
+                                })
+                                .await;
+                        }
+                    }
                     if let Some(content) = val
                         .get("message")
                         .and_then(|m| m.get("content"))
@@ -572,6 +642,7 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
         writer,
         child: child_arc,
         resume_handle: resume_arc,
+        resolved_model: resolved_model_arc,
         current_turn_id: turn_id_arc,
         next_req_id: next_req_arc,
         activity,

@@ -6,8 +6,6 @@ mod labels;
 mod ops;
 mod platform;
 
-use std::collections::BTreeMap;
-
 use serde_json::Value;
 use surco_core::{Document, IconKind};
 use surco_tokens::Tone;
@@ -30,8 +28,9 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::views::{
     DaemonStatusView, DecisionSummaryView, DecisionView, MigrationApplyResult, MigrationPlanView,
-    PackSummary, Page, PreflightReport, ProviderStatusView, RunView, StatsView, VerifyReport,
-    WorkflowCheckView, WorkflowGraphView, WorkflowSourceView, WorkflowSummaryView,
+    PackSummary, Page, PreflightReport, ProjectInitView, ProviderModelCatalogView,
+    ProviderStatusView, RunView, StatsView, VerifyReport, WorkflowCheckView, WorkflowGraphView,
+    WorkflowSourceView, WorkflowSummaryView,
 };
 
 use crate::blocks::{headline_doc, kv, kv_block, kv_code, note, prose, titled_doc};
@@ -45,9 +44,9 @@ use crate::views::{
 
 pub use self::core::{
     render_config_value, render_decision_list, render_doctor_maintenance_report,
-    render_doctor_report, render_document_shape, render_project_list, render_provider_models,
-    render_run_delete, render_run_events, render_run_node_status, render_run_prune,
-    render_workflow_save,
+    render_doctor_report, render_document_shape, render_project_init, render_project_list,
+    render_provider_models, render_run_delete, render_run_events, render_run_node_status,
+    render_run_prune, render_workflow_save,
 };
 pub(crate) use self::labels::workflow_place_label;
 pub use self::ops::{
@@ -161,8 +160,10 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
         Method::ProjectList => serde_json::from_value::<Page<String>>(val.clone())
             .ok()
             .map(|p| render_project_list(&p.items)),
-        Method::ProjectInit
-        | Method::ProjectAdd
+        Method::ProjectInit => serde_json::from_value::<ProjectInitView>(val.clone())
+            .ok()
+            .map(|v| render_project_init(&v)),
+        Method::ProjectAdd
         | Method::ProjectRemove
         | Method::ProjectGet
         | Method::SessionSteer
@@ -195,7 +196,7 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
                 .map(|p| render_provider_list(&p))
         }
         Method::ProviderModels => {
-            serde_json::from_value::<BTreeMap<String, Vec<String>>>(val.clone())
+            serde_json::from_value::<Vec<ProviderModelCatalogView>>(val.clone())
                 .ok()
                 .map(|m| render_provider_models(&m))
         }

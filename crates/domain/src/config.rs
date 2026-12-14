@@ -207,11 +207,72 @@ pub struct ProviderConfig {
     pub secrets: Vec<SecretName>,
 }
 
-/// Named runner mapping to a provider, model, effort, and fallback chain.
+/// Closed set of valid effort values supported by built-in Claude CLI (`claude --effort`).
+pub const CLAUDE_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+/// Closed set of valid effort values supported by built-in Codex CLI (`turn/start` & `thread/resume`).
+pub const CODEX_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
+
+/// Closed set of valid effort values supported by built-in Antigravity ACP (`ThoughtLevel`).
+pub const ANTIGRAVITY_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh"];
+
+/// Returns the closed set of supported `effort` levels for built-in provider `provider`,
+/// or `None` for custom providers (which accept any non-empty trimmed effort string).
+#[must_use]
+pub fn allowed_efforts_for_provider(provider: &str) -> Option<&'static [&'static str]> {
+    match provider {
+        "claude" => Some(CLAUDE_EFFORT_LEVELS),
+        "codex" => Some(CODEX_EFFORT_LEVELS),
+        "antigravity" | "agy" => Some(ANTIGRAVITY_EFFORT_LEVELS),
+        _ => None,
+    }
+}
+
+/// Validates and normalizes `effort` for `provider` (checking built-in CLI constraints when
+/// `provider` or its configured `KnownCli` is a built-in provider).
+pub fn validate_runner_effort(
+    provider: &str,
+    known_cli: Option<KnownCli>,
+    raw_effort: &str,
+) -> Result<String, (String, String)> {
+    let trimmed = raw_effort.trim();
+    if trimmed.is_empty() {
+        return Err((
+            "runner `effort` cannot be empty".to_string(),
+            "omit `effort` or set a valid reasoning effort level".to_string(),
+        ));
+    }
+    let effective_provider = match known_cli {
+        Some(KnownCli::Claude) => "claude",
+        Some(KnownCli::Codex) => "codex",
+        Some(KnownCli::Antigravity) => "antigravity",
+        None => provider,
+    };
+    if let Some(allowed) = allowed_efforts_for_provider(effective_provider) {
+        let normalized = trimmed.to_ascii_lowercase();
+        if allowed.contains(&normalized.as_str()) {
+            Ok(normalized)
+        } else {
+            let options = allowed.join(", ");
+            Err((
+                format!(
+                    "unsupported effort `{trimmed}` for provider `{provider}` (valid options: {options})"
+                ),
+                format!("set `effort` to one of: {options}"),
+            ))
+        }
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+/// Named runner mapping to a provider, optional model pin (`None` means provider automatic default),
+/// optional reasoning effort, and fallback chain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunnerConfig {
     pub provider: ProviderId,
-    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
     #[serde(default)]
@@ -793,7 +854,8 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         for (name, (kspan, node)) in rmap {
             let id = RunnerName::parse(name)
                 .map_err(|e| YamlError::at("invalid-id", *kspan, e.to_string(), None))?;
-            layer.config.runners.insert(id, parse_runner_config(node)?);
+            let runner = parse_runner_config(node, &layer.config.providers)?;
+            layer.config.runners.insert(id, runner);
         }
     }
 
@@ -1099,7 +1161,10 @@ fn parse_provider_config(node: &YamlNode) -> Result<ProviderConfig, YamlError> {
     })
 }
 
-fn parse_runner_config(node: &YamlNode) -> Result<RunnerConfig, YamlError> {
+fn parse_runner_config(
+    node: &YamlNode,
+    providers: &BTreeMap<ProviderId, ProviderConfig>,
+) -> Result<RunnerConfig, YamlError> {
     let map = node.as_mapping("runner")?;
     reject_unknown_keys(map, &["provider", "model", "effort", "fallback"], "runner")?;
     let provider_node = map.get("provider").ok_or_else(|| {
@@ -1107,14 +1172,37 @@ fn parse_runner_config(node: &YamlNode) -> Result<RunnerConfig, YamlError> {
     })?;
     let provider = ProviderId::parse(provider_node.1.as_str("runner.provider")?)
         .map_err(|e| YamlError::at("invalid-id", provider_node.1.span, e.to_string(), None))?;
-    let model = map
-        .get("model")
-        .ok_or_else(|| YamlError::at("missing-key", node.span, "runner requires `model`", None))?
-        .1
-        .as_str("runner.model")?
-        .to_string();
+    let model = match map.get("model") {
+        None => None,
+        Some((_, m)) => {
+            let raw = m.as_str("runner.model")?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(YamlError::at(
+                    "invalid-model",
+                    m.span,
+                    "runner `model` cannot be empty; omit `model` or set `model: auto` to use the provider default",
+                    None,
+                ));
+            }
+            if trimmed.eq_ignore_ascii_case("auto") {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    };
+    let known_cli = providers.get(&provider).and_then(|p| p.cli);
     let effort = match map.get("effort") {
-        Some((_, e)) => Some(e.as_str("runner.effort")?.to_string()),
+        Some((_, e)) => {
+            let raw = e.as_str("runner.effort")?;
+            match validate_runner_effort(provider.as_str(), known_cli, raw) {
+                Ok(valid) => Some(valid),
+                Err((msg, fix)) => {
+                    return Err(YamlError::at("invalid-effort", e.span, msg, Some(fix)));
+                }
+            }
+        }
         None => None,
     };
     let mut fallback = Vec::new();
@@ -2991,5 +3079,89 @@ permissions:
             !bad_at.contains("p@ss") && bad_at.contains("<redacted>@proxy.corp:badport"),
             "malformed @-containing proxy string must be masked: {bad_at}"
         );
+    }
+
+    #[test]
+    fn runner_model_auto_and_per_provider_effort_validation_hold() {
+        let ok_yaml = r#"version: 1
+runners:
+  builder:
+    provider: claude
+    effort: xhigh
+  reviewer:
+    provider: codex
+    model: AUTO
+    effort: ultra
+  alt:
+    provider: antigravity
+    effort: high
+  pinned:
+    provider: claude
+    model: sonnet
+    effort: max
+  custom-acp:
+    provider: my-acp
+    effort: custom-tier
+"#;
+        let parsed = parse_config(ok_yaml, ConfigScope::Project).expect("valid auto models/effort");
+        assert_eq!(
+            parsed
+                .config
+                .runners
+                .get(&RunnerName::parse("builder").unwrap())
+                .unwrap()
+                .model,
+            None
+        );
+        assert_eq!(
+            parsed
+                .config
+                .runners
+                .get(&RunnerName::parse("reviewer").unwrap())
+                .unwrap()
+                .model,
+            None
+        );
+        assert_eq!(
+            parsed
+                .config
+                .runners
+                .get(&RunnerName::parse("pinned").unwrap())
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("sonnet")
+        );
+
+        let empty_model = parse_config(
+            "version: 1\nrunners:\n  b:\n    provider: claude\n    model: \"   \"\n",
+            ConfigScope::Project,
+        )
+        .unwrap_err();
+        assert_eq!(empty_model.rule, "invalid-model");
+
+        let bad_claude_effort = parse_config(
+            "version: 1\nrunners:\n  b:\n    provider: claude\n    effort: ultra\n",
+            ConfigScope::Project,
+        )
+        .unwrap_err();
+        assert_eq!(bad_claude_effort.rule, "invalid-effort");
+        assert!(bad_claude_effort
+            .fix
+            .as_deref()
+            .unwrap_or("")
+            .contains("xhigh"));
+
+        let bad_agy_effort = parse_config(
+            "version: 1\nrunners:\n  b:\n    provider: antigravity\n    effort: max\n",
+            ConfigScope::Project,
+        )
+        .unwrap_err();
+        assert_eq!(bad_agy_effort.rule, "invalid-effort");
+        assert!(bad_agy_effort
+            .fix
+            .as_deref()
+            .unwrap_or("")
+            .contains("xhigh"));
     }
 }

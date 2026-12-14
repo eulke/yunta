@@ -379,6 +379,7 @@ async fn prepare_canary_session(
         program_override: Some(cli_bin.to_path_buf()),
         extra_args: Vec::new(),
         model: None,
+        effort: None,
         system_prompt: Some("You are running inside a Yunta confinement canary.".to_string()),
         tree,
         session_dir: sess_dir,

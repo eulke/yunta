@@ -738,6 +738,21 @@ pub fn build_session_confinement(
     }
     if let Some(prog) = input.program_override {
         readable.push(prog.to_path_buf());
+        if let Some(resolved) =
+            yunta_providers::discovery::resolve_provider_binary(prog, &path_var, &host_home)
+        {
+            readable.push(resolved.executable);
+            readable.extend(resolved.readable_toolchain_dirs);
+        }
+    } else if !input.declaration.binary.trim().is_empty() {
+        if let Some(resolved) = yunta_providers::discovery::resolve_provider_binary(
+            Path::new(&input.declaration.binary),
+            &path_var,
+            &host_home,
+        ) {
+            readable.push(resolved.executable);
+            readable.extend(resolved.readable_toolchain_dirs);
+        }
     }
 
     let mut sockets = Vec::new();

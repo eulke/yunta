@@ -26,9 +26,10 @@ use yunta_domain::policy::{OrgPolicy, SignedPolicyBundle};
 use crate::error::ErrorCode;
 use crate::views::{
     ConfigGetResult, DaemonStatusView, DecisionSummaryView, DecisionView, ExpectedRevision,
-    PackSummary, Page, PreflightReport, ProviderStatusView, RunView, StatsView, SubscriptionEvent,
-    VerifyReport, WorkflowCheckView, WorkflowGraphView, WorkflowPlace, WorkflowSourceView,
-    WorkflowSummaryView, SUBSCRIPTION_EVENT_METHOD,
+    PackSummary, Page, PreflightReport, ProjectInitView, ProviderModelCatalogView,
+    ProviderStatusView, RunView, StatsView, SubscriptionEvent, VerifyReport, WorkflowCheckView,
+    WorkflowGraphView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
+    SUBSCRIPTION_EVENT_METHOD,
 };
 
 /// Current wire protocol version negotiated during `initialize`.
@@ -739,7 +740,6 @@ impl Method {
             | Self::RunSync
             | Self::SessionSteer
             | Self::SessionInterrupt
-            | Self::ConfigSave
             | Self::ScheduleFire
             | Self::EventsAck
             | Self::IngestionSubmit
@@ -760,6 +760,7 @@ impl Method {
             Self::ProjectInit
             | Self::ProjectAdd
             | Self::ProjectRemove
+            | Self::ConfigSave
             | Self::RunDelete
             | Self::RunPrune
             | Self::PackAdd
@@ -1084,7 +1085,16 @@ pub struct DocumentShapeParams {
     pub kind: Option<String>,
 }
 
-/// Parameters for `project.init`, `project.add`, `project.remove`, `project.get`.
+/// Parameters for `project.init` (separated from [`ProjectParams`] so `dry_run` stays scoped to initialization).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectInitParams {
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Parameters for `project.add`, `project.remove`, and `project.get`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectParams {
     #[serde(default)]
@@ -1256,7 +1266,11 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<SubscribeParams>(),
             schema_val::<SubscribeResult>(),
         ),
-        Method::ProjectInit | Method::ProjectAdd | Method::ProjectRemove | Method::ProjectGet => {
+        Method::ProjectInit => (
+            schema_val::<ProjectInitParams>(),
+            schema_val::<ProjectInitView>(),
+        ),
+        Method::ProjectAdd | Method::ProjectRemove | Method::ProjectGet => {
             (schema_val::<ProjectParams>(), schema_val::<AckResult>())
         }
         Method::ProjectList => (schema_val::<EmptyParams>(), schema_val::<Page<String>>()),
@@ -1340,7 +1354,7 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
         ),
         Method::ProviderModels => (
             schema_val::<EmptyParams>(),
-            schema_val::<BTreeMap<String, Vec<String>>>(),
+            schema_val::<Vec<ProviderModelCatalogView>>(),
         ),
         Method::ConfigGet => (
             schema_val::<ConfigGetParams>(),

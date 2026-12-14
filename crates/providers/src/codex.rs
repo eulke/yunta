@@ -59,6 +59,8 @@ struct CodexControl {
     rpc: JsonRpcClient,
     child: Arc<AsyncMutex<Option<ConfinedChild>>>,
     thread_id: Arc<Mutex<Option<String>>>,
+    resolved_model: Arc<Mutex<Option<String>>>,
+    effort: Option<String>,
     turn_state: Arc<Mutex<CodexTurnState>>,
     activity: ActivityTracker,
     closed: Arc<Mutex<bool>>,
@@ -83,14 +85,20 @@ impl SessionControl for CodexControl {
                 st.pending_interrupt = false;
             }
 
+            let mut turn_params = serde_json::Map::new();
+            turn_params.insert("threadId".to_string(), json!(tid));
+            turn_params.insert(
+                "input".to_string(),
+                json!([{ "type": "text", "text": turn.prompt }]),
+            );
+            if let Some(ref effort) = self.effort {
+                turn_params.insert("effort".to_string(), json!(effort));
+            }
             let resp = self
                 .rpc
                 .call(
                     "turn/start",
-                    json!({
-                        "threadId": tid,
-                        "input": [{ "type": "text", "text": turn.prompt }],
-                    }),
+                    Value::Object(turn_params),
                     Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
                 )
                 .await?;
@@ -172,6 +180,10 @@ impl SessionControl for CodexControl {
     fn resume_handle(&self) -> Option<String> {
         self.thread_id.lock().ok().and_then(|g| g.clone())
     }
+
+    fn resolved_model(&self) -> Option<String> {
+        self.resolved_model.lock().ok().and_then(|g| g.clone())
+    }
 }
 
 impl Drop for CodexControl {
@@ -225,10 +237,11 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
 
     args.extend(spec.extra_args.iter().cloned());
 
-    let program = spec
-        .program_override
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(&spec.provider.binary));
+    let program = crate::discovery::resolve_session_program(
+        spec.program_override.as_deref(),
+        &spec.provider.binary,
+        &spec.confinement,
+    );
     let wrapped = wrap_command(&spec.confinement, &program, &args)?;
     let backend = wrapped.backend;
     let mut confined = ConfinedChild::spawn(wrapped, spec.session_id.clone())?;
@@ -547,7 +560,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
     // Perform JSON-RPC initialize / initialized and thread/start or thread/resume handshake;
     // on any error, close stdin and sweep the confined child so failed handshakes never leak processes.
     let timeout = Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
-    let handshake: Result<(String, bool), ProviderError> = async {
+    let handshake: Result<(String, Option<String>, bool), ProviderError> = async {
         let _init_res = rpc
             .call(
                 "initialize",
@@ -596,15 +609,14 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
 
         // Start or resume thread.
         let thread_resp = if let Some(handle) = &spec.resume_handle {
-            rpc.call(
-                "thread/resume",
-                json!({
-                    "threadId": handle,
-                    "cwd": spec.tree.to_string_lossy(),
-                }),
-                timeout,
-            )
-            .await?
+            let mut map = serde_json::Map::new();
+            map.insert("threadId".to_string(), json!(handle));
+            map.insert("cwd".to_string(), json!(spec.tree.to_string_lossy()));
+            if let Some(ref effort) = spec.effort {
+                map.insert("effort".to_string(), json!(effort));
+            }
+            rpc.call("thread/resume", Value::Object(map), timeout)
+                .await?
         } else {
             let mut map = serde_json::Map::new();
             map.insert("cwd".to_string(), json!(spec.tree.to_string_lossy()));
@@ -619,6 +631,14 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                 .await?
         };
 
+        let resolved_model = thread_resp
+            .get("model")
+            .or_else(|| thread_resp.get("thread").and_then(|t| t.get("model")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
         let thread_id = thread_resp
             .get("thread")
             .and_then(|t| t.get("id"))
@@ -630,11 +650,11 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                 ProviderError::Protocol("codex thread/start missing thread.id".to_string())
             })?;
 
-        Ok((thread_id, native_skills))
+        Ok((thread_id, resolved_model, native_skills))
     }
     .await;
 
-    let (thread_id, native_skills) = match handshake {
+    let (thread_id, resolved_model, native_skills) = match handshake {
         Ok(val) => val,
         Err(err) => {
             if let Ok(mut c) = closed_arc.lock() {
@@ -675,6 +695,8 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
         rpc,
         child: child_arc,
         thread_id: thread_id_arc,
+        resolved_model: Arc::new(Mutex::new(resolved_model)),
+        effort: spec.effort.clone(),
         turn_state: turn_state_arc,
         activity,
         closed: closed_arc,

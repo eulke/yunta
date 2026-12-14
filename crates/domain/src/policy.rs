@@ -295,11 +295,13 @@ impl OrgPolicy {
         }
     }
 
-    /// Checks whether `provider` and `model` are permitted by `providers_allow` and `models_allow`.
+    /// Checks whether `provider` and optional `model` pin are permitted by `providers_allow`
+    /// and `models_allow`. When `models_allow` is non-empty, `model: None` (automatic) is refused
+    /// fail-closed with `policy_model_pin_required`.
     pub fn check_provider_and_model(
         &self,
         provider: &str,
-        model: &str,
+        model: Option<&str>,
     ) -> Result<(), (&'static str, String)> {
         if !self.providers_allow.is_empty() && !self.providers_allow.iter().any(|p| p == provider) {
             return Err((
@@ -310,14 +312,25 @@ impl OrgPolicy {
                 ),
             ));
         }
-        if !self.models_allow.is_empty() && !self.models_allow.iter().any(|m| m == model) {
-            return Err((
-                "policy_model_denied",
-                format!(
-                    "model `{model}` is not allowed by organization policy (allowed: {})",
-                    self.models_allow.join(", ")
-                ),
-            ));
+        if !self.models_allow.is_empty() {
+            let Some(pinned) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+                return Err((
+                    "policy_model_pin_required",
+                    format!(
+                        "organization policy restricts allowed models ({}); pin an explicit `model:` on this runner",
+                        self.models_allow.join(", ")
+                    ),
+                ));
+            };
+            if !self.models_allow.iter().any(|m| m == pinned) {
+                return Err((
+                    "policy_model_denied",
+                    format!(
+                        "model `{pinned}` is not allowed by organization policy (allowed: {})",
+                        self.models_allow.join(", ")
+                    ),
+                ));
+            }
         }
         Ok(())
     }
@@ -853,5 +866,31 @@ mod tests {
             verify_policy_bundle(&malformed_bundle, &pk, 2_000),
             Err(PolicyVerifyError::InvalidSignature)
         );
+    }
+
+    #[test]
+    fn org_policy_check_provider_and_model_enforces_pin_when_models_allow_non_empty() {
+        let open_policy = OrgPolicy::default();
+        assert!(open_policy.check_provider_and_model("claude", None).is_ok());
+
+        let pinned_policy = OrgPolicy {
+            providers_allow: vec!["claude".into()],
+            models_allow: vec!["claude-sonnet-5-5".into()],
+            ..OrgPolicy::default()
+        };
+        let (rule, msg) = pinned_policy
+            .check_provider_and_model("claude", None)
+            .unwrap_err();
+        assert_eq!(rule, "policy_model_pin_required");
+        assert!(msg.contains("claude-sonnet-5-5"));
+
+        let (rule_denied, _) = pinned_policy
+            .check_provider_and_model("claude", Some("other-model"))
+            .unwrap_err();
+        assert_eq!(rule_denied, "policy_model_denied");
+
+        assert!(pinned_policy
+            .check_provider_and_model("claude", Some("claude-sonnet-5-5"))
+            .is_ok());
     }
 }

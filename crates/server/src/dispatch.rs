@@ -32,21 +32,23 @@ use yunta_protocol::methods::{
     KnowledgeSearchParams, KnowledgeSourcesResult, KnowledgeSyncParams, LearningDismissParams,
     LearningPurgeActorParams, LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams,
     MergeQueueEnqueueParams, MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams,
-    PackParams, PolicySaveParams, ProjectParams, RunActionParams, RunDeleteParams, RunGrantParams,
-    RunIdParams, RunListParams, RunPruneParams, RunRequest, RunResumeParams, RunStatsParams,
-    ScheduleCatchup, ScheduleFireParams, ScheduleFireResult, ScheduleNameParams, ScheduleOverlap,
-    ScheduleSetParams, SessionMessageParams, SubscribeParams, SubscribeResult, TokenCreateParams,
-    TokenRevokeParams, WebhookNameParams, WebhookSetParams, WorkerAppendEventsParams,
-    WorkerClaimParams, WorkerControlStreamParams, WorkerHeartbeatParams, WorkerRegisterParams,
-    WorkerReleaseParams, WorkerVoiceStreamParams, WorkflowCheckParams, WorkflowGetParams,
-    WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult, WorkspacePreviewParams,
-    PROTOCOL_VERSION,
+    PackParams, PolicySaveParams, ProjectInitParams, ProjectParams, RunActionParams,
+    RunDeleteParams, RunGrantParams, RunIdParams, RunListParams, RunPruneParams, RunRequest,
+    RunResumeParams, RunStatsParams, ScheduleCatchup, ScheduleFireParams, ScheduleFireResult,
+    ScheduleNameParams, ScheduleOverlap, ScheduleSetParams, SessionMessageParams, SubscribeParams,
+    SubscribeResult, TokenCreateParams, TokenRevokeParams, WebhookNameParams, WebhookSetParams,
+    WorkerAppendEventsParams, WorkerClaimParams, WorkerControlStreamParams, WorkerHeartbeatParams,
+    WorkerRegisterParams, WorkerReleaseParams, WorkerVoiceStreamParams, WorkflowCheckParams,
+    WorkflowGetParams, WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult,
+    WorkspacePreviewParams, PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{
-    ConfigSourceView, DaemonStatusView, ExpectedRevision, MigrationApplyParams,
-    MigrationApplyResult, MigrationPlanParams, MigrationPlanView, Page, RunChange, VoiceMessage,
-    WorkflowCheckView, WorkflowDiagnosticView, WorkflowPlace,
+    AppliedMigrationView, ConfigSourceView, DaemonStatusView, ExpectedRevision,
+    MigrationApplyParams, MigrationApplyResult, MigrationDomain, MigrationPlanParams,
+    MigrationPlanView, MigrationRisk, MigrationSeverity, Page, PendingMigrationView,
+    PreflightIssue, PreflightIssueKind, RunChange, VoiceMessage, WorkflowCheckView,
+    WorkflowDiagnosticView, WorkflowPlace,
 };
 use yunta_sandbox::env::SecretRedactor;
 use yunta_store::postgres::{PG_CHANNEL_VOICE, PG_CHANNEL_WORKER_CONTROL};
@@ -62,7 +64,9 @@ use crate::cluster_runtime::{
 };
 use crate::cron::{CronSchedule, MILLIS_PER_MINUTE};
 use crate::gateway::GatewayState;
-use crate::maintenance::{sanitize_plan_for_remote, DaemonService, SharedDaemonState};
+use crate::maintenance::{
+    sanitize_items_for_remote, sanitize_plan_for_remote, DaemonService, SharedDaemonState,
+};
 use crate::oidc::OidcVerifier;
 use crate::outbox::{OutboxHub, WebhookWorkerConfig};
 use crate::policy::PolicyManager;
@@ -1204,12 +1208,23 @@ impl Dispatcher {
                 })
             }
             "project.init" => {
-                let p: ProjectParams = parse_params(params)?;
-                let detail = self.engine.init_project(p.force)?;
-                to_val(AckResult {
-                    ok: true,
-                    detail: Some(detail),
-                })
+                let p: ProjectInitParams = parse_params(params)?;
+                let project_id = auth.project.as_deref().unwrap_or("default");
+                let target_engine = self.engine_for_project(project_id)?;
+                let mut view = target_engine.init_project(p.force, p.dry_run)?;
+                if auth.remote {
+                    let raw_root = target_engine.project_root().display().to_string();
+                    let logical_root = if project_id.is_empty() || project_id == "default" {
+                        ".".to_string()
+                    } else {
+                        project_id.to_string()
+                    };
+                    if let Some(detail) = view.detail.as_mut() {
+                        *detail = detail.replace(&raw_root, &logical_root);
+                    }
+                    view.project_root = logical_root;
+                }
+                to_val(view)
             }
             "project.list" => {
                 let rows = self.engine.store_arc().list_projects().map_err(store_err)?;
@@ -1539,13 +1554,61 @@ impl Dispatcher {
             }
             "run.preflight" => {
                 let p: RunRequest = parse_params(params)?;
-                to_val(self.engine.preflight_scoped(&p, !auth.remote)?)
+                let project_id = auth.project.as_deref().unwrap_or("default");
+                let target_engine = self.engine_for_project(project_id)?;
+                let mut report =
+                    target_engine.preflight_for_caller(&p, !auth.remote, auth.remote)?;
+                let has_config_blocker = report.issues.iter().any(|i| {
+                    matches!(
+                        i.kind,
+                        PreflightIssueKind::ConfigInvalid { .. }
+                            | PreflightIssueKind::ProjectNotInitialized
+                    )
+                });
+                if !has_config_blocker {
+                    let cfg = target_engine.load_config();
+                    let runners = self.referenced_runners_for_workflow(
+                        &target_engine,
+                        &p.workflow,
+                        &p.runners,
+                        &cfg,
+                        !auth.remote,
+                    );
+                    if let Err(err) = self.policy.check_run_start_for_project_with_runners(
+                        project_id,
+                        &cfg,
+                        runners.as_deref(),
+                        auth.remote,
+                        now_epoch_ms(),
+                    ) {
+                        let rule = err.rule.unwrap_or_else(|| "policy".to_string());
+                        let already_reported = report.issues.iter().any(|i| {
+                            matches!(&i.kind, PreflightIssueKind::PolicyDenied { rule: r } if r == &rule)
+                        });
+                        if !already_reported {
+                            report.errors.push(format!("[{rule}] {}", err.fix));
+                            report.issues.push(PreflightIssue {
+                                kind: PreflightIssueKind::PolicyDenied { rule },
+                                message: err.fix,
+                                fix: "update runner/provider configuration or contact an organization administrator"
+                                    .to_string(),
+                                remediation: None,
+                            });
+                        }
+                        report.ok = false;
+                    }
+                }
+                to_val(report)
             }
             "run.start" => {
                 let p: RunRequest = parse_params(params)?;
                 let project_id = auth.project.as_deref().unwrap_or("default");
                 let target_engine = self.engine_for_project(project_id)?;
-                let cfg = target_engine.load_config();
+                // Validate configuration layers (fail-closed `config_invalid` / `project_not_initialized`,
+                // sanitized for remote callers) BEFORE policy checks.
+                let cfg_report =
+                    target_engine.validate_config_for_start(!auth.remote, auth.remote)?;
+                let cfg = (*cfg_report.effective).clone();
                 let runners = self.referenced_runners_for_workflow(
                     &target_engine,
                     &p.workflow,
@@ -1976,23 +2039,21 @@ impl Dispatcher {
             }
             "provider.list" | "provider.status" => to_val(self.engine.provider_statuses()),
             "provider.models" => {
-                let mut models = BTreeMap::new();
-                models.insert(
-                    "claude".to_string(),
-                    vec![
-                        "claude-sonnet-4-6".to_string(),
-                        "claude-opus-4-6".to_string(),
-                    ],
-                );
-                models.insert(
-                    "codex".to_string(),
-                    vec!["gpt-5.3-codex".to_string(), "gpt-5.2-codex".to_string()],
-                );
-                models.insert(
-                    "antigravity".to_string(),
-                    vec!["gemini-2.5-pro".to_string()],
-                );
-                to_val(models)
+                // Remote `Viewer` callers receive cached/passive results only and never trigger
+                // host discovery subprocesses on demand.
+                let allow_live_probe =
+                    !(auth.remote && auth.role == yunta_protocol::methods::Role::Viewer);
+                let gw_cfg = self.gateway.snapshot();
+                let gateway_host = if gw_cfg.enabled && gw_cfg.serves_provider_kind("codex") {
+                    extract_endpoint_host(&gw_cfg.upstream_endpoint)
+                } else {
+                    None
+                };
+                let catalogs = self
+                    .engine
+                    .discover_provider_models(allow_live_probe, gateway_host)
+                    .await;
+                to_val(catalogs)
             }
             "config.get" => {
                 let p: ConfigGetParams = parse_params(params)?;
@@ -2114,60 +2175,57 @@ impl Dispatcher {
                         });
                     }
                 } else {
-                    let mut layers = Vec::new();
-                    if !auth.remote
-                        && (p.scope.is_none() || scope == yunta_domain::config::ConfigScope::Person)
-                    {
-                        layers.push((
-                            self.engine.person_root().join("config.yaml"),
-                            yunta_domain::config::ConfigScope::Person,
-                        ));
-                    }
-                    if p.scope.is_none() || scope == yunta_domain::config::ConfigScope::Project {
-                        layers.push((
-                            self.engine.project_root().join(".yunta/config.yaml"),
-                            yunta_domain::config::ConfigScope::Project,
-                        ));
-                    }
-                    for (cfg_path, layer_scope) in layers {
-                        if tokio::fs::try_exists(&cfg_path).await.unwrap_or(false) {
-                            match tokio::fs::read_to_string(&cfg_path).await {
-                                Ok(src) => {
-                                    if let Err(err) =
-                                        yunta_domain::config::parse_config(&src, layer_scope)
-                                    {
-                                        let (line, column, length) = err.span.to_caret(&src);
-                                        diagnostics.push(WorkflowDiagnosticView {
-                                            rule: err.rule.to_string(),
-                                            message: format!(
-                                                "{}: {}",
-                                                cfg_path.display(),
-                                                err.message
-                                            ),
-                                            fix: err.fix.unwrap_or_else(|| {
-                                                "fix configuration YAML syntax or key".into()
-                                            }),
-                                            line: Some(line),
-                                            column: Some(column),
-                                            length: Some(length),
-                                        });
-                                    }
+                    let project_id = auth.project.as_deref().unwrap_or("default");
+                    let target_engine = self.engine_for_project(project_id)?;
+                    let report = target_engine.load_config_report_scoped(!auth.remote);
+                    for (layer_scope, state) in report.invalid_layers() {
+                        if let Some(req_scope) = p.scope.as_deref() {
+                            let wanted = match req_scope {
+                                "machine" => yunta_domain::config::ConfigScope::Machine,
+                                "organization" | "org" => {
+                                    yunta_domain::config::ConfigScope::Organization
                                 }
-                                Err(err) => {
-                                    diagnostics.push(WorkflowDiagnosticView {
-                                        rule: "io".to_string(),
-                                        message: format!(
-                                            "cannot read `{}`: {err}",
-                                            cfg_path.display()
-                                        ),
-                                        fix: "ensure configuration file is readable UTF-8".into(),
-                                        line: None,
-                                        column: None,
-                                        length: None,
-                                    });
-                                }
+                                "person" => yunta_domain::config::ConfigScope::Person,
+                                _ => yunta_domain::config::ConfigScope::Project,
+                            };
+                            if layer_scope != wanted {
+                                continue;
                             }
                         }
+                        if let Some(sanitized) = yunta_engine::engine::sanitize_config_layer_error(
+                            layer_scope,
+                            state,
+                            auth.remote,
+                        ) {
+                            let fix = if sanitized.scope == "server" {
+                                "contact a server administrator to repair the server configuration"
+                                    .to_string()
+                            } else {
+                                "fix configuration YAML syntax or key".to_string()
+                            };
+                            diagnostics.push(WorkflowDiagnosticView {
+                                rule: sanitized.rule,
+                                message: format!("{}: {}", sanitized.path, sanitized.message),
+                                fix,
+                                line: sanitized.line,
+                                column: sanitized.column,
+                                length: sanitized.length,
+                            });
+                        }
+                    }
+                    if diagnostics.is_empty()
+                        && (p.scope.is_none()
+                            || scope == yunta_domain::config::ConfigScope::Project)
+                        && !report.is_project_initialized()
+                    {
+                        diagnostics.push(WorkflowDiagnosticView {
+                            rule: "project_not_initialized".to_string(),
+                            message: "repository is not initialized (missing `.yunta/config.yaml` and no configured runners)".to_string(),
+                            fix: "run `yunta init` to configure runners and commands".to_string(),
+                            line: None,
+                            column: None,
+                            length: None,
+                        });
                     }
                 }
                 to_val(WorkflowCheckView {
@@ -2176,6 +2234,13 @@ impl Dispatcher {
                 })
             }
             "config.save" => {
+                if auth.role != yunta_protocol::methods::Role::Admin {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Forbidden,
+                        Some("config_save_admin_required"),
+                        "saving configuration requires the `admin` role",
+                    ));
+                }
                 let p: ConfigSaveParams = parse_params(params)?;
                 let (scope, path) = match p.scope.as_str() {
                     "person" => {
@@ -2318,6 +2383,11 @@ impl Dispatcher {
                 };
                 let (schema_version, projection_version) =
                     store.schema_and_projection_versions().map_err(store_err)?;
+                let project_id = auth.project.as_deref().unwrap_or("default");
+                let target_engine = self.engine_for_project(project_id)?;
+                let items = self
+                    .inspect_config_auto_model_migrations(&target_engine, !auth.remote)
+                    .await;
                 let mut plan = MigrationPlanView {
                     ready: true,
                     maintenance_mode: false,
@@ -2325,7 +2395,7 @@ impl Dispatcher {
                     supported_schema_version: supported_schema,
                     projection_version,
                     supported_projection_version: yunta_store::migrations::PROJECTION_VERSION,
-                    items: Vec::new(),
+                    items,
                 };
                 if let Some(domain) = p.domain {
                     plan.items.retain(|item| item.domain == domain);
@@ -2344,17 +2414,120 @@ impl Dispatcher {
                         "remote callers cannot apply personal configuration migrations",
                     ));
                 }
-                if let Some(first) = p.ids.first() {
-                    return Err(ProtocolError::invalid(
-                        "unknown_migration_id",
-                        format!("unknown pending migration id `{first}`"),
-                    ));
-                }
+                let project_id = auth.project.as_deref().unwrap_or("default");
+                let target_engine = self.engine_for_project(project_id)?;
                 let _cfg_guard = self.config_write_lock.lock().await;
+                let pending = self
+                    .inspect_config_auto_model_migrations(&target_engine, !auth.remote)
+                    .await;
+                let selected: Vec<PendingMigrationView> = if !p.ids.is_empty() {
+                    let mut out = Vec::with_capacity(p.ids.len());
+                    for id in &p.ids {
+                        let Some(found) = pending.iter().find(|item| &item.id == id) else {
+                            return Err(ProtocolError::invalid(
+                                "unknown_migration_id",
+                                format!("unknown pending migration id `{id}`"),
+                            ));
+                        };
+                        out.push(found.clone());
+                    }
+                    out
+                } else if p.include_advisory {
+                    pending.clone()
+                } else {
+                    Vec::new()
+                };
+
+                let mut applied = Vec::new();
+                for item in selected {
+                    let (cfg_path, cfg_scope) = match item.id.as_str() {
+                        "config.project.auto_models" => (
+                            target_engine.project_root().join(".yunta/config.yaml"),
+                            yunta_domain::config::ConfigScope::Project,
+                        ),
+                        "config.person.auto_models" => (
+                            target_engine.person_root().join("config.yaml"),
+                            yunta_domain::config::ConfigScope::Person,
+                        ),
+                        other => {
+                            return Err(ProtocolError::invalid(
+                                "unknown_migration_id",
+                                format!("unknown pending migration id `{other}`"),
+                            ));
+                        }
+                    };
+                    let current_bytes = tokio::fs::read(&cfg_path).await.map_err(|e| {
+                        ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
+                    })?;
+                    let current_rev = yunta_engine::workflows::sha256_hex(&current_bytes);
+                    if let Some(expected) = p.expected_revisions.get(&item.id) {
+                        if expected != &current_rev {
+                            return Err(ProtocolError::conflict(
+                                "stale_revision",
+                                json!({ "found": current_rev }),
+                                format!(
+                                    "configuration for `{}` changed on disk; reload migration plan and retry",
+                                    item.id
+                                ),
+                            ));
+                        }
+                    }
+                    let src = String::from_utf8(current_bytes).map_err(|e| {
+                        ProtocolError::invalid(
+                            "config_utf8",
+                            format!("configuration file is not valid UTF-8: {e}"),
+                        )
+                    })?;
+                    let hits = yunta_domain::edit::detect_prior_starter_pinned_models(&src);
+                    if hits.is_empty() {
+                        continue;
+                    }
+                    let runner_names: Vec<String> = hits.into_iter().map(|(r, _)| r).collect();
+                    let runner_refs: Vec<&str> = runner_names.iter().map(String::as_str).collect();
+                    let updated =
+                        yunta_domain::edit::migrate_config_remove_pinned_models(&src, &runner_refs)
+                            .map_err(|e| {
+                                ProtocolError::invalid("config_migration_edit", e.to_string())
+                            })?;
+                    yunta_domain::config::parse_config(&updated, cfg_scope).map_err(|e| {
+                        ProtocolError::invalid("config_migration_invalid", e.to_string())
+                    })?;
+                    let target = cfg_path.clone();
+                    let bytes = updated.into_bytes();
+                    tokio::task::spawn_blocking(move || write_file_atomic(&target, &bytes))
+                        .await
+                        .map_err(|e| {
+                            ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
+                        })?
+                        .map_err(|e| {
+                            ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
+                        })?;
+                    let runner_noun = if runner_names.len() == 1 {
+                        "runner"
+                    } else {
+                        "runners"
+                    };
+                    applied.push(AppliedMigrationView {
+                        id: item.id,
+                        domain: MigrationDomain::ConfigYaml,
+                        backup_path: None,
+                        detail: format!(
+                            "removed prior starter pinned models from {runner_noun}: {}",
+                            runner_names.join(", ")
+                        ),
+                    });
+                }
+
+                let mut remaining = self
+                    .inspect_config_auto_model_migrations(&target_engine, !auth.remote)
+                    .await;
+                if auth.remote {
+                    sanitize_items_for_remote(&mut remaining, &self.redactor());
+                }
                 to_val(MigrationApplyResult {
                     ok: true,
-                    applied: Vec::new(),
-                    remaining: Vec::new(),
+                    applied,
+                    remaining,
                     maintenance_cleared: false,
                 })
             }
@@ -3533,7 +3706,72 @@ impl Dispatcher {
         })
     }
 
-    /// Collects runner names referenced by `workflow_name` on `engine` plus any explicit per-node overrides.
+    /// Inspects project (and, when local, person) configuration files for the exact prior
+    /// starter pinned models so `migration.plan` / `migration.apply` can offer lossless upgrades.
+    async fn inspect_config_auto_model_migrations(
+        &self,
+        engine: &yunta_engine::engine::Engine,
+        allow_person: bool,
+    ) -> Vec<PendingMigrationView> {
+        let mut candidates = vec![(
+            "config.project.auto_models",
+            engine.project_root().join(".yunta/config.yaml"),
+            ".yunta/config.yaml".to_string(),
+        )];
+        if allow_person {
+            let person_path = engine.person_root().join("config.yaml");
+            let target = person_path.display().to_string();
+            candidates.push(("config.person.auto_models", person_path, target));
+        }
+
+        let mut items = Vec::new();
+        for (id, path, target) in candidates {
+            if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
+                continue;
+            }
+            let Ok(bytes) = tokio::fs::read(&path).await else {
+                continue;
+            };
+            let Ok(src) = String::from_utf8(bytes.clone()) else {
+                continue;
+            };
+            let hits = yunta_domain::edit::detect_prior_starter_pinned_models(&src);
+            if hits.is_empty() {
+                continue;
+            }
+            let revision = yunta_engine::workflows::sha256_hex(&bytes);
+            let preview_list = hits
+                .iter()
+                .map(|(runner, model)| format!("{runner} ({model})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let (model_noun, runner_noun) = if hits.len() == 1 {
+                ("model", "runner")
+            } else {
+                ("models", "runners")
+            };
+            items.push(PendingMigrationView {
+                id: id.to_string(),
+                domain: MigrationDomain::ConfigYaml,
+                severity: MigrationSeverity::Advisory,
+                risk: MigrationRisk::UserFileEdit,
+                target,
+                summary: format!(
+                    "Remove prior starter pinned {model_noun} from {} {runner_noun} to follow automatic provider defaults",
+                    hits.len()
+                ),
+                preview: format!("remove pinned model keys: {preview_list}"),
+                backup_path: None,
+                reversible: true,
+                expected_revision: Some(revision),
+            });
+        }
+        items
+    }
+
+    /// Collects runner names referenced by `workflow_name` on `engine`, expanding
+    /// `NodeKind::Call` target workflows and `RunnerConfig.fallback` chains transitively,
+    /// plus any explicit per-node or per-runner overrides.
     fn referenced_runners_for_workflow(
         &self,
         engine: &yunta_engine::engine::Engine,
@@ -3542,56 +3780,85 @@ impl Dispatcher {
         cfg: &yunta_domain::config::Config,
         allow_person: bool,
     ) -> Option<Vec<String>> {
+        use std::collections::VecDeque;
         use yunta_domain::workflow::NodeKind;
 
-        let (_, wf) = engine
+        let (_, root_wf) = engine
             .workflows()
             .get_scoped(workflow_name, None, allow_person)
             .ok()?;
-        let mut names: Vec<String> = Vec::new();
-        let default_runner = wf
-            .defaults
-            .runner
-            .as_ref()
-            .map(|r| r.as_str().to_string())
-            .or_else(|| cfg.runners.keys().next().map(|r| r.as_str().to_string()));
 
-        for (node_id, node) in &wf.nodes {
-            match &node.kind {
-                NodeKind::Agent(agent) => {
-                    if let Some(ovr) = overrides.get(node_id.as_str()) {
-                        names.push(ovr.as_str().to_string());
-                    } else if !agent.runners.is_empty() {
-                        for r in &agent.runners {
-                            names.push(r.as_str().to_string());
+        let mut wf_queue = VecDeque::from([root_wf]);
+        let mut visited_wfs: BTreeSet<String> = BTreeSet::from([workflow_name.to_string()]);
+        let mut runner_queue: VecDeque<String> = VecDeque::new();
+
+        for ovr in overrides.values() {
+            runner_queue.push_back(ovr.as_str().to_string());
+        }
+
+        while let Some(wf) = wf_queue.pop_front() {
+            let default_runner = wf
+                .defaults
+                .runner
+                .as_ref()
+                .map(|r| r.as_str().to_string())
+                .or_else(|| cfg.runners.keys().next().map(|r| r.as_str().to_string()))
+                .unwrap_or_else(|| "claude".to_string());
+
+            for (node_id, node) in &wf.nodes {
+                match &node.kind {
+                    NodeKind::Agent(agent) => {
+                        if let Some(ovr) = overrides.get(node_id.as_str()) {
+                            runner_queue.push_back(ovr.as_str().to_string());
+                        } else if !agent.runners.is_empty() {
+                            for r in &agent.runners {
+                                let eff = overrides.get(r.as_str()).unwrap_or(r);
+                                runner_queue.push_back(eff.as_str().to_string());
+                            }
+                        } else if let Some(ref r) = agent.runner {
+                            let eff = overrides.get(r.as_str()).unwrap_or(r);
+                            runner_queue.push_back(eff.as_str().to_string());
+                        } else {
+                            runner_queue.push_back(default_runner.clone());
                         }
-                    } else if let Some(ref r) = agent.runner {
-                        names.push(r.as_str().to_string());
-                    } else if let Some(ref def) = default_runner {
-                        names.push(def.clone());
                     }
-                }
-                NodeKind::Tasks(tasks) => {
-                    if let Some(ovr) = overrides.get(node_id.as_str()) {
-                        names.push(ovr.as_str().to_string());
-                    } else if let Some(ref r) = tasks.runner {
-                        names.push(r.as_str().to_string());
-                    } else if let Some(ref def) = default_runner {
-                        names.push(def.clone());
+                    NodeKind::Tasks(tasks) => {
+                        if let Some(ovr) = overrides.get(node_id.as_str()) {
+                            runner_queue.push_back(ovr.as_str().to_string());
+                        } else if let Some(ref r) = tasks.runner {
+                            let eff = overrides.get(r.as_str()).unwrap_or(r);
+                            runner_queue.push_back(eff.as_str().to_string());
+                        } else {
+                            runner_queue.push_back(default_runner.clone());
+                        }
                     }
+                    NodeKind::Call(call) => {
+                        let target = call.workflow.as_str().to_string();
+                        if visited_wfs.insert(target.clone()) {
+                            if let Ok((_, sub_wf)) =
+                                engine.workflows().get_scoped(&target, None, allow_person)
+                            {
+                                wf_queue.push_back(sub_wf);
+                            }
+                        }
+                    }
+                    NodeKind::Command(_) | NodeKind::Gate(_) | NodeKind::PullRequest(_) => {}
                 }
-                NodeKind::Command(_)
-                | NodeKind::Gate(_)
-                | NodeKind::Call(_)
-                | NodeKind::PullRequest(_) => {}
             }
         }
-        for ovr in overrides.values() {
-            names.push(ovr.as_str().to_string());
+
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        while let Some(name) = runner_queue.pop_front() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            if let Some((_, rc)) = cfg.runners.iter().find(|(k, _)| k.as_str() == name) {
+                for fb in &rc.fallback {
+                    runner_queue.push_back(fb.as_str().to_string());
+                }
+            }
         }
-        names.sort();
-        names.dedup();
-        Some(names)
+        Some(seen.into_iter().collect())
     }
 
     /// Claims `(name, fire_at_ms)` idempotently and executes or queues the scheduled run
@@ -4556,6 +4823,11 @@ pub(crate) fn authorize_subscription_topic(
         ));
     };
     auth.authorize(required)
+}
+
+fn extract_endpoint_host(endpoint: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(endpoint.trim()).ok()?;
+    parsed.host_str().map(str::to_ascii_lowercase)
 }
 
 fn to_val<T: Serialize>(v: T) -> Result<Value, ProtocolError> {

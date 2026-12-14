@@ -12,8 +12,9 @@ use yunta_domain::config::Config;
 use yunta_domain::workflow::{parse_workflow, FailureRoute, NodeKind, ReadKind, Workflow};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::{
-    ExpectedRevision, GraphEdgeView, GraphNodeView, WorkflowCheckView, WorkflowDiagnosticView,
-    WorkflowGraphView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
+    ExpectedRevision, GraphEdgeView, GraphNodeView, ProjectInitView, WorkflowCheckView,
+    WorkflowDiagnosticView, WorkflowGraphView, WorkflowPlace, WorkflowSourceView,
+    WorkflowSummaryView,
 };
 
 /// Maximum number of parsed workflow files retained in memory per [`WorkflowStore`].
@@ -51,56 +52,70 @@ impl WorkflowStore {
 
     /// Initializes `.yunta/workflows/` and `.yunta/config.yaml` in `project_root`,
     /// probing installed local providers and project test toolchains.
-    pub fn init_project(&self, force: bool) -> Result<InitSummary, ProtocolError> {
-        let yunta_dir = self.project_root.join(".yunta");
-        let wf_dir = yunta_dir.join("workflows");
-        std::fs::create_dir_all(&wf_dir).map_err(|e| {
-            ProtocolError::new(
-                ErrorCode::Internal,
-                Some("io"),
-                format!("cannot create `.yunta/workflows`: {e}"),
-            )
-        })?;
+    ///
+    /// When `dry_run` is `true`, performs zero disk writes (skips directory creation and
+    /// writing `.yunta/config.yaml`) and returns the full preview [`ProjectInitView`].
+    pub fn init_project(
+        &self,
+        force: bool,
+        dry_run: bool,
+    ) -> Result<ProjectInitView, ProtocolError> {
         let detected_providers = probe_installed_providers();
-        let (primary_provider, primary_model, fast_model) = detected_providers
+        let primary_provider = detected_providers
             .first()
             .cloned()
-            .unwrap_or_else(|| default_provider_profile("claude"));
-        let secondary = detected_providers.get(1).cloned().unwrap_or_else(|| {
-            (
-                primary_provider.clone(),
-                primary_model.clone(),
-                fast_model.clone(),
-            )
-        });
-        let test_cmd = detect_project_test_command(&self.project_root);
+            .unwrap_or_else(|| "claude".to_string());
+        let secondary_provider = detected_providers.get(1).cloned();
+        let reviewer_alt_provider = secondary_provider.as_deref().unwrap_or(&primary_provider);
+        let test_command = detect_project_test_command(&self.project_root);
+        let read_allow = detect_toolchain_read_allow();
+        let config_yaml = render_starter_config(
+            &primary_provider,
+            reviewer_alt_provider,
+            &test_command,
+            &read_allow,
+        );
 
+        let yunta_dir = self.project_root.join(".yunta");
         let cfg_path = yunta_dir.join("config.yaml");
-        let wrote_config = if !cfg_path.exists() || force {
-            let starter_cfg = render_starter_config(
-                &primary_provider,
-                &primary_model,
-                &fast_model,
-                &secondary.0,
-                &secondary.1,
-                &test_cmd,
-            );
-            std::fs::write(&cfg_path, starter_cfg).map_err(|e| {
+        let wrote_config = if dry_run {
+            false
+        } else {
+            let wf_dir = yunta_dir.join("workflows");
+            std::fs::create_dir_all(&wf_dir).map_err(|e| {
                 ProtocolError::new(
                     ErrorCode::Internal,
                     Some("io"),
-                    format!("cannot write `.yunta/config.yaml`: {e}"),
+                    format!("cannot create `.yunta/workflows`: {e}"),
                 )
             })?;
-            true
-        } else {
-            false
+            if !cfg_path.exists() || force {
+                std::fs::write(&cfg_path, &config_yaml).map_err(|e| {
+                    ProtocolError::new(
+                        ErrorCode::Internal,
+                        Some("io"),
+                        format!("cannot write `.yunta/config.yaml`: {e}"),
+                    )
+                })?;
+                true
+            } else {
+                false
+            }
         };
-        Ok(InitSummary {
-            provider: primary_provider,
-            model: primary_model,
-            test_command: test_cmd,
+
+        Ok(ProjectInitView {
+            ok: true,
+            dry_run,
             wrote_config,
+            project_root: self.project_root.display().to_string(),
+            primary_provider,
+            secondary_provider,
+            detected_providers,
+            test_command,
+            read_allow,
+            config_yaml,
+            starter_pack: None,
+            detail: None,
         })
     }
 
@@ -842,15 +857,6 @@ impl WorkflowStore {
     }
 }
 
-/// Summary of the detected environment and files written by `project.init`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InitSummary {
-    pub provider: String,
-    pub model: String,
-    pub test_command: String,
-    pub wrote_config: bool,
-}
-
 fn read_pack_publisher(pack_dir: &Path) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct PackPublisherDoc {
@@ -862,31 +868,11 @@ fn read_pack_publisher(pack_dir: &Path) -> Option<String> {
         .and_then(|doc| doc.publisher)
 }
 
-fn default_provider_profile(id: &str) -> (String, String, String) {
-    match id {
-        "codex" => (
-            "codex".to_string(),
-            "gpt-5.3-codex".to_string(),
-            "gpt-5.3-codex".to_string(),
-        ),
-        "antigravity" => (
-            "antigravity".to_string(),
-            "gemini-2.5-pro".to_string(),
-            "gemini-2.5-flash".to_string(),
-        ),
-        _ => (
-            "claude".to_string(),
-            "claude-sonnet-4-6".to_string(),
-            "claude-haiku-4-5".to_string(),
-        ),
-    }
-}
-
-fn probe_installed_providers() -> Vec<(String, String, String)> {
+fn probe_installed_providers() -> Vec<String> {
     let mut found = Vec::new();
     for decl in yunta_providers::declaration::builtin_declarations() {
         if which::which(&decl.binary).is_ok() {
-            found.push(default_provider_profile(&decl.id));
+            found.push(decl.id);
         }
     }
     found
@@ -927,16 +913,13 @@ pub fn detect_project_test_command(project_root: &Path) -> String {
 
 fn render_starter_config(
     primary_provider: &str,
-    primary_model: &str,
-    fast_model: &str,
     secondary_provider: &str,
-    secondary_model: &str,
     test_cmd: &str,
+    read_allow: &[String],
 ) -> String {
     #[derive(serde::Serialize)]
     struct StarterRunner<'a> {
         provider: &'a str,
-        model: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         effort: Option<&'a str>,
     }
@@ -974,41 +957,37 @@ fn render_starter_config(
         permissions: Option<StarterPermissions>,
     }
 
-    let allow = detect_toolchain_read_allow();
     let doc = StarterConfig {
         version: 1,
         runners: StarterRunners {
             builder: StarterRunner {
                 provider: primary_provider,
-                model: primary_model,
                 effort: None,
             },
             reviewer: StarterRunner {
                 provider: primary_provider,
-                model: primary_model,
                 effort: None,
             },
             reviewer_alt: StarterRunner {
                 provider: secondary_provider,
-                model: secondary_model,
                 effort: None,
             },
             triage: StarterRunner {
                 provider: primary_provider,
-                model: fast_model,
                 effort: Some("low"),
             },
             fixer: StarterRunner {
                 provider: primary_provider,
-                model: primary_model,
                 effort: Some("medium"),
             },
         },
         commands: StarterCommands {
             test: StarterCommand { cmd: test_cmd },
         },
-        permissions: (!allow.is_empty()).then_some(StarterPermissions {
-            read: StarterReadPermissions { allow },
+        permissions: (!read_allow.is_empty()).then_some(StarterPermissions {
+            read: StarterReadPermissions {
+                allow: read_allow.to_vec(),
+            },
         }),
     };
     serde_saphyr::to_string(&doc).unwrap_or_default()
@@ -1239,16 +1218,35 @@ mod tests {
         assert_eq!(detect_project_test_command(&empty_proj), "true");
 
         let store = WorkflowStore::new(rust_proj.clone(), tmp.path().join("person"));
-        let summary = store.init_project(false).unwrap();
+        // Dry-run must leave `.yunta` completely absent and emit zero pinned model strings.
+        let preview = store.init_project(false, true).unwrap();
+        assert!(preview.ok);
+        assert!(preview.dry_run);
+        assert!(!preview.wrote_config);
+        assert!(!rust_proj.join(".yunta").exists());
+        assert!(!preview.config_yaml.contains("model:"));
+        assert!(!preview.config_yaml.contains("claude-"));
+        assert!(!preview.config_yaml.contains("gpt-"));
+        assert!(!preview.config_yaml.contains("gemini-"));
+
+        let summary = store.init_project(false, false).unwrap();
         assert!(summary.wrote_config);
+        assert!(!summary.dry_run);
         assert_eq!(summary.test_command, "cargo test");
 
         let cfg_text = std::fs::read_to_string(rust_proj.join(".yunta/config.yaml")).unwrap();
-        yunta_domain::config::parse_config(&cfg_text, yunta_domain::config::ConfigScope::Project)
-            .expect("generated config.yaml must parse cleanly");
+        assert!(!cfg_text.contains("model:"));
+        assert!(cfg_text.contains("effort: low"));
+        assert!(cfg_text.contains("effort: medium"));
+        let parsed = yunta_domain::config::parse_config(
+            &cfg_text,
+            yunta_domain::config::ConfigScope::Project,
+        )
+        .expect("generated config.yaml must parse cleanly");
+        assert!(parsed.config.runners.values().all(|r| r.model.is_none()));
 
         let empty_store = WorkflowStore::new(empty_proj.clone(), tmp.path().join("person2"));
-        let empty_summary = empty_store.init_project(false).unwrap();
+        let empty_summary = empty_store.init_project(false, false).unwrap();
         assert_eq!(empty_summary.test_command, "true");
         let empty_cfg = std::fs::read_to_string(empty_proj.join(".yunta/config.yaml")).unwrap();
         yunta_domain::config::parse_config(&empty_cfg, yunta_domain::config::ConfigScope::Project)
@@ -1331,14 +1329,7 @@ mod tests {
 
     #[test]
     fn starter_config_quotes_boolean_like_test_command_as_string() {
-        let yaml = render_starter_config(
-            "claude",
-            "claude-sonnet-4-6",
-            "claude-haiku-4-5",
-            "codex",
-            "gpt-5.3-codex",
-            "true",
-        );
+        let yaml = render_starter_config("claude", "codex", "true", &[]);
         let parsed =
             yunta_domain::config::parse_config(&yaml, yunta_domain::config::ConfigScope::Project)
                 .expect("starter config with `true` test command must parse");

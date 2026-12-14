@@ -546,7 +546,13 @@ pub async fn execute_parsed(
     };
 
     match command {
-        Command::Init { force } => ctx.exec(Method::ProjectInit, json!({ "force": force })).await,
+        Command::Init { force, dry_run } => {
+            ctx.exec(
+                Method::ProjectInit,
+                json!({ "force": force, "dry_run": dry_run }),
+            )
+            .await
+        }
         Command::Project { action } => workflows::handle_project(&ctx, action).await,
         Command::New {
             workflow,
@@ -778,9 +784,23 @@ pub fn format_method_output(
         && val.get("ok").and_then(Value::as_bool) == Some(false);
     let check_failed = matches!(
         method,
-        Method::RunVerify | Method::MergeQueueVerify | Method::InitiativeCheck | Method::PackAudit
+        Method::RunPreflight
+            | Method::RunVerify
+            | Method::MergeQueueVerify
+            | Method::InitiativeCheck
+            | Method::PackAudit
     ) && val.get("ok").and_then(Value::as_bool) == Some(false);
-    let exit_code = if validation_failed {
+    let box_exit_code = if method == Method::BoxRun {
+        val.get("exit_code")
+            .and_then(Value::as_i64)
+            .filter(|&code| code != 0)
+            .map(|code| u8::try_from(code).ok().filter(|&c| c != 0).unwrap_or(1))
+    } else {
+        None
+    };
+    let exit_code = if let Some(code) = box_exit_code {
+        code
+    } else if validation_failed {
         2
     } else if check_failed {
         1

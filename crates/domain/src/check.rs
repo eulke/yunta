@@ -805,18 +805,34 @@ fn check_known_names(
     ctx: &CheckContext,
     diags: &mut Vec<CheckDiagnostic>,
 ) {
-    let check_runner =
-        |r: &crate::id::RunnerName, span: SourceSpan, d: &mut Vec<CheckDiagnostic>| {
-            if !config.runners.contains_key(r) {
+    let check_runner = |r: &crate::id::RunnerName,
+                        span: SourceSpan,
+                        d: &mut Vec<CheckDiagnostic>| {
+        let Some(runner) = config.runners.get(r) else {
+            d.push(CheckDiagnostic {
+                rule: CheckRule::KnownNames,
+                span,
+                node: Some(id.clone()),
+                message: format!("unknown runner `{r}`"),
+                fix: format!("define runner `{r}` under `runners:` in config"),
+            });
+            return;
+        };
+        if let Some(ref effort) = runner.effort {
+            let known_cli = config.providers.get(&runner.provider).and_then(|p| p.cli);
+            if let Err((message, fix)) =
+                crate::config::validate_runner_effort(runner.provider.as_str(), known_cli, effort)
+            {
                 d.push(CheckDiagnostic {
                     rule: CheckRule::KnownNames,
                     span,
                     node: Some(id.clone()),
-                    message: format!("unknown runner `{r}`"),
-                    fix: format!("define runner `{r}` under `runners:` in config"),
+                    message: format!("runner `{r}`: {message}"),
+                    fix,
                 });
             }
-        };
+        }
+    };
 
     match &node.kind {
         NodeKind::Agent(a) => {

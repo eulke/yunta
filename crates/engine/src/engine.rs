@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use yunta_domain::check::{check_workflow, CheckProfile, CheckedWorkflow};
-use yunta_domain::config::{parse_config, resolve_layers, Config, ConfigScope};
+use yunta_domain::config::{parse_config, resolve_layers, Config, ConfigLayer, ConfigScope};
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{
     Actor, CapKind, DecisionKind, DecisionOption, DecisionResolutionHow, Event, EventBody,
@@ -18,7 +18,7 @@ use yunta_domain::event::{
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{
     DecisionId, Digest, LeaseId, NodeId, NodePath, OptionId, ProjectId, RunId, RunRef, RunRefMatch,
-    Seq, SessionId, Timestamp, WorkflowName,
+    RunnerName, Seq, SessionId, Timestamp, WorkflowName,
 };
 use yunta_domain::ingestion::{
     effective_adoption_level, AdoptionLevel, ContentTrust, UntrustedMode,
@@ -49,8 +49,13 @@ use yunta_protocol::methods::{
     RunResumeParams, SessionMessageParams, WorkspacePreviewParams,
 };
 use yunta_protocol::views::{
-    DecisionView, PreflightReport, ProviderStatusView, RunView, StatsView, VerifyReport,
-    VoiceMessage,
+    DecisionView, ModelDiscoverySource, PreflightIssue, PreflightIssueKind, PreflightReport,
+    ProjectInitView, ProviderModelCatalogView, ProviderStatusView, RemediationAction, RunView,
+    StatsView, VerifyReport, VoiceMessage,
+};
+use yunta_providers::discovery::{
+    acp_model_catalog, binary_fingerprint, claude_model_catalog, discover_codex_models_confined,
+    CodexDiscoveryInput, DiscoverySource, ModelDiscoveryCache,
 };
 use yunta_sandbox::compose::{
     ComposeBackend, ComposeEnvManager, ProvisionedEnvironment, TeardownReport,
@@ -116,9 +121,190 @@ pub fn verify_sqlite_database_file(path: &Path) -> Result<(), ProtocolError> {
         .map_err(|err| ProtocolError::invalid("corrupt_database", err.to_string()))
 }
 
+/// Load outcome for one configuration layer (`machine`, `person`, or `project`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigLayerLoadState {
+    Absent,
+    Loaded {
+        revision: String,
+    },
+    Invalid {
+        path: PathBuf,
+        rule: String,
+        message: String,
+        line: Option<usize>,
+        column: Option<usize>,
+        length: Option<usize>,
+    },
+}
+
+/// Explicit per-layer configuration load report alongside the merged effective [`Config`].
+#[derive(Debug, Clone)]
+pub struct LoadedConfigReport {
+    pub machine: ConfigLayerLoadState,
+    pub person: ConfigLayerLoadState,
+    pub project: ConfigLayerLoadState,
+    pub effective: Arc<Config>,
+    pub revision: Option<u64>,
+}
+
+impl LoadedConfigReport {
+    /// Returns every layer that failed to parse in precedence order (`machine`, `person`, `project`).
+    #[must_use]
+    pub fn invalid_layers(&self) -> Vec<(ConfigScope, &ConfigLayerLoadState)> {
+        let mut out = Vec::new();
+        for (scope, state) in [
+            (ConfigScope::Machine, &self.machine),
+            (ConfigScope::Person, &self.person),
+            (ConfigScope::Project, &self.project),
+        ] {
+            if matches!(state, ConfigLayerLoadState::Invalid { .. }) {
+                out.push((scope, state));
+            }
+        }
+        out
+    }
+
+    /// Returns `true` when `.yunta/config.yaml` exists on disk or at least one runner is configured
+    /// across effective layers.
+    #[must_use]
+    pub fn is_project_initialized(&self) -> bool {
+        !matches!(self.project, ConfigLayerLoadState::Absent) || !self.effective.runners.is_empty()
+    }
+}
+
+/// Sanitized configuration layer error suitable for returning to local or remote callers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SanitizedConfigLayerError {
+    pub scope: String,
+    pub path: String,
+    pub rule: String,
+    pub message: String,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+    pub length: Option<usize>,
+}
+
+/// Redacts host filesystem paths and server-side (`machine`/`person`) details when `is_remote` is `true`.
+#[must_use]
+pub fn sanitize_config_layer_error(
+    scope: ConfigScope,
+    state: &ConfigLayerLoadState,
+    is_remote: bool,
+) -> Option<SanitizedConfigLayerError> {
+    let ConfigLayerLoadState::Invalid {
+        path,
+        rule,
+        message,
+        line,
+        column,
+        length,
+    } = state
+    else {
+        return None;
+    };
+    let scope_name = match scope {
+        ConfigScope::Machine => "machine",
+        ConfigScope::Organization => "organization",
+        ConfigScope::Person => "person",
+        ConfigScope::Project => "project",
+        ConfigScope::RunFlags => "run_flags",
+    };
+    if !is_remote {
+        return Some(SanitizedConfigLayerError {
+            scope: scope_name.to_string(),
+            path: path.display().to_string(),
+            rule: rule.clone(),
+            message: message.clone(),
+            line: *line,
+            column: *column,
+            length: *length,
+        });
+    }
+    match scope {
+        ConfigScope::Project => {
+            let abs = path.display().to_string();
+            let redacted_msg = if abs.is_empty() {
+                message.clone()
+            } else {
+                message.replace(&abs, ".yunta/config.yaml")
+            };
+            Some(SanitizedConfigLayerError {
+                scope: "project".to_string(),
+                path: ".yunta/config.yaml".to_string(),
+                rule: rule.clone(),
+                message: redacted_msg,
+                line: *line,
+                column: *column,
+                length: *length,
+            })
+        }
+        ConfigScope::Machine
+        | ConfigScope::Organization
+        | ConfigScope::Person
+        | ConfigScope::RunFlags => Some(SanitizedConfigLayerError {
+            scope: "server".to_string(),
+            path: "<redacted>".to_string(),
+            rule: "config_invalid".to_string(),
+            message: "server configuration layer is invalid; contact a server administrator"
+                .to_string(),
+            line: None,
+            column: None,
+            length: None,
+        }),
+    }
+}
+
+fn parse_config_layer_bytes(
+    bytes_opt: &Option<Vec<u8>>,
+    path: PathBuf,
+    scope: ConfigScope,
+) -> (ConfigLayerLoadState, Option<ConfigLayer>) {
+    let Some(bytes) = bytes_opt else {
+        return (ConfigLayerLoadState::Absent, None);
+    };
+    let revision = sha256_hex(bytes);
+    let raw = match std::str::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                ConfigLayerLoadState::Invalid {
+                    path,
+                    rule: "config-utf8".to_string(),
+                    message: format!("configuration file is not valid UTF-8: {err}"),
+                    line: None,
+                    column: None,
+                    length: None,
+                },
+                None,
+            );
+        }
+    };
+    match parse_config(raw, scope) {
+        Ok(layer) => (ConfigLayerLoadState::Loaded { revision }, Some(layer)),
+        Err(err) => {
+            let (line, column, length) = err.span.to_caret(raw);
+            (
+                ConfigLayerLoadState::Invalid {
+                    path,
+                    rule: err.rule.to_string(),
+                    message: err.message,
+                    line: (line > 0).then_some(line),
+                    column: (column > 0).then_some(column),
+                    length: (length > 0).then_some(length),
+                },
+                None,
+            )
+        }
+    }
+}
+
 /// Loads and merges the machine (`/etc/yunta/config.yaml`), person
 /// (`<person_root>/config.yaml`), and project (`<project_root>/.yunta/config.yaml`)
 /// configuration layers in precedence order.
+///
+/// Tolerant for daemon startup: invalid layers are logged as warnings so clients can connect
+/// and repair configuration.
 pub fn load_effective_config(project_root: &Path, person_root: &Path) -> Config {
     load_effective_config_with_machine_path(
         Path::new("/etc/yunta/config.yaml"),
@@ -127,7 +313,8 @@ pub fn load_effective_config(project_root: &Path, person_root: &Path) -> Config 
     )
 }
 
-/// Loads and merges an explicit machine config path with person and project layers.
+/// Loads and merges an explicit machine config path with person and project layers,
+/// logging a warning when any layer fails to parse so daemon startup stays tolerant.
 pub fn load_effective_config_with_machine_path(
     machine_path: &Path,
     project_root: &Path,
@@ -142,10 +329,27 @@ pub fn load_effective_config_with_machine_path(
             ConfigScope::Project,
         ),
     ] {
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(layer) = parse_config(&raw, scope) {
-                layers.push(layer);
+        let bytes = std::fs::read(&path).ok();
+        let (state, parsed) = parse_config_layer_bytes(&bytes, path, scope);
+        match state {
+            ConfigLayerLoadState::Loaded { .. } => {
+                if let Some(layer) = parsed {
+                    layers.push(layer);
+                }
             }
+            ConfigLayerLoadState::Invalid {
+                path,
+                rule,
+                message,
+                ..
+            } => {
+                tracing::warn!(
+                    path = %path.display(),
+                    rule = %rule,
+                    "ignoring invalid configuration layer during daemon startup: {message}"
+                );
+            }
+            ConfigLayerLoadState::Absent => {}
         }
     }
     if layers.is_empty() {
@@ -202,6 +406,9 @@ struct CachedConfig {
     machine: Option<Vec<u8>>,
     person: Option<Vec<u8>>,
     project: Option<Vec<u8>>,
+    machine_state: ConfigLayerLoadState,
+    person_state: ConfigLayerLoadState,
+    project_state: ConfigLayerLoadState,
     config: Arc<Config>,
 }
 
@@ -314,6 +521,8 @@ pub struct Engine {
     active_leases: Mutex<BTreeMap<(RunId, LeaseId), (TreeLease, bool)>>,
     live_sessions: Arc<Mutex<BTreeMap<SessionId, LiveSessionHandle>>>,
     provider_factory: Mutex<ProviderFactory>,
+    custom_provider_factory: Arc<std::sync::atomic::AtomicBool>,
+    model_discovery_cache: Arc<ModelDiscoveryCache>,
     voice_sink: Mutex<Option<VoiceSink>>,
     run_event_sink: Arc<Mutex<Option<RunEventSink>>>,
     receipt_renderer: Arc<Mutex<Option<ReceiptBodyRenderer>>>,
@@ -427,6 +636,8 @@ impl Engine {
             active_leases: Mutex::new(BTreeMap::new()),
             live_sessions: Arc::new(Mutex::new(BTreeMap::new())),
             provider_factory: Mutex::new(default_provider_factory()),
+            custom_provider_factory: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            model_discovery_cache: Arc::new(ModelDiscoveryCache::new()),
             voice_sink: Mutex::new(None),
             run_event_sink: Arc::new(Mutex::new(None)),
             receipt_renderer: Arc::new(Mutex::new(None)),
@@ -498,6 +709,8 @@ impl Engine {
             active_leases: Mutex::new(BTreeMap::new()),
             live_sessions: Arc::clone(&self.live_sessions),
             provider_factory: Mutex::new(provider_factory),
+            custom_provider_factory: Arc::clone(&self.custom_provider_factory),
+            model_discovery_cache: Arc::clone(&self.model_discovery_cache),
             voice_sink: Mutex::new(voice_sink),
             run_event_sink: Arc::clone(&self.run_event_sink),
             receipt_renderer: Arc::clone(&self.receipt_renderer),
@@ -529,6 +742,8 @@ impl Engine {
         if let Ok(mut guard) = self.provider_factory.lock() {
             *guard = factory;
         }
+        self.custom_provider_factory
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Registers a live voice sink receiving ephemeral voice and tool-activity frames.
@@ -957,27 +1172,38 @@ impl Engine {
     }
 
     /// Initializes `.yunta/config.yaml`, `.yunta/workflows/`, and the bundled `starter` pack.
-    pub fn init_project(&self, force: bool) -> Result<String, ProtocolError> {
-        let init = self.workflows.init_project(force)?;
-        let starter = self.packs.install_bundled_starter(force)?;
-        if init.wrote_config {
-            Ok(format!(
-                "{} (provider: {}/{}, test: `{}`, pack: {}@{})",
-                self.project_root.display(),
-                init.provider,
-                init.model,
-                init.test_command,
-                starter.name,
-                starter.version
-            ))
+    ///
+    /// When `dry_run` is `true`, performs zero disk writes (skips directory creation,
+    /// `.yunta/config.yaml`, and starter pack installation) and returns a preview [`ProjectInitView`].
+    pub fn init_project(
+        &self,
+        force: bool,
+        dry_run: bool,
+    ) -> Result<ProjectInitView, ProtocolError> {
+        let mut view = self.workflows.init_project(force, dry_run)?;
+        if dry_run {
+            view.starter_pack = Some("starter".to_string());
+            view.detail = Some(format!(
+                "dry run: would initialize {} (provider: {}, test: `{}`)",
+                view.project_root, view.primary_provider, view.test_command
+            ));
         } else {
-            Ok(format!(
-                "{} (existing config kept, pack: {}@{})",
-                self.project_root.display(),
-                starter.name,
-                starter.version
-            ))
+            let starter = self.packs.install_bundled_starter(force)?;
+            let pack_ref = format!("{}@{}", starter.name, starter.version);
+            view.detail = Some(if view.wrote_config {
+                format!(
+                    "{} (provider: {}, test: `{}`, pack: {pack_ref})",
+                    view.project_root, view.primary_provider, view.test_command
+                )
+            } else {
+                format!(
+                    "{} (existing config kept, pack: {pack_ref})",
+                    view.project_root
+                )
+            });
+            view.starter_pack = Some(pack_ref);
         }
+        Ok(view)
     }
 
     /// Returns the daemon data directory path (holding `yunta.db`, `objects/`, `worktrees/`).
@@ -2140,7 +2366,15 @@ impl Engine {
         let mut cfg = (*raw_cfg_arc).clone();
         if let Some(org) = effective_policy.as_ref() {
             apply_policy_to_config(&mut cfg, org);
-            validate_policy_for_run(&wf, &cfg, self.external_sandbox, org)?;
+            validate_policy_for_run(
+                &wf,
+                &cfg,
+                &BTreeMap::new(),
+                &self.workflows,
+                allow_person,
+                self.external_sandbox,
+                org,
+            )?;
             let mut no_gates = BTreeMap::new();
             enforce_ask_floor(&mut wf, &mut no_gates, org);
         }
@@ -2416,39 +2650,68 @@ impl Engine {
         }
     }
 
-    /// Loads the unclamped layered config as a cached [`Arc<Config>`] alongside its revision counter.
-    pub fn load_raw_config_with_rev_arc(&self) -> (Arc<Config>, Option<u64>) {
-        let machine = std::fs::read(Path::new("/etc/yunta/config.yaml")).ok();
-        let person = if self.is_remote_mode() {
-            None
+    /// Loads all configuration layers (`machine`, `person`, `project`) with explicit per-layer
+    /// parse diagnostics alongside the merged effective [`Config`].
+    pub fn load_config_report(&self) -> LoadedConfigReport {
+        self.load_config_report_scoped(!self.is_remote_mode())
+    }
+
+    /// Loads all configuration layers, skipping host `person` config when `allow_person` is `false`.
+    pub fn load_config_report_scoped(&self, allow_person: bool) -> LoadedConfigReport {
+        let machine_path = PathBuf::from("/etc/yunta/config.yaml");
+        let person_path = self.person_root.join("config.yaml");
+        let project_path = self.project_root.join(".yunta/config.yaml");
+
+        let machine = std::fs::read(&machine_path).ok();
+        let person = if allow_person && !self.is_remote_mode() {
+            std::fs::read(&person_path).ok()
         } else {
-            std::fs::read(self.person_root.join("config.yaml")).ok()
+            None
         };
-        let project = std::fs::read(self.project_root.join(".yunta/config.yaml")).ok();
+        let project = std::fs::read(&project_path).ok();
 
         if let Ok(guard) = self.config_cache.lock() {
             if let Some(cached) = guard.as_ref() {
                 if cached.machine == machine && cached.person == person && cached.project == project
                 {
-                    return (Arc::clone(&cached.config), Some(cached.revision));
+                    return LoadedConfigReport {
+                        machine: cached.machine_state.clone(),
+                        person: cached.person_state.clone(),
+                        project: cached.project_state.clone(),
+                        effective: Arc::clone(&cached.config),
+                        revision: Some(cached.revision),
+                    };
                 }
             }
         }
 
         // Parse and resolve outside `config_cache.lock()` so YAML parsing never holds or poisons the mutex.
-        let mut layers = Vec::new();
-        for (raw_opt, scope) in [
-            (&machine, ConfigScope::Machine),
-            (&person, ConfigScope::Person),
-            (&project, ConfigScope::Project),
-        ] {
-            if let Some(bytes) = raw_opt {
-                if let Ok(raw) = std::str::from_utf8(bytes) {
-                    if let Ok(layer) = parse_config(raw, scope) {
-                        layers.push(layer);
-                    }
-                }
+        let (machine_state, machine_cfg) =
+            parse_config_layer_bytes(&machine, machine_path, ConfigScope::Machine);
+        let (person_state, person_cfg) =
+            parse_config_layer_bytes(&person, person_path, ConfigScope::Person);
+        let (project_state, project_cfg) =
+            parse_config_layer_bytes(&project, project_path, ConfigScope::Project);
+
+        for state in [&machine_state, &person_state, &project_state] {
+            if let ConfigLayerLoadState::Invalid {
+                path,
+                rule,
+                message,
+                ..
+            } = state
+            {
+                tracing::warn!(
+                    path = %path.display(),
+                    rule = %rule,
+                    "configuration layer parse error: {message}"
+                );
             }
+        }
+
+        let mut layers = Vec::new();
+        for parsed in [machine_cfg, person_cfg, project_cfg].into_iter().flatten() {
+            layers.push(parsed);
         }
         let resolved = Arc::new(if layers.is_empty() {
             Config::default()
@@ -2460,7 +2723,13 @@ impl Engine {
             if let Some(cached) = guard.as_ref() {
                 if cached.machine == machine && cached.person == person && cached.project == project
                 {
-                    return (Arc::clone(&cached.config), Some(cached.revision));
+                    return LoadedConfigReport {
+                        machine: cached.machine_state.clone(),
+                        person: cached.person_state.clone(),
+                        project: cached.project_state.clone(),
+                        effective: Arc::clone(&cached.config),
+                        revision: Some(cached.revision),
+                    };
                 }
             }
             let next_rev = guard.as_ref().map_or(1, |c| c.revision.saturating_add(1));
@@ -2469,13 +2738,205 @@ impl Engine {
                 machine,
                 person,
                 project,
+                machine_state: machine_state.clone(),
+                person_state: person_state.clone(),
+                project_state: project_state.clone(),
                 config: Arc::clone(&resolved),
             });
             Some(next_rev)
         } else {
             None
         };
-        (resolved, rev)
+
+        LoadedConfigReport {
+            machine: machine_state,
+            person: person_state,
+            project: project_state,
+            effective: resolved,
+            revision: rev,
+        }
+    }
+
+    /// Validates configuration health before starting a run, refusing fail-closed on any
+    /// invalid layer (`config_invalid`) or uninitialized repository (`project_not_initialized`).
+    pub fn validate_config_for_start(
+        &self,
+        allow_person: bool,
+        is_remote: bool,
+    ) -> Result<LoadedConfigReport, ProtocolError> {
+        let report = self.load_config_report_scoped(allow_person);
+        if let Some((scope, state)) = report.invalid_layers().into_iter().next() {
+            if let Some(sanitized) = sanitize_config_layer_error(scope, state, is_remote) {
+                let loc = match (sanitized.line, sanitized.column) {
+                    (Some(l), Some(c)) => format!(" at {l}:{c}"),
+                    (Some(l), None) => format!(" at line {l}"),
+                    _ => String::new(),
+                };
+                return Err(ProtocolError::refused(
+                    "config_invalid",
+                    format!(
+                        "{} config `{}`{loc} is invalid ({}): {}",
+                        sanitized.scope, sanitized.path, sanitized.rule, sanitized.message
+                    ),
+                ));
+            }
+        }
+        if !report.is_project_initialized() {
+            return Err(ProtocolError::refused(
+                "project_not_initialized",
+                "repository has no `.yunta/config.yaml` and no configured runners; run `yunta init` first",
+            ));
+        }
+        Ok(report)
+    }
+
+    /// Loads the unclamped layered config as a cached [`Arc<Config>`] alongside its revision counter.
+    pub fn load_raw_config_with_rev_arc(&self) -> (Arc<Config>, Option<u64>) {
+        let report = self.load_config_report();
+        (report.effective, report.revision)
+    }
+
+    /// Records a concrete resolved model and optional available model list observed passively
+    /// from a live confined provider session.
+    pub fn record_observed_provider_models(
+        &self,
+        provider: &str,
+        resolved_model: Option<&str>,
+        available_models: &[String],
+    ) {
+        self.model_discovery_cache
+            .record_observed(provider, resolved_model, available_models);
+    }
+
+    /// Discovers provider model catalogs without exposing `yunta-providers` outside `yunta-engine`.
+    ///
+    /// When `allow_live_probe` is `false` (for example remote `Viewer` callers), returns strictly
+    /// cached or passively observed results and never spawns any subprocess.
+    pub async fn discover_provider_models(
+        &self,
+        allow_live_probe: bool,
+        gateway_host: Option<String>,
+    ) -> Vec<ProviderModelCatalogView> {
+        let cfg = self.load_config();
+        let path_var = std::env::var("PATH").unwrap_or_default();
+        let home = directories::BaseDirs::new()
+            .map(|d| d.home_dir().to_path_buf())
+            .unwrap_or_else(|| {
+                self.person_root
+                    .parent()
+                    .unwrap_or(Path::new("/"))
+                    .to_path_buf()
+            });
+        let upstream_proxy = std::env::var("HTTPS_PROXY")
+            .or_else(|_| std::env::var("https_proxy"))
+            .or_else(|_| std::env::var("HTTP_PROXY"))
+            .or_else(|_| std::env::var("http_proxy"))
+            .ok();
+
+        let mut provider_ids: Vec<String> = yunta_providers::declaration::builtin_declarations()
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        for custom in cfg.providers.keys() {
+            if !provider_ids.iter().any(|id| id == custom.as_str()) {
+                provider_ids.push(custom.as_str().to_string());
+            }
+        }
+
+        let mut out = Vec::with_capacity(provider_ids.len());
+        for provider_id in provider_ids {
+            let discovered = match provider_id.as_str() {
+                "claude" => {
+                    let (obs_default, _) = self.model_discovery_cache.observed_for("claude");
+                    claude_model_catalog(obs_default)
+                }
+                "codex" => {
+                    let fp = binary_fingerprint(Path::new("codex"), &path_var);
+                    if let Some(cached) = self.model_discovery_cache.get_live("codex", fp.as_ref())
+                    {
+                        cached
+                    } else if !allow_live_probe {
+                        if let Some(any_cached) = self.model_discovery_cache.get_cached_any("codex")
+                        {
+                            any_cached
+                        } else {
+                            let (obs_default, obs_models) =
+                                self.model_discovery_cache.observed_for("codex");
+                            if obs_default.is_some() || !obs_models.is_empty() {
+                                yunta_providers::discovery::DiscoveredProviderModels {
+                                    provider: "codex".to_string(),
+                                    source: DiscoverySource::Observed,
+                                    supports_auto: true,
+                                    default_model: obs_default,
+                                    models: obs_models,
+                                    note: None,
+                                }
+                            } else {
+                                yunta_providers::discovery::DiscoveredProviderModels {
+                                    provider: "codex".to_string(),
+                                    source: DiscoverySource::Unavailable,
+                                    supports_auto: true,
+                                    default_model: None,
+                                    models: Vec::new(),
+                                    note: Some(
+                                        "live Codex discovery is cached on demand by local or admin callers"
+                                            .to_string(),
+                                    ),
+                                }
+                            }
+                        }
+                    } else if fp.is_none() {
+                        let unavailable = yunta_providers::discovery::DiscoveredProviderModels {
+                            provider: "codex".to_string(),
+                            source: DiscoverySource::Unavailable,
+                            supports_auto: true,
+                            default_model: None,
+                            models: Vec::new(),
+                            note: Some("codex CLI binary not found on PATH".to_string()),
+                        };
+                        self.model_discovery_cache
+                            .insert_live("codex", None, unavailable.clone());
+                        unavailable
+                    } else {
+                        let res = discover_codex_models_confined(CodexDiscoveryInput {
+                            home: home.clone(),
+                            path_var: path_var.clone(),
+                            program_override: None,
+                            extra_args: Vec::new(),
+                            extra_readable: Vec::new(),
+                            helper_binary: std::env::current_exe().ok(),
+                            external_sandbox: self.external_sandbox,
+                            policy: self.active_policy(),
+                            gateway_host: gateway_host.clone(),
+                            upstream_proxy: upstream_proxy.clone(),
+                        })
+                        .await;
+                        self.model_discovery_cache
+                            .insert_live("codex", fp, res.clone());
+                        res
+                    }
+                }
+                _ => {
+                    let (obs_default, obs_models) =
+                        self.model_discovery_cache.observed_for(&provider_id);
+                    acp_model_catalog(&provider_id, obs_default, obs_models)
+                }
+            };
+            out.push(ProviderModelCatalogView {
+                provider: discovered.provider,
+                source: match discovered.source {
+                    DiscoverySource::Live => ModelDiscoverySource::Live,
+                    DiscoverySource::Observed => ModelDiscoverySource::Observed,
+                    DiscoverySource::RollingAliases => ModelDiscoverySource::RollingAliases,
+                    DiscoverySource::Unavailable => ModelDiscoverySource::Unavailable,
+                },
+                supports_auto: discovered.supports_auto,
+                default_model: discovered.default_model,
+                models: discovered.models,
+                note: discovered.note,
+            });
+        }
+        out
     }
 
     /// Lists provider status summaries for all built-in providers.
@@ -2497,7 +2958,7 @@ impl Engine {
 
     /// Validates `req` without mutating state or starting any session.
     pub fn preflight(&self, req: &RunRequest) -> Result<PreflightReport, ProtocolError> {
-        self.preflight_scoped(req, true)
+        self.preflight_for_caller(req, true, false)
     }
 
     /// Validates `req` without mutating state or starting any session, excluding host
@@ -2507,26 +2968,237 @@ impl Engine {
         req: &RunRequest,
         allow_person: bool,
     ) -> Result<PreflightReport, ProtocolError> {
+        self.preflight_for_caller(req, allow_person, !allow_person)
+    }
+
+    /// Validates `req` with explicit remote-redaction context, returning both structured
+    /// [`PreflightIssue`] entries and human-readable `errors` lines.
+    pub fn preflight_for_caller(
+        &self,
+        req: &RunRequest,
+        allow_person: bool,
+        is_remote: bool,
+    ) -> Result<PreflightReport, ProtocolError> {
         let mut errors = Vec::new();
         let warnings = Vec::new();
+        let mut issues = Vec::new();
 
-        let cfg = self.load_config();
+        let cfg_report = self.load_config_report_scoped(allow_person);
+        let project_initialized = cfg_report.is_project_initialized();
+
+        for (scope, state) in cfg_report.invalid_layers() {
+            if let Some(sanitized) = sanitize_config_layer_error(scope, state, is_remote) {
+                let msg = format!(
+                    "{} config `{}` is invalid: {}",
+                    sanitized.scope, sanitized.path, sanitized.message
+                );
+                let fix = if sanitized.scope == "server" {
+                    "contact a server administrator to repair the server configuration".to_string()
+                } else {
+                    format!(
+                        "fix `{}` (`{}`) or run `yunta config check`",
+                        sanitized.path, sanitized.rule
+                    )
+                };
+                errors.push(format!("[config_invalid] {msg}: {fix}"));
+                let remediation = (!is_remote || sanitized.scope == "project").then(|| {
+                    RemediationAction::EditConfig {
+                        scope: sanitized.scope.clone(),
+                    }
+                });
+                issues.push(PreflightIssue {
+                    kind: PreflightIssueKind::ConfigInvalid {
+                        scope: sanitized.scope,
+                        path: sanitized.path,
+                        line: sanitized.line,
+                        column: sanitized.column,
+                    },
+                    message: msg,
+                    fix,
+                    remediation,
+                });
+            }
+        }
+
+        if !project_initialized {
+            let msg = "repository is not initialized (missing `.yunta/config.yaml` and no configured runners)".to_string();
+            let fix = "run `yunta init` to configure runners and commands for this repository"
+                .to_string();
+            errors.push(format!("[project_not_initialized] {msg}: {fix}"));
+            issues.push(PreflightIssue {
+                kind: PreflightIssueKind::ProjectNotInitialized,
+                message: msg,
+                fix,
+                remediation: Some(RemediationAction::InitProject),
+            });
+        }
+
         let active_policy = self.active_policy();
+        let cfg = if let Some(pol) = active_policy.as_ref() {
+            let mut clamped = (*cfg_report.effective).clone();
+            apply_policy_to_config(&mut clamped, pol);
+            clamped
+        } else {
+            (*cfg_report.effective).clone()
+        };
+
+        let mut workflow_uses_providers = false;
         match self
             .workflows
             .get_with_path_scoped(&req.workflow, None, allow_person)
         {
             Ok((src_view, wf, wf_path)) => {
+                workflow_uses_providers = wf
+                    .nodes
+                    .values()
+                    .any(|n| matches!(n.kind, NodeKind::Agent(_) | NodeKind::Tasks(_)));
+
                 if let Some(pol) = active_policy.as_ref() {
-                    if let Err(err) = validate_policy_for_run(&wf, &cfg, self.external_sandbox, pol)
-                    {
-                        errors.push(format!(
-                            "[{}] {}",
-                            err.rule.as_deref().unwrap_or("policy"),
-                            err.fix
-                        ));
+                    if let Err(err) = validate_policy_for_run(
+                        &wf,
+                        &cfg,
+                        &req.runners,
+                        &self.workflows,
+                        allow_person,
+                        self.external_sandbox,
+                        pol,
+                    ) {
+                        let rule = err.rule.unwrap_or_else(|| "policy".to_string());
+                        errors.push(format!("[{rule}] {}", err.fix));
+                        issues.push(PreflightIssue {
+                            kind: PreflightIssueKind::PolicyDenied { rule },
+                            message: err.fix.clone(),
+                            fix: "update runner/provider configuration or contact an organization administrator"
+                                .to_string(),
+                            remediation: None,
+                        });
                     }
                 }
+
+                // Collect missing runners and commands explicitly for structured remediation.
+                let mut missing_runners: BTreeSet<String> = BTreeSet::new();
+                let mut missing_commands: BTreeSet<String> = BTreeSet::new();
+                for (node_id, node) in &wf.nodes {
+                    match &node.kind {
+                        NodeKind::Agent(a) => {
+                            let effective = req
+                                .runners
+                                .get(node_id.as_str())
+                                .or_else(|| {
+                                    a.runner.as_ref().and_then(|r| req.runners.get(r.as_str()))
+                                })
+                                .or(a.runner.as_ref())
+                                .or(wf.defaults.runner.as_ref());
+                            if let Some(rn) = effective {
+                                if !cfg.runners.contains_key(rn) {
+                                    missing_runners.insert(rn.to_string());
+                                }
+                            }
+                            for r in &a.runners {
+                                let eff = req.runners.get(r.as_str()).unwrap_or(r);
+                                if !cfg.runners.contains_key(eff) {
+                                    missing_runners.insert(eff.to_string());
+                                }
+                            }
+                            for crit in &a.criteria {
+                                if let yunta_domain::workflow::NodeCriterion::Run { run, .. } = crit
+                                {
+                                    if !cfg.commands.contains_key(run) {
+                                        missing_commands.insert(run.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        NodeKind::Tasks(t) => {
+                            let effective = req
+                                .runners
+                                .get(node_id.as_str())
+                                .or_else(|| {
+                                    t.runner.as_ref().and_then(|r| req.runners.get(r.as_str()))
+                                })
+                                .or(t.runner.as_ref())
+                                .or(wf.defaults.runner.as_ref());
+                            if let Some(rn) = effective {
+                                if !cfg.runners.contains_key(rn) {
+                                    missing_runners.insert(rn.to_string());
+                                }
+                            }
+                        }
+                        NodeKind::Command(c) => {
+                            if let Some((_, cmd_name)) = &c.run {
+                                if !cfg.commands.contains_key(cmd_name)
+                                    && c.if_missing != yunta_domain::workflow::IfMissing::Skip
+                                {
+                                    missing_commands.insert(cmd_name.to_string());
+                                }
+                            }
+                        }
+                        NodeKind::Gate(_) | NodeKind::Call(_) | NodeKind::PullRequest(_) => {}
+                    }
+                }
+                if !missing_runners.is_empty() {
+                    let list: Vec<String> = missing_runners.into_iter().collect();
+                    let noun = if list.len() == 1 { "runner" } else { "runners" };
+                    let msg = format!(
+                        "workflow `{}` requires undeclared {noun}: {}",
+                        req.workflow,
+                        list.join(", ")
+                    );
+                    let fix = if project_initialized {
+                        "add the missing runners under `runners:` in `.yunta/config.yaml`"
+                            .to_string()
+                    } else {
+                        "run `yunta init` to generate starter runners in `.yunta/config.yaml`"
+                            .to_string()
+                    };
+                    let remediation = Some(if project_initialized {
+                        RemediationAction::EditConfig {
+                            scope: "project".to_string(),
+                        }
+                    } else {
+                        RemediationAction::InitProject
+                    });
+                    issues.push(PreflightIssue {
+                        kind: PreflightIssueKind::MissingRunners { runners: list },
+                        message: msg,
+                        fix,
+                        remediation,
+                    });
+                }
+                if !missing_commands.is_empty() {
+                    let list: Vec<String> = missing_commands.into_iter().collect();
+                    let noun = if list.len() == 1 {
+                        "command"
+                    } else {
+                        "commands"
+                    };
+                    let msg = format!(
+                        "workflow `{}` requires undeclared {noun}: {}",
+                        req.workflow,
+                        list.join(", ")
+                    );
+                    let fix = if project_initialized {
+                        "add the missing commands under `commands:` in `.yunta/config.yaml`"
+                            .to_string()
+                    } else {
+                        "run `yunta init` to generate starter commands in `.yunta/config.yaml`"
+                            .to_string()
+                    };
+                    let remediation = Some(if project_initialized {
+                        RemediationAction::EditConfig {
+                            scope: "project".to_string(),
+                        }
+                    } else {
+                        RemediationAction::InitProject
+                    });
+                    issues.push(PreflightIssue {
+                        kind: PreflightIssueKind::MissingCommands { commands: list },
+                        message: msg,
+                        fix,
+                        remediation,
+                    });
+                }
+
                 let check = self.workflows.check_source_with_context_scoped(
                     &src_view.source,
                     &cfg,
@@ -2537,41 +3209,129 @@ impl Engine {
                 if !check.ok {
                     for d in check.diagnostics {
                         errors.push(format!("[{}] {}: {}", d.rule, d.message, d.fix));
+                        // Avoid duplicating MissingRunners / MissingCommands issues already emitted above.
+                        let already_classified = d.rule == "known-names"
+                            && (d.message.contains("runner `") || d.message.contains("command `"));
+                        if !already_classified {
+                            issues.push(PreflightIssue {
+                                kind: PreflightIssueKind::WorkflowInvalid {
+                                    rule: d.rule.clone(),
+                                },
+                                message: d.message,
+                                fix: d.fix,
+                                remediation: Some(RemediationAction::InspectWorkflow {
+                                    workflow: req.workflow.clone(),
+                                }),
+                            });
+                        }
                     }
                 }
             }
             Err(err) if err.code == ErrorCode::NotFound => {
-                errors.push(format!("workflow `{}` not found", req.workflow));
+                let msg = format!("workflow `{}` not found", req.workflow);
+                let fix = "run `yunta workflow list` to inspect available workflows".to_string();
+                errors.push(msg.clone());
+                issues.push(PreflightIssue {
+                    kind: PreflightIssueKind::WorkflowNotFound {
+                        workflow: req.workflow.clone(),
+                    },
+                    message: msg,
+                    fix,
+                    remediation: Some(RemediationAction::InspectWorkflow {
+                        workflow: req.workflow.clone(),
+                    }),
+                });
             }
             Err(err) => {
-                errors.push(format!(
-                    "workflow `{}` is invalid: {}",
-                    req.workflow, err.fix
-                ));
+                let msg = format!("workflow `{}` is invalid: {}", req.workflow, err.fix);
+                let fix =
+                    "fix the workflow YAML and verify with `yunta workflow check`".to_string();
+                errors.push(msg.clone());
+                issues.push(PreflightIssue {
+                    kind: PreflightIssueKind::WorkflowInvalid {
+                        rule: err.rule.unwrap_or_else(|| "workflow_invalid".to_string()),
+                    },
+                    message: msg,
+                    fix,
+                    remediation: Some(RemediationAction::InspectWorkflow {
+                        workflow: req.workflow.clone(),
+                    }),
+                });
+            }
+        }
+
+        // Check host provider availability when real CLI providers are used (not injected test doubles).
+        if workflow_uses_providers
+            && !self
+                .custom_provider_factory
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            let any_builtin = self.provider_statuses().into_iter().any(|p| p.available);
+            let any_custom = cfg.providers.values().any(|pcfg| {
+                pcfg.command
+                    .first()
+                    .or_else(|| pcfg.acp.first())
+                    .is_some_and(|cmd| which::which(cmd).is_ok())
+            });
+            if !any_builtin && !any_custom {
+                let msg = "no supported provider CLI (`claude`, `codex`, `agy`) was found on PATH"
+                    .to_string();
+                let fix = "install `claude`, `codex`, or `agy` and ensure it is on PATH, or configure a custom `providers:` entry"
+                    .to_string();
+                errors.push(format!("[no_providers_available] {msg}: {fix}"));
+                issues.push(PreflightIssue {
+                    kind: PreflightIssueKind::NoProvidersAvailable,
+                    message: msg,
+                    fix,
+                    remediation: Some(RemediationAction::CheckProviders),
+                });
             }
         }
 
         let base_sha = match self.workspace.resolve_base(req.base.as_deref()) {
             Ok(sha) => sha,
             Err(e) => {
-                errors.push(format!("cannot resolve base ref: {e}"));
+                let msg = format!("cannot resolve base ref: {e}");
+                let fix = "pass an existing git ref via `--base <ref>` or create an initial commit"
+                    .to_string();
+                errors.push(msg.clone());
+                issues.push(PreflightIssue {
+                    kind: PreflightIssueKind::BaseRefInvalid,
+                    message: msg,
+                    fix,
+                    remediation: None,
+                });
                 String::new()
             }
         };
 
         let active_running = self.count_active_running_runs()?;
         if active_running >= usize::try_from(cfg.limits.parallel_runs).unwrap_or(usize::MAX) {
-            errors.push(format!(
+            let msg = format!(
                 "parallel_runs cap reached ({active_running} active running runs; waiting runs do not count)"
-            ));
+            );
+            let fix = "wait for an active run to pause or finish, or raise `limits.parallel_runs`"
+                .to_string();
+            errors.push(msg.clone());
+            issues.push(PreflightIssue {
+                kind: PreflightIssueKind::ParallelRunsCap {
+                    active: active_running,
+                    limit: cfg.limits.parallel_runs,
+                },
+                message: msg,
+                fix,
+                remediation: None,
+            });
         }
 
         Ok(PreflightReport {
-            ok: errors.is_empty(),
+            ok: errors.is_empty() && issues.is_empty(),
             workflow: req.workflow.clone(),
             base_sha,
             errors,
             warnings,
+            issues,
+            project_initialized,
         })
     }
 
@@ -2614,7 +3374,15 @@ impl Engine {
             }
         }
 
-        let cfg = self.load_config();
+        let cfg_report = self.validate_config_for_start(allow_person, !allow_person)?;
+        let active_pol = self.active_policy();
+        let cfg = if let Some(pol) = active_pol.as_ref() {
+            let mut clamped = (*cfg_report.effective).clone();
+            apply_policy_to_config(&mut clamped, pol);
+            clamped
+        } else {
+            (*cfg_report.effective).clone()
+        };
         let active_running = self.count_active_running_runs()?;
         if active_running >= usize::try_from(cfg.limits.parallel_runs).unwrap_or(usize::MAX) {
             return Err(ProtocolError::refused(
@@ -2627,10 +3395,17 @@ impl Engine {
             self.workflows
                 .get_with_path_scoped(&req.workflow, None, allow_person)?;
         let mut effective_gates = req.gates.clone();
-        let active_pol = self.active_policy();
         if let Some(pol) = active_pol.as_ref() {
             self.enforce_packs_require_signature(Some(pol))?;
-            validate_policy_for_run(&wf, &cfg, self.external_sandbox, pol)?;
+            validate_policy_for_run(
+                &wf,
+                &cfg,
+                &req.runners,
+                &self.workflows,
+                allow_person,
+                self.external_sandbox,
+                pol,
+            )?;
             enforce_ask_floor(&mut wf, &mut effective_gates, pol);
         }
         let spend_project_for_adoption = project_key
@@ -7551,6 +8326,9 @@ fn apply_policy_to_config(cfg: &mut Config, policy: &OrgPolicy) {
 fn validate_policy_for_run(
     wf: &Workflow,
     cfg: &Config,
+    req_runners: &BTreeMap<String, RunnerName>,
+    workflows: &WorkflowStore,
+    allow_person: bool,
     external_sandbox: bool,
     policy: &OrgPolicy,
 ) -> Result<(), ProtocolError> {
@@ -7579,6 +8357,94 @@ fn validate_policy_for_run(
                     "organization policy requires guard `{req_guard}` to be declared in `guards:` and `commands:`"
                 ),
             ));
+        }
+    }
+
+    // Enforce `providers_allow` and `models_allow` transitively across all workflow nodes,
+    // `NodeKind::Call` target workflows, CLI runner overrides, and `RunnerConfig.fallback` chains.
+    if !policy.providers_allow.is_empty() || !policy.models_allow.is_empty() {
+        let mut runner_queue: std::collections::VecDeque<String> =
+            std::collections::VecDeque::new();
+        let mut wf_queue: std::collections::VecDeque<Workflow> =
+            std::collections::VecDeque::from([wf.clone()]);
+        let mut visited_wfs: BTreeSet<String> = BTreeSet::new();
+
+        for ov in req_runners.values() {
+            runner_queue.push_back(ov.to_string());
+        }
+
+        while let Some(cur_wf) = wf_queue.pop_front() {
+            for (node_id, node) in &cur_wf.nodes {
+                match &node.kind {
+                    NodeKind::Agent(a) => {
+                        let primary = req_runners
+                            .get(node_id.as_str())
+                            .or_else(|| a.runner.as_ref().and_then(|r| req_runners.get(r.as_str())))
+                            .or(a.runner.as_ref())
+                            .or(cur_wf.defaults.runner.as_ref());
+                        if let Some(rn) = primary {
+                            runner_queue.push_back(rn.to_string());
+                        } else if let Some(first) = cfg.runners.keys().next() {
+                            runner_queue.push_back(first.to_string());
+                        } else {
+                            runner_queue.push_back("claude".to_string());
+                        }
+                        for r in &a.runners {
+                            let eff = req_runners.get(r.as_str()).unwrap_or(r);
+                            runner_queue.push_back(eff.to_string());
+                        }
+                    }
+                    NodeKind::Tasks(t) => {
+                        let primary = req_runners
+                            .get(node_id.as_str())
+                            .or_else(|| t.runner.as_ref().and_then(|r| req_runners.get(r.as_str())))
+                            .or(t.runner.as_ref())
+                            .or(cur_wf.defaults.runner.as_ref());
+                        if let Some(rn) = primary {
+                            runner_queue.push_back(rn.to_string());
+                        } else if let Some(first) = cfg.runners.keys().next() {
+                            runner_queue.push_back(first.to_string());
+                        } else {
+                            runner_queue.push_back("claude".to_string());
+                        }
+                    }
+                    NodeKind::Call(c) => {
+                        let target = c.workflow.as_str().to_string();
+                        if visited_wfs.insert(target.clone()) {
+                            if let Ok((_, sub_wf, _)) =
+                                workflows.get_with_path_scoped(&target, None, allow_person)
+                            {
+                                wf_queue.push_back(sub_wf);
+                            }
+                        }
+                    }
+                    NodeKind::Command(_) | NodeKind::Gate(_) | NodeKind::PullRequest(_) => {}
+                }
+            }
+        }
+
+        let mut seen_runners: BTreeSet<String> = BTreeSet::new();
+        while let Some(rn) = runner_queue.pop_front() {
+            if !seen_runners.insert(rn.clone()) {
+                continue;
+            }
+            if let Ok(rn_id) = RunnerName::parse(&rn) {
+                if let Some(rc) = cfg.runners.get(&rn_id) {
+                    for fb in &rc.fallback {
+                        runner_queue.push_back(fb.to_string());
+                    }
+                    if let Err((rule, msg)) =
+                        policy.check_provider_and_model(rc.provider.as_str(), rc.model.as_deref())
+                    {
+                        return Err(ProtocolError::new(ErrorCode::Refused, Some(rule), msg));
+                    }
+                    continue;
+                }
+            }
+            // Bare-provider runner names (for example `--runner codex`) fail closed against policy.
+            if let Err((rule, msg)) = policy.check_provider_and_model(&rn, None) {
+                return Err(ProtocolError::new(ErrorCode::Refused, Some(rule), msg));
+            }
         }
     }
 
@@ -7998,6 +8864,7 @@ fn is_worker_allowed_event(body: &EventBody) -> bool {
         EventBody::CheckpointSaved { .. }
             | EventBody::CommitRecorded { .. }
             | EventBody::SessionOpened { .. }
+            | EventBody::SessionModelResolved { .. }
             | EventBody::TurnStarted { .. }
             | EventBody::TurnFinished { .. }
             | EventBody::SessionClosed { .. }

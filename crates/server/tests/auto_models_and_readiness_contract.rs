@@ -1,0 +1,1203 @@
+//! End-to-end contract tests for automatic provider models, per-provider effort,
+//! concrete resolved-model projections, parked-session resume matching,
+//! fail-closed organization policy enforcement across all execution paths,
+//! explicit configuration readiness with remote redaction, dry-run project init,
+//! RBAC on `config.save`, remote-viewer `provider.models` hygiene, and lossless
+//! starter-model configuration migration.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::dbg_macro,
+    clippy::indexing_slicing
+)]
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use yunta_domain::event::{Actor, Surface};
+use yunta_domain::id::Timestamp;
+use yunta_domain::policy::OrgPolicy;
+use yunta_engine::engine::{load_effective_config, Clock, Engine};
+use yunta_forge::port::InMemoryForge;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::methods::{Method, Role};
+use yunta_protocol::rpc::{RpcId, RpcRequest};
+use yunta_protocol::views::{
+    MigrationApplyResult, MigrationDomain, MigrationPlanView, MigrationRisk, MigrationSeverity,
+    ModelDiscoverySource, PreflightIssueKind, PreflightReport, ProjectInitView,
+    ProviderModelCatalogView, RemediationAction, WorkflowCheckView,
+};
+use yunta_providers::declaration::{CapabilitySet, ProviderKind};
+use yunta_providers::port::{
+    BoxFuture, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
+    SessionSpec, StopReason, Turn, Usage,
+};
+use yunta_server::auth::AuthContext;
+use yunta_server::dispatch::Dispatcher;
+use yunta_testkit::agent_double::ProtocolTestProvider;
+
+fn fixed_clock() -> Clock {
+    Arc::new(Timestamp::example)
+}
+
+fn local_admin() -> AuthContext {
+    AuthContext::local_admin("local-admin".to_string())
+}
+
+fn remote_auth(actor_id: &str, role: Role) -> AuthContext {
+    AuthContext {
+        actor_id: actor_id.to_string(),
+        role,
+        project: None,
+        remote: true,
+        groups: Vec::new(),
+        oidc_token: None,
+    }
+}
+
+fn remote_admin() -> AuthContext {
+    remote_auth("remote-admin", Role::Admin)
+}
+
+fn remote_runner() -> AuthContext {
+    remote_auth("remote-runner", Role::Runner)
+}
+
+fn remote_viewer() -> AuthContext {
+    remote_auth("remote-viewer", Role::Viewer)
+}
+
+async fn call_rpc(
+    disp: &Dispatcher,
+    auth: &AuthContext,
+    method: &str,
+    params: Value,
+) -> Result<Value, ProtocolError> {
+    let surface = if auth.remote {
+        Surface::Web
+    } else {
+        Surface::Cli
+    };
+    let req = RpcRequest::new(RpcId::Number(1), method, params);
+    let resp = disp.handle_with_auth(req, surface, auth).await;
+    if let Some(err) = resp.error {
+        Err(err.data)
+    } else {
+        Ok(resp.result.unwrap_or(Value::Null))
+    }
+}
+
+fn init_empty_git_repo(tmp: &TempDir, name: &str) -> PathBuf {
+    let repo = tmp.path().join(name);
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    let git =
+        yunta_workspace::git::HermeticGit::new(tmp.path().join(format!("git-{name}"))).unwrap();
+    git.run(&repo, &["init", "-b", "main"]).unwrap();
+    git.run(&repo, &["add", "."]).unwrap();
+    git.run(&repo, &["commit", "-m", "initial"]).unwrap();
+    repo
+}
+
+fn simple_agent_workflow(runner: &str) -> String {
+    format!(
+        r#"version: 1
+description: Simple agent workflow
+defaults:
+  on_failure: {{ "*": ask }}
+nodes:
+  work:
+    kind: agent
+    runner: {runner}
+    permissions: read
+    prompt: Do the work.
+    criteria:
+      - expect: 'open("major") == 0'
+        proves: No major findings remain
+"#
+    )
+}
+
+#[tokio::test]
+async fn uninitialized_repo_preflight_start_config_check_and_dry_run_init_contract() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_empty_git_repo(&tmp, "uninit");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    // Place workflow in person layer so repo `.yunta` stays completely absent before `project.init`.
+    std::fs::create_dir_all(person.join("workflows")).unwrap();
+    std::fs::write(
+        person.join("workflows/demo.yaml"),
+        simple_agent_workflow("builder"),
+    )
+    .unwrap();
+    assert!(!repo.join(".yunta").exists());
+
+    let forge = Arc::new(InMemoryForge::new());
+    let engine = Engine::open(repo.clone(), person, data, forge, fixed_clock(), true).unwrap();
+    engine.set_provider_factory(ProtocolTestProvider::auto_fulfill_factory());
+    let disp = Dispatcher::new(
+        Arc::new(engine),
+        tmp.path().join("yunta.sock"),
+        "local-admin".into(),
+    )
+    .unwrap();
+
+    // 1. `config.check` returns Ok(WorkflowCheckView { ok: false, diagnostics: [project_not_initialized] }).
+    let cfg_chk_val = call_rpc(&disp, &local_admin(), "config.check", json!({}))
+        .await
+        .expect("config.check must return Ok diagnostic view instead of Err");
+    let cfg_chk: WorkflowCheckView = serde_json::from_value(cfg_chk_val).unwrap();
+    assert!(!cfg_chk.ok);
+    assert!(
+        cfg_chk
+            .diagnostics
+            .iter()
+            .any(|d| d.rule == "project_not_initialized"),
+        "expected project_not_initialized diagnostic, got {:?}",
+        cfg_chk.diagnostics
+    );
+
+    // 2. `run.preflight` returns ProjectNotInitialized + InitProject remediation.
+    let pf_val = call_rpc(
+        &disp,
+        &local_admin(),
+        "run.preflight",
+        json!({ "workflow": "demo" }),
+    )
+    .await
+    .unwrap();
+    let pf: PreflightReport = serde_json::from_value(pf_val).unwrap();
+    assert!(!pf.ok);
+    assert!(!pf.project_initialized);
+    assert!(
+        pf.issues.iter().any(|i| {
+            i.kind == PreflightIssueKind::ProjectNotInitialized
+                && i.remediation == Some(RemediationAction::InitProject)
+        }),
+        "expected ProjectNotInitialized with InitProject remediation, got {:?}",
+        pf.issues
+    );
+
+    // 3. `run.start` refuses fail-closed with `project_not_initialized`.
+    let start_err = call_rpc(
+        &disp,
+        &local_admin(),
+        "run.start",
+        json!({ "workflow": "demo" }),
+    )
+    .await
+    .expect_err("uninitialized repo run.start must fail closed");
+    assert_eq!(start_err.code, ErrorCode::Refused);
+    assert_eq!(start_err.rule.as_deref(), Some("project_not_initialized"));
+
+    // 4. `project.init { dry_run: true }` creates ZERO directories/files and emits zero `model:` lines.
+    let dry_val = call_rpc(
+        &disp,
+        &local_admin(),
+        "project.init",
+        json!({ "force": false, "dry_run": true }),
+    )
+    .await
+    .unwrap();
+    let dry: ProjectInitView = serde_json::from_value(dry_val).unwrap();
+    assert!(dry.ok);
+    assert!(dry.dry_run);
+    assert!(!dry.wrote_config);
+    assert!(
+        !repo.join(".yunta").exists(),
+        "dry_run must write nothing to disk"
+    );
+    assert!(!dry.config_yaml.contains("model:"));
+    assert!(!dry.config_yaml.contains("claude-"));
+    assert!(!dry.config_yaml.contains("gpt-"));
+    assert!(!dry.config_yaml.contains("gemini-"));
+
+    // Remote `project.init { dry_run: true }` never leaks host absolute directory path.
+    let remote_dry_val = call_rpc(
+        &disp,
+        &remote_admin(),
+        "project.init",
+        json!({ "force": false, "dry_run": true }),
+    )
+    .await
+    .unwrap();
+    let remote_dry: ProjectInitView = serde_json::from_value(remote_dry_val).unwrap();
+    let host_abs = repo.display().to_string();
+    assert!(!remote_dry.project_root.contains(&host_abs));
+    assert!(!remote_dry
+        .detail
+        .as_deref()
+        .unwrap_or("")
+        .contains(&host_abs));
+
+    // 5. `project.init { dry_run: false }` writes `.yunta/config.yaml` cleanly and unblocks preflight.
+    let applied_val = call_rpc(
+        &disp,
+        &local_admin(),
+        "project.init",
+        json!({ "force": false, "dry_run": false }),
+    )
+    .await
+    .unwrap();
+    let applied: ProjectInitView = serde_json::from_value(applied_val).unwrap();
+    assert!(applied.ok);
+    assert!(!applied.dry_run);
+    assert!(applied.wrote_config);
+    assert!(repo.join(".yunta/config.yaml").is_file());
+
+    let pf_after_val = call_rpc(
+        &disp,
+        &local_admin(),
+        "run.preflight",
+        json!({ "workflow": "demo" }),
+    )
+    .await
+    .unwrap();
+    let pf_after: PreflightReport = serde_json::from_value(pf_after_val).unwrap();
+    assert!(
+        pf_after.ok,
+        "preflight after init must succeed; errors={:?} issues={:?}",
+        pf_after.errors, pf_after.issues
+    );
+    assert!(pf_after.project_initialized);
+}
+
+#[tokio::test]
+async fn corrupt_config_keeps_daemon_bootable_blocks_runs_and_redacts_remote_paths() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_empty_git_repo(&tmp, "corrupt");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(repo.join(".yunta/workflows")).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::write(
+        repo.join(".yunta/workflows/demo.yaml"),
+        simple_agent_workflow("builder"),
+    )
+    .unwrap();
+    // Corrupt project YAML (invalid effort on claude).
+    std::fs::write(
+        repo.join(".yunta/config.yaml"),
+        "version: 1\nrunners:\n  builder:\n    provider: claude\n    effort: ultra\n",
+    )
+    .unwrap();
+    // Corrupt person YAML as well.
+    std::fs::write(person.join("config.yaml"), "version: 999\n").unwrap();
+
+    // Daemon boot config loading stays tolerant so clients can connect and repair config.
+    let boot_cfg = load_effective_config(&repo, &person);
+    assert!(boot_cfg.runners.is_empty());
+
+    let forge = Arc::new(InMemoryForge::new());
+    let engine = Engine::open(
+        repo.clone(),
+        person.clone(),
+        data,
+        forge,
+        fixed_clock(),
+        true,
+    )
+    .unwrap();
+    engine.set_provider_factory(ProtocolTestProvider::auto_fulfill_factory());
+    let disp = Dispatcher::new(
+        Arc::new(engine),
+        tmp.path().join("yunta.sock"),
+        "local-admin".into(),
+    )
+    .unwrap();
+
+    // Local `config.check` reports invalid layers without returning Err.
+    let local_chk: WorkflowCheckView = serde_json::from_value(
+        call_rpc(&disp, &local_admin(), "config.check", json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!local_chk.ok);
+    assert!(
+        local_chk
+            .diagnostics
+            .iter()
+            .any(|d| d.rule == "invalid-effort"),
+        "expected invalid-effort diagnostic, got {:?}",
+        local_chk.diagnostics
+    );
+
+    // Local `run.preflight` reports ConfigInvalid; `run.start` fails closed with `config_invalid`.
+    let local_pf: PreflightReport = serde_json::from_value(
+        call_rpc(
+            &disp,
+            &local_admin(),
+            "run.preflight",
+            json!({ "workflow": "demo" }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!local_pf.ok);
+    assert!(local_pf.issues.iter().any(|i| matches!(
+        i.kind,
+        PreflightIssueKind::ConfigInvalid { ref scope, .. } if scope == "project"
+    )));
+
+    let start_err = call_rpc(
+        &disp,
+        &local_admin(),
+        "run.start",
+        json!({ "workflow": "demo" }),
+    )
+    .await
+    .expect_err("corrupt config must refuse run.start");
+    assert_eq!(start_err.code, ErrorCode::Refused);
+    assert_eq!(start_err.rule.as_deref(), Some("config_invalid"));
+
+    // Remote `config.check`, `run.preflight`, and `run.start` NEVER leak host absolute paths!
+    let host_abs = repo.display().to_string();
+    let person_abs = person.display().to_string();
+    let remote_chk: WorkflowCheckView = serde_json::from_value(
+        call_rpc(&disp, &remote_admin(), "config.check", json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!remote_chk.ok);
+    for diag in &remote_chk.diagnostics {
+        assert!(
+            !diag.message.contains(&host_abs) && !diag.message.contains(&person_abs),
+            "remote config.check leaked host path: {:?}",
+            diag
+        );
+    }
+
+    let remote_pf: PreflightReport = serde_json::from_value(
+        call_rpc(
+            &disp,
+            &remote_admin(),
+            "run.preflight",
+            json!({ "workflow": "demo" }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!remote_pf.ok);
+    for issue in &remote_pf.issues {
+        if let PreflightIssueKind::ConfigInvalid {
+            scope,
+            path,
+            line,
+            column,
+        } = &issue.kind
+        {
+            assert!(!path.contains(&host_abs));
+            assert!(!path.contains(&person_abs));
+            if scope == "project" {
+                assert_eq!(path, ".yunta/config.yaml");
+            } else {
+                assert_eq!(scope, "server");
+                assert_eq!(path, "<redacted>");
+                assert_eq!(*line, None);
+                assert_eq!(*column, None);
+            }
+        }
+    }
+
+    let remote_start_err = call_rpc(
+        &disp,
+        &remote_admin(),
+        "run.start",
+        json!({ "workflow": "demo" }),
+    )
+    .await
+    .expect_err("remote corrupt config must refuse run.start");
+    assert_eq!(remote_start_err.code, ErrorCode::Refused);
+    assert_eq!(remote_start_err.rule.as_deref(), Some("config_invalid"));
+    assert!(!remote_start_err.fix.contains(&host_abs));
+}
+
+#[tokio::test]
+async fn org_policy_enforces_models_and_providers_across_primary_fallback_call_resume_session_and_merge_repair(
+) {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_empty_git_repo(&tmp, "policy");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(repo.join(".yunta/workflows")).unwrap();
+    std::fs::write(
+        repo.join(".yunta/config.yaml"),
+        r#"version: 1
+runners:
+  auto-runner:
+    provider: claude
+  pinned-ok:
+    provider: claude
+    model: claude-opus-4-6
+  pinned-with-bad-fallback:
+    provider: claude
+    model: claude-opus-4-6
+    fallback: [bad-codex]
+  bad-codex:
+    provider: codex
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".yunta/workflows/auto-wf.yaml"),
+        simple_agent_workflow("auto-runner"),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".yunta/workflows/fallback-wf.yaml"),
+        simple_agent_workflow("pinned-with-bad-fallback"),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".yunta/workflows/parent-call.yaml"),
+        r#"version: 1
+description: Calls child workflow with disallowed runner
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  invoke:
+    kind: call
+    workflow: auto-wf
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".yunta/workflows/good-wf.yaml"),
+        simple_agent_workflow("pinned-ok"),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".yunta/workflows/merge-repair.yaml"),
+        simple_agent_workflow("auto-runner"),
+    )
+    .unwrap();
+
+    let forge = Arc::new(InMemoryForge::new());
+    let engine = Arc::new(
+        Engine::open(
+            repo.clone(),
+            person,
+            data,
+            forge.clone(),
+            fixed_clock(),
+            true,
+        )
+        .unwrap(),
+    );
+    let session_opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let opens_clone = Arc::clone(&session_opens);
+    engine.set_provider_factory(Arc::new(move |kind| {
+        opens_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        (ProtocolTestProvider::auto_fulfill_factory())(kind)
+    }));
+    let disp = Dispatcher::new(
+        Arc::clone(&engine),
+        tmp.path().join("yunta.sock"),
+        "local-admin".into(),
+    )
+    .unwrap();
+
+    let policy = OrgPolicy {
+        providers_allow: vec!["claude".to_string()],
+        models_allow: vec!["claude-opus-4-6".to_string()],
+        ..OrgPolicy::default()
+    };
+    let now_ms = jiff::Timestamp::now().as_millisecond();
+    disp.policy()
+        .save_policy(policy.clone(), now_ms, None, false)
+        .unwrap();
+    engine.set_active_policy(Some(policy));
+
+    // 1. Primary auto runner (`model: None`) refused in BOTH `run.preflight` AND `run.start`.
+    let pf_auto: PreflightReport = serde_json::from_value(
+        call_rpc(
+            &disp,
+            &local_admin(),
+            "run.preflight",
+            json!({ "workflow": "auto-wf" }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!pf_auto.ok);
+    assert!(pf_auto.issues.iter().any(|i| matches!(
+        &i.kind,
+        PreflightIssueKind::PolicyDenied { rule } if rule == "policy_model_pin_required"
+    )));
+    let start_auto_err = call_rpc(
+        &disp,
+        &local_admin(),
+        "run.start",
+        json!({ "workflow": "auto-wf" }),
+    )
+    .await
+    .expect_err("auto runner under models_allow must be refused");
+    assert_eq!(start_auto_err.code, ErrorCode::Refused);
+    assert_eq!(
+        start_auto_err.rule.as_deref(),
+        Some("policy_model_pin_required")
+    );
+
+    // 2. Transitive `RunnerConfig.fallback` chain refused in BOTH `run.preflight` AND `run.start`.
+    let pf_fb: PreflightReport = serde_json::from_value(
+        call_rpc(
+            &disp,
+            &local_admin(),
+            "run.preflight",
+            json!({ "workflow": "fallback-wf" }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!pf_fb.ok);
+    assert!(pf_fb
+        .issues
+        .iter()
+        .any(|i| matches!(&i.kind, PreflightIssueKind::PolicyDenied { .. })));
+    let start_fb_err = call_rpc(
+        &disp,
+        &local_admin(),
+        "run.start",
+        json!({ "workflow": "fallback-wf" }),
+    )
+    .await
+    .expect_err("disallowed transitive fallback runner must be refused");
+    assert_eq!(start_fb_err.code, ErrorCode::Refused);
+
+    // 3. Transitive `NodeKind::Call` child workflow refused in BOTH `run.preflight` AND `run.start`.
+    let pf_call: PreflightReport = serde_json::from_value(
+        call_rpc(
+            &disp,
+            &local_admin(),
+            "run.preflight",
+            json!({ "workflow": "parent-call" }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!pf_call.ok);
+    assert!(pf_call.issues.iter().any(|i| matches!(
+        &i.kind,
+        PreflightIssueKind::PolicyDenied { rule } if rule == "policy_model_pin_required"
+    )));
+    let start_call_err = call_rpc(
+        &disp,
+        &local_admin(),
+        "run.start",
+        json!({ "workflow": "parent-call" }),
+    )
+    .await
+    .expect_err("disallowed called child workflow runner must be refused");
+    assert_eq!(start_call_err.code, ErrorCode::Refused);
+
+    // 4. Bare-provider `run.resume --runner codex` (not in `config.runners`) fails closed!
+    let good_run_val = call_rpc(
+        &disp,
+        &local_admin(),
+        "run.start",
+        json!({ "workflow": "good-wf" }),
+    )
+    .await
+    .unwrap();
+    let good_run_id = good_run_val["id"].as_str().unwrap().to_string();
+    let resume_err = call_rpc(
+        &disp,
+        &local_admin(),
+        "run.resume",
+        json!({ "run_id": good_run_id, "runner_override": "codex" }),
+    )
+    .await
+    .expect_err("bare-provider run.resume --runner codex must fail closed");
+    assert_eq!(resume_err.code, ErrorCode::Refused);
+    assert_eq!(resume_err.rule.as_deref(), Some("policy_provider_denied"));
+
+    // 5. `merge_queue` repair child run fails closed under `Engine.active_policy`.
+    let head_sha = yunta_workspace::git::HermeticGit::new(tmp.path().join("git-head"))
+        .unwrap()
+        .run(&repo, &["rev-parse", "HEAD"])
+        .unwrap()
+        .stdout
+        .trim()
+        .to_string();
+    let mq_cfg = yunta_domain::merge_queue::MergeQueueConfig {
+        max_repairs: 2,
+        ..yunta_domain::merge_queue::MergeQueueConfig::default()
+    };
+    let _ = engine.set_merge_queue_config(mq_cfg);
+    let _enqueued = call_rpc(
+        &disp,
+        &local_admin(),
+        "merge_queue.enqueue",
+        json!({
+            "project_id": "default",
+            "run_id": good_run_id,
+            "pr_number": 42,
+            "branch_name": "nonexistent-mq-policy-branch",
+            "target_branch": "main",
+            "pr_head_sha": head_sha,
+            "approval_basis_sha": head_sha,
+            "priority": "normal"
+        }),
+    )
+    .await
+    .unwrap();
+    let runs_before_mq = engine.list_runs().unwrap().len();
+    let mq_res = engine.merge_queue_reconcile_next(Some("default")).await;
+    assert!(
+        mq_res.is_err(),
+        "merge-repair child run using unpinned auto runner must be refused by Engine.active_policy"
+    );
+    assert_eq!(engine.list_runs().unwrap().len(), runs_before_mq);
+
+    // 6. Direct `exec_loop/session.rs` authoritative guard: start a run with a gate under permissive
+    //    policy, then tighten `Engine.active_policy` before resolving the gate -> 0 new sessions open!
+    std::fs::write(
+        repo.join(".yunta/workflows/gated-auto.yaml"),
+        r#"version: 1
+description: Gate then auto agent
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  approve:
+    kind: gate
+    ask: always
+    options:
+      - { id: go, label: Go }
+  work:
+    kind: agent
+    after: [approve]
+    runner: auto-runner
+    permissions: read
+    prompt: Execute after approval.
+    criteria:
+      - expect: 'open("major") == 0'
+        proves: No major findings remain
+"#,
+    )
+    .unwrap();
+    engine.set_active_policy(None);
+    let gated_run = engine
+        .start_run(
+            &yunta_protocol::methods::RunRequest {
+                workflow: "gated-auto".to_string(),
+                ..Default::default()
+            },
+            Actor::engine(),
+        )
+        .await
+        .unwrap();
+    let dec_id = gated_run.decisions[0].id.clone();
+
+    // Now install strict policy right before resolving the gate so `exec_loop/session.rs` executes directly.
+    engine.set_active_policy(Some(OrgPolicy {
+        providers_allow: vec!["claude".to_string()],
+        models_allow: vec!["claude-opus-4-6".to_string()],
+        ..OrgPolicy::default()
+    }));
+    let opens_before_session = session_opens.load(std::sync::atomic::Ordering::SeqCst);
+    let after_gate = engine
+        .resolve_decision(
+            &yunta_protocol::methods::DecisionResolveParams {
+                run_id: gated_run.id.clone(),
+                decision_id: dec_id,
+                option: yunta_domain::id::OptionId::parse("go").unwrap(),
+                text: None,
+                answers: Default::default(),
+                expected_revision: None,
+                delegated_actor: None,
+            },
+            Actor::person("approver", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    let opens_after_session = session_opens.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        opens_after_session, opens_before_session,
+        "exec_loop/session.rs must refuse before opening any provider session when active policy denies model"
+    );
+    assert_ne!(after_gate.status, yunta_domain::event::RunStatus::Finished);
+}
+
+#[cfg(unix)]
+type RecordedSpecTuple = (Option<String>, Option<String>, Option<String>);
+
+#[cfg(unix)]
+struct ModelAndResumeRecordingDriver {
+    resolved_model: String,
+    resume_handle: String,
+    seen_specs: Arc<Mutex<Vec<RecordedSpecTuple>>>,
+    turn_count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(unix)]
+struct RecordingControl {
+    resume_handle: String,
+    tx: tokio::sync::mpsc::UnboundedSender<Turn>,
+}
+
+#[cfg(unix)]
+impl SessionControl for RecordingControl {
+    fn send(&self, turn: Turn) -> BoxFuture<'_, Result<(), ProviderError>> {
+        let tx = self.tx.clone();
+        Box::pin(async move {
+            tx.send(turn)
+                .map_err(|e| ProviderError::Protocol(format!("closed: {e}")))
+        })
+    }
+    fn interrupt(&self) -> BoxFuture<'_, Result<(), ProviderError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn close(&self) -> BoxFuture<'_, Result<(), ProviderError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn resume_handle(&self) -> Option<String> {
+        Some(self.resume_handle.clone())
+    }
+}
+
+#[cfg(unix)]
+impl ProviderRuntime for ModelAndResumeRecordingDriver {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Claude
+    }
+
+    fn open<'a>(&'a self, spec: SessionSpec) -> BoxFuture<'a, Result<Session, ProviderError>> {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::UnixStream;
+
+        let resolved_model = self.resolved_model.clone();
+        let resume_handle = self.resume_handle.clone();
+        let seen_specs = Arc::clone(&self.seen_specs);
+        let turn_count = Arc::clone(&self.turn_count);
+        Box::pin(async move {
+            seen_specs.lock().unwrap().push((
+                spec.model.clone(),
+                spec.effort.clone(),
+                spec.resume_handle.clone(),
+            ));
+            let (turn_tx, mut turn_rx) = tokio::sync::mpsc::unbounded_channel::<Turn>();
+            let (ev_tx, ev_rx) = tokio::sync::mpsc::channel::<SessionEvent>(32);
+            let mcp_socket = spec.mcp_socket.clone();
+            tokio::spawn(async move {
+                // Emit async ModelResolved (mirrors Claude `system.init`).
+                let _ = ev_tx
+                    .send(SessionEvent::ModelResolved {
+                        model: resolved_model,
+                    })
+                    .await;
+                while let Some(turn) = turn_rx.recv().await {
+                    let ord = turn_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if ord == 0 {
+                        // Park the session via `ask` MCP tool over the run-tool Unix socket.
+                        if let Some(sock) = &mcp_socket {
+                            let stream = UnixStream::connect(sock)
+                                .await
+                                .expect("connect run tool socket");
+                            let (rd, mut wr) = stream.into_split();
+                            let mut reader = BufReader::new(rd);
+                            let init = json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "method": "initialize",
+                                "params": {
+                                    "protocolVersion": "2025-06-18",
+                                    "capabilities": {},
+                                    "clientInfo": { "name": "auto-model-test", "version": "0.1.0" }
+                                }
+                            });
+                            wr.write_all(format!("{init}\n").as_bytes()).await.unwrap();
+                            wr.flush().await.unwrap();
+                            let mut line = String::new();
+                            let _ = reader.read_line(&mut line).await.unwrap();
+                            wr.write_all(
+                                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+                            )
+                            .await
+                            .unwrap();
+                            wr.flush().await.unwrap();
+                            let ask = json!({
+                                "jsonrpc": "2.0",
+                                "id": 2,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "ask",
+                                    "arguments": {
+                                        "questions": [{
+                                            "id": "confirm",
+                                            "text": "Proceed?",
+                                            "type": "bool",
+                                            "required": true
+                                        }]
+                                    }
+                                }
+                            });
+                            wr.write_all(format!("{ask}\n").as_bytes()).await.unwrap();
+                            wr.flush().await.unwrap();
+                            line.clear();
+                            let _ = reader.read_line(&mut line).await.unwrap();
+                        }
+                    }
+                    let _ = ev_tx
+                        .send(SessionEvent::TurnEnded {
+                            turn_id: turn.id,
+                            stop_reason: StopReason::EndTurn,
+                            usage: Some(Usage::default()),
+                            response_text: "done".to_string(),
+                        })
+                        .await;
+                }
+                let _ = ev_tx.send(SessionEvent::Ended(SessionEnd::Clean)).await;
+            });
+            Ok(Session {
+                control: Arc::new(RecordingControl {
+                    resume_handle,
+                    tx: turn_tx,
+                }),
+                events: ev_rx,
+                capabilities: CapabilitySet {
+                    resume: true,
+                    ..CapabilitySet::default()
+                },
+                backend: yunta_sandbox::confinement::SandboxBackend::External,
+            })
+        })
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn async_model_resolved_updates_run_view_and_receipt_and_parked_resume_matches_auto_and_alias(
+) {
+    for (label, cfg_model_line, expected_spec_model, handle) in [
+        ("auto", "", None, "handle-auto-1"),
+        (
+            "alias",
+            "    model: sonnet\n",
+            Some("sonnet".to_string()),
+            "handle-alias-1",
+        ),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let repo = init_empty_git_repo(&tmp, label);
+        let person = tmp.path().join("person");
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(repo.join(".yunta/workflows")).unwrap();
+        std::fs::write(
+            repo.join(".yunta/config.yaml"),
+            format!(
+                "version: 1\nrunners:\n  builder:\n    provider: claude\n{cfg_model_line}    effort: high\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join(".yunta/workflows/demo.yaml"),
+            simple_agent_workflow("builder"),
+        )
+        .unwrap();
+
+        let forge = Arc::new(InMemoryForge::new());
+        let engine = Engine::open(repo, person, data, forge, fixed_clock(), true).unwrap();
+        let seen_specs = Arc::new(Mutex::new(Vec::new()));
+        let turn_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_clone = Arc::clone(&seen_specs);
+        let turns_clone = Arc::clone(&turn_count);
+        let handle_str = handle.to_string();
+        engine.set_provider_factory(Arc::new(move |_| {
+            Box::new(ModelAndResumeRecordingDriver {
+                resolved_model: "claude-sonnet-5-5".to_string(),
+                resume_handle: handle_str.clone(),
+                seen_specs: Arc::clone(&seen_clone),
+                turn_count: Arc::clone(&turns_clone),
+            })
+        }));
+
+        // First run parks on `ask` question; verify async `SessionModelResolved` updated `RunView`.
+        let parked = engine
+            .start_run(
+                &yunta_protocol::methods::RunRequest {
+                    workflow: "demo".to_string(),
+                    ..Default::default()
+                },
+                Actor::engine(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            parked.sessions.first().map(|s| s.model.as_str()),
+            Some("claude-sonnet-5-5"),
+            "{label}: RunView.sessions[0].model must update to concrete resolved model"
+        );
+        let dec = parked
+            .decisions
+            .iter()
+            .find(|d| d.open)
+            .expect("must have parked question decision")
+            .id
+            .clone();
+
+        // Answer question -> session must resume natively with original handle despite resolved concrete model!
+        let mut answers = std::collections::BTreeMap::new();
+        answers.insert("confirm".to_string(), json!(true));
+        let finished = engine
+            .resolve_decision(
+                &yunta_protocol::methods::DecisionResolveParams {
+                    run_id: parked.id.clone(),
+                    decision_id: dec,
+                    option: yunta_domain::id::OptionId::parse("answer").unwrap(),
+                    text: None,
+                    answers,
+                    expected_revision: None,
+                    delegated_actor: None,
+                },
+                Actor::person("reviewer", Surface::Cli),
+            )
+            .await
+            .unwrap();
+        assert_eq!(finished.status, yunta_domain::event::RunStatus::Finished);
+
+        let recorded = seen_specs.lock().unwrap().clone();
+        assert_eq!(
+            recorded.len(),
+            2,
+            "{label}: expected initial open + native resume"
+        );
+        assert_eq!(
+            recorded[0],
+            (expected_spec_model.clone(), Some("high".to_string()), None)
+        );
+        assert_eq!(
+            recorded[1],
+            (
+                expected_spec_model,
+                Some("high".to_string()),
+                Some(handle.to_string())
+            ),
+            "{label}: parked session must natively resume with saved handle"
+        );
+
+        let receipt = engine.get_receipt(&parked.id).unwrap();
+        assert_eq!(
+            receipt.sessions.first().map(|s| s.model.as_str()),
+            Some("claude-sonnet-5-5"),
+            "{label}: Receipt.sessions[0].model must reflect concrete resolved model"
+        );
+    }
+}
+
+#[tokio::test]
+async fn config_save_rbac_remote_viewer_provider_models_and_lossless_config_migration_contract() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_empty_git_repo(&tmp, "mig");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(repo.join(".yunta")).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+
+    let project_yaml = r#"# Team config comment
+version: 1
+runners:
+  builder:
+    # Starter pin to remove
+    provider: claude
+    model: claude-sonnet-4-6
+    effort: high
+  pinned-custom:
+    provider: claude
+    model: claude-custom-pinned-9
+    fallback: [builder]
+commands:
+  test:
+    cmd: cargo test
+"#;
+    std::fs::write(repo.join(".yunta/config.yaml"), project_yaml).unwrap();
+    std::fs::write(
+        person.join("config.yaml"),
+        "version: 1\nrunners:\n  personal:\n    provider: codex\n    model: gpt-5.3-codex\n",
+    )
+    .unwrap();
+
+    let forge = Arc::new(InMemoryForge::new());
+    let engine = Engine::open(
+        repo.clone(),
+        person.clone(),
+        data,
+        forge,
+        fixed_clock(),
+        true,
+    )
+    .unwrap();
+    let disp = Dispatcher::new(
+        Arc::new(engine),
+        tmp.path().join("yunta.sock"),
+        "local-admin".into(),
+    )
+    .unwrap();
+
+    // 1. `Method::ConfigSave` requires Role::Admin; Runner is refused and remote Admin person is forbidden.
+    assert_eq!(Method::ConfigSave.min_role(), Role::Admin);
+    let runner_save_err = call_rpc(
+        &disp,
+        &remote_runner(),
+        "config.save",
+        json!({
+            "scope": "project",
+            "source": "version: 1\n",
+            "expected": { "kind": "absent" }
+        }),
+    )
+    .await
+    .expect_err("Runner calling config.save must receive Forbidden");
+    assert_eq!(runner_save_err.code, ErrorCode::Forbidden);
+
+    let remote_person_err = call_rpc(
+        &disp,
+        &remote_admin(),
+        "config.save",
+        json!({
+            "scope": "person",
+            "source": "version: 1\n",
+            "expected": { "kind": "absent" }
+        }),
+    )
+    .await
+    .expect_err("remote Admin saving person config must be Forbidden");
+    assert_eq!(remote_person_err.code, ErrorCode::Forbidden);
+    assert_eq!(
+        remote_person_err.rule.as_deref(),
+        Some("remote_person_config_forbidden")
+    );
+
+    // 2. Remote `Viewer` calling `provider.models` returns truthful cached/passive views without spawning!
+    let viewer_models: Vec<ProviderModelCatalogView> = serde_json::from_value(
+        call_rpc(&disp, &remote_viewer(), "provider.models", json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let claude_cat = viewer_models
+        .iter()
+        .find(|c| c.provider == "claude")
+        .expect("claude catalog");
+    assert_eq!(claude_cat.source, ModelDiscoverySource::RollingAliases);
+    assert!(claude_cat.supports_auto);
+    assert_eq!(claude_cat.models, vec!["sonnet", "opus", "haiku"]);
+
+    let codex_cat = viewer_models
+        .iter()
+        .find(|c| c.provider == "codex")
+        .expect("codex catalog");
+    assert_eq!(
+        codex_cat.source,
+        ModelDiscoverySource::Unavailable,
+        "remote Viewer must not spawn live Codex probe on cold cache"
+    );
+
+    let agy_cat = viewer_models
+        .iter()
+        .find(|c| c.provider == "antigravity")
+        .expect("antigravity catalog");
+    assert_eq!(agy_cat.source, ModelDiscoverySource::Unavailable);
+    assert!(agy_cat.supports_auto);
+
+    // 3. `migration.plan` surfaces both project & person locally, hides person remotely!
+    let local_plan: MigrationPlanView = serde_json::from_value(
+        call_rpc(&disp, &local_admin(), "migration.plan", json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(local_plan.ready);
+    assert!(!local_plan.maintenance_mode);
+    let proj_item = local_plan
+        .items
+        .iter()
+        .find(|i| i.id == "config.project.auto_models")
+        .expect("project auto_models advisory item");
+    assert_eq!(proj_item.domain, MigrationDomain::ConfigYaml);
+    assert_eq!(proj_item.severity, MigrationSeverity::Advisory);
+    assert_eq!(proj_item.risk, MigrationRisk::UserFileEdit);
+    assert!(proj_item.expected_revision.is_some());
+    assert!(
+        local_plan
+            .items
+            .iter()
+            .any(|i| i.id == "config.person.auto_models"),
+        "local plan must include person auto_models item"
+    );
+
+    let remote_plan: MigrationPlanView = serde_json::from_value(
+        call_rpc(&disp, &remote_admin(), "migration.plan", json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !remote_plan
+            .items
+            .iter()
+            .any(|i| i.id.starts_with("config.person.")),
+        "remote plan must hide config.person.* items"
+    );
+    assert!(remote_plan
+        .items
+        .iter()
+        .any(|i| i.id == "config.project.auto_models" && i.target == ".yunta/config.yaml"));
+
+    // 4. CAS conflict on stale `expected_revisions`, then lossless apply preserving comments & custom pins!
+    let conflict_err = call_rpc(
+        &disp,
+        &local_admin(),
+        "migration.apply",
+        json!({
+            "ids": ["config.project.auto_models"],
+            "expected_revisions": { "config.project.auto_models": "0000stale" }
+        }),
+    )
+    .await
+    .expect_err("stale expected_revision must conflict");
+    assert_eq!(conflict_err.code, ErrorCode::Conflict);
+
+    let expected_rev = proj_item.expected_revision.clone().unwrap();
+    let apply_res: MigrationApplyResult = serde_json::from_value(
+        call_rpc(
+            &disp,
+            &local_admin(),
+            "migration.apply",
+            json!({
+                "ids": ["config.project.auto_models"],
+                "expected_revisions": { "config.project.auto_models": expected_rev }
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(apply_res.ok);
+    assert_eq!(apply_res.applied.len(), 1);
+    assert_eq!(apply_res.applied[0].id, "config.project.auto_models");
+    assert!(!apply_res
+        .remaining
+        .iter()
+        .any(|i| i.id == "config.project.auto_models"));
+
+    let updated = std::fs::read_to_string(repo.join(".yunta/config.yaml")).unwrap();
+    assert!(updated.contains("# Team config comment"));
+    assert!(updated.contains("# Starter pin to remove"));
+    assert!(!updated.contains("claude-sonnet-4-6"));
+    assert!(updated.contains("claude-custom-pinned-9"));
+    assert!(updated.contains("effort: high"));
+    assert!(updated.contains("fallback: [builder]"));
+    assert!(updated.contains("cmd: cargo test"));
+}

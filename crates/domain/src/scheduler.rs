@@ -1383,7 +1383,7 @@ mod tests {
             crate::id::RunnerName::parse("builder").unwrap(),
             crate::config::RunnerConfig {
                 provider: crate::id::ProviderId::parse("claude").unwrap(),
-                model: "claude-sonnet-4-6".to_string(),
+                model: Some("claude-sonnet-4-6".to_string()),
                 effort: None,
                 fallback: Vec::new(),
             },

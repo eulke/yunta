@@ -508,6 +508,9 @@ pub(crate) struct OpenTaskSession {
     pub(crate) inv: SessionInvocation,
     session_id: SessionId,
     runner_name: String,
+    provider_id: yunta_domain::id::ProviderId,
+    recorded_model: String,
+    model_resolved_logged: bool,
     writes_tree: bool,
     session: Session,
     proxy: Option<EgressProxy>,
@@ -746,6 +749,29 @@ impl OpenTaskSession {
                                     why: deg.reason,
                                 },
                             );
+                        }
+                    }
+                    SessionEvent::ModelResolved { model } => {
+                        let trimmed = model.trim();
+                        if !trimmed.is_empty() {
+                            engine.record_observed_provider_models(
+                                self.provider_id.as_str(),
+                                Some(trimmed),
+                                &[],
+                            );
+                            if !self.model_resolved_logged && self.recorded_model != trimmed {
+                                self.recorded_model = trimmed.to_string();
+                                self.model_resolved_logged = true;
+                                // best-effort: record concrete resolved model ID once per session.
+                                let _ = engine.append_next_event(
+                                    &self.inv.run_id,
+                                    Actor::engine(),
+                                    EventBody::SessionModelResolved {
+                                        session: self.session_id.clone(),
+                                        model: trimmed.to_string(),
+                                    },
+                                );
+                            }
                         }
                     }
                     SessionEvent::Notice { .. } | SessionEvent::Permission { .. } => {}
@@ -1181,6 +1207,20 @@ pub(crate) async fn run_confined_session(
         .as_ref()
         .map_or(&[][..], |p| p.redaction_patterns.as_slice());
     for (runner_idx, runner) in inv.runners.iter().enumerate() {
+        // Authoritative fail-closed organization policy enforcement right before opening
+        // every provider session (primary, fallback hops, and `--runner` overrides).
+        if let Some(pol) = active_policy.as_ref() {
+            if let Err((rule, msg)) =
+                pol.check_provider_and_model(runner.provider_id.as_str(), runner.model.as_deref())
+            {
+                return Ok(VisitOutcome::Failed(Failure::Session {
+                    cause: DomainSessionFailureCause::RefusedFinal {
+                        detail: format!("[{rule}] {msg}"),
+                    },
+                }));
+            }
+        }
+
         let mut all_secret_names = inv.secrets.clone();
         all_secret_names.extend(runner.provider_secrets.iter().cloned());
         let (resolved_secrets, redactor) = resolve_declared_secrets_with_patterns(
@@ -1193,8 +1233,13 @@ pub(crate) async fn run_confined_session(
         let mut pending_degraded_why: Option<String> = None;
         if runner_idx == 0 && handover.is_none() {
             if let Some(cand) = &inv.parked_resume {
-                let runner_model = runner.model.as_deref().unwrap_or("default");
-                if cand.provider == runner.provider_id && cand.model == runner_model {
+                let model_matches = if cand.runner_name.is_some() {
+                    cand.requested_model == runner.model
+                } else {
+                    runner.model.is_none()
+                        || cand.model == runner.model.as_deref().unwrap_or("default")
+                };
+                if cand.provider == runner.provider_id && model_matches {
                     if let Some(handle) = cand
                         .resume_handle
                         .as_deref()
@@ -1868,6 +1913,7 @@ pub(crate) async fn run_confined_session(
                 program_override: runner.program_override.clone(),
                 extra_args: runner.extra_args.clone(),
                 model: runner.model.clone(),
+                effort: runner.effort.clone(),
                 system_prompt: Some(build_system_rules(&offered_specs)),
                 tree: inv.tree.clone(),
                 session_dir: sess_dir.clone(),
@@ -1944,6 +1990,21 @@ pub(crate) async fn run_confined_session(
                 .or(resume_handle)
                 .map(|h| h.trim().to_string())
                 .filter(|h| !h.is_empty());
+            let initial_resolved_model = session
+                .control
+                .resolved_model()
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty());
+            let observed_available_models = session.control.observed_available_models();
+            engine.record_observed_provider_models(
+                runner.provider_id.as_str(),
+                initial_resolved_model.as_deref(),
+                &observed_available_models,
+            );
+            let opened_model = initial_resolved_model
+                .clone()
+                .or_else(|| runner.model.clone())
+                .unwrap_or_else(|| "auto".to_string());
             engine.append_next_event(
                 &inv.run_id,
                 Actor::engine(),
@@ -1952,10 +2013,9 @@ pub(crate) async fn run_confined_session(
                     node: inv.node.clone(),
                     visit: inv.visit,
                     provider: runner.provider_id.clone(),
-                    model: runner
-                        .model
-                        .clone()
-                        .unwrap_or_else(|| "default".to_string()),
+                    model: opened_model.clone(),
+                    requested_model: runner.model.clone(),
+                    runner_name: yunta_domain::id::RunnerName::parse(&runner.name).ok(),
                     resume_handle: opened_handle,
                 },
             )?;
@@ -2009,6 +2069,9 @@ pub(crate) async fn run_confined_session(
                 inv: inv.clone(),
                 session_id,
                 runner_name: runner.name.clone(),
+                provider_id: runner.provider_id.clone(),
+                recorded_model: opened_model,
+                model_resolved_logged: initial_resolved_model.is_some(),
                 writes_tree,
                 session,
                 proxy,

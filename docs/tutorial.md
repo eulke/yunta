@@ -4,19 +4,21 @@ This walkthrough guides you through initializing Yunta in a repository, checking
 
 ## 1. Initialize the repository
 
-Prepare `.yunta/` with a detected starter configuration (probing installed coding agent CLIs and project test commands) and install the bundled `starter` workflow pack (`yunta/fix` and `yunta/review`):
+Preview the starter configuration without modifying disk, or write `.yunta/config.yaml` and install the bundled `starter` workflow pack (`yunta/fix` and `yunta/review`). Generated starter runners omit `model:` so each installed provider CLI selects its automatic default model, while setting `effort: low` on `triage` and `effort: medium` on `fixer`:
 
 ```sh
+yunta init --dry-run
 yunta init
 yunta list
 ```
 
-Check your local daemon health, OS confinement backend, configured providers, and configuration layers:
+Check your local daemon health, pending migrations, OS confinement backend, installed providers, and configuration layers (`yunta doctor` exits `1` whenever configuration is invalid or uninitialized, no provider CLI is installed on `PATH`, or the sandbox backend is unavailable):
 
 ```sh
 yunta doctor
 yunta check --config
 yunta provider status
+yunta provider models
 ```
 
 ## 2. Run a starter workflow or create your own

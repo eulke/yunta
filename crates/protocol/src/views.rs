@@ -683,6 +683,107 @@ pub struct ProviderStatusView {
     pub loopback_ipc: bool,
 }
 
+/// How a provider's model catalog was obtained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelDiscoverySource {
+    Live,
+    Observed,
+    RollingAliases,
+    Unavailable,
+}
+
+/// Discovered model capabilities and catalog for one provider CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderModelCatalogView {
+    pub provider: String,
+    pub source: ModelDiscoverySource,
+    pub supports_auto: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Actionable client remediation hint attached to a [`PreflightIssue`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RemediationAction {
+    InitProject,
+    EditConfig { scope: String },
+    CheckProviders,
+    RunMigrate,
+    InspectWorkflow { workflow: String },
+}
+
+/// Machine-readable classification for one preflight blocker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum PreflightIssueKind {
+    ProjectNotInitialized,
+    ConfigInvalid {
+        scope: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        column: Option<usize>,
+    },
+    MissingRunners {
+        runners: Vec<String>,
+    },
+    MissingCommands {
+        commands: Vec<String>,
+    },
+    NoProvidersAvailable,
+    WorkflowNotFound {
+        workflow: String,
+    },
+    WorkflowInvalid {
+        rule: String,
+    },
+    PolicyDenied {
+        rule: String,
+    },
+    ParallelRunsCap {
+        active: usize,
+        limit: u32,
+    },
+    BaseRefInvalid,
+    MaintenanceRequired,
+}
+
+/// One structured preflight blocker surfaced by `run.preflight`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PreflightIssue {
+    pub kind: PreflightIssueKind,
+    pub message: String,
+    pub fix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<RemediationAction>,
+}
+
+/// Typed result of `project.init` (both preview `dry_run: true` and applied `dry_run: false`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectInitView {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub wrote_config: bool,
+    pub project_root: String,
+    pub primary_provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_provider: Option<String>,
+    pub detected_providers: Vec<String>,
+    pub test_command: String,
+    pub read_allow: Vec<String>,
+    pub config_yaml: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starter_pack: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 /// Result of `run.preflight` validating workflow, inputs, config, and disk/slot budgets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PreflightReport {
@@ -691,6 +792,10 @@ pub struct PreflightReport {
     pub base_sha: String,
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub issues: Vec<PreflightIssue>,
+    #[serde(default)]
+    pub project_initialized: bool,
 }
 
 /// Result of `run.verify` validating receipt integrity and delivery verdicts.

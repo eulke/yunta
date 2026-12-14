@@ -566,13 +566,32 @@ impl PolicyManager {
 
         match runner_names {
             Some(names) => {
-                for name in names {
+                // Expand `RunnerConfig.fallback` chains transitively with cycle guard so
+                // disallowed fallback providers or unpinned fallback models cannot slip past policy.
+                let mut queue: std::collections::VecDeque<String> = names.iter().cloned().collect();
+                let mut seen: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
+                while let Some(name) = queue.pop_front() {
+                    if !seen.insert(name.clone()) {
+                        continue;
+                    }
                     if let Some((_, runner)) =
                         config.runners.iter().find(|(k, _)| k.as_str() == name)
                     {
-                        if let Err((rule, msg)) =
-                            policy.check_provider_and_model(runner.provider.as_str(), &runner.model)
-                        {
+                        for fb in &runner.fallback {
+                            queue.push_back(fb.as_str().to_string());
+                        }
+                        if let Err((rule, msg)) = policy.check_provider_and_model(
+                            runner.provider.as_str(),
+                            runner.model.as_deref(),
+                        ) {
+                            return Err(ProtocolError::new(ErrorCode::Refused, Some(rule), msg));
+                        }
+                    } else if !policy.providers_allow.is_empty() || !policy.models_allow.is_empty()
+                    {
+                        // Fail closed on bare-provider runner names (e.g. `run.resume --runner codex`)
+                        // or unknown runner names instead of silently skipping policy checks.
+                        if let Err((rule, msg)) = policy.check_provider_and_model(&name, None) {
                             return Err(ProtocolError::new(ErrorCode::Refused, Some(rule), msg));
                         }
                     }
@@ -580,8 +599,8 @@ impl PolicyManager {
             }
             None => {
                 for runner in config.runners.values() {
-                    if let Err((rule, msg)) =
-                        policy.check_provider_and_model(runner.provider.as_str(), &runner.model)
+                    if let Err((rule, msg)) = policy
+                        .check_provider_and_model(runner.provider.as_str(), runner.model.as_deref())
                     {
                         return Err(ProtocolError::new(ErrorCode::Refused, Some(rule), msg));
                     }

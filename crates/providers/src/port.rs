@@ -222,6 +222,10 @@ pub enum SessionEvent {
         message: String,
     },
     CapabilityDegraded(DegradedCapability),
+    /// Concrete model identifier resolved asynchronously by a provider after session startup.
+    ModelResolved {
+        model: String,
+    },
     TurnEnded {
         turn_id: String,
         stop_reason: StopReason,
@@ -383,6 +387,7 @@ pub struct SessionSpec {
     /// Extra arguments appended after protocol flags (used by tests or provider options).
     pub extra_args: Vec<String>,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub system_prompt: Option<String>,
     pub tree: PathBuf,
     pub session_dir: PathBuf,
@@ -405,6 +410,14 @@ pub trait SessionControl: Send + Sync {
     fn interrupt(&self) -> BoxFuture<'_, Result<(), ProviderError>>;
     fn close(&self) -> BoxFuture<'_, Result<(), ProviderError>>;
     fn resume_handle(&self) -> Option<String>;
+    /// Concrete model identifier reported by the provider for this session when known.
+    fn resolved_model(&self) -> Option<String> {
+        None
+    }
+    /// Candidate models advertised by the provider during session open when known.
+    fn observed_available_models(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Open persistent provider session combining control handle and typed event stream.

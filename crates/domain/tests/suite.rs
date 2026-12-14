@@ -1020,7 +1020,7 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
         RunnerName::parse("builder").unwrap(),
         RunnerConfig {
             provider: ProviderId::parse("claude").unwrap(),
-            model: "sonnet".to_string(),
+            model: Some("sonnet".to_string()),
             effort: Some("medium".to_string()),
             fallback: vec![],
         },

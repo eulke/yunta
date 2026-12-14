@@ -127,7 +127,7 @@ fn version_one_bundled_pack_workflows_remain_valid() {
             yunta_domain::id::RunnerName::parse(runner).unwrap(),
             yunta_domain::config::RunnerConfig {
                 provider: yunta_domain::id::ProviderId::parse("codex").unwrap(),
-                model: "gpt-5.3-codex".to_string(),
+                model: Some("gpt-5.3-codex".to_string()),
                 effort: None,
                 fallback: Vec::new(),
             },

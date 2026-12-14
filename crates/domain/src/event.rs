@@ -638,6 +638,17 @@ pub enum EventBody {
         model: String,
         #[serde(default)]
         resume_handle: Option<String>,
+        /// Original model selector declared on the runner (`None` when automatic).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_model: Option<String>,
+        /// Runner name that opened this session when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runner_name: Option<crate::id::RunnerName>,
+    },
+    /// Concrete model identifier resolved asynchronously by a provider after session open.
+    SessionModelResolved {
+        session: SessionId,
+        model: String,
     },
     TurnStarted {
         session: SessionId,
@@ -933,6 +944,7 @@ impl EventBody {
             Self::NodeFailed { .. } => "node_failed",
             Self::NodeRouted { .. } => "node_routed",
             Self::SessionOpened { .. } => "session_opened",
+            Self::SessionModelResolved { .. } => "session_model_resolved",
             Self::TurnStarted { .. } => "turn_started",
             Self::MessageAccepted { .. } => "message_accepted",
             Self::TurnFinished { .. } => "turn_finished",

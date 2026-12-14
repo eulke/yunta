@@ -72,19 +72,105 @@ fn main() -> ExitCode {
                     );
                 }
             }
-            "thread/start" => {
+            "model/list" => {
                 if let Some(req_id) = id {
+                    if script.model_list_fail {
+                        emit(
+                            &mut stdout,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": { "code": -32000, "message": "model/list failed by script" }
+                            }),
+                        );
+                        continue;
+                    }
+                    if script.expect_codex_config_readable {
+                        let cfg_path = std::env::var("HOME")
+                            .map(|h| PathBuf::from(h).join(".codex/config.toml"))
+                            .unwrap_or_else(|_| PathBuf::from(".codex/config.toml"));
+                        if std::fs::read_to_string(&cfg_path).is_err() {
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "error": {
+                                        "code": -32001,
+                                        "message": format!("cannot read {}", cfg_path.display())
+                                    }
+                                }),
+                            );
+                            continue;
+                        }
+                    }
+                    let data: Vec<Value> = script
+                        .available_models
+                        .iter()
+                        .map(|m| {
+                            let is_default = script
+                                .resolved_model
+                                .as_deref()
+                                .is_some_and(|d| d == m.as_str());
+                            json!({ "id": m, "isDefault": is_default })
+                        })
+                        .collect();
                     emit(
                         &mut stdout,
                         &json!({
                             "jsonrpc": "2.0",
                             "id": req_id,
-                            "result": { "thread": { "id": thread_id } }
+                            "result": {
+                                "data": data,
+                                "defaultModel": script.resolved_model,
+                            }
+                        }),
+                    );
+                }
+            }
+            "thread/start" => {
+                if script.expect_no_model && params.get("model").is_some() {
+                    eprintln!(
+                        "fake-codex: expected thread/start without `model`, got `{}`",
+                        params.get("model").unwrap_or(&Value::Null)
+                    );
+                    return ExitCode::from(5);
+                }
+                if let Some(req_id) = id {
+                    let mut result = json!({ "thread": { "id": thread_id } });
+                    if let Some(model) = &script.resolved_model {
+                        if let Some(obj) = result.as_object_mut() {
+                            obj.insert("model".to_string(), json!(model));
+                        }
+                    }
+                    emit(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": result
                         }),
                     );
                 }
             }
             "thread/resume" => {
+                if script.expect_no_model && params.get("model").is_some() {
+                    eprintln!(
+                        "fake-codex: expected thread/resume without `model`, got `{}`",
+                        params.get("model").unwrap_or(&Value::Null)
+                    );
+                    return ExitCode::from(5);
+                }
+                if let Some(expected) = &script.expect_effort {
+                    let got = params.get("effort").and_then(Value::as_str);
+                    if got != Some(expected.as_str()) {
+                        eprintln!(
+                            "fake-codex: expected thread/resume effort `{expected}`, got `{}`",
+                            got.unwrap_or_default()
+                        );
+                        return ExitCode::from(6);
+                    }
+                }
                 let got = params.get("threadId").and_then(Value::as_str).unwrap_or("");
                 if let Some(expected) = &script.expect_resume_id {
                     if got != expected.as_str() {
@@ -96,17 +182,33 @@ fn main() -> ExitCode {
                     thread_id = got.to_string();
                 }
                 if let Some(req_id) = id {
+                    let mut result = json!({ "thread": { "id": thread_id } });
+                    if let Some(model) = &script.resolved_model {
+                        if let Some(obj) = result.as_object_mut() {
+                            obj.insert("model".to_string(), json!(model));
+                        }
+                    }
                     emit(
                         &mut stdout,
                         &json!({
                             "jsonrpc": "2.0",
                             "id": req_id,
-                            "result": { "thread": { "id": thread_id } }
+                            "result": result
                         }),
                     );
                 }
             }
             "turn/start" => {
+                if let Some(expected) = &script.expect_effort {
+                    let got = params.get("effort").and_then(Value::as_str);
+                    if got != Some(expected.as_str()) {
+                        eprintln!(
+                            "fake-codex: expected turn/start effort `{expected}`, got `{}`",
+                            got.unwrap_or_default()
+                        );
+                        return ExitCode::from(6);
+                    }
+                }
                 let server_turn_id = format!("turn-{}", turn_idx + 1);
                 if let Some(req_id) = id {
                     emit(

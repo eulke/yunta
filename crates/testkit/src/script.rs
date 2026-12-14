@@ -12,7 +12,42 @@ pub struct DoubleScript {
     pub supports_load_session: bool,
     #[serde(default)]
     pub expect_resume_id: Option<String>,
+    /// When true, the double fails if a model override flag/field/RPC is sent.
+    #[serde(default)]
+    pub expect_no_model: bool,
+    /// When set, the double verifies that the exact effort level is forwarded by the driver.
+    #[serde(default)]
+    pub expect_effort: Option<String>,
+    /// Concrete resolved model reported by the double in its handshake/init metadata.
+    #[serde(default)]
+    pub resolved_model: Option<String>,
+    /// Available models advertised by the double (Codex `model/list` or ACP `configOptions`).
+    #[serde(default)]
+    pub available_models: Vec<String>,
+    /// When true, `fake-codex` verifies `~/.codex/config.toml` is readable during `model/list`.
+    #[serde(default)]
+    pub expect_codex_config_readable: bool,
+    /// When true, `fake-codex` returns a JSON-RPC error for `model/list`.
+    #[serde(default)]
+    pub model_list_fail: bool,
     pub turns: Vec<Vec<TurnAction>>,
+}
+
+impl Default for DoubleScript {
+    fn default() -> Self {
+        Self {
+            session_id: String::new(),
+            supports_load_session: true,
+            expect_resume_id: None,
+            expect_no_model: false,
+            expect_effort: None,
+            resolved_model: None,
+            available_models: Vec::new(),
+            expect_codex_config_readable: false,
+            model_list_fail: false,
+            turns: Vec::new(),
+        }
+    }
 }
 
 fn default_true() -> bool {

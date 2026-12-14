@@ -65,6 +65,8 @@ struct AcpControl {
     shutdown_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     child: Arc<AsyncMutex<Option<ConfinedChild>>>,
     session_id: Arc<Mutex<Option<String>>>,
+    resolved_model: Arc<Mutex<Option<String>>>,
+    observed_models: Arc<Mutex<Vec<String>>>,
     events_tx: mpsc::WeakSender<SessionEvent>,
     turn_text: Arc<Mutex<String>>,
     prev_usage: Arc<Mutex<AcpUsageState>>,
@@ -237,6 +239,18 @@ impl SessionControl for AcpControl {
     fn resume_handle(&self) -> Option<String> {
         self.session_id.lock().ok().and_then(|g| g.clone())
     }
+
+    fn resolved_model(&self) -> Option<String> {
+        self.resolved_model.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn observed_available_models(&self) -> Vec<String> {
+        self.observed_models
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
 }
 
 impl Drop for AcpControl {
@@ -286,10 +300,11 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
     }
     args.extend(spec.extra_args.iter().cloned());
 
-    let program = spec
-        .program_override
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(&spec.provider.binary));
+    let program = crate::discovery::resolve_session_program(
+        spec.program_override.as_deref(),
+        &spec.provider.binary,
+        &spec.confinement,
+    );
     let wrapped = wrap_command(&spec.confinement, &program, &args)?;
     let backend = wrapped.backend;
     let mut confined = ConfinedChild::spawn(wrapped, spec.session_id.clone())?;
@@ -541,7 +556,16 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
     // Run the post-spawn ACP handshake; on any error, shut down the connection and sweep
     // the confined child immediately so failed resume/init attempts never leak processes.
     let timeout = Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
-    let handshake: Result<(String, bool, bool, String), ProviderError> = async {
+    struct AcpHandshakeOutcome {
+        session_id: String,
+        resolved_model: Option<String>,
+        observed_models: Vec<String>,
+        supports_resume: bool,
+        supports_system_prompt: bool,
+        combined_system_prompt: String,
+    }
+
+    let handshake: Result<AcpHandshakeOutcome, ProviderError> = async {
         // 1. Initialize with zero fs/terminal client capabilities.
         let init_res = tokio::time::timeout(
             timeout,
@@ -586,6 +610,10 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
             .is_some();
 
         // 3. Open or resume ACP session, forwarding model and (when natively supported) system prompt.
+        let mut resolved_model: Option<String> = None;
+        let mut observed_models: Vec<String> = Vec::new();
+        let mut thought_level_config_id: Option<String> = None;
+
         let session_id = if let Some(handle) = &spec.resume_handle {
             if !supports_resume {
                 return Err(ProviderError::Unsupported(
@@ -597,12 +625,20 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
                 spec.tree.clone(),
             )
             .mcp_servers(mcp_servers);
-            let _load_resp = tokio::time::timeout(timeout, cx.send_request(load_req).block_task())
+            let load_resp = tokio::time::timeout(timeout, cx.send_request(load_req).block_task())
                 .await
                 .map_err(|_| {
                     ProviderError::Protocol("ACP RPC `session/load` timed out".to_string())
                 })?
                 .map_err(|e| ProviderError::Protocol(format!("session/load: {}", e.message)))?;
+            if let Some(ref opts) = load_resp.config_options {
+                extract_acp_config_options(
+                    opts,
+                    &mut resolved_model,
+                    &mut observed_models,
+                    &mut thought_level_config_id,
+                );
+            }
             handle.clone()
         } else {
             let mut new_req =
@@ -620,6 +656,14 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
                     ProviderError::Protocol("ACP RPC `session/new` timed out".to_string())
                 })?
                 .map_err(|e| ProviderError::Protocol(format!("session/new: {}", e.message)))?;
+            if let Some(ref opts) = new_resp.config_options {
+                extract_acp_config_options(
+                    opts,
+                    &mut resolved_model,
+                    &mut observed_models,
+                    &mut thought_level_config_id,
+                );
+            }
             new_resp.session_id.0.to_string()
         };
 
@@ -630,27 +674,54 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
                 json!({ "sessionId": session_id, "modelId": model }),
             ) {
                 // best-effort: apply optional model override on ACP agents supporting `session/set_model`.
+                if let Ok(Ok(_)) =
+                    tokio::time::timeout(timeout, cx.send_request(msg).block_task()).await
+                {
+                    resolved_model = Some(model.clone());
+                }
+            }
+        }
+
+        // If the ACP agent exposes a ThoughtLevel config option, apply `spec.effort` via `session/set_config_option`.
+        if let (Some(effort), Some(config_id)) = (&spec.effort, &thought_level_config_id) {
+            if let Ok(msg) = acp::UntypedMessage::new(
+                "session/set_config_option",
+                json!({
+                    "sessionId": session_id,
+                    "configId": config_id,
+                    "value": effort,
+                }),
+            ) {
+                // best-effort: custom ACP agents may reject or ignore optional ThoughtLevel changes.
                 let _ = tokio::time::timeout(timeout, cx.send_request(msg).block_task()).await;
             }
         }
 
-        Ok((
+        Ok(AcpHandshakeOutcome {
             session_id,
+            resolved_model,
+            observed_models,
             supports_resume,
             supports_system_prompt,
             combined_system_prompt,
-        ))
+        })
     }
     .await;
 
-    let (session_id, supports_resume, supports_system_prompt, combined_system_prompt) =
-        match handshake {
-            Ok(val) => val,
-            Err(err) => {
-                cleanup_failed_acp(&closed_arc, &shutdown_tx_arc, &writer, &child_arc).await;
-                return Err(err);
-            }
-        };
+    let AcpHandshakeOutcome {
+        session_id,
+        resolved_model,
+        observed_models,
+        supports_resume,
+        supports_system_prompt,
+        combined_system_prompt,
+    } = match handshake {
+        Ok(val) => val,
+        Err(err) => {
+            cleanup_failed_acp(&closed_arc, &shutdown_tx_arc, &writer, &child_arc).await;
+            return Err(err);
+        }
+    };
 
     if let Ok(mut guard) = session_id_arc.lock() {
         *guard = Some(session_id);
@@ -689,6 +760,8 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
         shutdown_tx: shutdown_tx_arc,
         child: child_arc,
         session_id: session_id_arc,
+        resolved_model: Arc::new(Mutex::new(resolved_model)),
+        observed_models: Arc::new(Mutex::new(observed_models)),
         events_tx: tx.downgrade(),
         turn_text: turn_text_arc,
         prev_usage: prev_usage_arc,
@@ -1145,6 +1218,54 @@ fn parse_acp_usage_delta(
     let mut delta = snapshot.delta_from(&mut state.prev);
     delta.cost_usd = cost_delta;
     (!delta.is_zero() || delta.cost_usd.is_some()).then_some(delta)
+}
+
+fn extract_acp_config_options(
+    options: &[acp_schema::SessionConfigOption],
+    resolved_model: &mut Option<String>,
+    observed_models: &mut Vec<String>,
+    thought_level_config_id: &mut Option<String>,
+) {
+    for opt in options {
+        match opt.category {
+            Some(acp_schema::SessionConfigOptionCategory::Model) => {
+                if let acp_schema::SessionConfigKind::Select(ref sel) = opt.kind {
+                    let current = sel.current_value.0.trim();
+                    if !current.is_empty() {
+                        *resolved_model = Some(current.to_string());
+                    }
+                    match &sel.options {
+                        acp_schema::SessionConfigSelectOptions::Ungrouped(items) => {
+                            for item in items {
+                                let val = item.value.0.trim();
+                                if !val.is_empty() && !observed_models.iter().any(|m| m == val) {
+                                    observed_models.push(val.to_string());
+                                }
+                            }
+                        }
+                        acp_schema::SessionConfigSelectOptions::Grouped(groups) => {
+                            for group in groups {
+                                for item in &group.options {
+                                    let val = item.value.0.trim();
+                                    if !val.is_empty() && !observed_models.iter().any(|m| m == val)
+                                    {
+                                        observed_models.push(val.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some(acp_schema::SessionConfigOptionCategory::ThoughtLevel) => {
+                if matches!(opt.kind, acp_schema::SessionConfigKind::Select(_)) {
+                    *thought_level_config_id = Some(opt.id.0.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]

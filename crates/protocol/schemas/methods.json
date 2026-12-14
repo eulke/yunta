@@ -299,48 +299,88 @@
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameters for `project.init`, `project.add`, `project.remove`, `project.get`.",
+        "description": "Parameters for `project.init` (separated from [`ProjectParams`] so `dry_run` stays scoped to initialization).",
         "properties": {
-          "force": {
+          "dry_run": {
             "default": false,
             "type": "boolean"
           },
-          "name": {
-            "default": null,
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "path": {
-            "default": null,
-            "type": [
-              "string",
-              "null"
-            ]
+          "force": {
+            "default": false,
+            "type": "boolean"
           }
         },
-        "title": "ProjectParams",
+        "title": "ProjectInitParams",
         "type": "object"
       },
       "result_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Simple acknowledgment object returned by mutation methods.",
+        "description": "Typed result of `project.init` (both preview `dry_run: true` and applied `dry_run: false`).",
         "properties": {
+          "config_yaml": {
+            "type": "string"
+          },
           "detail": {
             "type": [
               "string",
               "null"
             ]
           },
+          "detected_providers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
           "ok": {
+            "type": "boolean"
+          },
+          "primary_provider": {
+            "type": "string"
+          },
+          "project_root": {
+            "type": "string"
+          },
+          "read_allow": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "secondary_provider": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "starter_pack": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "test_command": {
+            "type": "string"
+          },
+          "wrote_config": {
             "type": "boolean"
           }
         },
         "required": [
-          "ok"
+          "ok",
+          "dry_run",
+          "wrote_config",
+          "project_root",
+          "primary_provider",
+          "detected_providers",
+          "test_command",
+          "read_allow",
+          "config_yaml"
         ],
-        "title": "AckResult",
+        "title": "ProjectInitView",
         "type": "object"
       }
     },
@@ -408,7 +448,7 @@
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameters for `project.init`, `project.add`, `project.remove`, `project.get`.",
+        "description": "Parameters for `project.add`, `project.remove`, and `project.get`.",
         "properties": {
           "force": {
             "default": false,
@@ -471,7 +511,7 @@
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameters for `project.init`, `project.add`, `project.remove`, `project.get`.",
+        "description": "Parameters for `project.add`, `project.remove`, and `project.get`.",
         "properties": {
           "force": {
             "default": false,
@@ -534,7 +574,7 @@
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameters for `project.init`, `project.add`, `project.remove`, `project.get`.",
+        "description": "Parameters for `project.add`, `project.remove`, and `project.get`.",
         "properties": {
           "force": {
             "default": false,
@@ -1438,6 +1478,310 @@
         "type": "object"
       },
       "result_schema": {
+        "$defs": {
+          "PreflightIssue": {
+            "description": "One structured preflight blocker surfaced by `run.preflight`.",
+            "properties": {
+              "fix": {
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/$defs/PreflightIssueKind"
+              },
+              "message": {
+                "type": "string"
+              },
+              "remediation": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RemediationAction"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "message",
+              "fix"
+            ],
+            "type": "object"
+          },
+          "PreflightIssueKind": {
+            "description": "Machine-readable classification for one preflight blocker.",
+            "oneOf": [
+              {
+                "properties": {
+                  "code": {
+                    "const": "project_not_initialized",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "code": {
+                    "const": "config_invalid",
+                    "type": "string"
+                  },
+                  "column": {
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "line": {
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "scope": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code",
+                  "scope",
+                  "path"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "code": {
+                    "const": "missing_runners",
+                    "type": "string"
+                  },
+                  "runners": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "code",
+                  "runners"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "code": {
+                    "const": "missing_commands",
+                    "type": "string"
+                  },
+                  "commands": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "code",
+                  "commands"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "code": {
+                    "const": "no_providers_available",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "code": {
+                    "const": "workflow_not_found",
+                    "type": "string"
+                  },
+                  "workflow": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code",
+                  "workflow"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "code": {
+                    "const": "workflow_invalid",
+                    "type": "string"
+                  },
+                  "rule": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code",
+                  "rule"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "code": {
+                    "const": "policy_denied",
+                    "type": "string"
+                  },
+                  "rule": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code",
+                  "rule"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "active": {
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "code": {
+                    "const": "parallel_runs_cap",
+                    "type": "string"
+                  },
+                  "limit": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "code",
+                  "active",
+                  "limit"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "code": {
+                    "const": "base_ref_invalid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "code": {
+                    "const": "maintenance_required",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "RemediationAction": {
+            "description": "Actionable client remediation hint attached to a [`PreflightIssue`].",
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "const": "init_project",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "edit_config",
+                    "type": "string"
+                  },
+                  "scope": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "scope"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "check_providers",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "run_migrate",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "inspect_workflow",
+                    "type": "string"
+                  },
+                  "workflow": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "workflow"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "Result of `run.preflight` validating workflow, inputs, config, and disk/slot budgets.",
         "properties": {
@@ -1450,7 +1794,18 @@
             },
             "type": "array"
           },
+          "issues": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/PreflightIssue"
+            },
+            "type": "array"
+          },
           "ok": {
+            "type": "boolean"
+          },
+          "project_initialized": {
+            "default": false,
             "type": "boolean"
           },
           "warnings": {
@@ -12411,12 +12766,30 @@
                   "provider": {
                     "$ref": "#/$defs/ProviderId"
                   },
+                  "requested_model": {
+                    "description": "Original model selector declared on the runner (`None` when automatic).",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "resume_handle": {
                     "default": null,
                     "type": [
                       "string",
                       "null"
                     ]
+                  },
+                  "runner_name": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/RunnerName"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Runner name that opened this session when known."
                   },
                   "session": {
                     "$ref": "#/$defs/SessionId"
@@ -12433,6 +12806,27 @@
                   "node",
                   "visit",
                   "provider",
+                  "model"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Concrete model identifier resolved asynchronously by a provider after session open.",
+                "properties": {
+                  "kind": {
+                    "const": "session_model_resolved",
+                    "type": "string"
+                  },
+                  "model": {
+                    "type": "string"
+                  },
+                  "session": {
+                    "$ref": "#/$defs/SessionId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "session",
                   "model"
                 ],
                 "type": "object"
@@ -15253,7 +15647,7 @@
             "type": "string"
           },
           "RunnerConfig": {
-            "description": "Named runner mapping to a provider, model, effort, and fallback chain.",
+            "description": "Named runner mapping to a provider, optional model pin (`None` means provider automatic default),\noptional reasoning effort, and fallback chain.",
             "properties": {
               "effort": {
                 "default": null,
@@ -15270,15 +15664,17 @@
                 "type": "array"
               },
               "model": {
-                "type": "string"
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "provider": {
                 "$ref": "#/$defs/ProviderId"
               }
             },
             "required": [
-              "provider",
-              "model"
+              "provider"
             ],
             "type": "object"
           },
@@ -21750,15 +22146,63 @@
         "type": "object"
       },
       "result_schema": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "additionalProperties": {
-          "items": {
+        "$defs": {
+          "ModelDiscoverySource": {
+            "description": "How a provider's model catalog was obtained.",
+            "enum": [
+              "live",
+              "observed",
+              "rolling_aliases",
+              "unavailable"
+            ],
             "type": "string"
           },
-          "type": "array"
+          "ProviderModelCatalogView": {
+            "description": "Discovered model capabilities and catalog for one provider CLI.",
+            "properties": {
+              "default_model": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "models": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "note": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "provider": {
+                "type": "string"
+              },
+              "source": {
+                "$ref": "#/$defs/ModelDiscoverySource"
+              },
+              "supports_auto": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "provider",
+              "source",
+              "supports_auto",
+              "models"
+            ],
+            "type": "object"
+          }
         },
-        "title": "Map_of_Array_of_string",
-        "type": "object"
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "items": {
+          "$ref": "#/$defs/ProviderModelCatalogView"
+        },
+        "title": "Array_of_ProviderModelCatalogView",
+        "type": "array"
       }
     },
     {
@@ -22810,7 +23254,7 @@
             "type": "string"
           },
           "RunnerConfig": {
-            "description": "Named runner mapping to a provider, model, effort, and fallback chain.",
+            "description": "Named runner mapping to a provider, optional model pin (`None` means provider automatic default),\noptional reasoning effort, and fallback chain.",
             "properties": {
               "effort": {
                 "default": null,
@@ -22827,15 +23271,17 @@
                 "type": "array"
               },
               "model": {
-                "type": "string"
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "provider": {
                 "$ref": "#/$defs/ProviderId"
               }
             },
             "required": [
-              "provider",
-              "model"
+              "provider"
             ],
             "type": "object"
           },
@@ -23118,7 +23564,7 @@
       "method": "config.save",
       "mcp_tool": "config_save",
       "internal": false,
-      "min_role": "runner",
+      "min_role": "admin",
       "errors": [
         "invalid",
         "not_found",
@@ -32876,12 +33322,30 @@
                   "provider": {
                     "$ref": "#/$defs/ProviderId"
                   },
+                  "requested_model": {
+                    "description": "Original model selector declared on the runner (`None` when automatic).",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "resume_handle": {
                     "default": null,
                     "type": [
                       "string",
                       "null"
                     ]
+                  },
+                  "runner_name": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/RunnerName"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Runner name that opened this session when known."
                   },
                   "session": {
                     "$ref": "#/$defs/SessionId"
@@ -32898,6 +33362,27 @@
                   "node",
                   "visit",
                   "provider",
+                  "model"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Concrete model identifier resolved asynchronously by a provider after session open.",
+                "properties": {
+                  "kind": {
+                    "const": "session_model_resolved",
+                    "type": "string"
+                  },
+                  "model": {
+                    "type": "string"
+                  },
+                  "session": {
+                    "$ref": "#/$defs/SessionId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "session",
                   "model"
                 ],
                 "type": "object"
@@ -35718,7 +36203,7 @@
             "type": "string"
           },
           "RunnerConfig": {
-            "description": "Named runner mapping to a provider, model, effort, and fallback chain.",
+            "description": "Named runner mapping to a provider, optional model pin (`None` means provider automatic default),\noptional reasoning effort, and fallback chain.",
             "properties": {
               "effort": {
                 "default": null,
@@ -35735,15 +36220,17 @@
                 "type": "array"
               },
               "model": {
-                "type": "string"
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "provider": {
                 "$ref": "#/$defs/ProviderId"
               }
             },
             "required": [
-              "provider",
-              "model"
+              "provider"
             ],
             "type": "object"
           },

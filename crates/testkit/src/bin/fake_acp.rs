@@ -27,6 +27,7 @@ fn main() -> ExitCode {
 
     let mut session_id = script.session_id.clone();
     let mut bridge_cfg: Option<(PathBuf, PathBuf)> = None;
+    let mut observed_effort: Option<String> = None;
     let mut turn_idx = 0usize;
     let mut server_req_id = 2000u64;
     let mut cum_input = 0u64;
@@ -79,12 +80,18 @@ fn main() -> ExitCode {
             "session/new" => {
                 bridge_cfg = extract_acp_bridge(&params);
                 if let Some(req_id) = id {
+                    let mut result = json!({ "sessionId": session_id });
+                    if let Some(opts) = build_acp_config_options(&script) {
+                        if let Some(obj) = result.as_object_mut() {
+                            obj.insert("configOptions".to_string(), opts);
+                        }
+                    }
                     emit(
                         &mut stdout,
                         &json!({
                             "jsonrpc": "2.0",
                             "id": req_id,
-                            "result": { "sessionId": session_id }
+                            "result": result
                         }),
                     );
                 }
@@ -105,17 +112,32 @@ fn main() -> ExitCode {
                     session_id = got.to_string();
                 }
                 if let Some(req_id) = id {
+                    let mut result = json!({ "sessionId": session_id });
+                    if let Some(opts) = build_acp_config_options(&script) {
+                        if let Some(obj) = result.as_object_mut() {
+                            obj.insert("configOptions".to_string(), opts);
+                        }
+                    }
                     emit(
                         &mut stdout,
                         &json!({
                             "jsonrpc": "2.0",
                             "id": req_id,
-                            "result": { "sessionId": session_id }
+                            "result": result
                         }),
                     );
                 }
             }
             "session/prompt" => {
+                if let Some(expected) = &script.expect_effort {
+                    if observed_effort.as_deref() != Some(expected.as_str()) {
+                        eprintln!(
+                            "fake-acp: expected thought_level effort `{expected}`, got `{}`",
+                            observed_effort.as_deref().unwrap_or_default()
+                        );
+                        return ExitCode::from(6);
+                    }
+                }
                 let actions = script.turns.get(turn_idx).cloned().unwrap_or_default();
                 turn_idx += 1;
 
@@ -478,6 +500,27 @@ fn main() -> ExitCode {
                 }
             }
             "session/set_model" => {
+                if script.expect_no_model {
+                    eprintln!("fake-acp: expected session/set_model to be omitted");
+                    return ExitCode::from(5);
+                }
+                if let Some(req_id) = id {
+                    emit(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": { "ok": true }
+                        }),
+                    );
+                }
+            }
+            "session/set_config_option" => {
+                let config_id = params.get("configId").and_then(Value::as_str);
+                let value = params.get("value").and_then(Value::as_str);
+                if config_id == Some("thought_level") {
+                    observed_effort = value.map(str::to_string);
+                }
                 if let Some(req_id) = id {
                     emit(
                         &mut stdout,
@@ -541,6 +584,52 @@ fn extract_acp_bridge(params: &Value) -> Option<(PathBuf, PathBuf)> {
         .find(|w| w.first().and_then(Value::as_str) == Some("--socket"))
         .and_then(|w| w.get(1).and_then(Value::as_str))?;
     Some((bin, PathBuf::from(sock)))
+}
+
+fn build_acp_config_options(script: &yunta_testkit::script::DoubleScript) -> Option<Value> {
+    let mut options: Vec<Value> = Vec::new();
+    if script.resolved_model.is_some() || !script.available_models.is_empty() {
+        let current = script
+            .resolved_model
+            .clone()
+            .or_else(|| script.available_models.first().cloned())
+            .unwrap_or_default();
+        let mut values = script.available_models.clone();
+        if !current.is_empty() && !values.iter().any(|m| m == &current) {
+            values.insert(0, current.clone());
+        }
+        let select_opts: Vec<Value> = values
+            .into_iter()
+            .map(|m| json!({ "value": m, "name": m }))
+            .collect();
+        options.push(json!({
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": current,
+            "options": select_opts,
+        }));
+    }
+    if script.expect_effort.is_some() {
+        let levels: Vec<Value> = ["low", "medium", "high", "xhigh"]
+            .iter()
+            .map(|lvl| json!({ "value": lvl, "name": lvl }))
+            .collect();
+        options.push(json!({
+            "id": "thought_level",
+            "name": "Thought Level",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": "medium",
+            "options": levels,
+        }));
+    }
+    if options.is_empty() {
+        None
+    } else {
+        Some(Value::Array(options))
+    }
 }
 
 fn emit(stdout: &mut io::Stdout, val: &Value) {
