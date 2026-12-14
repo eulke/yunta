@@ -11,7 +11,7 @@ use crate::traits::StoreError;
 pub const POSTGRES_SCHEMA_VERSION: u32 = 4;
 
 /// Advisory lock key serializing concurrent startup schema migrations across Control Plane pods.
-const POSTGRES_MIGRATION_LOCK_KEY: i64 = 0x5955_4E54_415F_4D47;
+pub(crate) const POSTGRES_MIGRATION_LOCK_KEY: i64 = 0x5955_4E54_415F_4D47;
 
 /// Maximum valid PostgreSQL identifier length in bytes (NAMEDATALEN - 1).
 const MAX_PG_IDENT_LEN: usize = 63;
@@ -722,7 +722,7 @@ async fn read_pg_versions_and_verify_checksums(
     Ok((current_version, projection_version))
 }
 
-async fn apply_migrations_locked(
+pub(crate) async fn apply_migrations_locked(
     client: &mut Client,
     schema: &str,
     target_projection_version: u32,
@@ -804,6 +804,7 @@ async fn apply_migrations_locked(
             .map_err(|e| StoreError::Postgres(e.to_string()))?;
     }
 
+    let mut projection_version = projection_version;
     if projection_version > target_projection_version {
         return Err(StoreError::NewerDatabase {
             found: projection_version,
@@ -831,16 +832,18 @@ async fn apply_migrations_locked(
         .await
         .map_err(|e| StoreError::Postgres(e.to_string()))?;
         tx.execute(
-            "INSERT INTO meta (key, value) VALUES ('projection_version', $1)
+            "INSERT INTO meta (key, value) VALUES ('projection_version', '1')
              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-            &[&target_projection_version.to_string()],
+            &[],
         )
         .await
         .map_err(|e| StoreError::Postgres(e.to_string()))?;
         tx.commit()
             .await
             .map_err(|e| StoreError::Postgres(e.to_string()))?;
-    } else if projection_version < target_projection_version && !allow_pending_projection_rebuild {
+        projection_version = 1;
+    }
+    if projection_version < target_projection_version && !allow_pending_projection_rebuild {
         let raw_events: i64 = client
             .query_one("SELECT COUNT(*) FROM events", &[])
             .await

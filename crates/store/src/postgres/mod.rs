@@ -47,8 +47,7 @@ use yunta_domain::id::{
 
 use crate::migrations::PROJECTION_VERSION;
 use crate::postgres::migrations::{
-    inspect_postgres_migrations, migrate_postgres, migrate_postgres_admin, validate_pg_schema,
-    PostgresInspectionReport,
+    inspect_postgres_migrations, migrate_postgres, validate_pg_schema, PostgresInspectionReport,
 };
 use crate::postgres::pubsub::{MAX_PG_NOTIFY_BYTES, PG_CHANNEL_RUN_EVENTS};
 use crate::sqlite::{
@@ -823,16 +822,27 @@ impl PostgresStore {
         })
     }
 
+    /// Reads the live `(schema_version, projection_version)` metadata from PostgreSQL.
+    pub fn schema_and_projection_versions(&self) -> Result<(u32, u32), StoreError> {
+        let pool = self.pool.clone();
+        let schema = self.config.schema.clone();
+        self.block_on(async move {
+            let mut client = get_client(&pool).await?;
+            let report = inspect_postgres_migrations(&mut client, &schema).await?;
+            Ok((report.schema_version, report.projection_version))
+        })
+    }
+
     /// Operator admin recovery path: runs forward PostgreSQL migrations and optionally rebuilds
-    /// derived projections when `projection_version` lags behind [`PROJECTION_VERSION`].
+    /// derived projections while holding `pg_advisory_lock` contiguously across both operations.
     pub fn apply_admin_migrations(
         config: PostgresConfig,
         rebuild_projections: bool,
     ) -> Result<PostgresInspectionReport, StoreError> {
+        migrations::validate_pg_schema(&config.schema)?;
         let io_rt = Arc::new(OwnedIoRuntime::new()?);
-        let cfg_for_conn = config.clone();
-        let (pool, counts, failed_total) = io_rt.block_on_io(async move {
-            let pg_cfg = build_pg_config(&cfg_for_conn)?;
+        io_rt.block_on_io(async move {
+            let pg_cfg = build_pg_config(&config)?;
             let tls = build_rustls_connector()?;
             let manager = Manager::from_config(
                 pg_cfg,
@@ -842,29 +852,45 @@ impl PostgresStore {
                 },
             );
             let pool = Pool::builder(manager)
-                .max_size(cfg_for_conn.max_pool_size.max(2))
+                .max_size(config.max_pool_size.max(2))
                 .build()
                 .map_err(|e| StoreError::Postgres(format!("failed to build postgres pool: {e}")))?;
             let mut client = get_client(&pool).await?;
-            migrate_postgres_admin(&mut client, &cfg_for_conn.schema).await?;
-            let counts = count_live_and_waiting_on_client(&client).await?;
-            let failed_total = total_failed_webhooks_on_client(&client).await?;
-            Ok::<_, StoreError>((pool, counts, failed_total))
-        })?;
-        let run_counts = Arc::new(RunStatusCounts::default());
-        run_counts.store(counts.0, counts.1);
-        let store = Self {
-            pool,
-            config: config.clone(),
-            io_rt,
-            run_counts,
-            failed_webhook_deliveries: Arc::new(AtomicU64::new(failed_total)),
-            pg_dump_executor: Mutex::new(None),
-        };
-        if rebuild_projections {
-            store.rebuild_projections()?;
-        }
-        Self::inspect_migrations(config)
+            client
+                .execute(
+                    "SELECT pg_advisory_lock($1)",
+                    &[&migrations::POSTGRES_MIGRATION_LOCK_KEY],
+                )
+                .await
+                .map_err(|e| {
+                    StoreError::Postgres(format!("failed to acquire migration lock: {e}"))
+                })?;
+
+            let op_res = async {
+                migrations::apply_migrations_locked(
+                    &mut client,
+                    &config.schema,
+                    PROJECTION_VERSION,
+                    true,
+                )
+                .await?;
+                if rebuild_projections {
+                    let _counts = rebuild_projections_on_client_tx(&mut client).await?;
+                }
+                inspect_postgres_migrations(&mut client, &config.schema).await
+            }
+            .await;
+
+            // best-effort: always release session migration advisory lock even on error.
+            let _ = client
+                .execute(
+                    "SELECT pg_advisory_unlock($1)",
+                    &[&migrations::POSTGRES_MIGRATION_LOCK_KEY],
+                )
+                .await;
+
+            op_res
+        })
     }
 
     /// Appends one or more consecutive events for an existing run inside one per-`run_id`
@@ -1606,97 +1632,7 @@ impl EventStore for PostgresStore {
         let run_counts = Arc::clone(&self.run_counts);
         self.block_on(async move {
             let mut client = get_client(&pool).await?;
-            let tx = client.transaction().await.map_err(pg_err)?;
-            // Preserve prior non-default `run_starters.project_id` entries for historical runs
-            // whose `RunCreated` event did not record `spend_project`.
-            let prior_rows = tx
-                .query(
-                    "SELECT run_id, project_id FROM run_starters
-                     WHERE project_id != '' AND project_id != 'default'",
-                    &[],
-                )
-                .await
-                .map_err(pg_err)?;
-            let mut prior_starter_projects: BTreeMap<String, String> = BTreeMap::new();
-            for row in prior_rows {
-                prior_starter_projects.insert(row.get(0), row.get(1));
-            }
-
-            tx.execute("DELETE FROM runs", &[]).await.map_err(pg_err)?;
-            tx.execute("DELETE FROM run_snapshots", &[])
-                .await
-                .map_err(pg_err)?;
-            tx.execute("DELETE FROM decisions", &[])
-                .await
-                .map_err(pg_err)?;
-            tx.execute("DELETE FROM decision_runs", &[])
-                .await
-                .map_err(pg_err)?;
-            tx.execute("DELETE FROM run_starters", &[])
-                .await
-                .map_err(pg_err)?;
-            tx.execute("DELETE FROM active_branches", &[])
-                .await
-                .map_err(pg_err)?;
-            tx.execute("DELETE FROM active_worktrees", &[])
-                .await
-                .map_err(pg_err)?;
-            // Preserve ingestion and merge_queue GC roots; clear only run-owned refs.
-            tx.execute("DELETE FROM object_refs WHERE owner_kind = 'run'", &[])
-                .await
-                .map_err(pg_err)?;
-
-            let rows = tx
-                .query(
-                    "SELECT run_id, seq, at_ms, actor_json::text, body_json::text
-                     FROM events ORDER BY run_id ASC, seq ASC",
-                    &[],
-                )
-                .await
-                .map_err(pg_err)?;
-            let mut states: BTreeMap<RunId, RunState> = BTreeMap::new();
-            for row in rows {
-                let run_s: String = row.get(0);
-                let seq_i: i64 = row.get(1);
-                let at_ms: i64 = row.get(2);
-                let actor_json: String = row.get(3);
-                let body_json: String = row.get(4);
-                let ev = Event {
-                    run: RunId::parse(run_s)?,
-                    seq: Seq::new(u64::try_from(seq_i).unwrap_or(1))?,
-                    at: Timestamp::from_millis(at_ms),
-                    actor: serde_json::from_str(&actor_json)?,
-                    body: deserialize_event_body(&body_json)?,
-                };
-                let prev = states.remove(&ev.run).unwrap_or_default();
-                let next = fold(prev, &ev);
-                let digests = crate::sqlite::event_digests(&ev.body);
-                apply_event_projections_in_tx(&tx, &ev, &next, &digests).await?;
-                if let EventBody::RunCreated {
-                    spend_project: None,
-                    ..
-                } = &ev.body
-                {
-                    if let Some(prior_proj) = prior_starter_projects.get(ev.run.as_str()) {
-                        tx.execute(
-                            "UPDATE run_starters SET project_id = $2 WHERE run_id = $1",
-                            &[&ev.run.as_str(), prior_proj],
-                        )
-                        .await
-                        .map_err(pg_err)?;
-                    }
-                }
-                states.insert(ev.run, next);
-            }
-            tx.execute(
-                "INSERT INTO meta (key, value) VALUES ('projection_version', $1)
-                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-                &[&PROJECTION_VERSION.to_string()],
-            )
-            .await
-            .map_err(pg_err)?;
-            let counts = count_live_and_waiting_on_tx(&tx).await?;
-            tx.commit().await.map_err(pg_err)?;
+            let counts = rebuild_projections_on_client_tx(&mut client).await?;
             run_counts.store(counts.0, counts.1);
             Ok(())
         })
@@ -1718,6 +1654,103 @@ impl EventStore for PostgresStore {
         let password = self.config.extract_password();
         executor(&spec, password.as_deref())
     }
+}
+
+async fn rebuild_projections_on_client_tx(
+    client: &mut deadpool_postgres::Object,
+) -> Result<(usize, usize), StoreError> {
+    let tx = client.transaction().await.map_err(pg_err)?;
+    // Preserve prior non-default `run_starters.project_id` entries for historical runs
+    // whose `RunCreated` event did not record `spend_project`.
+    let prior_rows = tx
+        .query(
+            "SELECT run_id, project_id FROM run_starters
+             WHERE project_id != '' AND project_id != 'default'",
+            &[],
+        )
+        .await
+        .map_err(pg_err)?;
+    let mut prior_starter_projects: BTreeMap<String, String> = BTreeMap::new();
+    for row in prior_rows {
+        prior_starter_projects.insert(row.get(0), row.get(1));
+    }
+
+    tx.execute("DELETE FROM runs", &[]).await.map_err(pg_err)?;
+    tx.execute("DELETE FROM run_snapshots", &[])
+        .await
+        .map_err(pg_err)?;
+    tx.execute("DELETE FROM decisions", &[])
+        .await
+        .map_err(pg_err)?;
+    tx.execute("DELETE FROM decision_runs", &[])
+        .await
+        .map_err(pg_err)?;
+    tx.execute("DELETE FROM run_starters", &[])
+        .await
+        .map_err(pg_err)?;
+    tx.execute("DELETE FROM active_branches", &[])
+        .await
+        .map_err(pg_err)?;
+    tx.execute("DELETE FROM active_worktrees", &[])
+        .await
+        .map_err(pg_err)?;
+    // Preserve ingestion and merge_queue GC roots; clear only run-owned refs.
+    tx.execute("DELETE FROM object_refs WHERE owner_kind = 'run'", &[])
+        .await
+        .map_err(pg_err)?;
+
+    let rows = tx
+        .query(
+            "SELECT run_id, seq, at_ms, actor_json::text, body_json::text
+             FROM events ORDER BY run_id ASC, seq ASC",
+            &[],
+        )
+        .await
+        .map_err(pg_err)?;
+    let mut states: BTreeMap<RunId, RunState> = BTreeMap::new();
+    for row in rows {
+        let run_s: String = row.get(0);
+        let seq_i: i64 = row.get(1);
+        let at_ms: i64 = row.get(2);
+        let actor_json: String = row.get(3);
+        let body_json: String = row.get(4);
+        let ev = Event {
+            run: RunId::parse(run_s)?,
+            seq: Seq::new(u64::try_from(seq_i).unwrap_or(1))?,
+            at: Timestamp::from_millis(at_ms),
+            actor: serde_json::from_str(&actor_json)?,
+            body: deserialize_event_body(&body_json)?,
+        };
+        let prev = states.remove(&ev.run).unwrap_or_default();
+        let next = fold(prev, &ev);
+        let digests = crate::sqlite::event_digests(&ev.body);
+        apply_event_projections_in_tx(&tx, &ev, &next, &digests).await?;
+        if let EventBody::RunCreated {
+            spend_project: None,
+            ..
+        } = &ev.body
+        {
+            if let Some(prior_proj) = prior_starter_projects.get(ev.run.as_str()) {
+                tx.execute(
+                    "UPDATE run_starters SET project_id = $2 WHERE run_id = $1",
+                    &[&ev.run.as_str(), prior_proj],
+                )
+                .await
+                .map_err(pg_err)?;
+            }
+        }
+        states.insert(ev.run, next);
+    }
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES ('projection_version', $1)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        &[&PROJECTION_VERSION.to_string()],
+    )
+    .await
+    .map_err(pg_err)?;
+    let counts = count_live_and_waiting_on_tx(&tx).await?;
+    tx.commit().await.map_err(pg_err)?;
+    Ok(counts)
 }
 
 async fn connect_and_migrate_pool(
@@ -1948,7 +1981,6 @@ async fn apply_event_projections_in_tx(
         EventBody::RunCreated {
             project,
             workflow,
-            workflow_digest,
             config,
             spend_project,
             ..
@@ -2003,7 +2035,6 @@ async fn apply_event_projections_in_tx(
             )
             .await
             .map_err(pg_err)?;
-            insert_run_object_ref_in_tx(tx, run_s, workflow_digest.as_str()).await?;
         }
         EventBody::DecisionOpened {
             decision,

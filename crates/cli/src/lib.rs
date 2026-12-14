@@ -296,7 +296,12 @@ impl HttpRpcTransport {
         };
         let res = client.call_raw(method.name(), params).await;
         if let Err(ref err) = res {
-            if err.code == ErrorCode::Unavailable && err.rule.as_deref() == Some("http") {
+            if err.code == ErrorCode::Unavailable
+                && matches!(
+                    err.rule.as_deref(),
+                    Some("server_unreachable" | "http_body" | "http_status" | "http")
+                )
+            {
                 *guard = None;
             }
         }

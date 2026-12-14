@@ -164,6 +164,15 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
+    /// Reads the live `(schema_version, projection_version)` metadata stored in SQLite.
+    pub fn schema_and_projection_versions(&self) -> Result<(u32, u32), StoreError> {
+        let conn = self.lock()?;
+        let schema_v = crate::migrations::read_schema_version(&conn)?
+            .max(crate::migrations::read_user_version(&conn)?);
+        let proj_v = crate::migrations::read_projection_version(&conn)?;
+        Ok((schema_v, proj_v))
+    }
+
     /// Opens or creates a SQLite store at `path` in WAL mode and runs forward migrations.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
@@ -2616,26 +2625,23 @@ impl EventStore for SqliteStore {
     fn rebuild_projections(&self) -> Result<(), StoreError> {
         let mut conn = self.lock()?;
         let counts = rebuild_projections_on_conn(&mut conn)?;
-        self.run_counts.store(counts.0, counts.1);
+        self.run_counts
+            .store(counts.running_runs, counts.waiting_runs);
         Ok(())
     }
 
     fn backup(&self, destination: &Path) -> Result<(), StoreError> {
         let conn = self.lock()?;
-        if destination.exists() {
-            std::fs::remove_file(destination)?;
-        }
-        conn.execute("VACUUM INTO ?1", [destination.to_string_lossy().as_ref()])?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                destination,
-                std::fs::Permissions::from_mode(crate::migrations::PRE_MIGRATE_BACKUP_MODE),
-            )?;
-        }
-        Ok(())
+        crate::migrations::write_private_vacuum_backup(&conn, destination)
     }
+}
+
+/// Summary counts returned by [`rebuild_projections_on_conn`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RebuildProjectionsCounts {
+    pub running_runs: usize,
+    pub waiting_runs: usize,
+    pub events_replayed: usize,
 }
 
 /// Rebuilds all run-derived SQLite tables (`runs`, `run_snapshots`, `decisions`,
@@ -2643,7 +2649,9 @@ impl EventStore for SqliteStore {
 /// `active_worktrees`, and `run`-owned `object_refs`) transactionally from `events`
 /// while preserving pre-attribution `run_starters.project_id` entries and stamping
 /// `meta.projection_version = PROJECTION_VERSION`.
-pub fn rebuild_projections_on_conn(conn: &mut Connection) -> Result<(usize, usize), StoreError> {
+pub fn rebuild_projections_on_conn(
+    conn: &mut Connection,
+) -> Result<RebuildProjectionsCounts, StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Preserve prior non-default `run_starters.project_id` entries for historical runs
     // whose `RunCreated` event did not record `spend_project`.
@@ -2731,9 +2739,14 @@ pub fn rebuild_projections_on_conn(conn: &mut Connection) -> Result<(usize, usiz
     }
 
     write_projection_version(&tx, PROJECTION_VERSION)?;
-    let counts = count_live_and_waiting_on_conn(&tx)?;
+    let (running_runs, waiting_runs) = count_live_and_waiting_on_conn(&tx)?;
+    let events_replayed = all_events.len();
     tx.commit()?;
-    Ok(counts)
+    Ok(RebuildProjectionsCounts {
+        running_runs,
+        waiting_runs,
+        events_replayed,
+    })
 }
 
 pub(crate) fn deserialize_event_body(json: &str) -> Result<EventBody, StoreError> {

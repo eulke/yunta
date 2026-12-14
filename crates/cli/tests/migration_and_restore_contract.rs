@@ -563,5 +563,30 @@ async fn http_rpc_transport_pools_client_across_sequential_rpcs_and_caches_role(
         "pooled HttpRpcTransport must initialize exactly once across sequential RPC calls"
     );
 
+    // Stopping the server and invoking an RPC must fail with Unavailable(server_unreachable)
+    // and evict the dead pooled HttpClient so a restarted server triggers a fresh `initialize`!
+    let bound_addr = remote.local_addr();
     remote.stop().await;
+    let err = CliTransport::invoke(&tx, Method::DaemonStatus, json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, yunta_protocol::error::ErrorCode::Unavailable);
+
+    let restarted = RemoteServer::bind(bound_addr, disp.clone()).await.unwrap();
+    let _s4 = CliTransport::invoke(&tx, Method::DaemonStatus, json!({}))
+        .await
+        .unwrap();
+    disp.audit().flush_async().await;
+    let audit_after = disp.audit().export(&AuditExportParams::default()).unwrap();
+    let init_count_after = audit_after
+        .records
+        .iter()
+        .filter(|r| r.method == "initialize")
+        .count();
+    assert_eq!(
+        init_count_after, 2,
+        "pooled HttpRpcTransport must evict dead HttpClient on disconnect and re-initialize on reconnect"
+    );
+
+    restarted.stop().await;
 }

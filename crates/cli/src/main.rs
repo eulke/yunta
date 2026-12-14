@@ -1039,7 +1039,7 @@ async fn run_migrate_cmd(
                         .filter(|s| !s.trim().is_empty())
                 })
                 .unwrap_or_else(|| "public".to_string());
-            return run_migrate_postgres(flags, stream, check, apply, dsn, schema).await;
+            return run_migrate_postgres(flags, stream, check, apply, ids, dsn, schema).await;
         }
         #[cfg(not(unix))]
         {
@@ -1201,6 +1201,7 @@ async fn run_migrate_postgres(
     stream: StreamContext,
     check: bool,
     apply: bool,
+    ids: Vec<String>,
     dsn: String,
     schema: String,
 ) -> ExitCode {
@@ -1297,18 +1298,41 @@ async fn run_migrate_postgres(
         return emit_cli_output(&out);
     }
 
+    for req_id in &ids {
+        if !matches!(
+            req_id.as_str(),
+            "store.postgres.schema" | "store.postgres.projections"
+        ) {
+            let pe = ProtocolError::invalid(
+                "unknown_migration_id",
+                format!("unknown PostgreSQL migration id `{req_id}`"),
+            );
+            return emit_cli_output(&render_error_output(&pe, flags, stream));
+        }
+    }
+
+    let select_schema = ids.is_empty() || ids.iter().any(|id| id == "store.postgres.schema");
+    let select_projections =
+        ids.is_empty() || ids.iter().any(|id| id == "store.postgres.projections");
+
     let res = tokio::task::spawn_blocking(move || {
         let before =
             PostgresStore::inspect_migrations(pg_cfg.clone()).map_err(store_error_to_protocol)?;
-        let need_rebuild = before.pending_projection_rebuild;
-        let after = PostgresStore::apply_admin_migrations(pg_cfg, need_rebuild)
-            .map_err(store_error_to_protocol)?;
-        Ok::<_, ProtocolError>((before, after, need_rebuild))
+        let upgraded_schema = select_schema && before.pending_schema_upgrade;
+        let need_rebuild = select_projections && before.pending_projection_rebuild;
+        let run_schema_or_rebuild = upgraded_schema || need_rebuild;
+        let after = if run_schema_or_rebuild {
+            PostgresStore::apply_admin_migrations(pg_cfg, need_rebuild)
+                .map_err(store_error_to_protocol)?
+        } else {
+            before.clone()
+        };
+        Ok::<_, ProtocolError>((before, after, upgraded_schema, need_rebuild))
     })
     .await;
 
-    let (before, after, rebuilt) = match res {
-        Ok(Ok(pair)) => pair,
+    let (before, after, upgraded_schema, rebuilt) = match res {
+        Ok(Ok(tuple)) => tuple,
         Ok(Err(err)) => return emit_cli_output(&render_error_output(&err, flags, stream)),
         Err(err) => {
             let pe = ProtocolError::new(
@@ -1321,14 +1345,14 @@ async fn run_migrate_postgres(
     };
 
     let mut applied = Vec::new();
-    if before.pending_schema_upgrade {
+    if upgraded_schema {
         applied.push(AppliedMigrationView {
             id: "store.postgres.schema".to_string(),
             domain: MigrationDomain::StoreSchema,
             backup_path: None,
             detail: format!(
-                "Upgraded PostgreSQL schema `{schema}` to version {}",
-                after.schema_version
+                "Upgraded PostgreSQL schema `{schema}` from version {} to {}",
+                before.schema_version, after.schema_version
             ),
         });
     }
@@ -1343,10 +1367,50 @@ async fn run_migrate_postgres(
             ),
         });
     }
+    let mut remaining = Vec::new();
+    if after.pending_schema_upgrade {
+        remaining.push(PendingMigrationView {
+            id: "store.postgres.schema".to_string(),
+            domain: MigrationDomain::StoreSchema,
+            severity: MigrationSeverity::Blocking,
+            risk: MigrationRisk::SchemaRepair,
+            target: format!("postgres:{schema}"),
+            summary: format!(
+                "Upgrade PostgreSQL schema from version {} to {POSTGRES_SCHEMA_VERSION}",
+                after.schema_version
+            ),
+            preview: format!(
+                "Apply forward PostgreSQL migrations in schema `{schema}` under pg_advisory_lock."
+            ),
+            backup_path: None,
+            reversible: false,
+            expected_revision: None,
+        });
+    }
+    if after.pending_projection_rebuild {
+        remaining.push(PendingMigrationView {
+            id: "store.postgres.projections".to_string(),
+            domain: MigrationDomain::StoreProjections,
+            severity: MigrationSeverity::Blocking,
+            risk: MigrationRisk::DerivedRebuild,
+            target: format!("postgres:{schema}"),
+            summary: format!(
+                "Rebuild PostgreSQL derived projections from version {} to {PROJECTION_VERSION} ({} events)",
+                after.projection_version, after.event_count
+            ),
+            preview: format!(
+                "Replay {} events in schema `{schema}` and stamp projection_version = {PROJECTION_VERSION}.",
+                after.event_count
+            ),
+            backup_path: None,
+            reversible: true,
+            expected_revision: None,
+        });
+    }
     let result = MigrationApplyResult {
         ok: true,
         applied,
-        remaining: Vec::new(),
+        remaining,
         maintenance_cleared: false,
     };
     let val = serde_json::to_value(&result).unwrap_or(serde_json::Value::Null);
@@ -2523,9 +2587,9 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     let remote = if let Some(addr) = listen_addr {
         let bind_res = match (opts.tls_cert, opts.tls_key) {
             (Some(cert_pem_path), Some(key_pem_path)) => {
-                RemoteServer::bind_tls(
+                RemoteServer::bind_tls_service(
                     addr,
-                    dispatcher.clone(),
+                    Arc::clone(&service),
                     TlsServerConfig {
                         cert_pem_path,
                         key_pem_path,
@@ -2534,7 +2598,7 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
                 )
                 .await
             }
-            _ => RemoteServer::bind(addr, dispatcher.clone()).await,
+            _ => RemoteServer::bind_service(addr, Arc::clone(&service)).await,
         };
         match bind_res {
             Ok(srv) => Some(srv),

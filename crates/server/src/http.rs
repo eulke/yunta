@@ -279,6 +279,29 @@ impl RemoteServer {
         Self::bind_internal(bind_addr, service, ServerMode::Remote, None, None).await
     }
 
+    /// Binds a remote TLS 1.3 HTTPS/WSS server around an outer [`DaemonService`].
+    pub async fn bind_tls_service(
+        bind_addr: SocketAddr,
+        service: Arc<DaemonService>,
+        tls_config: TlsServerConfig,
+    ) -> Result<Self, std::io::Error> {
+        let cert_pem = tokio::fs::read(&tls_config.cert_pem_path).await?;
+        let key_pem = tokio::fs::read(&tls_config.key_pem_path).await?;
+        let client_ca_pem = match tls_config.client_ca_pem_path {
+            Some(ref path) => Some(tokio::fs::read(path).await?),
+            None => None,
+        };
+        let rustls_cfg = build_rustls_server_config(&cert_pem, &key_pem, client_ca_pem.as_deref())?;
+        Self::bind_internal(
+            bind_addr,
+            service,
+            ServerMode::Remote,
+            Some(rustls_cfg),
+            None,
+        )
+        .await
+    }
+
     /// Binds an on-demand local loopback web server strictly enforcing exact-port loopback
     /// `Host`/`Origin` headers and `HttpOnly; SameSite=Strict` session cookies.
     ///

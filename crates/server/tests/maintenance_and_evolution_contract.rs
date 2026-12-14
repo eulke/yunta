@@ -303,6 +303,46 @@ async fn maintenance_mode_preserves_live_unix_and_ws_pushes_cookies_local_web_bu
     assert_eq!(svc_tok_err.code, ErrorCode::Unavailable);
     assert_eq!(svc_tok_err.rule.as_deref(), Some("migration_required"));
 
+    let gate_tok_err = unix_client
+        .call::<_, TokenCreatedView>(
+            "token.create",
+            &TokenCreateParams {
+                name: "gate".into(),
+                role: Role::Admin,
+                project: None,
+                purpose: TokenPurpose::GateLink,
+                expires_at_ms: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(gate_tok_err.code, ErrorCode::Unavailable);
+    assert_eq!(gate_tok_err.rule.as_deref(), Some("migration_required"));
+
+    let remote_admin = AuthContext::remote_principal("remote-admin".into(), Role::Admin, None);
+    let remote_web_resp = service
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(98),
+                "token.create",
+                serde_json::to_value(TokenCreateParams {
+                    name: "remote-web".into(),
+                    role: Role::Admin,
+                    project: None,
+                    purpose: TokenPurpose::Web,
+                    expires_at_ms: None,
+                })
+                .unwrap(),
+            ),
+            Surface::Cli,
+            &remote_admin,
+        )
+        .await;
+    assert_eq!(
+        remote_web_resp.error.as_ref().map(|e| e.code),
+        Some(ErrorCode::Unavailable.json_rpc_code())
+    );
+
     let web_tok: TokenCreatedView = unix_client
         .call(
             "token.create",
@@ -935,4 +975,79 @@ async fn remote_http_maintenance_endpoints_role_negotiation_and_person_migration
     }
 
     remote.stop().await;
+}
+
+#[tokio::test]
+async fn engine_fold_run_state_recovers_from_stale_and_corrupt_run_snapshots() {
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    setup_git_project_with_workflow(&project);
+    std::fs::create_dir_all(&person).unwrap();
+
+    let engine = Engine::open(
+        project,
+        person,
+        data.clone(),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+    )
+    .unwrap();
+    let run = engine
+        .start_run(
+            &RunRequest {
+                workflow: "gateflow".into(),
+                request: None,
+                inputs: BTreeMap::new(),
+                gates: BTreeMap::new(),
+                ask_always: false,
+                base: None,
+                with_changes: false,
+                runners: BTreeMap::new(),
+                idempotency_key: None,
+            },
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    let expected_seq = engine.fold_run_state(&run.id).unwrap().last_seq;
+    assert!(expected_seq >= 1);
+
+    let db_path = data.join("yunta.db");
+    // 1. Stale `snapshot_version = 0` -> Engine::fold_run_state replays from seq 0 cleanly.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE run_snapshots SET snapshot_version = 0 WHERE run_id = ?1",
+            [run.id.as_str()],
+        )
+        .unwrap();
+    }
+    let replayed_stale = engine.fold_run_state(&run.id).unwrap();
+    assert_eq!(
+        replayed_stale.workflow.as_ref().map(|w| w.as_str()),
+        Some("gateflow")
+    );
+    assert_eq!(replayed_stale.last_seq, expected_seq);
+
+    // 2. Corrupt `state_json` at current snapshot_version -> Engine::fold_run_state replays cleanly.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE run_snapshots SET snapshot_version = ?2, state_json = '{corrupt' WHERE run_id = ?1",
+            rusqlite::params![
+                run.id.as_str(),
+                i64::from(yunta_store::migrations::PROJECTION_VERSION),
+            ],
+        )
+        .unwrap();
+    }
+    let replayed_corrupt = engine.fold_run_state(&run.id).unwrap();
+    assert_eq!(
+        replayed_corrupt.workflow.as_ref().map(|w| w.as_str()),
+        Some("gateflow")
+    );
+    assert_eq!(replayed_corrupt.last_seq, expected_seq);
 }

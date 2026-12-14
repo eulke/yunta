@@ -410,6 +410,12 @@ pub(crate) fn build_http_client(
                 format!("invalid root CA PEM bundle: {err}"),
             )
         })?;
+        if certs.is_empty() {
+            return Err(ProtocolError::invalid(
+                "invalid_ca_cert",
+                "root CA PEM bundle contains no valid certificates",
+            ));
+        }
         for cert in certs {
             builder = builder.add_root_certificate(cert);
         }
@@ -518,5 +524,12 @@ mod tests {
         );
         assert!(normalize_base_url("ftp://yunta.internal:21").is_err());
         assert!(normalize_base_url("   ").is_err());
+    }
+
+    #[test]
+    fn build_http_client_rejects_empty_or_comment_only_ca_pem_bundle() {
+        let err = build_http_client(Some(b"# comment only, no PEM blocks\n"), None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Invalid);
+        assert_eq!(err.rule.as_deref(), Some("invalid_ca_cert"));
     }
 }

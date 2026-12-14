@@ -698,8 +698,99 @@ fn postgres_projection_version_and_snapshot_fallback_contract() {
     );
     assert!(!report.pending_projection_rebuild);
 
-    // Admin apply path runs idempotently.
+    // Stale (`snapshot_version = 0`) and corrupt (`state_json = '{bad'`) run_snapshots rows MUST
+    // fall back cleanly to full event replay across `run_snapshot`, `append`, and `append_next_batch`
+    // (`load_snapshot_in_tx`), NEVER failing or folding onto a blank `RunState::default()`.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (client, conn) = tokio_postgres::connect(&cfg.dsn, tokio_postgres::NoTls)
+            .await
+            .expect("raw pg connect");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        client
+            .batch_execute(&format!("SET search_path TO {};", cfg.schema))
+            .await
+            .unwrap();
+
+        // 1. Stale `snapshot_version = 0` on run_a: `run_snapshot` returns None, and `append`
+        //    replays from seq 0 rather than folding onto blank default!
+        client
+            .execute(
+                "UPDATE run_snapshots SET snapshot_version = 0 WHERE run_id = $1",
+                &[&run_a.as_str()],
+            )
+            .await
+            .unwrap();
+        assert!(
+            pg.run_snapshot(&run_a).unwrap().is_none(),
+            "stale snapshot_version must return None so callers replay"
+        );
+        let note_ev = Event {
+            run: run_a.clone(),
+            seq: Seq::new(2).unwrap(),
+            at: Timestamp::from_millis(1_700_000_000_105),
+            actor: Actor::engine(),
+            body: EventBody::RunFinished {
+                outcome: yunta_domain::event::RunOutcome::Delivered,
+                receipt: Digest::of_bytes(b"rcpt-a"),
+            },
+        };
+        pg.append(&note_ev).unwrap();
+        let (_, restored_a) = pg
+            .run_snapshot(&run_a)
+            .unwrap()
+            .expect("append must re-stamp snapshot at PROJECTION_VERSION");
+        assert_eq!(
+            restored_a.workflow.as_ref().map(|w| w.as_str()),
+            Some("build")
+        );
+        assert_eq!(restored_a.last_seq, 2);
+
+        // 2. Corrupt `state_json` on run_b: `run_snapshot` returns None, and `append_next_batch`
+        //    (`load_snapshot_in_tx`) falls back to full replay without failing or losing workflow!
+        client
+            .execute(
+                "UPDATE run_snapshots SET state_json = '{corrupt' WHERE run_id = $1",
+                &[&run_b.as_str()],
+            )
+            .await
+            .unwrap();
+        assert!(
+            pg.run_snapshot(&run_b).unwrap().is_none(),
+            "corrupt snapshot JSON must return None so callers replay"
+        );
+        let appended = pg
+            .append_next_batch(
+                &run_b,
+                Timestamp::from_millis(1_700_000_000_106),
+                vec![(
+                    Actor::engine(),
+                    EventBody::RunFinished {
+                        outcome: yunta_domain::event::RunOutcome::Delivered,
+                        receipt: Digest::of_bytes(b"rcpt-b"),
+                    },
+                )],
+            )
+            .unwrap();
+        assert_eq!(appended.expect("appended batch").len(), 1);
+        let (_, restored_b) = pg
+            .run_snapshot(&run_b)
+            .unwrap()
+            .expect("append_next_batch must re-stamp snapshot after corrupt fallback");
+        assert_eq!(
+            restored_b.workflow.as_ref().map(|w| w.as_str()),
+            Some("build")
+        );
+        assert_eq!(restored_b.last_seq, 2);
+    });
+
+    // Admin apply path runs under pg_advisory_lock and recovers projections cleanly.
     let post = PostgresStore::apply_admin_migrations(cfg, true).unwrap();
-    assert!(post.event_count >= 2);
+    assert!(post.event_count >= 4);
     assert!(!post.pending_projection_rebuild);
 }

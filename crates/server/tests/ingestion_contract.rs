@@ -615,4 +615,67 @@ async fn packs_require_signature_and_adoption_levels_0_to_1_enforce_policy_ceili
             .as_deref(),
         Some("default")
     );
+
+    // Non-default `project_id` flows through `PreparedIngestItem` into BOTH `RunCreated.spend_project`
+    // AND `run_starters.project_id`, surviving a full `rebuild_projections()`!
+    let payments_env = WorkItemEnvelope {
+        source: WorkItemSource::Github,
+        external_id: "acme/app#1000".into(),
+        fingerprint: WorkItemEnvelope::github_fingerprint("acme", "app", 1000),
+        idempotency_key: "gh-1000".into(),
+        target: WorkItemTarget {
+            project_id: "payments".into(),
+            workflow: "fast".into(),
+            priority: WorkItemPriority::Normal,
+        },
+        trigger_actor: WorkItemTriggerActor {
+            external_account_id: "alice".into(),
+        },
+        content_trust: ContentTrust::Internal,
+        payload: WorkItemPayload {
+            title: "Non-default project spend attribution".into(),
+            body_markdown: "Verify non-default spend_project in PreparedIngestItem".into(),
+            issue_type: Some("Bug".into()),
+            labels: vec!["ai-ready".into()],
+            acceptance_criteria: Vec::new(),
+            artifacts: Vec::new(),
+        },
+        callback: None,
+    };
+    let ing_pay: IngestionSubmitResult = client
+        .call(
+            "ingestion.submit",
+            &IngestionSubmitParams {
+                envelope: payments_env,
+                cooldown_ms: None,
+            },
+        )
+        .await
+        .unwrap();
+    let pay_rid = ing_pay.run_id.expect("payments run id");
+    let pay_events = dispatcher.engine().events_for_run(&pay_rid).unwrap();
+    let pay_spend = pay_events.iter().find_map(|e| match &e.body {
+        EventBody::RunCreated { spend_project, .. } => spend_project.clone(),
+        _ => None,
+    });
+    assert_eq!(pay_spend.as_deref(), Some("payments"));
+    assert_eq!(
+        dispatcher
+            .engine()
+            .store_arc()
+            .get_run_project(pay_rid.as_str())
+            .unwrap()
+            .as_deref(),
+        Some("payments")
+    );
+    dispatcher.engine().rebuild_projections().unwrap();
+    assert_eq!(
+        dispatcher
+            .engine()
+            .store_arc()
+            .get_run_project(pay_rid.as_str())
+            .unwrap()
+            .as_deref(),
+        Some("payments")
+    );
 }

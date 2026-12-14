@@ -21,6 +21,11 @@ use crate::traits::StoreError;
 #[cfg(unix)]
 pub(crate) const PRE_MIGRATE_BACKUP_MODE: u32 = 0o600;
 
+/// Owner-only Unix permission mode (`0700`) for private staging directories used while
+/// running `VACUUM INTO` so backups are never briefly exposed under process umask.
+#[cfg(unix)]
+const PRIVATE_BACKUP_DIR_MODE: u32 = 0o700;
+
 /// Current SQLite schema version supported by this build (eight numbered forward migrations).
 pub const SCHEMA_VERSION: u32 = 8;
 
@@ -625,7 +630,13 @@ fn backfill_pre_schema_6_run_metrics(
         let mut stmt = tx.prepare(
             "SELECT DISTINCT r.run_id
              FROM runs r
-             INNER JOIN events e ON e.run_id = r.run_id",
+             INNER JOIN events e ON e.run_id = r.run_id
+             WHERE r.reroutes = 0
+               AND r.open_findings = 0
+               AND r.untrusted_gated = 0
+               AND r.engine_faults = 0
+               AND r.weighted_tokens = 0
+               AND r.cache_read_tokens = 0",
         )?;
         let iter = stmt.query_map([], |r| r.get(0))?;
         iter.collect::<Result<Vec<_>, _>>()?
@@ -892,20 +903,42 @@ pub fn verify_sqlite_schema_contract(conn: &Connection) -> Result<(), StoreError
     verify_sqlite_schema_contract_for_version(conn, SCHEMA_VERSION)
 }
 
-fn write_pre_migrate_backup(conn: &Connection, backup_path: &Path) -> Result<(), StoreError> {
-    if backup_path.exists() {
-        std::fs::remove_file(backup_path)?;
-    }
-    conn.execute("VACUUM INTO ?1", [backup_path.to_string_lossy().as_ref()])?;
+/// Writes a `VACUUM INTO` SQLite backup inside a private `0700` staging directory,
+/// restricts the file mode to `0600`, and atomically renames it to `backup_path`
+/// so secrets are never briefly readable under the process umask.
+pub(crate) fn write_private_vacuum_backup(
+    conn: &Connection,
+    backup_path: &Path,
+) -> Result<(), StoreError> {
+    let parent = backup_path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let stage_dir = tempfile::Builder::new()
+        .prefix(".yunta-vacuum-")
+        .tempdir_in(parent)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(
-            backup_path,
+            stage_dir.path(),
+            std::fs::Permissions::from_mode(PRIVATE_BACKUP_DIR_MODE),
+        )?;
+    }
+    let staged_file = stage_dir.path().join("backup.db");
+    conn.execute("VACUUM INTO ?1", [staged_file.to_string_lossy().as_ref()])?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            &staged_file,
             std::fs::Permissions::from_mode(PRE_MIGRATE_BACKUP_MODE),
         )?;
     }
+    std::fs::rename(&staged_file, backup_path)?;
     Ok(())
+}
+
+fn write_pre_migrate_backup(conn: &Connection, backup_path: &Path) -> Result<(), StoreError> {
+    write_private_vacuum_backup(conn, backup_path)
 }
 
 /// Applies pending forward migrations via `rusqlite_migration`, verifying
@@ -1077,15 +1110,6 @@ pub fn rollback_sqlite_from_backup(db_path: &Path, backup_path: &Path) -> Result
     let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
 
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut os = db_path.as_os_str().to_os_string();
-        os.push(suffix);
-        let sidecar = PathBuf::from(os);
-        if std::fs::symlink_metadata(&sidecar).is_ok() {
-            std::fs::remove_file(&sidecar)?;
-        }
-    }
-
     let tmp = tempfile::Builder::new()
         .prefix(".yunta.db.rollback.")
         .tempfile_in(parent)?;
@@ -1099,6 +1123,17 @@ pub fn rollback_sqlite_from_backup(db_path: &Path, backup_path: &Path) -> Result
         )?;
     }
     tmp.as_file().sync_all()?;
+
+    // Remove WAL/SHM/journal sidecars strictly AFTER the replacement copy is staged and synced.
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut os = db_path.as_os_str().to_os_string();
+        os.push(suffix);
+        let sidecar = PathBuf::from(os);
+        if std::fs::symlink_metadata(&sidecar).is_ok() {
+            std::fs::remove_file(&sidecar)?;
+        }
+    }
+
     tmp.persist(db_path)
         .map_err(|err| StoreError::Io(err.error))?;
     Ok(())
@@ -1193,7 +1228,7 @@ pub(crate) fn check_and_advance_sqlite_projection_version_for(
     target_version: u32,
     threshold: u64,
 ) -> Result<bool, StoreError> {
-    let stored = read_projection_version(conn)?;
+    let mut stored = read_projection_version(conn)?;
     if stored > target_version {
         return Err(StoreError::NewerDatabase {
             found: stored,
@@ -1206,9 +1241,12 @@ pub(crate) fn check_and_advance_sqlite_projection_version_for(
     if stored == 0 {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         backfill_sqlite_run_starters_additive(&tx)?;
-        write_projection_version(&tx, target_version)?;
+        write_projection_version(&tx, 1)?;
         tx.commit()?;
-        return Ok(false);
+        stored = 1;
+        if stored >= target_version {
+            return Ok(false);
+        }
     }
     let event_count: u64 = {
         let raw: i64 = conn
@@ -1257,10 +1295,30 @@ pub fn inspect_sqlite_readonly(db_path: &Path) -> Result<SqliteInspectionReport,
             policy_bundle_json: None,
         });
     }
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let has_wal = PathBuf::from(wal_os).exists();
+    let conn = if !has_wal {
+        // When no live `-wal` file exists, open with `immutable=1` so SQLite does not
+        // create empty `-shm`/`-wal` sidecar files on cleanly closed WAL-mode databases.
+        let encoded = db_path
+            .to_string_lossy()
+            .replace('%', "%25")
+            .replace('?', "%3F")
+            .replace('#', "%23");
+        let uri = format!("file:{encoded}?immutable=1");
+        Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        )?
+    } else {
+        Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?
+    };
     let meta_version = read_schema_version(&conn)?;
     let user_version = read_user_version(&conn)?;
     let current = meta_version.max(user_version);
@@ -1412,8 +1470,8 @@ pub fn apply_sqlite_maintenance_steps(
         }
 
         let rebuilt_events = if req.rebuild_projections {
-            let (_runs, events) = crate::sqlite::rebuild_projections_on_conn(&mut conn)?;
-            Some(events)
+            let counts = crate::sqlite::rebuild_projections_on_conn(&mut conn)?;
+            Some(counts.events_replayed)
         } else {
             None
         };
@@ -1426,7 +1484,7 @@ pub fn apply_sqlite_maintenance_steps(
         };
 
         let post_version = read_schema_version(&conn)?.max(read_user_version(&conn)?);
-        if post_version > 0 {
+        if post_version > 0 && (req.repair_or_upgrade_schema || req.rebuild_projections) {
             verify_sqlite_schema_contract_for_version(&conn, post_version)?;
         }
         verify_integrity_on_conn(&conn)?;
@@ -2174,10 +2232,32 @@ mod tests {
             err,
             StoreError::ChecksumMismatch { migration: 1, .. }
         ));
+
+        // Newer `PRAGMA user_version` even with stale `meta.schema_version` must fail closed.
+        let newer_uv = dir.path().join("newer_uv.db");
+        std::fs::copy(&healthy6, &newer_uv).unwrap();
+        {
+            let conn = Connection::open(&newer_uv).unwrap();
+            conn.pragma_update(None, "user_version", i64::from(SCHEMA_VERSION + 2))
+                .unwrap();
+        }
+        let err = crate::server_state::verify_sqlite_database_file(&newer_uv).unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::NewerDatabase {
+                found,
+                supported: SCHEMA_VERSION,
+            } if found == SCHEMA_VERSION + 2
+        ));
     }
 
     #[test]
     fn apply_sqlite_maintenance_steps_repairs_clears_policy_and_rolls_back_on_error() {
+        use crate::traits::EventStore;
+        use yunta_domain::config::Config;
+        use yunta_domain::event::{Actor, Event, EventBody, Surface};
+        use yunta_domain::id::{Digest, ProjectId, RunId, Seq, Timestamp, WorkflowName};
+
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("maint.db");
         {
@@ -2185,7 +2265,52 @@ mod tests {
             store
                 .save_policy_bundle_json(r#"{"version":1}"#, 1000)
                 .unwrap();
+            let run = RunId::from_parts(1_760_000_000_000, 1);
+            store
+                .append(&Event {
+                    run: run.clone(),
+                    seq: Seq::FIRST,
+                    at: Timestamp::from_millis(1_760_000_000_000),
+                    actor: Actor::person("alice", Surface::Cli),
+                    body: EventBody::RunCreated {
+                        project: ProjectId::example(),
+                        workflow: WorkflowName::parse("smoke").unwrap(),
+                        workflow_digest: Digest::of_bytes(b"wf"),
+                        config: Box::new(Config::default()),
+                        base_sha: "abc".into(),
+                        inputs: std::collections::BTreeMap::new(),
+                        given_gates: std::collections::BTreeMap::new(),
+                        work_item_fingerprint: None,
+                        effective_level: None,
+                        spend_project: Some("payments".into()),
+                    },
+                })
+                .unwrap();
+            store
+                .append(&Event {
+                    run,
+                    seq: Seq::new(2).unwrap(),
+                    at: Timestamp::from_millis(1_760_000_000_001),
+                    actor: Actor::engine(),
+                    body: EventBody::RunFinished {
+                        outcome: yunta_domain::event::RunOutcome::Delivered,
+                        receipt: Digest::of_bytes(b"rcpt"),
+                    },
+                })
+                .unwrap();
         }
+        // Cleanly closed WAL DB inspected read-only must not create `-shm` or `-wal` sidecars.
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let mut shm_os = db_path.as_os_str().to_os_string();
+        shm_os.push("-shm");
+        let _ = std::fs::remove_file(PathBuf::from(&wal_os));
+        let _ = std::fs::remove_file(PathBuf::from(&shm_os));
+        let clean_report = inspect_sqlite_readonly(&db_path).unwrap();
+        assert_eq!(clean_report.event_count, 2);
+        assert!(!PathBuf::from(&wal_os).exists());
+        assert!(!PathBuf::from(&shm_os).exists());
+
         // Introduce additive drift on tokens.local_person.
         {
             let conn = Connection::open(&db_path).unwrap();
@@ -2193,18 +2318,31 @@ mod tests {
                 .unwrap();
         }
 
+        // Partial policy-only recovery succeeds even while schema drift still exists!
+        let partial = apply_sqlite_maintenance_steps(
+            &db_path,
+            SqliteMaintenanceRequest {
+                repair_or_upgrade_schema: false,
+                rebuild_projections: false,
+                clear_policy_state: true,
+            },
+        )
+        .expect("partial policy recovery succeeds despite separate schema drift");
+        assert!(partial.cleared_policy_state);
+
+        // Full schema repair + projection rebuild reports the actual replayed event count (2),
+        // not waiting_runs (0).
         let outcome = apply_sqlite_maintenance_steps(
             &db_path,
             SqliteMaintenanceRequest {
                 repair_or_upgrade_schema: true,
                 rebuild_projections: true,
-                clear_policy_state: true,
+                clear_policy_state: false,
             },
         )
         .expect("maintenance steps succeed");
         assert!(outcome.backup_path.is_some());
-        assert!(outcome.cleared_policy_state);
-        assert_eq!(outcome.rebuilt_events, Some(0));
+        assert_eq!(outcome.rebuilt_events, Some(2));
 
         let report = inspect_sqlite_readonly(&db_path).unwrap();
         assert!(report.schema_drift.is_none());

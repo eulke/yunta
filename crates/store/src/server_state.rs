@@ -118,7 +118,7 @@ pub fn verify_sqlite_database_file(path: &Path) -> Result<(), StoreError> {
         .prepare_cached("SELECT value FROM meta WHERE key = 'schema_version'")?
         .query_row([], |r| r.get(0))
         .optional()?;
-    let version: u32 = version_raw
+    let meta_version: u32 = version_raw
         .as_deref()
         .and_then(|s| s.parse::<u32>().ok())
         .ok_or_else(|| {
@@ -127,10 +127,12 @@ pub fn verify_sqlite_database_file(path: &Path) -> Result<(), StoreError> {
                 "database is missing a valid `meta.schema_version` entry",
             ))
         })?;
+    let user_version = crate::migrations::read_user_version(&conn)?;
+    let version = meta_version.max(user_version);
     if version == 0 {
         return Err(StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "database has invalid `meta.schema_version` 0",
+            "database has invalid schema version 0",
         )));
     }
     if version > SCHEMA_VERSION {

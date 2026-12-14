@@ -2309,18 +2309,21 @@ impl Dispatcher {
             }
             "migration.plan" => {
                 let p: MigrationPlanParams = parse_params(params)?;
-                let is_pg = self.engine.store_arc().is_postgres();
+                let store = self.engine.store_arc();
+                let is_pg = store.is_postgres();
                 let supported_schema = if is_pg {
                     yunta_store::postgres::migrations::POSTGRES_SCHEMA_VERSION
                 } else {
                     yunta_store::migrations::SCHEMA_VERSION
                 };
+                let (schema_version, projection_version) =
+                    store.schema_and_projection_versions().map_err(store_err)?;
                 let mut plan = MigrationPlanView {
                     ready: true,
                     maintenance_mode: false,
-                    schema_version: supported_schema,
+                    schema_version,
                     supported_schema_version: supported_schema,
-                    projection_version: yunta_store::migrations::PROJECTION_VERSION,
+                    projection_version,
                     supported_projection_version: yunta_store::migrations::PROJECTION_VERSION,
                     items: Vec::new(),
                 };

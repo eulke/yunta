@@ -81,6 +81,14 @@ impl ControlStore {
         matches!(self, Self::Postgres(_))
     }
 
+    /// Reads the live `(schema_version, projection_version)` metadata stored in the control store.
+    pub fn schema_and_projection_versions(&self) -> Result<(u32, u32), StoreError> {
+        match self {
+            Self::Sqlite(s) => s.schema_and_projection_versions(),
+            Self::Postgres(p) => p.schema_and_projection_versions(),
+        }
+    }
+
     /// Returns a reference to the underlying [`PostgresStore`] when active.
     #[must_use]
     pub fn as_postgres(&self) -> Option<&PostgresStore> {

@@ -1117,7 +1117,8 @@ impl DaemonService {
                 .items
                 .iter()
                 .filter(|item| {
-                    item.severity == MigrationSeverity::Blocking || params.include_advisory
+                    (item.severity == MigrationSeverity::Blocking || params.include_advisory)
+                        && !(auth.remote && item.id.starts_with("config.person."))
                 })
                 .cloned()
                 .collect()
@@ -1162,8 +1163,29 @@ impl DaemonService {
             match outcome {
                 Ok(out) => {
                     if maint_req.clear_policy_state {
-                        let _pm =
-                            PolicyManager::load_or_create(&data_dir).map_err(|e| (e, None))?;
+                        if let Err(err) = PolicyManager::load_or_create(&data_dir) {
+                            if let Some(ref backup) = out.backup_path {
+                                // best-effort: roll back policy_state deletion if fresh key creation fails.
+                                let _ = yunta_store::migrations::rollback_sqlite_from_backup(
+                                    &db_path, backup,
+                                );
+                            }
+                            let refreshed =
+                                inspect_sqlite_readonly(&db_path).ok().and_then(|insp| {
+                                    let kp = PolicyManager::load_existing_keypair(&data_dir)
+                                        .ok()
+                                        .flatten();
+                                    build_sqlite_migration_plan(
+                                        &db_path,
+                                        &data_dir,
+                                        true,
+                                        &insp,
+                                        kp.as_ref(),
+                                    )
+                                    .ok()
+                                });
+                            return Err((err, refreshed));
+                        }
                     }
                     Ok(out)
                 }
@@ -1274,6 +1296,8 @@ impl DaemonService {
                 maintenance_cleared: false,
             });
         }
+        // Keep `cached_plan` up to date in case Ready construction or worker spawn fails below.
+        maint.set_plan(post_plan.clone());
 
         // All blocking storage items are clear: construct Ready Engine + Dispatcher sharing
         // `self.shared`, run `configure_dispatcher`, and spawn background workers BEFORE swapping!
