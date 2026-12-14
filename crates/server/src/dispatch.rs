@@ -4127,7 +4127,6 @@ impl Dispatcher {
             let resolved_route = yunta_engine::engine::ResolvedIngestionRoute {
                 project_id: resolved_project,
                 workflow: resolved_wf,
-                priority: resolved_prio,
                 input_map: resolved_input_map,
             };
             target_engine

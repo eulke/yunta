@@ -465,8 +465,6 @@ pub struct ResolvedIngestionRoute {
     pub project_id: String,
     /// Resolved workflow name to validate and execute.
     pub workflow: String,
-    /// Resolved queue priority.
-    pub priority: yunta_domain::ingestion::WorkItemPriority,
     /// Resolved rule `input_map` applied to workflow inputs.
     pub input_map: BTreeMap<String, String>,
 }
@@ -2473,14 +2471,14 @@ impl Engine {
             yunta_domain::ingestion::resolve_ingestion_route(&cfg.ingestion_routes, env)
         {
             let project_id = if !rule.project_id.trim().is_empty() {
-                rule.project_id.clone()
+                rule.project_id.trim().to_string()
             } else if !env.target.project_id.trim().is_empty() {
-                env.target.project_id.clone()
+                env.target.project_id.trim().to_string()
             } else {
                 "default".to_string()
             };
             let workflow = if !rule.workflow.trim().is_empty() {
-                rule.workflow.clone()
+                rule.workflow.trim().to_string()
             } else {
                 env.target.workflow.trim().to_string()
             };
@@ -2489,7 +2487,7 @@ impl Engine {
         let project_id = if env.target.project_id.trim().is_empty() {
             "default".to_string()
         } else {
-            env.target.project_id.clone()
+            env.target.project_id.trim().to_string()
         };
         (
             project_id,
@@ -2538,9 +2536,19 @@ impl Engine {
                 (report.effective, report.revision)
             }
         };
-        let (project_id, wf_name_resolved, _priority, input_map) = match resolved_route {
-            Some(r) => (r.project_id, r.workflow, r.priority, r.input_map),
-            None => Self::resolve_envelope_with_config(&raw_cfg_arc, env),
+        let (project_id, wf_name_resolved, input_map) = match resolved_route {
+            Some(r) => (r.project_id, r.workflow, r.input_map),
+            None => {
+                let (pid, wf, _prio, imap) = Self::resolve_envelope_with_config(&raw_cfg_arc, env);
+                let norm = pid.trim();
+                if !norm.is_empty()
+                    && norm != "default"
+                    && self.store.get_project(norm).map_err(store_err)?.is_none()
+                {
+                    return Err(ProtocolError::not_found("project", norm));
+                }
+                (pid, wf, imap)
+            }
         };
         let wf_name_raw = wf_name_resolved.trim();
         if wf_name_raw.is_empty() {

@@ -3031,7 +3031,7 @@ server:
             RpcRequest::new(
                 RpcId::Number(65),
                 "adoption.status",
-                json!({ "pack": "project/wf-a" }),
+                json!({ "pack_ref": "project/wf-a" }),
             ),
             Surface::Cli,
             &admin,
@@ -3062,7 +3062,7 @@ server:
         (
             66,
             "adoption.status",
-            json!({ "project_id": "proj-b", "pack": "project/wf-b" }),
+            json!({ "project_id": "proj-b", "pack_ref": "project/wf-b" }),
             &proj_a_viewer,
         ),
         (
@@ -3258,4 +3258,87 @@ server:
         Some("acme/app#888"),
         "rule.input_map must survive cross-project forwarding: {mapped_inputs:?}"
     );
+
+    // 10d. Fast-path `ingestion.submit` (single-project SQLite dispatcher with no non-default
+    //      projects registered yet) MUST still fail closed with `NotFound` when a routing rule
+    //      resolves to an unregistered non-default project.
+    let single_repo = tmp.path().join("single-proj-repo");
+    let single_data = tmp.path().join("single-proj-data");
+    std::fs::create_dir_all(&single_data).unwrap();
+    init_git_repo(
+        &single_repo,
+        "\
+version: 1
+commands:
+  ok-a: \"true\"
+server:
+  ingestion:
+    routing:
+      - match:
+          labels: [unregistered-target]
+        project_id: ghost-payments
+        workflow: wf-a
+",
+        &[("wf-a.yaml", FAST_WF_A)],
+    );
+    let single_eng = Arc::new(
+        Engine::open(
+            single_repo,
+            person.clone(),
+            single_data,
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            true,
+        )
+        .unwrap(),
+    );
+    let single_disp = Arc::new(
+        Dispatcher::new(
+            Arc::clone(&single_eng),
+            tmp.path().join("single.sock"),
+            "alice".into(),
+        )
+        .unwrap(),
+    );
+    let fast_path_unreg = serde_json::to_value(yunta_protocol::methods::IngestionSubmitParams {
+        envelope: yunta_domain::ingestion::WorkItemEnvelope {
+            source: yunta_domain::ingestion::WorkItemSource::Github,
+            external_id: "acme/app#999".into(),
+            fingerprint: yunta_domain::ingestion::WorkItemEnvelope::github_fingerprint(
+                "acme", "app", 999,
+            ),
+            idempotency_key: "fast-path-unreg-999".into(),
+            target: yunta_domain::ingestion::WorkItemTarget {
+                project_id: "default".into(),
+                workflow: "wf-a".into(),
+                priority: yunta_domain::ingestion::WorkItemPriority::Normal,
+            },
+            trigger_actor: yunta_domain::ingestion::WorkItemTriggerActor {
+                external_account_id: "alice".into(),
+            },
+            content_trust: yunta_domain::ingestion::ContentTrust::Internal,
+            payload: yunta_domain::ingestion::WorkItemPayload {
+                title: "Fast-path unregistered target".into(),
+                body_markdown: "Verify fail-closed routing on single-project fast path".into(),
+                issue_type: Some("Bug".into()),
+                labels: vec!["unregistered-target".into()],
+                acceptance_criteria: Vec::new(),
+                artifacts: Vec::new(),
+            },
+            callback: None,
+        },
+        cooldown_ms: None,
+    })
+    .unwrap();
+    let fast_path_err = single_disp
+        .handle_with_auth(
+            RpcRequest::new(RpcId::Number(72), "ingestion.submit", fast_path_unreg),
+            Surface::Bridge,
+            &admin,
+        )
+        .await
+        .error
+        .expect("fast-path routing rule targeting unregistered project must fail closed")
+        .data;
+    assert_eq!(fast_path_err.code, ErrorCode::NotFound);
 }
