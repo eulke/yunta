@@ -44,10 +44,6 @@ const CLIENT_NOTIFICATION_CAPACITY: usize = 256;
 #[cfg(unix)]
 const LOCAL_DAEMON_POLL_ATTEMPTS: usize = 100;
 
-/// Poll iteration at which auto-start retries spawning once if the first child raced a shutting-down daemon's lock (`400 ms`).
-#[cfg(unix)]
-const LOCAL_DAEMON_RETRY_ATTEMPT: usize = 8;
-
 /// Interval in milliseconds between socket-connect polls during local daemon auto-start.
 #[cfg(unix)]
 const LOCAL_DAEMON_POLL_INTERVAL_MS: u64 = 50;
@@ -612,6 +608,78 @@ pub fn daemon_lock_path_for(socket_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Derives `<socket>.spawn.lock` beside `socket_path` to serialize concurrent cold auto-starts.
+#[cfg(unix)]
+fn daemon_spawn_lock_path_for(socket_path: &Path) -> PathBuf {
+    let mut os = socket_path.as_os_str().to_os_string();
+    os.push(".spawn.lock");
+    PathBuf::from(os)
+}
+
+#[cfg(unix)]
+struct SpawnLockGuard {
+    file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for SpawnLockGuard {
+    fn drop(&mut self) {
+        // Explicitly unlock the open file description before closing the descriptor so a
+        // concurrently forked child awaiting `exec` cannot keep `<socket>.spawn.lock` held.
+        // best-effort: release kernel advisory lock immediately on drop.
+        let _ = self.file.unlock();
+    }
+}
+
+#[cfg(unix)]
+struct ReapOnDrop(Option<std::process::Child>);
+
+#[cfg(unix)]
+impl Drop for ReapOnDrop {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.take() {
+            reap_child_in_background(child);
+        }
+    }
+}
+
+#[cfg(unix)]
+enum SpawnLockAttempt {
+    Acquired(SpawnLockGuard),
+    Busy,
+    Unavailable,
+}
+
+/// Attempts a non-blocking exclusive kernel lock on `<socket>.spawn.lock` (`0600`) so only one
+/// concurrent cold-start client spawns `yunta daemon start` while peers wait for it to bind.
+#[cfg(unix)]
+fn try_acquire_spawn_lock(socket_path: &Path) -> SpawnLockAttempt {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let lock_path = daemon_spawn_lock_path_for(socket_path);
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if std::fs::create_dir_all(parent).is_err() {
+            return SpawnLockAttempt::Unavailable;
+        }
+    }
+    let Ok(file) = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)
+    else {
+        return SpawnLockAttempt::Unavailable;
+    };
+    match file.try_lock() {
+        Ok(()) => SpawnLockAttempt::Acquired(SpawnLockGuard { file }),
+        Err(std::fs::TryLockError::WouldBlock) => SpawnLockAttempt::Busy,
+        Err(std::fs::TryLockError::Error(_)) => SpawnLockAttempt::Unavailable,
+    }
+}
+
 /// Reads the PID recorded in `<socket>.lock`, if the file exists and holds valid JSON metadata.
 #[cfg(unix)]
 #[must_use]
@@ -695,7 +763,7 @@ fn spawn_local_daemon_process(
     exe: &Path,
     socket_path: &Path,
     idle_exit: &str,
-) -> std::io::Result<()> {
+) -> std::io::Result<std::process::Child> {
     let mut cmd = std::process::Command::new(exe);
     cmd.args([
         "daemon",
@@ -708,15 +776,14 @@ fn spawn_local_daemon_process(
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::null())
     .stderr(std::process::Stdio::null());
-    let child = cmd.spawn()?;
-    reap_child_in_background(child);
-    Ok(())
+    cmd.spawn()
 }
 
 /// Connects directly to `socket_path`, returning the connected [`UnixStream`] without opening
-/// any extra probe connection. When unreachable and `auto_start` is enabled, guards against
-/// spawning duplicates while `<socket>.lock` is already held (or `spawn_allowed == false`),
-/// polling across the startup budget or spawning `yunta daemon start --idle-exit <idle_exit>`.
+/// any extra probe connection. When unreachable and `auto_start` is enabled, serializes
+/// concurrent cold auto-starts via `<socket>.spawn.lock` and guards against spawning duplicates
+/// while `<socket>.lock` is already held (or `spawn_allowed == false`), polling across the
+/// startup budget or spawning `yunta daemon start --idle-exit <idle_exit>`.
 #[cfg(unix)]
 pub async fn connect_or_spawn_local_stream(
     socket_path: &Path,
@@ -747,33 +814,62 @@ pub async fn connect_or_spawn_local_stream(
         }
     }
 
-    if !spawn_allowed || is_local_daemon_lock_held(socket_path) {
-        let mut released_for_spawn = false;
-        for _ in 0..LOCAL_DAEMON_POLL_ATTEMPTS {
-            if should_abort() {
+    if should_abort() {
+        return Err(ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("daemon_connect_aborted"),
+            "local daemon connect aborted",
+        ));
+    }
+
+    let initial_spawn_attempt = if !spawn_allowed || is_local_daemon_lock_held(socket_path) {
+        SpawnLockAttempt::Busy
+    } else {
+        try_acquire_spawn_lock(socket_path)
+    };
+    let _spawn_guard: Option<SpawnLockGuard> = match initial_spawn_attempt {
+        SpawnLockAttempt::Acquired(guard) => Some(guard),
+        SpawnLockAttempt::Unavailable => None,
+        SpawnLockAttempt::Busy => {
+            let mut acquired = None;
+            let mut ready_to_spawn = false;
+            for _ in 0..LOCAL_DAEMON_POLL_ATTEMPTS {
+                if should_abort() {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Unavailable,
+                        Some("daemon_connect_aborted"),
+                        "local daemon connect aborted",
+                    ));
+                }
+                if let Ok(stream) = UnixStream::connect(socket_path).await {
+                    return Ok(stream);
+                }
+                if spawn_allowed && !is_local_daemon_lock_held(socket_path) {
+                    match try_acquire_spawn_lock(socket_path) {
+                        SpawnLockAttempt::Acquired(guard) => {
+                            acquired = Some(guard);
+                            ready_to_spawn = true;
+                            break;
+                        }
+                        SpawnLockAttempt::Unavailable => {
+                            ready_to_spawn = true;
+                            break;
+                        }
+                        SpawnLockAttempt::Busy => {}
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(LOCAL_DAEMON_POLL_INTERVAL_MS)).await;
+            }
+            if !ready_to_spawn {
                 return Err(ProtocolError::new(
                     ErrorCode::Unavailable,
-                    Some("daemon_connect_aborted"),
-                    "local daemon connect aborted",
+                    Some("daemon_start_timeout"),
+                    "timed out waiting for local daemon socket to bind",
                 ));
             }
-            if let Ok(stream) = UnixStream::connect(socket_path).await {
-                return Ok(stream);
-            }
-            if spawn_allowed && !is_local_daemon_lock_held(socket_path) {
-                released_for_spawn = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(LOCAL_DAEMON_POLL_INTERVAL_MS)).await;
+            acquired
         }
-        if !released_for_spawn {
-            return Err(ProtocolError::new(
-                ErrorCode::Unavailable,
-                Some("daemon_start_timeout"),
-                "timed out waiting for local daemon socket to bind",
-            ));
-        }
-    }
+    };
 
     if should_abort() {
         return Err(ProtocolError::new(
@@ -783,20 +879,33 @@ pub async fn connect_or_spawn_local_stream(
         ));
     }
 
-    let exe = resolve_yunta_binary(yunta_bin);
-    spawn_local_daemon_process(&exe, socket_path, idle_exit).map_err(|err| {
-        ProtocolError::new(
-            ErrorCode::Unavailable,
-            Some("daemon_spawn_failed"),
-            format!(
-                "failed to auto-start `{}` for `{}`: {err}",
-                exe.display(),
-                socket_path.display()
-            ),
-        )
-    })?;
+    // Re-check socket and daemon lock after acquiring `<socket>.spawn.lock` so a daemon that
+    // finished starting right before the lock transferred is reused without spawning a duplicate.
+    if let Ok(stream) = UnixStream::connect(socket_path).await {
+        return Ok(stream);
+    }
 
-    for attempt in 0..LOCAL_DAEMON_POLL_ATTEMPTS {
+    let exe = resolve_yunta_binary(yunta_bin);
+    let mut spawned_child = ReapOnDrop(if is_local_daemon_lock_held(socket_path) {
+        None
+    } else {
+        Some(
+            spawn_local_daemon_process(&exe, socket_path, idle_exit).map_err(|err| {
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("daemon_spawn_failed"),
+                    format!(
+                        "failed to auto-start `{}` for `{}`: {err}",
+                        exe.display(),
+                        socket_path.display()
+                    ),
+                )
+            })?,
+        )
+    });
+
+    let mut retried_spawn = false;
+    for _ in 0..LOCAL_DAEMON_POLL_ATTEMPTS {
         if should_abort() {
             return Err(ProtocolError::new(
                 ErrorCode::Unavailable,
@@ -807,9 +916,27 @@ pub async fn connect_or_spawn_local_stream(
         if let Ok(stream) = UnixStream::connect(socket_path).await {
             return Ok(stream);
         }
-        if attempt == LOCAL_DAEMON_RETRY_ATTEMPT && !is_local_daemon_lock_held(socket_path) {
-            // best-effort: retry once if the first spawn raced a shutting-down daemon's lock.
-            let _ = spawn_local_daemon_process(&exe, socket_path, idle_exit);
+        if !retried_spawn && !is_local_daemon_lock_held(socket_path) {
+            // Retry at most once only when no child was spawned yet (a stopping daemon held
+            // `<socket>.lock` initially) or `try_wait()` confirms the first child actually exited
+            // (e.g., lost a race with a shutting-down daemon). Never spawn a second daemon while
+            // the first child is still alive and starting up.
+            let should_respawn = match spawned_child.0.as_mut() {
+                None => true,
+                Some(child) => match child.try_wait() {
+                    Ok(Some(_)) => {
+                        spawned_child.0 = None;
+                        true
+                    }
+                    Ok(None) | Err(_) => false,
+                },
+            };
+            if should_respawn {
+                retried_spawn = true;
+                if let Ok(new_child) = spawn_local_daemon_process(&exe, socket_path, idle_exit) {
+                    spawned_child.0 = Some(new_child);
+                }
+            }
         }
         tokio::time::sleep(Duration::from_millis(LOCAL_DAEMON_POLL_INTERVAL_MS)).await;
     }
@@ -1436,6 +1563,36 @@ mod tests {
 
         // Explicit path with trailing `" (deleted)"` strips the suffix cleanly.
         assert_eq!(resolve_yunta_binary(Some(&deleted_path)), bin);
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn spawn_lock_serializes_concurrent_cold_starts() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "yunta-spawn-lock-test-{}-{nanos}",
+            std::process::id(),
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let sock = dir.join("daemon.sock");
+
+        let first = try_acquire_spawn_lock(&sock);
+        let SpawnLockAttempt::Acquired(guard) = first else {
+            panic!("first caller must acquire spawn lock");
+        };
+        assert!(
+            matches!(try_acquire_spawn_lock(&sock), SpawnLockAttempt::Busy),
+            "second caller must observe Busy while first holds spawn lock"
+        );
+        drop(guard);
+        assert!(
+            matches!(try_acquire_spawn_lock(&sock), SpawnLockAttempt::Acquired(_)),
+            "caller must acquire spawn lock after first guard drops"
+        );
 
         drop(std::fs::remove_dir_all(&dir));
     }

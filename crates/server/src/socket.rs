@@ -149,7 +149,23 @@ impl DaemonLock {
             match file.try_lock() {
                 Ok(()) => break,
                 Err(std::fs::TryLockError::WouldBlock) => {
-                    if attempt + 1 < LOCK_ACQUIRE_RETRY_ATTEMPTS {
+                    // Distinguish a live daemon holding an exclusive lock (`try_lock_shared` also
+                    // blocks) from a brief client `is_local_daemon_lock_held` probe holding a
+                    // shared lock (`try_lock_shared` succeeds). Fail immediately against a live
+                    // daemon so a losing contender never sleeps past a quick stop/SIGTERM and
+                    // resurrects a replacement daemon.
+                    let only_shared_prober = match file.try_lock_shared() {
+                        Ok(()) => {
+                            // best-effort: release our probe lock before retrying exclusive.
+                            let _ = file.unlock();
+                            true
+                        }
+                        Err(std::fs::TryLockError::WouldBlock) => false,
+                        Err(std::fs::TryLockError::Error(err)) => {
+                            return Err(DaemonBindError::Io(err));
+                        }
+                    };
+                    if only_shared_prober && attempt + 1 < LOCK_ACQUIRE_RETRY_ATTEMPTS {
                         // Sync daemon startup retry before the async accept loop starts; brief sleep
                         // prevents false `AlreadyRunning` if a client probe thread is descheduled.
                         #[allow(clippy::disallowed_methods)]

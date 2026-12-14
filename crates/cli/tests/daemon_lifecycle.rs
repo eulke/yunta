@@ -302,7 +302,10 @@ async fn concurrent_auto_starts_converge_on_single_daemon_and_sigterm_cleans_up(
     assert!(kill_status.success());
     assert!(
         SocketRpcTransport::wait_for_daemon_stop(&sock).await,
-        "daemon must exit cleanly on SIGTERM and release lock"
+        "daemon pid {} must exit cleanly on SIGTERM and release lock (locked={}, meta={:?})",
+        meta.pid,
+        DaemonLock::is_locked(&sock),
+        DaemonLock::read_metadata(&sock)
     );
     assert!(!sock.exists(), "SIGTERM shutdown must unlink owned socket");
 }
