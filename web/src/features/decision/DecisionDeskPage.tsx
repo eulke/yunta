@@ -2,7 +2,7 @@ import { Link, useNavigate } from "@tanstack/react-router";
 import { ArrowLeft, Check, Copy, PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CodeDiffViewer } from "../../components/CodeDiffViewer";
-import { ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
+import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
 import { Button, EvidenceDrawer, TonePill } from "../../components/ui";
 import { splitNumberedLines } from "../../lib/diff";
 import { useDecisionDraft } from "../../lib/drafts";
@@ -13,7 +13,7 @@ import type { NoteView, Part, Passage } from "../../protocol/generated";
 import {
   useDecision,
   useDecisionMutations,
-  useInitialize,
+  useMaintenanceState,
   useOpenedPlaces,
   useRecordOpenedPlace,
   useRun,
@@ -65,19 +65,22 @@ export function DecisionDeskPage({
   search: DecisionSearchParams;
 }) {
   const navigate = useNavigate();
-  const initQuery = useInitialize();
-  const runQuery = useRun(runId);
-  const decisionQuery = useDecision({ run_id: runId, decision_id: decisionId });
+  const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
+  const runQuery = useRun(runId, workspaceReady);
+  const decisionQuery = useDecision({ run_id: runId, decision_id: decisionId }, workspaceReady);
   const mutations = useDecisionMutations();
 
-  useRunTopicSubscription(runId, false, runQuery.data?.revision);
+  useRunTopicSubscription(workspaceReady ? runId : undefined, false, runQuery.data?.revision);
 
   const actorId = initQuery.data?.actor_id;
   const canApprove = hasMinimumRole(initQuery.data?.role, "approver");
   const draft = useDecisionDraft(actorId, runId, decisionId);
   const decision = decisionQuery.data;
   const run = runQuery.data;
-  const openedPlacesQuery = useOpenedPlaces(decisionId, Boolean(decision?.id && actorId));
+  const openedPlacesQuery = useOpenedPlaces(
+    decisionId,
+    workspaceReady && Boolean(decision?.id && actorId),
+  );
   const recordOpenedPlace = useRecordOpenedPlace();
   const places = useMemo(() => (decision ? buildDecisionPlaces(decision) : []), [decision]);
 
@@ -258,7 +261,15 @@ export function DecisionDeskPage({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [activePlaceId, places, mergedOpenedPlaces, selectPlace]);
 
-  if (decisionQuery.isLoading) {
+  if (maintenanceReason) {
+    return (
+      <main className="mx-auto w-full max-w-4xl px-4 py-8">
+        <MaintenanceNotice reason={maintenanceReason} />
+      </main>
+    );
+  }
+
+  if (!workspaceReady || decisionQuery.isLoading) {
     return (
       <main className="mx-auto w-full max-w-4xl px-4 py-8">
         <LoadingSkeleton rows={4} label="Loading decision" />

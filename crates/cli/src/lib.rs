@@ -122,7 +122,8 @@ pub struct HttpRpcTransport {
     endpoint: String,
     token: String,
     surface: Surface,
-    http: tokio::sync::Mutex<Option<yunta_client::http::HttpClient>>,
+    http: tokio::sync::Mutex<Option<Arc<yunta_client::http::HttpClient>>>,
+    http_connect_lock: tokio::sync::Mutex<()>,
     role: Arc<Mutex<Option<Role>>>,
     wss: tokio::sync::Mutex<Option<yunta_client::ws::WssClient>>,
     subscribed_topics: Mutex<BTreeSet<String>>,
@@ -142,6 +143,7 @@ impl HttpRpcTransport {
             token,
             surface,
             http: tokio::sync::Mutex::new(None),
+            http_connect_lock: tokio::sync::Mutex::new(()),
             role: Arc::new(Mutex::new(None)),
             wss: tokio::sync::Mutex::new(None),
             subscribed_topics: Mutex::new(BTreeSet::new()),
@@ -271,29 +273,35 @@ impl HttpRpcTransport {
         Ok(fresh)
     }
 
-    async fn call_inner(&self, method: Method, params: Value) -> Result<Value, ProtocolError> {
-        let mut guard = self.http.lock().await;
-        if guard.is_none() {
-            let connected = yunta_client::http::HttpClient::connect(
+    async fn get_or_connect_http(
+        &self,
+    ) -> Result<Arc<yunta_client::http::HttpClient>, ProtocolError> {
+        if let Some(existing) = self.http.lock().await.as_ref().cloned() {
+            return Ok(existing);
+        }
+        let _connect_guard = self.http_connect_lock.lock().await;
+        if let Some(existing) = self.http.lock().await.as_ref().cloned() {
+            return Ok(existing);
+        }
+        let connected = Arc::new(
+            yunta_client::http::HttpClient::connect(
                 &self.endpoint,
                 &self.token,
                 "yunta",
                 env!("CARGO_PKG_VERSION"),
                 self.surface,
             )
-            .await?;
-            if let Ok(mut role_guard) = self.role.lock() {
-                *role_guard = Some(connected.role());
-            }
-            *guard = Some(connected);
+            .await?,
+        );
+        if let Ok(mut role_guard) = self.role.lock() {
+            *role_guard = Some(connected.role());
         }
-        let Some(client) = guard.as_mut() else {
-            return Err(ProtocolError::new(
-                ErrorCode::Internal,
-                Some("http_pool"),
-                "pooled HTTP client unavailable",
-            ));
-        };
+        *self.http.lock().await = Some(Arc::clone(&connected));
+        Ok(connected)
+    }
+
+    async fn call_inner(&self, method: Method, params: Value) -> Result<Value, ProtocolError> {
+        let client = self.get_or_connect_http().await?;
         let res = client.call_raw(method.name(), params).await;
         if let Err(ref err) = res {
             if err.code == ErrorCode::Unavailable
@@ -302,7 +310,10 @@ impl HttpRpcTransport {
                     Some("server_unreachable" | "http_body" | "http_status" | "http")
                 )
             {
-                *guard = None;
+                let mut guard = self.http.lock().await;
+                if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &client)) {
+                    *guard = None;
+                }
             }
         }
         res

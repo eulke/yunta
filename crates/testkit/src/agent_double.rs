@@ -44,6 +44,9 @@ const TEST_OUTPUT_TOKENS: u64 = 60;
 pub enum ProtocolTestMode {
     /// Fulfill declared outputs and carried notes via the real `RunToolServer` socket.
     AutoFulfill,
+    /// Fulfill declared outputs like [`Self::AutoFulfill`] and report `model` as the
+    /// concrete resolved model when an auto-model session opens (`spec.model.is_none()`).
+    AutoFulfillWithResolvedModel { model: String },
     /// Fail the first `fail_count` opened sessions with [`SessionFailureCause::QuotaExhausted`],
     /// then fulfill subsequent sessions cleanly (for testing cross-provider fallback handover).
     QuotaExhaustedFirst { fail_count: usize },
@@ -103,6 +106,20 @@ impl ProtocolTestProvider {
     ) -> Arc<dyn Fn(ProviderKind) -> Box<dyn ProviderRuntime> + Send + Sync> {
         let trace = TestProviderTrace::new();
         Self::factory(ProtocolTestMode::AutoFulfill, trace)
+    }
+
+    /// Returns a factory closure like [`Self::auto_fulfill_factory`] that also emits a
+    /// concrete resolved model (`SessionEvent::ModelResolved`) for auto-model sessions.
+    pub fn auto_fulfill_with_resolved_model_factory(
+        model: impl Into<String>,
+    ) -> Arc<dyn Fn(ProviderKind) -> Box<dyn ProviderRuntime> + Send + Sync> {
+        let trace = TestProviderTrace::new();
+        Self::factory(
+            ProtocolTestMode::AutoFulfillWithResolvedModel {
+                model: model.into(),
+            },
+            trace,
+        )
     }
 
     /// Returns a factory closure sharing a single [`TestProviderTrace`] across all provider kinds.
@@ -187,6 +204,16 @@ impl ProviderRuntime for ProtocolTestProvider {
                     }
 
                     match &mode {
+                        ProtocolTestMode::AutoFulfillWithResolvedModel { model }
+                            if turn_num == 1 && spec.model.is_none() =>
+                        {
+                            // best-effort: report concrete handshake/init model for auto-model runs.
+                            let _ = events_tx
+                                .send(SessionEvent::ModelResolved {
+                                    model: model.clone(),
+                                })
+                                .await;
+                        }
                         ProtocolTestMode::AlwaysQuotaExhausted => {
                             // best-effort: notify receiver if test session is still open.
                             let _ = events_tx

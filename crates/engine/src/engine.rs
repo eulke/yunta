@@ -804,8 +804,9 @@ impl Engine {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// Overrides the `PATH` searched by [`Self::provider_statuses`] and
-    /// [`Self::discover_provider_models`] without mutating process-global environment variables.
+    /// Overrides the `PATH` searched by [`Self::provider_statuses`],
+    /// [`Self::discover_provider_models`], [`Self::init_project`], and preflight checks
+    /// without mutating process-global environment variables.
     pub fn set_provider_search_path(&self, path: impl Into<String>) {
         if let Ok(mut guard) = self.provider_search_path.lock() {
             *guard = Some(path.into());
@@ -1255,7 +1256,16 @@ impl Engine {
         force: bool,
         dry_run: bool,
     ) -> Result<ProjectInitView, ProtocolError> {
-        let mut view = self.workflows.init_project(force, dry_run)?;
+        let custom_search_path = self
+            .provider_search_path
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let mut view = self.workflows.init_project_with_search_path(
+            force,
+            dry_run,
+            custom_search_path.as_deref(),
+        )?;
         if dry_run {
             view.starter_pack = Some("starter".to_string());
             view.detail = Some(format!(

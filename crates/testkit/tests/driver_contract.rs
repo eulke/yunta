@@ -1986,129 +1986,141 @@ done
 
     #[tokio::test]
     async fn auto_model_omission_effort_forwarding_and_resolved_model_capture_across_all_drivers() {
-        for kind in ALL_KINDS {
-            let h = Harness::new().await;
-            let expected_model = match kind {
-                ProviderKind::Claude => "claude-sonnet-5-5",
-                ProviderKind::Codex => "gpt-5.4-codex",
-                ProviderKind::Acp => "gemini-3.0-pro",
-            };
-            let available = vec![expected_model.to_string(), "secondary-model".to_string()];
-            let script = DoubleScript {
-                session_id: format!("auto-effort-{}", kind.as_str()),
-                supports_load_session: true,
-                expect_no_model: true,
-                expect_effort: Some("high".to_string()),
-                resolved_model: Some(expected_model.to_string()),
-                available_models: available.clone(),
-                turns: vec![vec![TurnAction::Voice {
-                    text: "auto-ok".to_string(),
-                }]],
-                ..DoubleScript::default()
-            };
-            let mark = format!("dc-auto-{}-{}", kind.as_str(), std::process::id());
-            let mut session = h
-                .open_with_options(
-                    kind,
-                    &script,
-                    &mark,
-                    None,
-                    &[],
-                    &BTreeMap::new(),
-                    None,
-                    Some("high".to_string()),
-                )
-                .await;
-
-            // Codex and ACP resolve concrete models during handshake; ACP also advertises available models.
-            if matches!(kind, ProviderKind::Codex | ProviderKind::Acp) {
-                assert_eq!(
-                    session.control.resolved_model().as_deref(),
-                    Some(expected_model),
-                    "driver {} must expose handshake resolved_model",
-                    kind.as_str()
-                );
-            }
-            if kind == ProviderKind::Acp {
-                assert_eq!(
-                    session.control.observed_available_models(),
-                    available,
-                    "ACP driver must expose observed_available_models from configOptions"
-                );
-            }
-
-            session
-                .control
-                .send(Turn {
-                    id: "auto-t1".into(),
-                    prompt: "go".into(),
-                })
-                .await
-                .unwrap();
-            let (evs, stop, txt) = collect_until_turn_end(&mut session.events).await;
-            assert_eq!(stop, StopReason::EndTurn, "driver {}", kind.as_str());
-            assert_eq!(txt, "auto-ok", "driver {}", kind.as_str());
-
-            if kind == ProviderKind::Claude {
-                assert!(
-                    evs.iter().any(|e| matches!(
-                        e,
-                        SessionEvent::ModelResolved { model } if model == expected_model
-                    )),
-                    "Claude driver must emit SessionEvent::ModelResolved from system.init, got {evs:?}"
-                );
-                assert_eq!(
-                    session.control.resolved_model().as_deref(),
-                    Some(expected_model),
-                    "Claude driver must update resolved_model() from system.init"
-                );
-            }
-
-            let handle = session.control.resume_handle().expect("resume handle");
-            session.control.close().await.unwrap();
-
-            // Verify Codex thread/resume also omits model and forwards effort.
-            if kind == ProviderKind::Codex {
-                let resume_script = DoubleScript {
-                    session_id: "ignored-on-resume".to_string(),
-                    expect_resume_id: Some(handle.clone()),
+        for effort in ["low", "high"] {
+            for kind in ALL_KINDS {
+                let h = Harness::new().await;
+                let expected_model = match kind {
+                    ProviderKind::Claude => "claude-sonnet-5-5",
+                    ProviderKind::Codex => "gpt-5.4-codex",
+                    ProviderKind::Acp => "gemini-3.0-pro",
+                };
+                let available = vec![expected_model.to_string(), "secondary-model".to_string()];
+                let script = DoubleScript {
+                    session_id: format!("auto-effort-{}-{}", effort, kind.as_str()),
+                    supports_load_session: true,
                     expect_no_model: true,
-                    expect_effort: Some("high".to_string()),
+                    expect_effort: Some(effort.to_string()),
                     resolved_model: Some(expected_model.to_string()),
+                    available_models: available.clone(),
                     turns: vec![vec![TurnAction::Voice {
-                        text: "resumed-effort-ok".to_string(),
+                        text: "auto-ok".to_string(),
                     }]],
                     ..DoubleScript::default()
                 };
-                let mark_res = format!("dc-auto-res-codex-{}", std::process::id());
-                let mut resumed = h
+                let mark = format!(
+                    "dc-auto-{}-{}-{}",
+                    effort,
+                    kind.as_str(),
+                    std::process::id()
+                );
+                let mut session = h
                     .open_with_options(
-                        ProviderKind::Codex,
-                        &resume_script,
-                        &mark_res,
-                        Some(handle),
+                        kind,
+                        &script,
+                        &mark,
+                        None,
                         &[],
                         &BTreeMap::new(),
                         None,
-                        Some("high".to_string()),
+                        Some(effort.to_string()),
                     )
                     .await;
-                assert_eq!(
-                    resumed.control.resolved_model().as_deref(),
-                    Some(expected_model)
-                );
-                resumed
+
+                // Codex and ACP resolve concrete models during handshake; ACP also advertises available models.
+                if matches!(kind, ProviderKind::Codex | ProviderKind::Acp) {
+                    assert_eq!(
+                        session.control.resolved_model().as_deref(),
+                        Some(expected_model),
+                        "driver {} ({effort}) must expose handshake resolved_model",
+                        kind.as_str()
+                    );
+                }
+                if kind == ProviderKind::Acp {
+                    assert_eq!(
+                        session.control.observed_available_models(),
+                        available,
+                        "ACP driver ({effort}) must expose observed_available_models from configOptions"
+                    );
+                }
+
+                session
                     .control
                     .send(Turn {
-                        id: "auto-t2".into(),
-                        prompt: "continue".into(),
+                        id: "auto-t1".into(),
+                        prompt: "go".into(),
                     })
                     .await
                     .unwrap();
-                let (_, stop2, txt2) = collect_until_turn_end(&mut resumed.events).await;
-                assert_eq!(stop2, StopReason::EndTurn);
-                assert_eq!(txt2, "resumed-effort-ok");
-                resumed.control.close().await.unwrap();
+                let (evs, stop, txt) = collect_until_turn_end(&mut session.events).await;
+                assert_eq!(
+                    stop,
+                    StopReason::EndTurn,
+                    "driver {} ({effort})",
+                    kind.as_str()
+                );
+                assert_eq!(txt, "auto-ok", "driver {} ({effort})", kind.as_str());
+
+                if kind == ProviderKind::Claude {
+                    assert!(
+                        evs.iter().any(|e| matches!(
+                            e,
+                            SessionEvent::ModelResolved { model } if model == expected_model
+                        )),
+                        "Claude driver ({effort}) must emit SessionEvent::ModelResolved from system.init, got {evs:?}"
+                    );
+                    assert_eq!(
+                        session.control.resolved_model().as_deref(),
+                        Some(expected_model),
+                        "Claude driver ({effort}) must update resolved_model() from system.init"
+                    );
+                }
+
+                let handle = session.control.resume_handle().expect("resume handle");
+                session.control.close().await.unwrap();
+
+                // Verify Codex thread/resume also omits model and forwards effort.
+                if kind == ProviderKind::Codex {
+                    let resume_script = DoubleScript {
+                        session_id: "ignored-on-resume".to_string(),
+                        expect_resume_id: Some(handle.clone()),
+                        expect_no_model: true,
+                        expect_effort: Some(effort.to_string()),
+                        resolved_model: Some(expected_model.to_string()),
+                        turns: vec![vec![TurnAction::Voice {
+                            text: "resumed-effort-ok".to_string(),
+                        }]],
+                        ..DoubleScript::default()
+                    };
+                    let mark_res = format!("dc-auto-res-codex-{}-{}", effort, std::process::id());
+                    let mut resumed = h
+                        .open_with_options(
+                            ProviderKind::Codex,
+                            &resume_script,
+                            &mark_res,
+                            Some(handle),
+                            &[],
+                            &BTreeMap::new(),
+                            None,
+                            Some(effort.to_string()),
+                        )
+                        .await;
+                    assert_eq!(
+                        resumed.control.resolved_model().as_deref(),
+                        Some(expected_model)
+                    );
+                    resumed
+                        .control
+                        .send(Turn {
+                            id: "auto-t2".into(),
+                            prompt: "continue".into(),
+                        })
+                        .await
+                        .unwrap();
+                    let (_, stop2, txt2) = collect_until_turn_end(&mut resumed.events).await;
+                    assert_eq!(stop2, StopReason::EndTurn);
+                    assert_eq!(txt2, "resumed-effort-ok");
+                    resumed.control.close().await.unwrap();
+                }
             }
         }
     }

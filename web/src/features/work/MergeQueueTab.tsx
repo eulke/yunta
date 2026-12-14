@@ -1,7 +1,12 @@
 import { Link } from "@tanstack/react-router";
 import { CheckCircle2, Pause, Play, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { useState } from "react";
-import { EmptyState, ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
+import {
+  EmptyState,
+  ErrorBanner,
+  LoadingSkeleton,
+  MaintenanceNotice,
+} from "../../components/StateNotice";
 import {
   Button,
   EvidenceDrawer,
@@ -13,7 +18,7 @@ import { formatRelativeAge, shortRunId } from "../../lib/format";
 import { hasMinimumRole } from "../../protocol/client";
 import type { MergeQueueItemState } from "../../protocol/generated";
 import {
-  useInitialize,
+  useMaintenanceState,
   useMergeQueue,
   useMergeQueueMutations,
   useMergeQueueVerify,
@@ -39,13 +44,13 @@ function queueTone(state: MergeQueueItemState): SemanticTone {
 }
 
 export function MergeQueueTab() {
-  const initQuery = useInitialize();
-  const mqQuery = useMergeQueue();
+  const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
+  const mqQuery = useMergeQueue(undefined, workspaceReady);
   const mutations = useMergeQueueMutations();
 
   const canMutate = hasMinimumRole(initQuery.data?.role, "runner");
   const [verifyItemId, setVerifyItemId] = useState<string | null>(null);
-  const verifyQuery = useMergeQueueVerify(verifyItemId);
+  const verifyQuery = useMergeQueueVerify(verifyItemId, workspaceReady);
 
   const [enqueueOpen, setEnqueueOpen] = useState(false);
   const [enqPr, setEnqPr] = useState("");
@@ -56,7 +61,10 @@ export function MergeQueueTab() {
   const [evictTarget, setEvictTarget] = useState<string | null>(null);
   const [evictReason, setEvictReason] = useState("");
 
-  if (mqQuery.isLoading) {
+  if (maintenanceReason) {
+    return <MaintenanceNotice reason={maintenanceReason} />;
+  }
+  if (!workspaceReady || mqQuery.isLoading) {
     return <LoadingSkeleton rows={3} label="Loading merge queue" />;
   }
   if (mqQuery.isError) {

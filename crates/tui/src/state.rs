@@ -171,7 +171,6 @@ pub struct StartFormState {
     pub follow_focus: bool,
     pub preflight: Option<PreflightReport>,
     pub preflight_seq: u64,
-    pub preflight_workflow: Option<String>,
     pub preflight_loading: bool,
     pub preflight_error: Option<ProtocolError>,
     pub start_error: Option<ProtocolError>,
@@ -555,7 +554,7 @@ impl TuiApp {
     }
 
     /// Maps a protocol config scope string onto an editable TUI Settings scope.
-    fn editable_settings_scope(scope: &str) -> Option<SettingsScope> {
+    pub(crate) fn editable_settings_scope(scope: &str) -> Option<SettingsScope> {
         match scope {
             "project" => Some(SettingsScope::Project),
             "person" => Some(SettingsScope::Person),
@@ -2491,13 +2490,17 @@ impl TuiApp {
                 out
             }
             KeyCode::Char('r') => {
+                if self.is_in_maintenance() {
+                    return UpdateOutcome::handled(vec![
+                        Effect::GetDaemonStatus,
+                        Effect::LoadMigrationPlan,
+                    ]);
+                }
                 let mut effects = vec![
                     self.fetch_effect_for_settings_scope(self.settings_scope),
                     Effect::LoadMigrationPlan,
                 ];
-                if !self.is_in_maintenance()
-                    && (self.connection.resyncing || !self.connection.connected)
-                {
+                if self.connection.resyncing || !self.connection.connected {
                     effects.push(Effect::ListRuns { all: true });
                 }
                 UpdateOutcome::handled(effects)
@@ -2568,15 +2571,12 @@ impl TuiApp {
                     effects.push(Effect::PreviewProjectInit);
                 }
             }
-            News::PreflightFailed {
-                request_id,
-                workflow: _,
-                error,
-            } => {
+            News::PreflightFailed { request_id, error } => {
                 if request_id != self.start_form.preflight_seq {
                     return effects;
                 }
                 self.start_form.preflight_loading = false;
+                self.start_form.preflight = None;
                 let is_maint = error.code == ErrorCode::Unavailable
                     && error.rule.as_deref() == Some("migration_required");
                 self.start_form.preflight_error = Some(error);
@@ -2632,6 +2632,7 @@ impl TuiApp {
             News::ProjectInitFailed { dry_run, error } => {
                 if dry_run {
                     self.init_preview_loading = false;
+                    self.notice = Some(format!("Project init preview failed: {}", error.fix));
                 } else {
                     self.init_applying = false;
                     self.last_error = Some(error);
@@ -2674,7 +2675,6 @@ impl TuiApp {
                 let cleared = result.maintenance_cleared;
                 let remaining = result.remaining.len();
                 let apply_ok = result.ok;
-                let still_in_maint = self.is_in_maintenance();
                 self.notice = Some(if cleared {
                     format!("Applied {count} {noun}; Maintenance Mode cleared.")
                 } else if remaining > 0 {
@@ -2689,9 +2689,6 @@ impl TuiApp {
                 self.migrations.loading = true;
                 effects.push(Effect::GetDaemonStatus);
                 effects.push(Effect::LoadMigrationPlan);
-                if cleared && !still_in_maint {
-                    effects.extend(self.workspace_refresh_effects());
-                }
                 if touched_config {
                     self.project_config.dirty = false;
                     effects.push(Effect::GetConfig {
@@ -3284,6 +3281,8 @@ impl TuiApp {
                     let busy_input = self.is_typing_mode()
                         || self.start_form.typing
                         || self.lifecycle_confirm.is_some()
+                        || self.palette.open
+                        || self.show_help
                         || self.screen == ScreenId::EditorDiagnostics;
                     if busy_input {
                         self.notice = Some(
@@ -3291,12 +3290,19 @@ impl TuiApp {
                                 .to_string(),
                         );
                     } else {
+                        self.space_chord = false;
+                        self.pending_g_prefix = false;
                         self.screen = ScreenId::Migrations;
                         self.notice = Some(
                             "Daemon is in Maintenance Mode; review pending migrations.".to_string(),
                         );
                     }
-                    if self.migrations.plan.is_none() && !self.migrations.loading {
+                    let needs_plan = self
+                        .migrations
+                        .plan
+                        .as_ref()
+                        .is_none_or(|p| !p.maintenance_mode);
+                    if needs_plan && !self.migrations.loading {
                         self.migrations.loading = true;
                         effects.push(Effect::LoadMigrationPlan);
                     }
@@ -3717,6 +3723,13 @@ impl TuiApp {
                 self.pending_workflow_edit = None;
                 self.pending_config_edit = None;
                 self.in_flight_run_graphs.clear();
+                if err.rule.as_deref() == Some("decode_response") {
+                    self.start_form.preflight_loading = false;
+                    self.migrations.loading = false;
+                    self.migrations.applying = false;
+                    self.init_preview_loading = false;
+                    self.init_applying = false;
+                }
                 if err.code == ErrorCode::Unavailable
                     && err.rule.as_deref() == Some("migration_required")
                 {
@@ -3970,7 +3983,6 @@ impl TuiApp {
         let request_id = self.start_form.preflight_seq;
         self.start_form.preflight_loading = true;
         self.start_form.preflight_error = None;
-        self.start_form.preflight_workflow = Some(workflow.clone());
         Effect::RunPreflight {
             request_id,
             workflow,

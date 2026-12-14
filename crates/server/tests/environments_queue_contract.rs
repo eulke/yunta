@@ -156,7 +156,7 @@ fn make_pg_env_spec(name: &str, image: &str) -> EnvironmentSpec {
 #[tokio::test]
 async fn ephemeral_env_contract_enforces_registries_internal_network_cap_and_fast_teardown() {
     let (_tmp, _forge, dispatcher, _server, endpoint, token) = setup_server().await;
-    let mut client = HttpClient::connect(&endpoint, &token, "cli", "0.1.0", Surface::Cli)
+    let client = HttpClient::connect(&endpoint, &token, "cli", "0.1.0", Surface::Cli)
         .await
         .unwrap();
     assert!(client.capabilities().contains(&Capability::Environments));
@@ -250,7 +250,7 @@ async fn ephemeral_env_contract_enforces_registries_internal_network_cap_and_fas
 #[tokio::test]
 async fn flaky_junit_contract_rejects_vacuous_subset_and_records_base_flakes() {
     let (_tmp, _forge, dispatcher, _server, endpoint, token) = setup_server().await;
-    let mut client = HttpClient::connect(&endpoint, &token, "cli", "0.1.0", Surface::Cli)
+    let client = HttpClient::connect(&endpoint, &token, "cli", "0.1.0", Surface::Cli)
         .await
         .unwrap();
 
@@ -384,7 +384,7 @@ async fn flaky_junit_contract_rejects_vacuous_subset_and_records_base_flakes() {
 async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforces_reapproval_and_level2(
 ) {
     let (_tmp, forge, dispatcher, _server, endpoint, token) = setup_server().await;
-    let mut client = HttpClient::connect(&endpoint, &token, "cli", "0.1.0", Surface::Cli)
+    let client = HttpClient::connect(&endpoint, &token, "cli", "0.1.0", Surface::Cli)
         .await
         .unwrap();
     assert!(client.capabilities().contains(&Capability::MergeQueue));

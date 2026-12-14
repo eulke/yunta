@@ -96,7 +96,7 @@ export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
   const [dismissTarget, setDismissTarget] = useState<LearningProposal | null>(null);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
 
-  const searchQuery = useKnowledgeSearch(submittedQuery, sourceFilter || undefined);
+  const searchQuery = useKnowledgeSearch(submittedQuery, sourceFilter || undefined, workspaceReady);
   const docQuery = useKnowledgeDoc(
     drawerHit
       ? {
@@ -106,6 +106,7 @@ export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
           max_lines: 200,
         }
       : null,
+    workspaceReady,
   );
 
   const sources = sourcesQuery.data?.sources ?? [];

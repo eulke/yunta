@@ -121,4 +121,39 @@ describe("ProvidersPage", () => {
     expect(screen.getByText("Observed from prior confined sessions.")).toBeTruthy();
     expect(screen.getByText("Binary not found on PATH.")).toBeTruthy();
   });
+
+  it("keeps loading skeleton while one of providersQuery or modelsQuery is still pending to avoid flicker", async () => {
+    let resolveProviders!: (val: ProviderStatusView[]) => void;
+    const providersPromise = new Promise<ProviderStatusView[]>((resolve) => {
+      resolveProviders = resolve;
+    });
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(INIT_OK);
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "provider.status") return (await providersPromise) as never;
+      if (method === "provider.models") return CATALOGS as never;
+      return {} as never;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ProvidersPage />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Loading providers")).toBeTruthy();
+    });
+    // Must not transiently render standalone regroup or empty state while provider.status is pending.
+    expect(screen.queryByText("No providers registered")).toBeNull();
+    expect(screen.queryByText("codex")).toBeNull();
+
+    resolveProviders(PROVIDERS);
+    await waitFor(() => {
+      expect(screen.getByText("codex")).toBeTruthy();
+    });
+  });
 });

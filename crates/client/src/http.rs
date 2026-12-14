@@ -5,13 +5,14 @@
 //! socket dependencies.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use serde::{de::DeserializeOwned, Serialize};
 use yunta_domain::id::DecisionId;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{Capability, InitializeResult, Role, PROTOCOL_VERSION};
-use yunta_protocol::rpc::{parse_frame, RpcFrame};
+use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcId, RpcRequest};
 use yunta_protocol::views::RunViewSurface;
 
 use crate::core::ClientCore;
@@ -22,9 +23,12 @@ const DEFAULT_HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
 /// Per-request timeout in seconds for remote JSON-RPC HTTP calls.
 const DEFAULT_HTTP_REQUEST_TIMEOUT_SECS: u64 = 60;
 
+/// First request ID assigned after `initialize` (which uses ID `1`).
+const FIRST_POST_INIT_RPC_ID: i64 = 2;
+
 /// Cross-platform HTTP/HTTPS JSON-RPC 2.0 client talking to a remote Yunta server.
 pub struct HttpClient {
-    core: ClientCore,
+    next_id: AtomicI64,
     base_url: String,
     bearer_token: String,
     surface_header: &'static str,
@@ -105,15 +109,16 @@ impl HttpClient {
             exe_fingerprint: None,
             maintenance_reason: None,
         };
+        let mut core = ClientCore::new(client_name, client_version, surface);
+        let init_req = core.build_initialize()?;
         let mut client = Self {
-            core: ClientCore::new(client_name, client_version, surface),
+            next_id: AtomicI64::new(FIRST_POST_INIT_RPC_ID),
             base_url,
             bearer_token: bearer_token.to_string(),
             surface_header,
             server_info: placeholder_info,
             http,
         };
-        let init_req = client.core.build_initialize()?;
         let init_resp = client.send_raw(init_req).await?;
         let parsed: InitializeResult = serde_json::from_value(init_resp)
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string()))?;
@@ -264,13 +269,13 @@ impl HttpClient {
 
     /// Calls `method` with typed `params` and deserializes the typed response `R`.
     pub async fn call<P: Serialize, R: DeserializeOwned>(
-        &mut self,
+        &self,
         method: &str,
         params: &P,
     ) -> Result<R, ProtocolError> {
         let raw_params = serde_json::to_value(params)
             .map_err(|e| ProtocolError::invalid("serialize_params", e.to_string()))?;
-        let req = self.core.build_raw_request(method, raw_params);
+        let req = self.build_request(method, raw_params);
         let val = self.send_raw(req).await?;
         serde_json::from_value(val)
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string()))
@@ -278,12 +283,17 @@ impl HttpClient {
 
     /// Calls `method` with raw JSON params and returns the raw JSON result value.
     pub async fn call_raw(
-        &mut self,
+        &self,
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, ProtocolError> {
-        let req = self.core.build_raw_request(method, params);
+        let req = self.build_request(method, params);
         self.send_raw(req).await
+    }
+
+    fn build_request(&self, method: &str, params: serde_json::Value) -> RpcRequest {
+        let id = RpcId::Number(self.next_id.fetch_add(1, Ordering::Relaxed));
+        RpcRequest::new(id, method, params)
     }
 
     /// Queries `GET /healthz` on the remote server and returns the parsed JSON body.
@@ -331,7 +341,7 @@ impl HttpClient {
     }
 
     async fn send_raw(
-        &mut self,
+        &self,
         req: yunta_protocol::rpc::RpcRequest,
     ) -> Result<serde_json::Value, ProtocolError> {
         let body = serde_json::to_vec(&req)

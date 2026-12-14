@@ -2483,4 +2483,217 @@ nodes:
             }
         }
     }
+
+    #[test]
+    fn start_form_preflight_failure_clears_stale_hints_dedups_settings_and_surfaces_preview_error()
+    {
+        use yunta_protocol::methods::Role;
+        use yunta_protocol::views::{
+            PreflightIssue, PreflightIssueKind, PreflightReport, RemediationAction,
+        };
+
+        let uni = TuiTheme::plain_unicode();
+        let mut app = seeded_app();
+        app.connected_role = Some(Role::Admin);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
+        let seq = app.start_form.preflight_seq;
+
+        // Multiple invalid config scopes deduplicate `"C settings"` in the status bar.
+        let _ = app.apply_news(News::PreflightLoaded {
+            request_id: seq,
+            report: PreflightReport {
+                ok: false,
+                workflow: "fragua".into(),
+                base_sha: String::new(),
+                project_initialized: true,
+                errors: vec!["person invalid".into(), "project invalid".into()],
+                warnings: Vec::new(),
+                issues: vec![
+                    PreflightIssue {
+                        kind: PreflightIssueKind::ConfigInvalid {
+                            scope: "person".into(),
+                            path: "~/.yunta/config.yaml".into(),
+                            line: Some(2),
+                            column: Some(1),
+                        },
+                        message: "bad person config".into(),
+                        fix: "fix person config".into(),
+                        remediation: Some(RemediationAction::EditConfig {
+                            scope: "person".into(),
+                        }),
+                    },
+                    PreflightIssue {
+                        kind: PreflightIssueKind::ConfigInvalid {
+                            scope: "project".into(),
+                            path: ".yunta/config.yaml".into(),
+                            line: Some(4),
+                            column: Some(1),
+                        },
+                        message: "bad project config".into(),
+                        fix: "fix project config".into(),
+                        remediation: Some(RemediationAction::EditConfig {
+                            scope: "project".into(),
+                        }),
+                    },
+                ],
+            },
+        });
+        let rendered = assert_exact_grid_geometry(&mut app, 120, 35, &uni);
+        assert_eq!(
+            rendered.matches("C settings").count(),
+            1,
+            "multiple invalid scopes must not duplicate C settings hint:\n{rendered}"
+        );
+
+        // Failed manual `r` recheck clears `start_form.preflight` so stale hints vanish.
+        app.handle_key(KeyEvent::plain(KeyCode::Char('r')), false);
+        let recheck_seq = app.start_form.preflight_seq;
+        let _ = app.apply_news(News::PreflightFailed {
+            request_id: recheck_seq,
+            error: ProtocolError::new(ErrorCode::Internal, Some("probe"), "daemon busy"),
+        });
+        assert!(app.start_form.preflight.is_none());
+        assert!(!app.start_form.preflight_loading);
+        assert!(app.start_form_remediations().is_empty());
+
+        // Dry-run init preview failure surfaces error text in `notice` without clobbering `last_error`.
+        app.init_preview_loading = true;
+        app.last_error = None;
+        let _ = app.apply_news(News::ProjectInitFailed {
+            dry_run: true,
+            error: ProtocolError::new(
+                ErrorCode::Internal,
+                Some("init_preview"),
+                "could not detect build tool",
+            ),
+        });
+        assert!(!app.init_preview_loading);
+        assert!(app.last_error.is_none());
+        assert!(app
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains("could not detect build tool")));
+
+        // Decode errors clear loading/applying flags cleanly.
+        app.start_form.preflight_loading = true;
+        app.migrations.applying = true;
+        app.migrations.loading = true;
+        let _ = app.apply_news(News::Error(ProtocolError::new(
+            ErrorCode::Internal,
+            Some("decode_response"),
+            "malformed response",
+        )));
+        assert!(!app.start_form.preflight_loading);
+        assert!(!app.migrations.applying);
+        assert!(!app.migrations.loading);
+    }
+
+    #[test]
+    fn maintenance_mode_edges_guard_overlays_clear_chords_refresh_ready_plan_and_settings_r() {
+        use yunta_protocol::views::{
+            AppliedMigrationView, DaemonStatusView, MigrationApplyResult, MigrationDomain,
+            MigrationPlanView,
+        };
+
+        let maint_status = DaemonStatusView {
+            version: "0.0.8".into(),
+            uptime_secs: 10,
+            sandbox_backend: "seatbelt".into(),
+            live_runs: 0,
+            waiting_runs: 0,
+            socket_path: "/tmp/yunta.sock".into(),
+            build_id: None,
+            exe_path: None,
+            exe_fingerprint: None,
+            instance_id: None,
+            active_clients: 1,
+            failed_deliveries: 0,
+            maintenance_reason: Some("schema drift".into()),
+        };
+        let ready_plan = MigrationPlanView {
+            ready: true,
+            maintenance_mode: false,
+            schema_version: 7,
+            supported_schema_version: 7,
+            projection_version: 1,
+            supported_projection_version: 1,
+            items: Vec::new(),
+        };
+
+        // 1. Entering Maintenance Mode while palette or help overlay is open does NOT switch screens,
+        // and still refreshes `LoadMigrationPlan` when a prior Ready plan is cached.
+        let mut app = seeded_app();
+        app.migrations.plan = Some(ready_plan.clone());
+        app.palette.open = true;
+        let follow = app.apply_news(News::DaemonStatus(maint_status.clone()));
+        assert_eq!(app.screen, ScreenId::Runs);
+        assert!(follow
+            .iter()
+            .any(|e| matches!(e, Effect::LoadMigrationPlan)));
+
+        let mut help_app = seeded_app();
+        help_app.migrations.plan = Some(ready_plan.clone());
+        help_app.show_help = true;
+        let help_follow = help_app.apply_news(News::DaemonStatus(maint_status.clone()));
+        assert_eq!(help_app.screen, ScreenId::Runs);
+        assert!(help_follow
+            .iter()
+            .any(|e| matches!(e, Effect::LoadMigrationPlan)));
+
+        // 2. Entering Maintenance Mode when idle clears pending chords and promotes Migrations.
+        let mut chord_app = seeded_app();
+        chord_app.migrations.plan = Some(ready_plan);
+        chord_app.space_chord = true;
+        chord_app.pending_g_prefix = true;
+        let chord_follow = chord_app.apply_news(News::DaemonStatus(maint_status.clone()));
+        assert_eq!(chord_app.screen, ScreenId::Migrations);
+        assert!(!chord_app.space_chord);
+        assert!(!chord_app.pending_g_prefix);
+        assert!(chord_follow
+            .iter()
+            .any(|e| matches!(e, Effect::LoadMigrationPlan)));
+
+        // 3. Pressing `r` on Settings during Maintenance Mode emits GetDaemonStatus + LoadMigrationPlan.
+        chord_app.screen = ScreenId::Settings;
+        let settings_r = chord_app.handle_key(KeyEvent::plain(KeyCode::Char('r')), false);
+        assert!(settings_r
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::GetDaemonStatus)));
+        assert!(settings_r
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::LoadMigrationPlan)));
+        assert!(!settings_r
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::GetConfig { .. })));
+
+        // 4. `MigrationsApplied { maintenance_cleared: true }` leaves workspace refresh strictly to
+        // `DaemonStatus` clear even if `daemon_status` already transitioned to Ready.
+        let mut ready_status = maint_status;
+        ready_status.maintenance_reason = None;
+        let _ = chord_app.apply_news(News::DaemonStatus(ready_status));
+        assert!(!chord_app.is_in_maintenance());
+        let apply_follow = chord_app.apply_news(News::MigrationsApplied(MigrationApplyResult {
+            ok: true,
+            applied: vec![AppliedMigrationView {
+                id: "store.sqlite.schema".into(),
+                domain: MigrationDomain::StoreSchema,
+                backup_path: None,
+                detail: "repaired".into(),
+            }],
+            remaining: Vec::new(),
+            maintenance_cleared: true,
+        }));
+        assert!(apply_follow
+            .iter()
+            .any(|e| matches!(e, Effect::GetDaemonStatus)));
+        assert!(apply_follow
+            .iter()
+            .any(|e| matches!(e, Effect::LoadMigrationPlan)));
+        assert!(!apply_follow
+            .iter()
+            .any(|e| matches!(e, Effect::ListRuns { all: true })));
+    }
 }

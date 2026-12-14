@@ -299,7 +299,12 @@ export function StartRunDialog({
         ) : null}
 
         {!maintenanceReason && !effectiveWorkflow && workflowsQuery.isSuccess ? (
-          uninitWithoutWorkflows ? (
+          projectConfigQuery.isError ? (
+            <ErrorBanner
+              error={projectConfigQuery.error}
+              onRetry={() => void projectConfigQuery.refetch()}
+            />
+          ) : uninitWithoutWorkflows ? (
             <div
               role="alert"
               aria-label="Preflight checks"
@@ -342,6 +347,10 @@ export function StartRunDialog({
                   Open Packs
                 </Button>
               </div>
+            </div>
+          ) : projectConfigQuery.isLoading ? (
+            <div role="status" className="text-caption text-ink-muted">
+              Checking project configuration…
             </div>
           ) : null
         ) : null}

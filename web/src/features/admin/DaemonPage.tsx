@@ -341,7 +341,9 @@ export function DaemonPage() {
                   <p className="text-caption">
                     Ask an administrator to run{" "}
                     <code className="rounded-xs bg-surface-base px-1.5 py-0.5 font-mono text-ink-primary">
-                      yunta migrate --apply
+                      {blockingItems.length === 0 && advisoryItems.length > 0
+                        ? "yunta migrate --apply --include-advisory"
+                        : "yunta migrate --apply"}
                     </code>{" "}
                     from the host or sign in with an Admin session.
                   </p>

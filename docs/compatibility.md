@@ -9,7 +9,7 @@ Every compatibility promise is enforced by an automated test suite in CI:
 | Promise | Automated check |
 |---|---|
 | An append-only event log written by a published release can always be read and replayed deterministically. | `crates/engine/tests/replay_corpus.rs` (canonical JSONL event-log corpus and SQLite projection rebuilds) |
-| A client and a daemon sharing the same protocol major version (`1`) interoperate cleanly, ignoring unknown additive fields and surfacing explicit version mismatches across major boundaries. | `TransportContract` across Unix socket, HTTP, and browser client framing (`crates/client`, `crates/server`) |
+| A client and a daemon using the same integer protocol version (`protocol_version = 1`) interoperate cleanly, ignoring unknown additive fields and surfacing explicit `incompatible` errors when versions differ. | `TransportContract` across Unix socket, HTTP, and browser client framing (`crates/client`, `crates/server`) |
 | Workflow and configuration YAML documents declaring `version: 1` remain valid and statically checkable. | Bundled pack and `version: 1` workflow corpus (`crates/engine/tests/replay_corpus.rs`, `cargo xtask packs`) |
 | SQLite and PostgreSQL stores migrate forward cleanly without losing events or projections. | Forward migration suites in `crates/store` |
 | Every provider CLI has an explicit supported version range checked at preflight. | `ProviderDeclaration` version ranges (`crates/providers`) and `cargo xtask canary` |
@@ -17,7 +17,7 @@ Every compatibility promise is enforced by an automated test suite in CI:
 
 ## Protocol and schema versioning
 
-- **JSON-RPC protocol:** `protocol_version` uses `major.minor` (currently `1.0`). Clients and daemons negotiate versions during `initialize`. Additive methods and optional fields increment the minor number; incompatible wire changes increment the major number.
+- **JSON-RPC protocol:** `protocol_version` is an unsigned integer (currently `1`) checked by strict equality during `initialize`; any mismatch fails immediately with `incompatible`. Additive methods and optional JSON fields preserve compatibility within `protocol_version = 1`, while breaking wire changes increment the integer version.
 - **Public schemas:** Document schemas live under `schemas/` and the complete JSON-RPC method catalog lives at `crates/protocol/schemas/methods.json`. Both are generated directly from Rust domain and protocol types and checked in CI via `cargo xtask schema --check`.
 - **Event log forward compatibility:** Event records, snapshots, receipts, and persisted configuration layers ignore unknown additive JSON fields during deserialization while YAML parsers continue rejecting unknown keys in authored files. `fold` processes every known variant explicitly and preserves `has_unknown_event` if a newer event kind is encountered during read-only inspection so older binaries never silently corrupt state. Stale or unreadable `run_snapshots` rows automatically fall back to replaying `events_for_run` from sequence 1.
 - **Database migrations:** Both `SqliteStore` (WAL mode, locked by `<data_dir>/yunta.db.lock`) and `PostgresStore` execute checksummed forward-only migrations, verify physical schema contracts and `meta.projection_version` before sealing checksums, and fail closed on tampered checksums or newer database versions. Local SQLite daemons can boot into Maintenance Mode for explicit operator recovery via `yunta migrate --apply`, while PostgreSQL deployments run explicit operator migrations via `yunta migrate --apply --postgres-url <DSN>`.

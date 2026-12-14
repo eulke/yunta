@@ -303,14 +303,8 @@ impl SlackBridge {
                         "Slack `/yunta decide` requires the 2-step confirmation modal via SlackBridgeServer",
                     ));
                 }
-                execute_bridge_command(
-                    &mut self.client,
-                    &run_id,
-                    cmd,
-                    delegated_actor,
-                    decision_id,
-                )
-                .await?;
+                execute_bridge_command(&self.client, &run_id, cmd, delegated_actor, decision_id)
+                    .await?;
                 Ok(true)
             }
         }
@@ -985,9 +979,9 @@ async fn handle_slack_events(
             if trimmed.is_empty() {
                 return (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
             }
-            let mut client = state.client.lock().await;
+            let client = state.client.lock().await;
             return match execute_bridge_command(
-                &mut client,
+                &client,
                 &run_id,
                 BridgeCommand::Say {
                     message: Some(trimmed.to_string()),
@@ -1017,8 +1011,8 @@ async fn handle_slack_events(
         ));
     }
 
-    let mut client = state.client.lock().await;
-    match execute_bridge_command(&mut client, &run_id, cmd, Some(delegated), None).await {
+    let client = state.client.lock().await;
+    match execute_bridge_command(&client, &run_id, cmd, Some(delegated), None).await {
         Ok(_) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "relayed": true, "run_id": run_id })),
@@ -1114,7 +1108,7 @@ async fn handle_slack_commands(
                 }),
             };
             let res: Result<IngestionSubmitResult, ProtocolError> = {
-                let mut client = state.client.lock().await;
+                let client = state.client.lock().await;
                 client
                     .call(
                         "ingestion.submit",
@@ -1224,8 +1218,8 @@ async fn handle_slack_commands(
                 ));
             }
             let decision_id = {
-                let mut client = state.client.lock().await;
-                match resolve_open_decision(&mut client, &run_id, decision).await {
+                let client = state.client.lock().await;
+                match resolve_open_decision(&client, &run_id, decision).await {
                     Ok(did) => did,
                     Err(err) => return map_err_response(err),
                 }
@@ -1273,10 +1267,8 @@ async fn handle_slack_commands(
                 external_account_id: form.user_id,
                 webhook_event_id: format!("slack:cmd:{event_suffix}"),
             };
-            let mut client = state.client.lock().await;
-            match execute_bridge_command(&mut client, &run_id, live_cmd, Some(delegated), None)
-                .await
-            {
+            let client = state.client.lock().await;
+            match execute_bridge_command(&client, &run_id, live_cmd, Some(delegated), None).await {
                 Ok(_) => (
                     StatusCode::OK,
                     Json(json!({
@@ -1498,7 +1490,7 @@ async fn open_slack_confirmation_modal(
     }
 
     let fetched = {
-        let mut client = state.client.lock().await;
+        let client = state.client.lock().await;
         let run: Result<RunView, ProtocolError> = client
             .call(
                 "run.get",
@@ -1734,7 +1726,7 @@ async fn handle_slack_view_submission(
         DecisionView,
         yunta_protocol::views::DaemonStatusView,
     ) = {
-        let mut client = state.client.lock().await;
+        let client = state.client.lock().await;
         let live_run: RunView = match client
             .call(
                 "run.get",
@@ -1815,7 +1807,7 @@ async fn handle_slack_view_submission(
         delegated_actor: Some(delegated),
         expected_revision: Some(pending.review_rev),
     };
-    let mut client = state.client.lock().await;
+    let client = state.client.lock().await;
     let res: Result<RunView, ProtocolError> =
         client.call("decision.resolve", &resolve_params).await;
     match res {

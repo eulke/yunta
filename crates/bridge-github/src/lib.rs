@@ -387,14 +387,8 @@ impl GitHubBridge {
                 if matches!(cmd, BridgeCommand::Run { .. }) {
                     return Ok(false);
                 }
-                execute_bridge_command(
-                    &mut self.client,
-                    &run_id,
-                    cmd,
-                    delegated_actor,
-                    decision_id,
-                )
-                .await?;
+                execute_bridge_command(&self.client, &run_id, cmd, delegated_actor, decision_id)
+                    .await?;
                 Ok(true)
             }
         }

@@ -456,11 +456,11 @@ export function useRunVerify(runId: string, enabled = true) {
   });
 }
 
-export function useDecision(params: DecisionGetParams) {
+export function useDecision(params: DecisionGetParams, enabled = true) {
   return useQuery({
     queryKey: queryKeys.decision(params.run_id, params.decision_id),
     queryFn: () => yuntaClient.call("decision.get", params),
-    enabled: params.run_id.length > 0 && params.decision_id.length > 0,
+    enabled: enabled && params.run_id.length > 0 && params.decision_id.length > 0,
     staleTime: 5_000,
   });
 }
@@ -499,7 +499,7 @@ export function useWorkflows(enabled = true) {
   });
 }
 
-export function useWorkflowGraph(workflow: string | null, runId: string | null) {
+export function useWorkflowGraph(workflow: string | null, runId: string | null, enabled = true) {
   return useQuery({
     queryKey: queryKeys.workflowGraph(workflow, runId),
     queryFn: () =>
@@ -507,32 +507,34 @@ export function useWorkflowGraph(workflow: string | null, runId: string | null) 
         workflow,
         run_id: runId,
       }),
-    enabled: Boolean(workflow || runId),
+    enabled: enabled && Boolean(workflow || runId),
     staleTime: 10_000,
   });
 }
 
-export function useMergeQueue(projectId?: string) {
+export function useMergeQueue(projectId?: string, enabled = true) {
   return useQuery({
     queryKey: queryKeys.mergeQueue(projectId),
     queryFn: () =>
       yuntaClient.call("merge_queue.status", projectId ? { project_id: projectId } : {}),
+    enabled,
     staleTime: 10_000,
   });
 }
 
-export function useMergeQueueVerify(itemId: string | null) {
+export function useMergeQueueVerify(itemId: string | null, enabled = true) {
   return useQuery({
     queryKey: queryKeys.mergeQueueVerify(itemId ?? ""),
     queryFn: () => yuntaClient.call("merge_queue.verify", { item_id: itemId ?? "" }),
-    enabled: Boolean(itemId),
+    enabled: enabled && Boolean(itemId),
   });
 }
 
-export function useInitiatives() {
+export function useInitiatives(enabled = true) {
   return useQuery({
     queryKey: queryKeys.initiatives,
     queryFn: () => yuntaClient.call("initiative.list", {}),
+    enabled,
     staleTime: 10_000,
   });
 }
@@ -719,7 +721,7 @@ export function useKnowledgeSources(enabled = true) {
   });
 }
 
-export function useKnowledgeSearch(query: string, sourceId?: string) {
+export function useKnowledgeSearch(query: string, sourceId?: string, enabled = true) {
   const trimmed = query.trim();
   return useQuery({
     queryKey: queryKeys.knowledgeSearch(trimmed, sourceId),
@@ -731,16 +733,16 @@ export function useKnowledgeSearch(query: string, sourceId?: string) {
       };
       return yuntaClient.call("knowledge.search", params);
     },
-    enabled: trimmed.length > 0,
+    enabled: enabled && trimmed.length > 0,
     staleTime: 10_000,
   });
 }
 
-export function useKnowledgeDoc(params: KnowledgeGetParams | null) {
+export function useKnowledgeDoc(params: KnowledgeGetParams | null, enabled = true) {
   return useQuery({
     queryKey: queryKeys.knowledgeDoc(params?.source_id ?? "", params?.path ?? ""),
     queryFn: () => yuntaClient.call("knowledge.get", params ?? { source_id: "", path: "" }),
-    enabled: Boolean(params && params.source_id.length > 0 && params.path.length > 0),
+    enabled: enabled && Boolean(params && params.source_id.length > 0 && params.path.length > 0),
     staleTime: 30_000,
   });
 }

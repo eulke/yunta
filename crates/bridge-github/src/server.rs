@@ -583,7 +583,7 @@ async fn resolve_run_for_issue_or_pr(
         if let Some(id) = extract_run_marker(hint) {
             // Verify ownership on the daemon before trusting an untrusted HTML marker.
             let verified = {
-                let mut client = state.client.lock().await;
+                let client = state.client.lock().await;
                 client
                     .call::<_, RunView>("run.get", &RunIdParams { run_id: id.clone() })
                     .await
@@ -605,7 +605,7 @@ async fn resolve_run_for_issue_or_pr(
         }
     }
     let page: Page<RunView> = {
-        let mut client = state.client.lock().await;
+        let client = state.client.lock().await;
         client
             .call(
                 "run.list",
@@ -734,7 +734,7 @@ async fn dispatch_github_webhook(
                 }),
             };
             let res: IngestionSubmitResult = {
-                let mut client = state.client.lock().await;
+                let client = state.client.lock().await;
                 let res: IngestionSubmitResult = client
                     .call(
                         "ingestion.submit",
@@ -841,7 +841,7 @@ async fn dispatch_github_webhook(
                     }),
                 };
                 let res: IngestionSubmitResult = {
-                    let mut client = state.client.lock().await;
+                    let client = state.client.lock().await;
                     let res: IngestionSubmitResult = client
                         .call(
                             "ingestion.submit",
@@ -896,8 +896,8 @@ async fn dispatch_github_webhook(
                 external_account_id: actor,
                 webhook_event_id: event_id,
             };
-            let mut client = state.client.lock().await;
-            execute_bridge_command(&mut client, &run_id, cmd, Some(delegated), None).await?;
+            let client = state.client.lock().await;
+            execute_bridge_command(&client, &run_id, cmd, Some(delegated), None).await?;
             Ok(json!({ "ok": true, "relayed": true, "run_id": run_id }))
         }
         "pull_request_review" | "pull_request" => {
@@ -982,7 +982,7 @@ async fn dispatch_github_webhook(
                 return Ok(json!({ "ok": true, "ignored": "untracked_pr", "fork": false }));
             };
             let sync_res: Result<RunView, ProtocolError> = {
-                let mut client = state.client.lock().await;
+                let client = state.client.lock().await;
                 client
                     .call(
                         "run.sync",

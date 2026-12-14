@@ -452,7 +452,7 @@ pub enum BridgeCommandOutcome {
 /// Resolves the target open decision on `run_id`, refusing with a clear listing
 /// when more than one decision is open and neither `explicit` nor `--decision` was provided.
 pub async fn resolve_open_decision(
-    client: &mut HttpClient,
+    client: &HttpClient,
     run_id: &RunId,
     explicit: Option<DecisionId>,
 ) -> Result<DecisionId, ProtocolError> {
@@ -499,7 +499,7 @@ pub async fn resolve_open_decision(
 /// Resolves the target live session on `run_id`, refusing with a clear listing
 /// when more than one live session is active and `--session` was omitted.
 pub async fn resolve_live_session(
-    client: &mut HttpClient,
+    client: &HttpClient,
     run_id: &RunId,
     selector: Option<&str>,
 ) -> Result<Option<SessionId>, ProtocolError> {
@@ -571,7 +571,7 @@ pub async fn resolve_live_session(
 /// Executes any live-run [`BridgeCommand`] against `run_id` over `client`,
 /// attaching `delegated_actor` and enforcing single-decision / single-session disambiguation.
 pub async fn execute_bridge_command(
-    client: &mut HttpClient,
+    client: &HttpClient,
     run_id: &RunId,
     cmd: BridgeCommand,
     delegated_actor: Option<DelegatedActor>,
@@ -779,7 +779,7 @@ pub fn primary_decision_anchor(decision: &DecisionView) -> (Option<String>, Opti
 /// Mints a short-lived single-use `gate_link` token (`Role::Viewer`, 15m TTL) and
 /// builds an encoded deep-link URL targeting `run_id` and `decision_id` on `public_url`.
 pub async fn mint_gate_link(
-    client: &mut HttpClient,
+    client: &HttpClient,
     public_url: &str,
     run_id: &RunId,
     decision_id: &DecisionId,
@@ -792,7 +792,7 @@ pub async fn mint_gate_link(
 /// builds an encoded deep-link URL targeting `run_id` and `decision_id` while
 /// preserving optional `place` and `lines` deep-link anchor query parameters.
 pub async fn mint_gate_link_with_anchor(
-    client: &mut HttpClient,
+    client: &HttpClient,
     public_url: &str,
     run_id: &RunId,
     decision_id: &DecisionId,
@@ -873,7 +873,7 @@ pub async fn run_event_poller<F, Fut>(
             return;
         }
         let page_res: Result<EventsSincePage, ProtocolError> = {
-            let mut guard = client.lock().await;
+            let guard = client.lock().await;
             guard
                 .call(
                     "events.since",
@@ -909,7 +909,7 @@ pub async fn run_event_poller<F, Fut>(
                 };
                 if ack_target > cursor.unwrap_or(0) {
                     let ack_res: Result<AckResult, ProtocolError> = {
-                        let mut guard = client.lock().await;
+                        let guard = client.lock().await;
                         guard
                             .call(
                                 "events.ack",

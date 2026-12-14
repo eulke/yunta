@@ -145,7 +145,7 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
     };
 
     // Run A: CLI note.
-    let mut cli_a = HttpClient::connect(
+    let cli_a = HttpClient::connect(
         &srv_a.local_addr().to_string(),
         &tok_a,
         "cli",
@@ -172,7 +172,7 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
         .unwrap();
 
     // Run B: Slack card + unauthorized rejection + `/yunta note` + button click.
-    let mut cli_b = HttpClient::connect(
+    let cli_b = HttpClient::connect(
         &srv_b.local_addr().to_string(),
         &tok_b,
         "cli",
@@ -1588,13 +1588,13 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
     };
 
     // Run A: CLI start (alice) + note & approve (bob, matching delegated Slack identity).
-    let mut cli_starter_a =
+    let cli_starter_a =
         HttpClient::connect(&ep_a, &cli_starter_tok_a, "cli", "0.1.0", Surface::Cli)
             .await
             .unwrap();
     let run_a: RunView = cli_starter_a.call("run.start", &req).await.unwrap();
     let dec_a = run_a.decisions.iter().find(|d| d.open).unwrap().id.clone();
-    let mut cli_a = HttpClient::connect(&ep_a, &cli_approver_tok_a, "cli", "0.1.0", Surface::Cli)
+    let cli_a = HttpClient::connect(&ep_a, &cli_approver_tok_a, "cli", "0.1.0", Surface::Cli)
         .await
         .unwrap();
     let _: DecisionView = cli_a
@@ -1629,7 +1629,7 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
 
     // Run B: started under Surface::Bridge, then exercised via Web GateLink + bidirectional
     // `/internal/opened-places` + Slack slash `/yunta note` + Slack 2-step confirmation modal.
-    let mut starter_b = HttpClient::connect(
+    let starter_b = HttpClient::connect(
         &ep_b,
         &admin_tok_b,
         "slack-starter",

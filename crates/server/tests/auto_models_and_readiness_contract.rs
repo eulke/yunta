@@ -953,21 +953,32 @@ async fn async_model_resolved_updates_run_view_and_receipt_and_parked_resume_mat
         )
         .unwrap();
 
-        let forge = Arc::new(InMemoryForge::new());
-        let engine = Engine::open(repo, person, data, forge, fixed_clock(), true).unwrap();
+        let forge: Arc<dyn yunta_forge::port::ForgePort> = Arc::new(InMemoryForge::new());
+        let engine = Engine::open(
+            repo.clone(),
+            person.clone(),
+            data.clone(),
+            Arc::clone(&forge),
+            fixed_clock(),
+            true,
+        )
+        .unwrap();
         let seen_specs = Arc::new(Mutex::new(Vec::new()));
         let turn_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let seen_clone = Arc::clone(&seen_specs);
-        let turns_clone = Arc::clone(&turn_count);
-        let handle_str = handle.to_string();
-        engine.set_provider_factory(Arc::new(move |_| {
-            Box::new(ModelAndResumeRecordingDriver {
-                resolved_model: "claude-sonnet-5-5".to_string(),
-                resume_handle: handle_str.clone(),
-                seen_specs: Arc::clone(&seen_clone),
-                turn_count: Arc::clone(&turns_clone),
+        let make_factory = || {
+            let seen_clone = Arc::clone(&seen_specs);
+            let turns_clone = Arc::clone(&turn_count);
+            let handle_str = handle.to_string();
+            Arc::new(move |_: ProviderKind| -> Box<dyn ProviderRuntime> {
+                Box::new(ModelAndResumeRecordingDriver {
+                    resolved_model: "claude-sonnet-5-5".to_string(),
+                    resume_handle: handle_str.clone(),
+                    seen_specs: Arc::clone(&seen_clone),
+                    turn_count: Arc::clone(&turns_clone),
+                })
             })
-        }));
+        };
+        engine.set_provider_factory(make_factory());
 
         // First run parks on `ask` question; verify async `SessionModelResolved` updated `RunView`.
         let parked = engine
@@ -993,10 +1004,16 @@ async fn async_model_resolved_updates_run_view_and_receipt_and_parked_resume_mat
             .id
             .clone();
 
-        // Answer question -> session must resume natively with original handle despite resolved concrete model!
+        // Simulate a real daemon restart: drop the first Engine and reopen fresh from SQLite.
+        drop(engine);
+        let restarted = Engine::open(repo, person, data, forge, fixed_clock(), true).unwrap();
+        restarted.set_provider_factory(make_factory());
+
+        // Answer question after restart -> session must resume natively with original handle
+        // despite resolved concrete model and without spurious handover degradation!
         let mut answers = std::collections::BTreeMap::new();
         answers.insert("confirm".to_string(), json!(true));
-        let finished = engine
+        let finished = restarted
             .resolve_decision(
                 &yunta_protocol::methods::DecisionResolveParams {
                     run_id: parked.id.clone(),
@@ -1017,7 +1034,7 @@ async fn async_model_resolved_updates_run_view_and_receipt_and_parked_resume_mat
         assert_eq!(
             recorded.len(),
             2,
-            "{label}: expected initial open + native resume"
+            "{label}: expected initial open + native resume across daemon restart"
         );
         assert_eq!(
             recorded[0],
@@ -1030,10 +1047,20 @@ async fn async_model_resolved_updates_run_view_and_receipt_and_parked_resume_mat
                 Some("high".to_string()),
                 Some(handle.to_string())
             ),
-            "{label}: parked session must natively resume with saved handle"
+            "{label}: parked session must natively resume across restart with saved handle"
         );
 
-        let receipt = engine.get_receipt(&parked.id).unwrap();
+        let events = restarted.events_for_run(&parked.id).unwrap();
+        assert!(
+            !events.iter().any(|e| matches!(
+                &e.body,
+                yunta_domain::event::EventBody::CapabilityDegraded { capability, .. }
+                    if capability == "resume"
+            )),
+            "{label}: native resume across daemon restart must not emit resume CapabilityDegraded"
+        );
+
+        let receipt = restarted.get_receipt(&parked.id).unwrap();
         assert_eq!(
             receipt.sessions.first().map(|s| s.model.as_str()),
             Some("claude-sonnet-5-5"),
@@ -1613,5 +1640,196 @@ done
     assert_eq!(
         std::fs::read_to_string(&spawn_log).unwrap().lines().count(),
         1
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_viewer_four_method_matrix_leaks_zero_host_paths_person_items_or_spawns() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = TempDir::new().unwrap();
+    let sentinel = "secret-host-mount-7741";
+    let base = tmp.path().join(sentinel);
+    let repo = base.join("repo");
+    let person = base.join("person-layer");
+    let data = base.join("data-store");
+    let spy_bin = base.join("spy-bin");
+    std::fs::create_dir_all(repo.join(".yunta/workflows")).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&spy_bin).unwrap();
+    std::fs::write(repo.join("README.md"), "viewer matrix\n").unwrap();
+    std::fs::write(
+        repo.join(".yunta/workflows/demo.yaml"),
+        simple_agent_workflow("builder"),
+    )
+    .unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "t@yunta.invalid"][..],
+        &["config", "user.name", "T"][..],
+        &["add", "."][..],
+        &["commit", "-m", "init"][..],
+    ] {
+        let st = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+
+    // Install spy executables for every built-in CLI provider; none may be spawned by remote Viewer!
+    let spawn_log = base.join("provider-spawns.log");
+    for bin_name in ["codex", "claude", "agy"] {
+        let bin_path = spy_bin.join(bin_name);
+        std::fs::write(
+            &bin_path,
+            format!(
+                "#!/bin/sh\nprintf '{bin_name}\\n' >> '{}'\nexit 0\n",
+                spawn_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let forge = Arc::new(InMemoryForge::new());
+    let engine = Arc::new(
+        Engine::open(
+            repo.clone(),
+            person.clone(),
+            data.clone(),
+            forge,
+            fixed_clock(),
+            true,
+        )
+        .unwrap(),
+    );
+    engine.set_provider_search_path(format!("{}:/usr/bin:/bin", spy_bin.display()));
+    let disp = Dispatcher::new(engine, base.join("yunta.sock"), "local-admin".into()).unwrap();
+
+    // Test both:
+    // Pass 1: stale pinned project + person configs (exercises `config.project.*` vs hidden `config.person.*`).
+    // Pass 2: invalid project + invalid person configs (exercises redaction of error paths/messages).
+    let passes = [
+        (
+            "stale-valid",
+            "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: claude-sonnet-4-6\n",
+            "version: 1\nrunners:\n  personal:\n    provider: codex\n    model: gpt-5.3-codex\n",
+        ),
+        (
+            "invalid-layers",
+            "version: 1\nrunners:\n  builder:\n    provider: claude\n    effort: bogus-level\n",
+            "version: 1\nunknown_person_top_key: 42\n",
+        ),
+    ];
+
+    let tmp_root_str = tmp.path().to_string_lossy().to_string();
+    let repo_str = repo.to_string_lossy().to_string();
+    let person_str = person.to_string_lossy().to_string();
+    let data_str = data.to_string_lossy().to_string();
+
+    for (label, proj_yaml, person_yaml) in passes {
+        std::fs::write(repo.join(".yunta/config.yaml"), proj_yaml).unwrap();
+        std::fs::write(person.join("config.yaml"), person_yaml).unwrap();
+
+        let viewer_ok_calls = [
+            ("provider.models", json!({})),
+            ("config.check", json!({})),
+            ("migration.plan", json!({})),
+        ];
+
+        for (method, params) in viewer_ok_calls {
+            let val = call_rpc(&disp, &remote_viewer(), method, params)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("{label}/{method}: expected Ok for remote Viewer, got {e:?}")
+                });
+            let raw = serde_json::to_string(&val).unwrap();
+            for secret_frag in [
+                sentinel,
+                tmp_root_str.as_str(),
+                repo_str.as_str(),
+                person_str.as_str(),
+                data_str.as_str(),
+                "config.person.",
+                "person-layer",
+                "data-store",
+            ] {
+                assert!(
+                    !raw.contains(secret_frag),
+                    "{label}/{method}: remote Viewer leaked forbidden fragment `{secret_frag}` in payload: {raw}"
+                );
+            }
+        }
+
+        // `run.preflight` requires Role::Runner: remote Viewer is denied with zero host path leak,
+        // and remote Runner receives a redacted PreflightReport with zero host path leak or spawns!
+        let viewer_pf_err = call_rpc(
+            &disp,
+            &remote_viewer(),
+            "run.preflight",
+            json!({ "workflow": "demo" }),
+        )
+        .await
+        .expect_err("remote Viewer must be denied run.preflight");
+        assert_eq!(viewer_pf_err.code, ErrorCode::Forbidden);
+        assert_eq!(viewer_pf_err.rule.as_deref(), Some("role_denied"));
+        let err_raw = format!("{viewer_pf_err:?}");
+        for secret_frag in [
+            sentinel,
+            tmp_root_str.as_str(),
+            repo_str.as_str(),
+            person_str.as_str(),
+            data_str.as_str(),
+        ] {
+            assert!(!err_raw.contains(secret_frag));
+        }
+
+        let runner_pf_val = call_rpc(
+            &disp,
+            &remote_runner(),
+            "run.preflight",
+            json!({ "workflow": "demo" }),
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!("{label}/run.preflight: expected Ok for remote Runner, got {e:?}")
+        });
+        let runner_raw = serde_json::to_string(&runner_pf_val).unwrap();
+        for secret_frag in [
+            sentinel,
+            tmp_root_str.as_str(),
+            repo_str.as_str(),
+            person_str.as_str(),
+            data_str.as_str(),
+            "config.person.",
+            "person-layer",
+            "data-store",
+        ] {
+            assert!(
+                !runner_raw.contains(secret_frag),
+                "{label}/run.preflight: remote Runner leaked forbidden fragment `{secret_frag}` in payload: {runner_raw}"
+            );
+        }
+    }
+
+    assert!(
+        !spawn_log.exists(),
+        "remote Viewer calls across all 4 methods must trigger ZERO host subprocess spawns"
+    );
+
+    // Positive control: a local Admin `provider.models` call DOES spawn the spy codex binary,
+    // proving the zero-spawn check above is non-vacuous.
+    let _local_models = call_rpc(&disp, &local_admin(), "provider.models", json!({}))
+        .await
+        .unwrap();
+    let logged = std::fs::read_to_string(&spawn_log)
+        .expect("local Admin provider.models must invoke the spy codex binary");
+    assert!(
+        logged.lines().any(|l| l.trim() == "codex"),
+        "expected positive-control codex spawn entry in spy log, got: {logged:?}"
     );
 }

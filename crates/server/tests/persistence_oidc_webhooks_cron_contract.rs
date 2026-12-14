@@ -1154,7 +1154,7 @@ async fn oidc_jwks_verification_rs256_es256_eddsa_and_real_pkce_device_login() {
     assert_eq!(loaded.token, pkce_res.token);
 
     // Authenticate real HttpClient RPC calls with the OIDC JWT!
-    let mut http_client = HttpClient::connect(
+    let http_client = HttpClient::connect(
         &server_url,
         &loaded.token,
         "yunta-test",

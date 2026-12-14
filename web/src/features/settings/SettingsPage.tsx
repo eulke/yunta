@@ -442,17 +442,17 @@ function ConfigYamlEditorCard({
                   ) : initPreviewQuery.data ? (
                     <div className="space-y-2 rounded-sm border border-border-subtle bg-surface-base p-3 text-caption">
                       <dl className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                        <div>
+                        <div className="min-w-0">
                           <dt className="text-ink-muted">Detected providers</dt>
-                          <dd className="font-mono text-ink-primary">
+                          <dd className="font-mono text-ink-primary break-words">
                             {initPreviewQuery.data.detected_providers.length > 0
                               ? initPreviewQuery.data.detected_providers.join(", ")
                               : "none detected"}
                           </dd>
                         </div>
-                        <div>
+                        <div className="min-w-0">
                           <dt className="text-ink-muted">Test command</dt>
-                          <dd className="font-mono text-ink-primary">
+                          <dd className="font-mono text-ink-primary break-words">
                             {initPreviewQuery.data.test_command}
                           </dd>
                         </div>

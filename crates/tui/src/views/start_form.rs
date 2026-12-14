@@ -113,31 +113,36 @@ fn build_start_hints(app: &TuiApp) -> String {
             .to_string();
     }
     let mut parts: Vec<&'static str> = Vec::new();
+    let mut push_part = |part: &'static str| {
+        if !parts.contains(&part) {
+            parts.push(part);
+        }
+    };
     for rem in &rems {
         match rem {
             RemediationAction::InitProject => {
                 if app.is_admin() {
-                    parts.push("I init project");
+                    push_part("I init project");
                     if app.init_preview.is_some() {
-                        parts.push("v yaml");
+                        push_part("v yaml");
                     }
                 } else {
-                    parts.push("C view settings");
+                    push_part("C view settings");
                 }
             }
-            RemediationAction::EditConfig { .. } => parts.push("C settings"),
-            RemediationAction::RunMigrate => parts.push("M migrations"),
-            RemediationAction::CheckProviders => parts.push("P providers"),
+            RemediationAction::EditConfig { .. } => push_part("C settings"),
+            RemediationAction::RunMigrate => push_part("M migrations"),
+            RemediationAction::CheckProviders => push_part("P providers"),
             RemediationAction::InspectWorkflow { workflow } if !workflow.is_empty() => {
-                parts.push("e $EDITOR");
+                push_part("e $EDITOR");
             }
             RemediationAction::InspectWorkflow { .. } => {}
         }
     }
-    parts.push("i request");
-    parts.push("J/K scroll");
-    parts.push("r recheck");
-    parts.push("Esc back");
+    push_part("i request");
+    push_part("J/K scroll");
+    push_part("r recheck");
+    push_part("Esc back");
     parts.join(" | ")
 }
 
@@ -455,7 +460,7 @@ fn append_preflight_lines(
                             if let Some(RemediationAction::EditConfig { scope: target }) =
                                 &issue.remediation
                             {
-                                if is_editable_settings_scope(target) {
+                                if TuiApp::editable_settings_scope(target).is_some() {
                                     lines.push(Line::from(Span::styled(
                                         truncate_to_width(
                                             &format!("[C] Open {target} Settings"),
@@ -629,10 +634,6 @@ fn append_init_callout_lines(
     }
 }
 
-fn is_editable_settings_scope(scope: &str) -> bool {
-    matches!(scope, "project" | "person" | "organization" | "org")
-}
-
 fn remediation_cta_label(rem: &RemediationAction, is_admin: bool) -> Option<String> {
     match rem {
         RemediationAction::InitProject => Some(if is_admin {
@@ -641,7 +642,7 @@ fn remediation_cta_label(rem: &RemediationAction, is_admin: bool) -> Option<Stri
             "[C] View Project Settings (read-only)".to_string()
         }),
         RemediationAction::EditConfig { scope } => {
-            is_editable_settings_scope(scope).then(|| format!("[C] Open {scope} Settings"))
+            TuiApp::editable_settings_scope(scope).map(|_| format!("[C] Open {scope} Settings"))
         }
         RemediationAction::CheckProviders => Some("[P] Check Providers".to_string()),
         RemediationAction::RunMigrate => Some("[M] Open Migrations".to_string()),

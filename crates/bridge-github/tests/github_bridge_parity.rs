@@ -174,7 +174,7 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
     };
 
     // Run A: CLI note.
-    let mut cli_a = HttpClient::connect(
+    let cli_a = HttpClient::connect(
         &srv_a.local_addr().to_string(),
         &tok_a,
         "cli",
@@ -201,7 +201,7 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
         .unwrap();
 
     // Run B: GitHub bridge `/yunta note plan Tighter scope.`.
-    let mut cli_b = HttpClient::connect(
+    let cli_b = HttpClient::connect(
         &srv_b.local_addr().to_string(),
         &tok_b,
         "cli",
@@ -374,7 +374,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
     let remote_endpoint = remote.local_addr().to_string();
 
     // Verify BridgeRelay without delegated_actor cannot mutate or approve as itself.
-    let mut raw_relay = HttpClient::connect(
+    let raw_relay = HttpClient::connect(
         &remote_endpoint,
         &relay_tok,
         "gh-relay-test",
@@ -595,7 +595,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
     // Redeem an anchored GateLink URL (`?t=...&place=task:auth&lines=12-24`) against remote HTTP server:
     // strips `t`, preserves `?place=&lines=` across 303 See Other, and rejects second use with 401!
     let anchored_url = yunta_client::bridge::mint_gate_link_with_anchor(
-        &mut raw_relay,
+        &raw_relay,
         &format!("http://{remote_endpoint}"),
         &yunta_domain::id::RunId::parse(&run_id_str).unwrap(),
         &disp
@@ -1112,7 +1112,7 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
     };
 
     // Run A: CLI drives start -> note -> approve -> PR sync -> Finished.
-    let mut cli_a = HttpClient::connect(
+    let cli_a = HttpClient::connect(
         &srv_a.local_addr().to_string(),
         &tok_a,
         "cli",
@@ -1173,7 +1173,7 @@ async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_b
     )
     .await
     .unwrap();
-    let mut gh_client = HttpClient::connect(
+    let gh_client = HttpClient::connect(
         &srv_b.local_addr().to_string(),
         &tok_b,
         "github-bridge",

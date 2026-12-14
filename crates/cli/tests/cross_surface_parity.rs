@@ -19,7 +19,8 @@
 #[cfg(unix)]
 mod unix_cross_surface_parity {
     use std::net::SocketAddr;
-    use std::path::Path;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     use serde_json::{json, Value};
@@ -31,21 +32,24 @@ mod unix_cross_surface_parity {
     use yunta::SocketRpcTransport;
     use yunta_client::socket::{connect_local_daemon_with_handoff, LocalDaemonConnectOptions};
     use yunta_domain::document::Part;
-    use yunta_domain::event::{Event, Surface};
+    use yunta_domain::event::{Event, EventBody, Surface};
     use yunta_domain::id::{DecisionId, OptionId, RunId, Timestamp};
     use yunta_engine::engine::{Clock, Engine};
     use yunta_forge::port::{InMemoryForge, PullRequestState};
     use yunta_mcp::McpServer;
     use yunta_protocol::methods::{
-        DecisionNoteParams, DecisionResolveParams, Role, RunActionParams, RunRequest,
-        TokenCreateParams, TokenPurpose,
+        DecisionNoteParams, DecisionResolveParams, ProjectInitParams, Role, RunActionParams,
+        RunRequest, TokenCreateParams, TokenPurpose,
     };
-    use yunta_protocol::views::{ExpectedRevision, RunView, WorkflowPlace};
+    use yunta_protocol::views::{
+        ExpectedRevision, PreflightIssueKind, PreflightReport, ProjectInitView, RunView,
+        WorkflowPlace,
+    };
     use yunta_server::dispatch::Dispatcher;
     use yunta_server::http::RemoteServer;
     use yunta_server::socket::LocalDaemon;
     use yunta_testkit::parity::{assert_canonical_event_logs_match, CanonicalizeOptions};
-    use yunta_tui::{execute_effect, Effect, ScreenId, TuiApp};
+    use yunta_tui::{execute_effect, Effect, News, ScreenId, TuiApp};
 
     fn fixed_clock() -> Clock {
         Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
@@ -741,6 +745,535 @@ nodes:
             cli_events.len()
         );
 
+        let opts = CanonicalizeOptions::default();
+        for (label, events, surface) in [
+            ("mcp", &mcp_events, Surface::Mcp),
+            ("tui", &tui_events, Surface::Tui),
+            ("web", &web_events, Surface::Web),
+            ("desktop", &desktop_events, Surface::Desktop),
+        ] {
+            assert_canonical_event_logs_match(
+                "cli",
+                &cli_events,
+                Surface::Cli,
+                label,
+                events,
+                surface,
+                opts,
+            );
+        }
+    }
+
+    const ONBOARD_AUTO_WF: &str = r#"
+version: 1
+description: Auto-model onboarding parity workflow
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  plan:
+    kind: agent
+    prompt: Draft a minimal onboarding plan.
+    outputs: { tasks: tasks }
+  finish:
+    kind: command
+    after: [plan]
+    permissions: read
+    script: "printf 'auto-onboard-ok\n'"
+"#;
+
+    const RESOLVED_AUTO_MODEL: &str = "claude-auto-resolved-2026";
+
+    struct UninitDaemonFixture {
+        daemon: LocalDaemon,
+        dispatcher: Arc<Dispatcher>,
+        engine: Arc<Engine>,
+        project_dir: PathBuf,
+        data_dir: PathBuf,
+    }
+
+    async fn setup_uninitialized_daemon(
+        root: &Path,
+        fake_bin_dir: &Path,
+        label: &str,
+    ) -> UninitDaemonFixture {
+        let proj = root.join(format!("uninit-{label}-proj"));
+        let person = root.join(format!("uninit-{label}-person"));
+        let data = root.join(format!("uninit-{label}-data"));
+        let sock = root.join(format!("uninit-{label}.sock"));
+        std::fs::create_dir_all(proj.join(".yunta/workflows")).unwrap();
+        std::fs::create_dir_all(&person).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        // Deliberately DO NOT write `.yunta/config.yaml`!
+        std::fs::write(proj.join("README.md"), "uninit parity repo\n").unwrap();
+        std::fs::write(
+            proj.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join(".yunta/workflows/onboard.yaml"), ONBOARD_AUTO_WF).unwrap();
+        for git_args in [
+            &["init", "-b", "main"][..],
+            &["add", "."][..],
+            &["commit", "-m", "init"][..],
+        ] {
+            let st = std::process::Command::new("git")
+                .current_dir(&proj)
+                .env("GIT_AUTHOR_NAME", "Yunta")
+                .env("GIT_AUTHOR_EMAIL", "yunta@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Yunta")
+                .env("GIT_COMMITTER_EMAIL", "yunta@example.invalid")
+                .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+                .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+                .args(git_args)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+
+        let forge = Arc::new(InMemoryForge::new());
+        let engine = Arc::new(
+            Engine::open(
+                proj.clone(),
+                person,
+                data.clone(),
+                forge,
+                fixed_clock(),
+                true,
+            )
+            .unwrap(),
+        );
+        engine.set_provider_search_path(fake_bin_dir.to_string_lossy().to_string());
+        engine.set_provider_factory(
+            yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_with_resolved_model_factory(
+                RESOLVED_AUTO_MODEL,
+            ),
+        );
+        let dispatcher =
+            Arc::new(Dispatcher::new(engine.clone(), sock.clone(), "alice".to_string()).unwrap());
+        let daemon = LocalDaemon::bind(sock, dispatcher.clone()).await.unwrap();
+        UninitDaemonFixture {
+            daemon,
+            dispatcher,
+            engine,
+            project_dir: proj,
+            data_dir: data,
+        }
+    }
+
+    fn assert_project_not_initialized_report(surface: &str, report: &PreflightReport) {
+        assert!(
+            !report.ok && !report.project_initialized,
+            "{surface}: expected blocked uninitialized preflight report, got {report:?}"
+        );
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| matches!(i.kind, PreflightIssueKind::ProjectNotInitialized)),
+            "{surface}: missing PreflightIssueKind::ProjectNotInitialized in {report:?}"
+        );
+    }
+
+    fn assert_starter_config_has_zero_hardcoded_models(surface: &str, yaml: &str) {
+        assert!(
+            yaml.contains("provider: claude"),
+            "{surface}: expected detected claude provider in starter config:\n{yaml}"
+        );
+        for forbidden in ["model:", "claude-", "gpt-", "gemini-"] {
+            assert!(
+                !yaml.to_ascii_lowercase().contains(forbidden),
+                "{surface}: starter config must not contain hardcoded `{forbidden}`:\n{yaml}"
+            );
+        }
+    }
+
+    fn assert_auto_model_run_artifacts(
+        surface: &str,
+        fix: &UninitDaemonFixture,
+        run_id: &RunId,
+        events: &[Event],
+    ) {
+        let created = events
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::RunCreated { spend_project, .. } => spend_project.as_deref(),
+                _ => None,
+            })
+            .expect("RunCreated.spend_project must be populated");
+        assert!(
+            !created.is_empty(),
+            "{surface}: RunCreated.spend_project must be non-empty"
+        );
+        let saw_resolved_model = events.iter().any(|e| match &e.body {
+            EventBody::SessionOpened { model, .. } => model == RESOLVED_AUTO_MODEL,
+            EventBody::SessionModelResolved { model, .. } => model == RESOLVED_AUTO_MODEL,
+            _ => false,
+        });
+        assert!(
+            saw_resolved_model,
+            "{surface}: EventLog must record concrete resolved model `{RESOLVED_AUTO_MODEL}` in SessionOpened/SessionModelResolved"
+        );
+
+        let conn = rusqlite::Connection::open(fix.data_dir.join("yunta.db")).unwrap();
+        let starter_row: (String, String) = conn
+            .query_row(
+                "SELECT actor_id, project_id FROM run_starters WHERE run_id = ?1",
+                [run_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("durable run_starters row");
+        assert!(
+            !starter_row.0.is_empty(),
+            "{surface}: empty run_starters.actor_id"
+        );
+        assert!(
+            !starter_row.1.is_empty(),
+            "{surface}: empty run_starters.project_id"
+        );
+    }
+
+    #[tokio::test]
+    async fn all_five_surfaces_uninitialized_guided_init_and_auto_model_run_parity() {
+        let tmp = TempDir::new().unwrap();
+        let fake_bin = tmp.path().join("fake-bin");
+        std::fs::create_dir_all(&fake_bin).unwrap();
+        let claude_stub = fake_bin.join("claude");
+        std::fs::write(&claude_stub, "#!/bin/sh\necho 'claude 2.1.0'\n").unwrap();
+        std::fs::set_permissions(&claude_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cli_fix = setup_uninitialized_daemon(tmp.path(), &fake_bin, "cli").await;
+        let mcp_fix = setup_uninitialized_daemon(tmp.path(), &fake_bin, "mcp").await;
+        let tui_fix = setup_uninitialized_daemon(tmp.path(), &fake_bin, "tui").await;
+        let web_fix = setup_uninitialized_daemon(tmp.path(), &fake_bin, "web").await;
+        let desktop_fix = setup_uninitialized_daemon(tmp.path(), &fake_bin, "desktop").await;
+
+        // 1. CLI: `yunta --json run` fails uninit -> `yunta --json check` preflight -> `yunta --json init` -> `yunta --json run`.
+        let cli_events = {
+            let tx = SocketRpcTransport::new(
+                cli_fix.daemon.socket_path().to_path_buf(),
+                Surface::Cli,
+                false,
+            );
+            let pre_run =
+                run_cli_with_transport(&argv(&["--json", "run", "onboard", "Onboard parity"]), &tx)
+                    .await;
+            assert_ne!(
+                pre_run.exit_code, 0,
+                "uninitialized CLI run must be refused"
+            );
+            assert!(
+                pre_run.stderr.contains("project_not_initialized")
+                    || pre_run.stdout.contains("project_not_initialized"),
+                "CLI refusal must report project_not_initialized: out={} err={}",
+                pre_run.stdout,
+                pre_run.stderr
+            );
+            let preflight_val = yunta::commands::CliTransport::invoke(
+                &tx,
+                yunta_protocol::methods::Method::RunPreflight,
+                json!({ "workflow": "onboard" }),
+            )
+            .await
+            .unwrap();
+            let preflight: PreflightReport = serde_json::from_value(preflight_val).unwrap();
+            assert_project_not_initialized_report("cli", &preflight);
+
+            let init_out = run_cli_with_transport(&argv(&["--json", "init"]), &tx).await;
+            assert_eq!(init_out.exit_code, 0, "stderr: {}", init_out.stderr);
+            let init_view: ProjectInitView = serde_json::from_str(&init_out.stdout).unwrap();
+            assert!(init_view.wrote_config);
+            assert_eq!(
+                init_view.detected_providers,
+                vec!["claude".to_string()],
+                "init_project must probe engine.provider_search_path rather than ambient PATH"
+            );
+
+            let started =
+                run_cli_with_transport(&argv(&["--json", "run", "onboard", "Onboard parity"]), &tx)
+                    .await;
+            assert_eq!(started.exit_code, 0, "stderr: {}", started.stderr);
+            let run: RunView = serde_json::from_str(&started.stdout).unwrap();
+            let events = cli_fix.engine.events_for_run(&run.id).unwrap();
+            assert_auto_model_run_artifacts("cli", &cli_fix, &run.id, &events);
+            events
+        };
+
+        // 2. MCP: `run_preflight` -> `project_init` -> `run_start`.
+        let mcp_events = {
+            let tx = SocketRpcTransport::new(
+                mcp_fix.daemon.socket_path().to_path_buf(),
+                Surface::Mcp,
+                false,
+            );
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (server_rd, server_wr) = tokio::io::split(server_io);
+            let (client_rd, mut client_wr) = tokio::io::split(client_io);
+            let mut reader = BufReader::new(client_rd);
+            let task = tokio::spawn(async move {
+                let _ = McpServer::new(tx)
+                    .serve_transport(server_rd, server_wr)
+                    .await;
+            });
+            let _ = mcp_send_recv(
+                &mut client_wr,
+                &mut reader,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 0,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": { "name": "parity-mcp", "version": "0.1.0" }
+                    }
+                }),
+            )
+            .await;
+            client_wr
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+                .await
+                .unwrap();
+            client_wr.flush().await.unwrap();
+
+            let pre = mcp_send_recv(
+                &mut client_wr,
+                &mut reader,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": "run_preflight", "arguments": { "workflow": "onboard" } }
+                }),
+            )
+            .await;
+            let pre_report: PreflightReport =
+                serde_json::from_value(pre["result"]["structuredContent"].clone()).unwrap();
+            assert_project_not_initialized_report("mcp", &pre_report);
+
+            let init_resp = mcp_send_recv(
+                &mut client_wr,
+                &mut reader,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": "project_init", "arguments": { "force": false, "dry_run": false } }
+                }),
+            )
+            .await;
+            assert_eq!(init_resp["result"]["isError"], Value::Bool(false));
+
+            let started = mcp_send_recv(
+                &mut client_wr,
+                &mut reader,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "run_start",
+                        "arguments": { "workflow": "onboard", "request": "Onboard parity" }
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(started["result"]["isError"], Value::Bool(false));
+            let run: RunView =
+                serde_json::from_value(started["result"]["structuredContent"].clone()).unwrap();
+            drop(client_wr);
+            drop(reader);
+            let _ = task.await;
+            let events = mcp_fix.engine.events_for_run(&run.id).unwrap();
+            assert_auto_model_run_artifacts("mcp", &mcp_fix, &run.id, &events);
+            events
+        };
+
+        // 3. TUI: StartForm preflight -> `I` + `Enter` init -> `i` request + `Enter` start.
+        let tui_events = {
+            let tx = SocketRpcTransport::new(
+                tui_fix.daemon.socket_path().to_path_buf(),
+                Surface::Tui,
+                false,
+            );
+            let mut app = TuiApp::new();
+            app.on_focus(true);
+            let _ = app.apply_news(News::ConnectedRole(Some(Role::Admin)));
+            let boot = app.bootstrap();
+            pump_tui_effects(&mut app, &tx, boot).await;
+            send_tui_key(&mut app, &tx, KeyCode::Char('s')).await;
+            assert_eq!(app.screen, ScreenId::StartForm);
+            let pre_report = app.start_form.preflight.as_ref().expect("TUI preflight");
+            assert_project_not_initialized_report("tui", pre_report);
+
+            send_tui_key(&mut app, &tx, KeyCode::Char('I')).await;
+            assert!(app.lifecycle_confirm.is_some());
+            send_tui_key(&mut app, &tx, KeyCode::Enter).await;
+            assert!(
+                app.start_form.preflight.as_ref().is_some_and(|p| p.ok),
+                "TUI preflight must turn ok after InitProject"
+            );
+
+            send_tui_key(&mut app, &tx, KeyCode::Char('i')).await;
+            for ch in "Onboard parity".chars() {
+                send_tui_key(&mut app, &tx, KeyCode::Char(ch)).await;
+            }
+            send_tui_key(&mut app, &tx, KeyCode::Enter).await;
+            send_tui_key(&mut app, &tx, KeyCode::Enter).await;
+            assert_eq!(app.screen, ScreenId::RunMap);
+            let run_id = app.active_run.as_ref().unwrap().id.clone();
+            let events = tui_fix.engine.events_for_run(&run_id).unwrap();
+            assert_auto_model_run_artifacts("tui", &tui_fix, &run_id, &events);
+            events
+        };
+
+        // 4. Web: loopback cookie `/rpc`: `run.preflight` -> `project.init` -> `run.start`.
+        let web_events = {
+            let srv = RemoteServer::bind_local_web(
+                "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+                web_fix.dispatcher.clone(),
+            )
+            .await
+            .unwrap();
+            let addr = srv.local_addr();
+            let web_tok = web_fix
+                .dispatcher
+                .tokens()
+                .create_with_locality(
+                    &TokenCreateParams {
+                        name: "alice".into(),
+                        role: Role::Admin,
+                        project: None,
+                        purpose: TokenPurpose::Web,
+                        expires_at_ms: None,
+                    },
+                    true,
+                )
+                .unwrap()
+                .token;
+            let (st, hdrs, _) = send_http(
+                addr,
+                &format!("GET /?t={web_tok} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert_eq!(st, 303);
+            let cookie = extract_set_cookie(&hdrs);
+
+            let pre_val = web_rpc(
+                addr,
+                &cookie,
+                1,
+                "run.preflight",
+                json!({ "workflow": "onboard" }),
+            )
+            .await;
+            let pre_report: PreflightReport = serde_json::from_value(pre_val).unwrap();
+            assert_project_not_initialized_report("web", &pre_report);
+
+            let _ = web_rpc(
+                addr,
+                &cookie,
+                2,
+                "project.init",
+                json!({ "force": false, "dry_run": false }),
+            )
+            .await;
+            let started_val = web_rpc(
+                addr,
+                &cookie,
+                3,
+                "run.start",
+                json!({ "workflow": "onboard", "request": "Onboard parity" }),
+            )
+            .await;
+            let run: RunView = serde_json::from_value(started_val).unwrap();
+            srv.stop().await;
+            let events = web_fix.engine.events_for_run(&run.id).unwrap();
+            assert_auto_model_run_artifacts("web", &web_fix, &run.id, &events);
+            events
+        };
+
+        // 5. Desktop: Unix socket `Surface::Desktop`: `run.preflight` -> `project.init` -> `run.start`.
+        let desktop_events = {
+            let (client, _) = connect_local_daemon_with_handoff(
+                &LocalDaemonConnectOptions {
+                    socket_path: desktop_fix.daemon.socket_path().to_path_buf(),
+                    client_name: "yunta-desktop".to_string(),
+                    client_version: "0.1.0".to_string(),
+                    surface: Surface::Desktop,
+                    auto_start: false,
+                    auto_spawn_idle_exit: "30m".to_string(),
+                    daemon_exe: None,
+                    expected_build_id: None,
+                    expected_exe_path: None,
+                    expected_exe_fingerprint: None,
+                    skip_upgrade_check: true,
+                    allow_any_exe: false,
+                },
+                || false,
+            )
+            .await
+            .unwrap();
+
+            let pre_report: PreflightReport = client
+                .call(
+                    "run.preflight",
+                    &RunRequest {
+                        workflow: "onboard".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_project_not_initialized_report("desktop", &pre_report);
+
+            let init_view: ProjectInitView = client
+                .call(
+                    "project.init",
+                    &ProjectInitParams {
+                        force: false,
+                        dry_run: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(init_view.wrote_config);
+
+            let run: RunView = client
+                .call(
+                    "run.start",
+                    &RunRequest {
+                        workflow: "onboard".into(),
+                        request: Some("Onboard parity".into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let events = desktop_fix.engine.events_for_run(&run.id).unwrap();
+            assert_auto_model_run_artifacts("desktop", &desktop_fix, &run.id, &events);
+            events
+        };
+
+        // Assert byte-identical starter `.yunta/config.yaml` with zero hardcoded versioned models across all 5 surfaces.
+        let cli_cfg =
+            std::fs::read_to_string(cli_fix.project_dir.join(".yunta/config.yaml")).unwrap();
+        assert_starter_config_has_zero_hardcoded_models("cli", &cli_cfg);
+        for (label, fix) in [
+            ("mcp", &mcp_fix),
+            ("tui", &tui_fix),
+            ("web", &web_fix),
+            ("desktop", &desktop_fix),
+        ] {
+            let cfg = std::fs::read_to_string(fix.project_dir.join(".yunta/config.yaml")).unwrap();
+            assert_starter_config_has_zero_hardcoded_models(label, &cfg);
+            assert_eq!(
+                cfg, cli_cfg,
+                "{label} starter .yunta/config.yaml diverged from CLI byte-for-byte"
+            );
+        }
+
+        // Assert canonicalized EventLogs are byte-identical across all 5 surfaces differing ONLY in `actor.via`.
         let opts = CanonicalizeOptions::default();
         for (label, events, surface) in [
             ("mcp", &mcp_events, Surface::Mcp),

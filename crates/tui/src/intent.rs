@@ -15,7 +15,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use yunta_client::core::ClientCore;
 use yunta_domain::document::{Part, Passage, Receipt};
 use yunta_domain::event::Event;
-use yunta_domain::id::{DecisionId, OptionId, RunId};
+use yunta_domain::id::{DecisionId, GateId, OptionId, RunId};
 use yunta_domain::initiative::InitiativeView;
 use yunta_domain::knowledge::KnowledgeSourceSpec;
 use yunta_domain::learning::LearningProposal;
@@ -28,8 +28,9 @@ use yunta_protocol::methods::{
     KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult, MergeQueueEvictParams,
     MergeQueueItemIdParams, MergeQueueStatusView, Method, MetricsFlakyResult, PackParams,
     PolicyStatusView, ProjectInitParams, Role, RunDeleteParams, RunGrantParams, RunListParams,
-    RunPruneParams, RunPruneResult, RunResumeParams, SessionMessageParams, WorkflowCheckParams,
-    WorkflowGetParams, WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult,
+    RunPruneParams, RunPruneResult, RunRequest, RunResumeParams, SessionMessageParams,
+    WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams, WorkflowSaveParams,
+    WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
@@ -367,12 +368,7 @@ impl Effect {
                 gates,
                 inputs,
                 ..
-            } => json!({
-                "workflow": workflow,
-                "request": request,
-                "gates": gates,
-                "inputs": inputs,
-            }),
+            } => to_run_request_json(workflow, request, gates, inputs),
             Self::PreviewProjectInit => to_json(ProjectInitParams {
                 force: false,
                 dry_run: true,
@@ -397,12 +393,7 @@ impl Effect {
                 request,
                 gates,
                 inputs,
-            } => json!({
-                "workflow": workflow,
-                "request": request,
-                "gates": gates,
-                "inputs": inputs,
-            }),
+            } => to_run_request_json(workflow, request, gates, inputs),
             Self::ResumeRun { run_id, runner } => to_json(RunResumeParams {
                 run_id: run_id.clone(),
                 grant_tokens: None,
@@ -594,27 +585,52 @@ impl Effect {
             }
             Self::RunPreflight { request_id, .. } => {
                 let req_id = *request_id;
-                decode_or_err::<PreflightReport>(val, |report| News::PreflightLoaded {
-                    request_id: req_id,
-                    report,
-                })
+                decode_or_map::<PreflightReport>(
+                    val,
+                    |report| News::PreflightLoaded {
+                        request_id: req_id,
+                        report,
+                    },
+                    |error| News::PreflightFailed {
+                        request_id: req_id,
+                        error,
+                    },
+                )
             }
             Self::PreviewProjectInit => {
-                decode_or_err::<ProjectInitView>(val, News::ProjectInitPreviewed)
+                decode_or_map::<ProjectInitView>(val, News::ProjectInitPreviewed, |error| {
+                    News::ProjectInitFailed {
+                        dry_run: true,
+                        error,
+                    }
+                })
             }
             Self::InitProject { .. } => {
-                decode_or_err::<ProjectInitView>(val, News::ProjectInitialized)
+                decode_or_map::<ProjectInitView>(val, News::ProjectInitialized, |error| {
+                    News::ProjectInitFailed {
+                        dry_run: false,
+                        error,
+                    }
+                })
             }
-            Self::LoadMigrationPlan => {
-                decode_or_err::<MigrationPlanView>(val, News::MigrationPlanLoaded)
+            Self::LoadMigrationPlan => decode_or_map::<MigrationPlanView>(
+                val,
+                News::MigrationPlanLoaded,
+                News::MigrationFailed,
+            ),
+            Self::ApplyMigrations { .. } => decode_or_map::<MigrationApplyResult>(
+                val,
+                News::MigrationsApplied,
+                News::MigrationFailed,
+            ),
+            Self::GetProviderModels => decode_or_map::<Vec<ProviderModelCatalogView>>(
+                val,
+                News::ProviderModelsLoaded,
+                News::ProviderModelsFailed,
+            ),
+            Self::StartRun { .. } => {
+                decode_or_map::<RunView>(val, News::RunStarted, News::StartRunFailed)
             }
-            Self::ApplyMigrations { .. } => {
-                decode_or_err::<MigrationApplyResult>(val, News::MigrationsApplied)
-            }
-            Self::GetProviderModels => {
-                decode_or_err::<Vec<ProviderModelCatalogView>>(val, News::ProviderModelsLoaded)
-            }
-            Self::StartRun { .. } => decode_or_err::<RunView>(val, News::RunStarted),
             Self::StopRun { .. }
             | Self::ResumeRun { .. }
             | Self::GrantRun { .. }
@@ -756,13 +772,40 @@ fn to_json<T: serde::Serialize>(val: T) -> Value {
     serde_json::to_value(val).unwrap_or_else(|_| json!({}))
 }
 
+fn to_run_request_json(
+    workflow: &str,
+    request: &Option<String>,
+    gates: &BTreeMap<String, String>,
+    inputs: &BTreeMap<String, String>,
+) -> Value {
+    let typed_gates = gates
+        .iter()
+        .filter_map(|(k, v)| Some((GateId::parse(k).ok()?, OptionId::parse(v).ok()?)))
+        .collect();
+    to_json(RunRequest {
+        workflow: workflow.to_string(),
+        request: request.clone(),
+        inputs: inputs.clone(),
+        gates: typed_gates,
+        ..RunRequest::default()
+    })
+}
+
 fn decode_or_err<T: serde::de::DeserializeOwned>(
     val: Value,
     build: impl FnOnce(T) -> News,
 ) -> News {
+    decode_or_map(val, build, News::Error)
+}
+
+fn decode_or_map<T: serde::de::DeserializeOwned>(
+    val: Value,
+    build: impl FnOnce(T) -> News,
+    on_err: impl FnOnce(ProtocolError) -> News,
+) -> News {
     match serde_json::from_value::<T>(val) {
         Ok(parsed) => build(parsed),
-        Err(err) => News::Error(ProtocolError::new(
+        Err(err) => on_err(ProtocolError::new(
             ErrorCode::Internal,
             Some("decode_response"),
             format!("failed to decode daemon response: {err}"),
@@ -780,7 +823,6 @@ pub enum News {
     },
     PreflightFailed {
         request_id: u64,
-        workflow: String,
         error: ProtocolError,
     },
     StartRunFailed(ProtocolError),
@@ -1307,5 +1349,58 @@ mod tests {
                 method.name()
             );
         }
+    }
+
+    #[test]
+    fn run_preflight_serializes_as_typed_run_request_and_decode_errors_map_to_typed_failures() {
+        let mut gates = BTreeMap::new();
+        gates.insert("plan".to_string(), "approve".to_string());
+        let mut inputs = BTreeMap::new();
+        inputs.insert("target".to_string(), "api".to_string());
+        let eff = Effect::RunPreflight {
+            request_id: 7,
+            workflow: "fragua".into(),
+            request: Some("ship it".into()),
+            gates,
+            inputs,
+        };
+        let encoded = eff.to_rpc_params();
+        let parsed: RunRequest =
+            serde_json::from_value(encoded).expect("RunPreflight params must parse as RunRequest");
+        assert_eq!(parsed.workflow, "fragua");
+        assert_eq!(parsed.request.as_deref(), Some("ship it"));
+        assert_eq!(parsed.inputs.get("target").map(String::as_str), Some("api"));
+        assert_eq!(
+            parsed
+                .gates
+                .get(&GateId::parse("plan").expect("gate"))
+                .map(OptionId::as_str),
+            Some("approve")
+        );
+
+        let bad_preflight = eff.decode_response(json!({ "unexpected": true }));
+        assert!(matches!(
+            bad_preflight,
+            News::PreflightFailed { request_id: 7, ref error }
+                if error.rule.as_deref() == Some("decode_response")
+        ));
+
+        let bad_apply = Effect::ApplyMigrations {
+            ids: vec!["store.sqlite.schema".into()],
+            include_advisory: false,
+            expected_revisions: BTreeMap::new(),
+        }
+        .decode_response(json!("not-an-object"));
+        assert!(matches!(
+            bad_apply,
+            News::MigrationFailed(ref error) if error.rule.as_deref() == Some("decode_response")
+        ));
+
+        let bad_preview = Effect::PreviewProjectInit.decode_response(json!(null));
+        assert!(matches!(
+            bad_preview,
+            News::ProjectInitFailed { dry_run: true, ref error }
+                if error.rule.as_deref() == Some("decode_response")
+        ));
     }
 }

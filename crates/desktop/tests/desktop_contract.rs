@@ -34,7 +34,6 @@ use yunta_desktop::{
     MainWindow, OperationalState, PersistedWorkspaceGeometry, TearOffToggleOutcome, WindowGeometry,
     WindowOrigin,
 };
-#[cfg(unix)]
 use yunta_desktop::{DaemonTarget, TargetDesktopTransport};
 use yunta_domain::id::OptionId;
 use yunta_protocol::error::ProtocolError;
@@ -5451,4 +5450,431 @@ async fn gpui_maintenance_recovery_clears_synthetic_start_run_and_hydrates_backg
             tokio::time::timeout(Duration::from_millis(25), n.notified()).await
         });
     }
+}
+
+#[test]
+fn target_transport_allows_concurrent_http_rpcs_and_nonblocking_switch_on_stalled_wss() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    rt.block_on(async {
+        // Part 1: Concurrent HTTP RPCs over one pooled `HttpClient` must not serialize
+        // `daemon.status` behind an in-flight slow `provider.models` RPC.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let slow_entered = Arc::new(Notify::new());
+        let release_slow = Arc::new(Notify::new());
+        let slow_entered_srv = Arc::clone(&slow_entered);
+        let release_slow_srv = Arc::clone(&release_slow);
+
+        let srv_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let entered = Arc::clone(&slow_entered_srv);
+                let release = Arc::clone(&release_slow_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 8192];
+                    let mut filled = 0_usize;
+                    let header_end = loop {
+                        let Ok(n) = sock.read(&mut buf[filled..]).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        filled += n;
+                        if let Some(pos) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    if head.starts_with("GET /ws") {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    let content_len = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while filled - header_end < content_len {
+                        let Ok(n) = sock.read(&mut buf[filled..]).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        filled += n;
+                    }
+                    let body: Value =
+                        serde_json::from_slice(&buf[header_end..header_end + content_len])
+                            .unwrap_or_default();
+                    let id = body.get("id").cloned().unwrap_or(json!(1));
+                    let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                    let result = match method {
+                        "initialize" => json!({
+                            "protocol_version": 1,
+                            "server_version": "0.1.0",
+                            "capabilities": ["web"],
+                            "actor_id": "test-admin",
+                            "role": "admin"
+                        }),
+                        "provider.models" => {
+                            entered.notify_one();
+                            release.notified().await;
+                            json!([])
+                        }
+                        "daemon.status" => json!({
+                            "version": "0.1.0",
+                            "uptime_secs": 12,
+                            "sandbox_backend": "seatbelt",
+                            "live_runs": 0,
+                            "waiting_runs": 0,
+                            "socket_path": "",
+                            "active_clients": 1,
+                            "failed_deliveries": 0
+                        }),
+                        _ => json!({}),
+                    };
+                    let resp_body = serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": result
+                    }))
+                    .unwrap();
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(headers.as_bytes()).await;
+                    let _ = sock.write_all(&resp_body).await;
+                });
+            }
+        });
+
+        let remote_target = DaemonTarget::RemoteHttp {
+            label: "Remote HTTP".into(),
+            endpoint: format!("http://{addr}"),
+            token: "test-tok".into(),
+        };
+        let transport = Arc::new(TargetDesktopTransport::new(remote_target));
+
+        // Warm up the pooled HTTP client once so both concurrent calls share the same `HttpClient`.
+        let warmup = transport
+            .invoke(Method::DaemonStatus, json!({}))
+            .await
+            .expect("warmup daemon.status");
+        assert_eq!(warmup["uptime_secs"], json!(12));
+
+        let tx_slow = Arc::clone(&transport);
+        let slow_task = tokio::spawn(async move {
+            tx_slow.invoke(Method::ProviderModels, json!({})).await
+        });
+        tokio::time::timeout(Duration::from_secs(3), slow_entered.notified())
+            .await
+            .expect("slow provider.models must enter server");
+
+        // Concurrent `daemon.status` poll MUST complete immediately while `provider.models` is held!
+        let poll_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            transport.invoke(Method::DaemonStatus, json!({})),
+        )
+        .await
+        .expect("daemon.status must not block behind in-flight provider.models")
+        .expect("concurrent daemon.status must succeed");
+        assert_eq!(poll_res["uptime_secs"], json!(12));
+
+        release_slow.notify_one();
+        let slow_res = slow_task.await.unwrap().expect("slow provider.models succeeds");
+        assert_eq!(slow_res, json!([]));
+
+        // Part 2: `switch_target` must never wait on a stalled WSS handshake, and switching
+        // from a stalled Remote A directly to a healthy Remote B must immediately serve RPCs
+        // without deadlocking behind `wss_connect_lock` / `http_connect_lock`.
+        let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_addr = stall_listener.local_addr().unwrap();
+        let accepted = Arc::new(Notify::new());
+        let release_stall = Arc::new(Notify::new());
+        let accepted_srv = Arc::clone(&accepted);
+        let release_stall_srv = Arc::clone(&release_stall);
+        let stall_handle = tokio::spawn(async move {
+            if let Ok((_sock, _)) = stall_listener.accept().await {
+                accepted_srv.notify_one();
+                release_stall_srv.notified().await;
+            }
+        });
+
+        let stalled_target = DaemonTarget::RemoteHttp {
+            label: "Stalled Remote A".into(),
+            endpoint: format!("http://{stall_addr}"),
+            token: "test-tok".into(),
+        };
+        let healthy_remote_b = DaemonTarget::RemoteHttp {
+            label: "Healthy Remote B".into(),
+            endpoint: format!("http://{addr}"),
+            token: "test-tok".into(),
+        };
+        let healthy_remote_b_id = healthy_remote_b.id();
+        let switch_transport = Arc::new(TargetDesktopTransport::with_targets(
+            stalled_target.clone(),
+            vec![
+                stalled_target,
+                healthy_remote_b,
+                DaemonTarget::OfflinePreview,
+            ],
+            None,
+        ));
+        let tx_invoke = Arc::clone(&switch_transport);
+        let invoke_task = tokio::spawn(async move {
+            tx_invoke.invoke(Method::DaemonStatus, json!({})).await
+        });
+        tokio::time::timeout(Duration::from_secs(3), accepted.notified())
+            .await
+            .expect("stalled TCP server must accept WSS handshake");
+
+        // Switch from stalled Remote A -> healthy Remote B: must return immediately AND
+        // cancel the gen-0 connect so Remote B acquires the connect lock right away!
+        let switched_b = tokio::time::timeout(
+            Duration::from_millis(500),
+            switch_transport.switch_target(&healthy_remote_b_id),
+        )
+        .await
+        .expect("switch_target must not block on stalled WSS handshake")
+        .expect("switch_target to healthy Remote B must succeed");
+        assert!(!switched_b.1.is_preview);
+
+        let gen0_err = tokio::time::timeout(Duration::from_secs(1), invoke_task)
+            .await
+            .expect("stalled Remote A connect must abort promptly on switch_target")
+            .unwrap()
+            .expect_err("orphaned Remote A call must fail with daemon_switched");
+        assert_eq!(gen0_err.rule.as_deref(), Some("daemon_switched"));
+
+        let remote_b_status = tokio::time::timeout(
+            Duration::from_secs(1),
+            switch_transport.invoke(Method::DaemonStatus, json!({})),
+        )
+        .await
+        .expect("Remote B DaemonStatus must not hang behind stalled Remote A connect lock")
+        .expect("healthy Remote B DaemonStatus must succeed");
+        assert_eq!(remote_b_status["uptime_secs"], json!(12));
+
+        let switched_preview = tokio::time::timeout(
+            Duration::from_millis(500),
+            switch_transport.switch_target("preview"),
+        )
+        .await
+        .expect("switch_target to preview must succeed immediately")
+        .expect("switch_target to preview must succeed");
+        assert!(switched_preview.1.is_preview);
+
+        release_stall.notify_one();
+        stall_handle.abort();
+        srv_handle.abort();
+    });
+}
+
+#[gpui::test]
+fn desktop_dedupes_in_flight_workflow_get_and_guards_config_scope_edits_with_sequence(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+    use yunta_desktop::workspace::{ConfigScope, ConfigScopeEditorState, EditorTab, TabKind};
+    use yunta_protocol::methods::Role;
+    use yunta_protocol::views::ConfigSourceView;
+
+    struct GatedTransport {
+        wf_calls: AtomicUsize,
+        wf_entered: Arc<Notify>,
+        wf_release: Arc<Notify>,
+        cfg_entered: Arc<Notify>,
+        cfg_release: Arc<Notify>,
+        done_notify: Arc<Notify>,
+    }
+
+    impl DesktopTransport for GatedTransport {
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            _params: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            Box::pin(async move {
+                match method {
+                    Method::WorkflowGet => {
+                        self.wf_calls.fetch_add(1, Ordering::SeqCst);
+                        self.wf_entered.notify_one();
+                        self.wf_release.notified().await;
+                        self.done_notify.notify_waiters();
+                        Ok(json!({
+                            "name": "ship",
+                            "place": { "kind": "project" },
+                            "source": "version: 1\nname: ship\n",
+                            "revision": "rev-wf-1",
+                            "inputs": [],
+                            "gates": {}
+                        }))
+                    }
+                    Method::ConfigGet => {
+                        self.cfg_entered.notify_one();
+                        self.cfg_release.notified().await;
+                        self.done_notify.notify_waiters();
+                        Ok(json!({
+                            "scope": "project",
+                            "source": "version: 1\n# stale server response\n",
+                            "revision": "rev-server-old"
+                        }))
+                    }
+                    _ => Ok(json!({ "items": [], "next_cursor": null })),
+                }
+            })
+        }
+
+        fn connected_role(&self) -> Option<Role> {
+            Some(Role::Admin)
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let wf_entered = Arc::new(Notify::new());
+    let wf_release = Arc::new(Notify::new());
+    let cfg_entered = Arc::new(Notify::new());
+    let cfg_release = Arc::new(Notify::new());
+    let done_notify = Arc::new(Notify::new());
+    let tx = Arc::new(GatedTransport {
+        wf_calls: AtomicUsize::new(0),
+        wf_entered: Arc::clone(&wf_entered),
+        wf_release: Arc::clone(&wf_release),
+        cfg_entered: Arc::clone(&cfg_entered),
+        cfg_release: Arc::clone(&cfg_release),
+        done_notify: Arc::clone(&done_notify),
+    });
+
+    let live_opt = DaemonOption {
+        id: "local-test".into(),
+        label: "Local".into(),
+        is_preview: false,
+        is_remote: false,
+    };
+    let store = cx.new(|_| {
+        let mut s = DesktopStore::new(
+            live_opt.clone(),
+            vec![live_opt],
+            PersistedWorkspaceGeometry::default(),
+            None,
+        );
+        s.connected_role = Some(Role::Admin);
+        s.config_editors.insert(
+            ConfigScope::Project,
+            ConfigScopeEditorState::from_source_view(
+                ConfigScope::Project,
+                ConfigSourceView {
+                    scope: "project".into(),
+                    source: "version: 1\n".into(),
+                    revision: Some("rev-init".into()),
+                },
+            ),
+        );
+        let tab = EditorTab {
+            id: "workflow:ship".into(),
+            title: "ship".into(),
+            kind: TabKind::Workflow {
+                name: "ship".into(),
+            },
+            dirty: false,
+        };
+        s.active_session_mut().open_or_focus_tab(tab);
+        s
+    });
+    let connection = cx.new(|cx| {
+        DaemonConnection::new(
+            Arc::clone(&tx) as Arc<dyn DesktopTransport>,
+            rt.handle().clone(),
+            store.clone(),
+            cx,
+        )
+    });
+
+    // 1. Overlapping live push syncs for a missing workflow editor invoke `workflow.get` once.
+    connection.update(cx, |c, cx| c.sync_active_session_data(cx));
+    cx.run_until_parked();
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), wf_entered.notified())
+            .await
+            .expect("first workflow.get must start");
+    });
+    connection.update(cx, |c, cx| c.sync_active_session_data(cx));
+    connection.update(cx, |c, cx| c.sync_active_session_data(cx));
+    cx.run_until_parked();
+    assert_eq!(
+        tx.wf_calls.load(Ordering::SeqCst),
+        1,
+        "in-flight workflow.get must be deduplicated across live push syncs"
+    );
+    wf_release.notify_one();
+    let deadline_wf = Instant::now() + Duration::from_secs(3);
+    loop {
+        cx.run_until_parked();
+        if store.read_with(cx, |s, _| s.workflow_editors.contains_key("ship")) {
+            break;
+        }
+        assert!(Instant::now() < deadline_wf, "workflow load timed out");
+        let n = Arc::clone(&done_notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(20), n.notified()).await
+        });
+    }
+    assert_eq!(tx.wf_calls.load(Ordering::SeqCst), 1);
+
+    // 2. User edits started while `load_config_scope` is in flight must never be overwritten.
+    connection.update(cx, |c, cx| c.load_config_scope(ConfigScope::Project, cx));
+    cx.run_until_parked();
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), cfg_entered.notified())
+            .await
+            .expect("config.get must start");
+    });
+    store.update(cx, |s, cx| {
+        assert!(s.edit_config_draft(ConfigScope::Project, "version: 1\n# local user edit\n".into()));
+        cx.notify();
+    });
+    cfg_release.notify_one();
+    let n = Arc::clone(&done_notify);
+    let _ = rt.block_on(async move {
+        tokio::time::timeout(Duration::from_millis(50), n.notified()).await
+    });
+    cx.run_until_parked();
+
+    let preserved = store.read_with(cx, |s, _| {
+        s.config_editors
+            .get(&ConfigScope::Project)
+            .map(|ed| (ed.draft_source.clone(), ed.revision.clone()))
+    });
+    assert_eq!(
+        preserved,
+        Some((
+            "version: 1\n# local user edit\n".to_string(),
+            Some("rev-init".to_string())
+        )),
+        "stale in-flight load_config_scope response must not overwrite edits started after dispatch"
+    );
 }

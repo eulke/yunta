@@ -176,7 +176,7 @@ async fn metrics_disabled_contract_and_10000_run_summary_under_200ms() {
     // 1. Seed 10,000 runs and verify `metrics.summary` completes well under 200 ms!
     dispatcher.engine().seed_benchmark_runs(10_000).unwrap();
 
-    let mut client = HttpClient::connect(&endpoint, &token, "cli", "0.1.0", Surface::Cli)
+    let client = HttpClient::connect(&endpoint, &token, "cli", "0.1.0", Surface::Cli)
         .await
         .unwrap();
     assert!(
@@ -279,7 +279,7 @@ async fn metrics_disabled_contract_and_10000_run_summary_under_200ms() {
         .await
         .unwrap();
 
-    let mut fresh_client = HttpClient::connect(&endpoint, &token, "cli", "0.1.0", Surface::Cli)
+    let fresh_client = HttpClient::connect(&endpoint, &token, "cli", "0.1.0", Surface::Cli)
         .await
         .unwrap();
     assert!(
@@ -304,7 +304,7 @@ async fn metrics_disabled_contract_and_10000_run_summary_under_200ms() {
 #[tokio::test]
 async fn knowledge_replay_contract_with_live_rag_double_stopped_on_resume() {
     let (_tmp, _forge, dispatcher, _server, endpoint, token) = setup_platform_server().await;
-    let mut client = HttpClient::connect(&endpoint, &token, "cli", "0.1.0", Surface::Cli)
+    let client = HttpClient::connect(&endpoint, &token, "cli", "0.1.0", Surface::Cli)
         .await
         .unwrap();
 
@@ -494,7 +494,7 @@ async fn knowledge_replay_contract_with_live_rag_double_stopped_on_resume() {
 async fn learning_guard_contract_rejects_weakening_opens_draft_pr_and_enforces_cooldown_and_purge()
 {
     let (_tmp, forge, dispatcher, _server, endpoint, token) = setup_platform_server().await;
-    let mut client = HttpClient::connect(&endpoint, &token, "cli", "0.1.0", Surface::Cli)
+    let client = HttpClient::connect(&endpoint, &token, "cli", "0.1.0", Surface::Cli)
         .await
         .unwrap();
 

@@ -2,12 +2,21 @@ import { Link } from "@tanstack/react-router";
 import { OctagonX, Pause, Play } from "lucide-react";
 import { useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
-import { EmptyState, ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
+import {
+  EmptyState,
+  ErrorBanner,
+  LoadingSkeleton,
+  MaintenanceNotice,
+} from "../../components/StateNotice";
 import { Button, type SemanticTone, TonePill } from "../../components/ui";
 import { formatRelativeAge, shortRunId } from "../../lib/format";
 import { hasMinimumRole } from "../../protocol/client";
 import type { InitiativeStageStatus, InitiativeState } from "../../protocol/generated";
-import { useInitialize, useInitiativeMutations, useInitiatives } from "../../protocol/queries";
+import {
+  useInitiativeMutations,
+  useInitiatives,
+  useMaintenanceState,
+} from "../../protocol/queries";
 
 function initiativeTone(state: InitiativeState | InitiativeStageStatus): SemanticTone {
   switch (state) {
@@ -31,14 +40,17 @@ function initiativeTone(state: InitiativeState | InitiativeStageStatus): Semanti
 }
 
 export function InitiativesTab() {
-  const initQuery = useInitialize();
-  const listQuery = useInitiatives();
+  const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
+  const listQuery = useInitiatives(workspaceReady);
   const mutations = useInitiativeMutations();
   const [abortId, setAbortId] = useState<string | null>(null);
 
   const canMutate = hasMinimumRole(initQuery.data?.role, "runner");
 
-  if (listQuery.isLoading) {
+  if (maintenanceReason) {
+    return <MaintenanceNotice reason={maintenanceReason} />;
+  }
+  if (!workspaceReady || listQuery.isLoading) {
     return <LoadingSkeleton rows={2} label="Loading initiatives" />;
   }
   if (listQuery.isError) {

@@ -212,7 +212,7 @@ type UnixSlot = Option<(u64, PathBuf, yunta_client::socket::UnixSocketClient)>;
 
 type WssSlot = Option<(u64, String, WssClient)>;
 
-type HttpSlot = Option<(u64, String, Arc<tokio::sync::Mutex<HttpClient>>)>;
+type HttpSlot = Option<(u64, String, Arc<HttpClient>)>;
 
 /// Persistent, epoch-fenced desktop transport supporting local Unix sockets (with
 /// auto-start) and authenticated remote WSS push subscriptions (with pooled HTTP fallback).
@@ -230,6 +230,7 @@ pub struct TargetDesktopTransport {
     #[cfg(unix)]
     upgrade_checked_gen: AtomicU64,
     wss_client: tokio::sync::Mutex<WssSlot>,
+    wss_connect_lock: tokio::sync::Mutex<()>,
     http_client: tokio::sync::Mutex<HttpSlot>,
     http_connect_lock: tokio::sync::Mutex<()>,
     subscribed_topics: Mutex<BTreeSet<String>>,
@@ -237,6 +238,7 @@ pub struct TargetDesktopTransport {
     handoff_notice: RwLock<Option<(u64, String)>>,
     notifications_tx: broadcast::Sender<EpochNotification>,
     generation: Arc<AtomicU64>,
+    gen_tx: tokio::sync::watch::Sender<u64>,
 }
 
 impl TargetDesktopTransport {
@@ -258,6 +260,7 @@ impl TargetDesktopTransport {
             available_targets.insert(0, target.clone());
         }
         let (notifications_tx, _) = broadcast::channel(DESKTOP_NOTIFICATION_CAPACITY);
+        let (gen_tx, _) = tokio::sync::watch::channel(0_u64);
         Self {
             active: RwLock::new((0, target)),
             targets: RwLock::new(available_targets),
@@ -272,6 +275,7 @@ impl TargetDesktopTransport {
             #[cfg(unix)]
             upgrade_checked_gen: AtomicU64::new(UNCHECKED_HANDOFF_GEN),
             wss_client: tokio::sync::Mutex::new(None),
+            wss_connect_lock: tokio::sync::Mutex::new(()),
             http_client: tokio::sync::Mutex::new(None),
             http_connect_lock: tokio::sync::Mutex::new(()),
             subscribed_topics: Mutex::new(BTreeSet::new()),
@@ -279,6 +283,7 @@ impl TargetDesktopTransport {
             handoff_notice: RwLock::new(None),
             notifications_tx,
             generation: Arc::new(AtomicU64::new(0)),
+            gen_tx,
         }
     }
 
@@ -463,28 +468,65 @@ impl TargetDesktopTransport {
         endpoint: &str,
         token: &str,
     ) -> Result<WssClient, Box<ProtocolError>> {
-        let mut slot = self.wss_client.lock().await;
-        if self.generation.load(Ordering::Acquire) != expected_gen {
-            return Err(Box::new(daemon_switched_err("before remote connect")));
-        }
-        if let Some((slot_gen, existing_ep, existing)) = slot.as_ref() {
-            if *slot_gen == expected_gen && existing_ep == endpoint && !existing.is_closed() {
-                return Ok(existing.clone());
+        // 1. Fast-path check under short-lived `wss_client` lock.
+        {
+            let mut slot = self.wss_client.lock().await;
+            if self.generation.load(Ordering::Acquire) != expected_gen {
+                return Err(Box::new(daemon_switched_err("before remote connect")));
             }
-            if let Some((_, _, old)) = slot.take() {
-                old.close();
+            if let Some((slot_gen, existing_ep, existing)) = slot.as_ref() {
+                if *slot_gen == expected_gen && existing_ep == endpoint && !existing.is_closed() {
+                    return Ok(existing.clone());
+                }
+                if let Some((_, _, old)) = slot.take() {
+                    old.close();
+                }
             }
         }
 
-        let client = WssClient::connect(
-            endpoint,
-            token,
-            "yunta-desktop",
-            env!("CARGO_PKG_VERSION"),
-            Surface::Desktop,
-        )
-        .await
-        .map_err(Box::new)?;
+        // 2. Coalesce concurrent WSS handshakes without blocking `switch_target`
+        //    (which never acquires `wss_connect_lock`) and abort promptly on target switch
+        //    so switching from a stalled Remote A to a healthy Remote B never hangs.
+        let mut gen_rx = self.gen_tx.subscribe();
+        let _connect_guard = tokio::select! {
+            biased;
+            () = wait_for_gen_change(&mut gen_rx, expected_gen) => {
+                return Err(Box::new(daemon_switched_err("while awaiting remote connect lock")));
+            }
+            guard = self.wss_connect_lock.lock() => guard,
+        };
+
+        // 3. Re-check generation and cached slot after acquiring `wss_connect_lock`.
+        {
+            let mut slot = self.wss_client.lock().await;
+            if self.generation.load(Ordering::Acquire) != expected_gen {
+                return Err(Box::new(daemon_switched_err("before remote connect")));
+            }
+            if let Some((slot_gen, existing_ep, existing)) = slot.as_ref() {
+                if *slot_gen == expected_gen && existing_ep == endpoint && !existing.is_closed() {
+                    return Ok(existing.clone());
+                }
+                if let Some((_, _, old)) = slot.take() {
+                    old.close();
+                }
+            }
+        }
+
+        // 4. Perform the network handshake and subscription restore with `wss_client` unlocked,
+        //    cancelling immediately if `switch_target` advances the generation.
+        let client = tokio::select! {
+            biased;
+            () = wait_for_gen_change(&mut gen_rx, expected_gen) => {
+                return Err(Box::new(daemon_switched_err("during remote handshake")));
+            }
+            res = WssClient::connect(
+                endpoint,
+                token,
+                "yunta-desktop",
+                env!("CARGO_PKG_VERSION"),
+                Surface::Desktop,
+            ) => res.map_err(Box::new)?,
+        };
 
         if self.generation.load(Ordering::Acquire) != expected_gen {
             client.close();
@@ -508,11 +550,28 @@ impl TargetDesktopTransport {
                 client.close();
                 return Err(Box::new(daemon_switched_err("during remote subscribe")));
             }
-            // best-effort: restore subscribed topics over WSS.
-            let _ = client.subscribe(&topic, None).await;
+            tokio::select! {
+                biased;
+                () = wait_for_gen_change(&mut gen_rx, expected_gen) => {
+                    client.close();
+                    return Err(Box::new(daemon_switched_err("during remote subscribe")));
+                }
+                res = client.subscribe(&topic, None) => {
+                    // best-effort: restore subscribed topics over WSS.
+                    let _ = res;
+                }
+            }
         }
 
-        *slot = Some((expected_gen, endpoint.to_string(), client.clone()));
+        // 5. Commit into `wss_client` under short-lived lock, fencing generation again.
+        {
+            let mut slot = self.wss_client.lock().await;
+            if self.generation.load(Ordering::Acquire) != expected_gen {
+                client.close();
+                return Err(Box::new(daemon_switched_err("before remote activation")));
+            }
+            *slot = Some((expected_gen, endpoint.to_string(), client.clone()));
+        }
         Ok(client)
     }
 
@@ -521,7 +580,7 @@ impl TargetDesktopTransport {
         expected_gen: u64,
         endpoint: &str,
         token: &str,
-    ) -> Result<Arc<tokio::sync::Mutex<HttpClient>>, Box<ProtocolError>> {
+    ) -> Result<Arc<HttpClient>, Box<ProtocolError>> {
         // 1. Fast-path check under short-lived `http_client` lock.
         {
             let mut slot = self.http_client.lock().await;
@@ -536,8 +595,16 @@ impl TargetDesktopTransport {
             }
         }
 
-        // 2. Coalesce concurrent HTTP fallback handshakes without blocking `switch_target`.
-        let _connect_guard = self.http_connect_lock.lock().await;
+        // 2. Coalesce concurrent HTTP fallback handshakes without blocking `switch_target`
+        //    and abort promptly if the active generation advances.
+        let mut gen_rx = self.gen_tx.subscribe();
+        let _connect_guard = tokio::select! {
+            biased;
+            () = wait_for_gen_change(&mut gen_rx, expected_gen) => {
+                return Err(Box::new(daemon_switched_err("while awaiting HTTP connect lock")));
+            }
+            guard = self.http_connect_lock.lock() => guard,
+        };
 
         {
             let mut slot = self.http_client.lock().await;
@@ -552,15 +619,19 @@ impl TargetDesktopTransport {
             }
         }
 
-        let client = HttpClient::connect(
-            endpoint,
-            token,
-            "yunta-desktop",
-            env!("CARGO_PKG_VERSION"),
-            Surface::Desktop,
-        )
-        .await
-        .map_err(Box::new)?;
+        let client = tokio::select! {
+            biased;
+            () = wait_for_gen_change(&mut gen_rx, expected_gen) => {
+                return Err(Box::new(daemon_switched_err("during HTTP handshake")));
+            }
+            res = HttpClient::connect(
+                endpoint,
+                token,
+                "yunta-desktop",
+                env!("CARGO_PKG_VERSION"),
+                Surface::Desktop,
+            ) => res.map_err(Box::new)?,
+        };
 
         if self.generation.load(Ordering::Acquire) != expected_gen {
             return Err(Box::new(daemon_switched_err("during HTTP handshake")));
@@ -571,7 +642,7 @@ impl TargetDesktopTransport {
             }
         }
 
-        let pooled = Arc::new(tokio::sync::Mutex::new(client));
+        let pooled = Arc::new(client);
         {
             let mut slot = self.http_client.lock().await;
             if self.generation.load(Ordering::Acquire) != expected_gen {
@@ -589,6 +660,11 @@ fn daemon_switched_err(stage: &str) -> ProtocolError {
         Some("daemon_switched"),
         format!("daemon target switched {stage}"),
     )
+}
+
+async fn wait_for_gen_change(rx: &mut tokio::sync::watch::Receiver<u64>, expected_gen: u64) {
+    // best-effort: sender lives on `TargetDesktopTransport`, so closure means transport drop.
+    let _ = rx.wait_for(|&g| g != expected_gen).await;
 }
 
 impl DesktopTransport for TargetDesktopTransport {
@@ -657,10 +733,7 @@ impl DesktopTransport for TargetDesktopTransport {
                         .http_connection(expected_gen, &endpoint, &token)
                         .await
                         .map_err(|e| *e)?;
-                    let res = {
-                        let mut guard = http.lock().await;
-                        guard.call_raw(method.name(), params).await
-                    };
+                    let res = http.call_raw(method.name(), params).await;
                     if let Err(ref err) = res {
                         if err.code == ErrorCode::Unavailable
                             && err.rule.as_deref() != Some("migration_required")
@@ -795,6 +868,7 @@ impl DesktopTransport for TargetDesktopTransport {
                 })?;
                 let g = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
                 *cur = (g, next);
+                let _prev = self.gen_tx.send_replace(g);
                 g
             };
             if let Ok(mut topics) = self.subscribed_topics.lock() {
@@ -834,6 +908,7 @@ pub struct DaemonConnection {
     init_preview_seq: Arc<AtomicU64>,
     watched_run: Arc<Mutex<Option<String>>>,
     loading_decisions: Arc<Mutex<BTreeSet<DecisionId>>>,
+    loading_workflows: Arc<Mutex<BTreeSet<String>>>,
     _maintenance_poll_task: Option<gpui::Task<()>>,
 }
 
@@ -858,6 +933,7 @@ impl DaemonConnection {
             init_preview_seq: Arc::new(AtomicU64::new(0)),
             watched_run: Arc::new(Mutex::new(None)),
             loading_decisions: Arc::new(Mutex::new(BTreeSet::new())),
+            loading_workflows: Arc::new(Mutex::new(BTreeSet::new())),
             _maintenance_poll_task: None,
         };
         conn.start_subscription_pump(cx);
@@ -2467,6 +2543,7 @@ impl DaemonConnection {
                         "runners:\n  builder:\n    provider: claude\n    effort: medium\n"
                             .to_string()
                     });
+                s.bump_config_scope_seq(ConfigScope::Project);
                 s.config_editors.insert(
                     ConfigScope::Project,
                     ConfigScopeEditorState::from_source_view(
@@ -2586,6 +2663,7 @@ impl DaemonConnection {
                                 s.apply_projects_list(projs);
                             }
                             if let Some(cfg) = project_cfg_opt {
+                                s.bump_config_scope_seq(ConfigScope::Project);
                                 s.config_editors.insert(
                                     ConfigScope::Project,
                                     ConfigScopeEditorState::from_source_view(
@@ -3061,6 +3139,7 @@ impl DaemonConnection {
         let refresh_seq_ref = Arc::clone(&self.refresh_seq);
         let watched = Arc::clone(&self.watched_run);
         let loading_ref = Arc::clone(&self.loading_decisions);
+        let loading_wf_ref = Arc::clone(&self.loading_workflows);
         let store = self.store.clone();
 
         cx.spawn(async move |entity, cx| {
@@ -3084,6 +3163,9 @@ impl DaemonConnection {
                         *g = None;
                     }
                     if let Ok(mut g) = loading_ref.lock() {
+                        g.clear();
+                    }
+                    if let Ok(mut g) = loading_wf_ref.lock() {
                         g.clear();
                     }
                     // best-effort: UI context may be closing during shutdown.
@@ -3204,11 +3286,17 @@ impl DaemonConnection {
         if self.store.read(cx).active_daemon.is_preview {
             return;
         }
+        if let Ok(mut in_flight) = self.loading_workflows.lock() {
+            if !in_flight.insert(name.clone()) {
+                return;
+            }
+        }
         let transport = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
         let req_epoch = epoch_ref.load(Ordering::Acquire);
         let store = self.store.clone();
+        let loading_wf_ref = Arc::clone(&self.loading_workflows);
         let wf_key = name.clone();
         cx.spawn(async move |_entity, cx| {
             let res = runtime
@@ -3224,7 +3312,11 @@ impl DaemonConnection {
                     })
                 })
                 .await;
-            if epoch_ref.load(Ordering::Acquire) != req_epoch {
+            if epoch_ref.load(Ordering::Acquire) == req_epoch {
+                if let Ok(mut in_flight) = loading_wf_ref.lock() {
+                    in_flight.remove(&wf_key);
+                }
+            } else {
                 return;
             }
             cx.update(|cx: &mut App| {
@@ -3422,6 +3514,7 @@ impl DaemonConnection {
         }
         if scope == ConfigScope::Person && self.store.read(cx).active_daemon.is_remote {
             self.store.update(cx, |s, cx| {
+                s.bump_config_scope_seq(ConfigScope::Person);
                 let mut ed = ConfigScopeEditorState::from_source_view(
                     ConfigScope::Person,
                     ConfigSourceView {
@@ -3437,6 +3530,7 @@ impl DaemonConnection {
             });
             return;
         }
+        let req_seq = self.store.update(cx, |s, _| s.bump_config_scope_seq(scope));
         let transport = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
@@ -3483,6 +3577,11 @@ impl DaemonConnection {
             cx.update(|cx: &mut App| {
                 let mut should_preview_init = false;
                 store.update(cx, |s, cx| {
+                    // Drop stale or superseded config refreshes so edits started after dispatch
+                    // (or newer saves/reloads) are never overwritten.
+                    if s.config_scope_seq(scope) != req_seq {
+                        return;
+                    }
                     match res {
                         Ok(Ok(view)) => {
                             if scope == ConfigScope::Project
@@ -3553,6 +3652,7 @@ impl DaemonConnection {
         }
         if self.store.read(cx).active_daemon.is_preview {
             self.store.update(cx, |s, cx| {
+                s.bump_config_scope_seq(scope);
                 if let Some(ed) = s.config_editors.get_mut(&scope) {
                     ed.saved_source = source.clone();
                     ed.draft_source = source;
@@ -3567,6 +3667,9 @@ impl DaemonConnection {
             });
             return;
         }
+        self.store.update(cx, |s, _| {
+            s.bump_config_scope_seq(scope);
+        });
         let transport = Arc::clone(&self.transport);
         let runtime = self.runtime.clone();
         let epoch_ref = Arc::clone(&self.epoch);
