@@ -590,3 +590,539 @@ async fn http_rpc_transport_pools_client_across_sequential_rpcs_and_caches_role(
 
     restarted.stop().await;
 }
+
+struct SubprocessDaemonGuard {
+    socket: PathBuf,
+    home: PathBuf,
+    child: std::process::Child,
+}
+
+impl Drop for SubprocessDaemonGuard {
+    fn drop(&mut self) {
+        let _ = Command::new(yunta_bin())
+            .args(["--socket", &self.socket.to_string_lossy(), "daemon", "stop"])
+            .env("HOME", &self.home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[tokio::test]
+async fn end_to_end_drifted_sqlite_offline_and_online_evolution_with_lossless_config_and_atomic_run(
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::Duration;
+    use yunta_store::migrations::{rollback_sqlite_from_backup, verify_sqlite_schema_contract};
+    use yunta_store::traits::EventStore;
+
+    // -------------------------------------------------------------------------
+    // Fixture A: Realistic drifted schema-6 SQLite DB (3-column `run_starters`,
+    // `schema_version = 6`, fabricated `migration_checksum_4`, prior run history
+    // in WAL mode) -> offline non-mutating check, WAL-clean rollback proof,
+    // locked offline apply, 0600 VACUUM INTO backup, schema repair & projection
+    // rebuild preserving prior run history + project-scoped `run_starters`.
+    // -------------------------------------------------------------------------
+    let tmp_a = TempDir::new().unwrap();
+    let home_a = tmp_a.path().join("home");
+    let data_a = home_a.join(".yunta/data");
+    let db_a = data_a.join("yunta.db");
+    let sock_a = tmp_a.path().join("offline.sock");
+    let proj_a = tmp_a.path().join("proj-a");
+    std::fs::create_dir_all(&data_a).unwrap();
+    setup_git_project(&proj_a);
+    std::fs::write(
+        proj_a.join(".yunta/config.yaml"),
+        "version: 1\nproject:\n  base: main\ncommands:\n  check:\n    cmd: \"true\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(proj_a.join(".yunta/workflows")).unwrap();
+    std::fs::write(
+        proj_a.join(".yunta/workflows/smoke.yaml"),
+        "version: 1\ndescription: Smoke check\ndefaults:\n  on_failure:\n    \"*\": ask\nnodes:\n  verify:\n    kind: command\n    run: check\n",
+    )
+    .unwrap();
+
+    // Seed a genuine prior run into `db_a`, then downgrade `db_a` into the exact
+    // drifted schema-6 shape while preserving fabricated `migration_checksum_4`.
+    let prior_run_id = {
+        let engine = Engine::open(
+            proj_a.clone(),
+            home_a.join(".yunta"),
+            data_a.clone(),
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            true,
+        )
+        .unwrap();
+        let run = engine
+            .start_run_for_project(
+                &yunta_protocol::methods::RunRequest {
+                    workflow: "smoke".into(),
+                    ..Default::default()
+                },
+                Some("acme-api"),
+                yunta_domain::event::Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap();
+        run.id
+    };
+
+    {
+        let conn = rusqlite::Connection::open(&db_a).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        // Verify `migration_checksum_4` is present and keep it intact while breaking `run_starters`.
+        let sum4: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'migration_checksum_4'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!sum4.is_empty());
+
+        conn.execute_batch(
+            "DROP TABLE run_starters;
+             CREATE TABLE run_starters (
+                 run_id TEXT PRIMARY KEY,
+                 actor_id TEXT NOT NULL,
+                 created_at_ms INTEGER NOT NULL
+             );
+             DELETE FROM meta WHERE key IN ('migration_checksum_7', 'migration_checksum_8', 'projection_version');
+             INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '6');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO run_starters (run_id, actor_id, created_at_ms) VALUES (?1, 'alice', 1760000000000)",
+            [prior_run_id.as_str()],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 6i64).unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+
+    // 1. Offline `--check` never spawns a daemon and never mutates `db_a` bytes or mtime.
+    let bytes_before = std::fs::read(&db_a).unwrap();
+    let mtime_before = std::fs::metadata(&db_a).unwrap().modified().unwrap();
+    let check_a = Command::new(yunta_bin())
+        .args([
+            "--socket",
+            &sock_a.to_string_lossy(),
+            "migrate",
+            "--check",
+            "--json",
+        ])
+        .env("HOME", &home_a)
+        .env_remove("YUNTA_POSTGRES_URL")
+        .env_remove("YUNTA_SERVER")
+        .output()
+        .unwrap();
+    assert_eq!(check_a.status.code(), Some(1));
+    assert!(!sock_a.exists());
+    assert_eq!(std::fs::read(&db_a).unwrap(), bytes_before);
+    assert_eq!(
+        std::fs::metadata(&db_a).unwrap().modified().unwrap(),
+        mtime_before
+    );
+    let plan_a: MigrationPlanView = serde_json::from_slice(&check_a.stdout).unwrap();
+    assert!(!plan_a.ready);
+    assert_eq!(plan_a.schema_version, 6);
+    assert!(plan_a.items.iter().any(|i| i.id == "store.sqlite.schema"));
+
+    // 2. Verify WAL-clean rollback on a simulated failure before touching the live copy.
+    {
+        let rb_dir = tmp_a.path().join("rollback-sim");
+        std::fs::create_dir_all(&rb_dir).unwrap();
+        let rb_db = rb_dir.join("yunta.db");
+        let rb_backup = rb_dir.join("yunta.pre-migrate-6.db");
+        std::fs::copy(&db_a, &rb_db).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&rb_db).unwrap();
+            let escaped = rb_backup.to_string_lossy().replace('\'', "''");
+            conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))
+                .unwrap();
+            // Simulate a mid-migration write that leaves dirty WAL/SHM sidecars behind.
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.execute_batch("DROP TABLE run_starters;").unwrap();
+        }
+        rollback_sqlite_from_backup(&rb_db, &rb_backup).unwrap();
+        assert!(!rb_dir.join("yunta.db-wal").exists());
+        assert!(!rb_dir.join("yunta.db-shm").exists());
+        let conn = rusqlite::Connection::open(&rb_db).unwrap();
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        let preserved: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM run_starters WHERE run_id = ?1",
+                [prior_run_id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(preserved, 1);
+    }
+
+    // 3. Offline `--apply` honors `yunta.db.lock`, then creates `0600` backup and repairs drift.
+    let held_lock = DatabaseFileLock::try_acquire(&db_a).unwrap();
+    let locked_apply = Command::new(yunta_bin())
+        .args(["migrate", "--offline", "--apply", "--json"])
+        .env("HOME", &home_a)
+        .env_remove("YUNTA_POSTGRES_URL")
+        .env_remove("YUNTA_SERVER")
+        .output()
+        .unwrap();
+    assert!(!locked_apply.status.success());
+    drop(held_lock);
+
+    let apply_a = Command::new(yunta_bin())
+        .args(["migrate", "--offline", "--apply", "--json"])
+        .env("HOME", &home_a)
+        .env_remove("YUNTA_POSTGRES_URL")
+        .env_remove("YUNTA_SERVER")
+        .output()
+        .unwrap();
+    assert!(
+        apply_a.status.success(),
+        "offline apply failed: {}",
+        String::from_utf8_lossy(&apply_a.stderr)
+    );
+    let applied_a: MigrationApplyResult = serde_json::from_slice(&apply_a.stdout).unwrap();
+    assert!(applied_a.ok);
+    let schema_receipt = applied_a
+        .applied
+        .iter()
+        .find(|r| r.id == "store.sqlite.schema")
+        .expect("store.sqlite.schema applied receipt");
+    let backup_a = PathBuf::from(
+        schema_receipt
+            .backup_path
+            .as_deref()
+            .expect("expected 0600 pre-migration backup_path"),
+    );
+    assert!(
+        backup_a.is_file(),
+        "expected backup file at {}",
+        backup_a.display()
+    );
+    assert!(
+        backup_a
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("yunta.pre-migrate-") && n.ends_with(".db")),
+        "unexpected backup filename: {}",
+        backup_a.display()
+    );
+    assert_eq!(
+        std::fs::metadata(&backup_a).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // 4. Schema contract + integrity check + deterministic `rebuild_projections()` preserve history.
+    {
+        let conn = rusqlite::Connection::open(&db_a).unwrap();
+        verify_sqlite_schema_contract(&conn).unwrap();
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+    }
+    {
+        let store = ControlStore::open_sqlite(&db_a).unwrap();
+        store.rebuild_projections().unwrap();
+        let events = store.events_for_run(&prior_run_id).unwrap();
+        assert!(!events.is_empty(), "prior run events must be preserved");
+    }
+    {
+        let conn = rusqlite::Connection::open(&db_a).unwrap();
+        let (actor_id, project_id): (String, String) = conn
+            .query_row(
+                "SELECT actor_id, project_id FROM run_starters WHERE run_id = ?1",
+                [prior_run_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(actor_id, "alice");
+        assert_eq!(project_id, "acme-api");
+    }
+
+    // -------------------------------------------------------------------------
+    // Fixture B: Post-7 dropped additive column + commented `.yunta/config.yaml`
+    // with exact prior starter models (`claude-sonnet-4-6`, `gpt-5.3-codex`) ->
+    // real daemon Maintenance Mode -> online `yunta migrate --apply` ->
+    // CAS-protected lossless CST `config.project.auto_models` -> atomic `yunta run`.
+    // -------------------------------------------------------------------------
+    let tmp_b = TempDir::new().unwrap();
+    let home_b = tmp_b.path().join("home");
+    let data_b = home_b.join(".yunta/data");
+    let db_b = data_b.join("yunta.db");
+    let proj_b = tmp_b.path().join("proj-b");
+    let sock_b = tmp_b.path().join("online.sock");
+    std::fs::create_dir_all(&data_b).unwrap();
+    setup_git_project(&proj_b);
+
+    let commented_cfg = "\
+# Header comment preserved byte-for-byte
+version: 1
+project:
+  base: main
+runners:
+  # Claude starter pin to remove
+  builder:
+    provider: claude
+    model: claude-sonnet-4-6
+    effort: high
+  # Codex starter pin to remove
+  reviewer:
+    provider: codex
+    model: gpt-5.3-codex
+  # Custom non-starter pin kept intact
+  specialist:
+    provider: claude
+    model: claude-custom-pinned-9
+commands:
+  check:
+    cmd: \"true\"
+";
+    let expected_after_cst = "\
+# Header comment preserved byte-for-byte
+version: 1
+project:
+  base: main
+runners:
+  # Claude starter pin to remove
+  builder:
+    provider: claude
+    effort: high
+  # Codex starter pin to remove
+  reviewer:
+    provider: codex
+  # Custom non-starter pin kept intact
+  specialist:
+    provider: claude
+    model: claude-custom-pinned-9
+commands:
+  check:
+    cmd: \"true\"
+";
+    std::fs::write(proj_b.join(".yunta/config.yaml"), commented_cfg).unwrap();
+    std::fs::create_dir_all(proj_b.join(".yunta/workflows")).unwrap();
+    std::fs::write(
+        proj_b.join(".yunta/workflows/smoke.yaml"),
+        "version: 1\ndescription: Atomic commit smoke\ndefaults:\n  on_failure:\n    \"*\": ask\nnodes:\n  verify:\n    kind: command\n    run: check\n",
+    )
+    .unwrap();
+    for args in [&["add", "."][..], &["commit", "-m", "add smoke config"][..]] {
+        let st = Command::new("git")
+            .current_dir(&proj_b)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+
+    // Drop an additive column on a post-7 DB so daemon boots into Maintenance Mode.
+    {
+        let _store = ControlStore::open_sqlite(&db_b).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&db_b).unwrap();
+        conn.execute_batch("ALTER TABLE tokens DROP COLUMN local_person;")
+            .unwrap();
+    }
+
+    let child = Command::new(yunta_bin())
+        .current_dir(&proj_b)
+        .args(["--socket", &sock_b.to_string_lossy(), "daemon", "start"])
+        .env("HOME", &home_b)
+        .env_remove("YUNTA_POSTGRES_URL")
+        .env_remove("YUNTA_SERVER")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut daemon_guard = SubprocessDaemonGuard {
+        socket: sock_b.clone(),
+        home: home_b.clone(),
+        child,
+    };
+
+    let mut tick = tokio::time::interval(Duration::from_millis(20));
+    let ready = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tick.tick().await;
+            if let Some(st) = daemon_guard.child.try_wait().unwrap() {
+                panic!("maintenance daemon exited unexpectedly: {st}");
+            }
+            if tokio::net::UnixStream::connect(&sock_b).await.is_ok() {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(ready.is_ok(), "maintenance daemon socket did not bind");
+
+    // Online check reports Maintenance Mode + blocking `store.sqlite.schema`.
+    let check_b = Command::new(yunta_bin())
+        .current_dir(&proj_b)
+        .args([
+            "--socket",
+            &sock_b.to_string_lossy(),
+            "migrate",
+            "--check",
+            "--json",
+        ])
+        .env("HOME", &home_b)
+        .env_remove("YUNTA_POSTGRES_URL")
+        .env_remove("YUNTA_SERVER")
+        .output()
+        .unwrap();
+    assert_eq!(check_b.status.code(), Some(1));
+    let plan_b: MigrationPlanView = serde_json::from_slice(&check_b.stdout).unwrap();
+    assert!(plan_b.maintenance_mode);
+    assert!(!plan_b.ready);
+    assert!(plan_b.items.iter().any(|i| i.id == "store.sqlite.schema"));
+
+    // Online `yunta migrate --apply` repairs DB and transitions live daemon to Ready!
+    let apply_b = Command::new(yunta_bin())
+        .current_dir(&proj_b)
+        .args([
+            "--socket",
+            &sock_b.to_string_lossy(),
+            "migrate",
+            "--apply",
+            "--json",
+        ])
+        .env("HOME", &home_b)
+        .env_remove("YUNTA_POSTGRES_URL")
+        .env_remove("YUNTA_SERVER")
+        .output()
+        .unwrap();
+    assert!(
+        apply_b.status.success(),
+        "online migrate --apply failed: {}",
+        String::from_utf8_lossy(&apply_b.stderr)
+    );
+    let applied_b: MigrationApplyResult = serde_json::from_slice(&apply_b.stdout).unwrap();
+    assert!(applied_b.ok);
+    assert!(applied_b
+        .applied
+        .iter()
+        .any(|r| r.id == "store.sqlite.schema"));
+
+    // Ready daemon now surfaces advisory `config.project.auto_models` with CAS revision.
+    let plan_after_tx = yunta::SocketRpcTransport::new(sock_b.clone(), Surface::Cli, false);
+    let ready_plan: MigrationPlanView = serde_json::from_value(
+        CliTransport::invoke(&plan_after_tx, Method::MigrationPlan, json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(ready_plan.ready && !ready_plan.maintenance_mode);
+    assert!(ready_plan
+        .items
+        .iter()
+        .any(|i| i.id == "config.project.auto_models" && i.expected_revision.is_some()));
+
+    // Verify CAS mismatch rejects stale `expected_revisions` without editing the file!
+    let cas_err = CliTransport::invoke(
+        &plan_after_tx,
+        Method::MigrationApply,
+        json!({
+            "ids": ["config.project.auto_models"],
+            "expected_revisions": { "config.project.auto_models": "stale-rev-0000" }
+        }),
+    )
+    .await
+    .expect_err("stale expected_revision must conflict");
+    assert_eq!(cas_err.code, yunta_protocol::error::ErrorCode::Conflict);
+    assert_eq!(
+        std::fs::read_to_string(proj_b.join(".yunta/config.yaml")).unwrap(),
+        commented_cfg
+    );
+
+    // Apply advisory migration via CLI `--apply --include-advisory` -> exact byte-for-byte CST edit!
+    let adv_apply = Command::new(yunta_bin())
+        .current_dir(&proj_b)
+        .args([
+            "--socket",
+            &sock_b.to_string_lossy(),
+            "migrate",
+            "--apply",
+            "--include-advisory",
+            "--json",
+        ])
+        .env("HOME", &home_b)
+        .env_remove("YUNTA_POSTGRES_URL")
+        .env_remove("YUNTA_SERVER")
+        .output()
+        .unwrap();
+    assert!(
+        adv_apply.status.success(),
+        "advisory migrate failed: {}",
+        String::from_utf8_lossy(&adv_apply.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(proj_b.join(".yunta/config.yaml")).unwrap(),
+        expected_after_cst,
+        "lossless CST patch must preserve every comment, key order, and custom pin byte-for-byte"
+    );
+
+    // Subsequent `yunta run smoke` commits `events` + `runs` + `run_starters` atomically with zero orphans!
+    let run_out = Command::new(yunta_bin())
+        .current_dir(&proj_b)
+        .args([
+            "--socket",
+            &sock_b.to_string_lossy(),
+            "--json",
+            "run",
+            "smoke",
+        ])
+        .env("HOME", &home_b)
+        .env_remove("YUNTA_POSTGRES_URL")
+        .env_remove("YUNTA_SERVER")
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "post-migration yunta run failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+
+    // Stop daemon before inspecting DB directly.
+    drop(daemon_guard);
+    let conn_b = rusqlite::Connection::open(&db_b).unwrap();
+    verify_sqlite_schema_contract(&conn_b).unwrap();
+    let integrity_b: String = conn_b
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(integrity_b, "ok");
+    let created_events: i64 = conn_b
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE kind = 'run_created'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let runs_count: i64 = conn_b
+        .query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))
+        .unwrap();
+    let starters_count: i64 = conn_b
+        .query_row(
+            "SELECT COUNT(*) FROM run_starters WHERE project_id = 'default'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(created_events, 1);
+    assert_eq!(runs_count, 1);
+    assert_eq!(starters_count, 1);
+}

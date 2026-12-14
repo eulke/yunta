@@ -1156,6 +1156,7 @@ pub struct DesktopStore {
     pub health_policy_off: Option<String>,
     pub workflow_editors: BTreeMap<String, WorkflowEditorState>,
     pub config_editors: BTreeMap<ConfigScope, ConfigScopeEditorState>,
+    pub config_scope_seq: BTreeMap<ConfigScope, u64>,
     pub active_settings_scope: ConfigScope,
     pub metrics_summary: Option<MetricsSummaryView>,
     pub health_table_mode: bool,
@@ -1260,6 +1261,7 @@ impl DesktopStore {
             health_policy_off: None,
             workflow_editors: BTreeMap::new(),
             config_editors: BTreeMap::new(),
+            config_scope_seq: BTreeMap::new(),
             active_settings_scope: ConfigScope::Project,
             metrics_summary: None,
             health_table_mode: false,
@@ -1326,6 +1328,13 @@ impl DesktopStore {
             .into_iter()
             .map(|(scope, src)| (scope, ConfigScopeEditorState::from_source_view(scope, src)))
             .collect();
+        for scope in [
+            ConfigScope::Person,
+            ConfigScope::Project,
+            ConfigScope::Organization,
+        ] {
+            self.bump_config_scope_seq(scope);
+        }
         self.metrics_summary = Some(data.metrics_summary);
         self.knowledge_sources = data.knowledge_sources;
         self.learning_proposals = data.learning_proposals;
@@ -1346,6 +1355,40 @@ impl DesktopStore {
         self.apply_runs_snapshot(data.runs);
         self.connection_state = ConnectionState::Preview;
         self.operational_state = OperationalState::Normal;
+    }
+
+    /// Advances and returns the monotonic edit/load sequence for `scope`.
+    pub fn bump_config_scope_seq(&mut self, scope: ConfigScope) -> u64 {
+        let entry = self.config_scope_seq.entry(scope).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    /// Returns the current monotonic edit/load sequence for `scope`.
+    #[must_use]
+    pub fn config_scope_seq(&self, scope: ConfigScope) -> u64 {
+        self.config_scope_seq.get(&scope).copied().unwrap_or(0)
+    }
+
+    /// Applies an interactive draft edit to `scope`, advancing its per-scope sequence so
+    /// any in-flight `config.get` refresh cannot overwrite edits started after dispatch.
+    pub fn edit_config_draft(&mut self, scope: ConfigScope, text: String) -> bool {
+        let updated = if let Some(ed) = self.config_editors.get_mut(&scope) {
+            if !ed.read_only {
+                ed.draft_source = text;
+                ed.conflict_notice = None;
+                ed.conflict_found_revision = None;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if updated {
+            self.bump_config_scope_seq(scope);
+        }
+        updated
     }
 
     /// Returns `true` when the active session is constrained to read-only access.
@@ -2125,6 +2168,7 @@ impl DesktopStore {
         self.cached_file_contents.clear();
         self.workflow_editors.clear();
         self.config_editors.clear();
+        self.config_scope_seq.clear();
         self.stale_decisions.clear();
         self.health_policy_off = None;
         self.pending_plan_jump = None;

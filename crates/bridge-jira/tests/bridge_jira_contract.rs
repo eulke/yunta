@@ -1087,13 +1087,13 @@ nodes:
     };
 
     // Run A: CLI start (alice) + note & resolve (bob, satisfying `no_self_approval`).
-    let mut cli_starter_a =
+    let cli_starter_a =
         HttpClient::connect(&ep_a, &cli_starter_tok_a, "cli", "0.1.0", Surface::Cli)
             .await
             .unwrap();
     let run_a: RunView = cli_starter_a.call("run.start", &start_req).await.unwrap();
     let dec_a = run_a.decisions.iter().find(|d| d.open).unwrap().id.clone();
-    let mut cli_a = HttpClient::connect(&ep_a, &cli_approver_tok_a, "cli", "0.1.0", Surface::Cli)
+    let cli_a = HttpClient::connect(&ep_a, &cli_approver_tok_a, "cli", "0.1.0", Surface::Cli)
         .await
         .unwrap();
     let _: DecisionView = cli_a
@@ -1128,7 +1128,7 @@ nodes:
 
     // Run B: started under Surface::Bridge, then Jira bridge relays delegated `/yunta note` + `/yunta decide approve`
     // and generates an ADF comment whose deep GateLink lands cleanly on Web `/runs/:id/decisions/:decId?place=overview`.
-    let mut starter_b = HttpClient::connect(
+    let starter_b = HttpClient::connect(
         &ep_b,
         &admin_tok_b,
         "jira-starter",

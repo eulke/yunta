@@ -173,13 +173,13 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
         .unwrap()
         .token;
 
-    let mut admin = HttpClient::connect(&endpoint, &admin_tok, "cli", "0.1.0", Surface::Cli)
+    let admin = HttpClient::connect(&endpoint, &admin_tok, "cli", "0.1.0", Surface::Cli)
         .await
         .unwrap();
-    let mut alice = HttpClient::connect(&endpoint, &alice_tok, "cli", "0.1.0", Surface::Cli)
+    let alice = HttpClient::connect(&endpoint, &alice_tok, "cli", "0.1.0", Surface::Cli)
         .await
         .unwrap();
-    let mut bob = HttpClient::connect(&endpoint, &bob_tok, "cli", "0.1.0", Surface::Cli)
+    let bob = HttpClient::connect(&endpoint, &bob_tok, "cli", "0.1.0", Surface::Cli)
         .await
         .unwrap();
 

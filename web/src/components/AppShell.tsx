@@ -73,6 +73,15 @@ export function AppShell({ children }: { children: ReactNode }) {
       void queryClient.invalidateQueries({ queryKey: ["migrationPlan"] });
       void queryClient.invalidateQueries({ queryKey: queryKeys.runs(false) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.runs(true) });
+      void queryClient.invalidateQueries({ queryKey: ["run"] });
+      void queryClient.invalidateQueries({ queryKey: ["decision"] });
+      void queryClient.invalidateQueries({ queryKey: ["runEvents"] });
+      void queryClient.invalidateQueries({ queryKey: ["runReceipt"] });
+      void queryClient.invalidateQueries({ queryKey: ["runVerify"] });
+      void queryClient.invalidateQueries({ queryKey: ["workflowGraph"] });
+      void queryClient.invalidateQueries({ queryKey: ["mergeQueue"] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.initiatives });
+      void queryClient.invalidateQueries({ queryKey: ["knowledgeSearch"] });
       void queryClient.invalidateQueries({ queryKey: queryKeys.workflows });
       void queryClient.invalidateQueries({ queryKey: queryKeys.config(undefined) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.config("project") });
@@ -364,7 +373,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           <LazyCommandPalette
             open={paletteOpen}
             onOpenChange={setPaletteOpen}
-            {...(hasMinimumRole(role, "runner")
+            {...(hasMinimumRole(role, "runner") && !maintenanceReason
               ? { onOpenStartRun: () => setStartRunOpen(true) }
               : {})}
           />

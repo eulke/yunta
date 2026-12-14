@@ -519,15 +519,28 @@ async fn resync_after_lag_inner(
                     resync_needed.store(true, Ordering::Release);
                     return;
                 }
+                let plan_ok = matches!(plan_news, News::MigrationPlanLoaded(_));
                 // best-effort: deliver refreshed migration plan while in Maintenance Mode.
                 let _ = mail.send(plan_news);
-                resync_needed.store(false, Ordering::Release);
-                // best-effort: stay connected and clear resyncing guard during Maintenance Mode.
-                let _ = mail.send(News::ConnectionChanged {
-                    connected: true,
-                    resyncing: false,
-                    detail: None,
-                });
+                if plan_ok {
+                    resync_needed.store(false, Ordering::Release);
+                    // best-effort: stay connected and clear resyncing guard during Maintenance Mode.
+                    let _ = mail.send(News::ConnectionChanged {
+                        connected: true,
+                        resyncing: false,
+                        detail: None,
+                    });
+                } else {
+                    resync_needed.store(true, Ordering::Release);
+                    // best-effort: keep resyncing active when migration plan refresh failed.
+                    let _ = mail.send(News::ConnectionChanged {
+                        connected: true,
+                        resyncing: true,
+                        detail: Some(format_plan_review_message(
+                            PlanReviewMessage::ResyncIncomplete,
+                        )),
+                    });
+                }
                 return;
             }
         }
@@ -565,17 +578,30 @@ async fn resync_after_lag_inner(
                 resync_needed.store(true, Ordering::Release);
                 return;
             }
+            let plan_ok = matches!(plan_news, News::MigrationPlanLoaded(_));
             // best-effort: deliver maintenance status and plan cleanly without dropping connection.
             let _ = mail.send(status_news);
             // best-effort: deliver maintenance plan cleanly without dropping connection.
             let _ = mail.send(plan_news);
-            resync_needed.store(false, Ordering::Release);
-            // best-effort: stay connected in Maintenance Mode.
-            let _ = mail.send(News::ConnectionChanged {
-                connected: true,
-                resyncing: false,
-                detail: None,
-            });
+            if plan_ok {
+                resync_needed.store(false, Ordering::Release);
+                // best-effort: stay connected in Maintenance Mode.
+                let _ = mail.send(News::ConnectionChanged {
+                    connected: true,
+                    resyncing: false,
+                    detail: None,
+                });
+            } else {
+                resync_needed.store(true, Ordering::Release);
+                // best-effort: keep resyncing active when migration plan refresh failed.
+                let _ = mail.send(News::ConnectionChanged {
+                    connected: true,
+                    resyncing: true,
+                    detail: Some(format_plan_review_message(
+                        PlanReviewMessage::ResyncIncomplete,
+                    )),
+                });
+            }
             return;
         }
         Err(err) => {
@@ -898,16 +924,8 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
     match transport.invoke(method, params).await {
         Ok(val) => effect.decode_response(val),
         Err(err) => match (&effect, err.code) {
-            (
-                Effect::RunPreflight {
-                    request_id,
-                    workflow,
-                    ..
-                },
-                _,
-            ) => News::PreflightFailed {
+            (Effect::RunPreflight { request_id, .. }, _) => News::PreflightFailed {
                 request_id: *request_id,
-                workflow: workflow.clone(),
                 error: err,
             },
             (Effect::StartRun { .. }, _) => News::StartRunFailed(err),
@@ -1970,5 +1988,76 @@ mod tests {
         }
         assert!(raced_plan);
         assert_eq!(raced_conn, Some((true, false)));
+
+        // Regression: failed `migration.plan` during Maintenance Mode resync keeps
+        // `resync_needed = true` and `resyncing = true` until `MigrationPlanLoaded` succeeds.
+        struct FailingPlanMaintenanceTransport;
+        impl TuiTransport for FailingPlanMaintenanceTransport {
+            fn invoke<'a>(
+                &'a self,
+                method: Method,
+                _params: Value,
+            ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
+                Box::pin(async move {
+                    match method {
+                        Method::DaemonStatus => Ok(serde_json::to_value(DaemonStatusView {
+                            version: "0.0.8".into(),
+                            uptime_secs: 5,
+                            sandbox_backend: "seatbelt".into(),
+                            live_runs: 0,
+                            waiting_runs: 0,
+                            socket_path: "/tmp/test.sock".into(),
+                            build_id: None,
+                            exe_path: None,
+                            exe_fingerprint: None,
+                            instance_id: None,
+                            active_clients: 1,
+                            failed_deliveries: 0,
+                            maintenance_reason: Some("schema drift".into()),
+                        })
+                        .expect("status")),
+                        Method::MigrationPlan => Err(ProtocolError::new(
+                            ErrorCode::Internal,
+                            Some("plan_failed"),
+                            "transient plan read error",
+                        )),
+                        _ => Err(ProtocolError::new(ErrorCode::NotFound, None, "unexpected")),
+                    }
+                })
+            }
+        }
+        let fail_tx = FailingPlanMaintenanceTransport;
+        let fail_resync_needed = Arc::new(AtomicBool::new(true));
+        while mail_rx.try_recv().is_ok() {}
+        resync_after_lag(
+            &fail_tx,
+            &watched,
+            &fail_resync_needed,
+            &epoch,
+            &resync_lock,
+            &last_role,
+            true,
+            &mail_tx,
+        )
+        .await;
+        assert!(
+            fail_resync_needed.load(Ordering::Acquire),
+            "resync_needed must remain true when MigrationPlan fails in Maintenance Mode"
+        );
+        let mut fail_conn = None;
+        let mut saw_mig_fail = false;
+        while let Ok(news) = mail_rx.try_recv() {
+            match news {
+                News::MigrationFailed(_) => saw_mig_fail = true,
+                News::ConnectionChanged {
+                    connected,
+                    resyncing,
+                    ..
+                } => fail_conn = Some((connected, resyncing)),
+                _ => {}
+            }
+        }
+        assert!(saw_mig_fail);
+        assert_eq!(fail_conn, Some((true, true)));
     }
 }

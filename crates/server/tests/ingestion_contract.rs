@@ -127,7 +127,7 @@ async fn fifty_concurrent_webhooks_meet_150ms_p95_budget_and_deduplicate() {
         let tok = token.clone();
         let bar = Arc::clone(&barrier);
         handles.push(tokio::spawn(async move {
-            let mut client = HttpClient::connect(&ep, &tok, "bridge", "0.1.0", Surface::Bridge)
+            let client = HttpClient::connect(&ep, &tok, "bridge", "0.1.0", Surface::Bridge)
                 .await
                 .expect("connect");
             let env = WorkItemEnvelope {
@@ -188,7 +188,7 @@ async fn fifty_concurrent_webhooks_meet_150ms_p95_budget_and_deduplicate() {
 
     // Verify all 50 runs, their `run_starters`, and all 50 `ingestion.submit` audit records
     // are durably persisted in SQLite immediately after the burst returns.
-    let mut verifier = HttpClient::connect(&endpoint, &token, "bridge", "0.1.0", Surface::Bridge)
+    let verifier = HttpClient::connect(&endpoint, &token, "bridge", "0.1.0", Surface::Bridge)
         .await
         .expect("connect verifier");
     let audit: AuditExportPage = verifier
@@ -235,7 +235,7 @@ async fn fifty_concurrent_webhooks_meet_150ms_p95_budget_and_deduplicate() {
         let tok = token.clone();
         let bar = Arc::clone(&dup_barrier);
         dup_handles.push(tokio::spawn(async move {
-            let mut client = HttpClient::connect(&ep, &tok, "bridge", "0.1.0", Surface::Bridge)
+            let client = HttpClient::connect(&ep, &tok, "bridge", "0.1.0", Surface::Bridge)
                 .await
                 .expect("connect dup");
             let env = WorkItemEnvelope {
@@ -313,7 +313,7 @@ async fn fifty_concurrent_webhooks_meet_150ms_p95_budget_and_deduplicate() {
 #[tokio::test]
 async fn untrusted_safe_profile_rejects_every_privileged_escape_path_and_parallel_bypass() {
     let (_tmp, _dispatcher, _server, endpoint, token) = setup_server().await;
-    let mut client = HttpClient::connect(&endpoint, &token, "cli", "0.1.0", Surface::Cli)
+    let client = HttpClient::connect(&endpoint, &token, "cli", "0.1.0", Surface::Cli)
         .await
         .unwrap();
 
@@ -436,7 +436,7 @@ nodes:
 #[tokio::test]
 async fn packs_require_signature_and_adoption_levels_0_to_1_enforce_policy_ceilings() {
     let (tmp, dispatcher, _server, endpoint, token) = setup_server().await;
-    let mut client = HttpClient::connect(&endpoint, &token, "cli", "0.1.0", Surface::Cli)
+    let client = HttpClient::connect(&endpoint, &token, "cli", "0.1.0", Surface::Cli)
         .await
         .unwrap();
 

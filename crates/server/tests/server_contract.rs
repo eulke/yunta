@@ -141,10 +141,9 @@ async fn authz_matrix_walks_every_method_and_role_over_http() {
 
     // Walk every (Method, Role) pair over live HTTP and assert exact allow vs Forbidden parity.
     for (role, token) in &tokens_by_role {
-        let mut client =
-            HttpClient::connect(&endpoint, token, "matrix-test", "0.1.0", Surface::Cli)
-                .await
-                .expect("connect");
+        let client = HttpClient::connect(&endpoint, token, "matrix-test", "0.1.0", Surface::Cli)
+            .await
+            .expect("connect");
 
         for &method in Method::ALL {
             if matches!(method, Method::DaemonStop | Method::DaemonRestart) {
@@ -255,7 +254,7 @@ async fn transport_contract_matches_unix_socket_and_http() {
     let unix = UnixSocketClient::connect(&sock_path, "test", "0.1.0", Surface::Cli)
         .await
         .expect("unix connect");
-    let mut http = HttpClient::connect(
+    let http = HttpClient::connect(
         &remote.local_addr().to_string(),
         &admin.token,
         "test",
@@ -424,7 +423,7 @@ async fn webhooks_sign_hmac_retry_dead_letter_and_surface_in_healthz() {
             expires_at_ms: None,
         })
         .unwrap();
-    let mut http = HttpClient::connect(
+    let http = HttpClient::connect(
         &remote.local_addr().to_string(),
         &admin.token,
         "wh-test",
@@ -670,7 +669,7 @@ async fn remote_workflow_save_refuses_person_layer_and_opens_draft_pr() {
             expires_at_ms: None,
         })
         .unwrap();
-    let mut http = HttpClient::connect(
+    let http = HttpClient::connect(
         &remote.local_addr().to_string(),
         &admin.token,
         "wf-save",
@@ -763,7 +762,7 @@ async fn concurrent_http_rpc_p95_latency_stays_under_100ms() {
         let tok = token.clone();
         let barrier = Arc::clone(&barrier);
         handles.push(tokio::spawn(async move {
-            let mut client = HttpClient::connect(&ep, &tok, "bench", "0.1.0", Surface::Cli)
+            let client = HttpClient::connect(&ep, &tok, "bench", "0.1.0", Surface::Cli)
                 .await
                 .unwrap();
             barrier.wait().await;
@@ -858,7 +857,7 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
         .unwrap();
     let endpoint = remote.local_addr().to_string();
 
-    let mut client = HttpClient::connect(&endpoint, &viewer_tok, "test-cli", "0.1.0", Surface::Cli)
+    let client = HttpClient::connect(&endpoint, &viewer_tok, "test-cli", "0.1.0", Surface::Cli)
         .await
         .unwrap();
 

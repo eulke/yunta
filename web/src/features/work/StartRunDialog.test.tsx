@@ -377,4 +377,36 @@ describe("StartRunDialog", () => {
       ).toBe(false);
     });
   });
+
+  it("renders projectConfigQuery.error in an ErrorBanner when zero workflows exist", async () => {
+    const adminInit: InitializeResult = {
+      protocol_version: 1,
+      server_version: "0.1.0",
+      capabilities: ["web"],
+      role: "admin",
+      actor_id: "alice",
+    };
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "workflow.list") return { items: [] } as never;
+      if (method === "config.get") {
+        throw new YuntaRpcError({
+          code: "invalid",
+          rule: "io",
+          fix: "Check file permissions on .yunta/config.yaml.",
+        });
+      }
+      return {} as never;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    renderWithRouter(<StartRunDialog open onOpenChange={vi.fn()} />, queryClient);
+
+    await waitFor(() => {
+      expect(screen.getByText("Check file permissions on .yunta/config.yaml.")).toBeTruthy();
+    });
+  });
 });

@@ -165,3 +165,253 @@ fn cli_help_version_schema_and_completions_stay_stable() {
         }
     }
 }
+
+#[test]
+fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_parity() {
+    use std::path::PathBuf;
+    use yunta_protocol::methods::{Method, Role};
+    use yunta_protocol::views::{
+        AppliedMigrationView, MigrationApplyResult, MigrationDomain, MigrationPlanView,
+        MigrationRisk, MigrationSeverity, ModelDiscoverySource, PendingMigrationView,
+        PreflightIssue, PreflightIssueKind, PreflightReport, ProjectInitView,
+        ProviderModelCatalogView, RemediationAction,
+    };
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+
+    // 1. `Method::ALL` & RBAC roles match the evolution and readiness contract.
+    let expected_methods = [
+        (Method::MigrationPlan, "migration.plan", Role::Viewer),
+        (Method::MigrationApply, "migration.apply", Role::Admin),
+        (Method::ProjectInit, "project.init", Role::Admin),
+        (Method::ProviderModels, "provider.models", Role::Viewer),
+        (Method::RunPreflight, "run.preflight", Role::Runner),
+        (Method::ConfigCheck, "config.check", Role::Viewer),
+        (Method::ConfigSave, "config.save", Role::Admin),
+    ];
+    for (method, name, role) in expected_methods {
+        assert!(Method::ALL.contains(&method), "Method::ALL missing {name}");
+        assert_eq!(method.name(), name);
+        assert_eq!(method.min_role(), role, "unexpected min_role for {name}");
+    }
+
+    // 2. `crates/protocol/schemas/methods.json` covers every `Method::ALL` entry and
+    //    exports the exact evolution/readiness schemas.
+    let methods_raw =
+        std::fs::read_to_string(repo_root.join("crates/protocol/schemas/methods.json")).unwrap();
+    let methods_json: serde_json::Value = serde_json::from_str(&methods_raw).unwrap();
+    let method_entries = methods_json["methods"]
+        .as_array()
+        .expect("methods.json must contain a `methods` array");
+    for &method in Method::ALL {
+        assert!(
+            method_entries
+                .iter()
+                .any(|m| m["method"].as_str() == Some(method.name())),
+            "methods.json missing `{}`",
+            method.name()
+        );
+    }
+    for token in [
+        "\"migration.plan\"",
+        "\"migration.apply\"",
+        "\"ProjectInitParams\"",
+        "\"ProjectInitView\"",
+        "\"ProviderModelCatalogView\"",
+        "\"PreflightIssue\"",
+        "\"PreflightIssueKind\"",
+        "\"RemediationAction\"",
+    ] {
+        assert!(
+            methods_raw.contains(token),
+            "crates/protocol/schemas/methods.json missing expected token {token}"
+        );
+    }
+
+    // 3. `schemas/` event schema records `spend_project` and `session_model_resolved`.
+    let event_schema =
+        std::fs::read_to_string(repo_root.join("schemas/event.schema.json")).unwrap();
+    assert!(event_schema.contains("\"spend_project\""));
+    assert!(event_schema.contains("\"session_model_resolved\""));
+
+    // 4. CLI `--help` surfaces every evolution/readiness command and flag cleanly.
+    let bin = env!("CARGO_BIN_EXE_yunta");
+    let mut help_cases: Vec<(&[&str], &[&str])> = vec![
+        (
+            &["migrate", "--help"],
+            &[
+                "--check",
+                "--apply",
+                "--include-advisory",
+                "--offline",
+                "--postgres-url",
+            ],
+        ),
+        (&["init", "--help"], &["--dry-run", "--force"]),
+        (
+            &["provider", "--help"],
+            &["Usage: yunta provider", "models"],
+        ),
+        (
+            &["provider", "models", "--help"],
+            &["Usage: yunta provider models"],
+        ),
+        (&["doctor", "--help"], &["Usage: yunta doctor"]),
+    ];
+    #[cfg(unix)]
+    help_cases.push((&["restore", "--help"], &["Usage: yunta restore"]));
+
+    for (args, expected_tokens) in help_cases {
+        let out = Command::new(bin).args(args).output().unwrap();
+        assert!(out.status.success(), "help failed for {args:?}");
+        let txt = String::from_utf8(out.stdout).unwrap();
+        for tok in expected_tokens {
+            assert!(
+                txt.contains(tok),
+                "`yunta {}` missing expected token `{tok}`:\n{txt}",
+                args.join(" ")
+            );
+        }
+    }
+
+    // 5. MCP tool catalog exposes 1:1 round-trip tools for every non-streaming evolution method.
+    let mcp_tools = yunta_mcp::mcp_tools();
+    for (method, name, _) in expected_methods {
+        let tname = yunta_mcp::tool_name(method);
+        assert_eq!(
+            yunta_mcp::method_for_tool(&tname),
+            Some(method),
+            "MCP round-trip failed for {name} -> {tname}"
+        );
+        assert!(
+            mcp_tools.iter().any(|t| t.name.as_ref() == tname.as_str()),
+            "yunta_mcp::mcp_tools() missing `{tname}` for `{name}`"
+        );
+    }
+
+    // 6. `yunta-render` formats every evolution/readiness view cleanly into Surco Documents.
+    let plan_val = serde_json::to_value(MigrationPlanView {
+        ready: false,
+        maintenance_mode: true,
+        schema_version: 6,
+        supported_schema_version: 8,
+        projection_version: 0,
+        supported_projection_version: 1,
+        items: vec![PendingMigrationView {
+            id: "store.sqlite.schema".into(),
+            domain: MigrationDomain::StoreSchema,
+            severity: MigrationSeverity::Blocking,
+            risk: MigrationRisk::SchemaRepair,
+            target: "yunta.db".into(),
+            summary: "Adds missing columns safely".into(),
+            preview: "ALTER TABLE ...".into(),
+            backup_path: Some("yunta.pre-migrate-6.db".into()),
+            reversible: false,
+            expected_revision: None,
+        }],
+    })
+    .unwrap();
+    let apply_val = serde_json::to_value(MigrationApplyResult {
+        ok: true,
+        applied: vec![AppliedMigrationView {
+            id: "store.sqlite.schema".into(),
+            domain: MigrationDomain::StoreSchema,
+            backup_path: Some("yunta.pre-migrate-6.db".into()),
+            detail: "Upgraded to schema 8".into(),
+        }],
+        remaining: Vec::new(),
+        maintenance_cleared: true,
+    })
+    .unwrap();
+    let init_val = serde_json::to_value(ProjectInitView {
+        ok: true,
+        dry_run: true,
+        wrote_config: false,
+        project_root: "/workspace/demo".into(),
+        primary_provider: "claude".into(),
+        secondary_provider: None,
+        detected_providers: vec!["claude".into()],
+        test_command: "cargo test".into(),
+        read_allow: Vec::new(),
+        config_yaml: "version: 1\n".into(),
+        starter_pack: None,
+        detail: None,
+    })
+    .unwrap();
+    let models_val = serde_json::to_value(vec![ProviderModelCatalogView {
+        provider: "claude".into(),
+        supports_auto: true,
+        source: ModelDiscoverySource::RollingAliases,
+        default_model: None,
+        models: vec!["sonnet".into(), "opus".into(), "haiku".into()],
+        note: None,
+    }])
+    .unwrap();
+    let preflight_val = serde_json::to_value(PreflightReport {
+        ok: false,
+        workflow: "demo".into(),
+        base_sha: String::new(),
+        errors: vec!["Project not initialized".into()],
+        warnings: Vec::new(),
+        issues: vec![PreflightIssue {
+            kind: PreflightIssueKind::ProjectNotInitialized,
+            message: "Project config missing".into(),
+            fix: "Run yunta init".into(),
+            remediation: Some(RemediationAction::InitProject),
+        }],
+        project_initialized: false,
+    })
+    .unwrap();
+
+    let term = surco_cli::Terminal::new(
+        100,
+        surco_tokens::Theme::dark(),
+        surco_cli::ColorDepth::Plain,
+        surco_cli::GlyphSet::Unicode,
+        false,
+    );
+    for (method, val) in [
+        (Method::MigrationPlan, &plan_val),
+        (Method::MigrationApply, &apply_val),
+        (Method::ProjectInit, &init_val),
+        (Method::ProviderModels, &models_val),
+        (Method::RunPreflight, &preflight_val),
+    ] {
+        let doc = yunta_render::method_views::render_method_typed(method, val)
+            .unwrap_or_else(|| panic!("yunta-render missing typed renderer for {}", method.name()));
+        let rendered = term.draw(&doc);
+        assert!(
+            !rendered.trim().is_empty() && !rendered.trim_start().starts_with('{'),
+            "yunta-render output for {} must be human Surco text, got:\n{rendered}",
+            method.name()
+        );
+    }
+
+    // 7. `web/src/protocol/generated.ts` exports every evolution/readiness type and method mapping.
+    let ts = std::fs::read_to_string(repo_root.join("web/src/protocol/generated.ts")).unwrap();
+    for ts_token in [
+        "export type PreflightIssue =",
+        "export type PreflightIssueKind =",
+        "export type ProjectInitParams =",
+        "export type ProjectInitView =",
+        "export type ProviderModelCatalogView =",
+        "export type MigrationPlanView =",
+        "export type MigrationApplyParams =",
+        "export type MigrationApplyResult =",
+        "\"migration.plan\":",
+        "\"migration.apply\":",
+        "\"project.init\":",
+        "\"provider.models\":",
+        "\"run.preflight\":",
+    ] {
+        assert!(
+            ts.contains(ts_token),
+            "web/src/protocol/generated.ts missing expected export/method `{ts_token}`"
+        );
+    }
+}

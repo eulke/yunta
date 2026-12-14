@@ -588,10 +588,9 @@ async fn run_delete_enforces_status_force_rbac_policy_audit_and_cascading_cleanu
         .unwrap()
         .token;
 
-    let mut runner_client =
-        HttpClient::connect(&endpoint, &runner_tok, "test", "0.1.0", Surface::Cli)
-            .await
-            .unwrap();
+    let runner_client = HttpClient::connect(&endpoint, &runner_tok, "test", "0.1.0", Surface::Cli)
+        .await
+        .unwrap();
     let runner_del_err = runner_client
         .call_raw("run.delete", json!({ "run_id": finished.id }))
         .await
@@ -645,10 +644,9 @@ async fn run_delete_enforces_status_force_rbac_policy_audit_and_cascading_cleanu
         .unwrap();
 
     // Admin deletes `finished` cleanly (short_id accepted!) and force-deletes `stopped`.
-    let mut admin_client =
-        HttpClient::connect(&endpoint, &admin_tok, "test", "0.1.0", Surface::Cli)
-            .await
-            .unwrap();
+    let admin_client = HttpClient::connect(&endpoint, &admin_tok, "test", "0.1.0", Surface::Cli)
+        .await
+        .unwrap();
     let del_finished: RunDeleteResult = admin_client
         .call("run.delete", &json!({ "run_id": finished.id.short_id() }))
         .await

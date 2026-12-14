@@ -62,7 +62,7 @@ impl WorkerRunner {
     pub async fn connect_and_register(
         config: WorkerConfig,
     ) -> Result<(Self, WorkerNodeRecord), ProtocolError> {
-        let mut client = HttpClient::connect(
+        let client = HttpClient::connect(
             &config.control_plane_endpoint,
             &config.worker_token,
             "yunta-worker",

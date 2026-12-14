@@ -515,10 +515,9 @@ async fn remote_http_omits_build_id_and_exe_path_while_local_unix_exposes_them()
         })
         .unwrap();
     let endpoint = format!("http://{}", remote.local_addr());
-    let mut http_client =
-        HttpClient::connect(&endpoint, &created.token, "cli", "0.1.0", Surface::Cli)
-            .await
-            .unwrap();
+    let http_client = HttpClient::connect(&endpoint, &created.token, "cli", "0.1.0", Surface::Cli)
+        .await
+        .unwrap();
     let raw_init_val = http_client
         .call_raw(
             Method::Initialize.name(),

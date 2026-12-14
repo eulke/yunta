@@ -15,14 +15,19 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
-import { EmptyState, ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
+import {
+  EmptyState,
+  ErrorBanner,
+  LoadingSkeleton,
+  MaintenanceNotice,
+} from "../../components/StateNotice";
 import { Button, TonePill } from "../../components/ui";
 import { formatRelativeAge, formatStopReason, formatTokens, shortRunId } from "../../lib/format";
 import { runStatusTone } from "../../lib/ui-helpers";
 import { hasMinimumRole } from "../../protocol/client";
 import type { GraphNodeView } from "../../protocol/generated";
 import {
-  useInitialize,
+  useMaintenanceState,
   useRun,
   useRunEvents,
   useRunMutations,
@@ -54,16 +59,16 @@ function nodeStatusColor(status: string | null | undefined): string {
 
 export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab }) {
   const navigate = useNavigate();
-  const initQuery = useInitialize();
-  const runQuery = useRun(runId);
+  const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
+  const runQuery = useRun(runId, workspaceReady);
   const run = runQuery.data;
 
-  useRunTopicSubscription(runId, tab === "logs", run?.revision);
+  useRunTopicSubscription(workspaceReady ? runId : undefined, tab === "logs", run?.revision);
 
-  const graphQuery = useWorkflowGraph(null, runId);
-  const eventsQuery = useRunEvents(runId, tab === "events");
-  const receiptQuery = useRunReceipt(runId, tab === "receipt");
-  const verifyQuery = useRunVerify(runId, tab === "receipt");
+  const graphQuery = useWorkflowGraph(null, runId, workspaceReady);
+  const eventsQuery = useRunEvents(runId, workspaceReady && tab === "events");
+  const receiptQuery = useRunReceipt(runId, workspaceReady && tab === "receipt");
+  const verifyQuery = useRunVerify(runId, workspaceReady && tab === "receipt");
   const voiceMessages = useVoiceMessages(runId);
   const mutations = useRunMutations();
 
@@ -89,7 +94,15 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
     });
   };
 
-  if (runQuery.isLoading) {
+  if (maintenanceReason) {
+    return (
+      <main className="mx-auto w-full max-w-5xl px-4 py-8 md:px-9">
+        <MaintenanceNotice reason={maintenanceReason} />
+      </main>
+    );
+  }
+
+  if (!workspaceReady || runQuery.isLoading) {
     return (
       <main className="mx-auto w-full max-w-5xl px-4 py-8 md:px-9">
         <LoadingSkeleton rows={4} label="Loading run" />

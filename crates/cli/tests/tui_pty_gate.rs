@@ -1568,4 +1568,319 @@ fi
         .await
         .unwrap();
     }
+
+    const ONBOARD_AUTO_WF: &str = "\
+version: 1
+description: Auto-model onboarding workflow
+defaults:
+  runner: builder
+  on_failure:
+    \"*\": ask
+nodes:
+  draft:
+    kind: agent
+    prompt: Draft a short implementation note.
+    outputs: { tasks: tasks }
+";
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pty_uninitialized_repo_guided_init_and_auto_model_run() {
+        const RESOLVED_MODEL: &str = "claude-sonnet-5-5";
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let person = home.join(".yunta");
+        let data = person.join("data");
+        let proj = tmp.path().join("proj");
+        let sock = tmp.path().join("onboard.sock");
+        let fake_bin = tmp.path().join("fake-bin");
+        std::fs::create_dir_all(&person).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(proj.join(".yunta/workflows")).unwrap();
+        std::fs::create_dir_all(&fake_bin).unwrap();
+
+        let claude_stub = fake_bin.join("claude");
+        std::fs::write(&claude_stub, "#!/bin/sh\necho stub\n").unwrap();
+        std::fs::set_permissions(&claude_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Deliberately leave `.yunta/config.yaml` absent so TUI hits guided onboarding.
+        std::fs::write(proj.join("README.md"), "pty guided init repo\n").unwrap();
+        std::fs::write(
+            proj.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join(".yunta/workflows/onboard.yaml"), ONBOARD_AUTO_WF).unwrap();
+
+        for git_args in [
+            &["init", "-b", "main"][..],
+            &["add", "."][..],
+            &["commit", "-m", "init"][..],
+        ] {
+            let st = std::process::Command::new("git")
+                .current_dir(&proj)
+                .env("GIT_AUTHOR_NAME", "Yunta")
+                .env("GIT_AUTHOR_EMAIL", "yunta@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Yunta")
+                .env("GIT_COMMITTER_EMAIL", "yunta@example.invalid")
+                .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+                .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+                .args(git_args)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+
+        let forge = Arc::new(InMemoryForge::new());
+        let engine = Arc::new(
+            Engine::open(
+                proj.clone(),
+                person,
+                data.clone(),
+                forge,
+                fixed_clock(),
+                true,
+            )
+            .unwrap(),
+        );
+        engine.set_provider_search_path(fake_bin.to_string_lossy().to_string());
+        engine.set_provider_factory(
+            yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_with_resolved_model_factory(
+                RESOLVED_MODEL,
+            ),
+        );
+        let dispatcher =
+            Arc::new(Dispatcher::new(engine.clone(), sock.clone(), "alice".to_string()).unwrap());
+        let daemon = LocalDaemon::bind(sock.clone(), dispatcher).await.unwrap();
+
+        let home_s = home.to_string_lossy().to_string();
+        let proj_c = proj.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut pty = LivePtyHarness::spawn(&sock, &proj_c, 120, 35, &[], &[("HOME", &home_s)]);
+            pty.wait_for("Runs cockpit connected", |scr| {
+                let txt = scr.contents();
+                scr.alternate_screen() && txt.contains("Runs") && txt.contains("Connected")
+            });
+
+            // Open StartForm (`s`) -> uninitialized preflight surfaces `I init project`.
+            pty.send(b"s");
+            pty.wait_for("StartForm surfaces uninitialized init remediation", |scr| {
+                let txt = scr.contents();
+                txt.contains("Start a run") && txt.contains("I init project")
+            });
+
+            // Trigger 2-step guided init (`I` then `Enter`) -> creates starter config & clears blocker.
+            pty.send(b"I");
+            pty.wait_for("guided init confirmation modal armed", |scr| {
+                let txt = scr.contents();
+                txt.contains("Enter") && txt.contains("config.yaml")
+            });
+            pty.send(b"\r");
+            pty.wait_for("guided init succeeded and preflight cleared", |scr| {
+                let txt = scr.contents();
+                txt.contains("Start a run")
+                    && txt.contains("Enter start")
+                    && !txt.contains("I init project")
+            });
+
+            // Press `Enter` to start the auto-model `onboard` workflow and observe RunMap.
+            pty.send(b"\r");
+            pty.wait_for("auto-model run opened in RunMap", |scr| {
+                let txt = scr.contents();
+                txt.contains("RunMap") && txt.contains("onboard")
+            });
+
+            pty.send(b"\x1b");
+            pty.wait_for("returned to Runs", |scr| scr.contents().contains("Runs"));
+            pty.send(b"q");
+            pty.wait_exit_ok();
+        })
+        .await
+        .unwrap();
+
+        let starter_yaml = std::fs::read_to_string(proj.join(".yunta/config.yaml"))
+            .expect("guided init must write .yunta/config.yaml");
+        assert!(
+            starter_yaml.contains("provider: claude"),
+            "starter config must detect stub claude provider:\n{starter_yaml}"
+        );
+        for forbidden in ["model:", "claude-", "gpt-", "gemini-"] {
+            assert!(
+                !starter_yaml.contains(forbidden),
+                "starter config must contain zero hardcoded models (`{forbidden}`):\n{starter_yaml}"
+            );
+        }
+
+        let runs = engine.list_runs().unwrap();
+        assert_eq!(runs.len(), 1, "expected exactly 1 run launched from TUI");
+        let events = engine.events_for_run(&runs[0].id).unwrap();
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.body,
+                yunta_domain::event::EventBody::RunCreated {
+                    spend_project: Some(sp),
+                    ..
+                } if !sp.is_empty()
+            )),
+            "RunCreated.spend_project must be populated"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.body,
+                yunta_domain::event::EventBody::SessionModelResolved { model, .. }
+                    | yunta_domain::event::EventBody::SessionOpened { model, .. }
+                    if model == RESOLVED_MODEL
+            )),
+            "EventLog must record concrete resolved model `{RESOLVED_MODEL}`"
+        );
+        let conn = rusqlite::Connection::open(data.join("yunta.db")).unwrap();
+        let starter_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM run_starters WHERE run_id = ?1 AND project_id != ''",
+                [runs[0].id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(starter_count, 1, "durable project-scoped run_starters row");
+
+        daemon.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pty_maintenance_mode_auto_promotes_migrations_and_recovers_live() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let xdg_cfg = tmp.path().join("xdg-config");
+        let xdg_data = tmp.path().join("xdg-data");
+        let data_dir = home.join(".yunta/data");
+        let db_path = data_dir.join("yunta.db");
+        let proj = tmp.path().join("proj");
+        let sock = tmp.path().join("maint-daemon.sock");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&xdg_cfg).unwrap();
+        std::fs::create_dir_all(&xdg_data).unwrap();
+        std::fs::create_dir_all(proj.join(".yunta")).unwrap();
+        std::fs::write(proj.join(".yunta/config.yaml"), "version: 1\n").unwrap();
+        std::fs::write(proj.join("README.md"), "pty maintenance recovery\n").unwrap();
+
+        for git_args in [
+            &["init", "-b", "main"][..],
+            &["add", "."][..],
+            &["commit", "-m", "init"][..],
+        ] {
+            let st = std::process::Command::new("git")
+                .current_dir(&proj)
+                .env("GIT_AUTHOR_NAME", "Yunta")
+                .env("GIT_AUTHOR_EMAIL", "yunta@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Yunta")
+                .env("GIT_COMMITTER_EMAIL", "yunta@example.invalid")
+                .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+                .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+                .args(git_args)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+
+        // Seed a post-7 SQLite DB with a dropped additive column so the compiled daemon
+        // enters Maintenance Mode on boot and offers `store.sqlite.schema` repair.
+        {
+            let _store = yunta_store::backend::ControlStore::open_sqlite(&db_path).unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch("ALTER TABLE tokens DROP COLUMN local_person;")
+                .unwrap();
+        }
+
+        let _cleanup = ColdDaemonCleanupGuard {
+            socket: sock.clone(),
+            home: home.clone(),
+        };
+
+        let home_s = home.to_string_lossy().to_string();
+        let xdg_cfg_s = xdg_cfg.to_string_lossy().to_string();
+        let xdg_data_s = xdg_data.to_string_lossy().to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut pty = LivePtyHarness::spawn(
+                &sock,
+                &proj,
+                120,
+                35,
+                &[],
+                &[
+                    ("HOME", &home_s),
+                    ("XDG_CONFIG_HOME", &xdg_cfg_s),
+                    ("XDG_DATA_HOME", &xdg_data_s),
+                ],
+            );
+
+            // Auto-launched daemon enters Maintenance Mode -> TUI auto-promotes to Migrations!
+            pty.wait_for(
+                "auto-promoted Migrations screen in Maintenance Mode",
+                |scr| {
+                    let txt = scr.contents();
+                    scr.alternate_screen()
+                        && txt.contains("MAINTENANCE MODE")
+                        && txt.contains("store.sqlite.schema")
+                },
+            );
+
+            // Arm 2-step migration confirmation (`a`), scroll consequences if needed, confirm (`Enter`).
+            pty.send(b"a");
+            pty.wait_for("migration 2-step CONFIRM footer armed", |scr| {
+                scr.contents().contains("CONFIRM")
+            });
+            for _ in 0..10 {
+                if pty.screen_text().contains("Enter confirm apply") {
+                    break;
+                }
+                pty.send(b"j");
+                let _ = pty.pump_once(Duration::from_millis(30));
+            }
+            pty.wait_for("all migration consequences read", |scr| {
+                scr.contents().contains("Enter confirm apply")
+            });
+            pty.send(b"\r");
+
+            // Daemon swaps live from Maintenance -> Ready without restarting TUI!
+            pty.wait_for("live Maintenance -> Ready recovery in TUI", |scr| {
+                let txt = scr.contents();
+                txt.contains("No pending migrations.") && !txt.contains("MAINTENANCE MODE")
+            });
+
+            // Navigate back to Runs (`1`) on the live recovered workspace and quit cleanly.
+            pty.send(b"1");
+            pty.wait_for("Runs cockpit healthy after live recovery", |scr| {
+                let txt = scr.contents();
+                txt.contains("Runs") && !txt.contains("MAINTENANCE MODE")
+            });
+            pty.send(b"q");
+            pty.wait_exit_ok();
+        })
+        .await
+        .unwrap();
+
+        // Confirm repaired schema contract, PRAGMA integrity_check, and 0600 backup file!
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        yunta_store::migrations::verify_sqlite_schema_contract(&conn).unwrap();
+
+        let backup_entry = std::fs::read_dir(&data_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                name.starts_with("yunta.pre-migrate-") && name.ends_with(".db")
+            })
+            .expect("expected pre-migration VACUUM INTO backup in data_dir");
+        let mode = std::fs::metadata(backup_entry.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "pre-migration backup must be mode 0600");
+    }
 }

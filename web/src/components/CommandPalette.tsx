@@ -115,7 +115,7 @@ export function CommandPalette({
                 <PaletteItem onSelect={() => go("/daemon")} icon={<Server className="h-4 w-4" />}>
                   Daemon status, migrations &amp; diagnostics
                 </PaletteItem>
-                {onOpenStartRun ? (
+                {onOpenStartRun && workspaceReady ? (
                   <PaletteItem
                     onSelect={() => {
                       onOpenChange(false);

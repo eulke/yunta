@@ -446,7 +446,7 @@ async fn https_rag_http_and_mcp_streamable_http_with_oidc_groups_and_offline_rep
     let server = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), dispatcher.clone())
         .await
         .unwrap();
-    let mut client = HttpClient::connect(
+    let client = HttpClient::connect(
         &server.local_addr().to_string(),
         &viewer_tok,
         "cli",
@@ -1664,7 +1664,7 @@ async fn security_and_runtime_hardening_invariants_hold_end_to_end() {
         })
         .unwrap()
         .token;
-    let mut admin_client = HttpClient::connect(
+    let admin_client = HttpClient::connect(
         &server.local_addr().to_string(),
         &admin_tok,
         "cli",
@@ -1768,7 +1768,7 @@ async fn security_and_runtime_hardening_invariants_hold_end_to_end() {
         })
         .unwrap()
         .token;
-    let mut repo_b_client = HttpClient::connect(
+    let repo_b_client = HttpClient::connect(
         &server.local_addr().to_string(),
         &repo_b_tok,
         "cli",

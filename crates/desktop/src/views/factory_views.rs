@@ -188,13 +188,8 @@ impl FactoryWorkspaceView {
                 }
                 this.last_settings_yaml = text.clone();
                 store_s.update(cx, |s, cx| {
-                    if let Some(ed) = s.config_editors.get_mut(&scope) {
-                        if !ed.read_only {
-                            ed.draft_source = text.clone();
-                            ed.conflict_notice = None;
-                            ed.conflict_found_revision = None;
-                            cx.notify();
-                        }
+                    if s.edit_config_draft(scope, text.clone()) {
+                        cx.notify();
                     }
                 });
             }

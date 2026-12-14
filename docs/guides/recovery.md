@@ -81,7 +81,7 @@ To permanently delete a finalized run (or a stopped run with `--force`) or bulk-
 yunta delete <run-id>
 yunta delete <run-id> --force
 yunta prune --dry-run
-yunta prune --finished
+yunta prune --finished --apply
 ```
 
 On remote servers, `yunta delete` and `yunta prune` require the `admin` role, record a durable audit entry, and are refused when organization policy sets `immutable_run_retention: true`.

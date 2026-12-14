@@ -99,7 +99,7 @@ export function ProvidersPage() {
             <ErrorBanner error={modelsQuery.error} onRetry={() => void modelsQuery.refetch()} />
           ) : null}
 
-          {providersQuery.isLoading && modelsQuery.isLoading ? (
+          {!workspaceReady || providersQuery.isLoading || modelsQuery.isLoading ? (
             <LoadingSkeleton rows={3} label="Loading providers" />
           ) : !hasAnyEntries ? (
             <EmptyState

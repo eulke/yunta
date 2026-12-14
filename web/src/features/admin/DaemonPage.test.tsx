@@ -172,4 +172,56 @@ describe("DaemonPage migrations", () => {
     expect(screen.getByText("yunta migrate --apply")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Apply blocking migrations" })).toBeNull();
   });
+
+  it("shows --include-advisory CLI hint for non-Admin when only advisory migrations remain", async () => {
+    const runnerInit: InitializeResult = {
+      protocol_version: 1,
+      server_version: "0.1.0",
+      capabilities: ["web"],
+      role: "runner",
+      actor_id: "bob",
+    };
+    const advisoryOnlyPlan: MigrationPlanView = {
+      ready: true,
+      maintenance_mode: false,
+      schema_version: 7,
+      supported_schema_version: 7,
+      projection_version: 1,
+      supported_projection_version: 1,
+      items: [
+        {
+          id: "config.project.auto_models",
+          domain: "config_yaml",
+          severity: "advisory",
+          risk: "user_file_edit",
+          target: ".yunta/config.yaml",
+          summary: "Switch starter pinned models to auto",
+          preview: "-    model: claude-sonnet-4-6\n",
+          reversible: true,
+          expected_revision: "sha-cfg-1",
+        },
+      ],
+    };
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(runnerInit);
+    vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "migration.plan") return advisoryOnlyPlan as never;
+      return {} as never;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <DaemonPage />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("config.project.auto_models")).toBeTruthy();
+    });
+    expect(screen.getByText("yunta migrate --apply --include-advisory")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Apply advisory migrations" })).toBeNull();
+  });
 });

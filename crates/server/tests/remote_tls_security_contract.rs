@@ -157,7 +157,7 @@ async fn tls_https_wss_and_mtls_enforce_real_encryption_without_downgrade() {
     );
 
     // 2. Connecting with `https://` + trusted CA succeeds over real TLS 1.3.
-    let mut client = HttpClient::connect_with_ca_pem(
+    let client = HttpClient::connect_with_ca_pem(
         &https_url,
         &admin_tok,
         pki.ca_pem.as_bytes(),
@@ -314,7 +314,7 @@ async fn tls_https_wss_and_mtls_enforce_real_encryption_without_downgrade() {
         "mTLS server must reject client without a client certificate"
     );
 
-    let mut with_cert = HttpClient::connect_with_tls_pem(
+    let with_cert = HttpClient::connect_with_tls_pem(
         &mtls_url,
         &admin_tok,
         Some(pki.ca_pem.as_bytes()),
@@ -1242,7 +1242,7 @@ async fn ws_topic_rbac_cookie_bearer_precedence_tls12_rejection_and_corrupted_ke
         })
         .unwrap()
         .token;
-    let mut bridge_cli =
+    let bridge_cli =
         HttpClient::connect(&endpoint, &bridge_tok, "bridge", "0.1.0", Surface::Bridge)
             .await
             .unwrap();
@@ -1285,7 +1285,7 @@ async fn ws_topic_rbac_cookie_bearer_precedence_tls12_rejection_and_corrupted_ke
         })
         .unwrap()
         .token;
-    let mut alpha_admin_cli =
+    let alpha_admin_cli =
         HttpClient::connect(&endpoint, &alpha_admin_tok, "cli", "0.1.0", Surface::Cli)
             .await
             .unwrap();

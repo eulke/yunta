@@ -1066,12 +1066,12 @@ async fn gate_link_preserves_decision_path_and_query_params_with_split_csp() {
         .unwrap()
         .token;
 
-    let mut client = HttpClient::connect(&public_url, &admin_tok, "test", "0.1.0", Surface::Bridge)
+    let client = HttpClient::connect(&public_url, &admin_tok, "test", "0.1.0", Surface::Bridge)
         .await
         .unwrap();
     let run_id = RunId::example();
     let dec_id = DecisionId::example();
-    let minted = mint_gate_link(&mut client, &public_url, &run_id, &dec_id, None)
+    let minted = mint_gate_link(&client, &public_url, &run_id, &dec_id, None)
         .await
         .expect("mint gate link");
     let expected_path = format!("/runs/{}/decisions/{}", run_id.as_str(), dec_id.as_str());

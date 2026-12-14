@@ -828,10 +828,9 @@ async fn remote_http_maintenance_endpoints_role_negotiation_and_person_migration
         .unwrap();
     let url = format!("http://{}", remote.local_addr());
 
-    let mut admin_client =
-        HttpClient::connect(&url, &admin_tok.token, "test", "0.1.0", Surface::Cli)
-            .await
-            .unwrap();
+    let admin_client = HttpClient::connect(&url, &admin_tok.token, "test", "0.1.0", Surface::Cli)
+        .await
+        .unwrap();
     assert_eq!(admin_client.server_info().role, Role::Admin);
     assert_eq!(admin_client.role(), Role::Admin);
 

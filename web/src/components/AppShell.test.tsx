@@ -10,6 +10,11 @@ import {
 } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { DecisionDeskPage } from "../features/decision/DecisionDeskPage";
+import { KnowledgePage } from "../features/knowledge/KnowledgePage";
+import { RunDetailPage } from "../features/runs/RunDetailPage";
+import { InitiativesTab } from "../features/work/InitiativesTab";
+import { MergeQueueTab } from "../features/work/MergeQueueTab";
 import { ThemeProvider } from "../lib/theme";
 import { YuntaRpcError, yuntaClient } from "../protocol/client";
 import type { DaemonStatusView, InitializeResult } from "../protocol/generated";
@@ -199,6 +204,8 @@ describe("AppShell maintenance gating and auth retry", () => {
     expect(invalidatedKeys).toContain(JSON.stringify(["migrationPlan"]));
     expect(invalidatedKeys).toContain(JSON.stringify(["runs", { all: false }]));
     expect(invalidatedKeys).toContain(JSON.stringify(["runs", { all: true }]));
+    expect(invalidatedKeys).toContain(JSON.stringify(["run"]));
+    expect(invalidatedKeys).toContain(JSON.stringify(["decision"]));
     expect(invalidatedKeys).toContain(JSON.stringify(["workflows"]));
     expect(invalidatedKeys).toContain(JSON.stringify(["config", "effective"]));
 
@@ -245,5 +252,83 @@ describe("AppShell maintenance gating and auth retry", () => {
     });
     const statusCallsLater = callSpy.mock.calls.filter(([m]) => m === "daemon.status").length;
     expect(statusCallsLater).toBe(statusCallsAfterRecovery);
+  });
+
+  it("hides Start a new run in CommandPalette during Maintenance Mode and gates deep-link queries before initialize or during Maintenance", async () => {
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(MAINT_INIT);
+    const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return MAINT_STATUS as never;
+      return { items: [] } as never;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const rootRoute = createRootRoute({
+      component: () => (
+        <AppShell>
+          <Outlet />
+        </AppShell>
+      ),
+    });
+    const probeRoute = createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/probe",
+      component: () => (
+        <div>
+          <RunDetailPage runId="01JTESTRUN0000000000000001" tab="map" />
+          <DecisionDeskPage runId="01JTESTRUN0000000000000001" decisionId="D-1" search={{}} />
+          <KnowledgePage search={{ tab: "search", q: "audit" }} />
+          <MergeQueueTab />
+          <InitiativesTab />
+        </div>
+      ),
+    });
+    const router = createRouter({
+      routeTree: rootRoute.addChildren([probeRoute]),
+      history: createMemoryHistory({ initialEntries: ["/probe"] }),
+    });
+    (globalThis as unknown as { WebSocket: typeof IdleMockWebSocket }).WebSocket =
+      IdleMockWebSocket;
+    if (typeof globalThis.ResizeObserver === "undefined") {
+      (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      };
+    }
+    Element.prototype.scrollIntoView = () => {};
+
+    render(
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
+          <RealtimeProvider wsFactory={() => new IdleMockWebSocket() as unknown as WebSocket}>
+            <RouterProvider router={router} />
+          </RealtimeProvider>
+        </QueryClientProvider>
+      </ThemeProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Daemon is in Maintenance Mode")).toBeTruthy();
+    });
+
+    // Open command palette while in Maintenance Mode: "Start a new run…" must be hidden.
+    fireEvent.click(screen.getByRole("button", { name: "Open command palette" }));
+    await waitFor(() => {
+      expect(screen.getByRole("dialog", { name: "Command palette" })).toBeTruthy();
+    });
+    expect(screen.queryByText(/Start a new run/i)).toBeNull();
+
+    // None of the gated deep-link/background RPCs may be called in Maintenance Mode.
+    for (const blockedMethod of [
+      "run.get",
+      "decision.get",
+      "knowledge.search",
+      "merge_queue.status",
+      "initiative.list",
+    ]) {
+      expect(callSpy).not.toHaveBeenCalledWith(blockedMethod, expect.anything());
+    }
   });
 });

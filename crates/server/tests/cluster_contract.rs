@@ -161,7 +161,7 @@ async fn worker_fencing_checkpoint_recovery_and_dispatch_overhead_budget() {
     let (_tmp, dispatcher, _server, endpoint, admin_tok, worker_tok, _deployer_tok) =
         setup_cluster_server().await;
 
-    let mut admin = HttpClient::connect(&endpoint, &admin_tok, "cli", "0.1.0", Surface::Cli)
+    let admin = HttpClient::connect(&endpoint, &admin_tok, "cli", "0.1.0", Surface::Cli)
         .await
         .unwrap();
     assert!(admin.capabilities().contains(&Capability::Cluster));
@@ -373,7 +373,7 @@ async fn leader_failover_under_15s_wfq_fairness_and_k8s_ephemeral_env_contract()
 
     // 3. K8s EphemeralEnvContract: rejects unapproved registry, generates `PodSecurity: restricted`
     //    + default-deny egress `NetworkPolicy` + zero `docker.sock` mount + clean teardown!
-    let mut admin = HttpClient::connect(&endpoint, &admin_tok, "cli", "0.1.0", Surface::Cli)
+    let admin = HttpClient::connect(&endpoint, &admin_tok, "cli", "0.1.0", Surface::Cli)
         .await
         .unwrap();
     let run: RunView = admin
@@ -437,10 +437,10 @@ async fn initiatives_dag_skip_abort_compensation_and_adoption_level3_demotion() 
     let (tmp, dispatcher, _server, endpoint, admin_tok, _worker_tok, deployer_tok) =
         setup_cluster_server().await;
 
-    let mut admin = HttpClient::connect(&endpoint, &admin_tok, "cli", "0.1.0", Surface::Cli)
+    let admin = HttpClient::connect(&endpoint, &admin_tok, "cli", "0.1.0", Surface::Cli)
         .await
         .unwrap();
-    let mut deployer = HttpClient::connect(&endpoint, &deployer_tok, "cd", "0.1.0", Surface::Cli)
+    let deployer = HttpClient::connect(&endpoint, &deployer_tok, "cd", "0.1.0", Surface::Cli)
         .await
         .unwrap();
 
@@ -555,7 +555,7 @@ async fn initiatives_dag_skip_abort_compensation_and_adoption_level3_demotion() 
             expires_at_ms: None,
         })
         .unwrap();
-    let mut single_client = HttpClient::connect(
+    let single_client = HttpClient::connect(
         &endpoint,
         &single_proj_runner.token,
         "cli",
