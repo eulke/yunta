@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, px, Context, Entity, FocusHandle, Focusable, Render, SharedString, Window,
+    div, prelude::*, Context, Entity, FocusHandle, Focusable, Render, SharedString, Window,
 };
 #[cfg(unix)]
 use gpui::{ClipboardItem, KeyDownEvent, MouseButton, ScrollEvent};
@@ -332,9 +332,9 @@ impl TerminalPane {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(8.0))
+            .gap(theme.space(surco_tokens::Space::Sm))
             .bg(theme.surface_base())
-            .px(px(16.0))
+            .px(theme.space(surco_tokens::Space::Lg))
             .child(
                 div()
                     .text_size(theme.scaled(12.5))
@@ -345,8 +345,8 @@ impl TerminalPane {
                 div()
                     .id("terminal-open-readonly-inspector")
                     .cursor_pointer()
-                    .px(px(10.0))
-                    .py(px(4.0))
+                    .px(theme.space(surco_tokens::Space::Md))
+                    .py(theme.space(surco_tokens::Space::Xs))
                     .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                     .border_1()
                     .border_color(theme.border_default())
@@ -394,8 +394,8 @@ impl TerminalPane {
             .flex_col()
             .overflow_hidden()
             .bg(default_bg)
-            .px(px(10.0))
-            .py(px(6.0))
+            .px(theme.space(surco_tokens::Space::Md))
+            .py(theme.space(surco_tokens::Space::Sm))
             .font_family(mono)
             .text_size(font_sz)
             .on_mouse_down(
@@ -547,7 +547,7 @@ impl Render for TerminalPane {
             .items_center()
             .justify_between()
             .h(theme.scaled(TERMINAL_HEADER_PX))
-            .px(px(10.0))
+            .px(theme.space(surco_tokens::Space::Md))
             .bg(theme.surface_subtle())
             .border_b_1()
             .border_color(theme.border_subtle())
@@ -556,10 +556,10 @@ impl Render for TerminalPane {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(theme.space(surco_tokens::Space::Sm))
                     .child(
                         div()
-                            .text_size(theme.scaled(11.0))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme.ink_muted())
                             .child("TERMINAL"),
@@ -577,17 +577,17 @@ impl Render for TerminalPane {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(theme.space(surco_tokens::Space::Xs))
                     .when(cfg!(unix) && !is_remote, |row| {
                         row.child(
                             div()
                                 .id("terminal-restart-btn")
                                 .cursor_pointer()
-                                .px(px(6.0))
-                                .py(px(2.0))
+                                .px(theme.space(surco_tokens::Space::Sm))
+                                .py(theme.space(surco_tokens::Space::Xxs))
                                 .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                                 .hover(|s| s.bg(theme.control_highlight()))
-                                .text_size(theme.scaled(11.5))
+                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                 .text_color(theme.ink_muted())
                                 .child("Restart")
                                 .on_click(cx.listener(|_this, _, _, _cx| {
@@ -613,11 +613,11 @@ impl Render for TerminalPane {
                         div()
                             .id("terminal-maximize-btn")
                             .cursor_pointer()
-                            .px(px(6.0))
-                            .py(px(2.0))
+                            .px(theme.space(surco_tokens::Space::Sm))
+                            .py(theme.space(surco_tokens::Space::Xxs))
                             .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                             .hover(|s| s.bg(theme.control_highlight()))
-                            .text_size(theme.scaled(11.5))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(theme.ink_muted())
                             .child(if maximized { "Restore" } else { "Max" })
                             .on_click(move |_, _, cx| {
@@ -631,8 +631,8 @@ impl Render for TerminalPane {
                         div()
                             .id("terminal-close-btn")
                             .cursor_pointer()
-                            .px(px(6.0))
-                            .py(px(2.0))
+                            .px(theme.space(surco_tokens::Space::Sm))
+                            .py(theme.space(surco_tokens::Space::Xxs))
                             .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                             .hover(|s| s.bg(theme.control_highlight()))
                             .text_size(theme.scaled(12.0))

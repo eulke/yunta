@@ -184,6 +184,10 @@ export YUNTA_E2E_DECISION_ID="$SEEDED_DECISION_ID"
 export YUNTA_E2E_PLACE="$SEEDED_PLACE"
 export YUNTA_E2E_LINES="$SEEDED_LINES"
 export YUNTA_E2E_WORKFLOW="e2e-flow"
+export YUNTA_E2E_BIN="$YUNTA_BIN"
+export YUNTA_E2E_SOCK="$SOCK_PATH"
+export YUNTA_E2E_HOME="$HOME_DIR"
+export YUNTA_E2E_REPO="$REPO_DIR"
 if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && [ -d "$REAL_HOME/Library/Caches/ms-playwright" ]; then
   export PLAYWRIGHT_BROWSERS_PATH="$REAL_HOME/Library/Caches/ms-playwright"
 fi

@@ -138,7 +138,7 @@ export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <p className="text-caption font-medium uppercase tracking-wider text-ink-muted">
-            Federated context
+            Reference library
           </p>
           <h1 className="mt-1 text-title1 text-ink-primary">Knowledge</h1>
         </div>
@@ -228,7 +228,7 @@ export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
             description="Mount local directories, Git mirrors, or remote search endpoints in your project configuration."
           />
         ) : (
-          <ul className="divide-y divide-border-subtle border-y border-border-subtle">
+          <ul className="divide-y divide-border-subtle border-b border-border-subtle">
             {sources.map((src) => (
               <li
                 key={src.source_id}
@@ -349,7 +349,7 @@ export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
               description={`No documents matched “${submittedQuery}”.`}
             />
           ) : (
-            <ul className="divide-y divide-border-subtle border-y border-border-subtle">
+            <ul className="divide-y divide-border-subtle border-b border-border-subtle">
               {(searchQuery.data?.hits ?? []).map((hit: KnowledgeSearchHit) => (
                 <li
                   key={`${hit.source_id}:${hit.path}:${hit.score}:${hit.snippet.slice(0, 32)}`}
@@ -406,7 +406,7 @@ export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
               description="Recurring failure patterns across delivered runs will open reviewable draft pull requests here."
             />
           ) : (
-            <ul className="divide-y divide-border-subtle border-y border-border-subtle">
+            <ul className="divide-y divide-border-subtle border-b border-border-subtle">
               {proposals.map((prop) => (
                 <li
                   key={prop.proposal_id}
@@ -457,9 +457,9 @@ export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
           )}
 
           {!learningDisabled && clusters.length > 0 ? (
-            <section className="space-y-2 border-t border-border-subtle pt-5">
+            <section className="space-y-2 pt-4">
               <h2 className="text-title3 text-ink-primary">Observed signal clusters</h2>
-              <ul className="divide-y divide-border-subtle border-y border-border-subtle">
+              <ul className="divide-y divide-border-subtle border-b border-border-subtle">
                 {clusters.map((c) => (
                   <li
                     key={c.cluster_key}

@@ -722,13 +722,13 @@ impl Render for PlanReviewView {
             .bg(theme.surface_subtle())
             .border_r_1()
             .border_color(theme.border_subtle())
-            .p(px(8.0))
-            .gap(px(2.0))
+            .p(theme.space(surco_tokens::Space::Sm))
+            .gap(theme.space(surco_tokens::Space::Xxs))
             .child(
                 div()
-                    .px(px(6.0))
-                    .pb(px(4.0))
-                    .text_size(theme.scaled(10.5))
+                    .px(theme.space(surco_tokens::Space::Sm))
+                    .pb(theme.space(surco_tokens::Space::Xs))
+                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme.ink_muted())
                     .child("PLAN PLACES"),
@@ -739,11 +739,11 @@ impl Render for PlanReviewView {
                 div()
                     .id("plan-rail-scroll-up")
                     .cursor_pointer()
-                    .px(px(6.0))
-                    .py(px(2.0))
+                    .px(theme.space(surco_tokens::Space::Sm))
+                    .py(theme.space(surco_tokens::Space::Xxs))
                     .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                     .hover(|st| st.bg(theme.control_highlight()))
-                    .text_size(theme.scaled(10.5))
+                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                     .text_color(theme.ink_muted())
                     .child(SharedString::from(format!("▲ +{rail_start} above")))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -776,8 +776,8 @@ impl Render for PlanReviewView {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .px(px(8.0))
-                    .py(px(5.0))
+                    .px(theme.space(surco_tokens::Space::Sm))
+                    .py(theme.space(surco_tokens::Space::Xs))
                     .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                     .bg(if is_active {
                         theme.control_selected()
@@ -799,10 +799,10 @@ impl Render for PlanReviewView {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(theme.space(surco_tokens::Space::Sm))
                             .child(
                                 div()
-                                    .text_size(theme.scaled(10.0))
+                                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                     .text_color(if visited {
                                         theme.tone_success_fg()
                                     } else {
@@ -830,7 +830,7 @@ impl Render for PlanReviewView {
                         row.child(
                             div()
                                 .font_family(mono_font_family())
-                                .text_size(theme.scaled(10.5))
+                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                 .text_color(theme.ink_muted())
                                 .child(SharedString::from(badge_count.to_string())),
                         )
@@ -844,11 +844,11 @@ impl Render for PlanReviewView {
                 div()
                     .id("plan-rail-scroll-down")
                     .cursor_pointer()
-                    .px(px(6.0))
-                    .py(px(2.0))
+                    .px(theme.space(surco_tokens::Space::Sm))
+                    .py(theme.space(surco_tokens::Space::Xxs))
                     .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                     .hover(|st| st.bg(theme.control_highlight()))
-                    .text_size(theme.scaled(10.5))
+                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                     .text_color(theme.ink_muted())
                     .child(SharedString::from(format!("▼ +{below} below")))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -884,7 +884,11 @@ impl Render for PlanReviewView {
             PlanPlace::FindingsNotes => render_findings_notes_place(&dec, &theme),
         };
 
-        let mut menu_buttons = div().flex().flex_row().items_center().gap(px(6.0));
+        let mut menu_buttons = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(theme.space(surco_tokens::Space::Sm));
         if !dec.open {
             let resolved_text = dec
                 .resolved_option
@@ -893,8 +897,8 @@ impl Render for PlanReviewView {
                 .unwrap_or_else(|| "✓ Resolved".to_string());
             menu_buttons = menu_buttons.child(
                 div()
-                    .px(px(10.0))
-                    .py(px(4.0))
+                    .px(theme.space(surco_tokens::Space::Md))
+                    .py(theme.space(surco_tokens::Space::Xs))
                     .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                     .bg(theme.surface_base())
                     .text_size(theme.scaled(12.0))
@@ -933,8 +937,8 @@ impl Render for PlanReviewView {
                             entry.option
                         )))
                         .when(enabled, |el| el.cursor_pointer())
-                        .px(px(10.0))
-                        .py(px(4.0))
+                        .px(theme.space(surco_tokens::Space::Md))
+                        .py(theme.space(surco_tokens::Space::Xs))
                         .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                         .when(!is_primary, |el| {
                             el.border_1().border_color(theme.border_default())
@@ -978,7 +982,7 @@ impl Render for PlanReviewView {
             .items_center()
             .justify_between()
             .h(theme.scaled(REVIEW_FOOT_STRIP_PX))
-            .px(px(12.0))
+            .px(theme.space(surco_tokens::Space::Md))
             .bg(theme.surface_subtle())
             .border_t_1()
             .border_color(theme.border_subtle())
@@ -987,11 +991,11 @@ impl Render for PlanReviewView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(theme.space(surco_tokens::Space::Md))
                     .child(
                         div()
                             .font_family(mono_font_family())
-                            .text_size(theme.scaled(11.5))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(theme.ink_muted())
                             .child(SharedString::from(format!(
                                 "d/{} | {} notes | {} findings",
@@ -1005,7 +1009,7 @@ impl Render for PlanReviewView {
                             div()
                                 .id("review-strip-jump-questions")
                                 .cursor_pointer()
-                                .text_size(theme.scaled(11.5))
+                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                 .text_color(theme.tone_warning_fg())
                                 .child(SharedString::from(format!(
                                     "Answer required: {}",
@@ -1020,7 +1024,7 @@ impl Render for PlanReviewView {
                     .when(is_readonly, |row| {
                         row.child(
                             div()
-                                .text_size(theme.scaled(11.5))
+                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                 .text_color(theme.tone_info_fg())
                                 .child("Read-only access"),
                         )
@@ -1077,8 +1081,8 @@ impl PlanReviewView {
             .flex_row()
             .items_center()
             .justify_between()
-            .px(px(10.0))
-            .py(px(6.0))
+            .px(theme.space(surco_tokens::Space::Md))
+            .py(theme.space(surco_tokens::Space::Sm))
             .bg(theme.surface_subtle())
             .border_b_1()
             .border_color(theme.border_subtle());
@@ -1087,7 +1091,7 @@ impl PlanReviewView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(4.0))
+            .gap(theme.space(surco_tokens::Space::Xs))
             .overflow_hidden();
         for (idx, f) in diff_files.iter().enumerate() {
             let is_sel = active_file == Some(f.as_str());
@@ -1096,8 +1100,8 @@ impl PlanReviewView {
                 div()
                     .id(SharedString::from(format!("diff-file-tab-{idx}-{f}")))
                     .cursor_pointer()
-                    .px(px(8.0))
-                    .py(px(3.0))
+                    .px(theme.space(surco_tokens::Space::Sm))
+                    .py(theme.space(surco_tokens::Space::Xs))
                     .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                     .bg(if is_sel {
                         theme.control_selected()
@@ -1150,11 +1154,11 @@ impl PlanReviewView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
+            .gap(theme.space(surco_tokens::Space::Sm))
             .child(
                 div()
                     .font_family(mono_font_family())
-                    .text_size(theme.scaled(11.0))
+                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                     .text_color(theme.ink_muted())
                     .child(lang_label),
             )
@@ -1162,14 +1166,14 @@ impl PlanReviewView {
                 div()
                     .id("diff-mode-toggle")
                     .cursor_pointer()
-                    .px(px(8.0))
-                    .py(px(3.0))
+                    .px(theme.space(surco_tokens::Space::Sm))
+                    .py(theme.space(surco_tokens::Space::Xs))
                     .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                     .border_1()
                     .border_color(theme.border_default())
                     .bg(theme.surface_base())
                     .hover(|st| st.bg(theme.control_highlight()))
-                    .text_size(theme.scaled(11.5))
+                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                     .text_color(theme.ink_primary())
                     .child(SharedString::from(format!(
                         "{} ({PRIMARY_MOD_LABEL}+Shift+D)",
@@ -1189,13 +1193,13 @@ impl PlanReviewView {
                         el.cursor_pointer()
                             .hover(|st| st.bg(theme.control_highlight()))
                     })
-                    .px(px(8.0))
-                    .py(px(3.0))
+                    .px(theme.space(surco_tokens::Space::Sm))
+                    .py(theme.space(surco_tokens::Space::Xs))
                     .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                     .border_1()
                     .border_color(theme.border_default())
                     .bg(theme.surface_base())
-                    .text_size(theme.scaled(11.5))
+                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                     .text_color(if can_open_editor {
                         theme.tone_accent_fg()
                     } else {
@@ -1232,16 +1236,16 @@ impl PlanReviewView {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
-                .px(px(10.0))
-                .py(px(6.0))
+                .gap(theme.space(surco_tokens::Space::Sm))
+                .px(theme.space(surco_tokens::Space::Md))
+                .py(theme.space(surco_tokens::Space::Sm))
                 .bg(theme.surface_raised())
                 .border_b_1()
                 .border_color(theme.border_default())
                 .child(
                     div()
                         .font_family(mono_font_family())
-                        .text_size(theme.scaled(11.5))
+                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                         .text_color(theme.tone_accent_fg())
                         .child(SharedString::from(range_label)),
                 )
@@ -1250,11 +1254,11 @@ impl PlanReviewView {
                     div()
                         .id("diff-note-attach-btn")
                         .cursor_pointer()
-                        .px(px(8.0))
-                        .py(px(4.0))
+                        .px(theme.space(surco_tokens::Space::Sm))
+                        .py(theme.space(surco_tokens::Space::Xs))
                         .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                         .bg(theme.control_primary_bg())
-                        .text_size(theme.scaled(11.5))
+                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                         .text_color(theme.control_primary_ink())
                         .child("Attach")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1365,8 +1369,8 @@ impl PlanReviewView {
             .flex()
             .flex_col()
             .overflow_y_scroll()
-            .p(px(14.0))
-            .gap(px(10.0))
+            .p(theme.space(surco_tokens::Space::Lg))
+            .gap(theme.space(surco_tokens::Space::Md))
             .child(
                 div()
                     .flex()
@@ -1384,14 +1388,14 @@ impl PlanReviewView {
                         div()
                             .id("proof-fold-toggle-btn")
                             .cursor_pointer()
-                            .px(px(8.0))
-                            .py(px(3.0))
+                            .px(theme.space(surco_tokens::Space::Sm))
+                            .py(theme.space(surco_tokens::Space::Xs))
                             .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                             .border_1()
                             .border_color(theme.border_default())
                             .bg(theme.surface_subtle())
                             .hover(|st| st.bg(theme.control_highlight()))
-                            .text_size(theme.scaled(11.5))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(theme.ink_primary())
                             .child(if show_proof {
                                 "Fold proof bodies (p)"
@@ -1410,14 +1414,14 @@ impl PlanReviewView {
         for bc in &dec.base_criteria {
             col = col.child(
                 div()
-                    .p(px(10.0))
+                    .p(theme.space(surco_tokens::Space::Md))
                     .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
                     .border_1()
                     .border_color(theme.border_subtle())
                     .bg(theme.surface_subtle())
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(theme.space(surco_tokens::Space::Xs))
                     .child(
                         div()
                             .flex()
@@ -1434,7 +1438,7 @@ impl PlanReviewView {
                             .child(
                                 div()
                                     .font_family(mono_font_family())
-                                    .text_size(theme.scaled(11.0))
+                                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                     .text_color(theme.tone_info_fg())
                                     .child(SharedString::from(bc.base_status.clone())),
                             ),
@@ -1467,8 +1471,8 @@ impl PlanReviewView {
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .px(px(10.0))
-                            .py(px(5.0))
+                            .px(theme.space(surco_tokens::Space::Md))
+                            .py(theme.space(surco_tokens::Space::Xs))
                             .bg(theme.surface_subtle())
                             .border_b_1()
                             .border_color(theme.border_subtle())
@@ -1489,7 +1493,7 @@ impl PlanReviewView {
                             )
                             .child(
                                 div()
-                                    .text_size(theme.scaled(11.0))
+                                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                     .text_color(theme.tone_accent_fg())
                                     .child("Annotate in Diff ->"),
                             ),
@@ -1501,7 +1505,7 @@ impl PlanReviewView {
                             .flex_row()
                             .items_center()
                             .h(theme.code_line_px())
-                            .px(px(8.0))
+                            .px(theme.space(surco_tokens::Space::Sm))
                             .font_family(mono_font_family())
                             .text_size(theme.code_px())
                             .child(
@@ -1546,8 +1550,8 @@ impl PlanReviewView {
             .flex()
             .flex_col()
             .overflow_y_scroll()
-            .p(px(14.0))
-            .gap(px(12.0))
+            .p(theme.space(surco_tokens::Space::Lg))
+            .gap(theme.space(surco_tokens::Space::Md))
             .child(
                 div()
                     .text_size(theme.scaled(13.5))
@@ -1576,7 +1580,7 @@ impl PlanReviewView {
             let is_missing_required = unanswered.contains(&qid);
 
             let mut card = div()
-                .p(px(10.0))
+                .p(theme.space(surco_tokens::Space::Md))
                 .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
                 .border_1()
                 .border_color(if is_missing_required {
@@ -1587,7 +1591,7 @@ impl PlanReviewView {
                 .bg(theme.surface_subtle())
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
+                .gap(theme.space(surco_tokens::Space::Sm))
                 .child(
                     div()
                         .flex()
@@ -1605,11 +1609,13 @@ impl PlanReviewView {
                             div()
                                 .flex()
                                 .flex_row()
-                                .gap(px(6.0))
+                                .gap(theme.space(surco_tokens::Space::Sm))
                                 .when(q.required, |row| {
                                     row.child(
                                         div()
-                                            .text_size(theme.scaled(10.5))
+                                            .text_size(
+                                                theme.type_px(surco_tokens::TypeRole::Caption),
+                                            )
                                             .text_color(if is_missing_required {
                                                 theme.tone_warning_fg()
                                             } else {
@@ -1621,12 +1627,14 @@ impl PlanReviewView {
                                 .when_some(q.assumes.clone(), |row, assumed| {
                                     row.child(
                                         div()
-                                            .px(px(6.0))
-                                            .py(px(1.0))
+                                            .px(theme.space(surco_tokens::Space::Sm))
+                                            .py(theme.space(surco_tokens::Space::Xxs))
                                             .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                                             .bg(theme.tone_warning_bg())
                                             .font_family(mono_font_family())
-                                            .text_size(theme.scaled(10.5))
+                                            .text_size(
+                                                theme.type_px(surco_tokens::TypeRole::Caption),
+                                            )
                                             .text_color(theme.tone_warning_fg())
                                             .child(SharedString::from(format!(
                                                 "assumes: {assumed}"
@@ -1638,7 +1646,11 @@ impl PlanReviewView {
 
             match q.kind {
                 QuestionType::Choice => {
-                    let mut pills = div().flex().flex_row().flex_wrap().gap(px(6.0));
+                    let mut pills = div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(theme.space(surco_tokens::Space::Sm));
                     for (v_idx, val) in q.values.iter().enumerate() {
                         let selected =
                             current.as_deref().or(q.assumes.as_deref()) == Some(val.as_str());
@@ -1650,8 +1662,8 @@ impl PlanReviewView {
                             div()
                                 .id(SharedString::from(format!("q-choice-{qid}-{v_idx}")))
                                 .when(can_edit, |el| el.cursor_pointer())
-                                .px(px(10.0))
-                                .py(px(4.0))
+                                .px(theme.space(surco_tokens::Space::Md))
+                                .py(theme.space(surco_tokens::Space::Xs))
                                 .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                                 .border_1()
                                 .border_color(if selected {
@@ -1690,7 +1702,10 @@ impl PlanReviewView {
                 }
                 QuestionType::Bool => {
                     let effective = current.as_deref().or(q.assumes.as_deref());
-                    let mut row = div().flex().flex_row().gap(px(6.0));
+                    let mut row = div()
+                        .flex()
+                        .flex_row()
+                        .gap(theme.space(surco_tokens::Space::Sm));
                     for (label, raw) in [("Yes", "true"), ("No", "false")] {
                         let active = effective.is_some_and(|v| v.eq_ignore_ascii_case(raw));
                         let qid_c = qid.clone();
@@ -1700,8 +1715,8 @@ impl PlanReviewView {
                             div()
                                 .id(SharedString::from(format!("q-bool-{qid}-{raw}")))
                                 .when(can_edit, |el| el.cursor_pointer())
-                                .px(px(12.0))
-                                .py(px(4.0))
+                                .px(theme.space(surco_tokens::Space::Md))
+                                .py(theme.space(surco_tokens::Space::Xs))
                                 .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                                 .border_1()
                                 .border_color(if active {
@@ -1766,8 +1781,8 @@ impl PlanReviewView {
             .flex()
             .flex_col()
             .overflow_y_scroll()
-            .p(px(16.0))
-            .gap(px(10.0));
+            .p(theme.space(surco_tokens::Space::Lg))
+            .gap(theme.space(surco_tokens::Space::Md));
 
         let Some(ref plan) = dec.plan else {
             return col
@@ -1787,14 +1802,14 @@ impl PlanReviewView {
                 .filter(|f| finding_matches_task(f, task))
                 .collect();
             let mut card = div()
-                .p(px(10.0))
+                .p(theme.space(surco_tokens::Space::Md))
                 .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
                 .border_1()
                 .border_color(theme.border_subtle())
                 .bg(theme.surface_subtle())
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(theme.space(surco_tokens::Space::Sm))
                 .child(
                     div()
                         .flex()
@@ -1811,11 +1826,11 @@ impl PlanReviewView {
                         .when(!matched_findings.is_empty(), |row| {
                             row.child(
                                 div()
-                                    .px(px(6.0))
-                                    .py(px(1.0))
+                                    .px(theme.space(surco_tokens::Space::Sm))
+                                    .py(theme.space(surco_tokens::Space::Xxs))
                                     .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                                     .bg(theme.tone_warning_bg())
-                                    .text_size(theme.scaled(11.0))
+                                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                     .text_color(theme.tone_warning_fg())
                                     .child(SharedString::from(format!(
                                         "{} findings",
@@ -1835,13 +1850,13 @@ impl PlanReviewView {
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.0))
+                        .gap(theme.space(surco_tokens::Space::Sm))
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(theme.space(surco_tokens::Space::Sm))
                                 .child(
                                     div()
                                         .id(SharedString::from(format!(
@@ -1879,7 +1894,7 @@ impl PlanReviewView {
                                         task.id
                                     )))
                                     .cursor_pointer()
-                                    .text_size(theme.scaled(11.0))
+                                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                     .text_color(theme.ink_muted())
                                     .hover(|st| st.text_color(theme.ink_primary()))
                                     .child("$EDITOR")
@@ -1907,7 +1922,7 @@ impl PlanReviewView {
                     card = card.child(
                         div()
                             .font_family(mono_font_family())
-                            .text_size(theme.scaled(11.5))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(theme.ink_muted())
                             .child(SharedString::from(line)),
                     );
@@ -1944,8 +1959,8 @@ fn render_summary_place(
         .flex()
         .flex_col()
         .overflow_y_scroll()
-        .p(px(16.0))
-        .gap(px(12.0))
+        .p(theme.space(surco_tokens::Space::Lg))
+        .gap(theme.space(surco_tokens::Space::Md))
         .child(
             div()
                 .text_size(theme.scaled(15.0))
@@ -1957,7 +1972,7 @@ fn render_summary_place(
     if let OperationalState::Round3(msg) = op_state {
         col = col.child(
             div()
-                .p(px(10.0))
+                .p(theme.space(surco_tokens::Space::Md))
                 .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
                 .bg(theme.tone_warning_bg())
                 .text_size(theme.scaled(12.0))
@@ -1969,7 +1984,7 @@ fn render_summary_place(
     if let Some(ref rec) = dec.recommendation {
         col = col.child(
             div()
-                .p(px(10.0))
+                .p(theme.space(surco_tokens::Space::Md))
                 .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
                 .bg(theme.tone_info_bg())
                 .border_1()
@@ -1996,17 +2011,17 @@ fn render_summary_place(
     if let Some(ref prev) = dec.previous_round {
         col = col.child(
             div()
-                .p(px(10.0))
+                .p(theme.space(surco_tokens::Space::Md))
                 .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
                 .border_1()
                 .border_color(theme.border_subtle())
                 .bg(theme.surface_subtle())
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(theme.space(surco_tokens::Space::Xs))
                 .child(
                     div()
-                        .text_size(theme.scaled(11.5))
+                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.ink_muted())
                         .child(SharedString::from(format!(
@@ -2035,8 +2050,8 @@ fn render_design_place(dec: &DecisionView, theme: &DesktopTheme) -> gpui::AnyEle
         .flex()
         .flex_col()
         .overflow_y_scroll()
-        .p(px(16.0))
-        .gap(px(12.0))
+        .p(theme.space(surco_tokens::Space::Lg))
+        .gap(theme.space(surco_tokens::Space::Md))
         .child(
             div()
                 .text_size(theme.scaled(14.0))
@@ -2058,14 +2073,14 @@ fn render_design_place(dec: &DecisionView, theme: &DesktopTheme) -> gpui::AnyEle
         for choice in &plan.choices {
             col = col.child(
                 div()
-                    .p(px(10.0))
+                    .p(theme.space(surco_tokens::Space::Md))
                     .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
                     .border_1()
                     .border_color(theme.border_subtle())
                     .bg(theme.surface_subtle())
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(theme.space(surco_tokens::Space::Xs))
                     .child(
                         div()
                             .text_size(theme.scaled(12.5))
@@ -2076,7 +2091,7 @@ fn render_design_place(dec: &DecisionView, theme: &DesktopTheme) -> gpui::AnyEle
                     .when(!choice.alternatives.is_empty(), |c| {
                         c.child(
                             div()
-                                .text_size(theme.scaled(11.5))
+                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                 .text_color(theme.ink_muted())
                                 .child(SharedString::from(format!(
                                     "Over: {}",
@@ -2104,8 +2119,8 @@ fn render_findings_notes_place(dec: &DecisionView, theme: &DesktopTheme) -> gpui
         .flex()
         .flex_col()
         .overflow_y_scroll()
-        .p(px(16.0))
-        .gap(px(10.0))
+        .p(theme.space(surco_tokens::Space::Lg))
+        .gap(theme.space(surco_tokens::Space::Md))
         .child(
             div()
                 .text_size(theme.scaled(13.5))
@@ -2129,14 +2144,14 @@ fn render_findings_notes_place(dec: &DecisionView, theme: &DesktopTheme) -> gpui
         let status_label = if f.settled { "settled" } else { "open" };
         col = col.child(
             div()
-                .p(px(10.0))
+                .p(theme.space(surco_tokens::Space::Md))
                 .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
                 .border_1()
                 .border_color(theme.border_subtle())
                 .bg(theme.surface_subtle())
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(theme.space(surco_tokens::Space::Xs))
                 .child(
                     div()
                         .flex()
@@ -2153,7 +2168,7 @@ fn render_findings_notes_place(dec: &DecisionView, theme: &DesktopTheme) -> gpui
                         .child(
                             div()
                                 .font_family(mono_font_family())
-                                .text_size(theme.scaled(11.0))
+                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                 .text_color(theme.ink_muted())
                                 .child(status_label),
                         ),
@@ -2174,18 +2189,18 @@ fn render_findings_notes_place(dec: &DecisionView, theme: &DesktopTheme) -> gpui
             .unwrap_or_else(|| "general".to_string());
         col = col.child(
             div()
-                .p(px(10.0))
+                .p(theme.space(surco_tokens::Space::Md))
                 .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
                 .border_1()
                 .border_color(theme.border_subtle())
                 .bg(theme.surface_raised())
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(theme.space(surco_tokens::Space::Xs))
                 .child(
                     div()
                         .font_family(mono_font_family())
-                        .text_size(theme.scaled(11.0))
+                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                         .text_color(theme.ink_muted())
                         .child(SharedString::from(format!(
                             "#{} {} ({range})",
@@ -2264,7 +2279,7 @@ fn render_unified_diff_row(
     el.child(
         div()
             .w(px(DIFF_GUTTER_PX))
-            .pr(px(6.0))
+            .pr(theme.space(surco_tokens::Space::Sm))
             .flex()
             .justify_end()
             .text_color(theme.ink_disabled())
@@ -2275,7 +2290,7 @@ fn render_unified_diff_row(
     .child(
         div()
             .w(px(DIFF_GUTTER_PX))
-            .pr(px(6.0))
+            .pr(theme.space(surco_tokens::Space::Sm))
             .flex()
             .justify_end()
             .text_color(theme.ink_disabled())
@@ -2303,7 +2318,7 @@ fn render_split_diff_row(
             .items_center()
             .h(theme.code_line_px())
             .w_full()
-            .px(px(10.0))
+            .px(theme.space(surco_tokens::Space::Md))
             .bg(theme.surface_subtle())
             .font_family(mono_font_family())
             .text_size(theme.code_px())
@@ -2396,7 +2411,7 @@ fn render_split_cell(
     el.child(
         div()
             .w(px(36.0))
-            .pr(px(6.0))
+            .pr(theme.space(surco_tokens::Space::Sm))
             .flex()
             .justify_end()
             .text_color(theme.ink_disabled())
@@ -2485,8 +2500,8 @@ pub fn render_highlighted_file_pane(
                     })
                     .child(
                         div()
-                            .w(px(44.0))
-                            .pr(px(10.0))
+                            .w(list_theme.scaled(44.0))
+                            .pr(list_theme.space(surco_tokens::Space::Md))
                             .flex()
                             .justify_end()
                             .text_color(if is_cur {

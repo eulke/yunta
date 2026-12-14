@@ -21,8 +21,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     div, prelude::*, px, Context, Entity, ExternalPaths, FocusHandle, Focusable, MouseButton,
-    Render, SharedString, Window, WindowControlArea,
+    MouseMoveEvent, MouseUpEvent, Render, SharedString, Window, WindowControlArea,
 };
+use surco_tokens::{RadiusStep, Space, TypeRole};
 use yunta_domain::event::RunStatus;
 use yunta_protocol::methods::Method;
 
@@ -34,6 +35,10 @@ use crate::actions::{
     ToggleTerminal, ZoomIn, ZoomOut, ZoomReset, PRIMARY_MOD_LABEL,
 };
 use crate::connection::DaemonConnection;
+use crate::geometry::{
+    MAX_BOTTOM_DOCK_PX, MAX_LEFT_DOCK_PX, MAX_RIGHT_DOCK_PX, MIN_BOTTOM_DOCK_PX, MIN_LEFT_DOCK_PX,
+    MIN_RIGHT_DOCK_PX,
+};
 use crate::terminal::TerminalPane;
 use crate::theme::{mono_font_family, ui_font_family, ZOOM_STEP};
 use crate::views::canvas::WorkflowCanvasView;
@@ -105,6 +110,17 @@ impl FrameStats {
     }
 }
 
+/// Logical width/height of dock drag-resize splitter grab zones (`4px`).
+const DOCK_SPLITTER_PX: f32 = 4.0;
+
+/// Active dock boundary drag state tracked inside [`MainWindow`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DockResizeDrag {
+    Left { start_x: f32, start_px: f32 },
+    Right { start_x: f32, start_px: f32 },
+    Bottom { start_y: f32, start_px: f32 },
+}
+
 /// Root GPUI view of the primary Yunta engineering workstation window.
 pub struct MainWindow {
     pub store: Entity<DesktopStore>,
@@ -122,6 +138,8 @@ pub struct MainWindow {
     focus: FocusHandle,
     frame_times: Vec<Duration>,
     was_compact: bool,
+    active_drag: Option<DockResizeDrag>,
+    tab_overflow_open: bool,
     _bounds_persist_task: Option<gpui::Task<()>>,
 }
 
@@ -188,6 +206,7 @@ impl MainWindow {
             PaletteOverlay::new(
                 store.clone(),
                 connection.clone(),
+                WindowOrigin::Main,
                 move |cx| {
                     execute_canonical_tear_off(
                         None,
@@ -267,7 +286,56 @@ impl MainWindow {
             focus: cx.focus_handle(),
             frame_times: Vec::with_capacity(64),
             was_compact: initial_compact,
+            active_drag: None,
+            tab_overflow_open: false,
             _bounds_persist_task: None,
+        }
+    }
+
+    fn handle_dock_drag_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.active_drag else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.active_drag = None;
+            self.store.read(cx).persist_geometry();
+            return;
+        }
+        let mx = f32::from(event.position.x);
+        let my = f32::from(event.position.y);
+        self.store.update(cx, |s, cx| {
+            match drag {
+                DockResizeDrag::Left { start_x, start_px } => {
+                    s.left_dock_px =
+                        (start_px + (mx - start_x)).clamp(MIN_LEFT_DOCK_PX, MAX_LEFT_DOCK_PX);
+                }
+                DockResizeDrag::Right { start_x, start_px } => {
+                    s.right_dock_px =
+                        (start_px - (mx - start_x)).clamp(MIN_RIGHT_DOCK_PX, MAX_RIGHT_DOCK_PX);
+                }
+                DockResizeDrag::Bottom { start_y, start_px } => {
+                    s.bottom_dock_px =
+                        (start_px - (my - start_y)).clamp(MIN_BOTTOM_DOCK_PX, MAX_BOTTOM_DOCK_PX);
+                }
+            }
+            cx.notify();
+        });
+    }
+
+    fn handle_dock_drag_end(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_drag.take().is_some() {
+            self.store.read(cx).persist_geometry();
+            cx.notify();
         }
     }
 
@@ -284,7 +352,7 @@ impl MainWindow {
     }
 
     fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let is_open = self.store.read(cx).palette_open;
+        let is_open = self.store.read(cx).is_palette_open_in(WindowOrigin::Main);
         if is_open {
             self.store.update(cx, |s, cx| {
                 s.palette_actions_open = !s.palette_actions_open;
@@ -393,7 +461,7 @@ impl MainWindow {
             .flex_row()
             .items_center()
             .h_full()
-            .gap(px(2.0))
+            .gap(theme.space(surco_tokens::Space::Xxs))
             .overflow_hidden();
 
         for sid in &session_tabs {
@@ -419,9 +487,9 @@ impl MainWindow {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(theme.space(surco_tokens::Space::Sm))
                     .h(theme.scaled(28.0))
-                    .px(px(10.0))
+                    .px(theme.space(surco_tokens::Space::Md))
                     .bg(if is_active {
                         theme.surface_base()
                     } else {
@@ -444,7 +512,7 @@ impl MainWindow {
                     }))
                     .child(
                         div()
-                            .text_size(theme.scaled(11.0))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(glyph_col)
                             .child(glyph),
                     )
@@ -463,8 +531,8 @@ impl MainWindow {
                         div()
                             .id(SharedString::from(format!("title-session-close-{sid}")))
                             .cursor_pointer()
-                            .pl(px(4.0))
-                            .text_size(theme.scaled(11.0))
+                            .pl(theme.space(surco_tokens::Space::Xs))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(theme.ink_disabled())
                             .hover(|st| st.text_color(theme.ink_primary()))
                             .child("×")
@@ -504,14 +572,14 @@ impl MainWindow {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
+            .gap(theme.space(surco_tokens::Space::Sm))
             .when(pending_count > 0, |row| {
                 row.child(
                     div()
                         .id("titlebar-pending-pill")
                         .cursor_pointer()
-                        .px(px(7.0))
-                        .py(px(3.0))
+                        .px(theme.space(surco_tokens::Space::Sm))
+                        .py(theme.space(surco_tokens::Space::Xs))
                         .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                         .hover(|st| st.bg(theme.control_highlight()))
                         .font_family(mono_font_family())
@@ -535,9 +603,9 @@ impl MainWindow {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(5.0))
-                    .px(px(8.0))
-                    .py(px(3.0))
+                    .gap(theme.space(surco_tokens::Space::Xs))
+                    .px(theme.space(surco_tokens::Space::Sm))
+                    .py(theme.space(surco_tokens::Space::Xs))
                     .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                     .hover(|st| st.bg(theme.control_highlight()))
                     .text_size(theme.scaled(12.0))
@@ -562,8 +630,8 @@ impl MainWindow {
                 div()
                     .id("titlebar-tearoff-btn")
                     .cursor_pointer()
-                    .px(px(6.0))
-                    .py(px(3.0))
+                    .px(theme.space(surco_tokens::Space::Sm))
+                    .py(theme.space(surco_tokens::Space::Xs))
                     .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                     .hover(|st| st.bg(theme.control_highlight()))
                     .text_size(theme.scaled(12.5))
@@ -598,7 +666,7 @@ impl MainWindow {
             .justify_between()
             .h(theme.scaled(TITLEBAR_HEIGHT_PX))
             .pl(left_inset)
-            .pr(px(10.0))
+            .pr(theme.space(surco_tokens::Space::Md))
             .bg(theme.surface_subtle())
             .border_b_1()
             .border_color(theme.border_subtle())
@@ -624,12 +692,15 @@ impl MainWindow {
         let ctx_menu_run = s.context_menu_run.clone();
         let is_readonly = matches!(s.operational_state, OperationalState::ReadOnly(_));
 
-        let mut sessions_list = div().flex().flex_col().py(px(4.0));
+        let mut sessions_list = div()
+            .flex()
+            .flex_col()
+            .py(theme.space(surco_tokens::Space::Xs));
         if projects.is_empty() && runs.is_empty() {
             sessions_list = sessions_list.child(
                 div()
-                    .px(px(10.0))
-                    .py(px(8.0))
+                    .px(theme.space(surco_tokens::Space::Md))
+                    .py(theme.space(surco_tokens::Space::Sm))
                     .text_size(theme.scaled(12.0))
                     .text_color(theme.ink_muted())
                     .child("Drop a git repository folder here to add a project."),
@@ -639,7 +710,7 @@ impl MainWindow {
                 sessions_list = sessions_list.child(
                     div()
                         .h(theme.scaled(24.0))
-                        .px(px(8.0))
+                        .px(theme.space(surco_tokens::Space::Sm))
                         .flex()
                         .items_center()
                         .text_size(theme.scaled(12.5))
@@ -672,8 +743,8 @@ impl MainWindow {
                         .items_center()
                         .justify_between()
                         .h(theme.scaled(24.0))
-                        .pl(px(18.0))
-                        .pr(px(8.0))
+                        .pl(theme.space(surco_tokens::Space::Lg))
+                        .pr(theme.space(surco_tokens::Space::Sm))
                         .bg(if is_sel {
                             theme.control_selected()
                         } else {
@@ -704,10 +775,10 @@ impl MainWindow {
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(theme.space(surco_tokens::Space::Sm))
                                 .child(
                                     div()
-                                        .text_size(theme.scaled(11.0))
+                                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                         .text_color(glyph_col)
                                         .child(glyph),
                                 )
@@ -724,7 +795,7 @@ impl MainWindow {
                         )
                         .child(
                             div()
-                                .text_size(theme.scaled(11.0))
+                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                 .text_color(theme.ink_muted())
                                 .child(SharedString::from(run.workflow.clone())),
                         ),
@@ -737,9 +808,9 @@ impl MainWindow {
                     let rid_close = rid.clone();
                     sessions_list = sessions_list.child(
                         div()
-                            .mx(px(12.0))
-                            .my(px(2.0))
-                            .p(px(4.0))
+                            .mx(theme.space(surco_tokens::Space::Md))
+                            .my(theme.space(surco_tokens::Space::Xxs))
+                            .p(theme.space(surco_tokens::Space::Xs))
                             .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
                             .bg(theme.surface_overlay())
                             .border_1()
@@ -747,7 +818,7 @@ impl MainWindow {
                             .shadow(theme.shadow(theme.tokens.shadows.sm))
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(theme.space(surco_tokens::Space::Xxs))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
@@ -755,8 +826,8 @@ impl MainWindow {
                                 div()
                                     .id(SharedString::from(format!("ctx-tear-{rid_str}")))
                                     .cursor_pointer()
-                                    .px(px(6.0))
-                                    .py(px(3.0))
+                                    .px(theme.space(surco_tokens::Space::Sm))
+                                    .py(theme.space(surco_tokens::Space::Xs))
                                     .hover(|st| st.bg(theme.control_highlight()))
                                     .text_size(theme.scaled(12.0))
                                     .text_color(theme.ink_primary())
@@ -786,8 +857,8 @@ impl MainWindow {
                                         el.cursor_pointer()
                                             .hover(|st| st.bg(theme.control_highlight()))
                                     })
-                                    .px(px(6.0))
-                                    .py(px(3.0))
+                                    .px(theme.space(surco_tokens::Space::Sm))
+                                    .py(theme.space(surco_tokens::Space::Xs))
                                     .text_size(theme.scaled(12.0))
                                     .text_color(if is_readonly {
                                         theme.ink_disabled()
@@ -816,8 +887,8 @@ impl MainWindow {
                                         el.cursor_pointer()
                                             .hover(|st| st.bg(theme.control_highlight()))
                                     })
-                                    .px(px(6.0))
-                                    .py(px(3.0))
+                                    .px(theme.space(surco_tokens::Space::Sm))
+                                    .py(theme.space(surco_tokens::Space::Xs))
                                     .text_size(theme.scaled(12.0))
                                     .text_color(if is_readonly {
                                         theme.ink_disabled()
@@ -846,8 +917,8 @@ impl MainWindow {
                                         el.cursor_pointer()
                                             .hover(|st| st.bg(theme.control_highlight()))
                                     })
-                                    .px(px(6.0))
-                                    .py(px(3.0))
+                                    .px(theme.space(surco_tokens::Space::Sm))
+                                    .py(theme.space(surco_tokens::Space::Xs))
                                     .text_size(theme.scaled(12.0))
                                     .text_color(if is_readonly {
                                         theme.ink_disabled()
@@ -874,7 +945,10 @@ impl MainWindow {
             }
         }
 
-        let mut files_list = div().flex().flex_col().py(px(4.0));
+        let mut files_list = div()
+            .flex()
+            .flex_col()
+            .py(theme.space(surco_tokens::Space::Xs));
         for f in files.iter().take(60) {
             let is_sel = active_file.as_deref() == Some(f.path.as_str());
             let status_col = match f.status {
@@ -893,7 +967,7 @@ impl MainWindow {
                     .items_center()
                     .justify_between()
                     .h(theme.scaled(24.0))
-                    .px(px(10.0))
+                    .px(theme.space(surco_tokens::Space::Md))
                     .bg(if is_sel {
                         theme.control_selected()
                     } else {
@@ -913,12 +987,12 @@ impl MainWindow {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(theme.space(surco_tokens::Space::Sm))
                             .overflow_hidden()
                             .child(
                                 div()
                                     .font_family(mono_font_family())
-                                    .text_size(theme.scaled(11.0))
+                                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                     .text_color(status_col)
                                     .child(f.status.letter()),
                             )
@@ -937,7 +1011,7 @@ impl MainWindow {
                         row.child(
                             div()
                                 .font_family(mono_font_family())
-                                .text_size(theme.scaled(10.5))
+                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                 .text_color(theme.ink_muted())
                                 .child(SharedString::from(format!(
                                     "+{} -{}",
@@ -978,12 +1052,12 @@ impl MainWindow {
                     .items_center()
                     .justify_between()
                     .h(theme.scaled(28.0))
-                    .px(px(10.0))
+                    .px(theme.space(surco_tokens::Space::Md))
                     .border_b_1()
                     .border_color(theme.border_subtle())
                     .child(
                         div()
-                            .text_size(theme.scaled(11.0))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme.ink_muted())
                             .child("SESSIONS"),
@@ -991,7 +1065,7 @@ impl MainWindow {
                     .child(
                         div()
                             .font_family(mono_font_family())
-                            .text_size(theme.scaled(10.5))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(theme.ink_disabled())
                             .child(SharedString::from(format!("{PRIMARY_MOD_LABEL}+1"))),
                     ),
@@ -1010,13 +1084,13 @@ impl MainWindow {
                     .items_center()
                     .justify_between()
                     .h(theme.scaled(28.0))
-                    .px(px(10.0))
+                    .px(theme.space(surco_tokens::Space::Md))
                     .border_t_1()
                     .border_b_1()
                     .border_color(theme.border_subtle())
                     .child(
                         div()
-                            .text_size(theme.scaled(11.0))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme.ink_muted())
                             .child("FILES"),
@@ -1024,7 +1098,7 @@ impl MainWindow {
                     .child(
                         div()
                             .font_family(mono_font_family())
-                            .text_size(theme.scaled(10.5))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(theme.ink_disabled())
                             .child(SharedString::from(format!("{PRIMARY_MOD_LABEL}+2"))),
                     ),
@@ -1040,12 +1114,12 @@ impl MainWindow {
                 div()
                     .border_t_1()
                     .border_color(theme.border_subtle())
-                    .px(px(8.0))
-                    .py(px(6.0))
+                    .px(theme.space(surco_tokens::Space::Sm))
+                    .py(theme.space(surco_tokens::Space::Sm))
                     .flex()
                     .flex_row()
                     .flex_wrap()
-                    .gap(px(4.0))
+                    .gap(theme.space(surco_tokens::Space::Xs))
                     .children(FactorySection::ALL.into_iter().map(|sec| {
                         div()
                             .id(SharedString::from(format!(
@@ -1053,14 +1127,14 @@ impl MainWindow {
                                 sec.label().to_ascii_lowercase()
                             )))
                             .cursor_pointer()
-                            .px(px(6.0))
-                            .py(px(2.0))
+                            .px(theme.space(surco_tokens::Space::Sm))
+                            .py(theme.space(surco_tokens::Space::Xxs))
                             .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                             .bg(theme.surface_base())
                             .border_1()
                             .border_color(theme.border_subtle())
                             .hover(|st| st.bg(theme.control_highlight()))
-                            .text_size(theme.scaled(10.5))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(theme.ink_muted())
                             .child(SharedString::from(sec.label()))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1130,6 +1204,7 @@ impl MainWindow {
             .overflow_hidden();
         for (idx, tab) in tabs.iter().enumerate() {
             let is_active = idx == active_tab_idx;
+            let tab_id_select = tab.id.clone();
             left_tabs = left_tabs.child(
                 div()
                     .id(SharedString::from(format!("center-tab-{}", tab.id)))
@@ -1137,9 +1212,9 @@ impl MainWindow {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(theme.space(surco_tokens::Space::Sm))
                     .h_full()
-                    .px(px(12.0))
+                    .px(theme.space(surco_tokens::Space::Md))
                     .bg(if is_active {
                         theme.surface_base()
                     } else {
@@ -1155,14 +1230,14 @@ impl MainWindow {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.store.update(cx, |st, cx| {
-                            st.active_session_mut().active_tab_index = idx;
+                            st.active_session_mut().select_tab_by_id(&tab_id_select);
                             st.focused_pane = FocusedPane::Center;
                             cx.notify();
                         });
                     }))
                     .child(
                         div()
-                            .text_size(theme.scaled(11.0))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(theme.ink_muted())
                             .child(tab.glyph()),
                     )
@@ -1180,7 +1255,7 @@ impl MainWindow {
                         div()
                             .id(SharedString::from(format!("center-tab-close-{}", tab.id)))
                             .cursor_pointer()
-                            .text_size(theme.scaled(11.0))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(theme.ink_disabled())
                             .hover(|st| st.text_color(theme.ink_primary()))
                             .child("×")
@@ -1195,22 +1270,53 @@ impl MainWindow {
             );
         }
 
+        let torn_off_count = self.store.read(cx).torn_off_tabs.len();
         let pane_controls = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(4.0))
-            .pr(px(8.0))
+            .gap(theme.space(Space::Xs))
+            .pr(theme.space(Space::Sm))
+            .when(tabs.len() > 1 || torn_off_count > 0, |row| {
+                let total_tabs = tabs.len() + torn_off_count;
+                row.child(
+                    div()
+                        .id("center-tab-overflow-btn")
+                        .cursor_pointer()
+                        .px(theme.space(Space::Xs))
+                        .py(theme.space(Space::Xxs))
+                        .rounded(theme.radius(RadiusStep::Xs))
+                        .bg(if self.tab_overflow_open {
+                            theme.control_selected()
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .hover(|st| st.bg(theme.control_highlight()))
+                        .font_family(mono_font_family())
+                        .text_size(theme.type_px(TypeRole::Caption))
+                        .text_color(theme.ink_muted())
+                        .child(SharedString::from(format!("▾ {total_tabs}")))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.tab_overflow_open = !this.tab_overflow_open;
+                            this.store.update(cx, |st, cx| {
+                                st.daemon_popover_open = false;
+                                st.pending_popover_open = false;
+                                cx.notify();
+                            });
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 div()
                     .id("center-split-btn")
                     .cursor_pointer()
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                    .px(theme.space(Space::Xs))
+                    .py(theme.space(Space::Xxs))
+                    .rounded(theme.radius(RadiusStep::Xs))
                     .hover(|st| st.bg(theme.control_highlight()))
                     .font_family(mono_font_family())
-                    .text_size(theme.scaled(11.0))
+                    .text_size(theme.type_px(TypeRole::Caption))
                     .text_color(theme.ink_muted())
                     .child(if split_tab.is_some() {
                         "Unsplit"
@@ -1228,12 +1334,12 @@ impl MainWindow {
                 div()
                     .id("center-terminal-toggle-btn")
                     .cursor_pointer()
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                    .px(theme.space(Space::Xs))
+                    .py(theme.space(Space::Xxs))
+                    .rounded(theme.radius(RadiusStep::Xs))
                     .hover(|st| st.bg(theme.control_highlight()))
                     .font_family(mono_font_family())
-                    .text_size(theme.scaled(11.0))
+                    .text_size(theme.type_px(TypeRole::Caption))
                     .text_color(if bottom_open {
                         theme.ink_primary()
                     } else {
@@ -1269,20 +1375,20 @@ impl MainWindow {
             .items_center()
             .justify_between()
             .h(theme.scaled(BREADCRUMB_HEIGHT_PX))
-            .px(px(12.0))
+            .px(theme.space(surco_tokens::Space::Md))
             .bg(theme.surface_base())
             .border_b_1()
             .border_color(theme.border_subtle())
             .child(
                 div()
                     .font_family(mono_font_family())
-                    .text_size(theme.scaled(11.5))
+                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                     .text_color(theme.ink_muted())
                     .child(SharedString::from(breadcrumb_text)),
             )
             .child(if is_remote {
                 div()
-                    .text_size(theme.scaled(11.0))
+                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                     .text_color(theme.ink_muted())
                     .child("Read-only (remote)")
                     .into_any_element()
@@ -1290,7 +1396,7 @@ impl MainWindow {
                 div()
                     .id("breadcrumb-open-editor")
                     .cursor_pointer()
-                    .text_size(theme.scaled(11.5))
+                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                     .text_color(theme.ink_muted())
                     .hover(|st| st.text_color(theme.tone_accent_fg()))
                     .child("↗ Open in $EDITOR")
@@ -1380,6 +1486,27 @@ impl MainWindow {
         }
 
         if bottom_open {
+            if !bottom_max {
+                let start_bottom = bottom_px;
+                let splitter = div()
+                    .id("bottom-dock-splitter")
+                    .h(px(DOCK_SPLITTER_PX))
+                    .w_full()
+                    .cursor_row_resize()
+                    .bg(gpui::transparent_black())
+                    .hover(|st| st.bg(theme.border_focus()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            this.active_drag = Some(DockResizeDrag::Bottom {
+                                start_y: f32::from(ev.position.y),
+                                start_px: start_bottom,
+                            });
+                            cx.stop_propagation();
+                        }),
+                    );
+                center_col = center_col.child(splitter);
+            }
             let term_container = if bottom_max {
                 div().flex_1().w_full().child(self.terminal_pane.clone())
             } else {
@@ -1439,18 +1566,18 @@ impl MainWindow {
             .items_center()
             .justify_between()
             .h(theme.scaled(STATUS_BAR_HEIGHT_PX))
-            .px(px(10.0))
+            .px(theme.space(surco_tokens::Space::Md))
             .bg(theme.surface_subtle())
             .border_t_1()
             .border_color(theme.border_subtle())
             .font_family(mono_font_family())
-            .text_size(theme.scaled(11.0))
+            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(12.0))
+                    .gap(theme.space(surco_tokens::Space::Md))
                     .child(
                         div()
                             .text_color(conn_col)
@@ -1492,7 +1619,7 @@ impl MainWindow {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(12.0))
+                    .gap(theme.space(surco_tokens::Space::Md))
                     .child(
                         div()
                             .text_color(theme.ink_muted())
@@ -1536,29 +1663,165 @@ impl MainWindow {
         let s = self.store.read(cx);
         let theme = s.theme;
 
-        if s.daemon_popover_open {
-            let daemons = s.available_daemons.clone();
-            let active_id = s.active_daemon.id.clone();
+        if self.tab_overflow_open {
+            let tabs = s
+                .active_session()
+                .map(|sess| (sess.open_tabs.clone(), sess.active_tab_index))
+                .unwrap_or_default();
+            let torn_tabs: Vec<(u64, String, String)> = s
+                .torn_off_tabs
+                .values()
+                .map(|t| (t.tear_off_id, t.tab.title.clone(), t.session_id.clone()))
+                .collect();
             let mut pop = div()
-                .id("daemon-switcher-popover")
+                .id("center-tab-overflow-popover")
                 .absolute()
-                .top(px(TITLEBAR_HEIGHT_PX + 2.0))
-                .right(px(36.0))
-                .w(px(280.0))
-                .p(px(6.0))
-                .rounded(theme.radius(surco_tokens::RadiusStep::Md))
+                .top(theme.scaled(TITLEBAR_HEIGHT_PX + PANE_TAB_STRIP_PX + 2.0))
+                .right(theme.scaled(120.0))
+                .w(theme.scaled(280.0))
+                .p(theme.space(Space::Xs))
+                .rounded(theme.radius(RadiusStep::Md))
                 .bg(theme.surface_overlay())
                 .border_1()
                 .border_color(theme.border_default())
                 .shadow(theme.shadow(theme.tokens.shadows.md))
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(theme.space(Space::Xxs))
                 .child(
                     div()
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .text_size(theme.scaled(11.0))
+                        .px(theme.space(Space::Sm))
+                        .py(theme.space(Space::Xs))
+                        .text_size(theme.type_px(TypeRole::Caption))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.ink_muted())
+                        .child("OPEN TABS"),
+                );
+
+            for (idx, tab) in tabs.0.into_iter().enumerate() {
+                let is_cur = idx == tabs.1;
+                let overflow_tab_id = tab.id.clone();
+                pop = pop.child(
+                    div()
+                        .id(SharedString::from(format!("overflow-tab-{}", tab.id)))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px(theme.space(Space::Sm))
+                        .py(theme.space(Space::Xs))
+                        .rounded(theme.radius(RadiusStep::Xs))
+                        .bg(if is_cur {
+                            theme.control_selected()
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .hover(|st| st.bg(theme.control_highlight()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.tab_overflow_open = false;
+                            this.store.update(cx, |st, cx| {
+                                st.active_session_mut().select_tab_by_id(&overflow_tab_id);
+                                st.focused_pane = FocusedPane::Center;
+                                cx.notify();
+                            });
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_size(theme.type_px(TypeRole::Body))
+                                .text_color(theme.ink_primary())
+                                .child(SharedString::from(format!(
+                                    "{} {}",
+                                    tab.glyph(),
+                                    tab.title
+                                ))),
+                        ),
+                );
+            }
+            for (tid, title, _) in torn_tabs {
+                pop = pop.child(
+                    div()
+                        .id(SharedString::from(format!("overflow-torn-{tid}")))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px(theme.space(Space::Sm))
+                        .py(theme.space(Space::Xs))
+                        .rounded(theme.radius(RadiusStep::Xs))
+                        .hover(|st| st.bg(theme.control_highlight()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.tab_overflow_open = false;
+                            execute_canonical_tear_off(
+                                None,
+                                WindowOrigin::TearOff(tid),
+                                &this.store,
+                                &this.connection,
+                                cx,
+                            );
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_size(theme.type_px(TypeRole::Body))
+                                .text_color(theme.ink_primary())
+                                .child(SharedString::from(title)),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono_font_family())
+                                .text_size(theme.type_px(TypeRole::Caption))
+                                .text_color(theme.tone_accent_fg())
+                                .child("re-dock"),
+                        ),
+                );
+            }
+            return Some(
+                div()
+                    .id("tab-overflow-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.tab_overflow_open = false;
+                            cx.notify();
+                        }),
+                    )
+                    .child(pop.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    }))
+                    .into_any_element(),
+            );
+        }
+
+        if s.daemon_popover_open {
+            let daemons = s.available_daemons.clone();
+            let active_id = s.active_daemon.id.clone();
+            let mut pop = div()
+                .id("daemon-switcher-popover")
+                .absolute()
+                .top(theme.scaled(TITLEBAR_HEIGHT_PX + 2.0))
+                .right(theme.scaled(36.0))
+                .w(theme.scaled(280.0))
+                .p(theme.space(Space::Xs))
+                .rounded(theme.radius(RadiusStep::Md))
+                .bg(theme.surface_overlay())
+                .border_1()
+                .border_color(theme.border_default())
+                .shadow(theme.shadow(theme.tokens.shadows.md))
+                .flex()
+                .flex_col()
+                .gap(theme.space(surco_tokens::Space::Xxs))
+                .child(
+                    div()
+                        .px(theme.space(surco_tokens::Space::Sm))
+                        .py(theme.space(surco_tokens::Space::Xs))
+                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.ink_muted())
                         .child("DAEMON TARGETS"),
@@ -1575,8 +1838,8 @@ impl MainWindow {
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .px(px(8.0))
-                        .py(px(6.0))
+                        .px(theme.space(surco_tokens::Space::Sm))
+                        .py(theme.space(surco_tokens::Space::Sm))
                         .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                         .bg(if is_cur {
                             theme.control_selected()
@@ -1597,7 +1860,7 @@ impl MainWindow {
                         .child(
                             div()
                                 .font_family(mono_font_family())
-                                .text_size(theme.scaled(11.0))
+                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                 .text_color(theme.ink_muted())
                                 .child(if d.is_remote {
                                     "remote"
@@ -1635,23 +1898,23 @@ impl MainWindow {
             let mut pop = div()
                 .id("pending-decisions-popover")
                 .absolute()
-                .top(px(TITLEBAR_HEIGHT_PX + 2.0))
-                .right(px(110.0))
-                .w(px(320.0))
-                .p(px(8.0))
-                .rounded(theme.radius(surco_tokens::RadiusStep::Md))
+                .top(theme.scaled(TITLEBAR_HEIGHT_PX + 2.0))
+                .right(theme.scaled(110.0))
+                .w(theme.scaled(320.0))
+                .p(theme.space(Space::Sm))
+                .rounded(theme.radius(RadiusStep::Md))
                 .bg(theme.surface_overlay())
                 .border_1()
                 .border_color(theme.border_default())
                 .shadow(theme.shadow(theme.tokens.shadows.md))
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(theme.space(surco_tokens::Space::Xs))
                 .child(
                     div()
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .text_size(theme.scaled(11.0))
+                        .px(theme.space(surco_tokens::Space::Sm))
+                        .py(theme.space(surco_tokens::Space::Xxs))
+                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.ink_muted())
                         .child("WAITING FOR YOUR DECISION"),
@@ -1669,13 +1932,13 @@ impl MainWindow {
                     div()
                         .id(SharedString::from(format!("pending-dec-{}", dec.id)))
                         .cursor_pointer()
-                        .px(px(8.0))
-                        .py(px(6.0))
+                        .px(theme.space(surco_tokens::Space::Sm))
+                        .py(theme.space(surco_tokens::Space::Sm))
                         .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                         .hover(|st| st.bg(theme.control_highlight()))
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(theme.space(surco_tokens::Space::Xxs))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.store.update(cx, |st, cx| {
                                 st.open_decision_tab(&rid_c, &did_c);
@@ -1695,7 +1958,7 @@ impl MainWindow {
                         .child(
                             div()
                                 .font_family(mono_font_family())
-                                .text_size(theme.scaled(11.0))
+                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                 .text_color(theme.ink_muted())
                                 .child(SharedString::from(format!(
                                     "r/{} | {}",
@@ -1734,11 +1997,12 @@ impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let frame_start = Instant::now();
 
-        let (theme, left_open, right_open, right_px) = {
+        let (theme, left_open, left_px, right_open, right_px) = {
             let s = self.store.read(cx);
             (
                 s.theme,
                 s.left_dock_open,
+                s.left_dock_px,
                 s.right_dock_open,
                 s.right_dock_px,
             )
@@ -1751,7 +2015,45 @@ impl Render for MainWindow {
 
         let titlebar = self.render_titlebar(cx);
         let left_dock = show_left_inline.then(|| self.render_left_dock(cx));
+        let left_splitter = show_left_inline.then(|| {
+            div()
+                .id("left-dock-splitter")
+                .w(px(DOCK_SPLITTER_PX))
+                .h_full()
+                .cursor_col_resize()
+                .bg(gpui::transparent_black())
+                .hover(|st| st.bg(theme.border_focus()))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        this.active_drag = Some(DockResizeDrag::Left {
+                            start_x: f32::from(ev.position.x),
+                            start_px: left_px,
+                        });
+                        cx.stop_propagation();
+                    }),
+                )
+        });
         let center = self.render_center_workspace(cx);
+        let right_splitter = show_right_inline.then(|| {
+            div()
+                .id("right-dock-splitter")
+                .w(px(DOCK_SPLITTER_PX))
+                .h_full()
+                .cursor_col_resize()
+                .bg(gpui::transparent_black())
+                .hover(|st| st.bg(theme.border_focus()))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        this.active_drag = Some(DockResizeDrag::Right {
+                            start_x: f32::from(ev.position.x),
+                            start_px: right_px,
+                        });
+                        cx.stop_propagation();
+                    }),
+                )
+        });
         let right_dock = show_right_inline.then(|| {
             div()
                 .w(px(right_px))
@@ -1803,6 +2105,8 @@ impl Render for MainWindow {
                     }
                 }),
             )
+            .on_mouse_move(cx.listener(Self::handle_dock_drag_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_dock_drag_end))
             .on_action(cx.listener(|this, _: &OpenPalette, window, cx| {
                 this.toggle_palette(window, cx);
             }))
@@ -1983,12 +2287,21 @@ impl Render for MainWindow {
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, _, cx| {
                 let mut handled = false;
+                if this.tab_overflow_open {
+                    this.tab_overflow_open = false;
+                    handled = true;
+                }
                 this.store.update(cx, |s, cx| {
-                    if s.palette_actions_open {
-                        s.palette_actions_open = false;
-                        handled = true;
-                    } else if s.palette_open {
-                        s.palette_open = false;
+                    if handled {
+                        cx.notify();
+                        return;
+                    }
+                    if s.is_palette_open_in(WindowOrigin::Main) {
+                        if s.palette_actions_open {
+                            s.palette_actions_open = false;
+                        } else {
+                            s.close_palette();
+                        }
                         handled = true;
                     } else if s.daemon_popover_open
                         || s.pending_popover_open
@@ -2026,7 +2339,9 @@ impl Render for MainWindow {
                     .flex_row()
                     .overflow_hidden()
                     .children(left_dock)
+                    .children(left_splitter)
                     .child(center)
+                    .children(right_splitter)
                     .children(right_dock),
             )
             .child(status_bar)

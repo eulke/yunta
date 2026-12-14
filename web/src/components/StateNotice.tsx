@@ -97,7 +97,7 @@ export function ReadOnlyBanner({ role }: { role: string }) {
 
 export function PolicyDisabledNotice({ title, reason }: { title: string; reason: string }) {
   return (
-    <div role="status" className="flex items-start gap-3 border-y border-border-subtle py-6">
+    <div role="status" className="flex items-start gap-3 border-b border-border-subtle py-6">
       <ShieldOff className="h-5 w-5 shrink-0 text-ink-muted mt-0.5" />
       <div>
         <h2 className="text-title3 text-ink-primary">{title}</h2>

@@ -8,6 +8,7 @@ import { DecisionBar } from "./DecisionBar";
 import {
   buildDecisionPlaces,
   findingRelatesToTask,
+  isReviewablePlace,
   missingRequiredQuestions,
 } from "./DecisionPlaces";
 import { OverviewPlace, TaskPlace } from "./DecisionPlaceViews";
@@ -133,6 +134,12 @@ describe("DecisionPlaces", () => {
     const qs = SAMPLE_DECISION.questions?.questions ?? [];
     expect(missingRequiredQuestions(qs, {}).map((q) => q.id)).toEqual(["mode"]);
     expect(missingRequiredQuestions(qs, { mode: "strict" })).toEqual([]);
+  });
+
+  it("counts overview as a reviewable place while excluding notes", () => {
+    expect(isReviewablePlace({ id: "overview" })).toBe(true);
+    expect(isReviewablePlace({ id: "task:auth" })).toBe(true);
+    expect(isReviewablePlace({ id: "notes" })).toBe(false);
   });
 });
 

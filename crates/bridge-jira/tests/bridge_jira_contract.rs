@@ -999,3 +999,292 @@ async fn jira_bridge_recovers_issue_mappings_including_finished_runs_across_rest
     let _ = dispatcher;
     server.stop().await;
 }
+
+#[tokio::test]
+async fn jira_bridge_delegated_note_and_decide_match_cli_canonical_event_log_and_gatelink_lands_on_web(
+) {
+    use yunta_domain::document::Part;
+    use yunta_domain::id::OptionId;
+    use yunta_protocol::methods::{DecisionNoteParams, DecisionResolveParams, RunRequest};
+    use yunta_protocol::views::{DecisionView, ExpectedRevision, RunView, WorkflowPlace};
+    use yunta_testkit::parity::{assert_canonical_event_logs_match, CanonicalizeOptions};
+
+    const GATED_PARITY_WF: &str = r#"version: 1
+description: Jira bridge canonical parity workflow
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  review:
+    kind: gate
+    ask: always
+    options:
+      - { id: approve, label: Approve }
+      - { id: stop, label: Stop }
+  apply:
+    kind: command
+    after: [review]
+    run: ok
+"#;
+
+    let (_tmp_a, disp_a, srv_a, ep_a, _relay_a) = setup_jira_server().await;
+    let (_tmp_b, disp_b, srv_b, ep_b, relay_b) = setup_jira_server().await;
+    for disp in [&disp_a, &disp_b] {
+        disp.engine()
+            .workflows()
+            .save(
+                "jira-parity",
+                &WorkflowPlace::Project,
+                GATED_PARITY_WF,
+                &ExpectedRevision::Absent,
+            )
+            .unwrap();
+    }
+
+    let cli_starter_tok_a = disp_a
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "oidc:alice@acme.test".into(),
+            role: Role::Admin,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+    let cli_approver_tok_a = disp_a
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "oidc:bob@acme.test".into(),
+            role: Role::Admin,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+    let admin_tok_b = disp_b
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "oidc:alice@acme.test".into(),
+            role: Role::Admin,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+
+    let start_req = RunRequest {
+        workflow: "jira-parity".into(),
+        request: Some("Jira canonical parity".into()),
+        inputs: BTreeMap::new(),
+        gates: BTreeMap::new(),
+        ask_always: false,
+        base: None,
+        with_changes: false,
+        runners: BTreeMap::new(),
+        idempotency_key: Some("jira-canonical-1".into()),
+    };
+
+    // Run A: CLI start (alice) + note & resolve (bob, satisfying `no_self_approval`).
+    let mut cli_starter_a =
+        HttpClient::connect(&ep_a, &cli_starter_tok_a, "cli", "0.1.0", Surface::Cli)
+            .await
+            .unwrap();
+    let run_a: RunView = cli_starter_a.call("run.start", &start_req).await.unwrap();
+    let dec_a = run_a.decisions.iter().find(|d| d.open).unwrap().id.clone();
+    let mut cli_a = HttpClient::connect(&ep_a, &cli_approver_tok_a, "cli", "0.1.0", Surface::Cli)
+        .await
+        .unwrap();
+    let _: DecisionView = cli_a
+        .call(
+            "decision.note",
+            &DecisionNoteParams {
+                run_id: run_a.id.clone(),
+                decision_id: dec_a.clone(),
+                part: Part::Plan,
+                passage: None,
+                text: "Looks good from Jira.".into(),
+                delegated_actor: None,
+            },
+        )
+        .await
+        .unwrap();
+    let _: RunView = cli_a
+        .call(
+            "decision.resolve",
+            &DecisionResolveParams {
+                run_id: run_a.id.clone(),
+                decision_id: dec_a,
+                option: OptionId::parse("approve").unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
+                expected_revision: None,
+                delegated_actor: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Run B: started under Surface::Bridge, then Jira bridge relays delegated `/yunta note` + `/yunta decide approve`
+    // and generates an ADF comment whose deep GateLink lands cleanly on Web `/runs/:id/decisions/:decId?place=overview`.
+    let mut starter_b = HttpClient::connect(
+        &ep_b,
+        &admin_tok_b,
+        "jira-starter",
+        "0.1.0",
+        Surface::Bridge,
+    )
+    .await
+    .unwrap();
+    let run_b: RunView = starter_b.call("run.start", &start_req).await.unwrap();
+    let dec_b = run_b.decisions.iter().find(|d| d.open).unwrap().id.clone();
+
+    // Mint a real GateLink token for bob, format Jira ADF decision card, and verify HTTP 303 deep landing.
+    let gate_tok = disp_b
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "oidc:bob@acme.test".into(),
+            role: Role::Approver,
+            project: None,
+            purpose: TokenPurpose::GateLink,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+    let gate_url = format!(
+        "http://{ep_b}/runs/{}/decisions/{}?t={gate_tok}&place=overview",
+        run_b.id, dec_b
+    );
+    let dec_view_b: DecisionView = starter_b
+        .call(
+            "decision.get",
+            &yunta_protocol::methods::DecisionGetParams {
+                run_id: run_b.id.clone(),
+                decision_id: dec_b.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let jira_md = yunta_bridge_jira::format_jira_decision_markdown(&dec_view_b, Some(&gate_url));
+    let adf_json = serde_json::to_string(&yunta_bridge_jira::markdown_to_adf(&jira_md)).unwrap();
+    assert!(adf_json.contains(&gate_url));
+
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let redeem = http.get(&gate_url).send().await.unwrap();
+    assert_eq!(redeem.status().as_u16(), 303);
+    assert_eq!(
+        redeem
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("/runs/{}/decisions/{}?place=overview", run_b.id, dec_b).as_str()),
+        "Jira GateLink must strip token and land on exact decision route + place"
+    );
+
+    let secret = "jira-parity-secret";
+    let bridge_client =
+        HttpClient::connect(&ep_b, &relay_b, "jira-bridge", "0.1.0", Surface::Bridge)
+            .await
+            .unwrap();
+    let mut bridge = JiraBridge::new(
+        bridge_client,
+        JiraBridgeConfig {
+            webhook_secret: secret.into(),
+            default_workflow: "jira-parity".into(),
+            ..Default::default()
+        },
+    );
+
+    let note_ev = JiraWebhookEvent {
+        webhook_event_id: "ev-jira-parity-note".into(),
+        issue_key: "PAR-1".into(),
+        summary: "Jira canonical parity".into(),
+        description_markdown: String::new(),
+        issue_type: Some("Task".into()),
+        labels: Vec::new(),
+        status_name: None,
+        actor_account_id: "acct-bob".into(),
+        actor_account_type: "atlassian".into(),
+        actor_groups: Vec::new(),
+        reporter_account_type: Some("atlassian".into()),
+        reporter_groups: Vec::new(),
+        creator_account_type: None,
+        creator_groups: Vec::new(),
+        comment_body: Some("/yunta note plan Looks good from Jira.".into()),
+        has_bridge_property: false,
+        run_id: Some(run_b.id.clone()),
+        decision_id: Some(dec_b.clone()),
+    };
+    let note_raw = serde_json::to_vec(&note_ev).unwrap();
+    let note_sig = sign_jira_webhook(secret, &note_raw);
+    assert_eq!(
+        bridge
+            .handle_webhook(&note_raw, Some(&note_sig), None)
+            .await
+            .unwrap(),
+        JiraWebhookOutcome::CommandRelayed {
+            verb: "note".into()
+        }
+    );
+
+    let decide_ev = JiraWebhookEvent {
+        webhook_event_id: "ev-jira-parity-decide".into(),
+        comment_body: Some("/yunta decide approve".into()),
+        ..note_ev
+    };
+    let decide_raw = serde_json::to_vec(&decide_ev).unwrap();
+    let decide_sig = sign_jira_webhook(secret, &decide_raw);
+    assert_eq!(
+        bridge
+            .handle_webhook(&decide_raw, Some(&decide_sig), None)
+            .await
+            .unwrap(),
+        JiraWebhookOutcome::CommandRelayed {
+            verb: "decide".into()
+        }
+    );
+
+    let evs_a = disp_a.engine().events_for_run(&run_a.id).unwrap();
+    let evs_b = disp_b.engine().events_for_run(&run_b.id).unwrap();
+    let jira_noted = evs_b
+        .iter()
+        .find(|e| matches!(e.body, EventBody::DecisionNoted { .. }))
+        .expect("Jira DecisionNoted");
+    assert_eq!(jira_noted.actor.via, Surface::Bridge);
+    assert_eq!(jira_noted.actor.id, "oidc:bob@acme.test");
+    assert!(
+        jira_noted.actor.relayed_by.is_some(),
+        "delegated Jira `/yunta note` must record relayed_by"
+    );
+    let jira_resolved = evs_b
+        .iter()
+        .find(|e| matches!(e.body, EventBody::DecisionResolved { .. }))
+        .expect("Jira DecisionResolved");
+    assert_eq!(jira_resolved.actor.via, Surface::Bridge);
+    assert_eq!(jira_resolved.actor.id, "oidc:bob@acme.test");
+    assert!(
+        jira_resolved.actor.relayed_by.is_some(),
+        "delegated Jira resolve must record relayed_by"
+    );
+
+    assert_canonical_event_logs_match(
+        "cli",
+        &evs_a,
+        Surface::Cli,
+        "jira_bridge",
+        &evs_b,
+        Surface::Bridge,
+        CanonicalizeOptions {
+            normalize_timestamps: false,
+            normalize_relayed_by: true,
+        },
+    );
+
+    srv_a.stop().await;
+    srv_b.stop().await;
+}

@@ -14,6 +14,8 @@ import {
   useDecision,
   useDecisionMutations,
   useInitialize,
+  useOpenedPlaces,
+  useRecordOpenedPlace,
   useRun,
   useRunTopicSubscription,
 } from "../../protocol/queries";
@@ -21,6 +23,7 @@ import { DecisionBar } from "./DecisionBar";
 import {
   buildDecisionPlaces,
   buildSubmitAnswers,
+  isReviewablePlace,
   missingRequiredQuestions,
   notesForPart,
   placeIdForPart,
@@ -72,10 +75,23 @@ export function DecisionDeskPage({
   const actorId = initQuery.data?.actor_id;
   const canApprove = hasMinimumRole(initQuery.data?.role, "approver");
   const draft = useDecisionDraft(actorId, runId, decisionId);
-
   const decision = decisionQuery.data;
   const run = runQuery.data;
+  const openedPlacesQuery = useOpenedPlaces(decisionId, Boolean(decision?.id && actorId));
+  const recordOpenedPlace = useRecordOpenedPlace();
   const places = useMemo(() => (decision ? buildDecisionPlaces(decision) : []), [decision]);
+
+  const mergedOpenedPlaces = useMemo(() => {
+    const serverPlaces = openedPlacesQuery.data ?? [];
+    if (serverPlaces.length === 0) {
+      return draft.state.openedPlaces;
+    }
+    const merged = new Set(draft.state.openedPlaces);
+    for (const p of serverPlaces) {
+      merged.add(p);
+    }
+    return Array.from(merged);
+  }, [draft.state.openedPlaces, openedPlacesQuery.data]);
 
   const activePlaceId = useMemo(() => {
     if (search.place && places.some((p) => p.id === search.place)) {
@@ -125,14 +141,61 @@ export function DecisionDeskPage({
     }
   }, [activePlaceId]);
 
-  // Mark active place opened in persistent actor draft state once actor & decision load.
+  // Mark active place opened in persistent actor draft state and synchronize it
+  // with `/internal/opened-places` (deduplicated per decision visit) for cross-surface
+  // parity with Slack modals and browser reloads.
   const decisionIdLoaded = decision?.id;
   const markPlaceOpened = draft.markPlaceOpened;
+  const lastDecisionIdRef = useRef<string | undefined>(undefined);
+  const visitedReviewableRef = useRef<Set<string>>(new Set());
+  const syncedPlacesRef = useRef<Set<string>>(new Set());
+  const recordOpenedPlaceMutateAsync = recordOpenedPlace.mutateAsync;
+  const openedPlacesFetched = openedPlacesQuery.isFetched;
   useEffect(() => {
-    if (activePlaceId && decisionIdLoaded && actorId) {
-      markPlaceOpened(activePlaceId);
+    if (lastDecisionIdRef.current !== decisionIdLoaded) {
+      lastDecisionIdRef.current = decisionIdLoaded;
+      visitedReviewableRef.current.clear();
+      syncedPlacesRef.current.clear();
     }
-  }, [activePlaceId, decisionIdLoaded, actorId, markPlaceOpened]);
+    if (!activePlaceId || !decisionIdLoaded || !actorId) {
+      return;
+    }
+    markPlaceOpened(activePlaceId);
+    if (isReviewablePlace({ id: activePlaceId })) {
+      visitedReviewableRef.current.add(activePlaceId);
+    }
+    if (!openedPlacesFetched) {
+      return;
+    }
+    for (const place of visitedReviewableRef.current) {
+      const syncKey = `${decisionIdLoaded}:${place}`;
+      if (syncedPlacesRef.current.has(syncKey)) {
+        continue;
+      }
+      if (openedPlacesQuery.data?.includes(place)) {
+        syncedPlacesRef.current.add(syncKey);
+        continue;
+      }
+      syncedPlacesRef.current.add(syncKey);
+      void recordOpenedPlaceMutateAsync({ decisionId: decisionIdLoaded, place })
+        .then((places) => {
+          if (places === null) {
+            syncedPlacesRef.current.delete(syncKey);
+          }
+        })
+        .catch(() => {
+          syncedPlacesRef.current.delete(syncKey);
+        });
+    }
+  }, [
+    activePlaceId,
+    decisionIdLoaded,
+    actorId,
+    markPlaceOpened,
+    openedPlacesFetched,
+    openedPlacesQuery.data,
+    recordOpenedPlaceMutateAsync,
+  ]);
 
   const selectPlace = useCallback(
     (nextPlaceId: string, preserveLines?: Passage | null, targetBlockKey?: string | null) => {
@@ -176,7 +239,8 @@ export function DecisionDeskPage({
       } else if (event.key === "n" && places.length > 0) {
         event.preventDefault();
         const nextUnopened = places.find(
-          (p) => p.id !== activePlaceId && !draft.state.openedPlaces.includes(p.id),
+          (p) =>
+            isReviewablePlace(p) && p.id !== activePlaceId && !mergedOpenedPlaces.includes(p.id),
         );
         if (nextUnopened) selectPlace(nextUnopened.id);
       } else if (event.key === "p") {
@@ -192,7 +256,7 @@ export function DecisionDeskPage({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activePlaceId, places, draft.state.openedPlaces, selectPlace]);
+  }, [activePlaceId, places, mergedOpenedPlaces, selectPlace]);
 
   if (decisionQuery.isLoading) {
     return (
@@ -265,8 +329,7 @@ export function DecisionDeskPage({
     setTimeout(() => setCopiedLink(false), 1500);
   };
 
-  const activePlace = places.find((p) => p.id === activePlaceId) ?? places[0];
-  const reviewablePlaceCount = places.filter((p) => p.id !== "overview" && p.id !== "notes").length;
+  const reviewablePlaceCount = places.filter(isReviewablePlace).length;
 
   return (
     <div className="flex h-[calc(100dvh-52px)] flex-col overflow-hidden bg-surface-canvas">
@@ -356,7 +419,7 @@ export function DecisionDeskPage({
             <PlaceRailList
               places={places}
               activePlaceId={activePlaceId}
-              openedPlaces={draft.state.openedPlaces}
+              openedPlaces={mergedOpenedPlaces}
               onSelect={(id) => selectPlace(id)}
             />
           </aside>
@@ -371,7 +434,7 @@ export function DecisionDeskPage({
             <PlaceRailList
               places={places}
               activePlaceId={activePlaceId}
-              openedPlaces={draft.state.openedPlaces}
+              openedPlaces={mergedOpenedPlaces}
               onSelect={(id) => selectPlace(id)}
             />
           </aside>
@@ -381,18 +444,6 @@ export function DecisionDeskPage({
             className="min-w-0 flex-1 overflow-y-auto px-4 py-5 md:px-8 md:py-6"
           >
             <div className="mx-auto w-full max-w-[76ch] space-y-5">
-              {/* Mobile active place header */}
-              {activePlace ? (
-                <div className="flex md:hidden items-center justify-between gap-2 border-b border-border-subtle pb-2">
-                  <span className="text-caption uppercase tracking-wider text-ink-muted">
-                    Viewing
-                  </span>
-                  <span className="text-label font-medium text-ink-primary truncate">
-                    {activePlace.label}
-                  </span>
-                </div>
-              ) : null}
-
               {mutations.addNote.isError ? <ErrorBanner error={mutations.addNote.error} /> : null}
 
               {activePlaceId === "overview" ? (
@@ -505,7 +556,7 @@ export function DecisionDeskPage({
         runRevision={run?.revision}
         noteCount={decision.notes?.length ?? 0}
         places={places}
-        openedPlaces={draft.state.openedPlaces}
+        openedPlaces={mergedOpenedPlaces}
         missingQuestions={missingReq}
         answerText={draft.state.answerText}
         canResolve={canApprove}
@@ -526,6 +577,7 @@ export function DecisionDeskPage({
               decision_id: decisionId,
               option,
               text,
+              ...(run?.revision !== undefined ? { expected_revision: run.revision } : {}),
               ...(answersPayload ? { answers: answersPayload } : {}),
             },
             {

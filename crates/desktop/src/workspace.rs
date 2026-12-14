@@ -25,8 +25,8 @@ use yunta_domain::learning::LearningProposal;
 use yunta_domain::metrics::MetricsSummaryView;
 use yunta_protocol::methods::{KnowledgeSearchHit, MergeQueueStatusView};
 use yunta_protocol::views::{
-    ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, PackSummary,
-    ProviderStatusView, RunView, SubscriptionEvent, VoiceMessage, WorkflowCheckView,
+    ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, NoteDestination,
+    PackSummary, ProviderStatusView, RunView, SubscriptionEvent, VoiceMessage, WorkflowCheckView,
     WorkflowDiagnosticView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
 
@@ -829,9 +829,21 @@ impl SessionContinuity {
             self.open_tabs.remove(idx);
             if self.open_tabs.is_empty() {
                 self.active_tab_index = 0;
+            } else if idx < self.active_tab_index {
+                self.active_tab_index -= 1;
             } else if self.active_tab_index >= self.open_tabs.len() {
                 self.active_tab_index = self.open_tabs.len() - 1;
             }
+        }
+    }
+
+    /// Activates the open tab matching `tab_id`, ignoring stale identifiers cleanly.
+    pub fn select_tab_by_id(&mut self, tab_id: &str) -> bool {
+        if let Some(idx) = self.open_tabs.iter().position(|t| t.id == tab_id) {
+            self.active_tab_index = idx;
+            true
+        } else {
+            false
         }
     }
 }
@@ -842,6 +854,7 @@ pub struct TornOffTab {
     pub tear_off_id: u64,
     pub session_id: String,
     pub tab: EditorTab,
+    pub original_index: usize,
     pub window_handle: Option<AnyWindowHandle>,
 }
 
@@ -871,12 +884,22 @@ pub struct ArmedConfirmation {
     pub option: OptionId,
     pub source_window: WindowOrigin,
     pub review_rev: u64,
+    pub expected_run_revision: Option<u64>,
     pub daemon_id: String,
     pub armed_at: Instant,
     pub unopened_places: Vec<String>,
     pub unopened_acknowledged: bool,
     pub note_count: usize,
     pub consequence: String,
+    pub to_node: Option<String>,
+    pub next_round: Option<u32>,
+    pub max_rounds: Option<u32>,
+    pub next_nodes: Vec<String>,
+    pub next_task_count: Option<usize>,
+    pub settles_findings: BTreeMap<String, usize>,
+    pub note_routing: Vec<NoteDestination>,
+    pub answered_questions: usize,
+    pub total_questions: usize,
     pub adjustment_text: String,
     pub submitting: bool,
 }
@@ -1047,6 +1070,7 @@ pub struct DesktopStore {
     pub focused_pane: FocusedPane,
 
     pub palette_open: bool,
+    pub palette_window: Option<WindowOrigin>,
     pub palette_query: String,
     pub palette_selected_index: usize,
     pub palette_actions_open: bool,
@@ -1135,6 +1159,7 @@ impl DesktopStore {
             bottom_dock_maximized: false,
             focused_pane: FocusedPane::Center,
             palette_open: false,
+            palette_window: None,
             palette_query: String::new(),
             palette_selected_index: 0,
             palette_actions_open: false,
@@ -1888,6 +1913,28 @@ impl DesktopStore {
             .collect();
     }
 
+    /// Opens the `Cmd+K` palette scoped strictly to `origin`.
+    pub fn open_palette_in(&mut self, origin: WindowOrigin) {
+        self.palette_open = true;
+        self.palette_window = Some(origin);
+        self.palette_actions_open = false;
+        self.palette_query.clear();
+        self.palette_selected_index = 0;
+    }
+
+    /// Closes the `Cmd+K` palette across all windows.
+    pub fn close_palette(&mut self) {
+        self.palette_open = false;
+        self.palette_window = None;
+        self.palette_actions_open = false;
+    }
+
+    /// Returns `true` when the `Cmd+K` palette is open for `origin`.
+    #[must_use]
+    pub fn is_palette_open_in(&self, origin: WindowOrigin) -> bool {
+        self.palette_open && self.palette_window.unwrap_or(WindowOrigin::Main) == origin
+    }
+
     /// Canonical single toggle path for tearing off or re-docking a tab (`Cmd+Shift+O`
     /// and titlebar/pane buttons both call this exact method).
     pub fn toggle_tear_off(
@@ -1926,12 +1973,31 @@ impl DesktopStore {
         let tear_off_id = self.next_tear_off_id;
         self.next_tear_off_id = self.next_tear_off_id.saturating_add(1);
         let session_id = self.active_session_id.clone();
+
+        // Detach the tab from the main window's center tab strip while torn off so the
+        // same tab is never duplicated simultaneously in main and tear-off windows.
+        let mut original_index = 0usize;
+        if let Some(session) = self.sessions.get_mut(&session_id) {
+            if let Some(pos) = session.open_tabs.iter().position(|t| t.id == tab.id) {
+                original_index = pos;
+                session.close_tab(pos);
+            }
+            if session
+                .split_right_tab
+                .as_ref()
+                .is_some_and(|t| t.id == tab.id)
+            {
+                session.split_right_tab = None;
+            }
+        }
+
         self.torn_off_tabs.insert(
             tear_off_id,
             TornOffTab {
                 tear_off_id,
                 session_id: session_id.clone(),
                 tab: tab.clone(),
+                original_index,
                 window_handle: None,
             },
         );
@@ -1951,22 +2017,36 @@ impl DesktopStore {
 
     /// Canonical tear-off close path (invoked by `Cmd+Shift+O`, button click, or native OS close).
     ///
-    /// Returns the tab to its originating session pane and immediately disarms any Layer 2
-    /// confirmation that was armed from `WindowOrigin::TearOff(tear_off_id)`.
+    /// Returns the tab to its originating session pane at its prior slot and immediately
+    /// disarms any Layer 2 confirmation or palette scoped to `WindowOrigin::TearOff(tear_off_id)`.
     pub fn close_tear_off(&mut self, tear_off_id: u64) -> Option<TornOffTab> {
         let removed = self.torn_off_tabs.remove(&tear_off_id)?;
+        let origin = WindowOrigin::TearOff(tear_off_id);
         if self
             .armed_confirmation
             .as_ref()
-            .is_some_and(|arm| arm.source_window == WindowOrigin::TearOff(tear_off_id))
+            .is_some_and(|arm| arm.source_window == origin)
         {
             self.armed_confirmation = None;
+        }
+        if self.palette_window == Some(origin) {
+            self.close_palette();
         }
         let session = self
             .sessions
             .entry(removed.session_id.clone())
             .or_insert_with(|| SessionContinuity::new(removed.session_id.clone()));
-        session.open_or_focus_tab(removed.tab.clone());
+        if let Some(existing_idx) = session
+            .open_tabs
+            .iter()
+            .position(|t| t.id == removed.tab.id)
+        {
+            session.active_tab_index = existing_idx;
+        } else {
+            let insert_idx = removed.original_index.min(session.open_tabs.len());
+            session.open_tabs.insert(insert_idx, removed.tab.clone());
+            session.active_tab_index = insert_idx;
+        }
         Some(removed)
     }
 
@@ -1995,9 +2075,21 @@ impl DesktopStore {
             .get(run_id.as_str())
             .map(|s| s.opened_places.clone())
             .unwrap_or_default();
-        let (unopened_places, note_count, consequence) = if let Some(dec) =
-            self.loaded_decisions.get(&decision_id)
-        {
+
+        let (
+            unopened_places,
+            note_count,
+            consequence,
+            to_node,
+            next_round,
+            max_rounds,
+            next_nodes,
+            next_task_count,
+            settles_findings,
+            note_routing,
+            answered_questions,
+            total_questions,
+        ) = if let Some(dec) = self.loaded_decisions.get(&decision_id) {
             let mut places = vec!["summary".to_string()];
             if let Some(ref plan) = dec.plan {
                 for t in &plan.tasks {
@@ -2014,21 +2106,83 @@ impl DesktopStore {
                 .into_iter()
                 .filter(|p| !opened.contains(p) && seen_places.insert(p.clone()))
                 .collect();
-            let entry_desc = dec
-                .menu
-                .iter()
-                .find(|m| m.option == option)
+
+            let menu_entry = dec.menu.iter().find(|m| m.option == option);
+            let to_node = menu_entry
+                .and_then(|m| m.to_node.as_ref())
+                .map(|n| n.as_str().to_string());
+            let next_round = menu_entry.and_then(|m| m.next_round);
+            let max_rounds = menu_entry.and_then(|m| m.max_rounds);
+            let next_nodes: Vec<String> = menu_entry
                 .map(|m| {
-                    if let Some(ref to) = m.to_node {
-                        let count = m.next_task_count.unwrap_or(0);
-                        let noun = if count == 1 { "task" } else { "tasks" };
-                        format!("Proceeds to `{to}` with {count} {noun} queued.")
-                    } else {
-                        format!("Resolves `{}` with option `{}`.", dec.node, option)
-                    }
+                    m.next_nodes
+                        .iter()
+                        .map(|n| n.as_str().to_string())
+                        .collect()
                 })
-                .unwrap_or_else(|| format!("Resolves `{}` with option `{}`.", dec.node, option));
-            (unopened, dec.notes.len(), entry_desc)
+                .unwrap_or_default();
+            let next_task_count = menu_entry.and_then(|m| m.next_task_count);
+            let settles_findings = menu_entry
+                .map(|m| m.settles_findings.clone())
+                .unwrap_or_default();
+            let note_routing = menu_entry
+                .map(|m| m.note_routing.clone())
+                .unwrap_or_default();
+
+            let entry_desc = match (to_node.as_deref(), next_round, max_rounds, next_task_count) {
+                (Some(to), Some(nr), Some(mr), _) => {
+                    format!("Loops back to `{to}` for round {nr} of {mr}.")
+                }
+                (Some(to), Some(nr), None, _) => {
+                    format!("Loops back to `{to}` for round {nr}.")
+                }
+                (Some(to), None, _, Some(count)) => {
+                    let noun = if count == 1 { "task" } else { "tasks" };
+                    format!("Proceeds to `{to}` with {count} {noun} queued.")
+                }
+                (Some(to), None, _, None) => {
+                    format!("Proceeds to `{to}`.")
+                }
+                (None, _, _, Some(count)) => {
+                    let noun = if count == 1 { "task" } else { "tasks" };
+                    format!(
+                        "Resolves `{}` with option `{}` ({count} {noun} queued).",
+                        dec.node, option
+                    )
+                }
+                (None, _, _, None) => {
+                    format!("Resolves `{}` with option `{}`.", dec.node, option)
+                }
+            };
+
+            let total_q = dec.questions.as_ref().map_or(0, |q| q.questions.len());
+            let answered_q = if let Some(ref qdoc) = dec.questions {
+                qdoc.questions
+                    .iter()
+                    .filter(|q| {
+                        self.question_answer(&run_id, &decision_id, q.id.as_str())
+                            .is_some_and(|v| !v.trim().is_empty())
+                            || q.assumes.is_some()
+                    })
+                    .count()
+            } else {
+                0
+            };
+
+            (
+                unopened,
+                dec.notes.len(),
+                entry_desc,
+                to_node,
+                next_round,
+                max_rounds,
+                next_nodes,
+                next_task_count,
+                settles_findings,
+                note_routing,
+                answered_q,
+                total_q,
+            )
         } else {
             (
                 Vec::new(),
@@ -2038,21 +2192,45 @@ impl DesktopStore {
                     short_decision_id(&decision_id),
                     option
                 ),
+                None,
+                None,
+                None,
+                Vec::new(),
+                None,
+                BTreeMap::new(),
+                Vec::new(),
+                0,
+                0,
             )
         };
 
+        let expected_run_revision = self
+            .runs
+            .iter()
+            .find(|r| r.id == run_id)
+            .map(|r| r.revision);
         self.armed_confirmation = Some(ArmedConfirmation {
             run_id,
             decision_id,
             option,
             source_window,
             review_rev: self.review_rev,
+            expected_run_revision,
             daemon_id: self.active_daemon.id.clone(),
             armed_at: now,
             unopened_places,
             unopened_acknowledged: false,
             note_count,
             consequence,
+            to_node,
+            next_round,
+            max_rounds,
+            next_nodes,
+            next_task_count,
+            settles_findings,
+            note_routing,
+            answered_questions,
+            total_questions,
             adjustment_text: String::new(),
             submitting: false,
         });
@@ -2134,6 +2312,16 @@ impl DesktopStore {
         }
         if arm.review_rev != self.review_rev {
             return Err(ConfirmationBlockReason::StaleReviewRevision);
+        }
+        if let Some(expected_rev) = arm.expected_run_revision {
+            if self
+                .runs
+                .iter()
+                .find(|r| r.id == arm.run_id)
+                .is_some_and(|r| r.revision != expected_rev)
+            {
+                return Err(ConfirmationBlockReason::StaleReviewRevision);
+            }
         }
         if active_window != arm.source_window {
             return Err(ConfirmationBlockReason::WrongSourceWindow);
@@ -2684,11 +2872,26 @@ mod tests {
         let dec = run.decisions.first().expect("open decision").clone();
         let approve = OptionId::parse("approve").expect("option id");
 
+        let tab_before = store
+            .active_session()
+            .and_then(|s| s.active_tab())
+            .expect("active tab")
+            .id
+            .clone();
         let outcome = store.toggle_tear_off(None, WindowOrigin::Main);
         let tear_off_id = match outcome {
             TearOffToggleOutcome::Open { tear_off_id, .. } => tear_off_id,
             other => panic!("expected tear-off open, got {other:?}"),
         };
+        assert!(
+            !store
+                .active_session()
+                .expect("session")
+                .open_tabs
+                .iter()
+                .any(|t| t.id == tab_before),
+            "torn-off tab must detach from the main tab strip while torn off"
+        );
 
         let t0 = Instant::now();
         store.arm_confirmation(
@@ -2698,6 +2901,10 @@ mod tests {
             WindowOrigin::TearOff(tear_off_id),
             t0,
         );
+        let armed = store.armed_confirmation.as_ref().expect("armed");
+        assert_eq!(armed.next_task_count, Some(2));
+        assert!(!armed.next_nodes.is_empty());
+        assert!(!armed.note_routing.is_empty());
 
         // 1. Focus outside dialog or wrong window must fail.
         let after_lock = t0 + Duration::from_millis(CONFIRMATION_ARM_LOCK_MS + 10);
@@ -2749,10 +2956,20 @@ mod tests {
             .can_submit_confirmation(WindowOrigin::TearOff(tear_off_id), true, false, after_lock)
             .is_ok());
 
-        // 5. Closing the tear-off via canonical toggle immediately disarms the tear-off confirmation.
+        // 5. Closing the tear-off via canonical toggle immediately disarms the tear-off confirmation
+        //    and returns the detached tab cleanly to its originating main session.
         let closed = store.toggle_tear_off(None, WindowOrigin::TearOff(tear_off_id));
         assert!(matches!(closed, TearOffToggleOutcome::Closed { .. }));
         assert!(store.armed_confirmation.is_none());
+        assert!(
+            store
+                .active_session()
+                .expect("session")
+                .open_tabs
+                .iter()
+                .any(|t| t.id == tab_before),
+            "re-docked tab must return cleanly to the main tab strip"
+        );
     }
 
     #[test]

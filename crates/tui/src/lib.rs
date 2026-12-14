@@ -952,8 +952,9 @@ nodes:
             draft.anchor_invalidated,
             "shrunk passage must mark draft invalidated"
         );
+        let mut sub_seq = 0u64;
         assert!(
-            pr.submit_note().is_none(),
+            pr.submit_note(&mut sub_seq).is_none(),
             "submit_note must refuse submitting an invalidated anchor"
         );
 
@@ -964,7 +965,7 @@ nodes:
         if let Some(d) = &mut pr.note_draft {
             d.buffer.insert_paste("Note A");
         }
-        let eff_a = pr.submit_note();
+        let eff_a = pr.submit_note(&mut sub_seq);
         assert!(eff_a.is_some());
         // Before NoteSaved arrives, operator starts drafting on a different target (anchor B on Task(0)).
         pr.cancel_note_keep_draft();
@@ -985,22 +986,22 @@ nodes:
             Some("Draft B still in progress"),
             "late NoteSaved for anchor A must not clear active draft for anchor B"
         );
-        // Submit B (submission_id = 2), then edit B further while save #2 is in flight ->
-        // late NoteSaved #2 must NOT clobber the newer text on anchor B!
-        let eff_b = pr.submit_note().expect("submit B");
+        // Submit B (submission_id = 2), then append a single trailing space while save #2 is in flight ->
+        // exact non-trimmed matching must preserve even whitespace-only post-submission edits!
+        let eff_b = pr.submit_note(&mut sub_seq).expect("submit B");
         let sub_b = match eff_b {
             Effect::AddNote { submission_id, .. } => submission_id,
             other => panic!("expected AddNote, got {other:?}"),
         };
         if let Some(d) = &mut pr.note_draft {
-            d.buffer.insert_paste(" + edited while in flight");
+            d.buffer.insert_paste(" ");
         }
         let dec_clone2 = pr.decision.clone();
         pr.apply_note_saved(dec_clone2, pr.review_rev + 1, sub_b);
         assert_eq!(
             pr.note_draft.as_ref().map(|d| d.buffer.as_str()),
-            Some("Draft B still in progress + edited while in flight"),
-            "late NoteSaved must never clobber text edited on the same anchor while save was in flight"
+            Some("Draft B still in progress "),
+            "late NoteSaved must never clobber whitespace-only edits made while save was in flight"
         );
     }
 
@@ -1046,6 +1047,43 @@ nodes:
             .expect("clean delivery row");
         assert_eq!(clean_row.buckets[0], Some(100.0));
         assert_eq!(clean_row.buckets[15], Some(0.0));
+        // `avg tokens/run` bucket must be the per-bucket mean (1_000.0), NOT sum (2_000.0)!
+        let tok_row = rows
+            .iter()
+            .find(|r| r.name == "avg tokens/run")
+            .expect("avg tokens/run row");
+        assert_eq!(tok_row.buckets[0], Some(1_000.0));
+        assert_eq!(tok_row.buckets[15], Some(1_000.0));
+
+        // Non-fault StopReason::QuotaExhausted must NOT inflate `refusals & faults` buckets,
+        // and non-zero policy_refusals audit counts must suppress misleading all-zero buckets.
+        app.runs[0].stop_reason = Some(yunta_domain::event::StopReason::QuotaExhausted);
+        let rows_quota = app.health_metric_rows();
+        let fault_row_q = rows_quota
+            .iter()
+            .find(|r| r.name == "refusals & faults")
+            .expect("refusals & faults row");
+        assert_eq!(fault_row_q.buckets[0], Some(0.0));
+        app.health.summary = Some(yunta_domain::metrics::MetricsSummaryView {
+            flow: None,
+            quality_rework: None,
+            harness_health: Some(yunta_domain::metrics::HarnessHealthMetrics {
+                confined_runs: 1,
+                policy_refusals: 3,
+                untrusted_gated_runs: 0,
+                engine_faults: 0,
+            }),
+            economics: None,
+        });
+        let rows_refused = app.health_metric_rows();
+        let fault_row_r = rows_refused
+            .iter()
+            .find(|r| r.name == "refusals & faults")
+            .expect("refusals & faults row");
+        assert!(
+            fault_row_r.buckets.iter().all(Option::is_none),
+            "when audit policy_refusals > 0, per-run buckets must stay None rather than plot zero refusals"
+        );
     }
 
     #[test]
@@ -1319,5 +1357,213 @@ nodes:
             detail: None,
         });
         assert!(!app2.connection.resyncing);
+
+        // 7. Unverified DecisionLoaded / NoteSaved (`revision: None`) fails closed without
+        //    substituting live_run_rev, and older NoteSaved never rolls review_rev backward.
+        let dec_current = app2.plan_review.as_ref().unwrap().decision.clone();
+        let _ = app2.apply_news(News::DecisionLoaded {
+            decision: dec_current.clone(),
+            revision: Some(7),
+        });
+        assert_eq!(app2.plan_review.as_ref().unwrap().review_rev, 7);
+        assert!(app2.plan_review.as_ref().unwrap().review_rev_verified);
+
+        let mut old_dec = dec_current.clone();
+        old_dec.notes.clear();
+        let older_note_effs = app2.apply_news(News::NoteSaved {
+            decision: old_dec,
+            revision: Some(5),
+            submission_id: 42,
+        });
+        assert_eq!(
+            app2.plan_review.as_ref().unwrap().review_rev,
+            7,
+            "late NoteSaved with older revision must never roll review_rev backward"
+        );
+        assert!(older_note_effs
+            .iter()
+            .any(|e| matches!(e, Effect::GetDecision { .. })));
+
+        let unverified_dec_effs = app2.apply_news(News::DecisionLoaded {
+            decision: dec_current.clone(),
+            revision: None,
+        });
+        assert!(!app2.plan_review.as_ref().unwrap().review_rev_verified);
+        assert!(
+            !app2.plan_review.as_mut().unwrap().arm_option(1),
+            "unverified revision must block arming confirmation"
+        );
+        assert!(unverified_dec_effs
+            .iter()
+            .any(|e| matches!(e, Effect::GetDecision { .. })));
+
+        // Unverified WorkflowGraphLoaded (`revision: None`) never stamps live_rev or overwrites verified graph.
+        let unverified_graph = yunta_protocol::views::WorkflowGraphView {
+            workflow: "stale-unverified".into(),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+        };
+        let _ = app2.apply_news(News::WorkflowGraphLoaded {
+            run_id: Some(run_id.clone()),
+            graph: unverified_graph,
+            revision: None,
+        });
+        assert_eq!(app2.run_graph_revisions.get(&run_id), Some(&7));
+        assert_eq!(
+            app2.run_graphs.get(&run_id).map(|g| g.workflow.as_str()),
+            Some("fragua")
+        );
+
+        // 8. TuiApp-wide submission_id stays strictly monotonic across PlanReviewState recreations.
+        app2.next_note_submission_id = 0;
+        let _ = app2.apply_news(News::DecisionLoaded {
+            decision: dec_current.clone(),
+            revision: Some(7),
+        });
+        if let Some(pr) = app2.plan_review.as_mut() {
+            pr.begin_note();
+            if let Some(d) = pr.note_draft.as_mut() {
+                d.buffer.insert_paste("First visit");
+            }
+            let e1 = pr.submit_note(&mut app2.next_note_submission_id).unwrap();
+            assert!(matches!(
+                e1,
+                Effect::AddNote {
+                    submission_id: 1,
+                    ..
+                }
+            ));
+        }
+        // Recreate PlanReviewState (e.g. switched decisions and returned).
+        app2.plan_review = Some(PlanReviewState::new(dec_current, 7, app2.viewport));
+        if let Some(pr) = app2.plan_review.as_mut() {
+            pr.begin_note();
+            if let Some(d) = pr.note_draft.as_mut() {
+                d.buffer.insert_paste("Second visit");
+            }
+            let e2 = pr.submit_note(&mut app2.next_note_submission_id).unwrap();
+            assert!(
+                matches!(
+                    e2,
+                    Effect::AddNote {
+                        submission_id: 2,
+                        ..
+                    }
+                ),
+                "app-wide monotonic counter must not reset to 1 across PlanReviewState recreation"
+            );
+        }
+
+        // 9. Late older `DecisionLoaded` or `NoteSaved` MUST NOT roll back `review_rev` even
+        //    after an intervening `revision: None` unverified reply cleared `review_rev_verified`.
+        let mut dec_newest = yunta_render::stories::sample_plan_review_decision();
+        dec_newest.run = run_id.clone();
+        dec_newest.question = "Newest question rev 10".into();
+        let mut dec_older = dec_newest.clone();
+        dec_older.question = "Stale question rev 8".into();
+
+        let _ = app2.apply_news(News::DecisionLoaded {
+            decision: dec_newest.clone(),
+            revision: Some(10),
+        });
+        assert_eq!(app2.plan_review.as_ref().unwrap().review_rev, 10);
+        assert!(app2.plan_review.as_ref().unwrap().review_rev_verified);
+
+        let _ = app2.apply_news(News::DecisionLoaded {
+            decision: dec_newest.clone(),
+            revision: None,
+        });
+        assert!(!app2.plan_review.as_ref().unwrap().review_rev_verified);
+        assert_eq!(app2.plan_review.as_ref().unwrap().review_rev, 10);
+
+        let rollback_dec = app2.apply_news(News::DecisionLoaded {
+            decision: dec_older.clone(),
+            revision: Some(8),
+        });
+        assert!(
+            rollback_dec
+                .iter()
+                .any(|e| matches!(e, Effect::GetDecision { .. })),
+            "late older DecisionLoaded after None must trigger fresh GetDecision"
+        );
+        assert_eq!(
+            app2.plan_review.as_ref().unwrap().review_rev,
+            10,
+            "late older DecisionLoaded must never roll review_rev backward while unverified"
+        );
+        assert!(!app2.plan_review.as_ref().unwrap().review_rev_verified);
+        assert_eq!(
+            app2.plan_review.as_ref().unwrap().decision.question,
+            "Newest question rev 10"
+        );
+
+        let rollback_note = app2.apply_news(News::NoteSaved {
+            decision: dec_older,
+            revision: Some(8),
+            submission_id: 99,
+        });
+        assert!(
+            rollback_note
+                .iter()
+                .any(|e| matches!(e, Effect::GetDecision { .. })),
+            "late older NoteSaved after None must trigger fresh GetDecision"
+        );
+        assert_eq!(
+            app2.plan_review.as_ref().unwrap().review_rev,
+            10,
+            "late older NoteSaved must never roll review_rev backward while unverified"
+        );
+        assert!(!app2.plan_review.as_ref().unwrap().review_rev_verified);
+    }
+
+    #[test]
+    fn settings_refresh_retries_resync_and_verified_refresh_clears_press_refresh_hint() {
+        let mut app = seeded_app();
+        app.screen = ScreenId::Settings;
+        app.connection.resyncing = true;
+        let out = app.handle_key(KeyEvent::plain(KeyCode::Char('r')), false);
+        assert!(out.handled);
+        assert!(
+            out.effects
+                .iter()
+                .any(|e| matches!(e, Effect::ListRuns { all: true })),
+            "pressing `r` on Settings while resyncing must trigger ListRuns resync: {:?}",
+            out.effects
+        );
+
+        let mut pr_app = seeded_app();
+        let run_id = pr_app.runs[0].id.clone();
+        let mut dec = yunta_render::stories::sample_plan_review_decision();
+        dec.run = run_id;
+        let _ = pr_app.apply_news(News::DecisionLoaded {
+            decision: dec.clone(),
+            revision: Some(5),
+        });
+        // Exhaust automatic unverified retries -> surfaces `ReviewUnverifiedPressRefresh`.
+        for _ in 0..3 {
+            let _ = pr_app.apply_news(News::DecisionLoaded {
+                decision: dec.clone(),
+                revision: None,
+            });
+        }
+        assert!(
+            pr_app
+                .plan_review
+                .as_ref()
+                .unwrap()
+                .validation_error
+                .is_some(),
+            "exhausted retries should display press-r refresh guidance"
+        );
+        // Verified refresh clears the stale press-r message immediately.
+        let _ = pr_app.apply_news(News::DecisionLoaded {
+            decision: dec,
+            revision: Some(6),
+        });
+        assert_eq!(
+            pr_app.plan_review.as_ref().unwrap().validation_error,
+            None,
+            "verified DecisionLoaded must clear stale ReviewUnverifiedPressRefresh hint"
+        );
     }
 }

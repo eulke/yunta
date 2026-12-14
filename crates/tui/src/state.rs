@@ -17,7 +17,12 @@ use yunta_protocol::views::{
     DaemonStatusView, PackSummary, ProviderStatusView, RunView, VoiceMessage, WorkflowGraphView,
     WorkflowSourceView, WorkflowSummaryView,
 };
+use yunta_render::plan::{format_plan_review_message, PlanReviewMessage};
 use yunta_render::views::ordered_runs;
+
+/// Maximum automatic follow-up `decision.get` retries when replies arrive with `revision: None`,
+/// preventing infinite retry loops while keeping confirmation fail-closed.
+const MAX_UNVERIFIED_DECISION_RETRIES: u8 = 2;
 
 use crate::editor::{
     enrich_workflow_daemon_diagnostics, extract_config_span_diagnostics, EditorOutcome,
@@ -311,6 +316,13 @@ pub struct TuiApp {
     pub steering: bool,
 
     pub plan_review: Option<PlanReviewState>,
+    /// App-wide monotonic counter for submitted note IDs so recreating `PlanReviewState`
+    /// never resets `submission_id` back to 1 and collides with late in-flight replies.
+    pub next_note_submission_id: u64,
+    /// Bounded automatic retry count for `DecisionLoaded`/`NoteSaved` replies lacking verified revision.
+    decision_rev_retry_count: u8,
+    /// Decision currently tracking `decision_rev_retry_count` so opening a different decision resets retries.
+    decision_rev_retry_target: Option<DecisionId>,
     pub daemon_status: Option<DaemonStatusView>,
     pub providers: Vec<ProviderStatusView>,
     pub selected_provider: usize,
@@ -406,6 +418,9 @@ impl TuiApp {
             steer_input: TextEditBuffer::new(),
             steering: false,
             plan_review: None,
+            next_note_submission_id: 0,
+            decision_rev_retry_count: 0,
+            decision_rev_retry_target: None,
             daemon_status: None,
             providers: Vec::new(),
             selected_provider: 0,
@@ -541,9 +556,9 @@ impl TuiApp {
         self.pending_g_prefix = false;
         self.lifecycle_confirm = None;
         if let Some(pr) = &mut self.plan_review {
-            pr.disarm_confirm(Some(
-                "Suspended; re-arm confirmation after returning.".to_string(),
-            ));
+            pr.disarm_confirm(Some(format_plan_review_message(
+                PlanReviewMessage::SuspendedDisarmed,
+            )));
         }
     }
 
@@ -1499,6 +1514,9 @@ impl TuiApp {
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('r') => {
+                if self.connection.resyncing || !self.connection.connected {
+                    return UpdateOutcome::handled(vec![Effect::ListRuns { all: true }]);
+                }
                 let mut effects = vec![Effect::GetRun {
                     run_id: run.id.clone(),
                 }];
@@ -1608,7 +1626,10 @@ impl TuiApp {
                     UpdateOutcome::handled(Vec::new())
                 }
                 KeyCode::Enter => {
-                    let effects = pr.submit_note().into_iter().collect();
+                    let effects = pr
+                        .submit_note(&mut self.next_note_submission_id)
+                        .into_iter()
+                        .collect();
                     UpdateOutcome::handled(effects)
                 }
                 KeyCode::Up => {
@@ -1871,6 +1892,25 @@ impl TuiApp {
                 pr.toggle_or_edit_active_question();
                 UpdateOutcome::handled(Vec::new())
             }
+            KeyCode::Char('r') => {
+                let run_id = pr.decision.run.clone();
+                let decision_id = pr.decision.id.clone();
+                self.decision_rev_retry_count = 0;
+                self.decision_rev_retry_target = None;
+                if self.connection.resyncing || !self.connection.connected {
+                    UpdateOutcome::handled(vec![Effect::ListRuns { all: true }])
+                } else {
+                    UpdateOutcome::handled(vec![
+                        Effect::GetRun {
+                            run_id: run_id.clone(),
+                        },
+                        Effect::GetDecision {
+                            run_id,
+                            decision_id,
+                        },
+                    ])
+                }
+            }
             KeyCode::Char('n') => {
                 pr.begin_note();
                 UpdateOutcome::handled(Vec::new())
@@ -1879,8 +1919,8 @@ impl TuiApp {
                 let digit = usize::from(u8::try_from(d).unwrap_or(b'1') - b'0');
                 if in_questions && !pr.focus_decision_bar && pr.active_question_is_choice() {
                     if !pr.select_choice_digit(digit) {
-                        pr.validation_error = Some(format!(
-                            "Choice {digit} is out of range for this question (press d to switch digits to decision options)."
+                        pr.validation_error = Some(format_plan_review_message(
+                            PlanReviewMessage::QuestionChoiceOutOfRange(digit),
                         ));
                     }
                     return UpdateOutcome::handled(Vec::new());
@@ -1982,9 +2022,13 @@ impl TuiApp {
                     expected_revision,
                 }])
             }
-            KeyCode::Char('r') => UpdateOutcome::handled(vec![
-                self.fetch_effect_for_settings_scope(self.settings_scope)
-            ]),
+            KeyCode::Char('r') => {
+                let mut effects = vec![self.fetch_effect_for_settings_scope(self.settings_scope)];
+                if self.connection.resyncing || !self.connection.connected {
+                    effects.push(Effect::ListRuns { all: true });
+                }
+                UpdateOutcome::handled(effects)
+            }
             _ => UpdateOutcome::ignored(),
         }
     }
@@ -2072,10 +2116,10 @@ impl TuiApp {
                 if let Some(rid) = run_id {
                     self.in_flight_run_graphs.remove(&rid);
                     let live_rev = self.run_revision_for(&rid);
-                    if let (Some(snap_rev), Some(live)) = (revision, live_rev) {
-                        // Display the newest received snapshot instead of blanking out while
-                        // fast updates arrive, and keep at most one follow-up refresh in flight.
-                        let wf_name = graph.workflow.clone();
+                    let wf_name = graph.workflow.clone();
+                    if let Some(snap_rev) = revision {
+                        // Enforce monotonic graph revisions regardless of whether `live_rev` is
+                        // cached yet, and keep at most one follow-up refresh in flight when behind.
                         if self
                             .run_graph_revisions
                             .get(&rid)
@@ -2084,15 +2128,14 @@ impl TuiApp {
                             self.run_graph_revisions.insert(rid.clone(), snap_rev);
                             self.run_graphs.insert(rid.clone(), graph);
                         }
-                        if snap_rev < live {
+                        if live_rev.is_some_and(|live| snap_rev < live) {
                             if let Some(eff) = self.request_run_graph_if_idle(&wf_name, &rid) {
                                 effects.push(eff);
                             }
                         }
-                    } else {
-                        if let Some(rev) = revision.or(live_rev) {
-                            self.run_graph_revisions.insert(rid.clone(), rev);
-                        }
+                    } else if !self.run_graph_revisions.contains_key(&rid) {
+                        // Unverified graph response (`revision: None`): NEVER stamp `live_rev` into
+                        // `run_graph_revisions` and never overwrite a verified cached graph.
                         self.run_graphs.insert(rid, graph);
                     }
                 } else {
@@ -2154,10 +2197,9 @@ impl TuiApp {
                                 .any(|d| d.id == pr.decision.id && d.open);
                             if !same_open || rev > pr.review_rev {
                                 if pr.confirm.is_some() {
-                                    pr.disarm_confirm(Some(
-                                        "Review changed since confirmation was armed; review again before confirming."
-                                            .to_string(),
-                                    ));
+                                    pr.disarm_confirm(Some(format_plan_review_message(
+                                        PlanReviewMessage::ReviewChangedDisarmed,
+                                    )));
                                 }
                                 effects.push(Effect::GetDecision {
                                     run_id: run_id.clone(),
@@ -2198,10 +2240,9 @@ impl TuiApp {
                                 .any(|d| d.id == pr.decision.id && d.open);
                             if !same_open || rev > pr.review_rev {
                                 if pr.confirm.is_some() {
-                                    pr.disarm_confirm(Some(
-                                        "Review changed since confirmation was armed; review again before confirming."
-                                            .to_string(),
-                                    ));
+                                    pr.disarm_confirm(Some(format_plan_review_message(
+                                        PlanReviewMessage::ReviewChangedDisarmed,
+                                    )));
                                 }
                                 effects.push(Effect::GetDecision {
                                     run_id: run_id.clone(),
@@ -2264,10 +2305,6 @@ impl TuiApp {
                 revision,
             } => {
                 let live_run_rev = self.run_revision_for(&dec.run);
-                // Bind to the response's own snapshot revision when provided; NEVER over-stamp
-                // an older decision payload with a newer run cache revision.
-                let stamped_rev = revision.or(live_run_rev).unwrap_or(1);
-                let stale_against_live = live_run_rev.is_some_and(|live| live > stamped_rev);
                 let explicitly_requested = self.pending_open_decision.as_ref() == Some(&dec.id);
                 if explicitly_requested {
                     self.pending_open_decision = None;
@@ -2282,24 +2319,55 @@ impl TuiApp {
                         return effects;
                     }
                     if existing.decision.id == dec.id {
-                        if stamped_rev < existing.review_rev {
-                            // Out-of-order older reply: ignore and refresh if needed.
-                            effects.push(Effect::GetDecision {
-                                run_id: dec.run,
-                                decision_id: dec.id,
-                            });
-                            return effects;
-                        }
-                        existing.refresh_preserving_draft(dec.clone(), stamped_rev);
-                        if stale_against_live {
-                            existing.disarm_confirm(Some(
-                                "Review snapshot lags live run; refreshing latest decision."
-                                    .to_string(),
-                            ));
-                            effects.push(Effect::GetDecision {
-                                run_id: dec.run,
-                                decision_id: dec.id,
-                            });
+                        match revision {
+                            Some(snap_rev) => {
+                                self.decision_rev_retry_count = 0;
+                                self.decision_rev_retry_target = None;
+                                if existing.review_rev > 0 && snap_rev < existing.review_rev {
+                                    // Out-of-order older reply: ignore even while unverified so a
+                                    // late stale snapshot can never roll back `review_rev`.
+                                    effects.push(Effect::GetDecision {
+                                        run_id: dec.run,
+                                        decision_id: dec.id,
+                                    });
+                                    return effects;
+                                }
+                                let stale_against_live =
+                                    live_run_rev.is_some_and(|live| live > snap_rev);
+                                existing.refresh_preserving_draft(dec.clone(), snap_rev);
+                                if stale_against_live {
+                                    existing.disarm_confirm(Some(format_plan_review_message(
+                                        PlanReviewMessage::ReviewSnapshotLagsLive,
+                                    )));
+                                    effects.push(Effect::GetDecision {
+                                        run_id: dec.run,
+                                        decision_id: dec.id,
+                                    });
+                                }
+                            }
+                            None => {
+                                // Fail closed: never substitute live_run_rev for an unverified snapshot.
+                                if self.decision_rev_retry_target.as_ref() != Some(&dec.id) {
+                                    self.decision_rev_retry_target = Some(dec.id.clone());
+                                    self.decision_rev_retry_count = 0;
+                                }
+                                existing.review_rev_verified = false;
+                                if self.decision_rev_retry_count < MAX_UNVERIFIED_DECISION_RETRIES {
+                                    self.decision_rev_retry_count =
+                                        self.decision_rev_retry_count.saturating_add(1);
+                                    existing.disarm_confirm(Some(format_plan_review_message(
+                                        PlanReviewMessage::ReviewUnverifiedRevision,
+                                    )));
+                                    effects.push(Effect::GetDecision {
+                                        run_id: dec.run,
+                                        decision_id: dec.id,
+                                    });
+                                } else {
+                                    existing.disarm_confirm(Some(format_plan_review_message(
+                                        PlanReviewMessage::ReviewUnverifiedPressRefresh,
+                                    )));
+                                }
+                            }
                         }
                         if explicitly_requested {
                             self.screen = ScreenId::PlanReview;
@@ -2317,13 +2385,42 @@ impl TuiApp {
                 }
                 let run_id = dec.run.clone();
                 let dec_id = dec.id.clone();
-                self.plan_review = Some(PlanReviewState::new(dec, stamped_rev, self.viewport));
-                self.screen = ScreenId::PlanReview;
-                if stale_against_live {
-                    effects.push(Effect::GetDecision {
-                        run_id,
-                        decision_id: dec_id,
-                    });
+                match revision {
+                    Some(snap_rev) => {
+                        self.decision_rev_retry_count = 0;
+                        self.decision_rev_retry_target = None;
+                        let stale_against_live = live_run_rev.is_some_and(|live| live > snap_rev);
+                        self.plan_review = Some(PlanReviewState::new(dec, snap_rev, self.viewport));
+                        self.screen = ScreenId::PlanReview;
+                        if stale_against_live {
+                            effects.push(Effect::GetDecision {
+                                run_id,
+                                decision_id: dec_id,
+                            });
+                        }
+                    }
+                    None => {
+                        // Fail closed: keep confirmation blocked until a verified revision lands.
+                        if self.decision_rev_retry_target.as_ref() != Some(&dec_id) {
+                            self.decision_rev_retry_target = Some(dec_id.clone());
+                            self.decision_rev_retry_count = 0;
+                        }
+                        let mut state = PlanReviewState::new_unverified(dec, self.viewport);
+                        if self.decision_rev_retry_count < MAX_UNVERIFIED_DECISION_RETRIES {
+                            self.decision_rev_retry_count =
+                                self.decision_rev_retry_count.saturating_add(1);
+                            effects.push(Effect::GetDecision {
+                                run_id,
+                                decision_id: dec_id,
+                            });
+                        } else {
+                            state.validation_error = Some(format_plan_review_message(
+                                PlanReviewMessage::ReviewUnverifiedPressRefresh,
+                            ));
+                        }
+                        self.plan_review = Some(state);
+                        self.screen = ScreenId::PlanReview;
+                    }
                 }
             }
             News::NoteSaved {
@@ -2338,14 +2435,64 @@ impl TuiApp {
                 });
                 if let Some(pr) = &mut self.plan_review {
                     if pr.decision.id == dec.id {
-                        let stamped_rev = revision.unwrap_or(pr.review_rev);
-                        pr.apply_note_saved(dec.clone(), stamped_rev, submission_id);
-                        self.notice = Some("Note saved.".to_string());
-                        if live_run_rev.is_some_and(|live| live > stamped_rev) {
-                            effects.push(Effect::GetDecision {
-                                run_id,
-                                decision_id: dec.id,
-                            });
+                        match revision {
+                            Some(snap_rev) => {
+                                self.decision_rev_retry_count = 0;
+                                self.decision_rev_retry_target = None;
+                                if pr.review_rev > 0 && snap_rev < pr.review_rev {
+                                    // Late older NoteSaved reply: reconcile draft only, never roll
+                                    // the displayed decision or `review_rev` backward (even when unverified).
+                                    pr.reconcile_note_submission(submission_id);
+                                    if pr.confirm.is_some() {
+                                        pr.disarm_confirm(Some(format_plan_review_message(
+                                            PlanReviewMessage::ReviewChangedDisarmed,
+                                        )));
+                                    }
+                                    self.notice = Some(format_plan_review_message(
+                                        PlanReviewMessage::NoteSaved,
+                                    ));
+                                    effects.push(Effect::GetDecision {
+                                        run_id,
+                                        decision_id: dec.id,
+                                    });
+                                    return effects;
+                                }
+                                pr.apply_note_saved(dec.clone(), snap_rev, submission_id);
+                                self.notice =
+                                    Some(format_plan_review_message(PlanReviewMessage::NoteSaved));
+                                if live_run_rev.is_some_and(|live| live > snap_rev) {
+                                    effects.push(Effect::GetDecision {
+                                        run_id,
+                                        decision_id: dec.id,
+                                    });
+                                }
+                            }
+                            None => {
+                                // Fail closed: never substitute active `pr.review_rev` for `None`.
+                                if self.decision_rev_retry_target.as_ref() != Some(&dec.id) {
+                                    self.decision_rev_retry_target = Some(dec.id.clone());
+                                    self.decision_rev_retry_count = 0;
+                                }
+                                pr.reconcile_note_submission(submission_id);
+                                pr.review_rev_verified = false;
+                                self.notice =
+                                    Some(format_plan_review_message(PlanReviewMessage::NoteSaved));
+                                if self.decision_rev_retry_count < MAX_UNVERIFIED_DECISION_RETRIES {
+                                    self.decision_rev_retry_count =
+                                        self.decision_rev_retry_count.saturating_add(1);
+                                    pr.disarm_confirm(Some(format_plan_review_message(
+                                        PlanReviewMessage::ReviewUnverifiedRevision,
+                                    )));
+                                    effects.push(Effect::GetDecision {
+                                        run_id,
+                                        decision_id: dec.id,
+                                    });
+                                } else {
+                                    pr.disarm_confirm(Some(format_plan_review_message(
+                                        PlanReviewMessage::ReviewUnverifiedPressRefresh,
+                                    )));
+                                }
+                            }
                         }
                         return effects;
                     }
@@ -2373,12 +2520,14 @@ impl TuiApp {
                         let same_id = decision_id.as_ref() == Some(&pr.decision.id);
                         if !same_id || revision > pr.review_rev {
                             let reason = if decision_id.is_none() {
-                                "Gate resolved externally; review is now read-only."
+                                format_plan_review_message(
+                                    PlanReviewMessage::GateResolvedExternally,
+                                )
                             } else {
-                                "Review changed since confirmation was armed; review again before confirming."
+                                format_plan_review_message(PlanReviewMessage::ReviewChangedDisarmed)
                             };
                             if pr.confirm.is_some() {
-                                pr.disarm_confirm(Some(reason.to_string()));
+                                pr.disarm_confirm(Some(reason));
                             }
                             effects.push(Effect::GetDecision {
                                 run_id: run_id.clone(),
@@ -2746,11 +2895,13 @@ impl TuiApp {
                     self.in_flight_run_graphs.clear();
                     if let Some(pr) = &mut self.plan_review {
                         let reason = if !connected {
-                            "Daemon disconnected; confirmation disarmed."
+                            format_plan_review_message(
+                                PlanReviewMessage::DaemonDisconnectedDisarmed,
+                            )
                         } else {
-                            "Resyncing live stream; confirmation disarmed until snapshot catches up."
+                            format_plan_review_message(PlanReviewMessage::ResyncingDisarmed)
                         };
-                        pr.disarm_confirm(Some(reason.to_string()));
+                        pr.disarm_confirm(Some(reason));
                     }
                 }
             }
@@ -3665,7 +3816,11 @@ impl TuiApp {
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('r') => {
-                UpdateOutcome::handled(vec![Effect::GetMetricsSummary, Effect::GetMetricsFlaky])
+                let mut effs = vec![Effect::GetMetricsSummary, Effect::GetMetricsFlaky];
+                if self.connection.resyncing || !self.connection.connected {
+                    effs.push(Effect::ListRuns { all: true });
+                }
+                UpdateOutcome::handled(effs)
             }
             _ => UpdateOutcome::ignored(),
         }
@@ -3781,10 +3936,13 @@ impl TuiApp {
                 }
                 UpdateOutcome::handled(Vec::new())
             }
-            KeyCode::Char('r') => UpdateOutcome::handled(vec![
-                Effect::ListKnowledgeSources,
-                Effect::ListLearningProposals,
-            ]),
+            KeyCode::Char('r') => {
+                let mut effs = vec![Effect::ListKnowledgeSources, Effect::ListLearningProposals];
+                if self.connection.resyncing || !self.connection.connected {
+                    effs.push(Effect::ListRuns { all: true });
+                }
+                UpdateOutcome::handled(effs)
+            }
             _ => UpdateOutcome::ignored(),
         }
     }
@@ -3807,7 +3965,13 @@ impl TuiApp {
                 self.selected_pack = self.selected_pack.saturating_sub(1);
                 UpdateOutcome::handled(Vec::new())
             }
-            KeyCode::Char('r') => UpdateOutcome::handled(vec![Effect::ListPacks]),
+            KeyCode::Char('r') => {
+                let mut effs = vec![Effect::ListPacks];
+                if self.connection.resyncing || !self.connection.connected {
+                    effs.push(Effect::ListRuns { all: true });
+                }
+                UpdateOutcome::handled(effs)
+            }
             _ => UpdateOutcome::ignored(),
         }
     }
@@ -3831,7 +3995,13 @@ impl TuiApp {
                 self.selected_provider = self.selected_provider.saturating_sub(1);
                 UpdateOutcome::handled(Vec::new())
             }
-            KeyCode::Char('r') => UpdateOutcome::handled(vec![Effect::GetProviderStatus]),
+            KeyCode::Char('r') => {
+                let mut effs = vec![Effect::GetProviderStatus];
+                if self.connection.resyncing || !self.connection.connected {
+                    effs.push(Effect::ListRuns { all: true });
+                }
+                UpdateOutcome::handled(effs)
+            }
             _ => UpdateOutcome::ignored(),
         }
     }
@@ -3844,7 +4014,13 @@ impl TuiApp {
                 self.screen = ScreenId::Today;
                 UpdateOutcome::handled(Vec::new())
             }
-            KeyCode::Char('r') => UpdateOutcome::handled(vec![Effect::GetDaemonStatus]),
+            KeyCode::Char('r') => {
+                let mut effs = vec![Effect::GetDaemonStatus];
+                if self.connection.resyncing || !self.connection.connected {
+                    effs.push(Effect::ListRuns { all: true });
+                }
+                UpdateOutcome::handled(effs)
+            }
             _ => UpdateOutcome::ignored(),
         }
     }

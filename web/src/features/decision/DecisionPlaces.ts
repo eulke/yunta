@@ -19,6 +19,14 @@ export interface DecisionPlace {
   badge?: string;
 }
 
+/**
+ * Every place except the personal notes summary counts toward canonical review coverage
+ * across Web, TUI, and bridges (including `"overview"`).
+ */
+export function isReviewablePlace(place: Pick<DecisionPlace, "id">): boolean {
+  return place.id !== "notes";
+}
+
 export function findingRelatesToTask(finding: FindingView, task: TaskItem): boolean {
   const loc = finding.location?.trim();
   if (!loc) {

@@ -1448,6 +1448,7 @@ impl DaemonConnection {
     }
 
     /// Resolves a decision after Layer 2 confirmation gates have been verified.
+    #[allow(clippy::too_many_arguments)]
     pub fn resolve_decision(
         &self,
         run_id: RunId,
@@ -1455,6 +1456,7 @@ impl DaemonConnection {
         option: OptionId,
         text: Option<String>,
         answers: BTreeMap<String, Value>,
+        expected_revision: Option<u64>,
         cx: &mut Context<Self>,
     ) {
         if self.reject_if_read_only("decision.resolve", cx) {
@@ -1511,7 +1513,7 @@ impl DaemonConnection {
                                 text,
                                 answers,
                                 delegated_actor: None,
-                                expected_revision: None,
+                                expected_revision,
                             }),
                         )
                         .await

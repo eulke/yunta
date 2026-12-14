@@ -430,7 +430,7 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border-subtle pb-4">
         <div>
           <p className="text-caption font-medium uppercase tracking-wider text-ink-muted">
-            Factory telemetry
+            Run metrics
           </p>
           <h1 className="mt-1 text-title1 text-ink-primary">Health</h1>
         </div>

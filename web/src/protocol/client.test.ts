@@ -1,3 +1,6 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import {
   extractConflictFoundSha,
@@ -135,6 +138,49 @@ describe("YuntaWebClient", () => {
     expect(hasMinimumRole("runner", "approver")).toBe(false);
     expect(hasMinimumRole("approver", "approver")).toBe(true);
     expect(hasMinimumRole("admin", "admin")).toBe(true);
+  });
+
+  it("reads and records opened places via /internal/opened-places with same-origin no-store", async () => {
+    const calls: Array<{ url: string; method: string; cache?: RequestCache; body?: string }> = [];
+    const fetchMock = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      expect(init?.credentials).toBe("same-origin");
+      calls.push({
+        url: String(url),
+        method: init?.method ?? "GET",
+        ...(init?.cache ? { cache: init.cache } : {}),
+        ...(typeof init?.body === "string" ? { body: init.body } : {}),
+      });
+      if (init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ ok: true, decision_id: "D-001", places: ["overview", "task:auth"] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ decision_id: "D-001", places: ["overview"] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    const client = new YuntaWebClient({ fetchImpl: fetchMock as unknown as typeof fetch });
+    expect(await client.getOpenedPlaces("D-001")).toEqual(["overview"]);
+    expect(await client.recordOpenedPlace("D-001", "task:auth")).toEqual(["overview", "task:auth"]);
+    expect(calls[0]).toEqual({
+      url: "/internal/opened-places?decision_id=D-001",
+      method: "GET",
+      cache: "no-store",
+    });
+    expect(calls[1]).toEqual({
+      url: "/internal/opened-places",
+      method: "POST",
+      cache: "no-store",
+      body: JSON.stringify({ decision_id: "D-001", place: "task:auth" }),
+    });
+
+    const failingClient = new YuntaWebClient({
+      fetchImpl: vi.fn(async () => new Response("err", { status: 500 })) as unknown as typeof fetch,
+    });
+    expect(await failingClient.recordOpenedPlace("D-001", "task:auth")).toBeNull();
   });
 });
 
@@ -298,5 +344,52 @@ describe("YuntaWsStream", () => {
     });
     expect(stream.getState()).toBe("unauthenticated");
     expect(states).toContain("unauthenticated");
+  });
+});
+
+function walkSourceFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = resolve(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...walkSourceFiles(full));
+    } else if (
+      (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) &&
+      !entry.name.includes(".test.")
+    ) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+describe("Web protocol-only routing boundary", () => {
+  it("routes all network fetch and WebSocket traffic strictly through src/protocol/client.ts and src/protocol/ws.ts", () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const srcRoot = resolve(here, "..");
+    const files = walkSourceFiles(srcRoot);
+    expect(files.length).toBeGreaterThan(10);
+
+    const directFetchCallers: string[] = [];
+    const directWsCallers: string[] = [];
+    const bypassTransportCallers: string[] = [];
+
+    for (const file of files) {
+      const rel = relative(srcRoot, file).replaceAll("\\", "/");
+      const content = readFileSync(file, "utf8");
+      if (/\bfetch\s*\(/.test(content) && rel !== "protocol/client.ts") {
+        directFetchCallers.push(rel);
+      }
+      if (/\bnew\s+WebSocket\s*\(/.test(content) && rel !== "protocol/ws.ts") {
+        directWsCallers.push(rel);
+      }
+      if (/\b(?:XMLHttpRequest|EventSource|sendBeacon)\b/.test(content)) {
+        bypassTransportCallers.push(rel);
+      }
+    }
+
+    expect(directFetchCallers).toEqual([]);
+    expect(directWsCallers).toEqual([]);
+    expect(bypassTransportCallers).toEqual([]);
   });
 });

@@ -13,9 +13,11 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
-    Render, SharedString, Window,
+    div, prelude::*, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, Render,
+    SharedString, Window,
 };
+use surco_tokens::{RadiusStep, Space, TypeRole};
+use yunta_protocol::views::NoteDestination;
 
 use crate::actions::PRIMARY_MOD_LABEL;
 use crate::connection::DaemonConnection;
@@ -26,8 +28,11 @@ use crate::workspace::{
     CONFIRMATION_ARM_LOCK_MS,
 };
 
-/// Confirmation sheet width in logical pixels (`520px`).
+/// Confirmation sheet width in logical pixels (`520px`, scaled with active UI zoom).
 const SHEET_WIDTH_PX: f32 = 520.0;
+
+/// Top inset matching the unified titlebar height (`38px`, scaled with active UI zoom).
+const SHEET_TOP_INSET_PX: f32 = 38.0;
 
 /// GPUI entity rendering the Layer 2 confirmation modal scoped strictly to `origin`.
 pub struct ConfirmationSheet {
@@ -35,6 +40,8 @@ pub struct ConfirmationSheet {
     connection: Entity<DaemonConnection>,
     origin: WindowOrigin,
     dialog_focus: FocusHandle,
+    previous_focus: Option<FocusHandle>,
+    was_open: bool,
     adjustment_input: Entity<TextInput>,
     lock_timer_armed_at: Option<Instant>,
     last_block_reason: Option<ConfirmationBlockReason>,
@@ -101,6 +108,8 @@ impl ConfirmationSheet {
             connection,
             origin,
             dialog_focus: cx.focus_handle(),
+            previous_focus: None,
+            was_open: false,
             adjustment_input,
             lock_timer_armed_at: None,
             last_block_reason: None,
@@ -108,9 +117,20 @@ impl ConfirmationSheet {
         }
     }
 
-    /// Focuses this window's confirmation dialog once armed.
-    pub fn focus_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Saves the prior window focus handle and focuses this window's confirmation dialog.
+    pub fn focus_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_dialog_focused(window, cx) {
+            if let Some(prev) = window.focused(cx) {
+                self.previous_focus = Some(prev);
+            }
+        }
         window.focus(&self.dialog_focus, cx);
+    }
+
+    fn restore_previous_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(prev) = self.previous_focus.take() {
+            window.focus(&prev, cx);
+        }
     }
 
     fn is_dialog_focused(&self, window: &Window, cx: &gpui::App) -> bool {
@@ -167,7 +187,15 @@ impl ConfirmationSheet {
         };
 
         self.connection.update(cx, |conn, cx| {
-            conn.resolve_decision(arm.run_id, arm.decision_id, arm.option, text, answers, cx);
+            conn.resolve_decision(
+                arm.run_id,
+                arm.decision_id,
+                arm.option,
+                text,
+                answers,
+                arm.expected_run_revision,
+                cx,
+            );
         });
         Ok(())
     }
@@ -189,6 +217,7 @@ impl ConfirmationSheet {
                     cx.notify();
                 }
             });
+            self.restore_previous_focus(window, cx);
             cx.stop_propagation();
             return;
         }
@@ -239,8 +268,20 @@ impl Render for ConfirmationSheet {
             )
         };
         let Some(arm) = arm_opt.filter(|a| a.source_window == self.origin) else {
+            if self.was_open {
+                self.was_open = false;
+                self.restore_previous_focus(window, cx);
+            }
             return div().into_any_element();
         };
+        if !self.was_open {
+            if !self.is_dialog_focused(window, cx) {
+                if let Some(prev) = window.focused(cx) {
+                    self.previous_focus = Some(prev);
+                }
+            }
+            self.was_open = true;
+        }
 
         let elapsed = Instant::now().saturating_duration_since(arm.armed_at);
         let lock_remaining =
@@ -269,6 +310,137 @@ impl Render for ConfirmationSheet {
         let run_for_jump = arm.run_id.clone();
         let dec_for_jump = arm.decision_id.clone();
         let store_q_jump = self.store.clone();
+        let round_badge = arm.next_round.map(|nr| {
+            let is_final = arm.max_rounds.is_some_and(|mr| nr >= mr);
+            let label = match arm.max_rounds {
+                Some(mr) if is_final => format!("Round {nr} of {mr} (final adjustment round)"),
+                Some(mr) => format!("Round {nr} of {mr}"),
+                None => format!("Round {nr}"),
+            };
+            div()
+                .px(theme.space(Space::Sm))
+                .py(theme.space(Space::Xxs))
+                .rounded(theme.radius(RadiusStep::Xs))
+                .bg(if is_final {
+                    theme.tone_warning_bg()
+                } else {
+                    theme.surface_raised()
+                })
+                .text_size(theme.type_px(TypeRole::Label))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(if is_final {
+                    theme.tone_warning_fg()
+                } else {
+                    theme.ink_primary()
+                })
+                .child(SharedString::from(label))
+        });
+
+        let to_node_row = arm.to_node.as_ref().map(|target| {
+            div()
+                .font_family(mono_font_family())
+                .text_size(theme.type_px(TypeRole::Label))
+                .text_color(theme.ink_body())
+                .child(SharedString::from(format!("Returns to: {target}")))
+        });
+
+        let next_nodes_row = (!arm.next_nodes.is_empty()).then(|| {
+            let nodes_list = arm.next_nodes.join(", ");
+            let task_suffix = arm
+                .next_task_count
+                .map(|c| {
+                    let noun = if c == 1 { "task" } else { "tasks" };
+                    format!(" ({c} {noun})")
+                })
+                .unwrap_or_default();
+            div()
+                .font_family(mono_font_family())
+                .text_size(theme.type_px(TypeRole::Label))
+                .text_color(theme.ink_body())
+                .child(SharedString::from(format!(
+                    "Runs next: {nodes_list}{task_suffix}"
+                )))
+        });
+
+        let findings_settled_row = (!arm.settles_findings.is_empty()).then(|| {
+            let summary = arm
+                .settles_findings
+                .iter()
+                .map(|(sev, count)| format!("{count} {sev}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            div()
+                .text_size(theme.type_px(TypeRole::Label))
+                .text_color(theme.tone_info_fg())
+                .child(SharedString::from(format!("Settles findings: {summary}")))
+        });
+
+        let questions_summary_row = (arm.total_questions > 0).then(|| {
+            let noun = if arm.total_questions == 1 {
+                "question"
+            } else {
+                "questions"
+            };
+            div()
+                .text_size(theme.type_px(TypeRole::Label))
+                .text_color(theme.ink_muted())
+                .child(SharedString::from(format!(
+                    "Answered {} of {} {noun}.",
+                    arm.answered_questions, arm.total_questions
+                )))
+        });
+
+        let note_routing_block = (!arm.note_routing.is_empty()).then(|| {
+            let mut col = div()
+                .flex()
+                .flex_col()
+                .gap(theme.space(Space::Xs))
+                .p(theme.space(Space::Sm))
+                .rounded(theme.radius(RadiusStep::Sm))
+                .bg(theme.surface_raised())
+                .border_1()
+                .border_color(theme.border_subtle())
+                .child(
+                    div()
+                        .text_size(theme.type_px(TypeRole::Caption))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.ink_muted())
+                        .child(SharedString::from(format!(
+                            "NOTE ROUTING ({})",
+                            arm.note_routing.len()
+                        ))),
+                );
+            for dest in &arm.note_routing {
+                let target_line = format_note_destination_line(dest);
+                col = col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(theme.space(Space::Xxs))
+                        .child(
+                            div()
+                                .font_family(mono_font_family())
+                                .text_size(theme.type_px(TypeRole::Caption))
+                                .text_color(theme.ink_body())
+                                .child(SharedString::from(target_line)),
+                        )
+                        .when(dest.builder_cannot_edit_proof, |row| {
+                            row.child(
+                                div()
+                                    .px(theme.space(Space::Xs))
+                                    .py(theme.space(Space::Xxs))
+                                    .rounded(theme.radius(RadiusStep::Xs))
+                                    .bg(theme.tone_warning_bg())
+                                    .text_size(theme.type_px(TypeRole::Caption))
+                                    .text_color(theme.tone_warning_fg())
+                                    .child("Note targets a proof file; the builder cannot edit proof files directly."),
+                            )
+                        }),
+                );
+            }
+            col
+        });
+
         let unanswered_row = (!unanswered_req.is_empty()).then(|| {
             let req_list = unanswered_req.join(", ");
             div()
@@ -276,11 +448,11 @@ impl Render for ConfirmationSheet {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
-                .py(px(6.0))
+                .gap(theme.space(Space::Sm))
+                .py(theme.space(Space::Xs))
                 .child(
                     div()
-                        .text_size(theme.scaled(12.0))
+                        .text_size(theme.type_px(TypeRole::Label))
                         .text_color(theme.tone_warning_fg())
                         .child(SharedString::from(format!(
                             "Required questions unanswered: {req_list}"
@@ -290,7 +462,7 @@ impl Render for ConfirmationSheet {
                     div()
                         .id("confirm-jump-questions")
                         .cursor_pointer()
-                        .text_size(theme.scaled(12.0))
+                        .text_size(theme.type_px(TypeRole::Label))
                         .text_color(theme.tone_accent_fg())
                         .child("Answer now ->")
                         .on_click(move |_, _, cx| {
@@ -305,11 +477,11 @@ impl Render for ConfirmationSheet {
         });
         let block_notice = self.last_block_reason.map(|reason| {
             div()
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                .px(theme.space(Space::Sm))
+                .py(theme.space(Space::Xs))
+                .rounded(theme.radius(RadiusStep::Xs))
                 .bg(theme.tone_danger_bg())
-                .text_size(theme.scaled(11.5))
+                .text_size(theme.type_px(TypeRole::Caption))
                 .text_color(theme.tone_danger_fg())
                 .child(reason.message())
         });
@@ -321,8 +493,8 @@ impl Render for ConfirmationSheet {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
-                .py(px(6.0))
+                .gap(theme.space(Space::Xs))
+                .py(theme.space(Space::Xs))
                 .child(
                     div()
                         .flex()
@@ -331,7 +503,7 @@ impl Render for ConfirmationSheet {
                         .justify_between()
                         .child(
                             div()
-                                .text_size(theme.scaled(12.0))
+                                .text_size(theme.type_px(TypeRole::Label))
                                 .text_color(theme.tone_warning_fg())
                                 .child(SharedString::from(format!(
                                     "Unopened ({}): {list}",
@@ -342,7 +514,7 @@ impl Render for ConfirmationSheet {
                             div()
                                 .id("confirm-open-unopened")
                                 .cursor_pointer()
-                                .text_size(theme.scaled(12.0))
+                                .text_size(theme.type_px(TypeRole::Label))
                                 .text_color(theme.tone_accent_fg())
                                 .child("Open now ->")
                                 .on_click(move |_, _, cx| {
@@ -374,8 +546,8 @@ impl Render for ConfirmationSheet {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(6.0))
-                        .text_size(theme.scaled(12.0))
+                        .gap(theme.space(Space::Xs))
+                        .text_size(theme.type_px(TypeRole::Label))
                         .text_color(theme.ink_primary())
                         .on_click(move |_, _, cx| {
                             store_ack.update(cx, |s, cx| {
@@ -407,7 +579,7 @@ impl Render for ConfirmationSheet {
             .flex()
             .justify_center()
             .items_start()
-            .pt(px(38.0))
+            .pt(theme.scaled(SHEET_TOP_INSET_PX))
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -415,10 +587,10 @@ impl Render for ConfirmationSheet {
                 div()
                     .id("confirmation-dialog")
                     .track_focus(&self.dialog_focus)
-                    .w(px(SHEET_WIDTH_PX))
+                    .w(theme.scaled(SHEET_WIDTH_PX))
                     .flex()
                     .flex_col()
-                    .rounded_b(theme.radius(surco_tokens::RadiusStep::Lg))
+                    .rounded_b(theme.radius(RadiusStep::Lg))
                     .bg(theme.surface_overlay())
                     .border_1()
                     .border_color(if dialog_focused {
@@ -427,8 +599,8 @@ impl Render for ConfirmationSheet {
                         theme.border_default()
                     })
                     .shadow(theme.shadow(theme.tokens.shadows.lg))
-                    .p(px(16.0))
-                    .gap(px(10.0))
+                    .p(theme.space(Space::Lg))
+                    .gap(theme.space(Space::Md))
                     .on_key_down(cx.listener(Self::handle_key_down))
                     .child(
                         div()
@@ -438,7 +610,7 @@ impl Render for ConfirmationSheet {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(theme.scaled(14.0))
+                                    .text_size(theme.type_px(TypeRole::Title3))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.ink_primary())
                                     .child(SharedString::from(format!(
@@ -451,7 +623,7 @@ impl Render for ConfirmationSheet {
                                 div()
                                     .id("confirm-close-x")
                                     .cursor_pointer()
-                                    .text_size(theme.scaled(13.0))
+                                    .text_size(theme.type_px(TypeRole::Body))
                                     .text_color(theme.ink_muted())
                                     .child("×")
                                     .on_click(move |_, _, cx| {
@@ -466,25 +638,31 @@ impl Render for ConfirmationSheet {
                         div()
                             .border_t_1()
                             .border_color(theme.border_subtle())
-                            .pt(px(8.0))
+                            .pt(theme.space(Space::Sm))
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
+                            .gap(theme.space(Space::Xs))
+                            .children(round_badge)
+                            .children(to_node_row)
                             .child(
                                 div()
-                                    .text_size(theme.scaled(12.5))
+                                    .text_size(theme.type_px(TypeRole::Body))
                                     .text_color(theme.ink_body())
                                     .child(SharedString::from(arm.consequence.clone())),
                             )
+                            .children(next_nodes_row)
+                            .children(findings_settled_row)
+                            .children(questions_summary_row)
                             .child(
                                 div()
-                                    .text_size(theme.scaled(12.0))
+                                    .text_size(theme.type_px(TypeRole::Label))
                                     .text_color(theme.ink_muted())
                                     .child(SharedString::from(format!(
                                         "Attached notes: {}",
                                         arm.note_count
                                     ))),
                             )
+                            .children(note_routing_block)
                             .children(unopened_rows)
                             .children(unanswered_row)
                             .children(block_notice)
@@ -493,11 +671,11 @@ impl Render for ConfirmationSheet {
                                     div()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(4.0))
-                                        .pt(px(4.0))
+                                        .gap(theme.space(Space::Xs))
+                                        .pt(theme.space(Space::Xs))
                                         .child(
                                             div()
-                                                .text_size(theme.scaled(11.5))
+                                                .text_size(theme.type_px(TypeRole::Caption))
                                                 .text_color(theme.ink_muted())
                                                 .child("Adjustment instructions"),
                                         )
@@ -507,7 +685,7 @@ impl Render for ConfirmationSheet {
                             .child(
                                 div()
                                     .font_family(mono_font_family())
-                                    .text_size(theme.scaled(11.5))
+                                    .text_size(theme.type_px(TypeRole::Caption))
                                     .text_color(theme.ink_muted())
                                     .child(SharedString::from(signature_line)),
                             ),
@@ -516,14 +694,14 @@ impl Render for ConfirmationSheet {
                         div()
                             .border_t_1()
                             .border_color(theme.border_subtle())
-                            .pt(px(10.0))
+                            .pt(theme.space(Space::Md))
                             .flex()
                             .flex_row()
                             .items_center()
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(theme.scaled(11.0))
+                                    .text_size(theme.type_px(TypeRole::Caption))
                                     .text_color(theme.ink_muted())
                                     .child(if !lock_remaining.is_zero() {
                                         SharedString::from("Safety lock active (400ms)...")
@@ -537,41 +715,42 @@ impl Render for ConfirmationSheet {
                                 div()
                                     .flex()
                                     .flex_row()
-                                    .gap(px(8.0))
+                                    .gap(theme.space(Space::Sm))
                                     .child(
                                         div()
                                             .id("confirm-back-btn")
                                             .cursor_pointer()
-                                            .px(px(10.0))
-                                            .py(px(5.0))
-                                            .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
+                                            .px(theme.space(Space::Md))
+                                            .py(theme.space(Space::Xs))
+                                            .rounded(theme.radius(RadiusStep::Sm))
                                             .border_1()
                                             .border_color(theme.border_default())
                                             .bg(theme.surface_base())
                                             .hover(|s| s.bg(theme.control_highlight()))
-                                            .text_size(theme.scaled(12.5))
+                                            .text_size(theme.type_px(TypeRole::Body))
                                             .text_color(theme.ink_primary())
                                             .child("Back (Esc)")
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.store.update(cx, |s, cx| {
                                                     s.disarm_confirmation();
                                                     cx.notify();
                                                 });
+                                                this.restore_previous_focus(window, cx);
                                             })),
                                     )
                                     .child(
                                         div()
                                             .id("confirm-sign-btn")
                                             .cursor_pointer()
-                                            .px(px(12.0))
-                                            .py(px(5.0))
-                                            .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
+                                            .px(theme.space(Space::Md))
+                                            .py(theme.space(Space::Xs))
+                                            .rounded(theme.radius(RadiusStep::Sm))
                                             .bg(if can_confirm {
                                                 theme.control_primary_bg()
                                             } else {
                                                 theme.surface_subtle()
                                             })
-                                            .text_size(theme.scaled(12.5))
+                                            .text_size(theme.type_px(TypeRole::Body))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(if can_confirm {
                                                 theme.control_primary_ink()
@@ -596,4 +775,19 @@ impl Render for ConfirmationSheet {
             )
             .into_any_element()
     }
+}
+
+fn format_note_destination_line(dest: &NoteDestination) -> String {
+    let where_part = dest.part.to_string();
+    let passage = match dest.passage {
+        Some(p) if p.start == p.end => format!(" L{}", p.start),
+        Some(p) => format!(" L{}-L{}", p.start, p.end),
+        None => String::new(),
+    };
+    let target = match (dest.target_kind.as_str(), dest.target_name.as_deref()) {
+        ("no_session" | "none", _) => "reaches no active session".to_string(),
+        (kind, Some(name)) if !name.is_empty() => format!("{kind} `{name}`"),
+        (kind, _) => kind.to_string(),
+    };
+    format!("{where_part}{passage} -> {target}")
 }

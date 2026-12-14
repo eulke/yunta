@@ -17,7 +17,9 @@ use yunta_domain::document::{FindingSeverity, Part, QuestionType, TaskCriterion,
 use yunta_protocol::views::DecisionView;
 use yunta_render::plan::{
     author_note_label, build_change_code_highlighted, build_proof_code_highlighted,
-    finding_relates_to_task, format_menu_entry, CodeRow, InlineNote, NoteHighlight, NumberedCode,
+    finding_relates_to_task, format_confirm_footer_status, format_confirm_footer_title,
+    format_confirm_note_prompt, format_menu_entry, CodeRow, ConfirmFooterStatus, InlineNote,
+    NoteHighlight, NumberedCode,
 };
 
 use crate::geometry::{
@@ -1315,11 +1317,7 @@ fn render_confirm_footer(
     confirm: &ConfirmState,
     theme: &TuiTheme,
 ) {
-    let title = format!(
-        " Confirm [{}] {} ",
-        confirm.option_index + 1,
-        confirm.option.as_str()
-    );
+    let title = format_confirm_footer_title(confirm.option_index + 1, confirm.option.as_str());
     let block = Block::default()
         .title(truncate_to_width(
             &title,
@@ -1347,42 +1345,37 @@ fn render_confirm_footer(
     }
 
     let (before, after) = confirm.answer_text.split_at_cursor();
-    let note_prompt = format!("Note (optional): {before}|{after}");
+    let note_prompt = format_confirm_note_prompt(before, after);
     lines.push(Line::from(Span::styled(
         truncate_to_width(&note_prompt, inner_w, theme.ellipsis()),
         theme.muted(),
     )));
 
     let remaining = confirm.remaining_lines();
-    let (gate_msg, gate_tone) = if !app.connection.connected {
-        (
-            "Daemon offline: confirmation blocked.".to_string(),
-            Tone::Danger,
-        )
+    let rev_verified = app
+        .plan_review
+        .as_ref()
+        .is_none_or(|pr| pr.review_rev_verified);
+    let (gate_status, gate_tone) = if !app.connection.connected {
+        (ConfirmFooterStatus::DaemonOffline, Tone::Danger)
     } else if app.connection.resyncing {
-        (
-            "Resyncing live stream: wait for catch-up before confirming.".to_string(),
-            Tone::Warning,
-        )
+        (ConfirmFooterStatus::Resyncing, Tone::Warning)
+    } else if !rev_verified {
+        (ConfirmFooterStatus::RevisionUnverified, Tone::Warning)
     } else if !app.terminal_focused {
-        (
-            "Terminal unfocused: focus window before confirming.".to_string(),
-            Tone::Warning,
-        )
+        (ConfirmFooterStatus::TerminalUnfocused, Tone::Warning)
     } else if !confirm.read_all {
         (
-            format!(
-                "Read remaining consequences {} j/k ({remaining} more)",
-                theme.sep()
-            ),
+            ConfirmFooterStatus::ReadRemaining {
+                remaining,
+                sep: theme.sep(),
+            },
             Tone::Warning,
         )
     } else {
-        (
-            "Enter confirm decision | Esc cancel".to_string(),
-            Tone::Success,
-        )
+        (ConfirmFooterStatus::Ready, Tone::Success)
     };
+    let gate_msg = format_confirm_footer_status(gate_status);
     lines.push(Line::from(Span::styled(
         truncate_to_width(&gate_msg, inner_w, theme.ellipsis()),
         theme.tone(gate_tone),

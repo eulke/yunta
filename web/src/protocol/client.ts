@@ -307,6 +307,68 @@ export class YuntaWebClient {
 
     return rpc.result as MethodResult<M>;
   }
+
+  async getOpenedPlaces(decisionId: string, options?: { signal?: AbortSignal }): Promise<string[]> {
+    if (!decisionId) {
+      return [];
+    }
+    try {
+      const fetchInit: RequestInit = {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: {
+          Accept: "application/json",
+        },
+      };
+      if (options?.signal) {
+        fetchInit.signal = options.signal;
+      }
+      const url = `/internal/opened-places?decision_id=${encodeURIComponent(decisionId)}`;
+      const response = await this.fetchImpl(url, fetchInit);
+      if (!response.ok) {
+        return [];
+      }
+      const parsed = (await response.json()) as { places?: unknown };
+      if (!Array.isArray(parsed.places)) {
+        return [];
+      }
+      return parsed.places.filter((p): p is string => typeof p === "string");
+    } catch {
+      return [];
+    }
+  }
+
+  async recordOpenedPlace(decisionId: string, place: string): Promise<string[] | null> {
+    if (!decisionId || !place) {
+      return null;
+    }
+    try {
+      const response = await this.fetchImpl("/internal/opened-places", {
+        method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({
+          decision_id: decisionId,
+          place,
+        }),
+      });
+      if (!response.ok) {
+        return null;
+      }
+      const parsed = (await response.json()) as { places?: unknown };
+      if (!Array.isArray(parsed.places)) {
+        return null;
+      }
+      return parsed.places.filter((p): p is string => typeof p === "string");
+    } catch {
+      return null;
+    }
+  }
 }
 
 export const yuntaClient = new YuntaWebClient();

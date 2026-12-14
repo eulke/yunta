@@ -8609,6 +8609,7 @@ dependencies = [
  "futures-util",
  "gpui",
  "gpui_platform",
+ "nix",
  "notify-rust",
  "nucleo-matcher",
  "portable-pty",

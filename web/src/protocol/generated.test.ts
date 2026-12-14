@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   type ConfigGetResult,
@@ -8,20 +11,42 @@ import {
   type SubscriptionEvent,
 } from "./generated";
 
+interface MethodsSchemaEntry {
+  method: string;
+  mcp_tool: string | null;
+  internal: boolean;
+}
+
+interface MethodsSchema {
+  protocol_version: number;
+  error_codes: string[];
+  methods: MethodsSchemaEntry[];
+}
+
+function loadMethodsSchema(): MethodsSchema {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const schemaPath = resolve(here, "../../../crates/protocol/schemas/methods.json");
+  return JSON.parse(readFileSync(schemaPath, "utf8")) as MethodsSchema;
+}
+
 describe("generated protocol SDK", () => {
-  it("exports every protocol method, error code, and subscription topic", () => {
+  it("matches crates/protocol/schemas/methods.json 1:1 across methods, non-internal MCP tools, and error codes", () => {
+    const schema = loadMethodsSchema();
+    const schemaMethods = schema.methods.map((entry) => entry.method).sort();
+    const sdkMethods = [...PROTOCOL_METHODS].sort();
+
+    expect(new Set(PROTOCOL_METHODS).size).toBe(PROTOCOL_METHODS.length);
+    expect(sdkMethods).toEqual(schemaMethods);
     expect(PROTOCOL_METHODS.length).toBeGreaterThanOrEqual(112);
-    expect(PROTOCOL_ERROR_CODES).toEqual([
-      "invalid",
-      "not_found",
-      "conflict",
-      "refused",
-      "forbidden",
-      "unauthenticated",
-      "incompatible",
-      "unavailable",
-      "internal",
-    ]);
+
+    const nonInternal = schema.methods.filter((entry) => !entry.internal);
+    expect(nonInternal.length).toBeGreaterThanOrEqual(100);
+    for (const entry of nonInternal) {
+      expect(entry.mcp_tool).toBeTruthy();
+      expect(PROTOCOL_METHODS).toContain(entry.method);
+    }
+
+    expect([...PROTOCOL_ERROR_CODES]).toEqual(schema.error_codes);
     expect(SUBSCRIPTION_EVENT_METHOD).toBe("subscription.event");
     expect(SUBSCRIPTION_TOPICS).toEqual([
       "runs",
