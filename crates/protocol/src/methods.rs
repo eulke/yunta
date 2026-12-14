@@ -810,6 +810,9 @@ pub struct InitializeParams {
     pub client_name: String,
     pub client_version: String,
     pub surface: Surface,
+    /// Optional local project directory root honored strictly on local Unix socket connections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
 }
 
 /// Result of `initialize`.
@@ -867,10 +870,22 @@ pub struct RunRequest {
     pub idempotency_key: Option<String>,
 }
 
-/// Parameters for `run.get`, `run.sync`, `run.receipt`, `run.verify`, `run.events`.
+/// Parameters for `run.get`, `run.sync`, `run.receipt`, `run.verify`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunIdParams {
     pub run_id: RunId,
+}
+
+/// Parameters for `run.events` supporting optional cursor-based pagination.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunEventsParams {
+    pub run_id: RunId,
+    /// Exclusive event sequence cursor returned by the previous page (`next_cursor`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    /// Maximum number of events to return in this page (`None` returns all remaining events).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
 }
 
 /// Parameters for `run.stop` and `run.close`, carrying an optional bridge-relayed actor.
@@ -1315,7 +1330,7 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
         Method::RunList => (schema_val::<RunListParams>(), schema_val::<Page<RunView>>()),
         Method::RunResume => (schema_val::<RunResumeParams>(), schema_val::<RunView>()),
         Method::RunGrant => (schema_val::<RunGrantParams>(), schema_val::<RunView>()),
-        Method::RunEvents => (schema_val::<RunIdParams>(), schema_val::<Page<Event>>()),
+        Method::RunEvents => (schema_val::<RunEventsParams>(), schema_val::<Page<Event>>()),
         Method::RunReceipt => (schema_val::<RunIdParams>(), schema_val::<Receipt>()),
         Method::RunStats => (schema_val::<RunStatsParams>(), schema_val::<StatsView>()),
         Method::RunVerify => (schema_val::<RunIdParams>(), schema_val::<VerifyReport>()),

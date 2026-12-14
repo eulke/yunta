@@ -1081,6 +1081,7 @@ export type IngestionSubmitResult = {
 export type InitializeParams = {
   client_name: string;
   client_version: string;
+  project_root?: string | null | undefined;
   protocol_version: number;
   surface: Surface;
 };
@@ -1990,6 +1991,12 @@ export type RunDeleteResult = {
   removed_blobs: number;
   removed_branch?: string | null | undefined;
   removed_trees?: Array<string> | undefined;
+  run_id: RunId;
+};
+
+export type RunEventsParams = {
+  cursor?: string | null | undefined;
+  limit?: number | null | undefined;
   run_id: RunId;
 };
 
@@ -2957,7 +2964,7 @@ export interface MethodMap {
     errors: ProtocolErrorCode;
   };
   "run.events": {
-    params: RunIdParams;
+    params: RunEventsParams;
     result: {
       items: Array<Event>;
       next_cursor?: string | null | undefined;

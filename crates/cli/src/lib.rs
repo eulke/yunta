@@ -433,6 +433,7 @@ pub struct SocketRpcTransport {
     client_exe_fingerprint: Option<String>,
     daemon_exe: Option<PathBuf>,
     auto_spawn_idle_exit: String,
+    project_root: Option<PathBuf>,
     client: tokio::sync::Mutex<Option<yunta_client::socket::UnixSocketClient>>,
     role: Arc<Mutex<Option<Role>>>,
     subscribed_topics: Mutex<BTreeSet<String>>,
@@ -460,6 +461,7 @@ impl SocketRpcTransport {
             client_exe_fingerprint: None,
             daemon_exe: None,
             auto_spawn_idle_exit: default_auto_spawn_idle_exit(),
+            project_root: None,
             client: tokio::sync::Mutex::new(None),
             role: Arc::new(Mutex::new(None)),
             subscribed_topics: Mutex::new(BTreeSet::new()),
@@ -512,6 +514,23 @@ impl SocketRpcTransport {
         self
     }
 
+    /// Sets an explicit local project root sent on `initialize` for this Unix-socket transport.
+    #[must_use]
+    pub fn with_project_root(mut self, project_root: Option<PathBuf>) -> Self {
+        self.project_root = project_root;
+        self
+    }
+
+    /// Resolves the caller's current working directory to a local project root (git toplevel
+    /// when inside a repository, omitted when `cwd` is `/`).
+    #[must_use]
+    pub fn with_cwd_project_root(mut self) -> Self {
+        self.project_root = std::env::current_dir()
+            .ok()
+            .and_then(|cwd| yunta_client::socket::local_project_root_from_cwd(&cwd));
+        self
+    }
+
     /// Returns the authenticated RBAC role cached during `initialize`, when connected.
     #[must_use]
     pub fn connected_role(&self) -> Option<Role> {
@@ -556,6 +575,7 @@ impl SocketRpcTransport {
             skip_upgrade_check: self.skip_upgrade_check
                 || self.upgrade_checked.load(Ordering::SeqCst),
             allow_any_exe: false,
+            project_root: self.project_root.clone(),
         };
         let (fresh, outcome) =
             yunta_client::socket::connect_local_daemon_with_handoff(&opts, || false).await?;

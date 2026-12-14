@@ -2415,6 +2415,13 @@ limits:
 
     // 4. Project-scoped token (`proj-acme`) records its spend project durably in `run_starters`,
     //    enforces `run.grant` against `max_tokens_per_run`, and isolates spend buckets per project.
+    let _: Value = rpc_ok(
+        &disp,
+        &admin,
+        "project.add",
+        json!({ "name": "proj-acme", "path": disp.engine().project_root().display().to_string() }),
+    )
+    .await;
     let acme_auth = AuthContext::remote_principal(
         "acme-bot".to_string(),
         Role::Admin,

@@ -16,7 +16,7 @@ use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{InitializeParams, SubscribeParams};
 use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcId, RpcResponse, MAX_RPC_FRAME_BYTES};
 
-use crate::dispatch::{notification_matches, Dispatcher};
+use crate::dispatch::{notification_matches, Dispatcher, LocalProjectContext};
 use crate::maintenance::DaemonService;
 
 /// Default interval between socket-inode liveness checks (5 seconds detects deleted temp dirs promptly without overhead).
@@ -438,6 +438,7 @@ impl LocalDaemon {
                             let mut notif_rx = svc_conn.subscribe_notifications();
                             let mut subscribed: HashSet<String> = HashSet::new();
                             let mut surface = Surface::Cli;
+                            let mut local_project_ctx: Option<LocalProjectContext> = None;
 
                             loop {
                                 if svc_conn.is_shutting_down() {
@@ -497,17 +498,47 @@ impl LocalDaemon {
                                                 let call_surface = pending_init
                                                     .as_ref()
                                                     .map_or(surface, |init| init.surface);
-                                                let resp = svc_conn.handle(req, call_surface).await;
+                                                let mut resp = svc_conn
+                                                    .handle_local_with_project_root(
+                                                        req,
+                                                        call_surface,
+                                                        local_project_ctx.as_ref(),
+                                                    )
+                                                    .await;
                                                 if resp.error.is_none() {
                                                     if let Some(init) = pending_init {
-                                                        surface = init.surface;
+                                                        match init.project_root.as_deref() {
+                                                            Some(raw) => {
+                                                                match svc_conn
+                                                                    .validate_local_project_root(
+                                                                        raw,
+                                                                    ) {
+                                                                    Ok(ctx) => {
+                                                                        surface = init.surface;
+                                                                        local_project_ctx =
+                                                                            Some(ctx);
+                                                                    }
+                                                                    Err(err) => {
+                                                                        resp = RpcResponse::err(
+                                                                            resp.id, err,
+                                                                        );
+                                                                    }
+                                                                }
+                                                            }
+                                                            None => {
+                                                                surface = init.surface;
+                                                                local_project_ctx = None;
+                                                            }
+                                                        }
                                                     }
-                                                    if let Some(sub) = pending_sub {
-                                                        subscribed.insert(sub.topic.clone());
-                                                        post_subscribe = Some(sub);
-                                                    }
-                                                    if let Some(unsub) = pending_unsub {
-                                                        subscribed.remove(&unsub.topic);
+                                                    if resp.error.is_none() {
+                                                        if let Some(sub) = pending_sub {
+                                                            subscribed.insert(sub.topic.clone());
+                                                            post_subscribe = Some(sub);
+                                                        }
+                                                        if let Some(unsub) = pending_unsub {
+                                                            subscribed.remove(&unsub.topic);
+                                                        }
                                                     }
                                                 }
                                                 resp

@@ -258,6 +258,57 @@ impl PostgresStore {
         })
     }
 
+    /// Reads one paginated slice of events for `run` strictly after `after_seq`, ordered by
+    /// `seq ASC`. When `limit` is `Some(n)`, queries `LIMIT n + 1` in SQL and returns
+    /// `(events, has_more)`; when `limit` is `None`, returns all events after `after_seq`.
+    pub fn events_for_run_page(
+        &self,
+        run: &RunId,
+        after_seq: u64,
+        limit: Option<usize>,
+    ) -> Result<(Vec<Event>, bool), StoreError> {
+        let Some(lim) = limit else {
+            return Ok((self.events_for_run_after(run, after_seq)?, false));
+        };
+        let pool = self.pool();
+        let run_clone = run.clone();
+        let after_i = i64::try_from(after_seq).unwrap_or(i64::MAX);
+        let fetch = i64::try_from(lim.saturating_add(1)).unwrap_or(i64::MAX);
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "SELECT seq, at_ms, actor_json::text, body_json::text
+                     FROM events WHERE run_id = $1 AND seq > $2 ORDER BY seq ASC LIMIT $3",
+                )
+                .await
+                .map_err(pg_err)?;
+            let rows = client
+                .query(&stmt, &[&run_clone.as_str(), &after_i, &fetch])
+                .await
+                .map_err(pg_err)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let seq_i: i64 = row.get(0);
+                let at_ms: i64 = row.get(1);
+                let actor_json: String = row.get(2);
+                let body_json: String = row.get(3);
+                out.push(Event {
+                    run: run_clone.clone(),
+                    seq: Seq::new(u64::try_from(seq_i).unwrap_or(1))?,
+                    at: Timestamp::from_millis(at_ms),
+                    actor: serde_json::from_str(&actor_json)?,
+                    body: deserialize_event_body(&body_json)?,
+                });
+            }
+            let has_more = out.len() > lim;
+            if has_more {
+                out.truncate(lim);
+            }
+            Ok((out, has_more))
+        })
+    }
+
     /// Returns `(running, waiting)` run counts directly from PostgreSQL.
     pub fn count_live_and_waiting_runs(&self) -> Result<(usize, usize), StoreError> {
         let pool = self.pool();

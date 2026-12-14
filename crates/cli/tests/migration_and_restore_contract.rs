@@ -1117,7 +1117,7 @@ commands:
         .unwrap();
     let starters_count: i64 = conn_b
         .query_row(
-            "SELECT COUNT(*) FROM run_starters WHERE project_id = 'default'",
+            "SELECT COUNT(*) FROM run_starters WHERE project_id = 'proj-b'",
             [],
             |r| r.get(0),
         )

@@ -1,6 +1,23 @@
 //! Protocol method dispatcher wiring every [`yunta_protocol::methods::Method`]
 //! to [`yunta_engine::engine::Engine`], role-based authorization, persistent
 //! schedules, outward public events, and subscription broadcast.
+//!
+//! ## Local multi-repository routing
+//!
+//! Local Unix-socket clients may advertise an absolute `InitializeParams.project_root`
+//! during `initialize` (rejected with `forbidden` on HTTP/WebSocket and remote transports).
+//! Valid git toplevels and registered project paths bind as [`LocalProjectContext::Bound`];
+//! non-git unregistered directories and paths colliding with `/` or `person_root` (including
+//! `$HOME/.git` dotfiles repositories) stay [`LocalProjectContext::Unregistered`].
+//! Project-scoped RPCs refuse unsafe roots (`unsafe_project_root`) and unregistered non-git
+//! directories (`unregistered_project_root`), auto-register bound local git repositories under
+//! stable non-`default` slugs in `ControlStore` so runs remain pinned across daemon restarts,
+//! and fall back to `"default"` only when no `project_root` was supplied (while global and
+//! person-scoped RPCs fall back to `"default"` for unregistered or removed local contexts).
+//! Explicit non-default project lookups fail closed with `not_found`, while store-backed
+//! historical run reads and cleanup (`run.get`, `run.events`, `run.stop`, `run.close`,
+//! `run.delete`) remain available without touching local git branches when a run's repository
+//! directory has been removed.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -33,14 +50,14 @@ use yunta_protocol::methods::{
     LearningPurgeActorParams, LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams,
     MergeQueueEnqueueParams, MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams,
     PackParams, PolicySaveParams, ProjectInitParams, ProjectParams, RunActionParams,
-    RunDeleteParams, RunGrantParams, RunIdParams, RunListParams, RunPruneParams, RunRequest,
-    RunResumeParams, RunStatsParams, ScheduleCatchup, ScheduleFireParams, ScheduleFireResult,
-    ScheduleNameParams, ScheduleOverlap, ScheduleSetParams, SessionMessageParams, SubscribeParams,
-    SubscribeResult, TokenCreateParams, TokenRevokeParams, WebhookNameParams, WebhookSetParams,
-    WorkerAppendEventsParams, WorkerClaimParams, WorkerControlStreamParams, WorkerHeartbeatParams,
-    WorkerRegisterParams, WorkerReleaseParams, WorkerVoiceStreamParams, WorkflowCheckParams,
-    WorkflowGetParams, WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult,
-    WorkspacePreviewParams, PROTOCOL_VERSION,
+    RunDeleteParams, RunEventsParams, RunGrantParams, RunIdParams, RunListParams, RunPruneParams,
+    RunRequest, RunResumeParams, RunStatsParams, ScheduleCatchup, ScheduleFireParams,
+    ScheduleFireResult, ScheduleNameParams, ScheduleOverlap, ScheduleSetParams,
+    SessionMessageParams, SubscribeParams, SubscribeResult, TokenCreateParams, TokenRevokeParams,
+    WebhookNameParams, WebhookSetParams, WorkerAppendEventsParams, WorkerClaimParams,
+    WorkerControlStreamParams, WorkerHeartbeatParams, WorkerRegisterParams, WorkerReleaseParams,
+    WorkerVoiceStreamParams, WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams,
+    WorkflowSaveParams, WorkflowSaveResult, WorkspacePreviewParams, PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{
@@ -108,6 +125,17 @@ impl Drop for ActiveClientGuard {
     }
 }
 
+/// Connection-scoped local project directory context negotiated during `initialize`
+/// strictly over local Unix domain sockets (`!auth.remote`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalProjectContext {
+    /// Canonicalized git toplevel or registered project root authorized for local routing.
+    Bound(PathBuf),
+    /// Canonicalized non-git unregistered directory supplied during local `initialize`.
+    /// Never instantiates a project engine and refuses implicit `project.init`.
+    Unregistered(PathBuf),
+}
+
 /// Stateless-per-request dispatcher backed by a shared [`yunta_engine::engine::Engine`].
 pub struct Dispatcher {
     engine: Arc<yunta_engine::engine::Engine>,
@@ -126,12 +154,15 @@ pub struct Dispatcher {
     public_base_url: Mutex<Option<String>>,
     other_project_stores: Mutex<BTreeMap<String, Arc<yunta_engine::workflows::WorkflowStore>>>,
     project_engines: Mutex<BTreeMap<String, Arc<yunta_engine::engine::Engine>>>,
+    local_root_engines: Mutex<BTreeMap<PathBuf, Arc<yunta_engine::engine::Engine>>>,
+    project_register_lock: Mutex<()>,
     has_non_default_projects: AtomicBool,
-    draft_prs: Mutex<BTreeMap<String, (String, u64)>>,
+    default_engine_stale: AtomicBool,
+    draft_prs: Mutex<BTreeMap<(String, String), (String, u64)>>,
     opened_places: Mutex<BTreeMap<(String, DecisionId), BTreeSet<String>>>,
     daemon_log: Mutex<Vec<String>>,
     secrets: Arc<Mutex<Vec<String>>>,
-    config_write_lock: tokio::sync::Mutex<()>,
+    config_write_locks: Mutex<BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
     is_remote_server: AtomicBool,
     build_id: Mutex<Option<String>>,
     exe_path: Mutex<Option<String>>,
@@ -297,12 +328,15 @@ impl Dispatcher {
             public_base_url: Mutex::new(None),
             other_project_stores: Mutex::new(BTreeMap::new()),
             project_engines: Mutex::new(BTreeMap::new()),
+            local_root_engines: Mutex::new(BTreeMap::new()),
+            project_register_lock: Mutex::new(()),
             has_non_default_projects: AtomicBool::new(has_non_default_projects),
+            default_engine_stale: AtomicBool::new(false),
             draft_prs: Mutex::new(BTreeMap::new()),
             opened_places: Mutex::new(BTreeMap::new()),
             daemon_log: Mutex::new(Vec::new()),
             secrets,
-            config_write_lock: tokio::sync::Mutex::new(()),
+            config_write_locks: Mutex::new(BTreeMap::new()),
             is_remote_server: AtomicBool::new(false),
             build_id: Mutex::new(None),
             exe_path: Mutex::new(None),
@@ -396,17 +430,42 @@ impl Dispatcher {
         ));
     }
 
-    /// Auto-resumes every run still marked `Running` after a daemon crash or remote
-    /// `daemon.restart`, waking webhook deliveries and broadcasting run updates.
+    /// Auto-resumes every run still marked `Running` after a daemon crash or restart,
+    /// dispatching each run strictly to its owning project's engine and forge rather than
+    /// the default startup repository, then wakes webhook deliveries and broadcasts updates.
     pub async fn resume_interrupted_runs(&self) -> Vec<RunId> {
-        let resumed = self.engine.resume_interrupted_runs(Actor::engine()).await;
-        if !resumed.is_empty() {
-            self.outbox.notify_deliveries();
-            for run_id in &resumed {
-                if let Ok(run) = self.engine.get_run(run_id) {
-                    self.publish_run_change(&run);
+        let Ok(runs) = self.engine.list_runs() else {
+            return Vec::new();
+        };
+        let mut resumed = Vec::new();
+        for run in runs {
+            if run.status != RunStatus::Running {
+                continue;
+            }
+            let target_engine = match self.engine_for_run(&run.id) {
+                Ok(eng) => eng,
+                Err(err) => {
+                    tracing::warn!(
+                        run_id = %run.id,
+                        error = %err,
+                        "skipping interrupted run resume because owning project engine is unavailable"
+                    );
+                    continue;
+                }
+            };
+            if target_engine
+                .resume_interrupted_run(&run.id, Actor::engine())
+                .await
+                .is_ok()
+            {
+                resumed.push(run.id.clone());
+                if let Ok(updated) = target_engine.get_run(&run.id) {
+                    self.publish_run_change(&updated);
                 }
             }
+        }
+        if !resumed.is_empty() {
+            self.outbox.notify_deliveries();
         }
         resumed
     }
@@ -898,7 +957,104 @@ impl Dispatcher {
     /// Handles one local [`RpcRequest`] over `surface` using local `Admin` privileges.
     pub async fn handle(&self, req: RpcRequest, surface: Surface) -> RpcResponse {
         let auth = AuthContext::local_admin(self.actor_id.clone());
-        self.handle_with_auth(req, surface, &auth).await
+        self.handle_with_local_context(req, surface, &auth, None, true)
+            .await
+    }
+
+    /// Handles one local Unix-socket [`RpcRequest`] under local `Admin` privileges with an
+    /// optional connection-scoped [`LocalProjectContext`].
+    pub async fn handle_local_with_project_root(
+        &self,
+        req: RpcRequest,
+        surface: Surface,
+        local_ctx: Option<&LocalProjectContext>,
+    ) -> RpcResponse {
+        let auth = AuthContext::local_admin(self.actor_id.clone());
+        self.handle_with_local_context(req, surface, &auth, local_ctx, true)
+            .await
+    }
+
+    /// Validates and canonicalizes a local Unix-socket `InitializeParams.project_root`,
+    /// binding it only when it is a safe git toplevel or a registered project in `ControlStore`.
+    /// Filesystem root `/` and directories colliding with `person_root` / `$HOME` (including
+    /// `$HOME/.git` dotfiles repositories) always remain [`LocalProjectContext::Unregistered`]
+    /// so project-scoped writes never touch personal configuration, workflows, or packs.
+    pub fn validate_local_project_root(
+        &self,
+        raw: &str,
+    ) -> Result<LocalProjectContext, ProtocolError> {
+        let canon = validate_local_project_root_path(raw)?;
+        if yunta_engine::workflows::is_unsafe_implicit_init_root(&canon, self.engine.person_root())
+        {
+            return Ok(LocalProjectContext::Unregistered(canon));
+        }
+        if yunta_engine::workflows::is_git_toplevel(&canon)
+            || self.is_registered_project_path(&canon)?
+        {
+            Ok(LocalProjectContext::Bound(canon))
+        } else {
+            Ok(LocalProjectContext::Unregistered(canon))
+        }
+    }
+
+    fn is_registered_project_path(&self, canonical: &Path) -> Result<bool, ProtocolError> {
+        Ok(self
+            .find_registered_project_id_for_root(canonical)?
+            .is_some())
+    }
+
+    fn config_write_lock_for(&self, path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+        let key = canonical_config_lock_key(path);
+        self.config_write_lock_for_key(&key)
+    }
+
+    fn config_write_lock_for_key(&self, key: &Path) -> Arc<tokio::sync::Mutex<()>> {
+        if let Ok(mut map) = self.config_write_locks.lock() {
+            return Arc::clone(
+                map.entry(key.to_path_buf())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            );
+        }
+        Arc::new(tokio::sync::Mutex::new(()))
+    }
+
+    fn evict_cached_engines_for_root(&self, root: &Path) {
+        let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let default_canon = std::fs::canonicalize(self.engine.project_root())
+            .unwrap_or_else(|_| self.engine.project_root().to_path_buf());
+        if canon == default_canon
+            && !yunta_engine::workflows::is_unsafe_implicit_init_root(
+                self.engine.project_root(),
+                self.engine.person_root(),
+            )
+        {
+            self.default_engine_stale.store(true, Ordering::Release);
+        }
+        if let Ok(mut map) = self.local_root_engines.lock() {
+            map.remove(&canon);
+        }
+        if let Ok(mut map) = self.project_engines.lock() {
+            map.retain(|_, eng| {
+                let eng_canon = std::fs::canonicalize(eng.project_root())
+                    .unwrap_or_else(|_| eng.project_root().to_path_buf());
+                eng_canon != canon
+            });
+        }
+    }
+
+    fn evict_all_cached_peer_engines(&self) {
+        if !yunta_engine::workflows::is_unsafe_implicit_init_root(
+            self.engine.project_root(),
+            self.engine.person_root(),
+        ) {
+            self.default_engine_stale.store(true, Ordering::Release);
+        }
+        if let Ok(mut map) = self.local_root_engines.lock() {
+            map.clear();
+        }
+        if let Ok(mut map) = self.project_engines.lock() {
+            map.clear();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -945,12 +1101,27 @@ impl Dispatcher {
         }
     }
 
-    /// Handles one [`RpcRequest`] under explicit [`AuthContext`] privileges.
+    /// Handles one [`RpcRequest`] under explicit [`AuthContext`] privileges (non-Unix transport:
+    /// `InitializeParams.project_root` is forbidden).
     pub async fn handle_with_auth(
         &self,
         req: RpcRequest,
         surface: Surface,
         auth: &AuthContext,
+    ) -> RpcResponse {
+        self.handle_with_local_context(req, surface, auth, None, false)
+            .await
+    }
+
+    /// Handles one [`RpcRequest`] under explicit [`AuthContext`] privileges and optional
+    /// local Unix-socket project context.
+    pub async fn handle_with_local_context(
+        &self,
+        req: RpcRequest,
+        surface: Surface,
+        auth: &AuthContext,
+        local_ctx: Option<&LocalProjectContext>,
+        allow_local_project_root: bool,
     ) -> RpcResponse {
         self.shared.requests_total.fetch_add(1, Ordering::Relaxed);
         let id = req.id.clone();
@@ -995,8 +1166,10 @@ impl Dispatcher {
                 surface,
                 &req.method,
             );
-            match Box::pin(self.dispatch_ingestion_submit(req.params, surface, auth, audit_row))
-                .await
+            match Box::pin(
+                self.dispatch_ingestion_submit(req.params, surface, auth, local_ctx, audit_row),
+            )
+            .await
             {
                 Ok((val, audit_committed)) => {
                     if !audit_committed {
@@ -1030,7 +1203,16 @@ impl Dispatcher {
                 }
             }
         }
-        match Box::pin(self.dispatch(&req.method, req.params, surface, auth)).await {
+        match Box::pin(self.dispatch(
+            &req.method,
+            req.params,
+            surface,
+            auth,
+            local_ctx,
+            allow_local_project_root,
+        ))
+        .await
+        {
             Ok(val) => {
                 self.record_audit(
                     now_ms,
@@ -1134,6 +1316,8 @@ impl Dispatcher {
         mut params: Value,
         surface: Surface,
         auth: &AuthContext,
+        local_ctx: Option<&LocalProjectContext>,
+        allow_local_project_root: bool,
     ) -> Result<Value, ProtocolError> {
         self.resolve_run_ref_in_params(method, &mut params)?;
         let actor = Actor::person(auth.actor_id.clone(), surface);
@@ -1150,6 +1334,16 @@ impl Dispatcher {
                             p.protocol_version
                         ),
                     ));
+                }
+                if let Some(ref raw_root) = p.project_root {
+                    if auth.remote || !allow_local_project_root {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Forbidden,
+                            Some("remote_project_root_forbidden"),
+                            "initialize `project_root` is accepted strictly on local Unix socket connections",
+                        ));
+                    }
+                    drop(self.validate_local_project_root(raw_root)?);
                 }
                 let active_policy = self.policy.active_policy();
                 let mut capabilities = vec![
@@ -1209,15 +1403,18 @@ impl Dispatcher {
             }
             "project.init" => {
                 let p: ProjectInitParams = parse_params(params)?;
-                let project_id = auth.project.as_deref().unwrap_or("default");
-                let target_engine = self.engine_for_project(project_id)?;
+                let (project_id, target_engine) =
+                    self.resolve_request_project_engine(auth, local_ctx, !p.dry_run)?;
                 let mut view = target_engine.init_project(p.force, p.dry_run)?;
+                if !p.dry_run {
+                    self.evict_cached_engines_for_root(target_engine.project_root());
+                }
                 if auth.remote {
                     let raw_root = target_engine.project_root().display().to_string();
                     let logical_root = if project_id.is_empty() || project_id == "default" {
                         ".".to_string()
                     } else {
-                        project_id.to_string()
+                        project_id
                     };
                     if let Some(detail) = view.detail.as_mut() {
                         *detail = detail.replace(&raw_root, &logical_root);
@@ -1238,22 +1435,56 @@ impl Dispatcher {
             "project.add" => {
                 let p: ProjectParams = parse_params(params)?;
                 let name = p.name.unwrap_or_else(|| "default".to_string());
-                let path = p
-                    .path
-                    .unwrap_or_else(|| self.engine.project_root().display().to_string());
-                self.engine
-                    .store_arc()
-                    .upsert_project(&name, &path)
-                    .map_err(store_err)?;
-                if name != "default" {
-                    self.has_non_default_projects.store(true, Ordering::Release);
+                let path = p.path.unwrap_or_else(|| match local_ctx {
+                    Some(
+                        LocalProjectContext::Bound(root) | LocalProjectContext::Unregistered(root),
+                    ) if !auth.remote => root.display().to_string(),
+                    _ => self.engine.project_root().display().to_string(),
+                });
+                let path_ref = Path::new(&path);
+                if yunta_engine::workflows::is_unsafe_implicit_init_root(
+                    path_ref,
+                    self.engine.person_root(),
+                ) {
+                    return Err(ProtocolError::refused(
+                        "unsafe_project_root",
+                        format!(
+                            "refusing to register `{path}` as a project because it is `/` or collides with your personal configuration directory"
+                        ),
+                    ));
                 }
+                let prev_path = {
+                    let _reg_guard = self.project_register_lock.lock().map_err(|_| {
+                        ProtocolError::new(
+                            ErrorCode::Internal,
+                            Some("lock_poisoned"),
+                            "project registration lock poisoned",
+                        )
+                    })?;
+                    let prev = self
+                        .engine
+                        .store_arc()
+                        .get_project(&name)
+                        .map_err(store_err)?;
+                    self.engine
+                        .store_arc()
+                        .upsert_project(&name, &path)
+                        .map_err(store_err)?;
+                    if name != "default" {
+                        self.has_non_default_projects.store(true, Ordering::Release);
+                    }
+                    prev
+                };
                 if let Ok(mut stores) = self.other_project_stores.lock() {
                     stores.remove(&name);
                 }
                 if let Ok(mut engines) = self.project_engines.lock() {
                     engines.remove(&name);
                 }
+                if let Some(old_root) = prev_path {
+                    self.evict_local_root_cache(Path::new(&old_root));
+                }
+                self.evict_local_root_cache(Path::new(&path));
                 to_val(AckResult {
                     ok: true,
                     detail: Some(format!("{name}={path}")),
@@ -1264,16 +1495,34 @@ impl Dispatcher {
                 let name = p.name.ok_or_else(|| {
                     ProtocolError::invalid("missing_name", "pass `name` to remove a project")
                 })?;
-                let removed = self
-                    .engine
-                    .store_arc()
-                    .remove_project(&name)
-                    .map_err(store_err)?;
+                let (prev_path, removed) = {
+                    let _reg_guard = self.project_register_lock.lock().map_err(|_| {
+                        ProtocolError::new(
+                            ErrorCode::Internal,
+                            Some("lock_poisoned"),
+                            "project registration lock poisoned",
+                        )
+                    })?;
+                    let prev = self
+                        .engine
+                        .store_arc()
+                        .get_project(&name)
+                        .map_err(store_err)?;
+                    let rem = self
+                        .engine
+                        .store_arc()
+                        .remove_project(&name)
+                        .map_err(store_err)?;
+                    (prev, rem)
+                };
                 if let Ok(mut stores) = self.other_project_stores.lock() {
                     stores.remove(&name);
                 }
                 if let Ok(mut engines) = self.project_engines.lock() {
                     engines.remove(&name);
+                }
+                if let Some(old_root) = prev_path {
+                    self.evict_local_root_cache(Path::new(&old_root));
                 }
                 if !removed {
                     return Err(ProtocolError::not_found("project", &name));
@@ -1298,7 +1547,9 @@ impl Dispatcher {
                 })
             }
             "workflow.list" => {
-                let items = self.engine.workflows().list_scoped(!auth.remote)?;
+                let (_, target_engine) =
+                    self.resolve_request_project_engine(auth, local_ctx, false)?;
+                let items = target_engine.workflows().list_scoped(!auth.remote)?;
                 to_val(Page {
                     items,
                     next_cursor: None,
@@ -1333,22 +1584,33 @@ impl Dispatcher {
                     };
                     return to_val(view);
                 }
+                let (_, target_engine) = if p.place == Some(WorkflowPlace::Person) {
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?
+                } else {
+                    self.resolve_request_project_engine(auth, local_ctx, false)?
+                };
                 let (view, _) =
-                    self.engine
+                    target_engine
                         .workflows()
                         .get_scoped(&p.name, p.place, !auth.remote)?;
                 to_val(view)
             }
             "workflow.check" => {
                 let p: WorkflowCheckParams = parse_params(params)?;
-                let cfg = self.engine.load_config();
+                let (_, target_engine) = if p.source.is_some() {
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?
+                } else {
+                    self.resolve_request_project_engine(auth, local_ctx, false)?
+                };
+                let cfg = target_engine.load_config();
                 let (source, wf_path) = if let Some(src) = p.source {
                     (src, None)
                 } else if let Some(name) = p.name {
-                    let (view, _, path) =
-                        self.engine
-                            .workflows()
-                            .get_with_path_scoped(&name, None, !auth.remote)?;
+                    let (view, _, path) = target_engine.workflows().get_with_path_scoped(
+                        &name,
+                        None,
+                        !auth.remote,
+                    )?;
                     (view.source, Some(path))
                 } else {
                     return Err(ProtocolError::invalid(
@@ -1360,7 +1622,7 @@ impl Dispatcher {
                     Some("untrusted-safe") => CheckProfile::UntrustedSafe,
                     _ => CheckProfile::Standard,
                 };
-                let report = self.engine.workflows().check_source_with_context_scoped(
+                let report = target_engine.workflows().check_source_with_context_scoped(
                     &source,
                     &cfg,
                     wf_path.as_deref(),
@@ -1371,9 +1633,17 @@ impl Dispatcher {
             }
             "workflow.graph" => {
                 let p: WorkflowGraphParams = parse_params(params)?;
-                let run_opt = match &p.run_id {
-                    Some(run_id) => Some(self.engine.get_run(run_id)?),
-                    None => None,
+                let (eng, run_opt) = match &p.run_id {
+                    Some(run_id) => {
+                        let eng = self.engine_for_run_store_backed(run_id)?;
+                        let run = eng.get_run(run_id)?;
+                        (eng, Some(run))
+                    }
+                    None => {
+                        let (_, eng) =
+                            self.resolve_request_project_engine(auth, local_ctx, false)?;
+                        (eng, None)
+                    }
                 };
                 if let (Some(name), Some(run)) = (p.workflow.as_deref(), run_opt.as_ref()) {
                     if !name.trim().is_empty() && name != run.workflow {
@@ -1397,11 +1667,6 @@ impl Dispatcher {
                         ));
                     }
                 };
-                let eng = p
-                    .run_id
-                    .as_ref()
-                    .map(|rid| self.engine_for_run(rid))
-                    .unwrap_or_else(|| Arc::clone(&self.engine));
                 let wf = if let Some(run) = run_opt.as_ref() {
                     if let Some(recorded) = eng.workflow_for_run(&run.id) {
                         recorded
@@ -1454,8 +1719,12 @@ impl Dispatcher {
                             "remote servers have no personal workflow layer; save to `project` to open a draft pull request",
                         ));
                     }
-                    let pr_key = match &p.place {
-                        WorkflowPlace::Project => p.name.clone(),
+                    let (pr_project_id, target_engine) = match &p.place {
+                        WorkflowPlace::Project => {
+                            let proj = auth.project.as_deref().unwrap_or("default");
+                            let eng = self.engine_for_project(proj)?;
+                            (proj.to_string(), eng)
+                        }
                         WorkflowPlace::OtherProject { project } => {
                             let exists = self
                                 .engine
@@ -1466,23 +1735,14 @@ impl Dispatcher {
                             if !exists {
                                 return Err(ProtocolError::not_found("project", project));
                             }
-                            if let Some(scoped) = auth.project.as_deref() {
-                                if scoped != project {
-                                    return Err(ProtocolError::new(
-                                        ErrorCode::Forbidden,
-                                        Some("project_scope_denied"),
-                                        format!(
-                                            "actor is scoped to project `{scoped}` and cannot save workflows in `{project}`"
-                                        ),
-                                    ));
-                                }
-                            }
-                            format!("{project}/{}", p.name)
+                            enforce_auth_project_scope(auth, project, "save workflows in project")?;
+                            let eng = self.engine_for_project(project)?;
+                            (project.clone(), eng)
                         }
                         WorkflowPlace::Person => unreachable!(),
                     };
-                    let cfg = self.engine.load_config();
-                    let report = self.engine.workflows().check_source_with_context_scoped(
+                    let cfg = target_engine.load_config();
+                    let report = target_engine.workflows().check_source_with_context_scoped(
                         &p.source,
                         &cfg,
                         None,
@@ -1503,7 +1763,12 @@ impl Dispatcher {
                             ),
                         ));
                     }
-                    let rev = self.open_or_update_workflow_draft_pr(&pr_key, &p.source)?;
+                    let rev = self.open_or_update_workflow_draft_pr(
+                        &target_engine,
+                        &pr_project_id,
+                        &p.name,
+                        &p.source,
+                    )?;
                     return to_val(WorkflowSaveResult {
                         name: p.name,
                         place: p.place,
@@ -1524,8 +1789,13 @@ impl Dispatcher {
                         revision: rev,
                     });
                 }
+                let (_, target_engine) = if p.place == WorkflowPlace::Person {
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?
+                } else {
+                    self.resolve_request_project_engine(auth, local_ctx, false)?
+                };
                 let rev =
-                    self.engine
+                    target_engine
                         .workflows()
                         .save(&p.name, &p.place, &p.source, &p.expected)?;
                 to_val(WorkflowSaveResult {
@@ -1554,8 +1824,8 @@ impl Dispatcher {
             }
             "run.preflight" => {
                 let p: RunRequest = parse_params(params)?;
-                let project_id = auth.project.as_deref().unwrap_or("default");
-                let target_engine = self.engine_for_project(project_id)?;
+                let (project_id, target_engine) =
+                    self.resolve_request_project_engine(auth, local_ctx, false)?;
                 let mut report =
                     target_engine.preflight_for_caller(&p, !auth.remote, auth.remote)?;
                 let has_config_blocker = report.issues.iter().any(|i| {
@@ -1577,7 +1847,7 @@ impl Dispatcher {
                         !auth.remote,
                     );
                     if let Err(err) = self.policy.check_run_start_for_project_with_runners(
-                        project_id,
+                        &project_id,
                         &cfg,
                         runners.as_deref(),
                         auth.remote,
@@ -1604,8 +1874,8 @@ impl Dispatcher {
             }
             "run.start" => {
                 let p: RunRequest = parse_params(params)?;
-                let project_id = auth.project.as_deref().unwrap_or("default");
-                let target_engine = self.engine_for_project(project_id)?;
+                let (project_id, target_engine) =
+                    self.resolve_request_project_engine(auth, local_ctx, true)?;
                 // Validate configuration layers (fail-closed `config_invalid` / `project_not_initialized`,
                 // sanitized for remote callers) BEFORE policy checks.
                 let cfg_report =
@@ -1618,14 +1888,14 @@ impl Dispatcher {
                     !auth.remote,
                 );
                 self.policy.check_run_start_for_project_with_runners(
-                    project_id,
+                    &project_id,
                     &cfg,
                     runners.as_deref(),
                     auth.remote,
                     now_epoch_ms(),
                 )?;
                 let run = target_engine
-                    .start_run_for_project_scoped(&p, Some(project_id), actor, !auth.remote)
+                    .start_run_for_project_scoped(&p, Some(&project_id), actor, !auth.remote)
                     .await?;
                 if auth.remote {
                     self.maybe_publish_verified_check(&run);
@@ -1636,7 +1906,8 @@ impl Dispatcher {
             }
             "run.get" => {
                 let p: RunIdParams = parse_params(params)?;
-                to_val(self.engine.get_run(&p.run_id)?)
+                let eng = self.engine_for_run_store_backed(&p.run_id)?;
+                to_val(eng.get_run(&p.run_id)?)
             }
             "run.list" => {
                 let p: RunListParams = parse_params(params)?;
@@ -1656,7 +1927,7 @@ impl Dispatcher {
                 let p: RunActionParams = parse_params(params)?;
                 let (effective_actor, _) =
                     self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
-                let eng = self.engine_for_run(&p.run_id);
+                let eng = self.engine_for_run_store_backed(&p.run_id)?;
                 let run = eng.stop_run(&p.run_id, effective_actor).await?;
                 self.broadcast_worker_control(&p.run_id, WorkerControlSignal::Interrupt);
                 self.outbox.notify_deliveries();
@@ -1667,7 +1938,7 @@ impl Dispatcher {
                 let p: RunResumeParams = parse_params(params)?;
                 let (effective_actor, _) =
                     self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
-                let eng = self.engine_for_run(&p.run_id);
+                let eng = self.engine_for_run(&p.run_id)?;
                 let cfg = eng.load_config();
                 let existing = eng.get_run(&p.run_id).ok();
                 let project_id = self
@@ -1702,8 +1973,10 @@ impl Dispatcher {
                 let p: RunActionParams = parse_params(params)?;
                 let (effective_actor, _) =
                     self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
-                let eng = self.engine_for_run(&p.run_id);
-                let run = eng.close_run(&p.run_id, effective_actor).await?;
+                let (eng, repo_available) = self.engine_for_run_with_availability(&p.run_id)?;
+                let run = eng
+                    .close_run_with_repo_available(&p.run_id, effective_actor, repo_available)
+                    .await?;
                 self.broadcast_worker_control(&p.run_id, WorkerControlSignal::Interrupt);
                 self.outbox.notify_deliveries();
                 self.publish_decisions_change(&run);
@@ -1712,8 +1985,10 @@ impl Dispatcher {
             "run.delete" => {
                 let p: RunDeleteParams = parse_params(params)?;
                 self.policy.check_run_deletion_allowed()?;
-                let eng = self.engine_for_run(&p.run_id);
-                let res = eng.delete_run(&p).await?;
+                let (eng, repo_available) = self.engine_for_run_with_availability(&p.run_id)?;
+                let res = eng
+                    .delete_run_with_repo_available(&p, repo_available)
+                    .await?;
                 if let Ok(mut tracker) = self.last_published_rev.lock() {
                     tracker.remove(&p.run_id);
                 }
@@ -1726,12 +2001,12 @@ impl Dispatcher {
                 let res = if atomic_outbox {
                     self.engine.prune_runs_with_resolver_and_public_event(
                         &p,
-                        |rid| self.engine_for_run(rid),
+                        |rid| self.prune_owner_for_run(rid),
                         "RunsPruned",
                     )?
                 } else {
                     self.engine
-                        .prune_runs_with_resolver(&p, |rid| self.engine_for_run(rid))?
+                        .prune_runs_with_resolver(&p, |rid| self.prune_owner_for_run(rid))?
                 };
                 if !p.dry_run {
                     if let Ok(mut tracker) = self.last_published_rev.lock() {
@@ -1768,14 +2043,14 @@ impl Dispatcher {
                 let p: RunGrantParams = parse_params(params)?;
                 let (effective_actor, _) =
                     self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
-                let eng = self.engine_for_run(&p.run_id);
+                let eng = self.engine_for_run(&p.run_id)?;
                 let run = eng.grant_run(&p, effective_actor)?;
                 self.publish_run_change(&run);
                 to_val(run)
             }
             "run.sync" => {
                 let p: RunIdParams = parse_params(params)?;
-                let eng = self.engine_for_run(&p.run_id);
+                let eng = self.engine_for_run(&p.run_id)?;
                 let run = eng.sync_run(&p.run_id, actor).await?;
                 if auth.remote {
                     self.maybe_publish_verified_check(&run);
@@ -1785,32 +2060,63 @@ impl Dispatcher {
                 to_val(run)
             }
             "run.events" => {
-                let p: RunIdParams = parse_params(params)?;
-                let events = self.engine.events_for_run(&p.run_id)?;
-                to_val(Page {
-                    items: events,
-                    next_cursor: None,
-                })
+                let p: RunEventsParams = parse_params(params)?;
+                let eng = self.engine_for_run_store_backed(&p.run_id)?;
+                let after_seq: u64 = match p.cursor.as_deref() {
+                    None => 0,
+                    Some(raw) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            0
+                        } else {
+                            trimmed.parse::<u64>().map_err(|_| {
+                                ProtocolError::invalid(
+                                    "invalid_cursor",
+                                    format!(
+                                        "invalid `run.events` cursor `{raw}`; expected event sequence integer"
+                                    ),
+                                )
+                            })?
+                        }
+                    }
+                };
+                if p.limit == Some(0) {
+                    return Err(ProtocolError::invalid(
+                        "invalid_limit",
+                        "`limit` must be at least 1 when specified",
+                    ));
+                }
+                let (items, has_more) = eng.events_for_run_page(&p.run_id, after_seq, p.limit)?;
+                let next_cursor = if has_more {
+                    items.last().map(|ev| ev.seq.get().to_string())
+                } else {
+                    None
+                };
+                to_val(Page { items, next_cursor })
             }
             "run.receipt" => {
                 let p: RunIdParams = parse_params(params)?;
-                to_val(self.engine.get_receipt(&p.run_id)?)
+                let eng = self.engine_for_run_store_backed(&p.run_id)?;
+                to_val(eng.get_receipt(&p.run_id)?)
             }
             "run.stats" => {
                 let p: RunStatsParams = parse_params(params)?;
-                to_val(
-                    self.engine
-                        .stats(p.run_id.as_ref(), p.workflow.as_deref())?,
-                )
+                let eng = match &p.run_id {
+                    Some(rid) => self.engine_for_run_store_backed(rid)?,
+                    None => Arc::clone(&self.engine),
+                };
+                to_val(eng.stats(p.run_id.as_ref(), p.workflow.as_deref())?)
             }
             "run.verify" => {
                 let p: RunIdParams = parse_params(params)?;
-                to_val(self.engine.verify_run(&p.run_id)?)
+                let eng = self.engine_for_run_store_backed(&p.run_id)?;
+                to_val(eng.verify_run(&p.run_id)?)
             }
             "decision.list" => {
                 let p: DecisionListParams = parse_params(params)?;
                 let runs = if let Some(id) = p.run_id {
-                    vec![self.engine.get_run(&id)?]
+                    let eng = self.engine_for_run_store_backed(&id)?;
+                    vec![eng.get_run(&id)?]
                 } else {
                     self.engine.list_runs()?
                 };
@@ -1829,7 +2135,8 @@ impl Dispatcher {
             }
             "decision.get" => {
                 let p: DecisionGetParams = parse_params(params)?;
-                to_val(self.engine.get_decision(&p.run_id, &p.decision_id)?)
+                let eng = self.engine_for_run_store_backed(&p.run_id)?;
+                to_val(eng.get_decision(&p.run_id, &p.decision_id)?)
             }
             "decision.note" => {
                 if let Some(batch_val) = params.get("batch") {
@@ -1859,7 +2166,7 @@ impl Dispatcher {
                         actor,
                         first.delegated_actor.as_ref(),
                     )?;
-                    let eng = self.engine_for_run(&first.run_id);
+                    let eng = self.engine_for_run(&first.run_id)?;
                     let dec = eng.note_decision_batch(&batch, effective_actor)?;
                     if let Ok(run) = eng.get_run(&first.run_id) {
                         self.publish_decisions_change(&run);
@@ -1872,7 +2179,7 @@ impl Dispatcher {
                         actor,
                         p.delegated_actor.as_ref(),
                     )?;
-                    let eng = self.engine_for_run(&p.run_id);
+                    let eng = self.engine_for_run(&p.run_id)?;
                     let dec = eng.note_decision(&p, effective_actor)?;
                     if let Ok(run) = eng.get_run(&p.run_id) {
                         self.publish_decisions_change(&run);
@@ -1896,7 +2203,7 @@ impl Dispatcher {
                 let starter = self.resolve_run_starter(&p.run_id)?;
                 self.policy
                     .check_decision_approver(starter.as_deref(), &approver_id)?;
-                let eng = self.engine_for_run(&p.run_id);
+                let eng = self.engine_for_run(&p.run_id)?;
                 let run = eng
                     .resolve_decision_checked(&p, expected_revision, effective_actor)
                     .await?;
@@ -1911,7 +2218,7 @@ impl Dispatcher {
                 let p: SessionMessageParams = parse_params(params)?;
                 let (effective_actor, _) =
                     self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
-                let eng = self.engine_for_run(&p.run_id);
+                let eng = self.engine_for_run(&p.run_id)?;
                 eng.steer_session(&p, false, effective_actor).await?;
                 self.broadcast_worker_control(
                     &p.run_id,
@@ -1928,7 +2235,7 @@ impl Dispatcher {
                 let p: SessionMessageParams = parse_params(params)?;
                 let (effective_actor, _) =
                     self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
-                let eng = self.engine_for_run(&p.run_id);
+                let eng = self.engine_for_run(&p.run_id)?;
                 eng.steer_session(&p, true, effective_actor).await?;
                 self.broadcast_worker_control(&p.run_id, WorkerControlSignal::Interrupt);
                 to_val(AckResult {
@@ -1945,7 +2252,12 @@ impl Dispatcher {
                         "remote servers do not expose personal host packs",
                     ));
                 }
-                let items = self.engine.packs().list(p.global)?;
+                let (_, target_engine) = if p.global {
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?
+                } else {
+                    self.resolve_request_project_engine(auth, local_ctx, false)?
+                };
+                let items = target_engine.packs().list(p.global)?;
                 to_val(Page {
                     items,
                     next_cursor: None,
@@ -1964,7 +2276,12 @@ impl Dispatcher {
                     ProtocolError::invalid("missing_source", "pass `source` path for pack")
                 })?;
                 let active_policy = self.policy.active_policy();
-                let summary = self.engine.packs().add_from_dir_with_policy(
+                let (_, target_engine) = if p.global {
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?
+                } else {
+                    self.resolve_request_project_engine(auth, local_ctx, false)?
+                };
+                let summary = target_engine.packs().add_from_dir_with_policy(
                     Path::new(&src),
                     p.global,
                     active_policy.as_ref(),
@@ -1986,7 +2303,12 @@ impl Dispatcher {
                 let name = p.name.ok_or_else(|| {
                     ProtocolError::invalid("missing_name", "pass `name` of pack to remove")
                 })?;
-                self.engine.packs().remove(&name, p.global)?;
+                let (_, target_engine) = if p.global {
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?
+                } else {
+                    self.resolve_request_project_engine(auth, local_ctx, false)?
+                };
+                target_engine.packs().remove(&name, p.global)?;
                 to_val(AckResult {
                     ok: true,
                     detail: Some(name),
@@ -2002,8 +2324,12 @@ impl Dispatcher {
                     ));
                 }
                 let active_policy = self.policy.active_policy();
-                let findings = self
-                    .engine
+                let (_, target_engine) = if p.global {
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?
+                } else {
+                    self.resolve_request_project_engine(auth, local_ctx, false)?
+                };
+                let findings = target_engine
                     .packs()
                     .audit_with_policy(p.global, active_policy.as_ref())?;
                 to_val(AckResult {
@@ -2027,7 +2353,12 @@ impl Dispatcher {
                 let name = p.name.ok_or_else(|| {
                     ProtocolError::invalid("missing_name", "pass `name` for new pack")
                 })?;
-                let path = self.engine.packs().scaffold_new(&name, p.global)?;
+                let (_, target_engine) = if p.global {
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?
+                } else {
+                    self.resolve_request_project_engine(auth, local_ctx, false)?
+                };
+                let path = target_engine.packs().scaffold_new(&name, p.global)?;
                 to_val(AckResult {
                     ok: true,
                     detail: if auth.remote {
@@ -2037,7 +2368,11 @@ impl Dispatcher {
                     },
                 })
             }
-            "provider.list" | "provider.status" => to_val(self.engine.provider_statuses()),
+            "provider.list" | "provider.status" => {
+                let (_, target_engine) =
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?;
+                to_val(target_engine.provider_statuses())
+            }
             "provider.models" => {
                 // Only local callers and remote `Admin` callers may trigger host Codex discovery
                 // probes; all other remote roles receive cached or passively observed results only.
@@ -2049,14 +2384,20 @@ impl Dispatcher {
                 } else {
                     None
                 };
-                let catalogs = self
-                    .engine
+                let (_, target_engine) =
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?;
+                let catalogs = target_engine
                     .discover_provider_models(allow_live_probe, auth.remote, gateway_host)
                     .await;
                 to_val(catalogs)
             }
             "config.get" => {
                 let p: ConfigGetParams = parse_params(params)?;
+                let (_, target_engine) = if p.scope.as_deref() == Some("person") {
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?
+                } else {
+                    self.resolve_request_project_engine(auth, local_ctx, false)?
+                };
                 if let Some(scope_name) = p.scope {
                     let path = match scope_name.as_str() {
                         "person" => {
@@ -2067,9 +2408,21 @@ impl Dispatcher {
                                     "remote servers do not expose personal host configuration",
                                 ));
                             }
-                            self.engine.person_root().join("config.yaml")
+                            target_engine.person_root().join("config.yaml")
                         }
-                        "project" => self.engine.project_root().join(".yunta/config.yaml"),
+                        "project" => {
+                            if yunta_engine::workflows::is_unsafe_implicit_init_root(
+                                target_engine.project_root(),
+                                target_engine.person_root(),
+                            ) {
+                                return to_val(ConfigSourceView {
+                                    scope: scope_name,
+                                    source: String::new(),
+                                    revision: None,
+                                });
+                            }
+                            target_engine.project_root().join(".yunta/config.yaml")
+                        }
                         other => {
                             return Err(ProtocolError::invalid(
                                 "config_scope",
@@ -2102,7 +2455,7 @@ impl Dispatcher {
                         revision,
                     })
                 } else {
-                    let cfg = self.engine.load_config().redacted_for_wire();
+                    let cfg = target_engine.load_config().redacted_for_wire();
                     to_val(cfg)
                 }
             }
@@ -2124,6 +2477,14 @@ impl Dispatcher {
                         ));
                     }
                 }
+                let (_, target_engine) = if p.scope.as_deref() == Some("person")
+                    || p.source.is_some()
+                    || p.path.is_some()
+                {
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?
+                } else {
+                    self.resolve_request_project_engine(auth, local_ctx, false)?
+                };
                 let scope = match p.scope.as_deref() {
                     Some("machine") => yunta_domain::config::ConfigScope::Machine,
                     Some("organization" | "org") => yunta_domain::config::ConfigScope::Organization,
@@ -2156,7 +2517,7 @@ impl Dispatcher {
                     let resolved = if target.is_absolute() {
                         target
                     } else {
-                        self.engine.project_root().join(target)
+                        target_engine.project_root().join(target)
                     };
                     let src = tokio::fs::read_to_string(&resolved).await.map_err(|e| {
                         ProtocolError::not_found("config", &format!("{}: {e}", resolved.display()))
@@ -2175,8 +2536,6 @@ impl Dispatcher {
                         });
                     }
                 } else {
-                    let project_id = auth.project.as_deref().unwrap_or("default");
-                    let target_engine = self.engine_for_project(project_id)?;
                     let report = target_engine.load_config_report_scoped(!auth.remote);
                     for (layer_scope, state) in report.invalid_layers() {
                         if let Some(req_scope) = p.scope.as_deref() {
@@ -2267,6 +2626,11 @@ impl Dispatcher {
             }
             "config.save" => {
                 let p: ConfigSaveParams = parse_params(params)?;
+                let (_, target_engine) = if p.scope == "person" {
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?
+                } else {
+                    self.resolve_request_project_engine(auth, local_ctx, false)?
+                };
                 let (scope, path) = match p.scope.as_str() {
                     "person" => {
                         if auth.remote {
@@ -2278,26 +2642,22 @@ impl Dispatcher {
                         }
                         (
                             yunta_domain::config::ConfigScope::Person,
-                            self.engine.person_root().join("config.yaml"),
+                            target_engine.person_root().join("config.yaml"),
                         )
                     }
                     "project" => {
-                        if auth.remote {
-                            if let Some(scoped) = auth.project.as_deref() {
-                                if scoped != "default" {
-                                    return Err(ProtocolError::new(
-                                        ErrorCode::Forbidden,
-                                        Some("project_scope_denied"),
-                                        format!(
-                                            "actor is scoped to project `{scoped}` and cannot modify default project configuration"
-                                        ),
-                                    ));
-                                }
-                            }
+                        if yunta_engine::workflows::is_unsafe_implicit_init_root(
+                            target_engine.project_root(),
+                            target_engine.person_root(),
+                        ) {
+                            return Err(ProtocolError::refused(
+                                "unsafe_project_root",
+                                "cannot save project configuration into `/` or the personal configuration directory",
+                            ));
                         }
                         (
                             yunta_domain::config::ConfigScope::Project,
-                            self.engine.project_root().join(".yunta/config.yaml"),
+                            target_engine.project_root().join(".yunta/config.yaml"),
                         )
                     }
                     other => {
@@ -2309,7 +2669,8 @@ impl Dispatcher {
                 };
                 let _parsed = yunta_domain::config::parse_config(&p.source, scope)
                     .map_err(|e| ProtocolError::invalid("config_parse", e.to_string()))?;
-                let _write_guard = self.config_write_lock.lock().await;
+                let write_lock = self.config_write_lock_for(&path);
+                let _write_guard = write_lock.lock().await;
                 let current = if tokio::fs::try_exists(&path).await.unwrap_or(false) {
                     let existing = tokio::fs::read(&path).await.map_err(|e| {
                         ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
@@ -2349,6 +2710,12 @@ impl Dispatcher {
                     .map_err(|e| {
                         ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
                     })?;
+                // Evict cached peer engines so updated `forge.repo` / `forge.token` take effect immediately.
+                if scope == yunta_domain::config::ConfigScope::Person {
+                    self.evict_all_cached_peer_engines();
+                } else {
+                    self.evict_cached_engines_for_root(target_engine.project_root());
+                }
                 to_val(AckResult {
                     ok: true,
                     detail: if auth.remote {
@@ -2401,10 +2768,14 @@ impl Dispatcher {
                 };
                 let (schema_version, projection_version) =
                     store.schema_and_projection_versions().map_err(store_err)?;
-                let project_id = auth.project.as_deref().unwrap_or("default");
-                let target_engine = self.engine_for_project(project_id)?;
+                let (include_project, target_engine) =
+                    self.resolve_migration_target_engine(auth, local_ctx)?;
                 let items = self
-                    .inspect_config_auto_model_migrations(&target_engine, !auth.remote)
+                    .inspect_config_auto_model_migrations(
+                        &target_engine,
+                        include_project,
+                        !auth.remote,
+                    )
                     .await;
                 let mut plan = MigrationPlanView {
                     ready: true,
@@ -2432,11 +2803,33 @@ impl Dispatcher {
                         "remote callers cannot apply personal configuration migrations",
                     ));
                 }
-                let project_id = auth.project.as_deref().unwrap_or("default");
-                let target_engine = self.engine_for_project(project_id)?;
-                let _cfg_guard = self.config_write_lock.lock().await;
+                let (include_project, target_engine) =
+                    self.resolve_migration_target_engine(auth, local_ctx)?;
+                let project_cfg_path = target_engine.project_root().join(".yunta/config.yaml");
+                let person_cfg_path = target_engine.person_root().join("config.yaml");
+                let mut lock_keys = Vec::new();
+                if include_project {
+                    lock_keys.push(canonical_config_lock_key(&project_cfg_path));
+                }
+                if !auth.remote {
+                    lock_keys.push(canonical_config_lock_key(&person_cfg_path));
+                }
+                lock_keys.sort();
+                lock_keys.dedup();
+                let lock_handles: Vec<_> = lock_keys
+                    .iter()
+                    .map(|key| self.config_write_lock_for_key(key))
+                    .collect();
+                let mut _cfg_guards = Vec::with_capacity(lock_handles.len());
+                for handle in &lock_handles {
+                    _cfg_guards.push(handle.lock().await);
+                }
                 let pending = self
-                    .inspect_config_auto_model_migrations(&target_engine, !auth.remote)
+                    .inspect_config_auto_model_migrations(
+                        &target_engine,
+                        include_project,
+                        !auth.remote,
+                    )
                     .await;
                 let selected: Vec<PendingMigrationView> = if !p.ids.is_empty() {
                     let mut out = Vec::with_capacity(p.ids.len());
@@ -2537,7 +2930,11 @@ impl Dispatcher {
                 }
 
                 let mut remaining = self
-                    .inspect_config_auto_model_migrations(&target_engine, !auth.remote)
+                    .inspect_config_auto_model_migrations(
+                        &target_engine,
+                        include_project,
+                        !auth.remote,
+                    )
                     .await;
                 if auth.remote {
                     sanitize_items_for_remote(&mut remaining, &self.redactor());
@@ -2551,7 +2948,9 @@ impl Dispatcher {
             }
             "daemon.gc" => {
                 let p: GcParams = parse_params(params)?;
-                let report = self.engine.gc(p.dry_run)?;
+                let (_, target_engine) =
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?;
+                let report = target_engine.gc(p.dry_run)?;
                 let trees = report.removed_trees.len();
                 let blobs = report.removed_blobs.len();
                 to_val(AckResult {
@@ -2577,12 +2976,14 @@ impl Dispatcher {
             }
             "daemon.diagnose" => {
                 let p: DiagnoseParams = parse_params(params)?;
+                let (_, target_engine) =
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?;
                 let redactor = self.redactor();
                 let backend =
-                    yunta_sandbox::probe::probe_sandbox(self.engine.is_external_sandbox())
+                    yunta_sandbox::probe::probe_sandbox(target_engine.is_external_sandbox())
                         .map(|r| r.backend.as_str().to_string())
                         .unwrap_or_else(|_| "unavailable".to_string());
-                let raw_cfg = self.engine.raw_config_text();
+                let raw_cfg = target_engine.raw_config_text();
                 let config_redacted = redactor.redact(&raw_cfg);
                 // Prefer structured daily rolling JSON logs under `<data_dir>/logs/daemon.log*`
                 // so `daemon.diagnose` captures all `tracing` records and prior-process entries;
@@ -2650,7 +3051,9 @@ impl Dispatcher {
             }
             "box.run" => {
                 let p: BoxRunParams = parse_params(params)?;
-                let mut res = self.engine.box_run(&p.command).await?;
+                let (_, target_engine) =
+                    self.resolve_request_project_engine(auth, local_ctx, false)?;
+                let mut res = target_engine.box_run(&p.command).await?;
                 let redactor = self.redactor();
                 res.stdout = redactor.redact(&res.stdout);
                 res.stderr = redactor.redact(&res.stderr);
@@ -2844,6 +3247,11 @@ impl Dispatcher {
                         eng.set_active_policy(active_pol.clone());
                     }
                 }
+                if let Ok(engines) = self.local_root_engines.lock() {
+                    for eng in engines.values() {
+                        eng.set_active_policy(active_pol.clone());
+                    }
+                }
                 to_val(view)
             }
             "audit.export" => {
@@ -2852,11 +3260,15 @@ impl Dispatcher {
             }
             "workspace.preview" => {
                 let p: WorkspacePreviewParams = parse_params(params)?;
-                to_val(self.engine.preview_workspace(&p)?)
+                let (_, target_engine) =
+                    self.resolve_request_project_engine(auth, local_ctx, false)?;
+                to_val(target_engine.preview_workspace(&p)?)
             }
             "knowledge.sources" => {
-                let mut sources = self.engine.knowledge().sources()?;
-                if let Ok(rag_sources) = self.engine.rag().sources() {
+                let (_, target_engine) =
+                    self.resolve_request_project_engine(auth, local_ctx, false)?;
+                let mut sources = target_engine.knowledge().sources()?;
+                if let Ok(rag_sources) = target_engine.rag().sources() {
                     for rs in rag_sources {
                         sources.push(yunta_domain::knowledge::KnowledgeSourceSpec {
                             source_id: rs.source_id,
@@ -2880,7 +3292,14 @@ impl Dispatcher {
                     // Never trust client-supplied `actor_groups` on remote RPC calls.
                     p.actor_groups = auth.groups.clone();
                 }
-                to_val(self.engine.resolve_knowledge(&p)?)
+                let (proj_id, target_engine) =
+                    self.resolve_request_project_engine(auth, local_ctx, false)?;
+                if let Some(exp) = normalize_optional_project_id(&mut p.project_id) {
+                    enforce_auth_project_scope(auth, &exp, "resolve knowledge for project")?;
+                } else {
+                    p.project_id = Some(proj_id);
+                }
+                to_val(target_engine.resolve_knowledge(&p)?)
             }
             "knowledge.search" => {
                 let mut p: KnowledgeSearchParams = parse_params(params)?;
@@ -2888,8 +3307,15 @@ impl Dispatcher {
                     // Never trust client-supplied `actor_groups` on remote RPC calls.
                     p.actor_groups = auth.groups.clone();
                 }
+                let (proj_id, target_engine) =
+                    self.resolve_request_project_engine(auth, local_ctx, false)?;
+                if let Some(exp) = normalize_optional_project_id(&mut p.project_id) {
+                    enforce_auth_project_scope(auth, &exp, "search knowledge for project")?;
+                } else {
+                    p.project_id = Some(proj_id.clone());
+                }
                 if let Some(ref sid) = p.source_id {
-                    if self.engine.rag().has_source(sid) {
+                    if target_engine.rag().has_source(sid) {
                         let node_path = yunta_domain::id::NodePath::parse("rpc")
                             .unwrap_or_else(|_| yunta_domain::id::NodePath::example());
                         let step_id = yunta_domain::id::StepId::derive(
@@ -2904,10 +3330,7 @@ impl Dispatcher {
                             node_path,
                             visit_index: 1,
                             step_id,
-                            project_id: p
-                                .project_id
-                                .clone()
-                                .unwrap_or_else(|| "default".to_string()),
+                            project_id: p.project_id.clone().unwrap_or(proj_id),
                             actor_kind: if !auth.remote || auth.oidc_token.is_some() {
                                 ActorKind::Person
                             } else {
@@ -2925,11 +3348,10 @@ impl Dispatcher {
                                 .is_some_and(|pol| pol.rag_allow_untrusted_with_edit),
                             use_replay_cache: false,
                         };
-                        let redactor = self.engine.active_redactor();
-                        let (rag_res, _, _) = self
-                            .engine
+                        let redactor = target_engine.active_redactor();
+                        let (rag_res, _, _) = target_engine
                             .rag()
-                            .query(sid, &p.query, &ctx, &redactor, self.engine.blobs())
+                            .query(sid, &p.query, &ctx, &redactor, target_engine.blobs())
                             .await?;
                         let hits = rag_res
                             .chunks
@@ -2946,7 +3368,7 @@ impl Dispatcher {
                         return to_val(yunta_protocol::methods::KnowledgeSearchResult { hits });
                     }
                 }
-                to_val(self.engine.search_knowledge(&p)?)
+                to_val(target_engine.search_knowledge(&p)?)
             }
             "knowledge.get" => {
                 let mut p: KnowledgeGetParams = parse_params(params)?;
@@ -2954,38 +3376,69 @@ impl Dispatcher {
                     // Never trust client-supplied `actor_groups` on remote RPC calls.
                     p.actor_groups = auth.groups.clone();
                 }
-                to_val(self.engine.get_knowledge(&p)?)
+                let (proj_id, target_engine) =
+                    self.resolve_request_project_engine(auth, local_ctx, false)?;
+                if let Some(exp) = normalize_optional_project_id(&mut p.project_id) {
+                    enforce_auth_project_scope(auth, &exp, "read knowledge for project")?;
+                } else {
+                    p.project_id = Some(proj_id);
+                }
+                to_val(target_engine.get_knowledge(&p)?)
             }
             "knowledge.sync" => {
                 let p: KnowledgeSyncParams = parse_params(params)?;
-                to_val(self.engine.sync_knowledge(&p)?)
+                let (_, target_engine) =
+                    self.resolve_request_project_engine(auth, local_ctx, false)?;
+                to_val(target_engine.sync_knowledge(&p)?)
             }
             "ingestion.submit" => {
-                let (val, _) =
-                    Box::pin(self.dispatch_ingestion_submit(params, surface, auth, None)).await?;
+                let (val, _) = Box::pin(
+                    self.dispatch_ingestion_submit(params, surface, auth, local_ctx, None),
+                )
+                .await?;
                 Ok(val)
             }
             "adoption.status" => {
-                let p: AdoptionStatusParams = parse_params(params)?;
+                let mut p: AdoptionStatusParams = parse_params(params)?;
+                let (_, target_engine) = self.resolve_optional_project_target(
+                    auth,
+                    local_ctx,
+                    &mut p.project_id,
+                    false,
+                    "inspect adoption status for project",
+                )?;
                 let active_policy = self.policy.active_policy();
-                to_val(self.engine.adoption_status(&p, active_policy.as_ref())?)
+                to_val(target_engine.adoption_status(&p, active_policy.as_ref())?)
             }
             "adoption.promote" => {
-                let p: AdoptionPromoteParams = parse_params(params)?;
+                let mut p: AdoptionPromoteParams = parse_params(params)?;
+                let (_, target_engine) = self.resolve_optional_project_target(
+                    auth,
+                    local_ctx,
+                    &mut p.project_id,
+                    true,
+                    "promote adoption level for project",
+                )?;
                 let active_policy = self.policy.active_policy();
-                to_val(self.engine.adoption_promote(&p, active_policy.as_ref())?)
+                to_val(target_engine.adoption_promote(&p, active_policy.as_ref())?)
             }
             "metrics.summary" => {
+                let (_, target_engine) =
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?;
                 let active_policy = self.policy.active_policy();
-                to_val(self.engine.metrics_summary(active_policy.as_ref())?)
+                to_val(target_engine.metrics_summary(active_policy.as_ref())?)
             }
             "metrics.flaky" => {
+                let (_, target_engine) =
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?;
                 let active_policy = self.policy.active_policy();
-                to_val(self.engine.metrics_flaky(active_policy.as_ref())?)
+                to_val(target_engine.metrics_flaky(active_policy.as_ref())?)
             }
             "metrics.export" => {
+                let (_, target_engine) =
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?;
                 let active_policy = self.policy.active_policy();
-                to_val(self.engine.metrics_export(active_policy.as_ref())?)
+                to_val(target_engine.metrics_export(active_policy.as_ref())?)
             }
             "learning.signals" => {
                 let p: LearningSignalsParams = parse_params(params)?;
@@ -3003,8 +3456,10 @@ impl Dispatcher {
             }
             "learning.trigger" => {
                 let p: LearningTriggerParams = parse_params(params)?;
+                let (_, target_engine) =
+                    self.resolve_request_project_engine(auth, local_ctx, false)?;
                 let active_policy = self.policy.active_policy();
-                let res = self.engine.learning_trigger(&p, active_policy.as_ref())?;
+                let res = target_engine.learning_trigger(&p, active_policy.as_ref())?;
                 self.outbox.notify_deliveries();
                 to_val(res)
             }
@@ -3025,36 +3480,114 @@ impl Dispatcher {
                 })
             }
             "merge_queue.enqueue" => {
-                let p: MergeQueueEnqueueParams = parse_params(params)?;
-                let item = self.engine.merge_queue_enqueue(&p)?;
+                let mut p: MergeQueueEnqueueParams = parse_params(params)?;
+                let explicit_proj = normalize_optional_project_id(&mut p.project_id);
+                let run_proj = match self.resolve_run_spend_project(&p.run_id) {
+                    Some(rp) => Some(rp),
+                    None if self
+                        .engine
+                        .store_arc()
+                        .get_run_status(p.run_id.as_str())
+                        .map_err(store_err)?
+                        .is_some() =>
+                    {
+                        Some("default".to_string())
+                    }
+                    None => None,
+                };
+                if let Some(ref exp) = explicit_proj {
+                    enforce_auth_project_scope(auth, exp, "enqueue merge item for project")?;
+                }
+                if let Some(ref rp) = run_proj {
+                    enforce_auth_project_scope(auth, rp, "enqueue merge item for run project")?;
+                }
+                let resolved_proj = if let Some(exp) = explicit_proj.clone() {
+                    exp
+                } else if let Some(rp) = run_proj.clone() {
+                    rp
+                } else if let Some(scoped) = auth.project.as_deref() {
+                    scoped.to_string()
+                } else if !auth.remote && local_ctx.is_some() {
+                    self.resolve_request_project_engine(auth, local_ctx, true)?
+                        .0
+                } else {
+                    "default".to_string()
+                };
+                let target_engine = self.engine_for_project(&resolved_proj)?;
+                if let (Some(ref exp), Some(ref rp)) = (&explicit_proj, &run_proj) {
+                    if exp != rp {
+                        return Err(ProtocolError::invalid(
+                            "run_project_mismatch",
+                            format!("run `{}` belongs to project `{rp}`, not `{exp}`", p.run_id),
+                        ));
+                    }
+                }
+                p.project_id = Some(resolved_proj);
+                let item = target_engine.merge_queue_enqueue(&p)?;
                 self.publish_merge_queue_change(Some(&item.project_id));
                 to_val(item)
             }
             "merge_queue.status" => {
-                let p: MergeQueueStatusParams = parse_params(params)?;
-                to_val(self.engine.merge_queue_status(&p)?)
+                let mut p: MergeQueueStatusParams = parse_params(params)?;
+                let explicit_proj = normalize_optional_project_id(&mut p.project_id);
+                let target_engine = if let Some(scoped) = auth.project.as_deref() {
+                    if let Some(ref exp) = explicit_proj {
+                        enforce_auth_project_scope(auth, exp, "inspect merge queue for project")?;
+                    }
+                    p.project_id = Some(scoped.to_string());
+                    self.engine_for_project(scoped)?
+                } else if let Some(ref exp) = explicit_proj {
+                    self.engine_for_project(exp)?
+                } else {
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?
+                        .1
+                };
+                to_val(target_engine.merge_queue_status(&p)?)
             }
             "merge_queue.pause" => {
                 let p: MergeQueueItemIdParams = parse_params(params)?;
-                let item = self.engine.merge_queue_pause(&p.item_id)?;
+                let existing = self.load_authorized_merge_queue_item(
+                    auth,
+                    &p.item_id,
+                    "pause merge queue item for project",
+                )?;
+                let item = self.engine.merge_queue_pause(&existing.item_id)?;
                 self.publish_merge_queue_change(Some(&item.project_id));
                 to_val(item)
             }
             "merge_queue.resume" => {
                 let p: MergeQueueItemIdParams = parse_params(params)?;
-                let item = self.engine.merge_queue_resume(&p.item_id)?;
+                let existing = self.load_authorized_merge_queue_item(
+                    auth,
+                    &p.item_id,
+                    "resume merge queue item for project",
+                )?;
+                let item = self.engine.merge_queue_resume(&existing.item_id)?;
                 self.publish_merge_queue_change(Some(&item.project_id));
                 to_val(item)
             }
             "merge_queue.evict" => {
                 let p: MergeQueueEvictParams = parse_params(params)?;
-                let item = self.engine.merge_queue_evict(&p)?;
+                let existing = self.load_authorized_merge_queue_item(
+                    auth,
+                    &p.item_id,
+                    "evict merge queue item for project",
+                )?;
+                let item = match self.engine_for_project(&existing.project_id) {
+                    Ok(eng) => eng.merge_queue_evict(&p)?,
+                    Err(_) => self.engine.merge_queue_evict_store_only(&p)?,
+                };
                 self.publish_merge_queue_change(Some(&item.project_id));
                 to_val(item)
             }
             "merge_queue.verify" => {
                 let p: MergeQueueItemIdParams = parse_params(params)?;
-                to_val(self.engine.merge_queue_verify(&p.item_id)?)
+                let existing = self.load_authorized_merge_queue_item(
+                    auth,
+                    &p.item_id,
+                    "verify merge queue item for project",
+                )?;
+                to_val(self.engine.merge_queue_verify(&existing.item_id)?)
             }
             "initiative.define" => {
                 let p: InitiativeDefineParams = parse_params(params)?;
@@ -3098,8 +3631,15 @@ impl Dispatcher {
                 to_val(view)
             }
             "deployment.status" => {
-                let p: DeploymentStatusParams = parse_params(params)?;
-                to_val(self.engine.record_deployment_status(&p)?)
+                let mut p: DeploymentStatusParams = parse_params(params)?;
+                let (_, target_engine) = self.resolve_optional_project_target(
+                    auth,
+                    local_ctx,
+                    &mut p.project_id,
+                    true,
+                    "record deployment status for project",
+                )?;
+                to_val(target_engine.record_deployment_status(&p)?)
             }
             "worker.register" => {
                 let p: WorkerRegisterParams = parse_params(params)?;
@@ -3115,8 +3655,9 @@ impl Dispatcher {
             }
             "worker.append_events" => {
                 let p: WorkerAppendEventsParams = parse_params(params)?;
-                let count = self.engine.worker_append_events(&p)?;
-                if let Ok(run) = self.engine.get_run(&p.run_id) {
+                let eng = self.engine_for_run(&p.run_id)?;
+                let count = eng.worker_append_events(&p)?;
+                if let Ok(run) = eng.get_run(&p.run_id) {
                     self.publish_run_change(&run);
                 }
                 to_val(AckResult {
@@ -3146,8 +3687,9 @@ impl Dispatcher {
             }
             "worker.release" => {
                 let p: WorkerReleaseParams = parse_params(params)?;
-                self.engine.worker_release(&p)?;
-                if let Ok(run) = self.engine.get_run(&p.run_id) {
+                let eng = self.engine_for_run(&p.run_id)?;
+                eng.worker_release(&p)?;
+                if let Ok(run) = eng.get_run(&p.run_id) {
                     self.publish_run_change(&run);
                 }
                 to_val(AckResult {
@@ -3362,8 +3904,10 @@ impl Dispatcher {
         let Some(receipt_digest) = &run.receipt else {
             return;
         };
-        let workflow_digest = self
-            .engine
+        let Ok(eng) = self.engine_for_run(&run.id) else {
+            return;
+        };
+        let workflow_digest = eng
             .events_for_run(&run.id)
             .ok()
             .and_then(|events| {
@@ -3375,14 +3919,13 @@ impl Dispatcher {
                 })
             })
             .unwrap_or_default();
-        let head_sha = self
-            .engine
+        let head_sha = eng
             .forge()
             .get_pull_request(pr.number)
             .map(|rec| rec.head_sha)
             .unwrap_or_default();
         // best-effort: publish `yunta/verified` status check tied to exact commit, workflow, and receipt.
-        let _ = self.engine.forge().publish_commit_check(
+        let _ = eng.forge().publish_commit_check(
             pr.number,
             &CommitCheckSpec {
                 sha: head_sha,
@@ -3397,6 +3940,8 @@ impl Dispatcher {
 
     fn open_or_update_workflow_draft_pr(
         &self,
+        target_engine: &yunta_engine::engine::Engine,
+        project_id: &str,
         workflow_name: &str,
         source: &str,
     ) -> Result<String, ProtocolError> {
@@ -3406,23 +3951,23 @@ impl Dispatcher {
             "Draft pull request proposing changes to `.yunta/workflows/{workflow_name}.yaml`.\n\n```yaml\n{source}\n```"
         );
         let head_sha = yunta_engine::engine::Engine::digest_hex(source.as_bytes());
+        let pr_key = (project_id.to_string(), workflow_name.to_string());
 
         let existing_num = self
             .draft_prs
             .lock()
             .ok()
-            .and_then(|g| g.get(workflow_name).map(|(_, n)| *n));
+            .and_then(|g| g.get(&pr_key).map(|(_, n)| *n));
 
         let pr = if let Some(num) = existing_num {
-            self.engine
+            target_engine
                 .forge()
                 .update_pull_request(num, Some(&title), Some(&body), Some(&head_sha))
                 .map_err(|e| {
                     ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string())
                 })?
         } else {
-            let opened = self
-                .engine
+            let opened = target_engine
                 .forge()
                 .open_pull_request(
                     &PullRequestSpec {
@@ -3438,7 +3983,7 @@ impl Dispatcher {
                     ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string())
                 })?;
             if let Ok(mut g) = self.draft_prs.lock() {
-                g.insert(workflow_name.to_string(), (branch, opened.number));
+                g.insert(pr_key, (branch, opened.number));
             }
             opened
         };
@@ -3452,16 +3997,46 @@ impl Dispatcher {
         params: serde_json::Value,
         surface: Surface,
         auth: &AuthContext,
+        local_ctx: Option<&LocalProjectContext>,
         audit_row: Option<(i64, String, String, String)>,
     ) -> Result<(serde_json::Value, bool), ProtocolError> {
         let mut p: IngestionSubmitParams = parse_params(params)?;
         let actor = Actor::person(&auth.actor_id, surface);
         let active_policy = self.policy.active_policy();
         let ingest_actor = self.resolve_ingestion_actor(auth, actor, &p.envelope)?;
-        let needs_routing_or_policy =
-            active_policy.is_some() || self.has_non_default_projects.load(Ordering::Acquire);
+        let target_proj_trimmed = p.envelope.target.project_id.trim().to_string();
+        p.envelope.target.project_id = target_proj_trimmed.clone();
+        let scoped_project = auth.project.as_deref();
+        if let Some(scoped) = scoped_project {
+            if !target_proj_trimmed.is_empty()
+                && target_proj_trimmed != "default"
+                && target_proj_trimmed != scoped
+            {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("project_scope_denied"),
+                    format!(
+                        "token is scoped to project `{scoped}`; cannot submit ingestion for `{target_proj_trimmed}`"
+                    ),
+                ));
+            }
+            if target_proj_trimmed.is_empty() || target_proj_trimmed == "default" {
+                p.envelope.target.project_id = scoped.to_string();
+            }
+        }
+        let effective_target = p.envelope.target.project_id.trim();
+        let local_routed = !auth.remote
+            && scoped_project.is_none()
+            && local_ctx.is_some()
+            && (effective_target.is_empty() || effective_target == "default");
+        let explicit_non_default = !effective_target.is_empty() && effective_target != "default";
+        let needs_routing_or_policy = active_policy.is_some()
+            || self.has_non_default_projects.load(Ordering::Acquire)
+            || scoped_project.is_some()
+            || explicit_non_default
+            || local_routed;
         let (res, audit_committed) = if !needs_routing_or_policy {
-            self.engine
+            self.active_default_engine()
                 .ingest_work_item_with_config_scoped(
                     &p,
                     None,
@@ -3472,46 +4047,61 @@ impl Dispatcher {
                 )
                 .await?
         } else {
-            let root_engine = Arc::clone(&self.engine);
+            let (base_project_id, root_engine) = if let Some(scoped) = scoped_project {
+                (scoped.to_string(), self.engine_for_project(scoped)?)
+            } else if local_routed {
+                self.resolve_request_project_engine(auth, local_ctx, true)?
+            } else {
+                ("default".to_string(), self.active_default_engine())
+            };
+            if local_routed && base_project_id != "default" {
+                p.envelope.target.project_id = base_project_id;
+            }
             let env_for_route = p.envelope.clone();
             let allow_person = !auth.remote;
             let is_remote = auth.remote;
-            let (raw_cfg, cfg_rev, resolved_project, resolved_wf, resolved_prio) =
+            let route_engine = Arc::clone(&root_engine);
+            let (resolved_project, resolved_wf, resolved_prio, resolved_input_map) =
                 tokio::task::spawn_blocking(move || {
-                    let report = root_engine.validate_config_for_start(allow_person, is_remote)?;
-                    let (proj, wf, prio, _) =
-                        yunta_engine::engine::Engine::resolve_envelope_with_config(
-                            &report.effective,
-                            &env_for_route,
-                        );
-                    Ok::<_, ProtocolError>((report.effective, report.revision, proj, wf, prio))
+                    let report = route_engine.load_config_report_scoped(allow_person);
+                    yunta_engine::engine::Engine::resolve_envelope_with_config(
+                        &report.effective,
+                        &env_for_route,
+                    )
                 })
                 .await
                 .map_err(|e| {
                     ProtocolError::new(ErrorCode::Internal, Some("runtime"), e.to_string())
-                })??;
+                })?;
+            if let Some(scoped) = scoped_project {
+                if resolved_project != scoped {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Forbidden,
+                        Some("project_scope_denied"),
+                        format!(
+                            "token is scoped to project `{scoped}`; ingestion route resolved to `{resolved_project}`"
+                        ),
+                    ));
+                }
+            }
             let target_engine = self.engine_for_project(&resolved_project)?;
-            let same_engine = target_engine.project_root() == self.engine.project_root();
+            let same_engine = target_engine.project_root() == root_engine.project_root();
             if !same_engine {
                 p.envelope.target.project_id = resolved_project.clone();
-                if p.envelope.target.workflow.trim().is_empty() && !resolved_wf.trim().is_empty() {
+                if !resolved_wf.trim().is_empty() {
                     p.envelope.target.workflow = resolved_wf.clone();
                 }
                 p.envelope.target.priority = resolved_prio;
             }
-            let target_validated = if same_engine {
-                (Arc::clone(&raw_cfg), cfg_rev)
-            } else {
-                let target_clone = Arc::clone(&target_engine);
-                tokio::task::spawn_blocking(move || {
-                    let rep = target_clone.validate_config_for_start(allow_person, is_remote)?;
-                    Ok::<_, ProtocolError>((rep.effective, rep.revision))
-                })
-                .await
-                .map_err(|e| {
-                    ProtocolError::new(ErrorCode::Internal, Some("runtime"), e.to_string())
-                })??
-            };
+            let target_clone = Arc::clone(&target_engine);
+            let target_validated = tokio::task::spawn_blocking(move || {
+                let rep = target_clone.validate_config_for_start(allow_person, is_remote)?;
+                Ok::<_, ProtocolError>((rep.effective, rep.revision))
+            })
+            .await
+            .map_err(|e| {
+                ProtocolError::new(ErrorCode::Internal, Some("runtime"), e.to_string())
+            })??;
             if active_policy.is_some() {
                 let cfg = (*target_validated.0).clone();
                 let wf_name = resolved_wf.trim();
@@ -3534,12 +4124,18 @@ impl Dispatcher {
                 )?;
             }
             let preloaded = Some(target_validated);
+            let resolved_route = yunta_engine::engine::ResolvedIngestionRoute {
+                project_id: resolved_project,
+                workflow: resolved_wf,
+                input_map: resolved_input_map,
+            };
             target_engine
-                .ingest_work_item_with_config_scoped(
+                .ingest_work_item_with_resolved_route(
                     &p,
                     active_policy.as_ref(),
                     ingest_actor,
                     preloaded,
+                    Some(resolved_route),
                     audit_row,
                     !auth.remote,
                 )
@@ -3738,18 +4334,28 @@ impl Dispatcher {
         })
     }
 
-    /// Inspects project (and, when local, person) configuration files for the exact prior
-    /// starter pinned models so `migration.plan` / `migration.apply` can offer lossless upgrades.
+    /// Inspects project (when `include_project` is true) and person (when `allow_person` is true)
+    /// configuration files for prior starter pinned models so `migration.plan` / `migration.apply`
+    /// can offer lossless upgrades.
     async fn inspect_config_auto_model_migrations(
         &self,
         engine: &yunta_engine::engine::Engine,
+        include_project: bool,
         allow_person: bool,
     ) -> Vec<PendingMigrationView> {
-        let mut candidates = vec![(
-            "config.project.auto_models",
-            engine.project_root().join(".yunta/config.yaml"),
-            ".yunta/config.yaml".to_string(),
-        )];
+        let mut candidates = Vec::new();
+        if include_project
+            && !yunta_engine::workflows::is_unsafe_implicit_init_root(
+                engine.project_root(),
+                engine.person_root(),
+            )
+        {
+            candidates.push((
+                "config.project.auto_models",
+                engine.project_root().join(".yunta/config.yaml"),
+                ".yunta/config.yaml".to_string(),
+            ));
+        }
         if allow_person {
             let person_path = engine.person_root().join("config.yaml");
             let target = person_path.display().to_string();
@@ -3941,9 +4547,10 @@ impl Dispatcher {
         actor: Actor,
         remote: bool,
     ) -> Result<ScheduleFireResult, ProtocolError> {
-        let cfg = self.engine.load_config();
+        let default_eng = self.active_default_engine();
+        let cfg = default_eng.load_config();
         let runners =
-            self.referenced_runners_for_workflow(&self.engine, &entry.workflow, &cfg, !remote);
+            self.referenced_runners_for_workflow(&default_eng, &entry.workflow, &cfg, !remote);
         self.policy.check_run_start_for_project_with_runners(
             "default",
             &cfg,
@@ -3965,8 +4572,7 @@ impl Dispatcher {
             runners: BTreeMap::new(),
             idempotency_key: Some(format!("schedule:{}@{fire_at_ms}", entry.name)),
         };
-        match self
-            .engine
+        match default_eng
             .start_run_for_project_scoped(&req, Some("default"), actor, !remote)
             .await
         {
@@ -4140,7 +4746,10 @@ impl Dispatcher {
     /// webhook deliveries for any newly published `merge_queue_merged` / `merge_queue_evicted` events.
     pub fn publish_merge_queue_change(&self, project_id: Option<&str>) {
         self.outbox.notify_deliveries();
-        if let Ok(status) = self.engine.merge_queue_status(&MergeQueueStatusParams {
+        let target_engine = project_id
+            .and_then(|proj| self.engine_for_project(proj).ok())
+            .unwrap_or_else(|| self.active_default_engine());
+        if let Ok(status) = target_engine.merge_queue_status(&MergeQueueStatusParams {
             project_id: project_id.map(str::to_string),
         }) {
             let notif = yunta_protocol::views::SubscriptionEvent::MergeQueueChanged {
@@ -4151,6 +4760,45 @@ impl Dispatcher {
             // best-effort: broadcast merge queue state to any active subscribers.
             let _ = self.shared.events_tx.send(notif);
         }
+    }
+
+    fn resolve_optional_project_target(
+        &self,
+        auth: &AuthContext,
+        local_ctx: Option<&LocalProjectContext>,
+        project_id: &mut Option<String>,
+        register_if_new: bool,
+        action: &str,
+    ) -> Result<(String, Arc<yunta_engine::engine::Engine>), ProtocolError> {
+        if let Some(exp) = normalize_optional_project_id(project_id) {
+            enforce_auth_project_scope(auth, &exp, action)?;
+            let eng = self.engine_for_project(&exp)?;
+            *project_id = Some(exp.clone());
+            Ok((exp, eng))
+        } else {
+            let (proj, eng) =
+                self.resolve_request_project_engine(auth, local_ctx, register_if_new)?;
+            *project_id = Some(proj.clone());
+            Ok((proj, eng))
+        }
+    }
+
+    fn load_authorized_merge_queue_item(
+        &self,
+        auth: &AuthContext,
+        item_id: &str,
+        action: &str,
+    ) -> Result<yunta_domain::merge_queue::MergeQueueItem, ProtocolError> {
+        let Some(existing) = self
+            .engine
+            .store_arc()
+            .get_merge_queue_item(item_id)
+            .map_err(store_err)?
+        else {
+            return Err(ProtocolError::not_found("merge_queue_item", item_id));
+        };
+        enforce_auth_project_scope(auth, &existing.project_id, action)?;
+        Ok(existing)
     }
 
     /// Broadcasts a live `"initiatives"` subscription notification when an initiative
@@ -4171,31 +4819,50 @@ impl Dispatcher {
     }
 
     /// Runs one leader-gated PR-only merge queue reconciliation tick routed through the next
-    /// queued item's owning project engine, waking pending webhook deliveries on both transitions
-    /// and eviction error paths.
+    /// available queued item's owning project engine, skipping projects whose root directory is
+    /// unavailable so one deleted or removed repository never stalls the rest of the queue.
     pub async fn tick_merge_queue_once(&self) -> Option<yunta_domain::merge_queue::MergeQueueItem> {
-        let next_project = self
+        let queued_projects: Vec<String> = self
             .engine
             .store_arc()
             .list_merge_queue_items(None)
             .ok()
-            .and_then(|items| {
+            .map(|items| {
                 items
                     .into_iter()
-                    .find(|item| {
+                    .filter(|item| {
                         item.state == yunta_domain::merge_queue::MergeQueueItemState::Queued
                     })
                     .map(|item| item.project_id)
-            });
-        let (target_engine, filter_project) = match next_project {
-            Some(ref proj) => match self.engine_for_project(proj) {
-                Ok(eng) => (eng, Some(proj.as_str())),
-                Err(_) => (Arc::clone(&self.engine), Some(proj.as_str())),
-            },
-            None => (Arc::clone(&self.engine), None),
-        };
+                    .collect()
+            })
+            .unwrap_or_default();
+        if queued_projects.is_empty() {
+            return None;
+        }
+        let mut checked_projects: BTreeSet<String> = BTreeSet::new();
+        let mut selected: Option<(Arc<yunta_engine::engine::Engine>, String)> = None;
+        for proj in queued_projects {
+            if !checked_projects.insert(proj.clone()) {
+                continue;
+            }
+            match self.engine_for_project(&proj) {
+                Ok(eng) => {
+                    selected = Some((eng, proj));
+                    break;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        project_id = %proj,
+                        error = %err,
+                        "skipping unavailable merge queue project; continuing to next queued project"
+                    );
+                }
+            }
+        }
+        let (target_engine, filter_project) = selected?;
         match target_engine
-            .merge_queue_reconcile_next(filter_project)
+            .merge_queue_reconcile_next(Some(filter_project.as_str()))
             .await
         {
             Ok(Some(item)) => {
@@ -4446,13 +5113,284 @@ impl Dispatcher {
         advanced
     }
 
+    fn evict_local_root_cache(&self, root: &Path) {
+        let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        if let Ok(mut guard) = self.local_root_engines.lock() {
+            guard.remove(&canon);
+            guard.remove(root);
+        }
+    }
+
+    fn active_default_engine(&self) -> Arc<yunta_engine::engine::Engine> {
+        if self.default_engine_stale.load(Ordering::Acquire) {
+            if let Ok(refreshed) = self.engine_for_local_root(self.engine.project_root()) {
+                return refreshed;
+            }
+        }
+        Arc::clone(&self.engine)
+    }
+
+    /// Returns a cached or newly constructed peer [`yunta_engine::engine::Engine`] rooted at
+    /// `canonical_root`, sharing this dispatcher's store, blob store, and run-indexed maps.
+    pub fn engine_for_local_root(
+        &self,
+        canonical_root: &Path,
+    ) -> Result<Arc<yunta_engine::engine::Engine>, ProtocolError> {
+        let canon =
+            std::fs::canonicalize(canonical_root).unwrap_or_else(|_| canonical_root.to_path_buf());
+        let default_canon = std::fs::canonicalize(self.engine.project_root())
+            .unwrap_or_else(|_| self.engine.project_root().to_path_buf());
+        if canon == default_canon && !self.default_engine_stale.load(Ordering::Acquire) {
+            return Ok(Arc::clone(&self.engine));
+        }
+        if let Ok(guard) = self.local_root_engines.lock() {
+            if let Some(cached) = guard.get(&canon) {
+                return Ok(Arc::clone(cached));
+            }
+        }
+        let spawned = Arc::new(self.engine.for_project_root(canon.clone())?);
+        if let Ok(mut guard) = self.local_root_engines.lock() {
+            guard.insert(canon, Arc::clone(&spawned));
+        }
+        Ok(spawned)
+    }
+
+    fn find_registered_project_id_for_root(
+        &self,
+        canonical_root: &Path,
+    ) -> Result<Option<String>, ProtocolError> {
+        let rows = self.engine.store_arc().list_projects().map_err(store_err)?;
+        for (id, root) in rows {
+            if id == "default" {
+                continue;
+            }
+            let p = Path::new(&root);
+            if p.is_dir() {
+                let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                if c == canonical_root {
+                    return Ok(Some(id));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Computes the deterministic project slug for `canonical_root` without mutating the store:
+    /// returns `(existing_id, true)` when already registered, otherwise `(candidate_slug, false)`
+    /// matching what [`Self::ensure_local_project_registered`] assigns.
+    fn resolve_or_predict_local_project_id(
+        &self,
+        canonical_root: &Path,
+    ) -> Result<(String, bool), ProtocolError> {
+        if let Some(existing_id) = self.find_registered_project_id_for_root(canonical_root)? {
+            return Ok((existing_id, true));
+        }
+        let base_slug = sanitize_local_project_slug(canonical_root);
+        let path_hash =
+            yunta_engine::workflows::sha256_hex(canonical_root.to_string_lossy().as_bytes());
+        let short_hash: String = path_hash.chars().take(8).collect();
+        let existing_for_base = if base_slug.is_empty() || base_slug == "default" {
+            None
+        } else {
+            self.engine
+                .store_arc()
+                .get_project(&base_slug)
+                .map_err(store_err)?
+        };
+        if let Some(ref existing_root) = existing_for_base {
+            let existing_canon = std::fs::canonicalize(Path::new(existing_root))
+                .unwrap_or_else(|_| PathBuf::from(existing_root));
+            if existing_canon == canonical_root {
+                return Ok((base_slug, true));
+            }
+        }
+        let candidate =
+            if base_slug.is_empty() || base_slug == "default" || existing_for_base.is_some() {
+                if base_slug.is_empty() || base_slug == "default" {
+                    format!("project-{short_hash}")
+                } else {
+                    format!("{base_slug}-{short_hash}")
+                }
+            } else {
+                base_slug
+            };
+        Ok((candidate, false))
+    }
+
+    fn ensure_local_project_registered(
+        &self,
+        canonical_root: &Path,
+    ) -> Result<(String, Arc<yunta_engine::engine::Engine>), ProtocolError> {
+        let project_id = {
+            let _reg_guard = self.project_register_lock.lock().map_err(|_| {
+                ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("lock_poisoned"),
+                    "project registration lock poisoned",
+                )
+            })?;
+            let (candidate, already_registered) =
+                self.resolve_or_predict_local_project_id(canonical_root)?;
+            if !already_registered {
+                if !yunta_engine::workflows::is_git_toplevel(canonical_root) {
+                    return Err(ProtocolError::refused(
+                        "unregistered_project_root",
+                        format!(
+                            "directory `{}` is neither a git repository nor a registered project; run `git init` or `yunta project add <name> <path>` first",
+                            canonical_root.display()
+                        ),
+                    ));
+                }
+                self.engine
+                    .store_arc()
+                    .upsert_project(&candidate, &canonical_root.display().to_string())
+                    .map_err(store_err)?;
+                self.has_non_default_projects.store(true, Ordering::Release);
+            }
+            candidate
+        };
+        let eng = self.engine_for_local_root(canonical_root)?;
+        if let Ok(mut guard) = self.project_engines.lock() {
+            guard.insert(project_id.clone(), Arc::clone(&eng));
+        }
+        Ok((project_id, eng))
+    }
+
+    fn resolve_request_project_engine(
+        &self,
+        auth: &AuthContext,
+        local_ctx: Option<&LocalProjectContext>,
+        register_if_new: bool,
+    ) -> Result<(String, Arc<yunta_engine::engine::Engine>), ProtocolError> {
+        if auth.remote || auth.project.is_some() {
+            let proj = auth.project.as_deref().unwrap_or("default");
+            return Ok((proj.to_string(), self.engine_for_project(proj)?));
+        }
+        match local_ctx {
+            Some(LocalProjectContext::Bound(canon)) => {
+                if !yunta_engine::workflows::is_git_toplevel(canon)
+                    && !self.is_registered_project_path(canon)?
+                {
+                    return Err(ProtocolError::refused(
+                        "unregistered_project_root",
+                        format!(
+                            "directory `{}` is neither a git repository nor a registered project; run `git init` or `yunta project add <name> <path>` first",
+                            canon.display()
+                        ),
+                    ));
+                }
+                if register_if_new {
+                    self.ensure_local_project_registered(canon)
+                } else {
+                    let (proj, _) = self.resolve_or_predict_local_project_id(canon)?;
+                    let eng = self.engine_for_local_root(canon)?;
+                    Ok((proj, eng))
+                }
+            }
+            Some(LocalProjectContext::Unregistered(canon))
+                if yunta_engine::workflows::is_unsafe_implicit_init_root(
+                    canon,
+                    self.engine.person_root(),
+                ) =>
+            {
+                Err(ProtocolError::refused(
+                    "unsafe_project_root",
+                    format!(
+                        "refusing project-scoped operation at `{}`; move into a git repository directory instead of `/` or your home directory",
+                        canon.display()
+                    ),
+                ))
+            }
+            Some(LocalProjectContext::Unregistered(canon))
+                if self.is_registered_project_path(canon)? =>
+            {
+                let (proj, _) = self.resolve_or_predict_local_project_id(canon)?;
+                let eng = self.engine_for_local_root(canon)?;
+                Ok((proj, eng))
+            }
+            Some(LocalProjectContext::Unregistered(canon)) => Err(ProtocolError::refused(
+                "unregistered_project_root",
+                format!(
+                    "directory `{}` is neither a git repository nor a registered project; run `git init` or `yunta project add <name> <path>` first",
+                    canon.display()
+                ),
+            )),
+            None => Ok(("default".to_string(), self.active_default_engine())),
+        }
+    }
+
+    /// Resolves the request's project engine for global or person-scoped operations where an
+    /// unregistered local working directory (such as `$HOME`) should fall back to the default
+    /// engine rather than failing closed.
+    fn resolve_request_project_or_default_engine(
+        &self,
+        auth: &AuthContext,
+        local_ctx: Option<&LocalProjectContext>,
+    ) -> Result<(String, Arc<yunta_engine::engine::Engine>), ProtocolError> {
+        if auth.remote || auth.project.is_some() {
+            let proj = auth.project.as_deref().unwrap_or("default");
+            return Ok((proj.to_string(), self.engine_for_project(proj)?));
+        }
+        match local_ctx {
+            Some(LocalProjectContext::Bound(canon))
+                if yunta_engine::workflows::is_git_toplevel(canon)
+                    || self.is_registered_project_path(canon)? =>
+            {
+                let (proj, _) = self.resolve_or_predict_local_project_id(canon)?;
+                let eng = self.engine_for_local_root(canon)?;
+                Ok((proj, eng))
+            }
+            Some(LocalProjectContext::Unregistered(canon))
+                if !yunta_engine::workflows::is_unsafe_implicit_init_root(
+                    canon,
+                    self.engine.person_root(),
+                ) && self.is_registered_project_path(canon)? =>
+            {
+                let (proj, _) = self.resolve_or_predict_local_project_id(canon)?;
+                let eng = self.engine_for_local_root(canon)?;
+                Ok((proj, eng))
+            }
+            None | Some(LocalProjectContext::Bound(_) | LocalProjectContext::Unregistered(_)) => {
+                Ok(("default".to_string(), self.active_default_engine()))
+            }
+        }
+    }
+
+    fn resolve_migration_target_engine(
+        &self,
+        auth: &AuthContext,
+        local_ctx: Option<&LocalProjectContext>,
+    ) -> Result<(bool, Arc<yunta_engine::engine::Engine>), ProtocolError> {
+        if !auth.remote && auth.project.is_none() {
+            match local_ctx {
+                Some(LocalProjectContext::Unregistered(canon))
+                    if yunta_engine::workflows::is_unsafe_implicit_init_root(
+                        canon,
+                        self.engine.person_root(),
+                    ) || !self.is_registered_project_path(canon)? =>
+                {
+                    return Ok((false, self.active_default_engine()));
+                }
+                Some(LocalProjectContext::Bound(canon))
+                    if !yunta_engine::workflows::is_git_toplevel(canon)
+                        && !self.is_registered_project_path(canon)? =>
+                {
+                    return Ok((false, self.active_default_engine()));
+                }
+                _ => {}
+            }
+        }
+        let (_, eng) = self.resolve_request_project_or_default_engine(auth, local_ctx)?;
+        Ok((true, eng))
+    }
+
     fn engine_for_project(
         &self,
         project_id: &str,
     ) -> Result<Arc<yunta_engine::engine::Engine>, ProtocolError> {
         let norm = project_id.trim();
         if norm.is_empty() || norm == "default" {
-            return Ok(Arc::clone(&self.engine));
+            return Ok(self.active_default_engine());
         }
         let Some(root) = self
             .engine
@@ -4460,35 +5398,104 @@ impl Dispatcher {
             .get_project(norm)
             .map_err(store_err)?
         else {
-            return Ok(Arc::clone(&self.engine));
+            return Err(ProtocolError::not_found("project", norm));
         };
         let root_path = PathBuf::from(&root);
-        if !root_path.exists() || root_path == self.engine.project_root() {
+        if !root_path.exists() || !root_path.is_dir() {
+            return Err(ProtocolError::not_found(
+                "project_root",
+                &format!("{norm} ({root})"),
+            ));
+        }
+        let canon_root = std::fs::canonicalize(&root_path).unwrap_or(root_path);
+        let default_canon = std::fs::canonicalize(self.engine.project_root())
+            .unwrap_or_else(|_| self.engine.project_root().to_path_buf());
+        if canon_root == default_canon && !self.default_engine_stale.load(Ordering::Acquire) {
             return Ok(Arc::clone(&self.engine));
         }
         if let Ok(guard) = self.project_engines.lock() {
             if let Some(cached) = guard.get(norm) {
-                if cached.project_root() == root_path {
+                let cached_canon = std::fs::canonicalize(cached.project_root())
+                    .unwrap_or_else(|_| cached.project_root().to_path_buf());
+                if cached_canon == canon_root {
                     return Ok(Arc::clone(cached));
                 }
             }
         }
-        let spawned = Arc::new(self.engine.for_project_root(root_path)?);
+        let spawned = self.engine_for_local_root(&canon_root)?;
         if let Ok(mut guard) = self.project_engines.lock() {
             guard.insert(norm.to_string(), Arc::clone(&spawned));
         }
         Ok(spawned)
     }
 
-    fn engine_for_run(&self, run_id: &RunId) -> Arc<yunta_engine::engine::Engine> {
+    fn ensure_run_exists(&self, run_id: &RunId) -> Result<(), ProtocolError> {
+        let exists = self
+            .engine
+            .store_arc()
+            .get_run_status(run_id.as_str())
+            .map_err(store_err)?
+            .is_some();
+        if !exists {
+            return Err(ProtocolError::not_found("run", run_id.as_str()));
+        }
+        Ok(())
+    }
+
+    fn engine_for_run(
+        &self,
+        run_id: &RunId,
+    ) -> Result<Arc<yunta_engine::engine::Engine>, ProtocolError> {
+        self.ensure_run_exists(run_id)?;
         if let Some(proj) = self.resolve_run_spend_project(run_id) {
             if proj != "default" {
-                if let Ok(eng) = self.engine_for_project(&proj) {
-                    return eng;
-                }
+                return self.engine_for_project(&proj);
             }
         }
-        Arc::clone(&self.engine)
+        Ok(self.active_default_engine())
+    }
+
+    /// Resolves `(engine, repo_available)` for store-backed historical reads, stop, close,
+    /// and cleanup. When the run's owning project directory has been removed or unregistered,
+    /// returns `(self.engine, false)` so callers never mutate local git branches in the
+    /// default repository.
+    fn engine_for_run_with_availability(
+        &self,
+        run_id: &RunId,
+    ) -> Result<(Arc<yunta_engine::engine::Engine>, bool), ProtocolError> {
+        self.ensure_run_exists(run_id)?;
+        if let Some(proj) = self.resolve_run_spend_project(run_id) {
+            if proj != "default" {
+                return match self.engine_for_project(&proj) {
+                    Ok(eng) => Ok((eng, true)),
+                    Err(err) if err.code == ErrorCode::NotFound => {
+                        Ok((Arc::clone(&self.engine), false))
+                    }
+                    Err(err) => Err(err),
+                };
+            }
+        }
+        Ok((self.active_default_engine(), true))
+    }
+
+    fn engine_for_run_store_backed(
+        &self,
+        run_id: &RunId,
+    ) -> Result<Arc<yunta_engine::engine::Engine>, ProtocolError> {
+        self.engine_for_run_with_availability(run_id)
+            .map(|(eng, _)| eng)
+    }
+
+    fn prune_owner_for_run(&self, run_id: &RunId) -> yunta_engine::engine::PruneRunOwner {
+        if let Some(proj) = self.resolve_run_spend_project(run_id) {
+            if proj != "default" {
+                return match self.engine_for_project(&proj) {
+                    Ok(eng) => yunta_engine::engine::PruneRunOwner::ProjectRepo(eng),
+                    Err(_) => yunta_engine::engine::PruneRunOwner::OrphanedStoreOnly,
+                };
+            }
+        }
+        yunta_engine::engine::PruneRunOwner::DefaultRepo
     }
 
     async fn spawn_running_initiative_stage_runs(
@@ -4513,15 +5520,15 @@ impl Dispatcher {
                 continue;
             };
             let target_engine = if stage_spec.project_id == "default" {
-                if self
-                    .engine
+                let default_eng = self.active_default_engine();
+                if default_eng
                     .workflows()
                     .get_with_path_scoped(&stage_spec.workflow, None, !remote)
                     .is_err()
                 {
                     continue;
                 }
-                Arc::clone(&self.engine)
+                default_eng
             } else {
                 let Ok(Some(root)) = self.engine.store_arc().get_project(&stage_spec.project_id)
                 else {
@@ -4588,6 +5595,23 @@ impl Dispatcher {
     pub(crate) fn publish_decisions_change(&self, run: &yunta_protocol::views::RunView) {
         broadcast_run_change(&self.shared.events_tx, &self.last_published_rev, run, true);
     }
+}
+
+fn sanitize_local_project_slug(path: &Path) -> String {
+    let raw = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("project");
+    let mut slug = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() || matches!(lower, '-' | '_') {
+            slug.push(lower);
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    slug.trim_matches('-').to_string()
 }
 
 fn canonical_spend_project(project: &str) -> &str {
@@ -4739,7 +5763,11 @@ pub(crate) fn build_initial_subscription_frames(
     } else if let Some(raw_id) = sub.topic.strip_prefix("run:") {
         if !raw_id.contains('/') {
             if let Ok(run_id) = RunId::parse(raw_id) {
-                if let Ok(run) = dispatcher.engine().get_run(&run_id) {
+                let run_opt = dispatcher
+                    .engine_for_run_store_backed(&run_id)
+                    .ok()
+                    .and_then(|eng| eng.get_run(&run_id).ok());
+                if let Some(run) = run_opt {
                     if sub.since_revision.is_none_or(|since| run.revision > since) {
                         let change = RunChange {
                             run_id: run.id.clone(),
@@ -4835,6 +5863,78 @@ pub(crate) fn authorize_subscription_topic(
         ));
     };
     auth.authorize(required)
+}
+
+pub(crate) fn validate_local_project_root_path(raw: &str) -> Result<PathBuf, ProtocolError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ProtocolError::invalid(
+            "invalid_project_root",
+            "initialize `project_root` cannot be empty",
+        ));
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(ProtocolError::invalid(
+            "invalid_project_root",
+            format!("local `project_root` `{trimmed}` must be an absolute path"),
+        ));
+    }
+    let canon = std::fs::canonicalize(path).map_err(|err| {
+        ProtocolError::invalid(
+            "invalid_project_root",
+            format!("cannot resolve local `project_root` `{trimmed}`: {err}"),
+        )
+    })?;
+    if !canon.is_dir() {
+        return Err(ProtocolError::invalid(
+            "invalid_project_root",
+            format!(
+                "local `project_root` `{}` is not a directory",
+                canon.display()
+            ),
+        ));
+    }
+    Ok(canon)
+}
+
+fn normalize_optional_project_id(raw: &mut Option<String>) -> Option<String> {
+    let norm = raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    *raw = norm.clone();
+    norm
+}
+
+fn enforce_auth_project_scope(
+    auth: &AuthContext,
+    target_project: &str,
+    action: &str,
+) -> Result<(), ProtocolError> {
+    if let Some(scoped) = auth.project.as_deref() {
+        if target_project != scoped {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("project_scope_denied"),
+                format!(
+                    "token is scoped to project `{scoped}`; cannot {action} `{target_project}`"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn canonical_config_lock_key(path: &Path) -> PathBuf {
+    path.parent()
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .map(|dir| match path.file_name() {
+            Some(name) => dir.join(name),
+            None => dir,
+        })
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 fn extract_endpoint_host(endpoint: &str) -> Option<String> {

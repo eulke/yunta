@@ -34,6 +34,7 @@ impl ClientCore {
             client_name: name.clone(),
             client_version: version.clone(),
             surface,
+            project_root: None,
         };
         Self {
             client_name: name,
@@ -42,6 +43,14 @@ impl ClientCore {
             next_id: 1,
             last_seen_revisions: BTreeMap::new(),
         }
+    }
+
+    /// Attaches an optional local project root to the `initialize` handshake parameters
+    /// (used exclusively by local Unix socket clients).
+    #[must_use]
+    pub fn with_project_root(mut self, project_root: Option<String>) -> Self {
+        self.surface.project_root = project_root;
+        self
     }
 
     /// Returns the client name advertised in `initialize`.

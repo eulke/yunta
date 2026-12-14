@@ -386,6 +386,7 @@ impl TargetDesktopTransport {
             expected_exe_fingerprint: None,
             skip_upgrade_check: self.upgrade_checked_gen.load(Ordering::Acquire) == expected_gen,
             allow_any_exe: false,
+            project_root: None,
         };
         let (client, outcome) =
             match yunta_client::socket::connect_local_daemon_with_handoff(&opts, || {

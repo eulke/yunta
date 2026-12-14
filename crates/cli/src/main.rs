@@ -163,7 +163,14 @@ fn resolve_remote_target(flags: &GlobalFlags) -> Option<(String, String)> {
     let server = flags
         .server
         .clone()
-        .or_else(|| std::env::var("YUNTA_SERVER").ok().filter(|s| !s.is_empty()))?;
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("YUNTA_SERVER")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })?;
     let token = flags
         .token
         .clone()
@@ -205,7 +212,14 @@ async fn run_login_cmd(
     let Some(server) = flags
         .server
         .clone()
-        .or_else(|| std::env::var("YUNTA_SERVER").ok().filter(|s| !s.is_empty()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("YUNTA_SERVER")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
     else {
         let err = yunta_protocol::error::ProtocolError::invalid(
             "missing_server",
@@ -313,6 +327,7 @@ async fn run_client_command(cli: Cli, stream: StreamContext) -> ExitCode {
         );
         let transport =
             yunta::SocketRpcTransport::new(socket, yunta_domain::event::Surface::Cli, !is_stop)
+                .with_cwd_project_root()
                 .with_quiet_notices(flags.json || flags.tsv)
                 .with_skip_upgrade_check(is_stop);
         let out = execute_parsed(cli, &transport, stream).await;
@@ -372,6 +387,7 @@ async fn run_mcp_stdio(flags: &GlobalFlags) -> ExitCode {
     {
         let transport =
             yunta::SocketRpcTransport::new(socket, yunta_domain::event::Surface::Mcp, true)
+                .with_cwd_project_root()
                 .with_quiet_notices(true);
         let server = yunta_mcp::McpServer::new(transport);
         match server.serve_stdio().await {
@@ -480,6 +496,7 @@ async fn run_tui_target(
     {
         let transport = std::sync::Arc::new(
             yunta::SocketRpcTransport::new(socket, yunta_domain::event::Surface::Tui, true)
+                .with_cwd_project_root()
                 .with_quiet_notices(true),
         );
         let initial =
@@ -918,6 +935,14 @@ async fn run_bridge_cmd(flags: &GlobalFlags, target: &yunta::cli::BridgeTarget) 
 fn run_restore_cmd(flags: &GlobalFlags, source: PathBuf) -> ExitCode {
     use yunta_server::socket::{DaemonBindError, DaemonLock, DaemonLockMetadata};
 
+    let source = if source.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&source))
+            .unwrap_or(source)
+    } else {
+        source
+    };
+
     let socket = flags
         .socket
         .as_deref()
@@ -1059,11 +1084,15 @@ async fn run_migrate_cmd(
                 .as_deref()
                 .map(PathBuf::from)
                 .unwrap_or_else(default_socket_path);
-            let probe = yunta_client::socket::UnixSocketClient::connect(
+            let local_project_root = std::env::current_dir()
+                .ok()
+                .and_then(|cwd| yunta_client::socket::local_project_root_from_cwd(&cwd));
+            let probe = yunta_client::socket::UnixSocketClient::connect_with_project_root(
                 &socket,
                 "yunta",
                 env!("CARGO_PKG_VERSION"),
                 Surface::Cli,
+                local_project_root.as_deref(),
             )
             .await;
             match probe {
@@ -1699,9 +1728,8 @@ fn run_daemon_install(flags: &GlobalFlags, apply: bool, uninstall: bool) -> Exit
 
 #[cfg(unix)]
 async fn run_local_daemon_restart(flags: &GlobalFlags, stream: StreamContext) -> ExitCode {
-    use yunta_domain::event::{RunStatus, Surface};
-    use yunta_protocol::methods::{Method, RunResumeParams};
-    use yunta_protocol::views::{DaemonStatusView, Page, RunView};
+    use yunta_domain::event::Surface;
+    use yunta_protocol::methods::Method;
 
     let socket = flags
         .socket
@@ -1709,7 +1737,9 @@ async fn run_local_daemon_restart(flags: &GlobalFlags, stream: StreamContext) ->
         .map(PathBuf::from)
         .unwrap_or_else(default_socket_path);
 
-    let mut runs_to_resume = Vec::new();
+    // Graceful `daemon.stop` suspends active runs without emitting `RunStopped`, so the
+    // freshly spawned daemon auto-resumes each interrupted `Running` run on its owning
+    // project engine and forge.
     if let Ok(client) = yunta_client::socket::UnixSocketClient::connect(
         &socket,
         "yunta",
@@ -1718,26 +1748,6 @@ async fn run_local_daemon_restart(flags: &GlobalFlags, stream: StreamContext) ->
     )
     .await
     {
-        if let Ok(raw) = client
-            .call_raw(Method::RunList.name(), serde_json::json!({}))
-            .await
-        {
-            if let Ok(page) = serde_json::from_value::<Page<RunView>>(raw) {
-                for run in page.items {
-                    if run.status == RunStatus::Running
-                        && client
-                            .call_raw(
-                                Method::RunStop.name(),
-                                serde_json::json!({ "run_id": run.id }),
-                            )
-                            .await
-                            .is_ok()
-                    {
-                        runs_to_resume.push(run.id);
-                    }
-                }
-            }
-        }
         let previous_pid = yunta_client::socket::read_local_daemon_lock_pid(&socket);
         // best-effort: request graceful shutdown of existing daemon.
         let _ = client
@@ -1767,11 +1777,12 @@ async fn run_local_daemon_restart(flags: &GlobalFlags, stream: StreamContext) ->
     }
 
     let transport = yunta::SocketRpcTransport::new(socket.clone(), Surface::Cli, true)
-        .with_quiet_notices(flags.json)
+        .with_cwd_project_root()
+        .with_quiet_notices(flags.json || flags.tsv)
         .with_skip_upgrade_check(true);
 
-    // Respawn the current binary and verify it answers before resuming parked runs.
-    let mut status_val = match <yunta::SocketRpcTransport as yunta::commands::CliTransport>::invoke(
+    // Respawn the current binary and verify it answers cleanly.
+    let status_val = match <yunta::SocketRpcTransport as yunta::commands::CliTransport>::invoke(
         &transport,
         Method::DaemonStatus,
         serde_json::json!({}),
@@ -1785,50 +1796,14 @@ async fn run_local_daemon_restart(flags: &GlobalFlags, stream: StreamContext) ->
         }
     };
 
-    if !runs_to_resume.is_empty() {
-        for run_id in runs_to_resume {
-            let params = serde_json::to_value(RunResumeParams {
-                run_id: run_id.clone(),
-                runner_override: None,
-                grant_tokens: None,
-                delegated_actor: None,
-            })
-            .unwrap_or_else(|_| serde_json::json!({}));
-            if let Err(err) = <yunta::SocketRpcTransport as yunta::commands::CliTransport>::invoke(
-                &transport,
-                Method::RunResume,
-                params,
-            )
-            .await
-            {
-                if !flags.json {
-                    eprintln!("yunta daemon restart: failed to resume run `{run_id}`: {err}");
-                }
-            }
-        }
-        if let Ok(fresh) = <yunta::SocketRpcTransport as yunta::commands::CliTransport>::invoke(
-            &transport,
-            Method::DaemonStatus,
-            serde_json::json!({}),
-        )
-        .await
-        {
-            status_val = fresh;
-        }
-    }
-
-    if flags.json {
-        let pretty = serde_json::to_string_pretty(&status_val).unwrap_or_default();
-        println!("{pretty}");
-        return ExitCode::SUCCESS;
-    }
-
-    if let Ok(status) = serde_json::from_value::<DaemonStatusView>(status_val) {
-        let doc = yunta_render::views::render_daemon_status(&status);
-        let rendered = yunta::commands::draw_doc(&doc, flags, false, stream);
-        print!("{rendered}");
-    }
-    ExitCode::SUCCESS
+    let out = yunta::commands::format_method_output(
+        Method::DaemonStatus,
+        &status_val,
+        flags,
+        stream,
+        None,
+    );
+    emit_cli_output(&out)
 }
 
 #[cfg(unix)]
@@ -2092,9 +2067,24 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         }
     };
 
-    let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let raw_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let person_dir = default_person_dir();
     let data_dir = default_data_dir();
+    let resolved_cwd = yunta_engine::workflows::resolve_local_project_root(&raw_cwd);
+    let project_root = if raw_cwd.parent().is_none()
+        || yunta_engine::workflows::is_unsafe_implicit_init_root(&resolved_cwd, &person_dir)
+    {
+        // Service managers (`launchd` / `systemd`) and Finder launches often start in `/`
+        // or `$HOME`. Anchor the fallback default root at a dedicated workspace directory
+        // under `data_dir` so `project_root/.yunta/config.yaml` never collides with the
+        // personal configuration file at `~/.yunta/config.yaml`.
+        let fallback = data_dir.join("default-workspace");
+        // best-effort: ensure dedicated fallback default workspace directory exists.
+        let _ = tokio::fs::create_dir_all(&fallback).await;
+        fallback
+    } else {
+        resolved_cwd
+    };
     let effective_cfg = yunta_engine::engine::load_effective_config(&project_root, &person_dir);
     let external_sandbox = effective_cfg.sandbox_external;
 
@@ -2106,7 +2096,10 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
 
     let _log_guard = yunta_server::logging::init_daemon_logging(&data_dir).ok();
 
-    let forge = build_production_forge(&project_root, &effective_cfg);
+    let forge_factory: Arc<dyn yunta_forge::port::ForgeFactory> = Arc::new(
+        ProductionForgeFactory::new(PathBuf::from("/etc/yunta/config.yaml"), person_dir.clone()),
+    );
+    let forge = forge_factory.build_for_project(&project_root);
     let clock: yunta_engine::engine::Clock =
         Arc::new(|| Timestamp::from_millis(jiff::Timestamp::now().as_millisecond()));
     let actor_id = std::env::var("USER").unwrap_or_else(|_| "person".to_string());
@@ -2461,6 +2454,7 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
             actor_id,
             external_sandbox,
             forge,
+            forge_factory: Some(Arc::clone(&forge_factory)),
             clock,
             runtime_cfg,
             reason: reason.clone(),
@@ -2559,6 +2553,7 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
             return ExitCode::from(1);
         }
     };
+    engine.set_forge_factory(Arc::clone(&forge_factory));
 
     let dispatcher = match yunta_server::dispatch::Dispatcher::with_policy_manager(
         Arc::clone(&engine),
@@ -2761,22 +2756,62 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
 }
 
 #[cfg(unix)]
-fn build_production_forge(
+struct ProductionForgeFactory {
+    machine_config_path: PathBuf,
+    person_dir: PathBuf,
+}
+
+#[cfg(unix)]
+impl ProductionForgeFactory {
+    fn new(machine_config_path: PathBuf, person_dir: PathBuf) -> Self {
+        Self {
+            machine_config_path,
+            person_dir,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl yunta_forge::port::ForgeFactory for ProductionForgeFactory {
+    fn build_for_project(
+        &self,
+        project_root: &std::path::Path,
+    ) -> std::sync::Arc<dyn yunta_forge::port::ForgePort> {
+        build_production_forge_for_project(
+            project_root,
+            &self.machine_config_path,
+            &self.person_dir,
+        )
+    }
+}
+
+#[cfg(unix)]
+fn build_production_forge_for_project(
     project_root: &std::path::Path,
-    cfg: &yunta_domain::config::Config,
+    machine_config_path: &std::path::Path,
+    person_dir: &std::path::Path,
 ) -> std::sync::Arc<dyn yunta_forge::port::ForgePort> {
     use std::sync::Arc;
     use yunta_forge::github::{parse_github_owner_repo, GitHubForge, GitHubForgeConfig};
     use yunta_forge::port::UnconfiguredForge;
 
-    if !cfg.forge.kind.eq_ignore_ascii_case("github") {
+    let effective_cfg = yunta_engine::engine::load_effective_config_with_machine_path(
+        machine_config_path,
+        project_root,
+        person_dir,
+    );
+    if !effective_cfg.forge.kind.eq_ignore_ascii_case("github") {
         return Arc::new(UnconfiguredForge::new(format!(
             "forge kind `{}` is not supported; configure `forge.kind: github`",
-            cfg.forge.kind
+            effective_cfg.forge.kind
         )));
     }
 
-    let token = cfg
+    // Resolve `forge.token` STRICTLY from trusted Machine/Person config layers (never from
+    // untrusted Project `.yunta/config.yaml`) or daemon environment variables.
+    let trusted_cfg =
+        yunta_engine::engine::load_trusted_machine_person_config(machine_config_path, person_dir);
+    let token = trusted_cfg
         .forge
         .token
         .as_ref()
@@ -2792,20 +2827,19 @@ fn build_production_forge(
                 .filter(|v| !v.trim().is_empty())
         });
 
-    let repo_slug =
-        cfg.forge.repo.clone().or_else(|| {
-            yunta_engine::engine::resolve_git_remote_url(project_root, &cfg.forge.remote)
-        });
+    let repo_slug = effective_cfg.forge.repo.clone().or_else(|| {
+        yunta_engine::engine::resolve_git_remote_url(project_root, &effective_cfg.forge.remote)
+    });
 
     let Some(token) = token else {
         return Arc::new(UnconfiguredForge::new(
-            "forge token not configured; set `forge.token` in `.yunta/config.yaml` or export `GITHUB_TOKEN`",
+            "forge token not configured; set `forge.token` in `~/.yunta/config.yaml` or export `GITHUB_TOKEN`",
         ));
     };
     let Some((owner, repo)) = repo_slug.as_deref().and_then(parse_github_owner_repo) else {
         return Arc::new(UnconfiguredForge::new(format!(
             "cannot determine GitHub owner/repo from `forge.repo` or git remote `{}`; set `forge.repo: owner/repo` in `.yunta/config.yaml`",
-            cfg.forge.remote
+            effective_cfg.forge.remote
         )));
     };
 

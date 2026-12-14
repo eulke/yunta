@@ -639,6 +639,7 @@ nodes:
                 expected_exe_fingerprint: None,
                 skip_upgrade_check: true,
                 allow_any_exe: false,
+                project_root: None,
             },
             || false,
         )
@@ -1209,6 +1210,7 @@ nodes:
                     expected_exe_fingerprint: None,
                     skip_upgrade_check: true,
                     allow_any_exe: false,
+                    project_root: None,
                 },
                 || false,
             )

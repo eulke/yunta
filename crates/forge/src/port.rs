@@ -1,6 +1,7 @@
 //! Forge port abstraction for pull requests, external gate polling, and test doubles.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -121,6 +122,33 @@ pub trait ForgePort: Send + Sync {
             )));
         }
         Ok(format!("merge-{number}-{expected_head_sha}"))
+    }
+}
+
+/// Factory constructing a project-scoped [`ForgePort`] for a given repository root.
+pub trait ForgeFactory: Send + Sync {
+    /// Builds the [`ForgePort`] adapter targeting `project_root`.
+    fn build_for_project(&self, project_root: &Path) -> Arc<dyn ForgePort>;
+}
+
+/// [`ForgeFactory`] always returning the same pre-built [`ForgePort`] instance
+/// (used by tests and single-forge embeddings).
+#[derive(Clone)]
+pub struct StaticForgeFactory {
+    forge: Arc<dyn ForgePort>,
+}
+
+impl StaticForgeFactory {
+    /// Wraps `forge` so every project root resolves to `forge`.
+    #[must_use]
+    pub fn new(forge: Arc<dyn ForgePort>) -> Self {
+        Self { forge }
+    }
+}
+
+impl ForgeFactory for StaticForgeFactory {
+    fn build_for_project(&self, _project_root: &Path) -> Arc<dyn ForgePort> {
+        Arc::clone(&self.forge)
     }
 }
 

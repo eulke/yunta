@@ -612,6 +612,7 @@ async fn daemon_stop_only_if_idle_protects_clients_and_web_sessions_and_single_s
         expected_exe_fingerprint: None,
         skip_upgrade_check: true,
         allow_any_exe: false,
+        project_root: None,
     };
     let (client1, _) = connect_local_daemon_with_handoff(&opts, || false)
         .await

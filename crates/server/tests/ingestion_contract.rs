@@ -618,6 +618,16 @@ async fn packs_require_signature_and_adoption_levels_0_to_1_enforce_policy_ceili
 
     // Non-default `project_id` flows through `PreparedIngestItem` into BOTH `RunCreated.spend_project`
     // AND `run_starters.project_id`, surviving a full `rebuild_projections()`!
+    let _: serde_json::Value = client
+        .call_raw(
+            "project.add",
+            serde_json::json!({
+                "name": "payments",
+                "path": dispatcher.engine().project_root().display().to_string(),
+            }),
+        )
+        .await
+        .unwrap();
     let payments_env = WorkItemEnvelope {
         source: WorkItemSource::Github,
         external_id: "acme/app#1000".into(),

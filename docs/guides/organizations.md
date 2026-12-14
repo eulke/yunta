@@ -11,7 +11,7 @@ An organization policy sits above project and person configuration layers and ex
 - `permissions_paths_deny`, `guards_required`, `ask_floor`, `sandbox_external_forbid`, and `packs_publishers_allow` enforce repository write denials, mandatory guard commands, unbypassable approval gates, native confinement requirements, and permitted pack publishers.
 - `execution` (`local` or `remote_only`) forces sensitive repositories to execute exclusively on the team server.
 - `no_self_approval` persists run starters in SQLite so the actor who started a run cannot resolve its approval gates even across daemon restarts.
-- `max_tokens_per_run`, `daily_spend_ceiling_cents`, `monthly_spend_ceiling_cents` (persisted in SQLite with automatic UTC midnight and month-boundary rollover), and `rate_limit_per_minute` cap run cost and request bursts.
+- `max_tokens_per_run`, `daily_spend_ceiling_cents`, `monthly_spend_ceiling_cents` (tracked per registered project—including auto-registered local git repositories—in the control store with automatic UTC midnight and month-boundary rollover; pair with `execution: remote_only` when strict centralized enforcement on the team server is required), and `rate_limit_per_minute` cap run cost and request bursts.
 - `redaction_patterns` adds regular expressions to the secret filter across daemon logs, `daemon.diagnose`, and command outputs.
 - `metrics_allowed` and `learning_allowed` toggle aggregate metrics (`GET /metrics`) and learning independently.
 

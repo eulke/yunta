@@ -99,6 +99,19 @@ impl UnixSocketClient {
         client_version: &str,
         surface: yunta_protocol::views::RunViewSurface,
     ) -> Result<Self, ProtocolError> {
+        Self::connect_with_project_root(socket_path, client_name, client_version, surface, None)
+            .await
+    }
+
+    /// Connects to `socket_path` and completes the `initialize` handshake with an optional
+    /// local `project_root` (ignoring `/` so Finder/Dock launches never pin to filesystem root).
+    pub async fn connect_with_project_root(
+        socket_path: &Path,
+        client_name: &str,
+        client_version: &str,
+        surface: yunta_protocol::views::RunViewSurface,
+        project_root: Option<&Path>,
+    ) -> Result<Self, ProtocolError> {
         let stream = UnixStream::connect(socket_path).await.map_err(|e| {
             ProtocolError::new(
                 ErrorCode::Unavailable,
@@ -109,7 +122,14 @@ impl UnixSocketClient {
                 ),
             )
         })?;
-        Self::connect_stream(stream, client_name, client_version, surface).await
+        Self::connect_stream_with_project_root(
+            stream,
+            client_name,
+            client_version,
+            surface,
+            project_root,
+        )
+        .await
     }
 
     /// Completes the `initialize` handshake directly over an already-connected `UnixStream`
@@ -119,6 +139,19 @@ impl UnixSocketClient {
         client_name: &str,
         client_version: &str,
         surface: yunta_protocol::views::RunViewSurface,
+    ) -> Result<Self, ProtocolError> {
+        Self::connect_stream_with_project_root(stream, client_name, client_version, surface, None)
+            .await
+    }
+
+    /// Completes the `initialize` handshake over `stream`, advertising an optional local
+    /// `project_root` (suppressing `/` so Finder/Dock launches never send filesystem root).
+    pub async fn connect_stream_with_project_root(
+        stream: UnixStream,
+        client_name: &str,
+        client_version: &str,
+        surface: yunta_protocol::views::RunViewSurface,
+        project_root: Option<&Path>,
     ) -> Result<Self, ProtocolError> {
         let (read_half, mut write_half) = stream.into_split();
         let (write_tx, mut write_rx) = mpsc::unbounded_channel::<String>();
@@ -197,7 +230,11 @@ impl UnixSocketClient {
             notify_reader.notify_one();
         });
 
-        let mut core = ClientCore::new(client_name, client_version, surface);
+        let wire_project_root = project_root
+            .and_then(local_project_root_from_cwd)
+            .map(|p| p.display().to_string());
+        let mut core = ClientCore::new(client_name, client_version, surface)
+            .with_project_root(wire_project_root);
         let init_req = core.build_initialize()?;
         let placeholder_info = InitializeResult {
             protocol_version: yunta_protocol::methods::PROTOCOL_VERSION,
@@ -381,6 +418,57 @@ fn fail_all_pending(pending: &Mutex<HashMap<RpcId, oneshot::Sender<RpcResponse>>
             ProtocolError::new(ErrorCode::Unavailable, Some("daemon_disconnected"), message),
         ));
     }
+}
+
+/// Resolves the canonical local project root for `cwd` by walking ancestors to the nearest
+/// `.git` directory or git worktree file, falling back to canonicalized `cwd` outside git.
+#[cfg(unix)]
+#[must_use]
+pub fn resolve_local_project_root(cwd: &Path) -> PathBuf {
+    let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    for ancestor in canonical.ancestors() {
+        if std::fs::symlink_metadata(ancestor.join(".git")).is_ok() {
+            return ancestor.to_path_buf();
+        }
+    }
+    canonical
+}
+
+/// Resolves the local project root to advertise over Unix socket `initialize` from `cwd`,
+/// returning `None` when `cwd` resolves to filesystem root `/` (such as macOS Finder/Dock launch).
+#[cfg(unix)]
+#[must_use]
+pub fn local_project_root_from_cwd(cwd: &Path) -> Option<PathBuf> {
+    let resolved = resolve_local_project_root(cwd);
+    if resolved == Path::new("/") {
+        None
+    } else {
+        Some(resolved)
+    }
+}
+
+/// Returns `true` when `path` (or its resolved git repository root) is filesystem root `/` or
+/// the user's home directory, making it unsafe as an implicit `project.init` root even when
+/// `$HOME/.git` exists for a dotfiles repository.
+#[cfg(unix)]
+#[must_use]
+pub fn is_unsafe_implicit_project_root(path: &Path) -> bool {
+    let resolved = resolve_local_project_root(path);
+    let canonical = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    if canonical == Path::new("/") {
+        return true;
+    }
+    let home_from_env = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+    if home_from_env.as_deref() == Some(canonical.as_path()) {
+        return true;
+    }
+    let home_from_dirs = directories::BaseDirs::new()
+        .map(|d| d.home_dir().to_path_buf())
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+    home_from_dirs.as_deref() == Some(canonical.as_path())
 }
 
 /// Default local daemon Unix socket path (`$YUNTA_SOCKET`, else `~/.yunta/daemon.sock`).
@@ -761,10 +849,40 @@ pub async fn wait_for_local_daemon_stop(
 }
 
 #[cfg(unix)]
+fn safe_daemon_spawn_dir(preferred: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = preferred {
+        let resolved = resolve_local_project_root(dir);
+        if resolved != Path::new("/") && resolved.is_dir() {
+            return Some(resolved);
+        }
+    }
+    let cwd_is_root = std::env::current_dir()
+        .ok()
+        .is_some_and(|cwd| cwd == Path::new("/"));
+    if cwd_is_root {
+        if let Some(home) = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir() && p != Path::new("/"))
+        {
+            return Some(home);
+        }
+        if let Some(home) = directories::BaseDirs::new()
+            .map(|d| d.home_dir().to_path_buf())
+            .filter(|p| p.is_dir() && p != Path::new("/"))
+        {
+            return Some(home);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
 fn spawn_local_daemon_process(
     exe: &Path,
     socket_path: &Path,
     idle_exit: &str,
+    working_dir: Option<&Path>,
 ) -> std::io::Result<std::process::Child> {
     let mut cmd = std::process::Command::new(exe);
     cmd.args([
@@ -778,6 +896,9 @@ fn spawn_local_daemon_process(
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::null())
     .stderr(std::process::Stdio::null());
+    if let Some(dir) = safe_daemon_spawn_dir(working_dir) {
+        cmd.current_dir(dir);
+    }
     cmd.spawn()
 }
 
@@ -793,6 +914,28 @@ pub async fn connect_or_spawn_local_stream(
     idle_exit: &str,
     auto_start: bool,
     spawn_allowed: bool,
+    should_abort: impl Fn() -> bool,
+) -> Result<UnixStream, ProtocolError> {
+    connect_or_spawn_local_stream_in_dir(
+        socket_path,
+        yunta_bin,
+        idle_exit,
+        auto_start,
+        spawn_allowed,
+        None,
+        should_abort,
+    )
+    .await
+}
+
+#[cfg(unix)]
+async fn connect_or_spawn_local_stream_in_dir(
+    socket_path: &Path,
+    yunta_bin: Option<&Path>,
+    idle_exit: &str,
+    auto_start: bool,
+    spawn_allowed: bool,
+    working_dir: Option<&Path>,
     should_abort: impl Fn() -> bool,
 ) -> Result<UnixStream, ProtocolError> {
     use std::io::ErrorKind;
@@ -892,17 +1035,19 @@ pub async fn connect_or_spawn_local_stream(
         None
     } else {
         Some(
-            spawn_local_daemon_process(&exe, socket_path, idle_exit).map_err(|err| {
-                ProtocolError::new(
-                    ErrorCode::Unavailable,
-                    Some("daemon_spawn_failed"),
-                    format!(
-                        "failed to auto-start `{}` for `{}`: {err}",
-                        exe.display(),
-                        socket_path.display()
-                    ),
-                )
-            })?,
+            spawn_local_daemon_process(&exe, socket_path, idle_exit, working_dir).map_err(
+                |err| {
+                    ProtocolError::new(
+                        ErrorCode::Unavailable,
+                        Some("daemon_spawn_failed"),
+                        format!(
+                            "failed to auto-start `{}` for `{}`: {err}",
+                            exe.display(),
+                            socket_path.display()
+                        ),
+                    )
+                },
+            )?,
         )
     });
 
@@ -935,7 +1080,9 @@ pub async fn connect_or_spawn_local_stream(
             };
             if should_respawn {
                 retried_spawn = true;
-                if let Ok(new_child) = spawn_local_daemon_process(&exe, socket_path, idle_exit) {
+                if let Ok(new_child) =
+                    spawn_local_daemon_process(&exe, socket_path, idle_exit, working_dir)
+                {
                     spawned_child.0 = Some(new_child);
                 }
             }
@@ -987,6 +1134,8 @@ pub struct LocalDaemonConnectOptions {
     /// Allow replacing a stale idle daemon even when `server_exe != expected_exe`
     /// (also enabled when `YUNTA_HANDOFF_ANY_EXE=1`).
     pub allow_any_exe: bool,
+    /// Optional local project root advertised over Unix socket `initialize` (never `/`).
+    pub project_root: Option<PathBuf>,
 }
 
 /// Outcome of the stale-daemon handoff check performed on local connection.
@@ -1021,40 +1170,49 @@ pub async fn connect_local_daemon_with_handoff(
         exe_path: Option<String>,
     }
 
+    let effective_project_root = opts
+        .project_root
+        .as_deref()
+        .and_then(local_project_root_from_cwd);
+
     // 1. Connect + single concurrent-handoff retry if another client stopped a stale daemon mid-handshake.
-    let stream = connect_or_spawn_local_stream(
+    let stream = connect_or_spawn_local_stream_in_dir(
         &opts.socket_path,
         opts.daemon_exe.as_deref(),
         &opts.auto_spawn_idle_exit,
         opts.auto_start,
         true,
+        effective_project_root.as_deref(),
         &should_abort,
     )
     .await?;
-    let fresh = match UnixSocketClient::connect_stream(
+    let fresh = match UnixSocketClient::connect_stream_with_project_root(
         stream,
         &opts.client_name,
         &opts.client_version,
         opts.surface,
+        effective_project_root.as_deref(),
     )
     .await
     {
         Ok(client) => client,
         Err(err) if err.code == ErrorCode::Unavailable && opts.auto_start && !should_abort() => {
-            let retry_stream = connect_or_spawn_local_stream(
+            let retry_stream = connect_or_spawn_local_stream_in_dir(
                 &opts.socket_path,
                 opts.daemon_exe.as_deref(),
                 &opts.auto_spawn_idle_exit,
                 opts.auto_start,
                 true,
+                effective_project_root.as_deref(),
                 &should_abort,
             )
             .await?;
-            UnixSocketClient::connect_stream(
+            UnixSocketClient::connect_stream_with_project_root(
                 retry_stream,
                 &opts.client_name,
                 &opts.client_version,
                 opts.surface,
+                effective_project_root.as_deref(),
             )
             .await?
         }
@@ -1220,20 +1378,22 @@ pub async fn connect_local_daemon_with_handoff(
                         ));
                     }
                 };
-                let next_stream = connect_or_spawn_local_stream(
+                let next_stream = connect_or_spawn_local_stream_in_dir(
                     &opts.socket_path,
                     Some(target_bin.as_path()),
                     &opts.auto_spawn_idle_exit,
                     true,
                     spawn_allowed,
+                    effective_project_root.as_deref(),
                     &should_abort,
                 )
                 .await?;
-                let reconnected = UnixSocketClient::connect_stream(
+                let reconnected = UnixSocketClient::connect_stream_with_project_root(
                     next_stream,
                     &opts.client_name,
                     &opts.client_version,
                     opts.surface,
+                    effective_project_root.as_deref(),
                 )
                 .await?;
                 let reason = if is_pre_build_id {
@@ -1594,6 +1754,49 @@ mod tests {
         assert!(
             matches!(try_acquire_spawn_lock(&sock), SpawnLockAttempt::Acquired(_)),
             "caller must acquire spawn lock after first guard drops"
+        );
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn local_project_root_resolves_git_toplevel_and_guards_filesystem_root() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "yunta-project-root-test-{}-{nanos}",
+            std::process::id(),
+        ));
+        let repo = dir.join("repo-a");
+        let nested = repo.join("crates/sub/deep");
+        std::fs::create_dir_all(repo.join(".git")).expect("create .git dir");
+        std::fs::create_dir_all(&nested).expect("create nested subdir");
+
+        let wt = dir.join("worktree-b");
+        let wt_nested = wt.join("src");
+        std::fs::create_dir_all(&wt_nested).expect("create worktree subdir");
+        std::fs::write(wt.join(".git"), "gitdir: ../repo-a/.git/worktrees/b\n")
+            .expect("create .git worktree file");
+
+        let expected_repo = std::fs::canonicalize(&repo).expect("canon repo");
+        assert_eq!(resolve_local_project_root(&nested), expected_repo);
+        assert_eq!(
+            local_project_root_from_cwd(&nested),
+            Some(expected_repo.clone())
+        );
+
+        let expected_wt = std::fs::canonicalize(&wt).expect("canon worktree");
+        assert_eq!(resolve_local_project_root(&wt_nested), expected_wt);
+
+        // macOS Finder/Dock launch guard: `/` never becomes an implicit project root.
+        assert_eq!(local_project_root_from_cwd(Path::new("/")), None);
+        assert!(is_unsafe_implicit_project_root(Path::new("/")));
+        assert!(!is_unsafe_implicit_project_root(&expected_repo));
+        assert_eq!(
+            safe_daemon_spawn_dir(Some(&expected_repo)),
+            Some(expected_repo)
         );
 
         drop(std::fs::remove_dir_all(&dir));
