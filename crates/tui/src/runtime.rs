@@ -21,9 +21,9 @@ use surco_tty::{KeyCode, RawOptions, RawTerminal, Reader, TtyEvent};
 use tokio::sync::{broadcast, mpsc};
 use yunta_client::core::ClientCore;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
-use yunta_protocol::methods::Method;
+use yunta_protocol::methods::{Method, Role};
 use yunta_protocol::rpc::RpcNotification;
-use yunta_protocol::views::{RunView, RunViewSurface};
+use yunta_protocol::views::{DaemonStatusView, RunView, RunViewSurface};
 use yunta_render::plan::{format_plan_review_message, PlanReviewMessage};
 
 use crate::backend::SurcoTtyBackend;
@@ -40,6 +40,10 @@ const PUSH_REDRAW_COALESCE_MS: u64 = 60;
 /// the second press as an OS auto-repeat burst on an armed confirmation (`250..500 ms` initial
 /// OS repeat delay + `33..80 ms` repeat cadence).
 const ENTER_REPEAT_GUARD_MS: u64 = 600;
+
+/// Background polling interval in milliseconds while the daemon reports Maintenance Mode
+/// so recovery triggered from another client clears the TUI automatically.
+const MAINTENANCE_POLL_INTERVAL_MS: u64 = 5_000;
 
 /// Connection lifecycle and push notification events delivered by a [`TuiTransport`].
 #[derive(Debug, Clone)]
@@ -138,6 +142,7 @@ pub struct DaemonPerformer<T: TuiTransport + 'static> {
     resync_needed: Arc<AtomicBool>,
     disconnect_epoch: Arc<AtomicU64>,
     resync_lock: Arc<tokio::sync::Mutex<()>>,
+    last_emitted_role: Arc<Mutex<Option<Role>>>,
 }
 
 impl<T: TuiTransport + 'static> DaemonPerformer<T> {
@@ -148,6 +153,7 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
         let resync_needed = Arc::new(AtomicBool::new(false));
         let disconnect_epoch = Arc::new(AtomicU64::new(0));
         let resync_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let last_emitted_role = Arc::new(Mutex::new(None));
         let (watch_tx, mut watch_rx) = mpsc::unbounded_channel::<WatchRequest>();
 
         // Single serialized actor prevents rapid Run A -> B -> A switches from racing
@@ -190,11 +196,13 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
             resync_needed,
             disconnect_epoch,
             resync_lock,
+            last_emitted_role,
         }
     }
 
     /// Starts the background subscription pump once for `news_tx`.
     pub fn ensure_subscription_pump(&self, news_tx: &mpsc::UnboundedSender<News>) {
+        emit_connected_role_if_changed(self.transport.as_ref(), &self.last_emitted_role, news_tx);
         if self
             .pump_started
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -217,9 +225,11 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
         let resync_needed = Arc::clone(&self.resync_needed);
         let disconnect_epoch = Arc::clone(&self.disconnect_epoch);
         let resync_lock = Arc::clone(&self.resync_lock);
+        let last_role = Arc::clone(&self.last_emitted_role);
         let mail = news_tx.clone();
         self.runtime.spawn(async move {
             subscribe_global_topics(tx.as_ref()).await;
+            emit_connected_role_if_changed(tx.as_ref(), &last_role, &mail);
             let mut core =
                 ClientCore::new("yunta-tui", env!("CARGO_PKG_VERSION"), RunViewSurface::Tui);
 
@@ -236,6 +246,7 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                                 &resync_needed,
                                 &disconnect_epoch,
                                 &resync_lock,
+                                &last_role,
                                 true,
                                 &mail,
                             )
@@ -253,6 +264,7 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                         }
                         Ok(TransportEvent::Reconnected) => {
                             subscribe_global_topics(tx.as_ref()).await;
+                            emit_connected_role_if_changed(tx.as_ref(), &last_role, &mail);
                             resubscribe_watched_run(tx.as_ref(), &watched).await;
                             resync_after_lag(
                                 tx.as_ref(),
@@ -260,6 +272,7 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                                 &resync_needed,
                                 &disconnect_epoch,
                                 &resync_lock,
+                                &last_role,
                                 true,
                                 &mail,
                             )
@@ -272,6 +285,7 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                                 &resync_needed,
                                 &disconnect_epoch,
                                 &resync_lock,
+                                &last_role,
                                 true,
                                 &mail,
                             )
@@ -303,6 +317,7 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                                 &resync_needed,
                                 &disconnect_epoch,
                                 &resync_lock,
+                                &last_role,
                                 true,
                                 &mail,
                             )
@@ -340,23 +355,28 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
         if let Some(run_id) = effect.target_run_id() {
             self.watch_run_topics(run_id.as_str().to_string(), None);
         }
-        if matches!(effect, Effect::ListRuns { all: true })
-            && self.resync_needed.load(Ordering::Acquire)
+        if matches!(
+            effect,
+            Effect::ListRuns { all: true } | Effect::GetDaemonStatus
+        ) && self.resync_needed.load(Ordering::Acquire)
         {
             let tx = Arc::clone(&self.transport);
             let watched = Arc::clone(&self.watched_run);
             let resync_needed = Arc::clone(&self.resync_needed);
             let disconnect_epoch = Arc::clone(&self.disconnect_epoch);
             let resync_lock = Arc::clone(&self.resync_lock);
+            let last_role = Arc::clone(&self.last_emitted_role);
             let mail = news_tx.clone();
             self.runtime.spawn(async move {
-                resync_after_lag(
+                resync_after_lag_inner(
                     tx.as_ref(),
                     &watched,
                     &resync_needed,
                     &disconnect_epoch,
                     &resync_lock,
+                    &last_role,
                     false,
+                    true,
                     &mail,
                 )
                 .await;
@@ -365,9 +385,11 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
         }
         let tx = Arc::clone(&self.transport);
         let watch_tx = self.watch_tx.clone();
+        let last_role = Arc::clone(&self.last_emitted_role);
         let mail = news_tx.clone();
         self.runtime.spawn(async move {
             let news = execute_effect(tx.as_ref(), effect).await;
+            emit_connected_role_if_changed(tx.as_ref(), &last_role, &mail);
             if let News::RunStarted(ref run) | News::RunLoaded(ref run) = news {
                 // best-effort: route newly started/loaded run through serialized topic actor.
                 let _ = watch_tx.send(WatchRequest {
@@ -409,16 +431,62 @@ async fn resubscribe_watched_run(tx: &dyn TuiTransport, watched_run: &Arc<Mutex<
     }
 }
 
+fn emit_connected_role_if_changed(
+    tx: &dyn TuiTransport,
+    last_role: &Arc<Mutex<Option<Role>>>,
+    mail: &mpsc::UnboundedSender<News>,
+) {
+    let current = tx.connected_role();
+    if let Ok(mut guard) = last_role.lock() {
+        if *guard != current {
+            *guard = current;
+            // best-effort: deliver negotiated RBAC role to UI state machine.
+            let _ = mail.send(News::ConnectedRole(current));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn resync_after_lag(
     tx: &dyn TuiTransport,
     watched_run: &Arc<Mutex<Option<String>>>,
     resync_needed: &Arc<AtomicBool>,
     disconnect_epoch: &Arc<AtomicU64>,
     resync_lock: &Arc<tokio::sync::Mutex<()>>,
+    last_role: &Arc<Mutex<Option<Role>>>,
     emit_connected_progress: bool,
     mail: &mpsc::UnboundedSender<News>,
 ) {
+    resync_after_lag_inner(
+        tx,
+        watched_run,
+        resync_needed,
+        disconnect_epoch,
+        resync_lock,
+        last_role,
+        emit_connected_progress,
+        false,
+        mail,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resync_after_lag_inner(
+    tx: &dyn TuiTransport,
+    watched_run: &Arc<Mutex<Option<String>>>,
+    resync_needed: &Arc<AtomicBool>,
+    disconnect_epoch: &Arc<AtomicU64>,
+    resync_lock: &Arc<tokio::sync::Mutex<()>>,
+    last_role: &Arc<Mutex<Option<Role>>>,
+    emit_connected_progress: bool,
+    only_if_needed: bool,
+    mail: &mpsc::UnboundedSender<News>,
+) {
     let _serial_guard = resync_lock.lock().await;
+    if only_if_needed && !resync_needed.load(Ordering::Acquire) {
+        return;
+    }
     let start_epoch = disconnect_epoch.load(Ordering::Acquire);
     resync_needed.store(true, Ordering::Release);
     if emit_connected_progress {
@@ -432,12 +500,46 @@ async fn resync_after_lag(
             detail: Some("Event stream lagged; resyncing snapshots.".to_string()),
         });
     }
+
+    // Check live `daemon.status` first so Maintenance Mode stays cleanly Connected
+    // and refreshes only `migration.plan` instead of hammering blocked run queries.
+    if let Ok(val) = tx.invoke(Method::DaemonStatus, json!({})).await {
+        if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
+            resync_needed.store(true, Ordering::Release);
+            return;
+        }
+        emit_connected_role_if_changed(tx, last_role, mail);
+        if let Ok(status) = serde_json::from_value::<DaemonStatusView>(val) {
+            let in_maintenance = status.maintenance_reason.is_some();
+            // best-effort: refresh live daemon status and maintenance_reason.
+            let _ = mail.send(News::DaemonStatus(status));
+            if in_maintenance {
+                let plan_news = execute_effect(tx, Effect::LoadMigrationPlan).await;
+                if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
+                    resync_needed.store(true, Ordering::Release);
+                    return;
+                }
+                // best-effort: deliver refreshed migration plan while in Maintenance Mode.
+                let _ = mail.send(plan_news);
+                resync_needed.store(false, Ordering::Release);
+                // best-effort: stay connected and clear resyncing guard during Maintenance Mode.
+                let _ = mail.send(News::ConnectionChanged {
+                    connected: true,
+                    resyncing: false,
+                    detail: None,
+                });
+                return;
+            }
+        }
+    }
+
     match tx.invoke(Method::RunList, json!({ "all": true })).await {
         Ok(val) => {
             if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
                 resync_needed.store(true, Ordering::Release);
                 return;
             }
+            emit_connected_role_if_changed(tx, last_role, mail);
             let news = Effect::ListRuns { all: true }.decode_response(val);
             if matches!(news, News::Error(_)) {
                 resync_needed.store(true, Ordering::Release);
@@ -447,6 +549,34 @@ async fn resync_after_lag(
             }
             // best-effort: receiver may close during shutdown.
             let _ = mail.send(news);
+        }
+        Err(err)
+            if err.code == ErrorCode::Unavailable
+                && err.rule.as_deref() == Some("migration_required") =>
+        {
+            if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
+                resync_needed.store(true, Ordering::Release);
+                return;
+            }
+            emit_connected_role_if_changed(tx, last_role, mail);
+            let status_news = execute_effect(tx, Effect::GetDaemonStatus).await;
+            let plan_news = execute_effect(tx, Effect::LoadMigrationPlan).await;
+            if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
+                resync_needed.store(true, Ordering::Release);
+                return;
+            }
+            // best-effort: deliver maintenance status and plan cleanly without dropping connection.
+            let _ = mail.send(status_news);
+            // best-effort: deliver maintenance plan cleanly without dropping connection.
+            let _ = mail.send(plan_news);
+            resync_needed.store(false, Ordering::Release);
+            // best-effort: stay connected in Maintenance Mode.
+            let _ = mail.send(News::ConnectionChanged {
+                connected: true,
+                resyncing: false,
+                detail: None,
+            });
+            return;
         }
         Err(err) => {
             resync_needed.store(true, Ordering::Release);
@@ -768,6 +898,31 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
     match transport.invoke(method, params).await {
         Ok(val) => effect.decode_response(val),
         Err(err) => match (&effect, err.code) {
+            (
+                Effect::RunPreflight {
+                    request_id,
+                    workflow,
+                    ..
+                },
+                _,
+            ) => News::PreflightFailed {
+                request_id: *request_id,
+                workflow: workflow.clone(),
+                error: err,
+            },
+            (Effect::StartRun { .. }, _) => News::StartRunFailed(err),
+            (Effect::PreviewProjectInit, _) => News::ProjectInitFailed {
+                dry_run: true,
+                error: err,
+            },
+            (Effect::InitProject { .. }, _) => News::ProjectInitFailed {
+                dry_run: false,
+                error: err,
+            },
+            (Effect::LoadMigrationPlan | Effect::ApplyMigrations { .. }, _) => {
+                News::MigrationFailed(err)
+            }
+            (Effect::GetProviderModels, _) => News::ProviderModelsFailed(err),
             (Effect::GetMetricsSummary, ErrorCode::Forbidden | ErrorCode::Refused) => {
                 News::MetricsPolicyDisabled(err.fix)
             }
@@ -889,12 +1044,27 @@ async fn event_loop<T: TuiTransport + 'static>(
     // True throttle deadline: stays fixed across back-to-back daemon pushes so
     // sustained live voice/run traffic still repaints at least every 60 ms.
     let mut pending_redraw_deadline: Option<tokio::time::Instant> = None;
+    let mut maintenance_poll_deadline: Option<tokio::time::Instant> = None;
     let mut last_enter_at: Option<Instant> = None;
     let coalesce = Duration::from_millis(PUSH_REDRAW_COALESCE_MS);
+    let maint_poll = Duration::from_millis(MAINTENANCE_POLL_INTERVAL_MS);
     let repeat_guard = Duration::from_millis(ENTER_REPEAT_GUARD_MS);
 
     loop {
-        if let Some(deadline) = pending_redraw_deadline {
+        if app.is_in_maintenance() && app.connection.connected {
+            maintenance_poll_deadline
+                .get_or_insert_with(|| tokio::time::Instant::now() + maint_poll);
+        } else {
+            maintenance_poll_deadline = None;
+        }
+        let next_timer = match (pending_redraw_deadline, maintenance_poll_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
+        if let Some(deadline) = next_timer {
             tokio::select! {
                 biased;
                 maybe_tty = tty_rx.recv() => {
@@ -910,8 +1080,24 @@ async fn event_loop<T: TuiTransport + 'static>(
                     terminal.draw(|frame| render_frame(frame, app, theme))?;
                 }
                 () = tokio::time::sleep_until(deadline) => {
-                    pending_redraw_deadline = None;
-                    terminal.draw(|frame| render_frame(frame, app, theme))?;
+                    let now = tokio::time::Instant::now();
+                    if pending_redraw_deadline.is_some_and(|d| d <= now) {
+                        pending_redraw_deadline = None;
+                        terminal.draw(|frame| render_frame(frame, app, theme))?;
+                    }
+                    if maintenance_poll_deadline.is_some_and(|d| d <= now) {
+                        maintenance_poll_deadline = if app.is_in_maintenance() && app.connection.connected {
+                            Some(now + maint_poll)
+                        } else {
+                            None
+                        };
+                        if app.is_in_maintenance() && app.connection.connected {
+                            performer.dispatch_all(
+                                vec![Effect::GetDaemonStatus, Effect::LoadMigrationPlan],
+                                news_tx,
+                            );
+                        }
+                    }
                 }
                 maybe_news = news_rx.recv() => {
                     if let Some(news) = maybe_news {
@@ -920,6 +1106,8 @@ async fn event_loop<T: TuiTransport + 'static>(
                         if run_pending_editor(terminal, reader, app, performer, news_tx)? {
                             pending_redraw_deadline = None;
                             terminal.draw(|frame| render_frame(frame, app, theme))?;
+                        } else if pending_redraw_deadline.is_none() {
+                            pending_redraw_deadline = Some(tokio::time::Instant::now() + coalesce);
                         }
                     }
                 }
@@ -1169,6 +1357,7 @@ mod tests {
         let resync_needed = Arc::new(AtomicBool::new(false));
         let disconnect_epoch = Arc::new(AtomicU64::new(0));
         let resync_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let last_role = Arc::new(Mutex::new(None));
         let (mail_tx, mut mail_rx) = mpsc::unbounded_channel();
 
         // First resync fails MergeQueueStatus -> resyncing MUST remain true.
@@ -1178,6 +1367,7 @@ mod tests {
             &resync_needed,
             &disconnect_epoch,
             &resync_lock,
+            &last_role,
             true,
             &mail_tx,
         )
@@ -1206,6 +1396,7 @@ mod tests {
             &resync_needed,
             &disconnect_epoch,
             &resync_lock,
+            &last_role,
             false,
             &mail_tx,
         )
@@ -1337,6 +1528,7 @@ mod tests {
         let resync_needed = Arc::new(AtomicBool::new(true));
         let disconnect_epoch = Arc::new(AtomicU64::new(0));
         let resync_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let last_role = Arc::new(Mutex::new(None));
         let (mail_tx, mut mail_rx) = mpsc::unbounded_channel();
 
         resync_after_lag(
@@ -1345,6 +1537,7 @@ mod tests {
             &resync_needed,
             &disconnect_epoch,
             &resync_lock,
+            &last_role,
             true,
             &mail_tx,
         )
@@ -1463,6 +1656,7 @@ mod tests {
         let watched = Arc::new(Mutex::new(None));
         let resync_needed = Arc::new(AtomicBool::new(true));
         let resync_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let last_role = Arc::new(Mutex::new(None));
         let (mail_tx, mut mail_rx) = mpsc::unbounded_channel();
         resync_after_lag(
             &tx,
@@ -1470,6 +1664,7 @@ mod tests {
             &resync_needed,
             &epoch,
             &resync_lock,
+            &last_role,
             false,
             &mail_tx,
         )
@@ -1495,6 +1690,7 @@ mod tests {
             &resync_needed,
             &epoch,
             &resync_lock,
+            &last_role,
             false,
             &mail_tx,
         )
@@ -1515,5 +1711,264 @@ mod tests {
                 "disconnect mid-resync must never emit connected: true: {news:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn performer_emits_connected_role_and_resync_handles_maintenance_mode_cleanly() {
+        use yunta_protocol::views::{DaemonStatusView, MigrationPlanView};
+
+        struct MaintenanceTransport {
+            role: Mutex<Option<Role>>,
+            in_maintenance: AtomicBool,
+            run_list_calls: AtomicUsize,
+        }
+
+        impl TuiTransport for MaintenanceTransport {
+            fn invoke<'a>(
+                &'a self,
+                method: Method,
+                _params: Value,
+            ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
+                Box::pin(async move {
+                    // Simulate lazy `initialize` populating role on the first RPC call.
+                    if let Ok(mut g) = self.role.lock() {
+                        if g.is_none() {
+                            *g = Some(Role::Runner);
+                        }
+                    }
+                    let maint = self.in_maintenance.load(Ordering::Acquire);
+                    match method {
+                        Method::DaemonStatus => {
+                            let status = DaemonStatusView {
+                                version: "0.0.8".into(),
+                                uptime_secs: 5,
+                                sandbox_backend: "seatbelt".into(),
+                                live_runs: 0,
+                                waiting_runs: 0,
+                                socket_path: "/tmp/test.sock".into(),
+                                build_id: None,
+                                exe_path: None,
+                                exe_fingerprint: None,
+                                instance_id: None,
+                                active_clients: 1,
+                                failed_deliveries: 0,
+                                maintenance_reason: maint.then(|| "schema drift".to_string()),
+                            };
+                            Ok(serde_json::to_value(status).expect("status"))
+                        }
+                        Method::MigrationPlan => {
+                            let plan = MigrationPlanView {
+                                ready: !maint,
+                                maintenance_mode: maint,
+                                schema_version: 7,
+                                supported_schema_version: 7,
+                                projection_version: 1,
+                                supported_projection_version: 1,
+                                items: Vec::new(),
+                            };
+                            Ok(serde_json::to_value(plan).expect("plan"))
+                        }
+                        Method::RunList => {
+                            self.run_list_calls.fetch_add(1, Ordering::SeqCst);
+                            if maint {
+                                Err(ProtocolError::new(
+                                    ErrorCode::Unavailable,
+                                    Some("migration_required"),
+                                    "maintenance mode active",
+                                ))
+                            } else {
+                                Ok(json!({ "items": [], "next": null }))
+                            }
+                        }
+                        Method::MergeQueueStatus => {
+                            let st = MergeQueueStatusView {
+                                mode: MergeQueueMode::default(),
+                                paused: false,
+                                items: Vec::new(),
+                            };
+                            Ok(serde_json::to_value(st).expect("mq"))
+                        }
+                        _ => Err(ProtocolError::new(ErrorCode::NotFound, None, "unexpected")),
+                    }
+                })
+            }
+
+            fn connected_role(&self) -> Option<Role> {
+                self.role.lock().ok().and_then(|g| *g)
+            }
+        }
+
+        let tx = Arc::new(MaintenanceTransport {
+            role: Mutex::new(None),
+            in_maintenance: AtomicBool::new(true),
+            run_list_calls: AtomicUsize::new(0),
+        });
+        let performer = DaemonPerformer::new(Arc::clone(&tx), tokio::runtime::Handle::current());
+        let (mail_tx, mut mail_rx) = mpsc::unbounded_channel();
+
+        // Dispatching GetDaemonStatus emits ConnectedRole(Some(Role::Runner)) BEFORE DaemonStatus.
+        performer.dispatch_effect(Effect::GetDaemonStatus, &mail_tx);
+        let first = mail_rx.recv().await.expect("first news");
+        let second = mail_rx.recv().await.expect("second news");
+        assert!(matches!(first, News::ConnectedRole(Some(Role::Runner))));
+        assert!(matches!(
+            second,
+            News::DaemonStatus(ref s) if s.maintenance_reason.as_deref() == Some("schema drift")
+        ));
+
+        // Resync in Maintenance Mode stays connected=true, refreshes MigrationPlan, and skips RunList!
+        let watched = Arc::new(Mutex::new(None));
+        let resync_needed = Arc::new(AtomicBool::new(true));
+        let epoch = Arc::new(AtomicU64::new(0));
+        let resync_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let last_role = Arc::new(Mutex::new(Some(Role::Runner)));
+        resync_after_lag(
+            tx.as_ref(),
+            &watched,
+            &resync_needed,
+            &epoch,
+            &resync_lock,
+            &last_role,
+            true,
+            &mail_tx,
+        )
+        .await;
+        assert_eq!(
+            tx.run_list_calls.load(Ordering::SeqCst),
+            0,
+            "resync in Maintenance Mode must not flood RunList"
+        );
+        assert!(!resync_needed.load(Ordering::Acquire));
+        let mut saw_plan = false;
+        let mut last_conn = None;
+        while let Ok(news) = mail_rx.try_recv() {
+            match news {
+                News::MigrationPlanLoaded(p) if p.maintenance_mode => saw_plan = true,
+                News::ConnectionChanged {
+                    connected,
+                    resyncing,
+                    ..
+                } => last_conn = Some((connected, resyncing)),
+                _ => {}
+            }
+        }
+        assert!(saw_plan);
+        assert_eq!(last_conn, Some((true, false)));
+
+        // Once Maintenance Mode clears externally, resync resumes normal RunList + MergeQueueStatus.
+        tx.in_maintenance.store(false, Ordering::Release);
+        resync_after_lag(
+            tx.as_ref(),
+            &watched,
+            &resync_needed,
+            &epoch,
+            &resync_lock,
+            &last_role,
+            false,
+            &mail_tx,
+        )
+        .await;
+        assert_eq!(tx.run_list_calls.load(Ordering::SeqCst), 1);
+
+        // Regression: pressing `r` on Migrations / Maintenance Mode dispatches `Effect::GetDaemonStatus`
+        // (never `ListRuns`). When `resync_needed` is true, `dispatch_effect(GetDaemonStatus)` MUST
+        // trigger resync recovery and clear `resync_needed` + restore `connected: true, resyncing: false`.
+        tx.in_maintenance.store(true, Ordering::Release);
+        performer.resync_needed.store(true, Ordering::Release);
+        while mail_rx.try_recv().is_ok() {}
+        performer.dispatch_effect(Effect::GetDaemonStatus, &mail_tx);
+        let mut recovered_conn = None;
+        let mut recovered_plan = false;
+        for _ in 0..8 {
+            match tokio::time::timeout(Duration::from_millis(500), mail_rx.recv()).await {
+                Ok(Some(News::MigrationPlanLoaded(p))) if p.maintenance_mode => {
+                    recovered_plan = true;
+                }
+                Ok(Some(News::ConnectionChanged {
+                    connected,
+                    resyncing,
+                    ..
+                })) => {
+                    recovered_conn = Some((connected, resyncing));
+                    if connected && !resyncing {
+                        break;
+                    }
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(recovered_plan);
+        assert_eq!(recovered_conn, Some((true, false)));
+        assert!(!performer.resync_needed.load(Ordering::Acquire));
+
+        // Regression: fallback branch when `DaemonStatus` races (returns Ready/Err) and `RunList`
+        // returns `Unavailable(migration_required)` must stay connected=true and refresh plan.
+        struct RacedMaintenanceTransport;
+        impl TuiTransport for RacedMaintenanceTransport {
+            fn invoke<'a>(
+                &'a self,
+                method: Method,
+                _params: Value,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<Value, ProtocolError>> + Send + 'a>,
+            > {
+                Box::pin(async move {
+                    match method {
+                        Method::DaemonStatus => Err(ProtocolError::new(
+                            ErrorCode::Unavailable,
+                            Some("migration_required"),
+                            "raced status",
+                        )),
+                        Method::RunList => Err(ProtocolError::new(
+                            ErrorCode::Unavailable,
+                            Some("migration_required"),
+                            "maintenance mode active",
+                        )),
+                        Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
+                            ready: false,
+                            maintenance_mode: true,
+                            schema_version: 7,
+                            supported_schema_version: 8,
+                            projection_version: 1,
+                            supported_projection_version: 1,
+                            items: Vec::new(),
+                        })
+                        .expect("plan")),
+                        _ => Err(ProtocolError::new(ErrorCode::NotFound, None, "unexpected")),
+                    }
+                })
+            }
+        }
+        let raced_tx = RacedMaintenanceTransport;
+        let raced_resync_needed = Arc::new(AtomicBool::new(true));
+        while mail_rx.try_recv().is_ok() {}
+        resync_after_lag(
+            &raced_tx,
+            &watched,
+            &raced_resync_needed,
+            &epoch,
+            &resync_lock,
+            &last_role,
+            false,
+            &mail_tx,
+        )
+        .await;
+        assert!(!raced_resync_needed.load(Ordering::Acquire));
+        let mut raced_plan = false;
+        let mut raced_conn = None;
+        while let Ok(news) = mail_rx.try_recv() {
+            match news {
+                News::MigrationPlanLoaded(p) if p.maintenance_mode => raced_plan = true,
+                News::ConnectionChanged {
+                    connected,
+                    resyncing,
+                    ..
+                } => raced_conn = Some((connected, resyncing)),
+                _ => {}
+            }
+        }
+        assert!(raced_plan);
+        assert_eq!(raced_conn, Some((true, false)));
     }
 }

@@ -1,5 +1,6 @@
 //! Ratatui view renderers for every screen in the native Yunta TUI cockpit.
 
+mod migrations;
 mod palette;
 mod plan_review;
 mod run_map;
@@ -51,6 +52,7 @@ pub fn render_frame(frame: &mut Frame<'_>, app: &mut TuiApp, theme: &TuiTheme) {
         ScreenId::Packs => secondary::render_packs(frame, area, app, theme),
         ScreenId::Providers => secondary::render_providers(frame, area, app, theme),
         ScreenId::Daemon => secondary::render_daemon(frame, area, app, theme),
+        ScreenId::Migrations => migrations::render_migrations(frame, area, app, theme),
         ScreenId::Settings => settings::render_settings(frame, area, app, theme),
         ScreenId::EditorDiagnostics => {
             secondary::render_editor_diagnostics(frame, area, app, theme)
@@ -155,6 +157,7 @@ pub(crate) fn render_cockpit_header(
         (ScreenId::Knowledge, _) => "knowledge",
         (ScreenId::Providers, _) => "providers",
         (ScreenId::Daemon, _) => "daemon",
+        (ScreenId::Migrations, _) => "migrations",
         (ScreenId::Settings, _) => "settings",
         _ => "",
     };
@@ -178,15 +181,28 @@ pub(crate) fn render_cockpit_header(
         nav_spans.push(tab_span("5", "Knowledge", active_tab == "knowledge"));
         nav_spans.push(tab_span("S", "Settings", active_tab == "settings"));
     }
-    if w >= 108 {
+    let has_pending_migrations = app
+        .migrations
+        .plan
+        .as_ref()
+        .is_some_and(|p| !p.items.is_empty());
+    let show_mig =
+        w >= 118 || active_tab == "migrations" || app.is_in_maintenance() || has_pending_migrations;
+    let secondary_min_w = if show_mig { 114 } else { 108 };
+    if w >= secondary_min_w {
         nav_spans.push(tab_span("6", "Init", active_tab == "initiatives"));
         nav_spans.push(tab_span("7", "Prov", active_tab == "providers"));
         nav_spans.push(tab_span("8", "Daemon", active_tab == "daemon"));
+    }
+    if show_mig {
+        nav_spans.push(tab_span("M", "Mig", active_tab == "migrations"));
     }
     let nav_line = Line::from(nav_spans);
 
     let conn_status = if !app.connection.connected {
         format!("Offline {} showing last update", theme.sep())
+    } else if app.is_in_maintenance() {
+        format!("Maintenance {} M view", theme.sep())
     } else if app.connection.resyncing {
         format!(
             "Resyncing {} rev {}",
@@ -202,6 +218,8 @@ pub(crate) fn render_cockpit_header(
     };
     let left_info = if let Some(err) = &app.last_error {
         format!("error: {}", err.fix)
+    } else if let Some(reason) = app.maintenance_reason() {
+        format!("MAINTENANCE: {reason} (M migrations)")
     } else if let Some(stale) = &app.connection.stale_notice {
         stale.clone()
     } else if let Some(notice) = &app.notice {
@@ -222,14 +240,17 @@ pub(crate) fn render_cockpit_header(
     let left_str = pad_to_width(&left_info, left_budget, theme.ellipsis());
     let status_tone = if app.last_error.is_some() || !app.connection.connected {
         Tone::Danger
-    } else if app.connection.resyncing || app.connection.stale_notice.is_some() {
+    } else if app.is_in_maintenance()
+        || app.connection.resyncing
+        || app.connection.stale_notice.is_some()
+    {
         Tone::Warning
     } else {
         Tone::Muted
     };
     let conn_tone = if !app.connection.connected {
         Tone::Danger
-    } else if app.connection.resyncing {
+    } else if app.is_in_maintenance() || app.connection.resyncing {
         Tone::Warning
     } else {
         Tone::Success
@@ -388,6 +409,7 @@ fn render_too_small_guard(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme
         .map(|l| Line::from(Span::styled(l, theme.tone(Tone::Warning))))
         .collect();
     if app.lifecycle_confirm.is_some()
+        || app.migrations.confirm.is_some()
         || app
             .plan_review
             .as_ref()
