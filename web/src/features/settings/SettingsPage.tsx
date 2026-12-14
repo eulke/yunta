@@ -1,9 +1,20 @@
 import { Link, useNavigate } from "@tanstack/react-router";
-import { AlertTriangle, Check, Eye, GitBranch, Lock, RefreshCw, Save, Shield } from "lucide-react";
+import {
+  AlertTriangle,
+  Check,
+  ChevronRight,
+  Eye,
+  GitBranch,
+  Lock,
+  RefreshCw,
+  Save,
+  Shield,
+  Wrench,
+} from "lucide-react";
 import { Switch } from "radix-ui";
 import { useEffect, useMemo, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
-import { ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
+import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
 import { Button, TonePill } from "../../components/ui";
 import { loadDomainWasm } from "../../lib/domainWasm";
 import { formatTokens } from "../../lib/format";
@@ -16,13 +27,18 @@ import type {
   ConfigSourceView,
   ExpectedRevision,
   OrgPolicy,
+  PendingMigrationView,
   ResolvedWorkspaceNames,
 } from "../../protocol/generated";
 import {
   useAdoptionStatus,
   useConfig,
-  useInitialize,
+  useMaintenanceState,
+  useMigrationApplyMutation,
+  useMigrationPlan,
   usePolicyStatus,
+  useProjectInitMutation,
+  useProjectInitPreview,
   useSettingsMutations,
 } from "../../protocol/queries";
 import { computeLineDiff, type DiffPreviewLine } from "./yamlDiff";
@@ -139,25 +155,82 @@ function ShikiYamlDiffPreview({ before, after }: { before: string; after: string
   );
 }
 
+function MigrationPreviewBlock({ preview }: { preview: string }) {
+  const lines = preview.split("\n");
+  const looksLikeUnifiedDiff = lines.some(
+    (line) =>
+      line.startsWith("--- ") ||
+      line.startsWith("+++ ") ||
+      line.startsWith("@@ ") ||
+      line.startsWith("+") ||
+      line.startsWith("-"),
+  );
+  if (!looksLikeUnifiedDiff) {
+    return (
+      <pre className="max-h-48 overflow-auto rounded-sm border border-border-subtle bg-surface-base p-2.5 font-mono text-caption text-ink-body whitespace-pre-wrap break-words">
+        {preview}
+      </pre>
+    );
+  }
+  const seen = new Map<string, number>();
+  const keyedLines = lines.map((line) => {
+    const occ = (seen.get(line) ?? 0) + 1;
+    seen.set(line, occ);
+    return { key: `${occ}:${line}`, line };
+  });
+  return (
+    <pre className="max-h-48 overflow-auto rounded-sm border border-border-subtle bg-surface-base p-2 font-mono text-caption">
+      {keyedLines.map(({ key, line }) => {
+        const tone =
+          line.startsWith("+") && !line.startsWith("+++")
+            ? "bg-diff-added-bg text-diff-added-fg"
+            : line.startsWith("-") && !line.startsWith("---")
+              ? "bg-diff-removed-bg text-diff-removed-fg"
+              : line.startsWith("@@")
+                ? "text-tone-accent-fg"
+                : "text-ink-body";
+        return (
+          <div key={key} className={`px-1.5 whitespace-pre ${tone}`}>
+            {line || " "}
+          </div>
+        );
+      })}
+    </pre>
+  );
+}
+
 function ConfigYamlEditorCard({
   scope,
   title,
   description,
   canEdit,
+  workspaceReady,
   onDirtyChange,
 }: {
   scope: "person" | "project";
   title: string;
   description: string;
   canEdit: boolean;
+  workspaceReady: boolean;
   onDirtyChange: (dirty: boolean) => void;
 }) {
-  const configQuery = useConfig(scope);
+  const configQuery = useConfig(scope, workspaceReady);
+  const migrationPlanQuery = useMigrationPlan("config_yaml", workspaceReady);
   const mutations = useSettingsMutations();
+  const initProjectMutation = useProjectInitMutation();
+  const applyMigrationMutation = useMigrationApplyMutation();
 
   const sourceView = isConfigSourceView(configQuery.data) ? configQuery.data : null;
   const savedSource = sourceView?.source ?? "";
   const savedRevision = sourceView?.revision ?? null;
+  const showEmptyProjectInit =
+    scope === "project" && workspaceReady && sourceView !== null && savedRevision === null;
+  const initPreviewQuery = useProjectInitPreview(showEmptyProjectInit && canEdit);
+
+  const scopePrefix = scope === "project" ? "config.project." : "config.person.";
+  const scopeMigrations: PendingMigrationView[] = (migrationPlanQuery.data?.items ?? []).filter(
+    (item) => item.domain === "config_yaml" && item.id.startsWith(scopePrefix),
+  );
 
   const [draft, setDraft] = useState<string>("");
   const [loadedSource, setLoadedSource] = useState<string>("");
@@ -212,13 +285,54 @@ function ConfigYamlEditorCard({
           setConflictSha(null);
           setShowDiff(false);
           setSavedNotice("Configuration saved.");
-          void configQuery.refetch();
         },
         onError: (err) => {
           if (isConflictError(err)) {
             setConflictActive(true);
             setConflictSha(extractConflictFoundSha(err));
           }
+        },
+      },
+    );
+  };
+
+  const handleInitProject = () => {
+    setSavedNotice(null);
+    initProjectMutation.mutate(
+      { dry_run: false },
+      {
+        onSuccess: (view) => {
+          setInitializedFor(null);
+          setConflictActive(false);
+          setConflictSha(null);
+          setShowDiff(false);
+          setSavedNotice(
+            view.wrote_config
+              ? "Initialized .yunta/config.yaml."
+              : "Project configuration is already initialized.",
+          );
+        },
+      },
+    );
+  };
+
+  const handleApplyMigration = (item: PendingMigrationView) => {
+    setSavedNotice(null);
+    applyMigrationMutation.mutate(
+      {
+        ids: [item.id],
+        include_advisory: true,
+        ...(item.expected_revision
+          ? { expected_revisions: { [item.id]: item.expected_revision } }
+          : {}),
+      },
+      {
+        onSuccess: () => {
+          setInitializedFor(null);
+          setConflictActive(false);
+          setConflictSha(null);
+          setShowDiff(false);
+          setSavedNotice("Configuration migration applied.");
         },
       },
     );
@@ -280,8 +394,10 @@ function ConfigYamlEditorCard({
 
       {!canEdit ? (
         <div className="flex items-center gap-2 text-caption text-tone-info-fg">
-          <Lock className="h-3.5 w-3.5" />
-          <span>Read-only access — runner role or higher is required to save configuration.</span>
+          <Lock className="h-3.5 w-3.5 shrink-0" />
+          <span>
+            Read-only access. Administrator role is required to initialize or save configuration.
+          </span>
         </div>
       ) : null}
 
@@ -291,6 +407,144 @@ function ConfigYamlEditorCard({
         <ErrorBanner error={configQuery.error} onRetry={() => void configQuery.refetch()} />
       ) : (
         <div className="space-y-3">
+          {showEmptyProjectInit ? (
+            <section
+              aria-label="Initialize project configuration"
+              className="space-y-3 rounded-md border border-tone-accent-border bg-tone-accent-bg/30 p-4"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <Wrench className="h-4 w-4 text-tone-accent-fg shrink-0" />
+                <h3 className="text-label font-medium text-ink-primary">
+                  Initialize <code className="font-mono">.yunta/config.yaml</code>
+                </h3>
+                <TonePill tone="info">starter setup</TonePill>
+              </div>
+              {canEdit ? (
+                <div className="space-y-3">
+                  <p className="text-body text-ink-body">
+                    This repository has no project configuration file yet. Generate a starter{" "}
+                    <code className="font-mono">.yunta/config.yaml</code> using detected providers
+                    and your project test command.
+                  </p>
+                  {initPreviewQuery.isLoading ? (
+                    <LoadingSkeleton rows={1} label="Loading starter config preview" />
+                  ) : initPreviewQuery.isError ? (
+                    <ErrorBanner
+                      error={initPreviewQuery.error}
+                      onRetry={() => void initPreviewQuery.refetch()}
+                    />
+                  ) : initPreviewQuery.data ? (
+                    <div className="space-y-2 rounded-sm border border-border-subtle bg-surface-base p-3 text-caption">
+                      <dl className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <div>
+                          <dt className="text-ink-muted">Detected providers</dt>
+                          <dd className="font-mono text-ink-primary">
+                            {initPreviewQuery.data.detected_providers.length > 0
+                              ? initPreviewQuery.data.detected_providers.join(", ")
+                              : "none detected"}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-ink-muted">Test command</dt>
+                          <dd className="font-mono text-ink-primary">
+                            {initPreviewQuery.data.test_command}
+                          </dd>
+                        </div>
+                      </dl>
+                      <details className="group">
+                        <summary className="inline-flex items-center gap-1 cursor-pointer text-label text-tone-accent-fg hover:underline select-none">
+                          <ChevronRight className="h-3.5 w-3.5 transition-transform group-open:rotate-90" />
+                          <span>Preview generated YAML</span>
+                        </summary>
+                        <pre className="mt-2 max-h-56 overflow-auto rounded-sm border border-border-subtle bg-surface-subtle p-2.5 font-mono text-caption text-ink-body whitespace-pre-wrap">
+                          {initPreviewQuery.data.config_yaml}
+                        </pre>
+                      </details>
+                    </div>
+                  ) : null}
+                  {initProjectMutation.isError ? (
+                    <ErrorBanner error={initProjectMutation.error} />
+                  ) : null}
+                  <div>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={initProjectMutation.isPending}
+                      onClick={handleInitProject}
+                    >
+                      {initProjectMutation.isPending
+                        ? "Initializing…"
+                        : "Initialize starter config"}
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-body text-ink-body">
+                  This repository does not have a{" "}
+                  <code className="font-mono">.yunta/config.yaml</code> file yet. Ask a project
+                  Admin to initialize or edit project configuration.
+                </p>
+              )}
+            </section>
+          ) : null}
+
+          {scopeMigrations.length > 0 ? (
+            <div className="space-y-2.5">
+              {applyMigrationMutation.isError ? (
+                <ErrorBanner error={applyMigrationMutation.error} />
+              ) : null}
+              {scopeMigrations.map((item) => (
+                <section
+                  key={item.id}
+                  aria-label={`Advisory migration ${item.id}`}
+                  className="space-y-2.5 rounded-md border border-tone-info-border bg-tone-info-bg/40 p-4"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <TonePill tone="info">Advisory migration</TonePill>
+                        <span className="font-mono text-caption font-medium text-ink-primary break-all">
+                          {item.id}
+                        </span>
+                      </div>
+                      <p className="text-body text-ink-primary">{item.summary}</p>
+                      <p className="font-mono text-caption text-ink-muted break-all">
+                        Target: {item.target}
+                      </p>
+                    </div>
+                    {canEdit ? (
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={applyMigrationMutation.isPending || isDirty}
+                        title={
+                          isDirty
+                            ? "Save or discard unsaved YAML edits before applying this migration"
+                            : "Apply configuration migration"
+                        }
+                        onClick={() => handleApplyMigration(item)}
+                      >
+                        {applyMigrationMutation.isPending ? "Applying…" : "Apply migration"}
+                      </Button>
+                    ) : null}
+                  </div>
+                  {item.preview ? <MigrationPreviewBlock preview={item.preview} /> : null}
+                  {canEdit && isDirty ? (
+                    <p className="text-caption text-tone-warning-fg">
+                      Save or discard your unsaved YAML edits before applying this migration.
+                    </p>
+                  ) : null}
+                  {!canEdit ? (
+                    <p className="text-caption text-tone-info-fg">
+                      Ask a project Admin to apply this migration or run{" "}
+                      <code className="font-mono">yunta migrate --apply --advisory</code>.
+                    </p>
+                  ) : null}
+                </section>
+              ))}
+            </div>
+          ) : null}
+
           {savedNotice ? (
             <div
               role="status"
@@ -332,18 +586,22 @@ function ConfigYamlEditorCard({
                   <RefreshCw className="h-3.5 w-3.5" />
                   <span>Reload disk version</span>
                 </Button>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={mutations.saveConfig.isPending}
-                  onClick={() =>
-                    performSave(
-                      conflictSha ? { kind: "revision", sha256: conflictSha } : { kind: "absent" },
-                    )
-                  }
-                >
-                  <span>Overwrite with my draft</span>
-                </Button>
+                {canEdit ? (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={mutations.saveConfig.isPending}
+                    onClick={() =>
+                      performSave(
+                        conflictSha
+                          ? { kind: "revision", sha256: conflictSha }
+                          : { kind: "absent" },
+                      )
+                    }
+                  >
+                    <span>Overwrite with my draft</span>
+                  </Button>
+                ) : null}
               </div>
             </div>
           ) : mutations.saveConfig.isError ? (
@@ -831,17 +1089,17 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
     setNotificationsEnabled,
   } = useTheme();
 
-  const initQuery = useInitialize();
-  const effectiveConfigQuery = useConfig(undefined);
-  const policyQuery = usePolicyStatus();
-  const adoptionQuery = useAdoptionStatus();
+  const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
+  const effectiveConfigQuery = useConfig(undefined, workspaceReady);
+  const policyQuery = usePolicyStatus(workspaceReady);
+  const adoptionQuery = useAdoptionStatus(undefined, workspaceReady);
   const settingsMutations = useSettingsMutations();
 
   const [hasUnsavedDraft, setHasUnsavedDraft] = useState(false);
   const [pendingScopeSwitch, setPendingScopeSwitch] = useState<SettingsScope | null>(null);
 
-  const canEditConfig = hasMinimumRole(initQuery.data?.role, "runner");
   const isAdmin = hasMinimumRole(initQuery.data?.role, "admin");
+  const canEditConfig = isAdmin;
   const policy = policyQuery.data?.policy;
   const effectiveConfig: Config | null =
     effectiveConfigQuery.data && !isConfigSourceView(effectiveConfigQuery.data)
@@ -953,13 +1211,18 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
             </div>
           </section>
 
-          <ConfigYamlEditorCard
-            scope="person"
-            title="Personal configuration"
-            description="Overrides stored in ~/.yunta/config.yaml for your local machine."
-            canEdit={canEditConfig}
-            onDirtyChange={setHasUnsavedDraft}
-          />
+          {maintenanceReason ? (
+            <MaintenanceNotice reason={maintenanceReason} />
+          ) : (
+            <ConfigYamlEditorCard
+              scope="person"
+              title="Personal configuration"
+              description="Overrides stored in ~/.yunta/config.yaml for your local machine."
+              canEdit={canEditConfig}
+              workspaceReady={workspaceReady}
+              onDirtyChange={setHasUnsavedDraft}
+            />
+          )}
 
           <section className="space-y-2 border-t border-border-subtle pt-5">
             <h2 className="text-title3 text-ink-primary">Operations</h2>
@@ -977,123 +1240,134 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
           </section>
         </div>
       ) : scope === "project" ? (
-        <div className="space-y-6">
-          {/* Active organization ceilings shown directly beside capped project settings */}
-          <section className="space-y-3">
-            <h2 className="text-title3 text-ink-primary">Project settings & active ceilings</h2>
-            <div className="divide-y divide-border-subtle border-y border-border-subtle text-body">
-              <div className="flex flex-wrap items-center justify-between gap-2 py-3">
-                <div>
-                  <p className="font-medium text-ink-primary">Telemetry collection</p>
-                  <p className="text-caption text-ink-muted">
-                    Project setting:{" "}
-                    <span className="font-mono">
-                      {effectiveConfig?.metrics_enabled === false ? "disabled" : "enabled"}
-                    </span>
-                  </p>
-                </div>
-                <TonePill tone={policy?.metrics_allowed === false ? "warning" : "neutral"}>
-                  Org ceiling: {policy?.metrics_allowed === false ? "disabled" : "allowed"}
-                </TonePill>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2 py-3">
-                <div>
-                  <p className="font-medium text-ink-primary">Adoption level</p>
-                  <p className="text-caption text-ink-muted">
-                    Effective:{" "}
-                    <span className="font-mono text-ink-primary">
-                      {formatAdoptionLevel(
-                        adoptionQuery.data?.effective_level ?? effectiveConfig?.adoption_level ?? 0,
-                      )}
-                    </span>
-                  </p>
-                </div>
-                <div className="flex items-center gap-2">
-                  <TonePill tone="neutral">
-                    Org ceiling:{" "}
-                    {formatAdoptionLevel(
-                      adoptionQuery.data?.policy_max_level ?? policy?.adoption_max_level ?? 3,
-                    )}
-                  </TonePill>
-                  {isAdmin && adoptionQuery.data
-                    ? (() => {
-                        const currentNum = adoptionLevelToNumber(adoptionQuery.data.current_level);
-                        const maxNum = adoptionLevelToNumber(
-                          adoptionQuery.data.policy_max_level ?? policy?.adoption_max_level ?? 3,
-                        );
-                        const atCeiling = currentNum >= maxNum;
-                        return (
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            disabled={atCeiling || settingsMutations.promoteAdoption.isPending}
-                            onClick={() => {
-                              if (!adoptionQuery.data) return;
-                              settingsMutations.promoteAdoption.mutate({
-                                pack_ref: adoptionQuery.data.pack_ref,
-                                project_id: adoptionQuery.data.project_id,
-                                target_level: Math.min(maxNum, currentNum + 1),
-                              });
-                            }}
-                          >
-                            {atCeiling ? "At ceiling" : "Promote level"}
-                          </Button>
-                        );
-                      })()
-                    : null}
-                </div>
-              </div>
-
-              {settingsMutations.promoteAdoption.isError ? (
-                <div className="py-2">
-                  <ErrorBanner error={settingsMutations.promoteAdoption.error} />
-                </div>
-              ) : null}
-
-              <div className="flex flex-wrap items-center justify-between gap-2 py-3">
-                <div>
-                  <p className="font-medium text-ink-primary">Knowledge sources & triggers</p>
-                  <p className="text-caption text-ink-muted">
-                    {effectiveConfig?.knowledge_sources?.length ?? 0} sources ·{" "}
-                    {effectiveConfig?.knowledge_rag_sources?.length ?? 0} search indexes ·{" "}
-                    {effectiveConfig?.ingestion_routes?.length ?? 0} event triggers
-                  </p>
-                </div>
-                <Link to="/knowledge" className="text-label text-tone-accent-fg hover:underline">
-                  Inspect knowledge →
-                </Link>
-              </div>
-
-              {policy?.max_tokens_per_run ? (
+        maintenanceReason ? (
+          <MaintenanceNotice reason={maintenanceReason} />
+        ) : (
+          <div className="space-y-6">
+            {/* Active organization ceilings shown directly beside capped project settings */}
+            <section className="space-y-3">
+              <h2 className="text-title3 text-ink-primary">Project settings & active ceilings</h2>
+              <div className="divide-y divide-border-subtle border-y border-border-subtle text-body">
                 <div className="flex flex-wrap items-center justify-between gap-2 py-3">
                   <div>
-                    <p className="font-medium text-ink-primary">Token budget per run</p>
+                    <p className="font-medium text-ink-primary">Telemetry collection</p>
                     <p className="text-caption text-ink-muted">
-                      Project cap:{" "}
+                      Project setting:{" "}
                       <span className="font-mono">
-                        {formatTokens(effectiveConfig?.limits.weighted_tokens_per_run ?? 0)}
+                        {effectiveConfig?.metrics_enabled === false ? "disabled" : "enabled"}
                       </span>
                     </p>
                   </div>
-                  <TonePill tone="warning">
-                    Org ceiling: {formatTokens(policy.max_tokens_per_run)}
+                  <TonePill tone={policy?.metrics_allowed === false ? "warning" : "neutral"}>
+                    Org ceiling: {policy?.metrics_allowed === false ? "disabled" : "allowed"}
                   </TonePill>
                 </div>
-              ) : null}
-            </div>
-          </section>
 
-          <WorkspaceNamingPreviewSection effectiveConfig={effectiveConfig} />
+                <div className="flex flex-wrap items-center justify-between gap-2 py-3">
+                  <div>
+                    <p className="font-medium text-ink-primary">Adoption level</p>
+                    <p className="text-caption text-ink-muted">
+                      Effective:{" "}
+                      <span className="font-mono text-ink-primary">
+                        {formatAdoptionLevel(
+                          adoptionQuery.data?.effective_level ??
+                            effectiveConfig?.adoption_level ??
+                            0,
+                        )}
+                      </span>
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <TonePill tone="neutral">
+                      Org ceiling:{" "}
+                      {formatAdoptionLevel(
+                        adoptionQuery.data?.policy_max_level ?? policy?.adoption_max_level ?? 3,
+                      )}
+                    </TonePill>
+                    {isAdmin && adoptionQuery.data
+                      ? (() => {
+                          const currentNum = adoptionLevelToNumber(
+                            adoptionQuery.data.current_level,
+                          );
+                          const maxNum = adoptionLevelToNumber(
+                            adoptionQuery.data.policy_max_level ?? policy?.adoption_max_level ?? 3,
+                          );
+                          const atCeiling = currentNum >= maxNum;
+                          return (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={atCeiling || settingsMutations.promoteAdoption.isPending}
+                              onClick={() => {
+                                if (!adoptionQuery.data) return;
+                                settingsMutations.promoteAdoption.mutate({
+                                  pack_ref: adoptionQuery.data.pack_ref,
+                                  project_id: adoptionQuery.data.project_id,
+                                  target_level: Math.min(maxNum, currentNum + 1),
+                                });
+                              }}
+                            >
+                              {atCeiling ? "At ceiling" : "Promote level"}
+                            </Button>
+                          );
+                        })()
+                      : null}
+                  </div>
+                </div>
 
-          <ConfigYamlEditorCard
-            scope="project"
-            title="Project configuration (.yunta/config.yaml)"
-            description="Edits are validated before saving and protected against conflicting writes."
-            canEdit={canEditConfig}
-            onDirtyChange={setHasUnsavedDraft}
-          />
-        </div>
+                {settingsMutations.promoteAdoption.isError ? (
+                  <div className="py-2">
+                    <ErrorBanner error={settingsMutations.promoteAdoption.error} />
+                  </div>
+                ) : null}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 py-3">
+                  <div>
+                    <p className="font-medium text-ink-primary">Knowledge sources & triggers</p>
+                    <p className="text-caption text-ink-muted">
+                      {effectiveConfig?.knowledge_sources?.length ?? 0} sources ·{" "}
+                      {effectiveConfig?.knowledge_rag_sources?.length ?? 0} search indexes ·{" "}
+                      {effectiveConfig?.ingestion_routes?.length ?? 0} event triggers
+                    </p>
+                  </div>
+                  <Link to="/knowledge" className="text-label text-tone-accent-fg hover:underline">
+                    Inspect knowledge →
+                  </Link>
+                </div>
+
+                {policy?.max_tokens_per_run ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 py-3">
+                    <div>
+                      <p className="font-medium text-ink-primary">Token budget per run</p>
+                      <p className="text-caption text-ink-muted">
+                        Project cap:{" "}
+                        <span className="font-mono">
+                          {formatTokens(effectiveConfig?.limits.weighted_tokens_per_run ?? 0)}
+                        </span>
+                      </p>
+                    </div>
+                    <TonePill tone="warning">
+                      Org ceiling: {formatTokens(policy.max_tokens_per_run)}
+                    </TonePill>
+                  </div>
+                ) : null}
+              </div>
+            </section>
+
+            <WorkspaceNamingPreviewSection effectiveConfig={effectiveConfig} />
+
+            <ConfigYamlEditorCard
+              scope="project"
+              title="Project configuration (.yunta/config.yaml)"
+              description="Edits are validated before saving and protected against conflicting writes."
+              canEdit={canEditConfig}
+              workspaceReady={workspaceReady}
+              onDirtyChange={setHasUnsavedDraft}
+            />
+          </div>
+        )
+      ) : maintenanceReason ? (
+        <MaintenanceNotice reason={maintenanceReason} />
       ) : policyQuery.isLoading ? (
         <LoadingSkeleton rows={3} label="Loading organization policy" />
       ) : policyQuery.isError ? (

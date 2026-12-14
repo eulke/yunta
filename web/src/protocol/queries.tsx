@@ -24,8 +24,11 @@ import type {
   MergeQueueEnqueueParams,
   MergeQueueEvictParams,
   MergeQueueItemIdParams,
+  MigrationApplyParams,
+  MigrationDomain,
   PackParams,
   PolicySaveParams,
+  ProjectInitParams,
   RunActionParams,
   RunDeleteParams,
   RunGrantParams,
@@ -68,6 +71,9 @@ export const queryKeys = {
   daemonStatus: ["daemonStatus"] as const,
   policyStatus: ["policyStatus"] as const,
   config: (scope?: string) => ["config", scope ?? "effective"] as const,
+  preflight: (workflow: string) => ["preflight", workflow] as const,
+  projectInitPreview: ["projectInitPreview"] as const,
+  migrationPlan: (domain?: MigrationDomain) => ["migrationPlan", domain ?? "all"] as const,
   adoptionStatus: (packRef?: string) => ["adoptionStatus", packRef ?? null] as const,
   metricsSummary: ["metricsSummary"] as const,
   metricsFlaky: ["metricsFlaky"] as const,
@@ -333,6 +339,27 @@ export function useRealtime(): RealtimeContextValue {
   return ctx;
 }
 
+function useOptionalAuthError(): YuntaRpcError | null {
+  const ctx = useContext(RealtimeContext);
+  return ctx?.authError ?? null;
+}
+
+export function useMaintenanceState(enabled = true) {
+  const authError = useOptionalAuthError();
+  const initQuery = useInitialize(enabled);
+  const daemonStatusQuery = useDaemonStatus(enabled && initQuery.isSuccess && !authError);
+  const maintenanceReason =
+    daemonStatusQuery.data !== undefined
+      ? (daemonStatusQuery.data.maintenance_reason ?? null)
+      : (initQuery.data?.maintenance_reason ?? null);
+  return {
+    initQuery,
+    daemonStatusQuery,
+    maintenanceReason,
+    workspaceReady: enabled && initQuery.isSuccess && !authError && !maintenanceReason,
+  };
+}
+
 export function useRunTopicSubscription(
   runId: string | undefined,
   includeVoice = false,
@@ -370,19 +397,21 @@ export function useVoiceMessages(runId: string): readonly VoiceMessage[] {
   );
 }
 
-export function useInitialize() {
+export function useInitialize(enabled = true) {
   return useQuery({
     queryKey: queryKeys.initialize,
     queryFn: () => yuntaClient.initialize(),
+    enabled,
     staleTime: 60_000,
     retry: (count, err) => !isUnauthenticatedError(err) && count < 1,
   });
 }
 
-export function useRuns(all = false) {
+export function useRuns(all = false, enabled = true) {
   return useQuery({
     queryKey: queryKeys.runs(all),
     queryFn: () => yuntaClient.call("run.list", { all }),
+    enabled,
     staleTime: 10_000,
   });
 }
@@ -457,10 +486,11 @@ export function useRecordOpenedPlace() {
   });
 }
 
-export function useWorkflows() {
+export function useWorkflows(enabled = true) {
   return useQuery({
     queryKey: queryKeys.workflows,
     queryFn: () => yuntaClient.call("workflow.list", {}),
+    enabled,
     staleTime: 30_000,
   });
 }
@@ -511,43 +541,116 @@ export function usePacks(global = false) {
   });
 }
 
-export function useProviders() {
+export function useProviders(enabled = true) {
   return useQuery({
     queryKey: queryKeys.providers,
     queryFn: () => yuntaClient.call("provider.status", {}),
+    enabled,
     staleTime: 30_000,
   });
 }
 
-export function useProviderModels() {
+export function useProviderModels(enabled = true) {
   return useQuery({
     queryKey: queryKeys.providerModels,
     queryFn: () => yuntaClient.call("provider.models", {}),
+    enabled,
     staleTime: 60_000,
   });
 }
 
-export function useDaemonStatus() {
+export function useDaemonStatus(enabled = true) {
   return useQuery({
     queryKey: queryKeys.daemonStatus,
     queryFn: () => yuntaClient.call("daemon.status", {}),
+    enabled,
     staleTime: 10_000,
+    refetchInterval: (query) => (query.state.data?.maintenance_reason ? 5_000 : false),
   });
 }
 
-export function usePolicyStatus() {
+export function usePolicyStatus(enabled = true) {
   return useQuery({
     queryKey: queryKeys.policyStatus,
     queryFn: () => yuntaClient.call("policy.status", {}),
+    enabled,
     staleTime: 30_000,
   });
 }
 
-export function useConfig(scope?: "project" | "person") {
+export function useConfig(scope?: "project" | "person", enabled = true) {
   return useQuery({
     queryKey: queryKeys.config(scope),
     queryFn: () => yuntaClient.call("config.get", scope ? { scope } : {}),
+    enabled,
     staleTime: 30_000,
+  });
+}
+
+export function useRunPreflight(workflow: string, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.preflight(workflow),
+    queryFn: () => yuntaClient.call("run.preflight", { workflow }),
+    enabled: enabled && workflow.length > 0,
+    staleTime: 5_000,
+    retry: false,
+  });
+}
+
+export function useProjectInitPreview(enabled: boolean) {
+  return useQuery({
+    queryKey: queryKeys.projectInitPreview,
+    queryFn: () => yuntaClient.call("project.init", { dry_run: true }),
+    enabled,
+    staleTime: 30_000,
+    retry: false,
+  });
+}
+
+export function useProjectInitMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (params: ProjectInitParams) => yuntaClient.call("project.init", params),
+    onSuccess: (_, vars) => {
+      if (!vars.dry_run) {
+        void qc.invalidateQueries({ queryKey: queryKeys.workflows });
+        void qc.invalidateQueries({ queryKey: queryKeys.projects });
+        void qc.invalidateQueries({ queryKey: queryKeys.config("project") });
+        void qc.invalidateQueries({ queryKey: queryKeys.config(undefined) });
+        void qc.invalidateQueries({ queryKey: queryKeys.projectInitPreview });
+        void qc.invalidateQueries({ queryKey: ["preflight"] });
+        void qc.invalidateQueries({ queryKey: ["migrationPlan"] });
+      }
+    },
+  });
+}
+
+export function useMigrationPlan(domain?: MigrationDomain, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.migrationPlan(domain),
+    queryFn: () => yuntaClient.call("migration.plan", domain ? { domain } : {}),
+    enabled,
+    staleTime: 10_000,
+    retry: false,
+  });
+}
+
+export function useMigrationApplyMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (params: MigrationApplyParams) => yuntaClient.call("migration.apply", params),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.initialize });
+      void qc.invalidateQueries({ queryKey: queryKeys.daemonStatus });
+      void qc.invalidateQueries({ queryKey: ["migrationPlan"] });
+      void qc.invalidateQueries({ queryKey: queryKeys.config("project") });
+      void qc.invalidateQueries({ queryKey: queryKeys.config("person") });
+      void qc.invalidateQueries({ queryKey: queryKeys.config(undefined) });
+      void qc.invalidateQueries({ queryKey: queryKeys.runs(true) });
+      void qc.invalidateQueries({ queryKey: queryKeys.runs(false) });
+      void qc.invalidateQueries({ queryKey: queryKeys.workflows });
+      void qc.invalidateQueries({ queryKey: ["preflight"] });
+    },
   });
 }
 
@@ -587,10 +690,11 @@ export function useWorkflowSource(name: string, place?: WorkflowPlace | null) {
   });
 }
 
-export function useAdoptionStatus(packRef?: string) {
+export function useAdoptionStatus(packRef?: string, enabled = true) {
   return useQuery({
     queryKey: queryKeys.adoptionStatus(packRef),
     queryFn: () => yuntaClient.call("adoption.status", packRef ? { pack_ref: packRef } : {}),
+    enabled,
     staleTime: 30_000,
     retry: false,
   });
@@ -688,6 +792,8 @@ export function useSettingsMutations() {
         void qc.invalidateQueries({ queryKey: queryKeys.config(vars.scope) });
         void qc.invalidateQueries({ queryKey: queryKeys.config(undefined) });
         void qc.invalidateQueries({ queryKey: queryKeys.metricsSummary });
+        void qc.invalidateQueries({ queryKey: ["migrationPlan"] });
+        void qc.invalidateQueries({ queryKey: ["preflight"] });
       },
     }),
     savePolicy: useMutation({

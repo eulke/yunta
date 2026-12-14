@@ -1,6 +1,8 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
 import {
   Activity,
+  AlertTriangle,
   BookOpen,
   Boxes,
   Cpu,
@@ -15,12 +17,18 @@ import {
   SunMoon,
 } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
-import { lazy, type ReactNode, Suspense, useEffect, useState } from "react";
+import { lazy, type ReactNode, Suspense, useEffect, useRef, useState } from "react";
 import { StartRunDialog } from "../features/work/StartRunDialog";
 import { useTheme } from "../lib/theme";
 import { isTypingOrDialogOpen } from "../lib/ui-helpers";
 import { hasMinimumRole, isUnauthenticatedError, type YuntaRpcError } from "../protocol/client";
-import { useInitialize, useRealtime, useRuns } from "../protocol/queries";
+import {
+  queryKeys,
+  useDaemonStatus,
+  useInitialize,
+  useRealtime,
+  useRuns,
+} from "../protocol/queries";
 import { SessionRequiredScreen } from "./SessionRequiredScreen";
 import { ReadOnlyBanner } from "./StateNotice";
 import { ModalDialog } from "./ui";
@@ -40,14 +48,39 @@ const PRIMARY_NAV = [
 
 export function AppShell({ children }: { children: ReactNode }) {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const { connectionState, authError, clearAuthError } = useRealtime();
   const initQuery = useInitialize();
-  const activeRunsQuery = useRuns(false);
+  const daemonStatusQuery = useDaemonStatus(initQuery.isSuccess && !authError);
+  const maintenanceReason =
+    daemonStatusQuery.data !== undefined
+      ? (daemonStatusQuery.data.maintenance_reason ?? null)
+      : (initQuery.data?.maintenance_reason ?? null);
+  const workspaceReady = initQuery.isSuccess && !authError && !maintenanceReason;
+  const activeRunsQuery = useRuns(false, workspaceReady);
   const { cycleTheme, theme, notificationsEnabled } = useTheme();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [startRunOpen, setStartRunOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+
+  const prevMaintenanceReasonRef = useRef<string | null>(maintenanceReason);
+  useEffect(() => {
+    const prev = prevMaintenanceReasonRef.current;
+    prevMaintenanceReasonRef.current = maintenanceReason;
+    if (prev !== null && maintenanceReason === null) {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.initialize });
+      void queryClient.invalidateQueries({ queryKey: ["migrationPlan"] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.runs(false) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.runs(true) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.workflows });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.config(undefined) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.config("project") });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.policyStatus });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.providers });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.providerModels });
+    }
+  }, [maintenanceReason, queryClient]);
 
   const waitingDecisionCount = (activeRunsQuery.data?.items ?? []).reduce(
     (sum, run) => sum + run.decisions.filter((d) => d.open).length,
@@ -98,15 +131,19 @@ export function AppShell({ children }: { children: ReactNode }) {
       <SessionRequiredScreen
         error={effectiveAuthError}
         onRetry={() => {
-          clearAuthError();
-          void initQuery.refetch();
+          void (async () => {
+            const res = await initQuery.refetch();
+            if (!res.isError) {
+              clearAuthError();
+            }
+          })();
         }}
       />
     );
   }
 
   const role = initQuery.data?.role;
-  const isReadOnly = role === "viewer";
+  const isReadOnly = Boolean(role) && !hasMinimumRole(role, "runner");
   const isDecisionRoute = pathname.includes("/decisions/");
   const isStudioCanvasRoute = pathname.startsWith("/editor/");
   const isFocusRoute = isDecisionRoute || isStudioCanvasRoute;
@@ -246,6 +283,29 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
       </header>
 
+      {maintenanceReason ? (
+        <div
+          role="alert"
+          className="border-b border-tone-warning-border bg-tone-warning-bg px-4 py-2.5 text-body text-tone-warning-fg md:px-6"
+        >
+          <div className="mx-auto flex w-full max-w-5xl flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <div className="min-w-0">
+                <p className="font-medium">Daemon is in Maintenance Mode</p>
+                <p className="text-caption opacity-90 break-words">{maintenanceReason}</p>
+              </div>
+            </div>
+            <Link
+              to="/daemon"
+              className="inline-flex shrink-0 items-center rounded-sm border border-tone-warning-border bg-surface-base px-3 py-1 text-label font-medium text-ink-primary hover:bg-ctrl-highlight"
+            >
+              Open Migrations
+            </Link>
+          </div>
+        </div>
+      ) : null}
+
       {initQuery.data && connectionState === "reconnecting" ? (
         <div
           role="status"
@@ -255,7 +315,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
       ) : null}
 
-      {isReadOnly && !isFocusRoute ? (
+      {role && isReadOnly && !isFocusRoute ? (
         <div className="mx-auto w-full max-w-5xl px-4 pt-3 md:px-6">
           <ReadOnlyBanner role={role} />
         </div>

@@ -1,3 +1,4 @@
+import { Link } from "@tanstack/react-router";
 import { AlertTriangle, CheckCircle2, Lock, RefreshCw, ShieldOff } from "lucide-react";
 import type { ReactNode } from "react";
 import { YuntaRpcError } from "../protocol/client";
@@ -53,7 +54,15 @@ export function EmptyState({
   );
 }
 
-export function ErrorBanner({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
+export function ErrorBanner({
+  error,
+  onRetry,
+  action,
+}: {
+  error: unknown;
+  onRetry?: () => void;
+  action?: ReactNode;
+}) {
   const message =
     error instanceof YuntaRpcError
       ? error.fix
@@ -69,16 +78,44 @@ export function ErrorBanner({ error, onRetry }: { error: unknown; onRetry?: () =
       <div className="flex items-start gap-2.5 min-w-0">
         <AlertTriangle className="h-4 w-4 shrink-0 mt-1" />
         <div className="min-w-0">
-          <p className="font-medium">{message}</p>
+          <p className="font-medium break-words">{message}</p>
           {rule ? <p className="text-caption opacity-85 font-mono mt-0.5">{rule}</p> : null}
         </div>
       </div>
-      {onRetry ? (
-        <Button variant="secondary" size="sm" onClick={onRetry}>
-          <RefreshCw className="h-3.5 w-3.5" />
-          Retry
-        </Button>
+      {action || onRetry ? (
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {action}
+          {onRetry ? (
+            <Button variant="secondary" size="sm" onClick={onRetry}>
+              <RefreshCw className="h-3.5 w-3.5" />
+              Retry
+            </Button>
+          ) : null}
+        </div>
       ) : null}
+    </div>
+  );
+}
+
+export function MaintenanceNotice({ reason }: { reason: string }) {
+  return (
+    <div
+      role="status"
+      className="flex flex-wrap items-start justify-between gap-3 rounded-md border border-tone-warning-border bg-tone-warning-bg/60 p-4 text-body text-tone-warning-fg"
+    >
+      <div className="flex items-start gap-2.5 min-w-0">
+        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+        <div className="min-w-0 space-y-1">
+          <p className="font-medium">Workspace paused during Maintenance Mode</p>
+          <p className="text-caption opacity-90 break-words">{reason}</p>
+        </div>
+      </div>
+      <Link
+        to="/daemon"
+        className="inline-flex shrink-0 items-center rounded-sm border border-tone-warning-border bg-surface-base px-3 py-1.5 text-label font-medium text-ink-primary hover:bg-ctrl-highlight"
+      >
+        Open Migrations
+      </Link>
     </div>
   );
 }

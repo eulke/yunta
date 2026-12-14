@@ -17,7 +17,7 @@ import {
 import { Dialog as RadixDialog } from "radix-ui";
 import { shortRunId } from "../lib/format";
 import { useTheme } from "../lib/theme";
-import { useRuns } from "../protocol/queries";
+import { useMaintenanceState, useRuns } from "../protocol/queries";
 
 export function CommandPalette({
   open,
@@ -29,7 +29,8 @@ export function CommandPalette({
   onOpenStartRun?: () => void;
 }) {
   const navigate = useNavigate();
-  const { data: runsData } = useRuns(false);
+  const { workspaceReady } = useMaintenanceState();
+  const { data: runsData } = useRuns(false, open && workspaceReady);
   const { cycleTheme, theme } = useTheme();
   const runs = runsData?.items ?? [];
 
@@ -112,7 +113,7 @@ export function CommandPalette({
                   Providers
                 </PaletteItem>
                 <PaletteItem onSelect={() => go("/daemon")} icon={<Server className="h-4 w-4" />}>
-                  Daemon status & diagnostics
+                  Daemon status, migrations &amp; diagnostics
                 </PaletteItem>
                 {onOpenStartRun ? (
                   <PaletteItem
