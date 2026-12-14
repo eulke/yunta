@@ -56,6 +56,7 @@ pub(crate) struct ResolvedRunner {
     pub(crate) kind: ProviderKind,
     pub(crate) declaration: ProviderDeclaration,
     pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
     pub(crate) program_override: Option<PathBuf>,
     pub(crate) extra_args: Vec<String>,
     pub(crate) provider_env: BTreeMap<String, String>,
@@ -105,7 +106,8 @@ pub(crate) fn resolve_runner_chain(
             expanded.push(resolve_single_runner(
                 rn.as_str(),
                 &rc.provider,
-                Some(rc.model.clone()),
+                rc.model.clone(),
+                rc.effort.clone(),
                 &state.config,
             ));
         } else {
@@ -116,13 +118,20 @@ pub(crate) fn resolve_runner_chain(
                 rn.as_str(),
                 &pid,
                 None,
+                None,
                 &state.config,
             ));
         }
     }
     if expanded.is_empty() {
         let pid = ProviderId::parse("claude").unwrap_or_else(|_| ProviderId::example());
-        expanded.push(resolve_single_runner("default", &pid, None, &state.config));
+        expanded.push(resolve_single_runner(
+            "default",
+            &pid,
+            None,
+            None,
+            &state.config,
+        ));
     }
     expanded
 }
@@ -131,6 +140,7 @@ fn resolve_single_runner(
     name: &str,
     provider_id: &ProviderId,
     model: Option<String>,
+    effort: Option<String>,
     config: &Config,
 ) -> ResolvedRunner {
     let pcfg = config.providers.get(provider_id);
@@ -190,6 +200,7 @@ fn resolve_single_runner(
         kind,
         declaration: decl,
         model,
+        effort,
         program_override,
         extra_args,
         provider_env,
@@ -316,6 +327,8 @@ pub(crate) struct ParkedResumeCandidate {
     pub(crate) session_id: SessionId,
     pub(crate) provider: ProviderId,
     pub(crate) model: String,
+    pub(crate) requested_model: Option<String>,
+    pub(crate) runner_name: Option<RunnerName>,
     pub(crate) resume_handle: Option<String>,
 }
 
@@ -359,6 +372,8 @@ pub(crate) fn find_parked_resume_candidate(
         task: Option<TaskId>,
         provider: ProviderId,
         model: String,
+        requested_model: Option<String>,
+        runner_name: Option<RunnerName>,
         resume_handle: Option<String>,
     }
 
@@ -408,6 +423,8 @@ pub(crate) fn find_parked_resume_candidate(
                 node: snode,
                 provider,
                 model,
+                requested_model,
+                runner_name,
                 resume_handle,
                 ..
             } => {
@@ -427,12 +444,24 @@ pub(crate) fn find_parked_resume_candidate(
                         task: current_task.clone(),
                         provider: provider.clone(),
                         model: model.clone(),
+                        requested_model: requested_model.clone(),
+                        runner_name: runner_name.clone(),
                         resume_handle: clean_handle,
                     },
                 );
                 if snode == node && (task_id.is_none() || current_task.as_ref() == task_id) {
                     // A new session has already started for this node/task after any earlier resolution.
                     candidate = None;
+                }
+            }
+            EventBody::SessionModelResolved { session, model } => {
+                if let Some(meta) = sessions.get_mut(session) {
+                    meta.model = model.clone();
+                }
+                if let Some(c) = candidate.as_mut() {
+                    if &c.session_id == session {
+                        c.model = model.clone();
+                    }
                 }
             }
             EventBody::SessionClosed {
@@ -484,6 +513,8 @@ pub(crate) fn find_parked_resume_candidate(
                                     session_id: sess,
                                     provider: meta.provider.clone(),
                                     model: meta.model.clone(),
+                                    requested_model: meta.requested_model.clone(),
+                                    runner_name: meta.runner_name.clone(),
                                     resume_handle: meta.resume_handle.clone(),
                                 });
                             }
@@ -1560,7 +1591,7 @@ mod tests {
                 secrets: Vec::new(),
             },
         );
-        let resolved = resolve_single_runner("custom", &pid, None, &cfg);
+        let resolved = resolve_single_runner("custom", &pid, None, None, &cfg);
         assert_eq!(resolved.kind, ProviderKind::Acp);
         assert_eq!(resolved.declaration.id, "my-acp");
         assert_eq!(resolved.declaration.binary, "my-agent");
@@ -1609,6 +1640,8 @@ mod tests {
                     visit: 1,
                     provider: pid.clone(),
                     model: "sonnet".into(),
+                    requested_model: None,
+                    runner_name: None,
                     resume_handle: Some("handle-reopen".into()),
                 },
             ),
@@ -1650,6 +1683,8 @@ mod tests {
                     visit: 1,
                     provider: pid.clone(),
                     model: "sonnet".into(),
+                    requested_model: None,
+                    runner_name: None,
                     resume_handle: Some("handle-q".into()),
                 },
             ),
@@ -1751,6 +1786,8 @@ mod tests {
                     visit: 2,
                     provider: pid.clone(),
                     model: "sonnet".into(),
+                    requested_model: None,
+                    runner_name: None,
                     resume_handle: Some("handle-t2".into()),
                 },
             ),

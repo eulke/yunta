@@ -27,7 +27,7 @@ pub fn run() -> Result<(), String> {
             name,
             RunnerConfig {
                 provider,
-                model: "gpt-5.3-codex".to_string(),
+                model: None,
                 effort: None,
                 fallback: Vec::new(),
             },

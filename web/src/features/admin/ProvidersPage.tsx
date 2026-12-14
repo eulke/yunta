@@ -8,7 +8,7 @@ export function ProvidersPage() {
   const modelsQuery = useProviderModels();
 
   const providers = providersQuery.data ?? [];
-  const models = modelsQuery.data ?? {};
+  const modelCatalogs = modelsQuery.data ?? [];
 
   return (
     <main className="mx-auto w-full max-w-4xl px-4 py-7 md:px-9 md:py-9 space-y-5">
@@ -36,7 +36,8 @@ export function ProvidersPage() {
       ) : (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           {providers.map((provider) => {
-            const providerModels = models[provider.id] ?? [];
+            const catalog = modelCatalogs.find((c) => c.provider === provider.id);
+            const providerModels = catalog?.models ?? [];
             return (
               <section
                 key={provider.id}

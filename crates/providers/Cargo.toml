@@ -10,21 +10,21 @@ description = "Provider declarations and persistent bidirectional protocol drive
 [dependencies]
 agent-client-protocol.workspace = true
 futures-util.workspace = true
+getrandom.workspace = true
 globset.workspace = true
 jsonrpsee-types.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 shellexpand.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 toml.workspace = true
+url.workspace = true
 yunta-domain.workspace = true
 yunta-sandbox.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [lints]
 workspace = true

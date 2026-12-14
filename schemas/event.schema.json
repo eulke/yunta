@@ -991,12 +991,30 @@
             "provider": {
               "$ref": "#/$defs/ProviderId"
             },
+            "requested_model": {
+              "description": "Original model selector declared on the runner (`None` when automatic).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "resume_handle": {
               "default": null,
               "type": [
                 "string",
                 "null"
               ]
+            },
+            "runner_name": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Runner name that opened this session when known."
             },
             "session": {
               "$ref": "#/$defs/SessionId"
@@ -1013,6 +1031,27 @@
             "node",
             "visit",
             "provider",
+            "model"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Concrete model identifier resolved asynchronously by a provider after session open.",
+          "properties": {
+            "kind": {
+              "const": "session_model_resolved",
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "session": {
+              "$ref": "#/$defs/SessionId"
+            }
+          },
+          "required": [
+            "kind",
+            "session",
             "model"
           ],
           "type": "object"
@@ -3833,7 +3872,7 @@
       "type": "string"
     },
     "RunnerConfig": {
-      "description": "Named runner mapping to a provider, model, effort, and fallback chain.",
+      "description": "Named runner mapping to a provider, optional model pin (`None` means provider automatic default),\noptional reasoning effort, and fallback chain.",
       "properties": {
         "effort": {
           "default": null,
@@ -3850,15 +3889,17 @@
           "type": "array"
         },
         "model": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "provider": {
           "$ref": "#/$defs/ProviderId"
         }
       },
       "required": [
-        "provider",
-        "model"
+        "provider"
       ],
       "type": "object"
     },

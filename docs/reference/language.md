@@ -25,6 +25,13 @@ Conditions (`when`, `requires`, `fits`, skill/read conditions, and `criteria.exp
 - **Functions:** `matches(paths, glob)`, `present(ref?)`, `coalesce(a?, ...)`, `count(x)`, `open(severity)`, `slug(s, n)`, `lower(s)`, `upper(s)`, `trim(s)`, `truncate(s, n)`, `replace(s, a, b)`, `regex_extract(s, re, grp)`, and `contains(list, item)`.
 - **Three-valued `fits`:** Gate option `fits` expressions return `true`, `false`, or `not_yet_known`. Reopening moves strictly forward to the first later non-route option whose `fits` is not `false`; the final option of any gate using `fits` is an unconditional ceiling.
 
+## Runner configuration (`model` and `effort`)
+
+Each entry under `runners:` in `.yunta/config.yaml` declares a `provider`, an optional `model`, an optional `effort`, and an optional `fallback` list:
+
+- **Automatic model selection:** Omitting `model:` or setting `model: auto` lets the provider CLI choose its automatic default model. Sessions record the concrete resolved model reported by the provider in the event log (`SessionOpened` and `SessionModelResolved`), `RunView`, and `Receipt`. When an organization policy sets a non-empty `models_allow` list, automatic runners fail closed (`policy_model_pin_required`) until an explicit allowed `model:` is pinned across all reachable runners, fallback chains, and called workflows.
+- **Per-provider `effort` validation:** Built-in providers validate `effort:` statically during config parsing and workflow checks (`claude`: `low | medium | high | xhigh | max`; `codex`: `low | medium | high | xhigh | max | ultra`; `antigravity` / `agy`: `low | medium | high | xhigh`). Custom providers accept any non-empty trimmed effort string. Drivers forward `effort` to `--effort` (Claude), `turn/start` and `thread/resume` (Codex), and `session/set_config_option` for `thought_level` (ACP).
+
 ## Static checking (`check`)
 
 `check` validates workflows before any session runs, enumerating up to 10,000 gate combinations and enforcing:

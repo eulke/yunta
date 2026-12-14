@@ -102,6 +102,9 @@ pub enum Command {
         /// Overwrite existing config and starter pack.
         #[arg(short, long)]
         force: bool,
+        /// Preview the detected providers and `.yunta/config.yaml` without writing files.
+        #[arg(long)]
+        dry_run: bool,
     },
 
     /// Manage registered projects.

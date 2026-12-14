@@ -330,6 +330,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         EventBody::SessionOpened { session, node, .. } => {
             state.active_sessions.insert(session.clone(), node.clone());
         }
+        EventBody::SessionModelResolved { .. } => {}
         EventBody::TurnStarted { .. } => {}
         EventBody::MessageAccepted { .. } => {}
         EventBody::TurnFinished { usage, .. } => {

@@ -166,7 +166,29 @@ fn every_non_internal_protocol_method_has_cli_and_mcp_mapping() {
 #[test]
 fn typed_renderer_matches_real_views_and_rejects_mismatched_payloads() {
     let ack = json!({ "ok": true, "detail": "done" });
-    assert!(yunta_render::method_views::render_method_typed(Method::ProjectInit, &ack).is_some());
+    assert!(yunta_render::method_views::render_method_typed(Method::DaemonStop, &ack).is_some());
+    assert!(
+        yunta_render::method_views::render_method_typed(Method::ProjectInit, &ack).is_none(),
+        "AckResult must not decode as ProjectInitView"
+    );
+    let init_view = serde_json::to_value(yunta_protocol::views::ProjectInitView {
+        ok: true,
+        dry_run: true,
+        wrote_config: false,
+        project_root: "/tmp/repo".into(),
+        primary_provider: "claude".into(),
+        secondary_provider: Some("codex".into()),
+        detected_providers: vec!["claude".into(), "codex".into()],
+        test_command: "cargo test".into(),
+        read_allow: vec!["~/.cargo".into()],
+        config_yaml: "version: 1\n".into(),
+        starter_pack: Some("starter".into()),
+        detail: Some("preview".into()),
+    })
+    .unwrap();
+    assert!(
+        yunta_render::method_views::render_method_typed(Method::ProjectInit, &init_view).is_some()
+    );
     assert!(
         yunta_render::method_views::render_method_typed(Method::RunGet, &json!({})).is_none(),
         "empty object must not pretend to match RunView in typed dispatch"
@@ -464,6 +486,165 @@ async fn doctor_checks_daemon_providers_and_config_together() {
     assert_eq!(calls[1].0, Method::MigrationPlan);
     assert_eq!(calls[2].0, Method::ProviderStatus);
     assert_eq!(calls[3].0, Method::ConfigCheck);
+}
+
+#[tokio::test]
+async fn doctor_fails_closed_when_zero_providers_or_sandbox_unavailable_and_box_and_preflight_propagate_exit_codes(
+) {
+    let plan = serde_json::to_value(yunta_protocol::views::MigrationPlanView {
+        ready: true,
+        maintenance_mode: false,
+        schema_version: 8,
+        supported_schema_version: 8,
+        projection_version: 1,
+        supported_projection_version: 1,
+        items: Vec::new(),
+    })
+    .unwrap();
+    let ok_cfg = serde_json::to_value(WorkflowCheckView {
+        ok: true,
+        diagnostics: Vec::new(),
+    })
+    .unwrap();
+
+    // 1. Zero available providers -> exit 1 + attention (never "ready").
+    let daemon_ok = serde_json::to_value(DaemonStatusView {
+        version: "0.1.0".into(),
+        uptime_secs: 42,
+        sandbox_backend: "seatbelt".into(),
+        live_runs: 0,
+        waiting_runs: 0,
+        socket_path: "/tmp/yunta.sock".into(),
+        build_id: None,
+        exe_path: None,
+        exe_fingerprint: None,
+        instance_id: None,
+        active_clients: 1,
+        failed_deliveries: 0,
+        maintenance_reason: None,
+    })
+    .unwrap();
+    let zero_providers = serde_json::to_value(vec![ProviderStatusView {
+        id: "claude".into(),
+        binary: "claude".into(),
+        available: false,
+        hosts: vec!["api.anthropic.com".into()],
+        loopback_ipc: false,
+    }])
+    .unwrap();
+    let tx_zero = RecordingTransport::with_responses(vec![
+        Ok(daemon_ok),
+        Ok(plan.clone()),
+        Ok(zero_providers),
+        Ok(ok_cfg.clone()),
+    ]);
+    let out_zero =
+        run_cli_with_context(&argv(&["doctor"]), &tx_zero, StreamContext::non_tty()).await;
+    assert_eq!(out_zero.exit_code, 1, "0 providers must exit 1");
+    assert!(
+        out_zero.stderr.contains("attention"),
+        "0 providers must not show ready: {}",
+        out_zero.stderr
+    );
+
+    // 2. Sandbox backend unavailable -> exit 1 + attention.
+    let daemon_no_box = serde_json::to_value(DaemonStatusView {
+        version: "0.1.0".into(),
+        uptime_secs: 42,
+        sandbox_backend: "unavailable".into(),
+        live_runs: 0,
+        waiting_runs: 0,
+        socket_path: "/tmp/yunta.sock".into(),
+        build_id: None,
+        exe_path: None,
+        exe_fingerprint: None,
+        instance_id: None,
+        active_clients: 1,
+        failed_deliveries: 0,
+        maintenance_reason: None,
+    })
+    .unwrap();
+    let one_provider = serde_json::to_value(vec![ProviderStatusView {
+        id: "claude".into(),
+        binary: "claude".into(),
+        available: true,
+        hosts: vec!["api.anthropic.com".into()],
+        loopback_ipc: false,
+    }])
+    .unwrap();
+    let tx_nobox = RecordingTransport::with_responses(vec![
+        Ok(daemon_no_box),
+        Ok(plan),
+        Ok(one_provider),
+        Ok(ok_cfg),
+    ]);
+    let out_nobox =
+        run_cli_with_context(&argv(&["doctor"]), &tx_nobox, StreamContext::non_tty()).await;
+    assert_eq!(out_nobox.exit_code, 1, "unavailable sandbox must exit 1");
+    assert!(
+        out_nobox.stderr.contains("attention"),
+        "unavailable sandbox must not show ready: {}",
+        out_nobox.stderr
+    );
+
+    // 3. `doctor --box -- false` propagates BoxRunResult.exit_code cleanly.
+    let tx_box = RecordingTransport::with_responses(vec![Ok(json!({
+        "exit_code": 7,
+        "stdout": "",
+        "stderr": "failed",
+        "backend": "seatbelt"
+    }))]);
+    let out_box = run_cli_with_context(
+        &argv(&["doctor", "--box", "--", "false"]),
+        &tx_box,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(
+        out_box.exit_code, 7,
+        "BoxRun must propagate non-zero exit code"
+    );
+
+    // 4. `format_method_output` for blocked `Method::RunPreflight` returns exit code 1.
+    let blocked_preflight = json!({
+        "ok": false,
+        "workflow": "yunta/fix",
+        "base_sha": "",
+        "errors": ["[project_not_initialized] missing config"],
+        "warnings": [],
+        "issues": [{
+            "kind": { "code": "project_not_initialized" },
+            "message": "repository is not initialized",
+            "fix": "run `yunta init`",
+            "remediation": { "kind": "init_project" }
+        }],
+        "project_initialized": false
+    });
+    let flags = GlobalFlags {
+        json: false,
+        tsv: false,
+        color: ColorWhen::Never,
+        glyphs: None,
+        socket: None,
+        server: None,
+        token: None,
+    };
+    let out_pf = format_method_output(
+        Method::RunPreflight,
+        &blocked_preflight,
+        &flags,
+        StreamContext::non_tty(),
+        None,
+    );
+    assert_eq!(
+        out_pf.exit_code, 1,
+        "blocked RunPreflight must exit 1 in format_method_output"
+    );
+    let combined = format!("{}{}", out_pf.stdout, out_pf.stderr);
+    assert!(
+        combined.contains("run `yunta init`"),
+        "blocked preflight output must render issue fix hint, got: {combined}"
+    );
 }
 
 #[tokio::test]

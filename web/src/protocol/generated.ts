@@ -580,9 +580,15 @@ export type EventBody = {
   model: string;
   node: NodePath;
   provider: ProviderId;
+  requested_model?: string | null | undefined;
   resume_handle?: string | null | undefined;
+  runner_name?: RunnerName | null | undefined;
   session: SessionId;
   visit: number;
+} | {
+  kind: "session_model_resolved";
+  model: string;
+  session: SessionId;
 } | {
   carried_messages?: Array<Digest> | undefined;
   kind: "turn_started";
@@ -1489,6 +1495,8 @@ export type MigrationRisk = "derived_rebuild" | "schema_repair" | "policy_reset"
 
 export type MigrationSeverity = "blocking" | "advisory";
 
+export type ModelDiscoverySource = "live" | "observed" | "rolling_aliases" | "unavailable";
+
 export type NamingContext = {
   edit_id?: string | null | undefined;
   project_slug: string;
@@ -1733,15 +1741,79 @@ export type PolicyStatusView = {
   public_key_hex?: string | null | undefined;
 };
 
+export type PreflightIssue = {
+  fix: string;
+  kind: PreflightIssueKind;
+  message: string;
+  remediation?: RemediationAction | null | undefined;
+};
+
+export type PreflightIssueKind = {
+  code: "project_not_initialized";
+} | {
+  code: "config_invalid";
+  column?: number | null | undefined;
+  line?: number | null | undefined;
+  path: string;
+  scope: string;
+} | {
+  code: "missing_runners";
+  runners: Array<string>;
+} | {
+  code: "missing_commands";
+  commands: Array<string>;
+} | {
+  code: "no_providers_available";
+} | {
+  code: "workflow_not_found";
+  workflow: string;
+} | {
+  code: "workflow_invalid";
+  rule: string;
+} | {
+  code: "policy_denied";
+  rule: string;
+} | {
+  active: number;
+  code: "parallel_runs_cap";
+  limit: number;
+} | {
+  code: "base_ref_invalid";
+} | {
+  code: "maintenance_required";
+};
+
 export type PreflightReport = {
   base_sha: string;
   errors: Array<string>;
+  issues?: Array<PreflightIssue> | undefined;
   ok: boolean;
+  project_initialized?: boolean | undefined;
   warnings: Array<string>;
   workflow: string;
 };
 
 export type ProjectId = string;
+
+export type ProjectInitParams = {
+  dry_run?: boolean | undefined;
+  force?: boolean | undefined;
+};
+
+export type ProjectInitView = {
+  config_yaml: string;
+  detail?: string | null | undefined;
+  detected_providers: Array<string>;
+  dry_run: boolean;
+  ok: boolean;
+  primary_provider: string;
+  project_root: string;
+  read_allow: Array<string>;
+  secondary_provider?: string | null | undefined;
+  starter_pack?: string | null | undefined;
+  test_command: string;
+  wrote_config: boolean;
+};
 
 export type ProjectParams = {
   force?: boolean | undefined;
@@ -1766,6 +1838,15 @@ export type ProviderConfig = {
 };
 
 export type ProviderId = string;
+
+export type ProviderModelCatalogView = {
+  default_model?: string | null | undefined;
+  models: Array<string>;
+  note?: string | null | undefined;
+  provider: string;
+  source: ModelDiscoverySource;
+  supports_auto: boolean;
+};
 
 export type ProviderStatusView = {
   available: boolean;
@@ -1850,6 +1931,20 @@ export type RejudgmentReceipt = {
   head_sha: string;
   parent_receipt: Digest;
   passed: boolean;
+};
+
+export type RemediationAction = {
+  kind: "init_project";
+} | {
+  kind: "edit_config";
+  scope: string;
+} | {
+  kind: "check_providers";
+} | {
+  kind: "run_migrate";
+} | {
+  kind: "inspect_workflow";
+  workflow: string;
 };
 
 export type ResolvedWorkspaceNames = {
@@ -1987,7 +2082,7 @@ export type RunView = {
 export type RunnerConfig = {
   effort?: string | null | undefined;
   fallback?: Array<RunnerName> | undefined;
-  model: string;
+  model?: string | null | undefined;
   provider: ProviderId;
 };
 
@@ -2721,8 +2816,8 @@ export interface MethodMap {
     errors: ProtocolErrorCode;
   };
   "project.init": {
-    params: ProjectParams;
-    result: AckResult;
+    params: ProjectInitParams;
+    result: ProjectInitView;
     minRole: "admin";
     errors: ProtocolErrorCode;
   };
@@ -2974,7 +3069,7 @@ export interface MethodMap {
   };
   "provider.models": {
     params: EmptyParams;
-    result: Record<string, Array<string>>;
+    result: Array<ProviderModelCatalogView>;
     minRole: "viewer";
     errors: ProtocolErrorCode;
   };
@@ -2999,7 +3094,7 @@ export interface MethodMap {
   "config.save": {
     params: ConfigSaveParams;
     result: AckResult;
-    minRole: "runner";
+    minRole: "admin";
     errors: ProtocolErrorCode;
   };
   "daemon.status": {

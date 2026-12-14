@@ -108,9 +108,18 @@ nodes:
             assert!(st.success());
         }
 
+        let fake_bin = root.join(format!("{label}-bin"));
+        std::fs::create_dir_all(&fake_bin).unwrap();
+        let fake_claude = fake_bin.join("claude");
+        std::fs::write(&fake_claude, "#!/bin/sh\nexit 0\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let forge = Arc::new(InMemoryForge::new());
         let engine =
             Arc::new(Engine::open(proj, person, data, forge.clone(), fixed_clock(), true).unwrap());
+        engine.set_provider_search_path(fake_bin.display().to_string());
         engine.set_provider_factory(
             yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
         );

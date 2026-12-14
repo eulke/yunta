@@ -109,9 +109,19 @@ nodes:
             assert!(st.success());
         }
 
+        let fake_bin = root.join("fake-bin");
+        std::fs::create_dir_all(&fake_bin).unwrap();
+        let fake_claude = fake_bin.join("claude");
+        std::fs::write(&fake_claude, "#!/bin/sh\nexit 0\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
         let forge = Arc::new(InMemoryForge::new());
         let engine =
             Arc::new(Engine::open(proj.clone(), person, data, forge, fixed_clock(), true).unwrap());
+        engine.set_provider_search_path(fake_bin.display().to_string());
         let dispatcher =
             Arc::new(Dispatcher::new(engine.clone(), sock.clone(), "alice".to_string()).unwrap());
         let daemon = LocalDaemon::bind(sock, dispatcher).await.unwrap();
@@ -811,6 +821,20 @@ nodes:
         let bad_cfg_err: Value = serde_json::from_slice(&bad_cfg_out.stderr)
             .expect("unreadable --config in --json mode must emit pure JSON on stderr");
         assert_eq!(bad_cfg_err["rule"], "unreadable_config_file");
+
+        // With zero available provider binaries on PATH, `yunta --json doctor` truthfully exits 1.
+        engine.set_provider_search_path("");
+        let unready_doc = tokio::task::spawn_blocking({
+            let s = sock.clone();
+            let p = proj.clone();
+            move || run_bin(&s, &p, &["--json", "doctor"], &[])
+        })
+        .await
+        .unwrap();
+        assert_eq!(unready_doc.status.code(), Some(1));
+        let unready_val: Value = serde_json::from_slice(&unready_doc.stdout)
+            .expect("unready --json doctor emits JSON payload on stdout");
+        assert_eq!(unready_val["ready"], Value::Bool(false));
 
         daemon.stop().await;
     }

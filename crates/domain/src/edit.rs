@@ -84,6 +84,90 @@ pub enum EditError {
     KeyNotFound { key: String },
 }
 
+/// Exact historical model pin strings emitted by earlier starter templates that can be
+/// migrated cleanly to automatic provider model selection. Custom user pins are never matched.
+pub const PRIOR_STARTER_PINNED_MODELS: &[&str] = &[
+    "claude-sonnet-4-6",
+    "claude-haiku-4-5",
+    "gpt-5.3-codex",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
+];
+
+/// Inspects a config YAML document and returns sorted `(runner_name, pinned_model)` pairs
+/// whose `model:` matches strictly one of [`PRIOR_STARTER_PINNED_MODELS`].
+///
+/// Invalid YAML or configs with custom user pins return an empty vector.
+#[must_use]
+pub fn detect_prior_starter_pinned_models(source: &str) -> Vec<(String, String)> {
+    let Ok(root) = parse_yaml(source) else {
+        return Vec::new();
+    };
+    let Ok(map) = root.as_mapping("config") else {
+        return Vec::new();
+    };
+    let Some((_, runners_node)) = map.get("runners") else {
+        return Vec::new();
+    };
+    let Ok(runners_map) = runners_node.as_mapping("runners") else {
+        return Vec::new();
+    };
+    let mut matches = Vec::new();
+    for (runner_name, (_, runner_val)) in runners_map {
+        let Ok(rmap) = runner_val.as_mapping("runner") else {
+            continue;
+        };
+        let Some((_, model_node)) = rmap.get("model") else {
+            continue;
+        };
+        let Ok(model_str) = model_node.as_str("runner.model") else {
+            continue;
+        };
+        let trimmed = model_str.trim();
+        if PRIOR_STARTER_PINNED_MODELS.contains(&trimmed) {
+            matches.push((runner_name.clone(), trimmed.to_string()));
+        }
+    }
+    matches.sort();
+    matches
+}
+
+/// Removes the `model:` key from each listed runner under `runners:` in `source` using
+/// lossless `yaml-edit` CST mutation, preserving comments, blank lines, quote style,
+/// `effort`, `fallback`, `commands`, `permissions`, and key order.
+pub fn migrate_config_remove_pinned_models(
+    source: &str,
+    runner_names: &[&str],
+) -> Result<String, EditError> {
+    if runner_names.is_empty() {
+        return Ok(source.to_string());
+    }
+    let parsed = parse_yaml(source).map_err(|e| EditError::InvalidYaml(e.to_string()))?;
+    parsed
+        .as_mapping("config")
+        .map_err(|e| EditError::InvalidYaml(e.to_string()))?;
+
+    let yaml_file = YamlFile::parse(source).tree();
+    let doc = yaml_file
+        .document()
+        .ok_or_else(|| EditError::InvalidYaml("empty YAML document".to_string()))?;
+    let root_map = doc
+        .as_mapping()
+        .ok_or_else(|| EditError::InvalidYaml("config root must be a mapping".to_string()))?;
+    let Some(runners_map) = root_map.get_mapping("runners") else {
+        return Ok(source.to_string());
+    };
+
+    for runner in runner_names {
+        if let Some(runner_map) = runners_map.get_mapping(*runner) {
+            if runner_map.contains_key("model") {
+                runner_map.remove("model");
+            }
+        }
+    }
+    Ok(yaml_file.to_string())
+}
+
 /// Applies a sequence of [`WorkflowEdit`] operations to `source`.
 /// An empty slice returns `source` byte-for-byte unchanged.
 pub fn apply_edits(source: &str, edits: &[WorkflowEdit]) -> Result<String, EditError> {
@@ -895,5 +979,103 @@ nodes:
         assert!(parsed_special
             .nodes
             .contains_key(&crate::id::NodeId::parse("draft").unwrap()));
+    }
+
+    #[test]
+    fn prior_starter_pinned_model_detection_and_lossless_cst_migration_preserve_comments() {
+        let cfg = r#"# Team header comment
+version: 1
+
+commands:
+  test: "cargo test" # keep inline comment
+
+runners:
+  # Primary builder runner
+  builder:
+    provider: claude
+    model: claude-sonnet-4-6
+    effort: high
+    fallback: [reviewer]
+  triage:
+    provider: claude
+    model: claude-haiku-4-5
+    effort: low
+  reviewer:
+    provider: codex
+    model: gpt-5.3-codex
+  custom:
+    provider: claude
+    model: claude-opus-custom-pin
+
+permissions:
+  read:
+    allow: ["~/.cargo"]
+"#;
+        let detected = detect_prior_starter_pinned_models(cfg);
+        assert_eq!(
+            detected,
+            vec![
+                ("builder".to_string(), "claude-sonnet-4-6".to_string()),
+                ("reviewer".to_string(), "gpt-5.3-codex".to_string()),
+                ("triage".to_string(), "claude-haiku-4-5".to_string()),
+            ]
+        );
+        // Custom user pin must NEVER be flagged.
+        assert!(!detected.iter().any(|(name, _)| name == "custom"));
+
+        let names: Vec<&str> = detected.iter().map(|(n, _)| n.as_str()).collect();
+        let migrated = migrate_config_remove_pinned_models(cfg, &names).expect("migrate");
+        let expected = r#"# Team header comment
+version: 1
+
+commands:
+  test: "cargo test" # keep inline comment
+
+runners:
+  # Primary builder runner
+  builder:
+    provider: claude
+    effort: high
+    fallback: [reviewer]
+  triage:
+    provider: claude
+    effort: low
+  reviewer:
+    provider: codex
+  custom:
+    provider: claude
+    model: claude-opus-custom-pin
+
+permissions:
+  read:
+    allow: ["~/.cargo"]
+"#;
+        assert_eq!(
+            migrated, expected,
+            "CST migration must remove only starter pinned `model:` lines while preserving every comment, blank line, ordering, and custom pin byte-for-byte"
+        );
+        assert!(detect_prior_starter_pinned_models(&migrated).is_empty());
+
+        let reparsed = crate::config::parse_config(&migrated, crate::config::ConfigScope::Project)
+            .expect("migrated config must parse cleanly");
+        assert_eq!(
+            reparsed
+                .config
+                .runners
+                .get(&crate::id::RunnerName::parse("builder").unwrap())
+                .unwrap()
+                .model,
+            None
+        );
+        assert_eq!(
+            reparsed
+                .config
+                .runners
+                .get(&crate::id::RunnerName::parse("custom").unwrap())
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("claude-opus-custom-pin")
+        );
     }
 }

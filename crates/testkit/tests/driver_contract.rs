@@ -143,6 +143,31 @@ mod unix_driver_contract {
             secrets: &[&str],
             pass_vars: &BTreeMap<String, String>,
         ) -> Session {
+            self.open_with_options(
+                kind,
+                script,
+                session_mark,
+                resume_handle,
+                secrets,
+                pass_vars,
+                None,
+                None,
+            )
+            .await
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        async fn open_with_options(
+            &self,
+            kind: ProviderKind,
+            script: &DoubleScript,
+            session_mark: &str,
+            resume_handle: Option<String>,
+            secrets: &[&str],
+            pass_vars: &BTreeMap<String, String>,
+            model: Option<String>,
+            effort: Option<String>,
+        ) -> Session {
             let script_path = self
                 .sess_dir
                 .join(format!("script-{}-{session_mark}.json", kind.as_str()));
@@ -194,7 +219,8 @@ mod unix_driver_contract {
                     "--script".to_string(),
                     script_path.to_string_lossy().into_owned(),
                 ],
-                model: None,
+                model,
+                effort,
                 system_prompt: Some("Be concise.".to_string()),
                 tree: self.tree.clone(),
                 session_dir: self.sess_dir.clone(),
@@ -318,6 +344,7 @@ mod unix_driver_contract {
                         text: "turn3-alive".to_string(),
                     }],
                 ],
+                ..DoubleScript::default()
             };
 
             let mark = format!("dc-main-{}-{}", kind.as_str(), std::process::id());
@@ -470,6 +497,7 @@ mod unix_driver_contract {
                         text: "recovered-after-interrupt".to_string(),
                     }],
                 ],
+                ..DoubleScript::default()
             };
             let mark = format!("dc-int-{}-{}", kind.as_str(), std::process::id());
             let mut session = h.open_with_script(kind, &script, &mark, None, &[]).await;
@@ -530,6 +558,7 @@ mod unix_driver_contract {
                 turns: vec![vec![TurnAction::Voice {
                     text: "before-kill".to_string(),
                 }]],
+                ..DoubleScript::default()
             };
             let mark1 = format!("dc-res1-{}-{}", kind.as_str(), std::process::id());
             let mut s1 = h.open_with_script(kind, &script1, &mark1, None, &[]).await;
@@ -557,6 +586,7 @@ mod unix_driver_contract {
                 turns: vec![vec![TurnAction::Voice {
                     text: "resumed-ok".to_string(),
                 }]],
+                ..DoubleScript::default()
             };
             let mark2 = format!("dc-res2-{}-{}", kind.as_str(), std::process::id());
             let mut s2 = h
@@ -589,6 +619,7 @@ mod unix_driver_contract {
                 turns: vec![vec![TurnAction::FailTurn {
                     message: "You've hit your limit - resets tomorrow".to_string(),
                 }]],
+                ..DoubleScript::default()
             };
             let mut s = h
                 .open_with_script(kind, &quota_script, "dc-quota", None, &[])
@@ -627,6 +658,7 @@ mod unix_driver_contract {
                 turns: vec![vec![TurnAction::FailTurn {
                     message: "HTTP 429 rate limit exceeded, retry after 30s".to_string(),
                 }]],
+                ..DoubleScript::default()
             };
             let mut s = h
                 .open_with_script(kind, &limit_script, "dc-limit", None, &[])
@@ -667,6 +699,7 @@ mod unix_driver_contract {
                     code: 42,
                     stderr: "fatal error with sk-super-secret-token-9999".to_string(),
                 }]],
+                ..DoubleScript::default()
             };
             let mut s = h
                 .open_with_script(
@@ -718,6 +751,7 @@ mod unix_driver_contract {
             supports_load_session: false,
             expect_resume_id: None,
             turns: vec![],
+            ..DoubleScript::default()
         };
         let mut session = h
             .open_with_script(ProviderKind::Acp, &script, "dc-acp-deg", None, &[])
@@ -741,6 +775,7 @@ mod unix_driver_contract {
                 supports_load_session: true,
                 expect_resume_id: None,
                 turns: vec![vec![TurnAction::PrintEnv]],
+                ..DoubleScript::default()
             };
 
             let mut clean_s = h
@@ -809,6 +844,7 @@ mod unix_driver_contract {
             turns: vec![vec![TurnAction::StreamedVoice {
                 chunks: vec!["hello ".to_string(), "world".to_string()],
             }]],
+            ..DoubleScript::default()
         };
         let mut s = h
             .open_with_script(ProviderKind::Claude, &script, "dc-dedup", None, &[])
@@ -849,6 +885,7 @@ mod unix_driver_contract {
                     code: 1,
                     stderr: "HTTP 401 unauthorized: invalid api key".to_string(),
                 }]],
+                ..DoubleScript::default()
             };
             let mut s = h
                 .open_with_script(kind, &auth_script, "dc-auth", None, &[])
@@ -895,6 +932,7 @@ mod unix_driver_contract {
                 supports_load_session: true,
                 expect_resume_id: None,
                 turns: vec![vec![TurnAction::HangSilent]],
+                ..DoubleScript::default()
             };
             let script_path = h
                 .sess_dir
@@ -949,6 +987,7 @@ mod unix_driver_contract {
                     script_path.to_string_lossy().into_owned(),
                 ],
                 model: Some("test-model".to_string()),
+                effort: None,
                 system_prompt: Some("Be concise.".to_string()),
                 tree: h.tree.clone(),
                 session_dir: h.sess_dir.clone(),
@@ -1040,6 +1079,7 @@ done
             program_override: Some(acp_script.clone()),
             extra_args: Vec::new(),
             model: None,
+            effort: None,
             system_prompt: None,
             tree: h.tree.clone(),
             session_dir: h.sess_dir.clone(),
@@ -1128,6 +1168,7 @@ done
             program_override: Some(codex_script.clone()),
             extra_args: Vec::new(),
             model: None,
+            effort: None,
             system_prompt: None,
             tree: h.tree.clone(),
             session_dir: h.sess_dir.clone(),
@@ -1193,6 +1234,7 @@ done
                         ],
                     }],
                 ],
+                ..DoubleScript::default()
             };
             let mut s = h
                 .open_with_script(
@@ -1326,6 +1368,7 @@ done
             program_override: Some(acp_script.clone()),
             extra_args: Vec::new(),
             model: None,
+            effort: None,
             system_prompt: None,
             tree: h.tree.clone(),
             session_dir: h.sess_dir.clone(),
@@ -1457,6 +1500,7 @@ done
             program_override: Some(acp_script.clone()),
             extra_args: Vec::new(),
             model: None,
+            effort: None,
             system_prompt: None,
             tree: h.tree.clone(),
             session_dir: h.sess_dir.clone(),
@@ -1576,6 +1620,7 @@ while IFS= read -r _; do :; done
             program_override: Some(big_script.clone()),
             extra_args: Vec::new(),
             model: None,
+            effort: None,
             system_prompt: None,
             tree: h.tree.clone(),
             session_dir: h.sess_dir.clone(),
@@ -1714,6 +1759,7 @@ done
                 program_override: Some(script.clone()),
                 extra_args: Vec::new(),
                 model: None,
+                effort: None,
                 system_prompt: None,
                 tree: h.tree.clone(),
                 session_dir: h.sess_dir.clone(),
@@ -1866,6 +1912,7 @@ done
                 program_override: Some(script_path.clone()),
                 extra_args: Vec::new(),
                 model: None,
+                effort: None,
                 system_prompt: None,
                 tree: h.tree.clone(),
                 session_dir: h.sess_dir.clone(),
@@ -1935,5 +1982,467 @@ done
                 kind.as_str()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn auto_model_omission_effort_forwarding_and_resolved_model_capture_across_all_drivers() {
+        for kind in ALL_KINDS {
+            let h = Harness::new().await;
+            let expected_model = match kind {
+                ProviderKind::Claude => "claude-sonnet-5-5",
+                ProviderKind::Codex => "gpt-5.4-codex",
+                ProviderKind::Acp => "gemini-3.0-pro",
+            };
+            let available = vec![expected_model.to_string(), "secondary-model".to_string()];
+            let script = DoubleScript {
+                session_id: format!("auto-effort-{}", kind.as_str()),
+                supports_load_session: true,
+                expect_no_model: true,
+                expect_effort: Some("high".to_string()),
+                resolved_model: Some(expected_model.to_string()),
+                available_models: available.clone(),
+                turns: vec![vec![TurnAction::Voice {
+                    text: "auto-ok".to_string(),
+                }]],
+                ..DoubleScript::default()
+            };
+            let mark = format!("dc-auto-{}-{}", kind.as_str(), std::process::id());
+            let mut session = h
+                .open_with_options(
+                    kind,
+                    &script,
+                    &mark,
+                    None,
+                    &[],
+                    &BTreeMap::new(),
+                    None,
+                    Some("high".to_string()),
+                )
+                .await;
+
+            // Codex and ACP resolve concrete models during handshake; ACP also advertises available models.
+            if matches!(kind, ProviderKind::Codex | ProviderKind::Acp) {
+                assert_eq!(
+                    session.control.resolved_model().as_deref(),
+                    Some(expected_model),
+                    "driver {} must expose handshake resolved_model",
+                    kind.as_str()
+                );
+            }
+            if kind == ProviderKind::Acp {
+                assert_eq!(
+                    session.control.observed_available_models(),
+                    available,
+                    "ACP driver must expose observed_available_models from configOptions"
+                );
+            }
+
+            session
+                .control
+                .send(Turn {
+                    id: "auto-t1".into(),
+                    prompt: "go".into(),
+                })
+                .await
+                .unwrap();
+            let (evs, stop, txt) = collect_until_turn_end(&mut session.events).await;
+            assert_eq!(stop, StopReason::EndTurn, "driver {}", kind.as_str());
+            assert_eq!(txt, "auto-ok", "driver {}", kind.as_str());
+
+            if kind == ProviderKind::Claude {
+                assert!(
+                    evs.iter().any(|e| matches!(
+                        e,
+                        SessionEvent::ModelResolved { model } if model == expected_model
+                    )),
+                    "Claude driver must emit SessionEvent::ModelResolved from system.init, got {evs:?}"
+                );
+                assert_eq!(
+                    session.control.resolved_model().as_deref(),
+                    Some(expected_model),
+                    "Claude driver must update resolved_model() from system.init"
+                );
+            }
+
+            let handle = session.control.resume_handle().expect("resume handle");
+            session.control.close().await.unwrap();
+
+            // Verify Codex thread/resume also omits model and forwards effort.
+            if kind == ProviderKind::Codex {
+                let resume_script = DoubleScript {
+                    session_id: "ignored-on-resume".to_string(),
+                    expect_resume_id: Some(handle.clone()),
+                    expect_no_model: true,
+                    expect_effort: Some("high".to_string()),
+                    resolved_model: Some(expected_model.to_string()),
+                    turns: vec![vec![TurnAction::Voice {
+                        text: "resumed-effort-ok".to_string(),
+                    }]],
+                    ..DoubleScript::default()
+                };
+                let mark_res = format!("dc-auto-res-codex-{}", std::process::id());
+                let mut resumed = h
+                    .open_with_options(
+                        ProviderKind::Codex,
+                        &resume_script,
+                        &mark_res,
+                        Some(handle),
+                        &[],
+                        &BTreeMap::new(),
+                        None,
+                        Some("high".to_string()),
+                    )
+                    .await;
+                assert_eq!(
+                    resumed.control.resolved_model().as_deref(),
+                    Some(expected_model)
+                );
+                resumed
+                    .control
+                    .send(Turn {
+                        id: "auto-t2".into(),
+                        prompt: "continue".into(),
+                    })
+                    .await
+                    .unwrap();
+                let (_, stop2, txt2) = collect_until_turn_end(&mut resumed.events).await;
+                assert_eq!(stop2, StopReason::EndTurn);
+                assert_eq!(txt2, "resumed-effort-ok");
+                resumed.control.close().await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn confined_codex_model_list_discovery_honors_home_toolchain_config_toml_and_negative_cache(
+    ) {
+        use std::os::unix::fs::symlink;
+        use yunta_providers::discovery::{
+            discover_codex_models_confined, CodexDiscoveryInput, DiscoverySource,
+            ModelDiscoveryCache,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let fake_home = tmp.path().join("home");
+        let toolchain_bin = fake_home.join(".local/bin");
+        let codex_dir = fake_home.join(".codex");
+        let dotfiles_dir = fake_home.join(".dotfiles");
+        std::fs::create_dir_all(&toolchain_bin).unwrap();
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::create_dir_all(&dotfiles_dir).unwrap();
+        // Store config.toml behind a dotfile-manager symlink under masked `$HOME` to verify
+        // confined discovery canonicalizes and grants read access to symlinked config targets.
+        let dotfiles_cfg = dotfiles_dir.join("codex.toml");
+        std::fs::write(
+            &dotfiles_cfg,
+            "[model_providers.custom]\nbase_url = \"https://models.example.com/api\"\n",
+        )
+        .unwrap();
+        symlink(&dotfiles_cfg, codex_dir.join("config.toml")).unwrap();
+
+        let fake_codex = double_binary(ProviderKind::Codex);
+        let symlinked_codex = toolchain_bin.join("codex");
+        symlink(&fake_codex, &symlinked_codex).unwrap();
+
+        let script_dir = tmp.path().join("scripts");
+        std::fs::create_dir_all(&script_dir).unwrap();
+        let ok_script_path = script_dir.join("codex-list-ok.json");
+        let ok_script = DoubleScript {
+            session_id: "disc-1".to_string(),
+            resolved_model: Some("gpt-5.4-codex".to_string()),
+            available_models: vec!["gpt-5.4-codex".to_string(), "gpt-5.4-mini".to_string()],
+            expect_codex_config_readable: true,
+            ..DoubleScript::default()
+        };
+        std::fs::write(
+            &ok_script_path,
+            serde_json::to_string_pretty(&ok_script).unwrap(),
+        )
+        .unwrap();
+
+        let path_var = format!("{}:/usr/bin:/bin", toolchain_bin.display());
+        let ok_catalog = discover_codex_models_confined(CodexDiscoveryInput {
+            home: fake_home.clone(),
+            path_var: path_var.clone(),
+            program_override: None,
+            extra_args: vec![
+                "--script".to_string(),
+                ok_script_path.to_string_lossy().into_owned(),
+            ],
+            extra_readable: vec![ok_script_path.clone()],
+            extra_unreadable: Vec::new(),
+            helper_binary: Some(yunta_binary()),
+            external_sandbox: false,
+            policy: None,
+            gateway_host: None,
+            upstream_proxy: None,
+        })
+        .await;
+        assert_eq!(
+            ok_catalog.source,
+            DiscoverySource::Live,
+            "confined Codex discovery must succeed via $HOME toolchain symlink and read ~/.codex/config.toml: {ok_catalog:?}"
+        );
+        assert_eq!(ok_catalog.default_model.as_deref(), Some("gpt-5.4-codex"));
+        assert_eq!(
+            ok_catalog.models,
+            vec!["gpt-5.4-codex".to_string(), "gpt-5.4-mini".to_string()]
+        );
+
+        // Verify negative caching when `model/list` returns an error.
+        let fail_script_path = script_dir.join("codex-list-fail.json");
+        let fail_script = DoubleScript {
+            session_id: "disc-fail".to_string(),
+            model_list_fail: true,
+            ..DoubleScript::default()
+        };
+        std::fs::write(
+            &fail_script_path,
+            serde_json::to_string_pretty(&fail_script).unwrap(),
+        )
+        .unwrap();
+
+        let fail_catalog = discover_codex_models_confined(CodexDiscoveryInput {
+            home: fake_home,
+            path_var: path_var.clone(),
+            program_override: None,
+            extra_args: vec![
+                "--script".to_string(),
+                fail_script_path.to_string_lossy().into_owned(),
+            ],
+            extra_readable: vec![fail_script_path],
+            extra_unreadable: Vec::new(),
+            helper_binary: Some(yunta_binary()),
+            external_sandbox: false,
+            policy: None,
+            gateway_host: None,
+            upstream_proxy: None,
+        })
+        .await;
+        assert_eq!(fail_catalog.source, DiscoverySource::Unavailable);
+        assert!(fail_catalog.note.is_some());
+
+        let cache = ModelDiscoveryCache::new();
+        let t0 = std::time::Instant::now();
+        let fp = yunta_providers::discovery::binary_fingerprint(
+            std::path::Path::new("codex"),
+            &path_var,
+        );
+        assert!(fp.is_some());
+        cache.insert_live_at("codex", fp.clone(), fail_catalog.clone(), t0);
+        let cached = cache
+            .get_live_at(
+                "codex",
+                fp.as_ref(),
+                t0 + std::time::Duration::from_secs(
+                    yunta_providers::discovery::MODEL_DISCOVERY_NEG_CACHE_TTL_SECS - 1,
+                ),
+            )
+            .expect("failed Codex probe must be negative-cached within 30s TTL");
+        assert_eq!(cached.source, DiscoverySource::Unavailable);
+        assert!(
+            cache
+                .get_live_at(
+                    "codex",
+                    fp.as_ref(),
+                    t0 + std::time::Duration::from_secs(
+                        yunta_providers::discovery::MODEL_DISCOVERY_NEG_CACHE_TTL_SECS
+                    ),
+                )
+                .is_none(),
+            "negative cache entry must expire after 30s TTL"
+        );
+        assert!(
+            cache.get_live_at("codex", None, t0).is_none(),
+            "binary fingerprint mismatch must invalidate cached entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn confined_codex_discovery_executes_authentic_volta_shim_layout_inside_os_sandbox() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        use yunta_providers::discovery::{
+            discover_codex_models_confined, CodexDiscoveryInput, DiscoverySource,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let fake_home = tmp.path().join("home");
+        let volta_bin = fake_home.join(".volta/bin");
+        let volta_user = fake_home.join(".volta/tools/user");
+        let volta_pkg_bin = fake_home.join(".volta/tools/image/packages/codex/bin");
+        let cargo_dir = fake_home.join(".cargo");
+        std::fs::create_dir_all(&volta_bin).unwrap();
+        std::fs::create_dir_all(&volta_user).unwrap();
+        std::fs::create_dir_all(&volta_pkg_bin).unwrap();
+        std::fs::create_dir_all(&cargo_dir).unwrap();
+        // Plant a sibling credential file under `~/.cargo` to ensure masked `$HOME` stays sealed.
+        std::fs::write(cargo_dir.join("credentials.toml"), "token = \"secret\"\n").unwrap();
+
+        let fake_codex = double_binary(ProviderKind::Codex);
+        let pkg_target = volta_pkg_bin.join("codex-real");
+        symlink(&fake_codex, &pkg_target).unwrap();
+        std::fs::write(
+            volta_user.join("codex.json"),
+            format!("{}\n", pkg_target.display()),
+        )
+        .unwrap();
+
+        // Authentic Volta shim: `~/.volta/bin/codex -> ~/.volta/bin/volta-shim`.
+        // The shim verifies `argv[0]` ends with `/codex` (fails if launched via canonical path!),
+        // proves `~/.cargo/credentials.toml` remains unreadable inside masked `$HOME`,
+        // reads `~/.volta/tools/user/codex.json`, and execs the target under `~/.volta/tools/image`.
+        let volta_shim = volta_bin.join("volta-shim");
+        let shim_script = r#"#!/bin/sh
+set -eu
+case "$0" in
+  */codex) ;;
+  *) echo "volta-shim: unexpected argv[0]=$0" >&2; exit 42 ;;
+esac
+creds="$(cat "$HOME/.cargo/credentials.toml" 2>/dev/null || true)"
+if [ -n "$creds" ]; then
+  echo "volta-shim: unexpected access to ~/.cargo/credentials.toml" >&2
+  exit 43
+fi
+target="$(cat "$HOME/.volta/tools/user/codex.json")"
+exec "$target" "$@"
+"#;
+        std::fs::write(&volta_shim, shim_script).unwrap();
+        std::fs::set_permissions(&volta_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let volta_codex = volta_bin.join("codex");
+        symlink(&volta_shim, &volta_codex).unwrap();
+
+        let script_path = tmp.path().join("volta-codex.json");
+        let script = DoubleScript {
+            session_id: "volta-disc".to_string(),
+            resolved_model: Some("gpt-volta-auto".to_string()),
+            available_models: vec!["gpt-volta-auto".to_string()],
+            ..DoubleScript::default()
+        };
+        std::fs::write(&script_path, serde_json::to_string_pretty(&script).unwrap()).unwrap();
+
+        let path_var = format!("{}:/usr/bin:/bin", volta_bin.display());
+        let catalog = discover_codex_models_confined(CodexDiscoveryInput {
+            home: fake_home,
+            path_var,
+            program_override: None,
+            extra_args: vec![
+                "--script".to_string(),
+                script_path.to_string_lossy().into_owned(),
+            ],
+            extra_readable: vec![script_path, fake_codex],
+            extra_unreadable: Vec::new(),
+            helper_binary: Some(yunta_binary()),
+            external_sandbox: false,
+            policy: None,
+            gateway_host: None,
+            upstream_proxy: None,
+        })
+        .await;
+        assert_eq!(
+            catalog.source,
+            DiscoverySource::Live,
+            "authentic Volta shim layout must resolve argv[0] and read ~/.volta/tools inside OS sandbox: {catalog:?}"
+        );
+        assert_eq!(catalog.default_model.as_deref(), Some("gpt-volta-auto"));
+    }
+
+    #[tokio::test]
+    async fn confined_codex_discovery_runs_mise_shim_and_enforces_nested_read_deny_under_read_allow(
+    ) {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        use yunta_providers::discovery::{
+            discover_codex_models_confined, CodexDiscoveryInput, DiscoverySource,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let fake_home = tmp.path().join("home");
+        let mise_shims = fake_home.join(".local/share/mise/shims");
+        let mise_install_bin = fake_home.join(".local/share/mise/installs/codex/1.0/bin");
+        let mise_cfg_dir = fake_home.join(".config/mise");
+        let gh_cfg_dir = fake_home.join(".config/gh");
+        let cargo_dir = fake_home.join(".cargo");
+        std::fs::create_dir_all(&mise_shims).unwrap();
+        std::fs::create_dir_all(&mise_install_bin).unwrap();
+        std::fs::create_dir_all(&mise_cfg_dir).unwrap();
+        std::fs::create_dir_all(&gh_cfg_dir).unwrap();
+        std::fs::create_dir_all(&cargo_dir).unwrap();
+
+        let fake_codex = double_binary(ProviderKind::Codex);
+        let install_target = mise_install_bin.join("codex-real");
+        symlink(&fake_codex, &install_target).unwrap();
+        std::fs::write(
+            mise_cfg_dir.join("config.toml"),
+            format!("{}\n", install_target.display()),
+        )
+        .unwrap();
+        std::fs::write(gh_cfg_dir.join("hosts.yml"), "oauth_token: secret\n").unwrap();
+        std::fs::write(cargo_dir.join("other.txt"), "allowed\n").unwrap();
+        std::fs::write(cargo_dir.join("credentials.toml"), "token = \"denied\"\n").unwrap();
+
+        // Authentic mise shim: checks `argv[0]`, verifies `~/.config/gh/hosts.yml` stays
+        // unreadable even though `~/.config/mise/config.toml` is granted, verifies nested
+        // `extra_unreadable` (`~/.cargo/credentials.toml`) overrides `extra_readable` (`~/.cargo`),
+        // reads `~/.config/mise/config.toml`, and execs the installed tool.
+        let mise_shim = mise_shims.join("codex");
+        let shim_script = r#"#!/bin/sh
+set -eu
+case "$0" in
+  */codex) ;;
+  *) echo "mise-shim: unexpected argv[0]=$0" >&2; exit 42 ;;
+esac
+gh_secret="$(cat "$HOME/.config/gh/hosts.yml" 2>/dev/null || true)"
+if [ -n "$gh_secret" ]; then
+  echo "mise-shim: unexpected access to ~/.config/gh/hosts.yml" >&2
+  exit 43
+fi
+creds="$(cat "$HOME/.cargo/credentials.toml" 2>/dev/null || true)"
+if [ -n "$creds" ]; then
+  echo "mise-shim: nested read_deny ~/.cargo/credentials.toml was readable" >&2
+  exit 44
+fi
+other="$(cat "$HOME/.cargo/other.txt")"
+if [ "$other" != "allowed" ]; then
+  echo "mise-shim: expected ~/.cargo/other.txt=allowed, got=$other" >&2
+  exit 45
+fi
+target="$(cat "$HOME/.config/mise/config.toml")"
+exec "$target" "$@"
+"#;
+        std::fs::write(&mise_shim, shim_script).unwrap();
+        std::fs::set_permissions(&mise_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let script_path = tmp.path().join("mise-codex.json");
+        let script = DoubleScript {
+            session_id: "mise-disc".to_string(),
+            resolved_model: Some("gpt-mise-auto".to_string()),
+            available_models: vec!["gpt-mise-auto".to_string()],
+            ..DoubleScript::default()
+        };
+        std::fs::write(&script_path, serde_json::to_string_pretty(&script).unwrap()).unwrap();
+
+        let path_var = format!("{}:/usr/bin:/bin", mise_shims.display());
+        let catalog = discover_codex_models_confined(CodexDiscoveryInput {
+            home: fake_home,
+            path_var,
+            program_override: None,
+            extra_args: vec![
+                "--script".to_string(),
+                script_path.to_string_lossy().into_owned(),
+            ],
+            extra_readable: vec![script_path, fake_codex, cargo_dir.clone()],
+            extra_unreadable: vec![cargo_dir.join("credentials.toml")],
+            helper_binary: Some(yunta_binary()),
+            external_sandbox: false,
+            policy: None,
+            gateway_host: None,
+            upstream_proxy: None,
+        })
+        .await;
+        assert_eq!(
+            catalog.source,
+            DiscoverySource::Live,
+            "mise shim must read ~/.config/mise/config.toml and enforce nested read_deny inside OS sandbox: {catalog:?}"
+        );
+        assert_eq!(catalog.default_model.as_deref(), Some("gpt-mise-auto"));
     }
 }

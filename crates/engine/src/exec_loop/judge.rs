@@ -1997,6 +1997,7 @@ fn build_and_store_receipt(
         (NodePath, Option<yunta_domain::id::TaskId>, String),
     > = BTreeMap::new();
 
+    let mut session_index_by_id: BTreeMap<SessionId, usize> = BTreeMap::new();
     for ev in &prefix {
         match &ev.body {
             EventBody::RunCreated {
@@ -2011,11 +2012,19 @@ fn build_and_store_receipt(
                 ..
             } => {
                 if seen_sessions.insert(session.clone()) {
+                    session_index_by_id.insert(session.clone(), sessions.len());
                     sessions.push(ReceiptSession {
                         provider: provider.clone(),
                         model: model.clone(),
                         sandbox: sandbox_label.clone(),
                     });
+                }
+            }
+            EventBody::SessionModelResolved { session, model } => {
+                if let Some(&idx) = session_index_by_id.get(session) {
+                    if let Some(rs) = sessions.get_mut(idx) {
+                        rs.model = model.clone();
+                    }
                 }
             }
             EventBody::DocumentAccepted {

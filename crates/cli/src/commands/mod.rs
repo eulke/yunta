@@ -546,7 +546,13 @@ pub async fn execute_parsed(
     };
 
     match command {
-        Command::Init { force } => ctx.exec(Method::ProjectInit, json!({ "force": force })).await,
+        Command::Init { force, dry_run } => {
+            ctx.exec(
+                Method::ProjectInit,
+                json!({ "force": force, "dry_run": dry_run }),
+            )
+            .await
+        }
         Command::Project { action } => workflows::handle_project(&ctx, action).await,
         Command::New {
             workflow,
@@ -778,9 +784,25 @@ pub fn format_method_output(
         && val.get("ok").and_then(Value::as_bool) == Some(false);
     let check_failed = matches!(
         method,
-        Method::RunVerify | Method::MergeQueueVerify | Method::InitiativeCheck | Method::PackAudit
+        Method::RunPreflight
+            | Method::RunVerify
+            | Method::MergeQueueVerify
+            | Method::InitiativeCheck
+            | Method::PackAudit
     ) && val.get("ok").and_then(Value::as_bool) == Some(false);
-    let exit_code = if validation_failed {
+    let box_exit_code = if method == Method::BoxRun {
+        match val.get("exit_code").and_then(Value::as_i64) {
+            Some(0) => None,
+            Some(code) => Some(u8::try_from(code).ok().filter(|&c| c != 0).unwrap_or(1)),
+            // Signal-terminated or unknown exit status from `box.run` must not exit 0.
+            None => Some(1),
+        }
+    } else {
+        None
+    };
+    let exit_code = if let Some(code) = box_exit_code {
+        code
+    } else if validation_failed {
         2
     } else if check_failed {
         1
@@ -1192,5 +1214,57 @@ pub fn daemon_install_manifest(
         daemon_launchd_plist(bin, socket)
     } else {
         daemon_systemd_unit(bin, socket)
+    }
+}
+
+#[cfg(test)]
+mod box_run_exit_tests {
+    use super::*;
+
+    #[test]
+    fn box_run_signal_termination_without_exit_code_exits_nonzero() {
+        let flags = GlobalFlags {
+            json: true,
+            tsv: false,
+            color: ColorWhen::Never,
+            glyphs: None,
+            socket: None,
+            server: None,
+            token: None,
+        };
+        let stream = StreamContext {
+            stdout_tty: false,
+            stderr_tty: false,
+            measured_columns: Some(80),
+        };
+        let signaled = format_method_output(
+            Method::BoxRun,
+            &json!({
+                "exit_code": null,
+                "stdout": "",
+                "stderr": "killed",
+                "backend": "seatbelt"
+            }),
+            &flags,
+            stream,
+            None,
+        );
+        assert_eq!(
+            signaled.exit_code, 1,
+            "signal-terminated box.run (`exit_code: null`) must exit non-zero"
+        );
+        let ok = format_method_output(
+            Method::BoxRun,
+            &json!({
+                "exit_code": 0,
+                "stdout": "ok\n",
+                "stderr": "",
+                "backend": "seatbelt"
+            }),
+            &flags,
+            stream,
+            None,
+        );
+        assert_eq!(ok.exit_code, 0);
     }
 }

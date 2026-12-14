@@ -3,6 +3,7 @@
 //! Its map:
 //!
 //! - `declaration`: Declarative [`declaration::ProviderDeclaration`] profiles for Claude Code, Codex, and Antigravity ACP.
+//! - `discovery`: Confined Codex model catalog discovery, passive ACP/Claude model caches, and provider binary canonicalization.
 //! - `port`: [`port::ProviderRuntime`], [`port::Session`], [`port::SessionEvent`], [`port::PolicyBroker`], and error classification.
 //! - `skills`: Session-scoped skill materialization (`loads: run`) and symlink-safe write-target checks.
 //! - `claude`: Persistent Claude Code `stream-json` control protocol driver.
@@ -14,6 +15,7 @@ pub mod acp;
 pub mod claude;
 pub mod codex;
 pub mod declaration;
+pub mod discovery;
 pub mod port;
 pub mod skills;
 mod transport;

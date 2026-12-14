@@ -36,6 +36,34 @@ fn main() -> ExitCode {
         }
     }
 
+    // Check `--model` omission when requested by the script.
+    let model_arg = args
+        .windows(2)
+        .find(|w| w.first().map(String::as_str) == Some("--model"))
+        .and_then(|w| w.get(1).cloned());
+    if script.expect_no_model && (model_arg.is_some() || args.iter().any(|a| a == "--model")) {
+        eprintln!(
+            "fake-claude: expected --model to be omitted, got `{}`",
+            model_arg.unwrap_or_default()
+        );
+        return ExitCode::from(5);
+    }
+
+    // Check `--effort` when expected by the script.
+    let effort_arg = args
+        .windows(2)
+        .find(|w| w.first().map(String::as_str) == Some("--effort"))
+        .and_then(|w| w.get(1).cloned());
+    if let Some(expected) = &script.expect_effort {
+        if effort_arg.as_deref() != Some(expected.as_str()) {
+            eprintln!(
+                "fake-claude: expected --effort `{expected}`, got `{}`",
+                effort_arg.unwrap_or_default()
+            );
+            return ExitCode::from(6);
+        }
+    }
+
     // Parse `--mcp-config <path>` to extract the session-bridge command & socket.
     let bridge_cfg = parse_claude_mcp_bridge(&args);
 
@@ -44,14 +72,17 @@ fn main() -> ExitCode {
     let mut stdout = io::stdout();
 
     let session_id = resume_arg.unwrap_or_else(|| script.session_id.clone());
-    emit(
-        &mut stdout,
-        &json!({
-            "type": "system",
-            "subtype": "init",
-            "session_id": session_id,
-        }),
-    );
+    let mut init_frame = json!({
+        "type": "system",
+        "subtype": "init",
+        "session_id": session_id,
+    });
+    if let Some(model) = &script.resolved_model {
+        if let Some(obj) = init_frame.as_object_mut() {
+            obj.insert("model".to_string(), json!(model));
+        }
+    }
+    emit(&mut stdout, &init_frame);
 
     let mut turn_idx = 0usize;
     let mut req_counter = 1u64;

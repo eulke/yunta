@@ -729,8 +729,14 @@ pub fn render_preflight(report: &PreflightReport) -> Document {
         kv("status", if report.ok { "ready" } else { "blocked" }),
         kv_code("base", &report.base_sha),
     ]));
-    for err in &report.errors {
-        doc = doc.with(problem_callout(err, None));
+    if !report.issues.is_empty() {
+        for issue in &report.issues {
+            doc = doc.with(problem_callout(&issue.message, Some(&issue.fix)));
+        }
+    } else {
+        for err in &report.errors {
+            doc = doc.with(problem_callout(err, None));
+        }
     }
     for warn in &report.warnings {
         doc = doc.with(note(format!("warning: {warn}")));

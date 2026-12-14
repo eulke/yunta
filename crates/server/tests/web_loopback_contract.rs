@@ -31,8 +31,9 @@ fn fixed_clock() -> Clock {
 }
 
 fn setup_git_project(dir: &std::path::Path) {
-    std::fs::create_dir_all(dir).unwrap();
+    std::fs::create_dir_all(dir.join(".yunta")).unwrap();
     std::fs::write(dir.join("README.md"), "web\n").unwrap();
+    std::fs::write(dir.join(".yunta/config.yaml"), "version: 1\n").unwrap();
     for args in [
         &["init", "-b", "main"][..],
         &["config", "user.email", "test@yunta.invalid"][..],

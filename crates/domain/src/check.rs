@@ -815,6 +815,38 @@ fn check_known_names(
                     message: format!("unknown runner `{r}`"),
                     fix: format!("define runner `{r}` under `runners:` in config"),
                 });
+                return;
+            }
+            // Validate effort across the primary runner and its entire transitive `fallback:` chain
+            // so cross-layer provider `cli:` declarations cannot hide an invalid fallback effort.
+            let mut seen = BTreeSet::new();
+            let mut queue = std::collections::VecDeque::from([r.clone()]);
+            while let Some(cur_name) = queue.pop_front() {
+                if !seen.insert(cur_name.clone()) {
+                    continue;
+                }
+                let Some(runner) = config.runners.get(&cur_name) else {
+                    continue;
+                };
+                for fb in &runner.fallback {
+                    queue.push_back(fb.clone());
+                }
+                if let Some(ref effort) = runner.effort {
+                    let known_cli = config.providers.get(&runner.provider).and_then(|p| p.cli);
+                    if let Err((message, fix)) = crate::config::validate_runner_effort(
+                        runner.provider.as_str(),
+                        known_cli,
+                        effort,
+                    ) {
+                        d.push(CheckDiagnostic {
+                            rule: CheckRule::KnownNames,
+                            span,
+                            node: Some(id.clone()),
+                            message: format!("runner `{cur_name}`: {message}"),
+                            fix,
+                        });
+                    }
+                }
             }
         };
 

@@ -1,8 +1,6 @@
 //! Core protocol method renderers: projects, workflows, runs, events,
 //! decisions, providers, configuration, and combined doctor reports.
 
-use std::collections::BTreeMap;
-
 use serde_json::Value;
 use surco_core::{Document, IconKind, TableRow};
 use surco_tokens::Tone;
@@ -10,15 +8,16 @@ use yunta_domain::config::Config;
 use yunta_domain::event::Event;
 use yunta_protocol::methods::{RunDeleteResult, RunPruneResult, WorkflowSaveResult};
 use yunta_protocol::views::{
-    DaemonStatusView, DecisionSummaryView, MigrationPlanView, NodeRouteView, ProviderStatusView,
-    RunView, WorkflowCheckView,
+    DaemonStatusView, DecisionSummaryView, MigrationPlanView, ModelDiscoverySource, NodeRouteView,
+    ProjectInitView, ProviderModelCatalogView, ProviderStatusView, RunView, WorkflowCheckView,
 };
 
 use super::labels::{ask_policy_label, loads_policy_label, read_mode_label, workflow_place_label};
 use super::render_generic_value;
 use crate::blocks::{
-    cell_plain, cell_strong, cell_toned, col_left, col_right, headline_doc, kv, kv_block, kv_code,
-    note, problem_callout, prose, ribbon_doc, section, section_toned, table_block, titled_doc,
+    cell_plain, cell_strong, cell_toned, code_block, col_left, col_right, headline_doc, kv,
+    kv_block, kv_code, note, problem_callout, prose, ribbon_doc, section, section_toned,
+    table_block, titled_doc,
 };
 use crate::views::{
     daemon_status_rows, decision_kind_label, node_status_tone, provider_status_table,
@@ -333,17 +332,116 @@ pub fn render_decision_list(items: &[DecisionSummaryView]) -> Document {
     ))
 }
 
+/// Renders the result of `project.init` (`yunta init` and `yunta init --dry-run`).
+#[must_use]
+pub fn render_project_init(view: &ProjectInitView) -> Document {
+    let (title, state, tone) = if view.dry_run {
+        ("Project init preview", "dry-run", Tone::Muted)
+    } else if view.wrote_config {
+        ("Project initialized", "ready", Tone::Success)
+    } else {
+        ("Project initialized", "kept", Tone::Success)
+    };
+    let mut rows = vec![
+        kv_code("project", &view.project_root),
+        kv("primary provider", &view.primary_provider),
+    ];
+    if let Some(sec) = &view.secondary_provider {
+        rows.push(kv("secondary provider", sec));
+    }
+    rows.push(kv(
+        "detected providers",
+        if view.detected_providers.is_empty() {
+            "none found on PATH".to_string()
+        } else {
+            view.detected_providers.join(", ")
+        },
+    ));
+    rows.push(kv_code("test command", &view.test_command));
+    if let Some(pack) = &view.starter_pack {
+        rows.push(kv("starter pack", pack));
+    }
+    if !view.read_allow.is_empty() {
+        rows.push(kv("read allow", view.read_allow.join(", ")));
+    }
+    rows.push(kv(
+        "wrote config",
+        if view.wrote_config { "yes" } else { "no" },
+    ));
+
+    let mut doc = headline_doc(tone, Some(IconKind::Check), title, state).with(kv_block(rows));
+    if let Some(detail) = &view.detail {
+        doc = doc.with(note(detail));
+    }
+    if !view.config_yaml.trim().is_empty() {
+        let heading = if view.dry_run {
+            "Proposed .yunta/config.yaml"
+        } else {
+            ".yunta/config.yaml"
+        };
+        doc = doc.with(section(
+            heading,
+            vec![code_block(
+                ".yunta/config.yaml",
+                Some("yaml".to_string()),
+                &view.config_yaml,
+            )],
+        ));
+    }
+    doc
+}
+
 /// Renders provider model catalogs (`yunta provider models`).
 #[must_use]
-pub fn render_provider_models(models: &BTreeMap<String, Vec<String>>) -> Document {
-    if models.is_empty() {
+pub fn render_provider_models(catalogs: &[ProviderModelCatalogView]) -> Document {
+    if catalogs.is_empty() {
         return titled_doc("Provider models").with(prose("No provider models registered."));
     }
-    let rows = models
+    let rows = catalogs
         .iter()
-        .map(|(provider, list)| kv(provider, list.join(", ")))
+        .map(|cat| {
+            let source_label = match cat.source {
+                ModelDiscoverySource::Live => "live",
+                ModelDiscoverySource::Observed => "observed",
+                ModelDiscoverySource::RollingAliases => "rolling aliases",
+                ModelDiscoverySource::Unavailable => "unavailable",
+            };
+            let source_tone = match cat.source {
+                ModelDiscoverySource::Live
+                | ModelDiscoverySource::Observed
+                | ModelDiscoverySource::RollingAliases => Tone::Success,
+                ModelDiscoverySource::Unavailable => Tone::Muted,
+            };
+            let models_text = if cat.models.is_empty() {
+                "none".to_string()
+            } else {
+                cat.models.join(", ")
+            };
+            TableRow::new(vec![
+                cell_strong(&cat.provider),
+                cell_toned(source_tone, source_label),
+                cell_plain(if cat.supports_auto { "yes" } else { "no" }),
+                cell_plain(cat.default_model.as_deref().unwrap_or("auto")),
+                cell_plain(models_text),
+            ])
+        })
         .collect();
-    titled_doc("Provider models").with(kv_block(rows))
+    let mut doc = titled_doc("Provider models").with(table_block(
+        vec![
+            col_left("Provider"),
+            col_left("Source"),
+            col_left("Auto"),
+            col_left("Default"),
+            col_left("Models"),
+        ],
+        rows,
+    ));
+    for cat in catalogs {
+        if let Some(note_text) = &cat.note {
+            doc = doc.with(note(format!("{}: {note_text}", cat.provider)));
+        }
+    }
+    doc
 }
 
 /// Renders resolved configuration (`yunta config show`).
@@ -380,7 +478,7 @@ pub fn render_config_value(val: &Value) -> Document {
                 TableRow::new(vec![
                     cell_strong(name.as_str()),
                     cell_plain(runner.provider.as_str()),
-                    cell_plain(&runner.model),
+                    cell_plain(runner.model.as_deref().unwrap_or("auto")),
                     cell_toned(Tone::Muted, runner.effort.as_deref().unwrap_or("default")),
                 ])
             })
@@ -427,37 +525,66 @@ pub fn render_config_value(val: &Value) -> Document {
 }
 
 /// Renders the combined `yunta doctor` report covering daemon status,
-/// provider availability, and configuration checks.
+/// migrations, provider availability, and configuration checks.
 #[must_use]
 pub fn render_doctor_report(
     daemon: &DaemonStatusView,
+    plan: Option<&MigrationPlanView>,
     providers: &[ProviderStatusView],
     config: &WorkflowCheckView,
 ) -> Document {
     let available = providers.iter().filter(|p| p.available).count();
-    let (tone, icon, state) = if config.ok {
+    let sandbox_available = daemon.sandbox_backend != "unavailable";
+    let ready =
+        config.ok && sandbox_available && available > 0 && daemon.maintenance_reason.is_none();
+    let (tone, icon, state) = if ready {
         (Tone::Success, Some(IconKind::Check), "ready")
     } else {
         (Tone::Danger, Some(IconKind::Danger), "attention")
     };
 
-    let mut doc = headline_doc(tone, icon, "Doctor check", state).with(section(
-        "Daemon",
-        vec![kv_block(daemon_status_rows(daemon))],
-    ));
-
-    let provider_title = format!("Providers ({available}/{} available)", providers.len());
-    if providers.is_empty() {
-        doc = doc.with(section(
-            provider_title,
-            vec![prose("No providers configured.")],
-        ));
-    } else {
-        doc = doc.with(section(
-            provider_title,
-            vec![provider_status_table(providers)],
+    let mut daemon_blocks = vec![kv_block(daemon_status_rows(daemon))];
+    if !sandbox_available {
+        daemon_blocks.push(problem_callout(
+            "OS confinement sandbox backend is unavailable on this host.",
+            Some("install bubblewrap (`bwrap`) on Linux or verify Seatbelt/AppContainer support"),
         ));
     }
+    let mut doc =
+        headline_doc(tone, icon, "Doctor check", state).with(section("Daemon", daemon_blocks));
+
+    let mig_blocks = match plan {
+        Some(p) if !p.items.is_empty() => p
+            .items
+            .iter()
+            .map(|item| {
+                note(format!(
+                    "[{}] {} (run `yunta migrate --apply --include-advisory`)",
+                    item.id, item.summary
+                ))
+            })
+            .collect(),
+        Some(p) => vec![prose(format!(
+            "Schema v{} and projection v{} are up to date with no pending migrations.",
+            p.schema_version, p.projection_version
+        ))],
+        None => vec![prose("Migration inspection unavailable.")],
+    };
+    doc = doc.with(section("Migrations", mig_blocks));
+
+    let provider_title = format!("Providers ({available}/{} available)", providers.len());
+    let mut provider_blocks = if providers.is_empty() {
+        vec![prose("No providers configured.")]
+    } else {
+        vec![provider_status_table(providers)]
+    };
+    if available == 0 {
+        provider_blocks.push(problem_callout(
+            "No supported AI provider CLI (`claude`, `codex`, `agy`) was found on PATH.",
+            Some("install a supported provider CLI and ensure it is available on PATH"),
+        ));
+    }
+    doc = doc.with(section(provider_title, provider_blocks));
 
     let cfg_blocks = if config.ok {
         vec![prose("Configuration check passed with zero diagnostics.")]

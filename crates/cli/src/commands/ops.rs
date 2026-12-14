@@ -367,10 +367,26 @@ pub(super) async fn handle_doctor(
 
     let config_ok = serde_json::from_value::<WorkflowCheckView>(config_val.clone())
         .map(|rep| rep.ok)
-        .unwrap_or(true);
+        .unwrap_or(false);
+    let parsed_providers =
+        serde_json::from_value::<Vec<ProviderStatusView>>(providers_val.clone()).ok();
+    let available_providers = parsed_providers
+        .as_ref()
+        .map(|list| list.iter().filter(|p| p.available).count())
+        .unwrap_or(0);
+    let sandbox_available = parsed_daemon
+        .as_ref()
+        .is_some_and(|d| d.sandbox_backend != "unavailable");
+    let doctor_ready = config_ok
+        && sandbox_available
+        && available_providers > 0
+        && parsed_daemon
+            .as_ref()
+            .is_none_or(|d| d.maintenance_reason.is_none());
 
     if ctx.flags.json {
         let combined = json!({
+            "ready": doctor_ready,
             "daemon": daemon_val,
             "migrations": migration_val,
             "providers": providers_val,
@@ -380,35 +396,33 @@ pub(super) async fn handle_doctor(
         return CliOutput {
             stdout: format!("{pretty}\n"),
             stderr: String::new(),
-            exit_code: u8::from(!config_ok),
+            exit_code: u8::from(!doctor_ready),
         };
     }
 
     if ctx.flags.tsv {
         let mut out = String::new();
-        if let Ok(daemon) = serde_json::from_value::<DaemonStatusView>(daemon_val.clone()) {
+        if let Some(daemon) = &parsed_daemon {
             out.push_str(&super::tsv_line(&[
                 "daemon".to_string(),
-                daemon.version,
+                daemon.version.clone(),
                 daemon.live_runs.to_string(),
                 daemon.waiting_runs.to_string(),
-                daemon.sandbox_backend,
+                daemon.sandbox_backend.clone(),
             ]));
         }
-        if let Ok(providers) =
-            serde_json::from_value::<Vec<ProviderStatusView>>(providers_val.clone())
-        {
+        if let Some(providers) = &parsed_providers {
             for provider in providers {
                 out.push_str(&super::tsv_line(&[
                     "provider".to_string(),
-                    provider.id,
+                    provider.id.clone(),
                     if provider.available {
                         "ready"
                     } else {
                         "unavailable"
                     }
                     .to_string(),
-                    provider.binary,
+                    provider.binary.clone(),
                 ]));
             }
         }
@@ -422,18 +436,23 @@ pub(super) async fn handle_doctor(
         return CliOutput {
             stdout: out,
             stderr: String::new(),
-            exit_code: u8::from(!config_ok),
+            exit_code: u8::from(!doctor_ready),
         };
     }
 
-    if let (Ok(daemon), Ok(providers), Ok(config)) = (
-        serde_json::from_value::<DaemonStatusView>(daemon_val.clone()),
-        serde_json::from_value::<Vec<ProviderStatusView>>(providers_val),
+    if let (Some(daemon), Some(providers), Ok(config)) = (
+        parsed_daemon,
+        parsed_providers,
         serde_json::from_value::<WorkflowCheckView>(config_val),
     ) {
-        let doc = yunta_render::views::render_doctor_report(&daemon, &providers, &config);
-        let rendered = ctx.draw(&doc, !config.ok);
-        return if config.ok {
+        let doc = yunta_render::views::render_doctor_report(
+            &daemon,
+            parsed_plan.as_ref(),
+            &providers,
+            &config,
+        );
+        let rendered = ctx.draw(&doc, !doctor_ready);
+        return if doctor_ready {
             CliOutput::ok(rendered)
         } else {
             CliOutput::err(rendered, 1)

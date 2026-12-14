@@ -3280,6 +3280,7 @@ pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
         | EventBody::NodeFinished { .. }
         | EventBody::NodeRouted { .. }
         | EventBody::SessionOpened { .. }
+        | EventBody::SessionModelResolved { .. }
         | EventBody::TurnFinished { .. }
         | EventBody::SessionClosed { .. }
         | EventBody::SessionLost { .. }
