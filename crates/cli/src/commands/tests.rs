@@ -424,14 +424,18 @@ async fn check_config_accepts_optional_path_for_default_layer_validation() {
     assert_eq!(calls[0].0, Method::ConfigCheck);
     assert_eq!(calls[0].1, json!({ "path": null, "scope": null }));
     assert_eq!(calls[1].0, Method::ConfigCheck);
-    let expected_abs = std::env::current_dir()
-        .unwrap()
-        .join(".yunta/config.yaml")
-        .to_string_lossy()
-        .into_owned();
+    let expected_path = if cfg!(unix) {
+        std::env::current_dir()
+            .unwrap()
+            .join(".yunta/config.yaml")
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        ".yunta/config.yaml".to_string()
+    };
     assert_eq!(
         calls[1].1,
-        json!({ "path": expected_abs, "scope": "project" })
+        json!({ "path": expected_path, "scope": "project" })
     );
 }
 
