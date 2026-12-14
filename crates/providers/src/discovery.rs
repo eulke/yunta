@@ -103,6 +103,7 @@ pub struct CodexDiscoveryInput {
     pub program_override: Option<PathBuf>,
     pub extra_args: Vec<String>,
     pub extra_readable: Vec<PathBuf>,
+    pub extra_unreadable: Vec<PathBuf>,
     pub helper_binary: Option<PathBuf>,
     pub external_sandbox: bool,
     pub policy: Option<OrgPolicy>,
@@ -263,6 +264,12 @@ fn collect_home_toolchain_dir(
     canon_home: &Path,
     out: &mut BTreeSet<PathBuf>,
 ) {
+    // Reject unnormalized `..` traversal components outright so path tricks cannot bypass the
+    // sensitive-dotfile denylist or direct-`$HOME`-child guard; callers always also invoke this
+    // on the canonicalized target path, which contains zero `ParentDir` segments.
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return;
+    }
     let matched_home = if path.starts_with(canon_home) {
         Some((canon_home, path.strip_prefix(canon_home).ok()))
     } else if path.starts_with(home) {
@@ -273,6 +280,9 @@ fn collect_home_toolchain_dir(
     let Some((base, Some(rel))) = matched_home else {
         return;
     };
+    if rel.components().any(|c| matches!(c, Component::ParentDir)) {
+        return;
+    }
     let comps: Vec<String> = rel
         .components()
         .filter_map(|c| match c {
@@ -317,20 +327,31 @@ fn collect_home_toolchain_dir(
         [".pnpm-global", ..] => {
             granted.push(base.join(".pnpm-global"));
         }
-        // mise: shims under `.../mise/shims` dispatch into `.../mise/installs`.
+        // mise: shims under `.../mise/shims` resolve global versions from `~/.config/mise/config.toml`,
+        // `~/.local/state/mise`, and `~/.tool-versions` before executing binaries under `.../mise/installs`
+        // (granting only the exact mise config file so sibling `~/.config/*` secrets stay unreadable).
         [".local", "share", "mise", ..] => {
             granted.push(base.join(".local/share/mise/shims"));
             granted.push(base.join(".local/share/mise/installs"));
+            granted.push(base.join(".config/mise/config.toml"));
+            granted.push(base.join(".local/state/mise"));
+            granted.push(base.join(".tool-versions"));
         }
         [".mise", ..] => {
             granted.push(base.join(".mise/shims"));
             granted.push(base.join(".mise/installs"));
+            granted.push(base.join(".config/mise/config.toml"));
+            granted.push(base.join(".local/state/mise"));
+            granted.push(base.join(".tool-versions"));
         }
-        // asdf: shims resolve versions across `shims`, `installs`, `plugins`, `lib`, and `bin`.
+        // asdf: shims resolve versions across `shims`, `installs`, `plugins`, `lib`, `bin`,
+        // `~/.tool-versions`, and `~/.asdfrc`.
         [".asdf", ..] => {
             for sub in ["shims", "installs", "plugins", "lib", "bin"] {
                 granted.push(base.join(".asdf").join(sub));
             }
+            granted.push(base.join(".tool-versions"));
+            granted.push(base.join(".asdfrc"));
         }
         // fnm: aliases/shims resolve into `node-versions` and `current`.
         [".fnm", ..] => {
@@ -388,7 +409,11 @@ fn collect_home_toolchain_dir(
     }
 
     for dir in granted {
-        if dir != home && dir != canon_home {
+        if dir != home
+            && dir != canon_home
+            && !home.starts_with(&dir)
+            && !canon_home.starts_with(&dir)
+        {
             out.insert(dir);
         }
     }
@@ -575,7 +600,15 @@ pub async fn discover_codex_models_confined(
 ) -> DiscoveredProviderModels {
     let setup_input = input.clone();
     let prepared = tokio::task::spawn_blocking(move || prepare_codex_discovery(&setup_input)).await;
-    let Ok(Ok((temp_dir, codex_home, program, readable, allowed_hosts, denied_hosts))) = prepared
+    let Ok(Ok(PreparedCodexDiscovery {
+        temp_dir,
+        codex_home,
+        program,
+        readable,
+        unreadable,
+        allowed_hosts,
+        denied_hosts,
+    })) = prepared
     else {
         let note = match prepared {
             Ok(Err(reason)) => reason,
@@ -601,6 +634,7 @@ pub async fn discover_codex_models_confined(
         &program,
         &input.extra_args,
         &readable,
+        &unreadable,
         Network::None,
         input.external_sandbox,
         input.helper_binary.clone(),
@@ -703,6 +737,7 @@ pub async fn discover_codex_models_confined(
         &program,
         &input.extra_args,
         &readable,
+        &unreadable,
         Network::Proxy(proxy.endpoint().clone()),
         input.external_sandbox,
         input.helper_binary.clone(),
@@ -751,20 +786,26 @@ fn random_discovery_proxy_token() -> Result<String, String> {
     Ok(format!("codex-disc-{hex}"))
 }
 
-#[allow(clippy::type_complexity)]
-fn prepare_codex_discovery(
-    input: &CodexDiscoveryInput,
-) -> Result<
-    (
-        tempfile::TempDir,
-        PathBuf,
-        PathBuf,
-        Vec<PathBuf>,
-        Vec<String>,
-        BTreeSet<String>,
-    ),
-    String,
-> {
+struct PreparedCodexDiscovery {
+    temp_dir: tempfile::TempDir,
+    codex_home: PathBuf,
+    program: PathBuf,
+    readable: Vec<PathBuf>,
+    unreadable: Vec<PathBuf>,
+    allowed_hosts: Vec<String>,
+    denied_hosts: BTreeSet<String>,
+}
+
+fn is_path_denied(raw: &Path, canon: &Path, denied: &[(PathBuf, PathBuf)]) -> bool {
+    denied.iter().any(|(d_raw, d_canon)| {
+        raw.starts_with(d_raw)
+            || raw.starts_with(d_canon)
+            || canon.starts_with(d_raw)
+            || canon.starts_with(d_canon)
+    })
+}
+
+fn prepare_codex_discovery(input: &CodexDiscoveryInput) -> Result<PreparedCodexDiscovery, String> {
     let temp_dir = tempfile::Builder::new()
         .prefix("yunta-codex-disc-")
         .tempdir()
@@ -774,6 +815,20 @@ fn prepare_codex_discovery(
         .map_err(|e| format!("cannot create ephemeral codex discovery home: {e}"))?;
 
     let canon_home = canonicalize_best_effort(&input.home);
+    let mut unreadable = vec![input.home.clone()];
+    let mut extra_denied: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for denied in &input.extra_unreadable {
+        if denied.as_os_str().is_empty() {
+            continue;
+        }
+        let denied_canon = canonicalize_best_effort(denied);
+        unreadable.push(denied.clone());
+        if denied_canon != *denied {
+            unreadable.push(denied_canon.clone());
+        }
+        extra_denied.push((denied.clone(), denied_canon));
+    }
+
     let raw_codex_dir = input.home.join(".codex");
     let host_codex_dir = canonicalize_best_effort(&raw_codex_dir);
     let codex_dir_safe = host_codex_dir != input.home
@@ -803,7 +858,11 @@ fn prepare_codex_discovery(
         for name in names {
             let src = host_codex_dir.join(name);
             let target = canonicalize_best_effort(&src);
-            if !target.is_file() || target == input.home || target == canon_home {
+            if !target.is_file()
+                || target == input.home
+                || target == canon_home
+                || is_path_denied(&src, &target, &extra_denied)
+            {
                 continue;
             }
             let dst = codex_home.join(name);
@@ -829,13 +888,17 @@ fn prepare_codex_discovery(
     }
 
     for extra in &input.extra_readable {
+        if !extra.is_absolute() {
+            continue;
+        }
         let extra_canon = canonicalize_best_effort(extra);
         let safe = extra != &input.home
             && extra != &canon_home
             && extra_canon != input.home
             && extra_canon != canon_home
             && !canon_home.starts_with(&extra_canon)
-            && !input.home.starts_with(extra);
+            && !input.home.starts_with(extra)
+            && !is_path_denied(extra, &extra_canon, &extra_denied);
         if safe {
             readable.push(extra.clone());
             if extra_canon != *extra {
@@ -882,14 +945,15 @@ fn prepare_codex_discovery(
         })
         .unwrap_or_default();
 
-    Ok((
+    Ok(PreparedCodexDiscovery {
         temp_dir,
         codex_home,
         program,
         readable,
+        unreadable,
         allowed_hosts,
         denied_hosts,
-    ))
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -936,6 +1000,7 @@ async fn probe_codex_model_list_once(
     program: &Path,
     extra_args: &[String],
     readable: &[PathBuf],
+    unreadable: &[PathBuf],
     network: Network,
     external_sandbox: bool,
     helper_binary: Option<PathBuf>,
@@ -987,7 +1052,7 @@ async fn probe_codex_model_list_once(
         tree: temp_dir.to_path_buf(),
         writable: vec![temp_dir.to_path_buf()],
         protected: Vec::new(),
-        unreadable: vec![home.to_path_buf()],
+        unreadable: unreadable.to_vec(),
         readable: readable.to_vec(),
         network,
         sockets,
@@ -1331,6 +1396,9 @@ base_url = "http://localhost:9000/api"
 [model_providers.localhost_dot]
 base_url = "http://localhost.:9000/api"
 
+[model_providers.subdomain_localhost_dot]
+base_url = "http://api.localhost.:9000/api"
+
 [model_providers.local_dot]
 base_url = "https://printer.local./api"
 
@@ -1502,6 +1570,22 @@ base_url = "https://meta.internal./api"
             .readable_toolchain_dirs
             .iter()
             .any(|d| d.ends_with(".local/share/mise/installs")));
+        assert!(mise_resolved
+            .readable_toolchain_dirs
+            .iter()
+            .any(|d| d.ends_with(".config/mise/config.toml")));
+        assert!(mise_resolved
+            .readable_toolchain_dirs
+            .iter()
+            .any(|d| d.ends_with(".local/state/mise")));
+        assert!(mise_resolved
+            .readable_toolchain_dirs
+            .iter()
+            .any(|d| d.ends_with(".tool-versions")));
+        assert!(!mise_resolved
+            .readable_toolchain_dirs
+            .iter()
+            .any(|d| d.ends_with(".config") || d.ends_with(".config/mise")));
 
         let asdf_codex = asdf_shims.join("codex");
         std::fs::write(&asdf_codex, "#!/bin/sh\nexit 0\n").unwrap();
@@ -1515,12 +1599,79 @@ base_url = "https://meta.internal./api"
             ".asdf/plugins",
             ".asdf/lib",
             ".asdf/bin",
+            ".tool-versions",
+            ".asdfrc",
         ] {
             assert!(asdf_resolved
                 .readable_toolchain_dirs
                 .iter()
                 .any(|d| d.ends_with(suffix)));
         }
+
+        // fnm layout grants aliases, node-versions, and current.
+        let fnm_current = home.join(".fnm/current/bin");
+        std::fs::create_dir_all(&fnm_current).unwrap();
+        let fnm_codex = fnm_current.join("codex");
+        std::fs::write(&fnm_codex, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fnm_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fnm_resolved =
+            resolve_provider_binary(Path::new("codex"), &fnm_current.to_string_lossy(), &home)
+                .expect("fnm resolved");
+        for suffix in [".fnm/aliases", ".fnm/node-versions", ".fnm/current"] {
+            assert!(fnm_resolved
+                .readable_toolchain_dirs
+                .iter()
+                .any(|d| d.ends_with(suffix)));
+        }
+
+        // Unnormalized `..` traversal paths never bypass sensitive-dotfile or `$HOME` guards.
+        let traversal_cargo = home.join(".local/../.cargo/bin/../codex");
+        let traversal_home = home.join("foo/bin/../../codex");
+        let mut trav_dirs = BTreeSet::new();
+        let canon_home = canonicalize_best_effort(&home);
+        collect_home_toolchain_dir(&traversal_cargo, &home, &canon_home, &mut trav_dirs);
+        collect_home_toolchain_dir(&traversal_home, &home, &canon_home, &mut trav_dirs);
+        assert!(
+            trav_dirs.is_empty(),
+            "paths containing `..` must never grant directories: {trav_dirs:?}"
+        );
+
+        // `prepare_codex_discovery` rejects `$HOME`, ancestors of `$HOME`, relative paths,
+        // and symlinked `extra_readable` pointing into `extra_unreadable`.
+        let denied_secret = home.join(".secret-store");
+        let symlink_escape = home.join("escape-link");
+        std::fs::create_dir_all(&denied_secret).unwrap();
+        symlink(&denied_secret, &symlink_escape).unwrap();
+        let prep = prepare_codex_discovery(&CodexDiscoveryInput {
+            home: home.clone(),
+            path_var: bin_dir.to_string_lossy().into_owned(),
+            program_override: None,
+            extra_args: Vec::new(),
+            extra_readable: vec![
+                home.clone(),
+                home.parent().unwrap().to_path_buf(),
+                PathBuf::from("."),
+                symlink_escape.clone(),
+            ],
+            extra_unreadable: vec![denied_secret.clone()],
+            helper_binary: None,
+            external_sandbox: false,
+            policy: None,
+            gateway_host: None,
+            upstream_proxy: None,
+        })
+        .expect("prepare discovery");
+        assert!(!prep.readable.contains(&home));
+        assert!(!prep.readable.contains(&canon_home));
+        assert!(!prep
+            .readable
+            .contains(&home.parent().unwrap().to_path_buf()));
+        assert!(!prep.readable.contains(&PathBuf::from(".")));
+        assert!(!prep.readable.contains(&symlink_escape));
+        assert!(!prep
+            .readable
+            .contains(&canonicalize_best_effort(&denied_secret)));
+        assert!(prep.unreadable.contains(&denied_secret));
 
         // `~/.cargo/bin/codex` grants `~/.cargo/bin` only, never `~/.cargo` (protecting credentials.toml).
         let cargo_codex = cargo_bin.join("codex");

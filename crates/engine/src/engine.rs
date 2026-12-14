@@ -3020,19 +3020,19 @@ impl Engine {
                             );
                             unavailable
                         } else {
-                            let denied_reads: Vec<PathBuf> = cfg
-                                .permissions
-                                .read_deny
-                                .iter()
-                                .map(|d| expand_discovery_home_path(d, &home))
-                                .collect();
+                            let mut extra_unreadable: Vec<PathBuf> = vec![self.data_dir.clone()];
+                            for d in &cfg.permissions.read_deny {
+                                extra_unreadable.push(
+                                    crate::exec_loop::confinement::expand_home_path(d, &home),
+                                );
+                            }
                             let extra_readable: Vec<PathBuf> = cfg
                                 .permissions
                                 .read_allow
                                 .iter()
                                 .filter(|a| !a.split(['/', '\\']).any(|seg| seg == ".."))
-                                .map(|a| expand_discovery_home_path(a, &home))
-                                .filter(|p| !denied_reads.iter().any(|deny| p.starts_with(deny)))
+                                .map(|a| crate::exec_loop::confinement::expand_home_path(a, &home))
+                                .filter(|p| p.is_absolute())
                                 .collect();
                             let res = discover_codex_models_confined(CodexDiscoveryInput {
                                 home: home.clone(),
@@ -3040,6 +3040,7 @@ impl Engine {
                                 program_override: None,
                                 extra_args: Vec::new(),
                                 extra_readable,
+                                extra_unreadable,
                                 helper_binary: crate::exec_loop::confinement::resolve_helper_binary(
                                 ),
                                 external_sandbox: self.external_sandbox,
@@ -8537,16 +8538,6 @@ fn apply_policy_to_config(cfg: &mut Config, policy: &OrgPolicy) {
         } else {
             cfg.limits.weighted_tokens_per_run.min(cap)
         };
-    }
-}
-
-fn expand_discovery_home_path(raw: &str, home: &Path) -> PathBuf {
-    if raw == "~" {
-        home.to_path_buf()
-    } else if let Some(rest) = raw.strip_prefix("~/") {
-        home.join(rest)
-    } else {
-        PathBuf::from(raw)
     }
 }
 

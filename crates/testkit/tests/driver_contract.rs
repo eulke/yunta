@@ -2170,6 +2170,7 @@ done
                 ok_script_path.to_string_lossy().into_owned(),
             ],
             extra_readable: vec![ok_script_path.clone()],
+            extra_unreadable: Vec::new(),
             helper_binary: Some(yunta_binary()),
             external_sandbox: false,
             policy: None,
@@ -2210,6 +2211,7 @@ done
                 fail_script_path.to_string_lossy().into_owned(),
             ],
             extra_readable: vec![fail_script_path],
+            extra_unreadable: Vec::new(),
             helper_binary: Some(yunta_binary()),
             external_sandbox: false,
             policy: None,
@@ -2327,6 +2329,7 @@ exec "$target" "$@"
                 script_path.to_string_lossy().into_owned(),
             ],
             extra_readable: vec![script_path, fake_codex],
+            extra_unreadable: Vec::new(),
             helper_binary: Some(yunta_binary()),
             external_sandbox: false,
             policy: None,
@@ -2340,5 +2343,99 @@ exec "$target" "$@"
             "authentic Volta shim layout must resolve argv[0] and read ~/.volta/tools inside OS sandbox: {catalog:?}"
         );
         assert_eq!(catalog.default_model.as_deref(), Some("gpt-volta-auto"));
+    }
+
+    #[tokio::test]
+    async fn confined_codex_discovery_runs_mise_shim_and_enforces_nested_read_deny_under_read_allow(
+    ) {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        use yunta_providers::discovery::{
+            discover_codex_models_confined, CodexDiscoveryInput, DiscoverySource,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let fake_home = tmp.path().join("home");
+        let mise_shims = fake_home.join(".local/share/mise/shims");
+        let mise_install_bin = fake_home.join(".local/share/mise/installs/codex/1.0/bin");
+        let mise_cfg_dir = fake_home.join(".config/mise");
+        let gh_cfg_dir = fake_home.join(".config/gh");
+        let cargo_dir = fake_home.join(".cargo");
+        std::fs::create_dir_all(&mise_shims).unwrap();
+        std::fs::create_dir_all(&mise_install_bin).unwrap();
+        std::fs::create_dir_all(&mise_cfg_dir).unwrap();
+        std::fs::create_dir_all(&gh_cfg_dir).unwrap();
+        std::fs::create_dir_all(&cargo_dir).unwrap();
+
+        let fake_codex = double_binary(ProviderKind::Codex);
+        let install_target = mise_install_bin.join("codex-real");
+        symlink(&fake_codex, &install_target).unwrap();
+        std::fs::write(
+            mise_cfg_dir.join("config.toml"),
+            format!("{}\n", install_target.display()),
+        )
+        .unwrap();
+        std::fs::write(gh_cfg_dir.join("hosts.yml"), "oauth_token: secret\n").unwrap();
+        std::fs::write(cargo_dir.join("other.txt"), "allowed\n").unwrap();
+        std::fs::write(cargo_dir.join("credentials.toml"), "token = \"denied\"\n").unwrap();
+
+        // Authentic mise shim: checks `argv[0]`, verifies `~/.config/gh/hosts.yml` stays
+        // unreadable even though `~/.config/mise/config.toml` is granted, verifies nested
+        // `extra_unreadable` (`~/.cargo/credentials.toml`) overrides `extra_readable` (`~/.cargo`),
+        // reads `~/.config/mise/config.toml`, and execs the installed tool.
+        let mise_shim = mise_shims.join("codex");
+        let shim_script = r#"#!/bin/sh
+set -eu
+case "$0" in
+  */codex) ;;
+  *) echo "mise-shim: unexpected argv[0]=$0" >&2; exit 42 ;;
+esac
+if cat "$HOME/.config/gh/hosts.yml" >/dev/null 2>&1; then
+  echo "mise-shim: unexpected access to ~/.config/gh/hosts.yml" >&2
+  exit 43
+fi
+if cat "$HOME/.cargo/credentials.toml" >/dev/null 2>&1; then
+  echo "mise-shim: nested read_deny ~/.cargo/credentials.toml was readable" >&2
+  exit 44
+fi
+cat "$HOME/.cargo/other.txt" >/dev/null
+target="$(cat "$HOME/.config/mise/config.toml")"
+exec "$target" "$@"
+"#;
+        std::fs::write(&mise_shim, shim_script).unwrap();
+        std::fs::set_permissions(&mise_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let script_path = tmp.path().join("mise-codex.json");
+        let script = DoubleScript {
+            session_id: "mise-disc".to_string(),
+            resolved_model: Some("gpt-mise-auto".to_string()),
+            available_models: vec!["gpt-mise-auto".to_string()],
+            ..DoubleScript::default()
+        };
+        std::fs::write(&script_path, serde_json::to_string_pretty(&script).unwrap()).unwrap();
+
+        let path_var = format!("{}:/usr/bin:/bin", mise_shims.display());
+        let catalog = discover_codex_models_confined(CodexDiscoveryInput {
+            home: fake_home,
+            path_var,
+            program_override: None,
+            extra_args: vec![
+                "--script".to_string(),
+                script_path.to_string_lossy().into_owned(),
+            ],
+            extra_readable: vec![script_path, fake_codex, cargo_dir.clone()],
+            extra_unreadable: vec![cargo_dir.join("credentials.toml")],
+            helper_binary: Some(yunta_binary()),
+            external_sandbox: false,
+            policy: None,
+            gateway_host: None,
+            upstream_proxy: None,
+        })
+        .await;
+        assert_eq!(
+            catalog.source,
+            DiscoverySource::Live,
+            "mise shim must read ~/.config/mise/config.toml and enforce nested read_deny inside OS sandbox: {catalog:?}"
+        );
+        assert_eq!(catalog.default_model.as_deref(), Some("gpt-mise-auto"));
     }
 }
