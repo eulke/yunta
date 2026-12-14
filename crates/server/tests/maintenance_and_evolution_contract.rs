@@ -1012,42 +1012,76 @@ async fn engine_fold_run_state_recovers_from_stale_and_corrupt_run_snapshots() {
         )
         .await
         .unwrap();
-    let expected_seq = engine.fold_run_state(&run.id).unwrap().last_seq;
+    let initial_state = engine.fold_run_state(&run.id).unwrap();
+    let expected_seq = initial_state.last_seq;
     assert!(expected_seq >= 1);
 
+    // Seed an explicit snapshot row first (non-terminal runs with < 16 events do not auto-snapshot),
+    // and verify it loads cleanly before mutating it!
+    engine
+        .store_arc()
+        .save_run_snapshot(&run.id, &initial_state)
+        .unwrap();
+    assert!(
+        engine
+            .store_arc()
+            .load_run_snapshot(&run.id)
+            .unwrap()
+            .is_some(),
+        "seeded snapshot must be present before mutation"
+    );
+
     let db_path = data.join("yunta.db");
-    // 1. Stale `snapshot_version = 0` -> Engine::fold_run_state replays from seq 0 cleanly.
+    // 1. Stale `snapshot_version = 0` with decoy mutated `base_sha`: Engine::fold_run_state MUST
+    //    discard the stale snapshot and replay the true `base_sha` and `workflow` from `events`!
+    let mut decoy_state = initial_state.clone();
+    decoy_state.base_sha = "stale-decoy-sha".to_string();
+    let decoy_json = serde_json::to_string(&decoy_state).unwrap();
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute(
-            "UPDATE run_snapshots SET snapshot_version = 0 WHERE run_id = ?1",
-            [run.id.as_str()],
-        )
-        .unwrap();
+        let updated = conn
+            .execute(
+                "UPDATE run_snapshots SET snapshot_version = 0, state_json = ?2 WHERE run_id = ?1",
+                rusqlite::params![run.id.as_str(), decoy_json],
+            )
+            .unwrap();
+        assert_eq!(
+            updated, 1,
+            "stale snapshot UPDATE must modify exactly 1 row"
+        );
     }
     let replayed_stale = engine.fold_run_state(&run.id).unwrap();
     assert_eq!(
         replayed_stale.workflow.as_ref().map(|w| w.as_str()),
         Some("gateflow")
     );
+    assert_eq!(replayed_stale.base_sha, initial_state.base_sha);
+    assert_ne!(replayed_stale.base_sha, "stale-decoy-sha");
     assert_eq!(replayed_stale.last_seq, expected_seq);
 
-    // 2. Corrupt `state_json` at current snapshot_version -> Engine::fold_run_state replays cleanly.
+    // 2. Corrupt `state_json` at current `snapshot_version`: Engine::fold_run_state MUST catch
+    //    `StoreError::Serde` and replay cleanly from `events`!
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute(
-            "UPDATE run_snapshots SET snapshot_version = ?2, state_json = '{corrupt' WHERE run_id = ?1",
-            rusqlite::params![
-                run.id.as_str(),
-                i64::from(yunta_store::migrations::PROJECTION_VERSION),
-            ],
-        )
-        .unwrap();
+        let updated = conn
+            .execute(
+                "UPDATE run_snapshots SET snapshot_version = ?2, state_json = '{corrupt' WHERE run_id = ?1",
+                rusqlite::params![
+                    run.id.as_str(),
+                    i64::from(yunta_store::migrations::PROJECTION_VERSION),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            updated, 1,
+            "corrupt snapshot UPDATE must modify exactly 1 row"
+        );
     }
     let replayed_corrupt = engine.fold_run_state(&run.id).unwrap();
     assert_eq!(
         replayed_corrupt.workflow.as_ref().map(|w| w.as_str()),
         Some("gateflow")
     );
+    assert_eq!(replayed_corrupt.base_sha, initial_state.base_sha);
     assert_eq!(replayed_corrupt.last_seq, expected_seq);
 }

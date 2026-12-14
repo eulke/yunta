@@ -1327,7 +1327,9 @@ async fn run_migrate_postgres(
         } else {
             before.clone()
         };
-        Ok::<_, ProtocolError>((before, after, upgraded_schema, need_rebuild))
+        let schema_was_upgraded =
+            before.pending_schema_upgrade && after.schema_version > before.schema_version;
+        Ok::<_, ProtocolError>((before, after, schema_was_upgraded, need_rebuild))
     })
     .await;
 
@@ -1531,7 +1533,20 @@ async fn run_migrate_sqlite_offline(
         let outcome =
             apply_sqlite_maintenance_steps(&db_path, req.clone()).map_err(store_error_to_protocol)?;
         if req.clear_policy_state {
-            let _pm = PolicyManager::load_or_create(&data_dir)?;
+            if let Err(mut err) = PolicyManager::load_or_create(&data_dir) {
+                if let Some(ref backup) = outcome.backup_path {
+                    if let Err(rb_err) =
+                        yunta_store::migrations::rollback_sqlite_from_backup(&db_path, backup)
+                    {
+                        err.fix = format!(
+                            "{}; rollback from `{}` also failed: {rb_err}",
+                            err.fix,
+                            backup.display()
+                        );
+                    }
+                }
+                return Err(err);
+            }
         }
 
         let backup_str = outcome

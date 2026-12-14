@@ -1163,12 +1163,19 @@ impl DaemonService {
             match outcome {
                 Ok(out) => {
                     if maint_req.clear_policy_state {
-                        if let Err(err) = PolicyManager::load_or_create(&data_dir) {
+                        if let Err(mut err) = PolicyManager::load_or_create(&data_dir) {
                             if let Some(ref backup) = out.backup_path {
-                                // best-effort: roll back policy_state deletion if fresh key creation fails.
-                                let _ = yunta_store::migrations::rollback_sqlite_from_backup(
-                                    &db_path, backup,
-                                );
+                                if let Err(rb_err) =
+                                    yunta_store::migrations::rollback_sqlite_from_backup(
+                                        &db_path, backup,
+                                    )
+                                {
+                                    err.fix = format!(
+                                        "{}; rollback from `{}` also failed: {rb_err}",
+                                        err.fix,
+                                        backup.display()
+                                    );
+                                }
                             }
                             let refreshed =
                                 inspect_sqlite_readonly(&db_path).ok().and_then(|insp| {

@@ -236,20 +236,7 @@ impl RemoteServer {
         dispatcher: Arc<Dispatcher>,
         tls_config: TlsServerConfig,
     ) -> Result<Self, std::io::Error> {
-        let cert_pem = tokio::fs::read(&tls_config.cert_pem_path).await?;
-        let key_pem = tokio::fs::read(&tls_config.key_pem_path).await?;
-        let client_ca_pem = match tls_config.client_ca_pem_path {
-            Some(ref path) => Some(tokio::fs::read(path).await?),
-            None => None,
-        };
-        Self::bind_tls_pem(
-            bind_addr,
-            dispatcher,
-            &cert_pem,
-            &key_pem,
-            client_ca_pem.as_deref(),
-        )
-        .await
+        Self::bind_tls_service(bind_addr, DaemonService::ready(dispatcher), tls_config).await
     }
 
     /// Binds a remote TLS 1.3 HTTPS/WSS server on `bind_addr` using in-memory PEM buffers.

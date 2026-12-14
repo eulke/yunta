@@ -556,6 +556,12 @@ pub async fn inspect_postgres_migrations(
 
     let (current_version, projection_version) =
         read_pg_versions_and_verify_checksums(client, schema).await?;
+    if projection_version > PROJECTION_VERSION {
+        return Err(StoreError::NewerDatabase {
+            found: projection_version,
+            supported: PROJECTION_VERSION,
+        });
+    }
     let has_events: bool = client
         .query_one(
             "SELECT EXISTS (
@@ -586,14 +592,6 @@ pub async fn inspect_postgres_migrations(
         pending_projection_rebuild: projection_version > 0
             && projection_version < PROJECTION_VERSION,
     })
-}
-
-/// Applies forward PostgreSQL schema migrations under `pg_advisory_lock`, skipping
-/// the automatic `MaintenanceRequired` guard on projection version bumps so the
-/// operator CLI (`yunta migrate --apply --postgres-url`) can immediately follow up
-/// with a full `rebuild_projections()`.
-pub async fn migrate_postgres_admin(client: &mut Client, schema: &str) -> Result<(), StoreError> {
-    migrate_postgres_with_options(client, schema, PROJECTION_VERSION, true).await
 }
 
 pub(crate) async fn migrate_postgres_with_options(
@@ -739,6 +737,12 @@ pub(crate) async fn apply_migrations_locked(
 
     let (current_version, projection_version) =
         read_pg_versions_and_verify_checksums(client, schema).await?;
+    if projection_version > PROJECTION_VERSION {
+        return Err(StoreError::NewerDatabase {
+            found: projection_version,
+            supported: PROJECTION_VERSION,
+        });
+    }
 
     let now_ms = jiff::Timestamp::now().as_millisecond();
     for &(version, sql) in POSTGRES_MIGRATIONS {
@@ -813,10 +817,17 @@ pub(crate) async fn apply_migrations_locked(
     }
     if projection_version == 0 {
         // Non-destructive additive backfill ONLY (zero destructive DELETE on replica connect).
+        // If `events` is empty (brand-new schema), stamp `target_projection_version` directly so
+        // empty databases never require maintenance when `target_projection_version > 1`.
         let tx = client
             .transaction()
             .await
             .map_err(|e| StoreError::Postgres(e.to_string()))?;
+        let event_count: i64 = tx
+            .query_one("SELECT COUNT(*) FROM events", &[])
+            .await
+            .map_err(|e| StoreError::Postgres(e.to_string()))?
+            .get(0);
         tx.execute(
             "INSERT INTO run_starters (run_id, actor_id, project_id, created_at_ms)
              SELECT
@@ -831,17 +842,22 @@ pub(crate) async fn apply_migrations_locked(
         )
         .await
         .map_err(|e| StoreError::Postgres(e.to_string()))?;
+        let stamped = if event_count == 0 {
+            target_projection_version
+        } else {
+            1
+        };
         tx.execute(
-            "INSERT INTO meta (key, value) VALUES ('projection_version', '1')
+            "INSERT INTO meta (key, value) VALUES ('projection_version', $1)
              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-            &[],
+            &[&stamped.to_string()],
         )
         .await
         .map_err(|e| StoreError::Postgres(e.to_string()))?;
         tx.commit()
             .await
             .map_err(|e| StoreError::Postgres(e.to_string()))?;
-        projection_version = 1;
+        projection_version = stamped;
     }
     if projection_version < target_projection_version && !allow_pending_projection_rebuild {
         let raw_events: i64 = client

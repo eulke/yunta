@@ -698,9 +698,10 @@ fn postgres_projection_version_and_snapshot_fallback_contract() {
     );
     assert!(!report.pending_projection_rebuild);
 
-    // Stale (`snapshot_version = 0`) and corrupt (`state_json = '{bad'`) run_snapshots rows MUST
-    // fall back cleanly to full event replay across `run_snapshot`, `append`, and `append_next_batch`
-    // (`load_snapshot_in_tx`), NEVER failing or folding onto a blank `RunState::default()`.
+    // Stale (`snapshot_version = 0`) and schema-incompatible (`state_json = '"corrupt"'::jsonb`)
+    // `run_snapshots` rows MUST fall back cleanly to full event replay across `run_snapshot`,
+    // `append`, and `append_next_batch` (`load_snapshot_in_tx`), NEVER failing or folding onto a
+    // blank `RunState::default()`.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -719,13 +720,14 @@ fn postgres_projection_version_and_snapshot_fallback_contract() {
 
         // 1. Stale `snapshot_version = 0` on run_a: `run_snapshot` returns None, and `append`
         //    replays from seq 0 rather than folding onto blank default!
-        client
+        let stale_rows = client
             .execute(
                 "UPDATE run_snapshots SET snapshot_version = 0 WHERE run_id = $1",
                 &[&run_a.as_str()],
             )
             .await
             .unwrap();
+        assert_eq!(stale_rows, 1, "expected run_a snapshot row to exist");
         assert!(
             pg.run_snapshot(&run_a).unwrap().is_none(),
             "stale snapshot_version must return None so callers replay"
@@ -751,15 +753,17 @@ fn postgres_projection_version_and_snapshot_fallback_contract() {
         );
         assert_eq!(restored_a.last_seq, 2);
 
-        // 2. Corrupt `state_json` on run_b: `run_snapshot` returns None, and `append_next_batch`
-        //    (`load_snapshot_in_tx`) falls back to full replay without failing or losing workflow!
-        client
+        // 2. Schema-incompatible JSONB payload on run_b: `run_snapshot` returns None, and
+        //    `append_next_batch` (`load_snapshot_in_tx`) falls back to full replay without
+        //    failing or losing workflow state!
+        let corrupt_rows = client
             .execute(
-                "UPDATE run_snapshots SET state_json = '{corrupt' WHERE run_id = $1",
+                "UPDATE run_snapshots SET state_json = '\"corrupt\"'::jsonb WHERE run_id = $1",
                 &[&run_b.as_str()],
             )
             .await
             .unwrap();
+        assert_eq!(corrupt_rows, 1, "expected run_b snapshot row to exist");
         assert!(
             pg.run_snapshot(&run_b).unwrap().is_none(),
             "corrupt snapshot JSON must return None so callers replay"

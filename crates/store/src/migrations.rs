@@ -910,7 +910,10 @@ pub(crate) fn write_private_vacuum_backup(
     conn: &Connection,
     backup_path: &Path,
 ) -> Result<(), StoreError> {
-    let parent = backup_path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = backup_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let stage_dir = tempfile::Builder::new()
         .prefix(".yunta-vacuum-")
@@ -1107,7 +1110,10 @@ fn verify_integrity_on_conn(conn: &Connection) -> Result<(), StoreError> {
 /// Callers must close all SQLite connections and hold [`crate::lock::DatabaseFileLock`]
 /// before invoking this function.
 pub fn rollback_sqlite_from_backup(db_path: &Path, backup_path: &Path) -> Result<(), StoreError> {
-    let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
 
     let tmp = tempfile::Builder::new()
@@ -1209,7 +1215,8 @@ pub fn backfill_sqlite_run_starters_additive(tx: &Connection) -> Result<usize, S
 }
 
 /// Checks and advances `meta.projection_version` on SQLite:
-/// - `stored == 0`: performs additive `run_starters` backfill and stamps `PROJECTION_VERSION` (returns `Ok(false)`).
+/// - `stored == 0`: performs additive `run_starters` backfill and stamps version `1`
+///   (returning `Ok(false)` when `target == 1`, or falling through when `target > 1`).
 /// - `0 < stored < target`: returns `Ok(true)` when `event_count <= threshold` so the caller rebuilds
 ///   projections automatically, or `Err(StoreError::MaintenanceRequired)` above `threshold`.
 /// - `stored > target`: returns `Err(StoreError::NewerDatabase)`.
@@ -1303,6 +1310,7 @@ pub fn inspect_sqlite_readonly(db_path: &Path) -> Result<SqliteInspectionReport,
         // create empty `-shm`/`-wal` sidecar files on cleanly closed WAL-mode databases.
         let encoded = db_path
             .to_string_lossy()
+            .replace('\\', "/")
             .replace('%', "%25")
             .replace('?', "%3F")
             .replace('#', "%23");
@@ -1464,7 +1472,7 @@ pub fn apply_sqlite_maintenance_steps(
 
         if req.repair_or_upgrade_schema {
             repair_sqlite_schema_drift(&mut conn, None)?;
-            if read_projection_version(&conn)? == 0 {
+            if !req.rebuild_projections && read_projection_version(&conn)? == 0 {
                 let _needs_rebuild = check_and_advance_sqlite_projection_version(&mut conn)?;
             }
         }
