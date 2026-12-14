@@ -211,7 +211,12 @@ pub(crate) const JOBS: &[Job] = &[
             Step::Shell {
                 name: "Live POSIX PTY TUI verification gate (release)",
                 run: "cargo test --release --locked -p yunta --test tui_pty_gate",
-                env: &[],
+                // Keep release optimization and panic=abort while skipping duplicate fat-LTO
+                // links across the CLI binary and test harness inside the CI test job.
+                env: &[
+                    ("CARGO_PROFILE_RELEASE_LTO", "off"),
+                    ("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "16"),
+                ],
                 portable: false,
             },
         ],
@@ -271,7 +276,12 @@ pub(crate) const JOBS: &[Job] = &[
             Step::Shell {
                 name: "Live POSIX PTY TUI verification gate (release)",
                 run: "cargo test --release --locked -p yunta --test tui_pty_gate",
-                env: &[],
+                // Keep release optimization and panic=abort while skipping duplicate fat-LTO
+                // links across the CLI binary and test harness inside the CI test job.
+                env: &[
+                    ("CARGO_PROFILE_RELEASE_LTO", "off"),
+                    ("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "16"),
+                ],
                 portable: false,
             },
         ],

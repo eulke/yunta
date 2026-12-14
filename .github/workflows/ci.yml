@@ -100,6 +100,9 @@ jobs:
     - name: TUI 200-row frame render latency budget
       run: cargo bench -p yunta-tui --bench render_frame --locked
     - name: Live POSIX PTY TUI verification gate (release)
+      env:
+        CARGO_PROFILE_RELEASE_LTO: "off"
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       run: cargo test --release --locked -p yunta --test tui_pty_gate
   test-linux-container:
     runs-on: ubuntu-26.04
@@ -194,6 +197,9 @@ jobs:
     - name: TUI 200-row frame render latency budget
       run: cargo bench -p yunta-tui --bench render_frame --locked
     - name: Live POSIX PTY TUI verification gate (release)
+      env:
+        CARGO_PROFILE_RELEASE_LTO: "off"
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       run: cargo test --release --locked -p yunta --test tui_pty_gate
   web:
     runs-on: ubuntu-26.04
