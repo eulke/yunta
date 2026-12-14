@@ -3802,8 +3802,7 @@ impl Dispatcher {
     }
 
     /// Collects runner names referenced by `workflow_name` on `engine`, expanding
-    /// `NodeKind::Call` target workflows and `RunnerConfig.fallback` chains transitively,
-    /// plus any explicit per-node or per-runner overrides.
+    /// `NodeKind::Call` target workflows and `RunnerConfig.fallback` chains transitively.
     fn referenced_runners_for_workflow(
         &self,
         engine: &yunta_engine::engine::Engine,

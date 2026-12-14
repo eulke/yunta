@@ -2255,4 +2255,90 @@ done
             "binary fingerprint mismatch must invalidate cached entry"
         );
     }
+
+    #[tokio::test]
+    async fn confined_codex_discovery_executes_authentic_volta_shim_layout_inside_os_sandbox() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        use yunta_providers::discovery::{
+            discover_codex_models_confined, CodexDiscoveryInput, DiscoverySource,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let fake_home = tmp.path().join("home");
+        let volta_bin = fake_home.join(".volta/bin");
+        let volta_user = fake_home.join(".volta/tools/user");
+        let volta_pkg_bin = fake_home.join(".volta/tools/image/packages/codex/bin");
+        let cargo_dir = fake_home.join(".cargo");
+        std::fs::create_dir_all(&volta_bin).unwrap();
+        std::fs::create_dir_all(&volta_user).unwrap();
+        std::fs::create_dir_all(&volta_pkg_bin).unwrap();
+        std::fs::create_dir_all(&cargo_dir).unwrap();
+        // Plant a sibling credential file under `~/.cargo` to ensure masked `$HOME` stays sealed.
+        std::fs::write(cargo_dir.join("credentials.toml"), "token = \"secret\"\n").unwrap();
+
+        let fake_codex = double_binary(ProviderKind::Codex);
+        let pkg_target = volta_pkg_bin.join("codex-real");
+        symlink(&fake_codex, &pkg_target).unwrap();
+        std::fs::write(
+            volta_user.join("codex.json"),
+            format!("{}\n", pkg_target.display()),
+        )
+        .unwrap();
+
+        // Authentic Volta shim: `~/.volta/bin/codex -> ~/.volta/bin/volta-shim`.
+        // The shim verifies `argv[0]` ends with `/codex` (fails if launched via canonical path!),
+        // proves `~/.cargo/credentials.toml` remains unreadable inside masked `$HOME`,
+        // reads `~/.volta/tools/user/codex.json`, and execs the target under `~/.volta/tools/image`.
+        let volta_shim = volta_bin.join("volta-shim");
+        let shim_script = r#"#!/bin/sh
+set -eu
+case "$0" in
+  */codex) ;;
+  *) echo "volta-shim: unexpected argv[0]=$0" >&2; exit 42 ;;
+esac
+if cat "$HOME/.cargo/credentials.toml" >/dev/null 2>&1; then
+  echo "volta-shim: unexpected access to ~/.cargo/credentials.toml" >&2
+  exit 43
+fi
+target="$(cat "$HOME/.volta/tools/user/codex.json")"
+exec "$target" "$@"
+"#;
+        std::fs::write(&volta_shim, shim_script).unwrap();
+        std::fs::set_permissions(&volta_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let volta_codex = volta_bin.join("codex");
+        symlink(&volta_shim, &volta_codex).unwrap();
+
+        let script_path = tmp.path().join("volta-codex.json");
+        let script = DoubleScript {
+            session_id: "volta-disc".to_string(),
+            resolved_model: Some("gpt-volta-auto".to_string()),
+            available_models: vec!["gpt-volta-auto".to_string()],
+            ..DoubleScript::default()
+        };
+        std::fs::write(&script_path, serde_json::to_string_pretty(&script).unwrap()).unwrap();
+
+        let path_var = format!("{}:/usr/bin:/bin", volta_bin.display());
+        let catalog = discover_codex_models_confined(CodexDiscoveryInput {
+            home: fake_home,
+            path_var,
+            program_override: None,
+            extra_args: vec![
+                "--script".to_string(),
+                script_path.to_string_lossy().into_owned(),
+            ],
+            extra_readable: vec![script_path, fake_codex],
+            helper_binary: Some(yunta_binary()),
+            external_sandbox: false,
+            policy: None,
+            gateway_host: None,
+            upstream_proxy: None,
+        })
+        .await;
+        assert_eq!(
+            catalog.source,
+            DiscoverySource::Live,
+            "authentic Volta shim layout must resolve argv[0] and read ~/.volta/tools inside OS sandbox: {catalog:?}"
+        );
+        assert_eq!(catalog.default_model.as_deref(), Some("gpt-volta-auto"));
+    }
 }

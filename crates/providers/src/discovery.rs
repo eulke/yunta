@@ -286,25 +286,80 @@ fn collect_home_toolchain_dir(
     }
 
     let comp_strs: Vec<&str> = comps.iter().map(String::as_str).collect();
-    let chosen: Option<PathBuf> = match comp_strs.as_slice() {
+    let mut granted: Vec<PathBuf> = Vec::new();
+    match comp_strs.as_slice() {
         // Node version manager: grant only the specific installed version tree so sibling
         // `lib/node_modules` remain readable without exposing other versions or `~/.nvm`.
         [first @ ".nvm", second @ "versions", third, fourth, ..] => {
-            Some(base.join(first).join(second).join(third).join(fourth))
+            granted.push(base.join(first).join(second).join(third).join(fourth));
         }
         // Cargo: grant strictly `~/.cargo/bin` so `~/.cargo/credentials.toml` stays unreadable.
-        [first @ ".cargo", second @ "bin", ..] => Some(base.join(first).join(second)),
-        [first @ ".local", second @ "bin", ..] => Some(base.join(first).join(second)),
-        [first @ ".local", second @ "share", third @ ("mise" | "fnm" | "volta" | "asdf" | "pnpm" | "npm" | "bun" | "claude"
-        | "codex"), fourth, ..] => Some(base.join(first).join(second).join(third).join(fourth)),
-        // Other toolchain managers: grant only executable/runtime subtrees, never top-level dirs
-        // that may hold credentials or unrelated config files.
-        [first @ ".volta", second @ ("bin" | "tools"), ..]
-        | [first @ ".fnm", second @ ("aliases" | "node-versions" | "current"), ..]
-        | [first @ (".asdf" | ".mise"), second @ ("shims" | "installs"), ..]
-        | [first @ ".bun", second @ ("bin" | "install"), ..]
-        | [first @ (".npm-global" | ".pnpm-global"), second @ ("bin" | "lib"), ..]
-        | [first @ ".yarn", second @ ("bin" | "global"), ..] => Some(base.join(first).join(second)),
+        [first @ ".cargo", second @ "bin", ..] => {
+            granted.push(base.join(first).join(second));
+        }
+        [first @ ".local", second @ "bin", ..] => {
+            granted.push(base.join(first).join(second));
+        }
+        // Volta: shims under `~/.volta/bin` dispatch through `volta-shim` to `~/.volta/tools/{user,image}`
+        // so both `bin` and `tools` are required; neither holds credentials.
+        [".volta", ..] => {
+            granted.push(base.join(".volta/bin"));
+            granted.push(base.join(".volta/tools"));
+        }
+        // pnpm: global wrappers under `~/.local/share/pnpm`, `~/Library/pnpm`, or `~/.pnpm-global`
+        // invoke sibling `global/<ver>/node_modules/...`; credentials live in `~/.npmrc`, not pnpm home.
+        [".local", "share", "pnpm", ..] => {
+            granted.push(base.join(".local/share/pnpm"));
+        }
+        ["Library", "pnpm", ..] => {
+            granted.push(base.join("Library/pnpm"));
+        }
+        [".pnpm-global", ..] => {
+            granted.push(base.join(".pnpm-global"));
+        }
+        // mise: shims under `.../mise/shims` dispatch into `.../mise/installs`.
+        [".local", "share", "mise", ..] => {
+            granted.push(base.join(".local/share/mise/shims"));
+            granted.push(base.join(".local/share/mise/installs"));
+        }
+        [".mise", ..] => {
+            granted.push(base.join(".mise/shims"));
+            granted.push(base.join(".mise/installs"));
+        }
+        // asdf: shims resolve versions across `shims`, `installs`, `plugins`, `lib`, and `bin`.
+        [".asdf", ..] => {
+            for sub in ["shims", "installs", "plugins", "lib", "bin"] {
+                granted.push(base.join(".asdf").join(sub));
+            }
+        }
+        // fnm: aliases/shims resolve into `node-versions` and `current`.
+        [".fnm", ..] => {
+            for sub in ["aliases", "node-versions", "current"] {
+                granted.push(base.join(".fnm").join(sub));
+            }
+        }
+        [".local", "share", "fnm", ..] => {
+            for sub in ["aliases", "node-versions", "current"] {
+                granted.push(base.join(".local/share/fnm").join(sub));
+            }
+        }
+        // Bun, Yarn, npm-global: grant executable and package-install subtrees only.
+        [".bun", "bin" | "install", ..] => {
+            granted.push(base.join(".bun/bin"));
+            granted.push(base.join(".bun/install"));
+        }
+        [".yarn", "bin" | "global", ..] => {
+            granted.push(base.join(".yarn/bin"));
+            granted.push(base.join(".yarn/global"));
+        }
+        [".npm-global", "bin" | "lib", ..] => {
+            granted.push(base.join(".npm-global/bin"));
+            granted.push(base.join(".npm-global/lib"));
+        }
+        [first @ ".local", second @ "share", third @ ("volta" | "asdf" | "npm" | "bun" | "claude" | "codex"), fourth, ..] =>
+        {
+            granted.push(base.join(first).join(second).join(third).join(fourth));
+        }
         // Never grant a direct child of `$HOME` (such as `~/.config`) or credential directories.
         // Only grant a nested `.../bin` parent directory outside sensitive dotfiles; all other
         // executables rely on their explicit file-path grants (`launch_path` and `canonical_path`).
@@ -325,14 +380,14 @@ fn collect_home_toolchain_dir(
                 )
                 && comp_strs.get(comp_strs.len().saturating_sub(2)) == Some(&"bin") =>
         {
-            path.parent()
-                .filter(|p| *p != home && *p != canon_home)
-                .map(Path::to_path_buf)
+            if let Some(parent) = path.parent().filter(|p| *p != home && *p != canon_home) {
+                granted.push(parent.to_path_buf());
+            }
         }
-        _ => None,
-    };
+        _ => {}
+    }
 
-    if let Some(dir) = chosen {
+    for dir in granted {
         if dir != home && dir != canon_home {
             out.insert(dir);
         }
@@ -381,6 +436,7 @@ fn extract_safe_public_hostname(raw_url: &str) -> Option<String> {
     let host = normalize_hostname(parsed.host_str()?);
     if host.is_empty()
         || host == "localhost"
+        || host.ends_with(".localhost")
         || host.ends_with(".local")
         || host.ends_with(".internal")
     {
@@ -562,10 +618,7 @@ pub async fn discover_codex_models_confined(
             };
         }
         Ok(_) => {}
-        Err(offline_err)
-            if allowed_hosts.is_empty()
-                || offline_err.starts_with("confined codex discovery unavailable:") =>
-        {
+        Err(CodexProbeError::ConfinementUnavailable(offline_err)) => {
             return DiscoveredProviderModels {
                 provider: "codex".to_string(),
                 source: DiscoverySource::Unavailable,
@@ -575,7 +628,17 @@ pub async fn discover_codex_models_confined(
                 note: Some(offline_err),
             };
         }
-        Err(_) => {}
+        Err(CodexProbeError::ProbeFailed(offline_err)) if allowed_hosts.is_empty() => {
+            return DiscoveredProviderModels {
+                provider: "codex".to_string(),
+                source: DiscoverySource::Unavailable,
+                supports_auto: true,
+                default_model: None,
+                models: Vec::new(),
+                note: Some(offline_err),
+            };
+        }
+        Err(CodexProbeError::ProbeFailed(_)) => {}
     }
 
     // 2. Confined EgressProxy fallback restricted strictly to policy-filtered Codex hosts.
@@ -670,7 +733,7 @@ pub async fn discover_codex_models_confined(
             supports_auto: true,
             default_model: None,
             models: Vec::new(),
-            note: Some(err),
+            note: Some(err.into_message()),
         },
     }
 }
@@ -765,7 +828,21 @@ fn prepare_codex_discovery(
         }
     }
 
-    readable.extend(input.extra_readable.iter().cloned());
+    for extra in &input.extra_readable {
+        let extra_canon = canonicalize_best_effort(extra);
+        let safe = extra != &input.home
+            && extra != &canon_home
+            && extra_canon != input.home
+            && extra_canon != canon_home
+            && !canon_home.starts_with(&extra_canon)
+            && !input.home.starts_with(extra);
+        if safe {
+            readable.push(extra.clone());
+            if extra_canon != *extra {
+                readable.push(extra_canon);
+            }
+        }
+    }
     if let Some(ref helper) = input.helper_binary {
         readable.push(helper.clone());
     }
@@ -837,6 +914,19 @@ async fn bind_discovery_proxy(
     EgressProxy::bind_tcp(cfg).await
 }
 
+enum CodexProbeError {
+    ConfinementUnavailable(String),
+    ProbeFailed(String),
+}
+
+impl CodexProbeError {
+    fn into_message(self) -> String {
+        match self {
+            Self::ConfinementUnavailable(msg) | Self::ProbeFailed(msg) => msg,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn probe_codex_model_list_once(
     temp_dir: &Path,
@@ -849,7 +939,7 @@ async fn probe_codex_model_list_once(
     network: Network,
     external_sandbox: bool,
     helper_binary: Option<PathBuf>,
-) -> Result<(Vec<String>, Option<String>), String> {
+) -> Result<(Vec<String>, Option<String>), CodexProbeError> {
     let seq = DISCOVERY_MARK_SEQ.fetch_add(1, Ordering::Relaxed);
     let session_mark = format!("codex-disc-{}-{seq}", std::process::id());
     let mut env = BTreeMap::new();
@@ -911,21 +1001,21 @@ async fn probe_codex_model_list_once(
 
     let mut args = vec!["app-server".to_string(), "--stdio".to_string()];
     args.extend(extra_args.iter().cloned());
-    let wrapped = wrap_command(&confinement, program, &args)
-        .map_err(|e| format!("confined codex discovery unavailable: {e}"))?;
-    let mut confined = ConfinedChild::spawn(wrapped, session_mark)
-        .map_err(|e| format!("failed to spawn confined codex discovery: {e}"))?;
+    let wrapped = wrap_command(&confinement, program, &args).map_err(|e| {
+        CodexProbeError::ConfinementUnavailable(format!(
+            "confined codex discovery unavailable: {e}"
+        ))
+    })?;
+    let mut confined = ConfinedChild::spawn(wrapped, session_mark).map_err(|e| {
+        CodexProbeError::ProbeFailed(format!("failed to spawn confined codex discovery: {e}"))
+    })?;
 
-    let stdin = confined
-        .child
-        .stdin
-        .take()
-        .ok_or_else(|| "codex discovery child missing stdin".to_string())?;
-    let stdout = confined
-        .child
-        .stdout
-        .take()
-        .ok_or_else(|| "codex discovery child missing stdout".to_string())?;
+    let stdin = confined.child.stdin.take().ok_or_else(|| {
+        CodexProbeError::ProbeFailed("codex discovery child missing stdin".to_string())
+    })?;
+    let stdout = confined.child.stdout.take().ok_or_else(|| {
+        CodexProbeError::ProbeFailed("codex discovery child missing stdout".to_string())
+    })?;
     let stderr_drain = confined.child.stderr.take().map(|mut stderr| {
         tokio::spawn(async move {
             // best-effort: drain stderr so verbose Codex diagnostics never block the pipe.
@@ -985,10 +1075,10 @@ async fn probe_codex_model_list_once(
 
     match probe_res {
         Ok(Ok(parsed)) => Ok(parsed),
-        Ok(Err(err)) => Err(err),
-        Err(_) => Err(format!(
+        Ok(Err(err)) => Err(CodexProbeError::ProbeFailed(err)),
+        Err(_) => Err(CodexProbeError::ProbeFailed(format!(
             "codex model/list timed out after {MODEL_DISCOVERY_TIMEOUT_MS}ms"
-        )),
+        ))),
     }
 }
 
@@ -1341,8 +1431,9 @@ base_url = "https://meta.internal./api"
             .readable_toolchain_dirs
             .contains(&canonicalize_best_effort(&home)));
 
-        // Volta shim keeps `~/.volta/bin/codex` as `launch_path` so argv[0] selects the tool.
-        let volta_shim = volta_tools.join("volta-shim");
+        // Authentic Volta layout: `~/.volta/bin/codex` symlinks to `~/.volta/bin/volta-shim`
+        // (inside `.volta/bin`), yet `volta-shim` still needs `~/.volta/tools/{user,image}` readable.
+        let volta_shim = volta_bin.join("volta-shim");
         std::fs::write(&volta_shim, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&volta_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
         let volta_codex = volta_bin.join("codex");
@@ -1367,6 +1458,69 @@ base_url = "https://meta.internal./api"
             .readable_toolchain_dirs
             .iter()
             .any(|d| d.ends_with(".volta")));
+
+        // Linux & macOS pnpm layouts grant their pnpm home directory so sibling global packages work.
+        let linux_pnpm = home.join(".local/share/pnpm");
+        let mac_pnpm = home.join("Library/pnpm");
+        std::fs::create_dir_all(&linux_pnpm).unwrap();
+        std::fs::create_dir_all(&mac_pnpm).unwrap();
+        for (dir_path, expected_suffix) in [
+            (&linux_pnpm, ".local/share/pnpm"),
+            (&mac_pnpm, "Library/pnpm"),
+        ] {
+            let wrapper = dir_path.join("codex");
+            std::fs::write(&wrapper, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let res =
+                resolve_provider_binary(Path::new("codex"), &dir_path.to_string_lossy(), &home)
+                    .expect("pnpm resolved");
+            assert!(
+                res.readable_toolchain_dirs
+                    .iter()
+                    .any(|d| d.ends_with(expected_suffix)),
+                "expected `{expected_suffix}` in {:?}",
+                res.readable_toolchain_dirs
+            );
+        }
+
+        // mise shim mode grants both `shims` and `installs`; asdf grants `shims`/`installs`/`plugins`/`lib`/`bin`.
+        let mise_shims = home.join(".local/share/mise/shims");
+        let asdf_shims = home.join(".asdf/shims");
+        std::fs::create_dir_all(&mise_shims).unwrap();
+        std::fs::create_dir_all(&asdf_shims).unwrap();
+        let mise_codex = mise_shims.join("codex");
+        std::fs::write(&mise_codex, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&mise_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mise_resolved =
+            resolve_provider_binary(Path::new("codex"), &mise_shims.to_string_lossy(), &home)
+                .expect("mise resolved");
+        assert!(mise_resolved
+            .readable_toolchain_dirs
+            .iter()
+            .any(|d| d.ends_with(".local/share/mise/shims")));
+        assert!(mise_resolved
+            .readable_toolchain_dirs
+            .iter()
+            .any(|d| d.ends_with(".local/share/mise/installs")));
+
+        let asdf_codex = asdf_shims.join("codex");
+        std::fs::write(&asdf_codex, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&asdf_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let asdf_resolved =
+            resolve_provider_binary(Path::new("codex"), &asdf_shims.to_string_lossy(), &home)
+                .expect("asdf resolved");
+        for suffix in [
+            ".asdf/shims",
+            ".asdf/installs",
+            ".asdf/plugins",
+            ".asdf/lib",
+            ".asdf/bin",
+        ] {
+            assert!(asdf_resolved
+                .readable_toolchain_dirs
+                .iter()
+                .any(|d| d.ends_with(suffix)));
+        }
 
         // `~/.cargo/bin/codex` grants `~/.cargo/bin` only, never `~/.cargo` (protecting credentials.toml).
         let cargo_codex = cargo_bin.join("codex");

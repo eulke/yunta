@@ -1216,3 +1216,55 @@ pub fn daemon_install_manifest(
         daemon_systemd_unit(bin, socket)
     }
 }
+
+#[cfg(test)]
+mod box_run_exit_tests {
+    use super::*;
+
+    #[test]
+    fn box_run_signal_termination_without_exit_code_exits_nonzero() {
+        let flags = GlobalFlags {
+            json: true,
+            tsv: false,
+            color: ColorWhen::Never,
+            glyphs: None,
+            socket: None,
+            server: None,
+            token: None,
+        };
+        let stream = StreamContext {
+            stdout_tty: false,
+            stderr_tty: false,
+            measured_columns: Some(80),
+        };
+        let signaled = format_method_output(
+            Method::BoxRun,
+            &json!({
+                "exit_code": null,
+                "stdout": "",
+                "stderr": "killed",
+                "backend": "seatbelt"
+            }),
+            &flags,
+            stream,
+            None,
+        );
+        assert_eq!(
+            signaled.exit_code, 1,
+            "signal-terminated box.run (`exit_code: null`) must exit non-zero"
+        );
+        let ok = format_method_output(
+            Method::BoxRun,
+            &json!({
+                "exit_code": 0,
+                "stdout": "ok\n",
+                "stderr": "",
+                "backend": "seatbelt"
+            }),
+            &flags,
+            stream,
+            None,
+        );
+        assert_eq!(ok.exit_code, 0);
+    }
+}

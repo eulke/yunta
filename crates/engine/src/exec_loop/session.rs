@@ -1223,7 +1223,7 @@ pub(crate) async fn run_confined_session(
         .map_or(&[][..], |p| p.redaction_patterns.as_slice());
     for (runner_idx, runner) in inv.runners.iter().enumerate() {
         // Authoritative fail-closed organization policy enforcement right before opening
-        // every provider session (primary, fallback hops, and `--runner` overrides).
+        // every provider session (primary, fallback hops, and `run.resume --runner` overrides).
         if let Some(pol) = active_policy.as_ref() {
             if let Err((rule, msg)) =
                 pol.check_provider_and_model(runner.provider_id.as_str(), runner.model.as_deref())

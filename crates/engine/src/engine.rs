@@ -3020,12 +3020,26 @@ impl Engine {
                             );
                             unavailable
                         } else {
+                            let denied_reads: Vec<PathBuf> = cfg
+                                .permissions
+                                .read_deny
+                                .iter()
+                                .map(|d| expand_discovery_home_path(d, &home))
+                                .collect();
+                            let extra_readable: Vec<PathBuf> = cfg
+                                .permissions
+                                .read_allow
+                                .iter()
+                                .filter(|a| !a.split(['/', '\\']).any(|seg| seg == ".."))
+                                .map(|a| expand_discovery_home_path(a, &home))
+                                .filter(|p| !denied_reads.iter().any(|deny| p.starts_with(deny)))
+                                .collect();
                             let res = discover_codex_models_confined(CodexDiscoveryInput {
                                 home: home.clone(),
                                 path_var: path_var.clone(),
                                 program_override: None,
                                 extra_args: Vec::new(),
-                                extra_readable: Vec::new(),
+                                extra_readable,
                                 helper_binary: crate::exec_loop::confinement::resolve_helper_binary(
                                 ),
                                 external_sandbox: self.external_sandbox,
@@ -3433,11 +3447,21 @@ impl Engine {
                 .load(std::sync::atomic::Ordering::Acquire)
         {
             let any_builtin = self.provider_statuses().into_iter().any(|p| p.available);
+            let search_override = self
+                .provider_search_path
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
             let any_custom = cfg.providers.values().any(|pcfg| {
                 pcfg.command
                     .first()
                     .or_else(|| pcfg.acp.first())
-                    .is_some_and(|cmd| which::which(cmd).is_ok())
+                    .is_some_and(|cmd| match search_override.as_deref() {
+                        Some(custom_path) => {
+                            which::which_in(cmd, Some(custom_path), &self.project_root).is_ok()
+                        }
+                        None => which::which(cmd).is_ok(),
+                    })
             });
             if !any_builtin && !any_custom {
                 let msg = "no supported provider CLI (`claude`, `codex`, `agy`) was found on PATH"
@@ -6722,11 +6746,16 @@ impl Engine {
                 Ok(child) => child,
                 Err(err)
                     if (err.code == ErrorCode::Refused
-                        && err.rule.as_deref() != Some("parallel_runs"))
-                        || matches!(
-                            err.code,
-                            ErrorCode::Forbidden | ErrorCode::Invalid | ErrorCode::NotFound
-                        ) =>
+                        && !matches!(
+                            err.rule.as_deref(),
+                            Some(
+                                "parallel_runs"
+                                    | "config_invalid"
+                                    | "project_not_initialized"
+                                    | "io"
+                            )
+                        ))
+                        || err.code == ErrorCode::Forbidden =>
                 {
                     let rule = err.rule.as_deref().unwrap_or("refused");
                     return crate::merge_queue::evict_item(
@@ -8511,6 +8540,16 @@ fn apply_policy_to_config(cfg: &mut Config, policy: &OrgPolicy) {
     }
 }
 
+fn expand_discovery_home_path(raw: &str, home: &Path) -> PathBuf {
+    if raw == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(raw)
+    }
+}
+
 fn sanitize_remote_discovery_note(note: Option<String>) -> Option<String> {
     let raw = note?;
     let safe_static = matches!(
@@ -8566,7 +8605,7 @@ fn validate_policy_for_run(
     }
 
     // Enforce `providers_allow` and `models_allow` transitively across all workflow nodes,
-    // `NodeKind::Call` target workflows, CLI runner overrides, and `RunnerConfig.fallback` chains.
+    // `NodeKind::Call` target workflows, and `RunnerConfig.fallback` chains.
     if !policy.providers_allow.is_empty() || !policy.models_allow.is_empty() {
         let mut runner_queue: std::collections::VecDeque<String> =
             std::collections::VecDeque::new();
