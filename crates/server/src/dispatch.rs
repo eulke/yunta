@@ -3304,7 +3304,9 @@ impl Dispatcher {
                 }
                 let (proj_id, target_engine) =
                     self.resolve_request_project_engine(auth, local_ctx, false)?;
-                if p.project_id.is_none() {
+                if let Some(exp) = normalize_optional_project_id(&mut p.project_id) {
+                    enforce_auth_project_scope(auth, &exp, "resolve knowledge for project")?;
+                } else {
                     p.project_id = Some(proj_id);
                 }
                 to_val(target_engine.resolve_knowledge(&p)?)
@@ -3317,7 +3319,9 @@ impl Dispatcher {
                 }
                 let (proj_id, target_engine) =
                     self.resolve_request_project_engine(auth, local_ctx, false)?;
-                if p.project_id.is_none() {
+                if let Some(exp) = normalize_optional_project_id(&mut p.project_id) {
+                    enforce_auth_project_scope(auth, &exp, "search knowledge for project")?;
+                } else {
                     p.project_id = Some(proj_id.clone());
                 }
                 if let Some(ref sid) = p.source_id {
@@ -3384,7 +3388,9 @@ impl Dispatcher {
                 }
                 let (proj_id, target_engine) =
                     self.resolve_request_project_engine(auth, local_ctx, false)?;
-                if p.project_id.is_none() {
+                if let Some(exp) = normalize_optional_project_id(&mut p.project_id) {
+                    enforce_auth_project_scope(auth, &exp, "read knowledge for project")?;
+                } else {
                     p.project_id = Some(proj_id);
                 }
                 to_val(target_engine.get_knowledge(&p)?)
@@ -3465,41 +3471,29 @@ impl Dispatcher {
             }
             "merge_queue.enqueue" => {
                 let mut p: MergeQueueEnqueueParams = parse_params(params)?;
-                let explicit_proj = p
-                    .project_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let run_proj = self.resolve_run_spend_project(&p.run_id);
-                if let Some(scoped) = auth.project.as_deref() {
-                    if let Some(ref exp) = explicit_proj {
-                        if exp != scoped {
-                            return Err(ProtocolError::new(
-                                ErrorCode::Forbidden,
-                                Some("project_scope_denied"),
-                                format!(
-                                    "token is scoped to project `{scoped}`; cannot enqueue merge item for `{exp}`"
-                                ),
-                            ));
-                        }
+                let explicit_proj = normalize_optional_project_id(&mut p.project_id);
+                let run_proj = match self.resolve_run_spend_project(&p.run_id) {
+                    Some(rp) => Some(rp),
+                    None if self
+                        .engine
+                        .store_arc()
+                        .get_run_status(p.run_id.as_str())
+                        .map_err(store_err)?
+                        .is_some() =>
+                    {
+                        Some("default".to_string())
                     }
-                    if let Some(ref rp) = run_proj {
-                        if rp != scoped {
-                            return Err(ProtocolError::new(
-                                ErrorCode::Forbidden,
-                                Some("project_scope_denied"),
-                                format!(
-                                    "token is scoped to project `{scoped}`; run `{}` belongs to `{rp}`",
-                                    p.run_id
-                                ),
-                            ));
-                        }
-                    }
+                    None => None,
+                };
+                if let Some(ref exp) = explicit_proj {
+                    enforce_auth_project_scope(auth, exp, "enqueue merge item for project")?;
                 }
-                let resolved_proj = if let Some(exp) = explicit_proj {
+                if let Some(ref rp) = run_proj {
+                    enforce_auth_project_scope(auth, rp, "enqueue merge item for run project")?;
+                }
+                let resolved_proj = if let Some(exp) = explicit_proj.clone() {
                     exp
-                } else if let Some(rp) = run_proj {
+                } else if let Some(rp) = run_proj.clone() {
                     rp
                 } else if let Some(scoped) = auth.project.as_deref() {
                     scoped.to_string()
@@ -3510,20 +3504,30 @@ impl Dispatcher {
                     "default".to_string()
                 };
                 let target_engine = self.engine_for_project(&resolved_proj)?;
+                if let (Some(ref exp), Some(ref rp)) = (&explicit_proj, &run_proj) {
+                    if exp != rp {
+                        return Err(ProtocolError::invalid(
+                            "run_project_mismatch",
+                            format!("run `{}` belongs to project `{rp}`, not `{exp}`", p.run_id),
+                        ));
+                    }
+                }
                 p.project_id = Some(resolved_proj);
                 let item = target_engine.merge_queue_enqueue(&p)?;
                 self.publish_merge_queue_change(Some(&item.project_id));
                 to_val(item)
             }
             "merge_queue.status" => {
-                let p: MergeQueueStatusParams = parse_params(params)?;
-                let target_engine = if let Some(proj) = p
-                    .project_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    self.engine_for_project(proj)?
+                let mut p: MergeQueueStatusParams = parse_params(params)?;
+                let explicit_proj = normalize_optional_project_id(&mut p.project_id);
+                let target_engine = if let Some(scoped) = auth.project.as_deref() {
+                    if let Some(ref exp) = explicit_proj {
+                        enforce_auth_project_scope(auth, exp, "inspect merge queue for project")?;
+                    }
+                    p.project_id = Some(scoped.to_string());
+                    self.engine_for_project(scoped)?
+                } else if let Some(ref exp) = explicit_proj {
+                    self.engine_for_project(exp)?
                 } else {
                     self.resolve_request_project_or_default_engine(auth, local_ctx)?
                         .1
@@ -3532,26 +3536,33 @@ impl Dispatcher {
             }
             "merge_queue.pause" => {
                 let p: MergeQueueItemIdParams = parse_params(params)?;
-                let item = self.engine.merge_queue_pause(&p.item_id)?;
+                let existing = self.load_authorized_merge_queue_item(
+                    auth,
+                    &p.item_id,
+                    "pause merge queue item for project",
+                )?;
+                let item = self.engine.merge_queue_pause(&existing.item_id)?;
                 self.publish_merge_queue_change(Some(&item.project_id));
                 to_val(item)
             }
             "merge_queue.resume" => {
                 let p: MergeQueueItemIdParams = parse_params(params)?;
-                let item = self.engine.merge_queue_resume(&p.item_id)?;
+                let existing = self.load_authorized_merge_queue_item(
+                    auth,
+                    &p.item_id,
+                    "resume merge queue item for project",
+                )?;
+                let item = self.engine.merge_queue_resume(&existing.item_id)?;
                 self.publish_merge_queue_change(Some(&item.project_id));
                 to_val(item)
             }
             "merge_queue.evict" => {
                 let p: MergeQueueEvictParams = parse_params(params)?;
-                let Some(existing) = self
-                    .engine
-                    .store_arc()
-                    .get_merge_queue_item(&p.item_id)
-                    .map_err(store_err)?
-                else {
-                    return Err(ProtocolError::not_found("merge_queue_item", &p.item_id));
-                };
+                let existing = self.load_authorized_merge_queue_item(
+                    auth,
+                    &p.item_id,
+                    "evict merge queue item for project",
+                )?;
                 let item = match self.engine_for_project(&existing.project_id) {
                     Ok(eng) => eng.merge_queue_evict(&p)?,
                     Err(_) => self.engine.merge_queue_evict_store_only(&p)?,
@@ -3561,7 +3572,12 @@ impl Dispatcher {
             }
             "merge_queue.verify" => {
                 let p: MergeQueueItemIdParams = parse_params(params)?;
-                to_val(self.engine.merge_queue_verify(&p.item_id)?)
+                let existing = self.load_authorized_merge_queue_item(
+                    auth,
+                    &p.item_id,
+                    "verify merge queue item for project",
+                )?;
+                to_val(self.engine.merge_queue_verify(&existing.item_id)?)
             }
             "initiative.define" => {
                 let p: InitiativeDefineParams = parse_params(params)?;
@@ -4708,7 +4724,10 @@ impl Dispatcher {
     /// webhook deliveries for any newly published `merge_queue_merged` / `merge_queue_evicted` events.
     pub fn publish_merge_queue_change(&self, project_id: Option<&str>) {
         self.outbox.notify_deliveries();
-        if let Ok(status) = self.engine.merge_queue_status(&MergeQueueStatusParams {
+        let target_engine = project_id
+            .and_then(|proj| self.engine_for_project(proj).ok())
+            .unwrap_or_else(|| self.active_default_engine());
+        if let Ok(status) = target_engine.merge_queue_status(&MergeQueueStatusParams {
             project_id: project_id.map(str::to_string),
         }) {
             let notif = yunta_protocol::views::SubscriptionEvent::MergeQueueChanged {
@@ -4719,6 +4738,24 @@ impl Dispatcher {
             // best-effort: broadcast merge queue state to any active subscribers.
             let _ = self.shared.events_tx.send(notif);
         }
+    }
+
+    fn load_authorized_merge_queue_item(
+        &self,
+        auth: &AuthContext,
+        item_id: &str,
+        action: &str,
+    ) -> Result<yunta_domain::merge_queue::MergeQueueItem, ProtocolError> {
+        let Some(existing) = self
+            .engine
+            .store_arc()
+            .get_merge_queue_item(item_id)
+            .map_err(store_err)?
+        else {
+            return Err(ProtocolError::not_found("merge_queue_item", item_id));
+        };
+        enforce_auth_project_scope(auth, &existing.project_id, action)?;
+        Ok(existing)
     }
 
     /// Broadcasts a live `"initiatives"` subscription notification when an initiative
@@ -5816,6 +5853,35 @@ pub(crate) fn validate_local_project_root_path(raw: &str) -> Result<PathBuf, Pro
         ));
     }
     Ok(canon)
+}
+
+fn normalize_optional_project_id(raw: &mut Option<String>) -> Option<String> {
+    let norm = raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    *raw = norm.clone();
+    norm
+}
+
+fn enforce_auth_project_scope(
+    auth: &AuthContext,
+    target_project: &str,
+    action: &str,
+) -> Result<(), ProtocolError> {
+    if let Some(scoped) = auth.project.as_deref() {
+        if target_project != scoped {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("project_scope_denied"),
+                format!(
+                    "token is scoped to project `{scoped}`; cannot {action} `{target_project}`"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn canonical_config_lock_key(path: &Path) -> PathBuf {

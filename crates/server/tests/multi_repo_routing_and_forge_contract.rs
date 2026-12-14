@@ -2770,13 +2770,42 @@ server:
         "removed non-git project must remain absent after refused run.start"
     );
 
-    // Put a starter pinned model in `repo_a`'s config and verify `migration.plan` on the removed
-    // non-git `Bound` context does NOT propose `config.project.auto_models` against `repo_a`.
+    // Put a real starter pinned model (`claude-sonnet-4-6`, listed in PRIOR_STARTER_PINNED_MODELS)
+    // in `repo_a`'s config: verify a positive control bound to `repo_a` proposes
+    // `config.project.auto_models`, while the removed non-git `Bound` context does NOT.
     std::fs::write(
         repo_a.join(".yunta/config.yaml"),
-        "version: 1\ncommands:\n  ok-a: \"true\"\nrunners:\n  claude:\n    model: claude-sonnet-4-5\n",
+        "version: 1\ncommands:\n  ok-a: \"true\"\nrunners:\n  claude:\n    model: claude-sonnet-4-6\n",
     )
     .unwrap();
+    let repo_a_ctx = evict_disp
+        .validate_local_project_root(&repo_a.display().to_string())
+        .unwrap();
+    let has_auto_model_item = |resp: &yunta_protocol::rpc::RpcResponse| {
+        resp.result
+            .as_ref()
+            .and_then(|v| v.get("items"))
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.get("id").and_then(Value::as_str) == Some("config.project.auto_models")
+                })
+            })
+    };
+    let pos_plan = evict_disp
+        .handle_with_local_context(
+            RpcRequest::new(RpcId::Number(530), "migration.plan", json!({})),
+            Surface::Cli,
+            &admin,
+            Some(&repo_a_ctx),
+            true,
+        )
+        .await;
+    assert!(
+        pos_plan.error.is_none() && has_auto_model_item(&pos_plan),
+        "positive control bound to repo_a must propose config.project.auto_models: {:?}",
+        pos_plan.result
+    );
     let mig_plan = evict_disp
         .handle_with_local_context(
             RpcRequest::new(RpcId::Number(53), "migration.plan", json!({})),
@@ -2791,19 +2820,185 @@ server:
         "migration.plan failed: {:?}",
         mig_plan.error
     );
-    let has_project_mig = mig_plan
+    assert!(
+        !has_auto_model_item(&mig_plan),
+        "removed non-git Bound context must not propose project config migrations targeting startup repo: {:?}",
+        mig_plan.result
+    );
+
+    // 9. Cross-project authorization (`auth.project`) across `merge_queue.status/pause/resume/
+    //    evict/verify`, `merge_queue.enqueue` run-project mismatch, and `knowledge.resolve/search/get`.
+    evict_disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(54),
+                "project.add",
+                json!({ "name": "proj-a", "path": repo_a.display().to_string() }),
+            ),
+            Surface::Cli,
+            &admin,
+        )
+        .await
+        .result
+        .unwrap();
+    let proj_a_runner =
+        AuthContext::remote_principal("runner-a".into(), Role::Runner, Some("proj-a".into()));
+    let proj_a_viewer =
+        AuthContext::remote_principal("viewer-a".into(), Role::Viewer, Some("proj-a".into()));
+
+    // 9a. `merge_queue.status` with scoped `proj-a` token rejects explicit `proj-b` AND filters
+    //     omitted `project_id: None` strictly to `proj-a` (never returning `proj-b` items).
+    let mq_status_cross = evict_disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(55),
+                "merge_queue.status",
+                json!({ "project_id": "proj-b" }),
+            ),
+            Surface::Cli,
+            &proj_a_viewer,
+        )
+        .await
+        .error
+        .expect("proj-a viewer must not query proj-b merge queue status")
+        .data;
+    assert_eq!(mq_status_cross.code, ErrorCode::Forbidden);
+    assert_eq!(
+        mq_status_cross.rule.as_deref(),
+        Some("project_scope_denied")
+    );
+
+    let mq_status_omitted = evict_disp
+        .handle_with_auth(
+            RpcRequest::new(RpcId::Number(56), "merge_queue.status", json!({})),
+            Surface::Cli,
+            &proj_a_viewer,
+        )
+        .await;
+    assert!(mq_status_omitted.error.is_none());
+    let omitted_items = mq_status_omitted
         .result
         .as_ref()
         .and_then(|v| v.get("items"))
         .and_then(Value::as_array)
-        .is_some_and(|items| {
-            items.iter().any(|item| {
-                item.get("id").and_then(Value::as_str) == Some("config.project.auto_models")
-            })
-        });
+        .expect("merge_queue.status must return items array");
     assert!(
-        !has_project_mig,
-        "removed non-git Bound context must not propose project config migrations targeting startup repo: {:?}",
-        mig_plan.result
+        omitted_items
+            .iter()
+            .all(|it| it.get("project_id").and_then(Value::as_str) == Some("proj-a")),
+        "omitted project_id for proj-a token must never leak proj-b queue items: {omitted_items:?}"
     );
+
+    // 9b. `merge_queue.pause`, `resume`, `evict`, and `verify` reject `proj-a` token on `proj-b` item,
+    //     and `proj-b`'s forge receives zero extra eviction comments.
+    let comments_before = forge_b.comments_for(pr_b.number).len();
+    for (rpc_id, method, payload) in [
+        (
+            57,
+            "merge_queue.pause",
+            json!({ "item_id": enqueued_b.item_id }),
+        ),
+        (
+            58,
+            "merge_queue.resume",
+            json!({ "item_id": enqueued_b.item_id }),
+        ),
+        (
+            59,
+            "merge_queue.evict",
+            json!({ "item_id": enqueued_b.item_id, "reason": "cross-project attack" }),
+        ),
+        (
+            60,
+            "merge_queue.verify",
+            json!({ "item_id": enqueued_b.item_id }),
+        ),
+    ] {
+        let err = evict_disp
+            .handle_with_auth(
+                RpcRequest::new(RpcId::Number(rpc_id), method, payload),
+                Surface::Cli,
+                &proj_a_runner,
+            )
+            .await
+            .error
+            .unwrap_or_else(|| panic!("{method} must reject cross-project token"))
+            .data;
+        assert_eq!(err.code, ErrorCode::Forbidden, "{method}");
+        assert_eq!(
+            err.rule.as_deref(),
+            Some("project_scope_denied"),
+            "{method}"
+        );
+    }
+    assert_eq!(
+        forge_b.comments_for(pr_b.number).len(),
+        comments_before,
+        "rejected cross-project merge_queue.evict must never post comments on proj-b forge"
+    );
+
+    // 9c. Unscoped `merge_queue.enqueue` rejects mismatched explicit `project_id` vs owning run.
+    let mismatch_enqueue = evict_disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(61),
+                "merge_queue.enqueue",
+                json!({
+                    "project_id": "proj-a",
+                    "pr_number": pr_b.number,
+                    "run_id": proj_b_run.id,
+                    "branch_name": "feat-mismatch",
+                    "target_branch": "main",
+                    "pr_head_sha": "55556666"
+                }),
+            ),
+            Surface::Cli,
+            &admin,
+        )
+        .await
+        .error
+        .expect("enqueue with mismatched explicit project_id and run project must fail")
+        .data;
+    assert_eq!(mismatch_enqueue.code, ErrorCode::Invalid);
+    assert_eq!(
+        mismatch_enqueue.rule.as_deref(),
+        Some("run_project_mismatch")
+    );
+
+    // 9d. `knowledge.resolve`, `knowledge.search`, and `knowledge.get` reject spoofed cross-project
+    //     `project_id` from a `proj-a`-scoped Viewer token.
+    for (rpc_id, method, payload) in [
+        (
+            62,
+            "knowledge.resolve",
+            json!({ "project_id": "proj-b", "globs": ["**/*.md"] }),
+        ),
+        (
+            63,
+            "knowledge.search",
+            json!({ "project_id": "proj-b", "query": "secret" }),
+        ),
+        (
+            64,
+            "knowledge.get",
+            json!({ "project_id": "proj-b", "source_id": "docs", "path": "README.md" }),
+        ),
+    ] {
+        let err = evict_disp
+            .handle_with_auth(
+                RpcRequest::new(RpcId::Number(rpc_id), method, payload),
+                Surface::Cli,
+                &proj_a_viewer,
+            )
+            .await
+            .error
+            .unwrap_or_else(|| panic!("{method} must reject spoofed project_id"))
+            .data;
+        assert_eq!(err.code, ErrorCode::Forbidden, "{method}");
+        assert_eq!(
+            err.rule.as_deref(),
+            Some("project_scope_denied"),
+            "{method}"
+        );
+    }
 }

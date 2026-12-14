@@ -447,7 +447,7 @@ pub fn load_effective_config_with_machine_path(
         (machine_path.to_path_buf(), ConfigScope::Machine),
         (person_root.join("config.yaml"), ConfigScope::Person),
     ];
-    if !project_yunta_collides_with_person(project_root, person_root) {
+    if !crate::workflows::is_unsafe_implicit_init_root(project_root, person_root) {
         spec.push((
             project_root.join(".yunta/config.yaml"),
             ConfigScope::Project,
@@ -2835,7 +2835,10 @@ impl Engine {
         } else {
             ConfigLayerRawRead::Absent
         };
-        let project = if project_yunta_collides_with_person(&self.project_root, &self.person_root) {
+        let project = if crate::workflows::is_unsafe_implicit_init_root(
+            &self.project_root,
+            &self.person_root,
+        ) {
             ConfigLayerRawRead::Absent
         } else {
             read_config_layer_raw(&project_path)
