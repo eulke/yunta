@@ -7,7 +7,7 @@ use tokio_postgres::Client;
 use crate::traits::StoreError;
 
 /// Current PostgreSQL schema version supported by this build.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 2;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 3;
 
 /// Advisory lock key serializing concurrent startup schema migrations across Control Plane pods.
 const POSTGRES_MIGRATION_LOCK_KEY: i64 = 0x5955_4E54_415F_4D47;
@@ -386,8 +386,26 @@ ALTER TABLE audit ADD COLUMN IF NOT EXISTS allowed BOOLEAN NOT NULL DEFAULT TRUE
 CREATE INDEX IF NOT EXISTS idx_audit_allowed ON audit(allowed);
 "#;
 
-const POSTGRES_MIGRATIONS: &[(u32, &str)] =
-    &[(1, POSTGRES_MIGRATION_1_SQL), (2, POSTGRES_MIGRATION_2_SQL)];
+const POSTGRES_MIGRATION_3_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS decision_runs (
+    decision_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_decision_runs_run ON decision_runs(run_id);
+
+INSERT INTO decision_runs (decision_id, run_id)
+SELECT body_json->>'decision', run_id
+FROM events
+WHERE body_json->>'kind' = 'decision_opened'
+  AND body_json->>'decision' IS NOT NULL
+ON CONFLICT (decision_id) DO NOTHING;
+"#;
+
+const POSTGRES_MIGRATIONS: &[(u32, &str)] = &[
+    (1, POSTGRES_MIGRATION_1_SQL),
+    (2, POSTGRES_MIGRATION_2_SQL),
+    (3, POSTGRES_MIGRATION_3_SQL),
+];
 
 /// Validates that `schema` is a safe unquoted PostgreSQL identifier (`[a-zA-Z_][a-zA-Z0-9_]*`).
 pub fn validate_pg_schema(schema: &str) -> Result<(), StoreError> {

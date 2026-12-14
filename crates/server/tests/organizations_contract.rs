@@ -275,6 +275,7 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
                 text: None,
                 answers: BTreeMap::new(),
                 delegated_actor: None,
+                expected_revision: None,
             },
         )
         .await
@@ -293,6 +294,7 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
                 text: None,
                 answers: BTreeMap::new(),
                 delegated_actor: None,
+                expected_revision: None,
             },
         )
         .await
@@ -491,7 +493,29 @@ async fn gateway_injects_provider_key_publishes_jwks_and_adds_under_20ms_median(
         json!(disp.policy().keypair().public_key_jwk_x())
     );
 
-    // 2. Issue a signed RunToken (session never sees `real_provider_key`!).
+    // 2. Seed a live run and issue a signed RunToken (session never sees `real_provider_key`!).
+    use yunta_store::traits::EventStore as _;
+    let live_run = yunta_domain::id::RunId::from_parts(1_700_000_000_000, 1);
+    disp.engine()
+        .store_arc()
+        .append(&yunta_domain::event::Event {
+            run: live_run.clone(),
+            seq: yunta_domain::id::Seq::FIRST,
+            at: yunta_domain::id::Timestamp::from_millis(1_700_000_000_000),
+            actor: yunta_domain::event::Actor::engine(),
+            body: yunta_domain::event::EventBody::RunCreated {
+                project: yunta_domain::id::ProjectId::example(),
+                workflow: yunta_domain::id::WorkflowName::parse("ship").unwrap(),
+                workflow_digest: yunta_domain::id::Digest::of_bytes(b"ship"),
+                config: Box::new(yunta_domain::config::Config::default()),
+                base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                inputs: BTreeMap::new(),
+                given_gates: BTreeMap::new(),
+                work_item_fingerprint: None,
+                effective_level: None,
+            },
+        })
+        .unwrap();
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -499,7 +523,7 @@ async fn gateway_injects_provider_key_publishes_jwks_and_adds_under_20ms_median(
     let run_token = GatewayState::issue_run_token(
         disp.policy().keypair(),
         &RunTokenClaims {
-            run_id: "run-1".into(),
+            run_id: live_run.as_str().to_string(),
             actor_id: "alice".into(),
             project: "default".into(),
             allowed_models: vec!["claude-sonnet-4-6".into()],

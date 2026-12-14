@@ -294,8 +294,10 @@ async fn prepare_canary_session(
         allowed_hosts,
         denied_hosts: BTreeSet::new(),
         private_hosts: BTreeSet::new(),
+        private_endpoints: BTreeSet::new(),
         host_overrides: BTreeMap::new(),
         allow_open_public: false,
+        upstream_proxy: None,
     };
     #[cfg(target_os = "macos")]
     let proxy = EgressProxy::bind_tcp(proxy_cfg)

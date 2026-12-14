@@ -13,7 +13,7 @@ yunta open <run-id>
 
 Every request must carry the daemon's own loopback `Host`, and every `POST /rpc` and `GET /ws` upgrade must carry the daemon's own `Origin` (foreign hosts or origins receive `403 Forbidden`). Content-hashed `/assets/*` files are served with immutable cache headers, `index.html` is served `no-store` with a strict Content Security Policy (restricting scripts to `'self' 'wasm-unsafe-eval'`, framing via `frame-ancestors 'none'`, and zero external network hosts), live updates stream over `/ws`, and the local loopback listener closes automatically 10 minutes after the last browser connection ends.
 
-Set `YUNTA_NO_BROWSER=1` or pass `--json` to print the login URL without launching the system browser.
+Set `YUNTA_NO_BROWSER=1` or pass `--json` to print the login URL without launching the system browser. If the daemon does not return a loopback `web_url`, `yunta open` revokes any newly minted token and fails closed with `local_web_unavailable` rather than guessing an address; if the running binary has no embedded or configured web bundle (`web_bundle_available: false`), `yunta open` prints an actionable warning to `stderr` pointing to `cargo xtask web` or `YUNTA_WEB_DIST`.
 
 ## Workspace destinations
 

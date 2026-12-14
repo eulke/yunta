@@ -445,6 +445,9 @@ impl BlobStore for S3BlobStore {
     }
 }
 
+/// Maximum S3 object payload size accepted during bounded streaming `GET` reads (64 MiB).
+pub const MAX_S3_BLOB_BYTES: u64 = 64 * 1024 * 1024;
+
 struct S3RequestRunner {
     config: S3Config,
     http: reqwest::Client,
@@ -462,7 +465,16 @@ impl S3RequestRunner {
         if resp.status().is_success() {
             return Ok(());
         }
-        let put_req = build_signed_reqwest(&self.config, &self.http, "PUT", &url, &[])?;
+        let create_body = if self.config.region == "us-east-1" {
+            Vec::new()
+        } else {
+            format!(
+                "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><LocationConstraint>{}</LocationConstraint></CreateBucketConfiguration>",
+                self.config.region
+            )
+            .into_bytes()
+        };
+        let put_req = build_signed_reqwest(&self.config, &self.http, "PUT", &url, &create_body)?;
         let create_resp = self
             .http
             .execute(put_req)
@@ -510,7 +522,7 @@ impl S3RequestRunner {
         let key = S3BlobStore::object_key(digest);
         let url = object_url(&self.config, &key)?;
         let req = build_signed_reqwest(&self.config, &self.http, "GET", &url, &[])?;
-        let resp = self
+        let mut resp = self
             .http
             .execute(req)
             .await
@@ -527,11 +539,30 @@ impl S3RequestRunner {
                 "S3 GET `{key}` returned {status}: {body}"
             )));
         }
-        let bytes = resp
-            .bytes()
+        if let Some(len) = resp.content_length() {
+            if len > MAX_S3_BLOB_BYTES {
+                return Err(StoreError::ObjectTooLarge {
+                    size: len,
+                    limit: MAX_S3_BLOB_BYTES,
+                });
+            }
+        }
+        let max_len = usize::try_from(MAX_S3_BLOB_BYTES).unwrap_or(usize::MAX);
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
             .map_err(|e| StoreError::S3(format!("S3 GET `{key}` body read failed: {e}")))?
-            .to_vec();
+        {
+            let next_len = bytes.len().saturating_add(chunk.len());
+            if next_len > max_len {
+                return Err(StoreError::ObjectTooLarge {
+                    size: u64::try_from(next_len).unwrap_or(u64::MAX),
+                    limit: MAX_S3_BLOB_BYTES,
+                });
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         let actual = Digest::of_bytes(&bytes);
         if &actual != digest {
             return Err(StoreError::DigestMismatch {

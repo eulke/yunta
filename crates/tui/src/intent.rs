@@ -405,20 +405,15 @@ impl Effect {
                 text,
                 answers,
                 expected_revision,
-            } => {
-                let mut val = to_json(DecisionResolveParams {
-                    run_id: run_id.clone(),
-                    decision_id: decision_id.clone(),
-                    option: option.clone(),
-                    text: text.clone(),
-                    answers: answers.clone().unwrap_or_default(),
-                    delegated_actor: None,
-                });
-                if let (Some(rev), Some(obj)) = (expected_revision, val.as_object_mut()) {
-                    obj.insert("expected_revision".to_string(), json!(rev));
-                }
-                val
-            }
+            } => to_json(DecisionResolveParams {
+                run_id: run_id.clone(),
+                decision_id: decision_id.clone(),
+                option: option.clone(),
+                text: text.clone(),
+                answers: answers.clone().unwrap_or_default(),
+                delegated_actor: None,
+                expected_revision: *expected_revision,
+            }),
             Self::SteerSession { run_id, text } => to_json(SessionMessageParams {
                 run_id: run_id.clone(),
                 session_id: None,

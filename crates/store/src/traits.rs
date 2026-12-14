@@ -160,6 +160,10 @@ pub trait EventStore {
     /// Lists all currently open decisions from the derived `decisions` table.
     fn list_open_decisions(&self) -> Result<Vec<OpenDecisionRow>, StoreError>;
 
+    /// Resolves the owning [`RunId`] for any decision (open or resolved) in `O(1)` via the
+    /// derived `decision_runs` index table.
+    fn decision_run_id(&self, decision: &DecisionId) -> Result<Option<RunId>, StoreError>;
+
     /// Records a content-addressed object GC root in `object_refs`.
     fn record_object_ref(
         &self,

@@ -456,6 +456,7 @@ async fn questions_answers_validated_defaults_applied_and_resumed_natively() {
                 text: None,
                 answers,
                 delegated_actor: None,
+                expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -625,6 +626,7 @@ async fn questions_resolve_rejects_missing_required_and_invalid_values() {
                     text: None,
                     answers: bad_answers,
                     delegated_actor: None,
+                    expected_revision: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -655,6 +657,7 @@ async fn questions_resolve_rejects_missing_required_and_invalid_values() {
                     ("note".into(), json!("backward compatible")),
                 ]),
                 delegated_actor: None,
+                expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -722,6 +725,7 @@ async fn parked_resume_degrades_cleanly_when_driver_open_fails_with_handle() {
                 text: None,
                 answers: BTreeMap::from([("target".into(), json!("staging"))]),
                 delegated_actor: None,
+                expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -807,6 +811,7 @@ async fn parked_resume_captures_late_handle_on_close_and_falls_back_when_turn1_f
                 text: None,
                 answers: BTreeMap::from([("confirm".into(), json!(true))]),
                 delegated_actor: None,
+                expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -890,6 +895,7 @@ async fn parked_resume_degrades_cleanly_when_parked_session_recorded_no_handle()
                 text: None,
                 answers: BTreeMap::from([("branch-name".into(), json!("release-fix"))]),
                 delegated_actor: None,
+                expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -976,6 +982,7 @@ async fn questions_resolve_idempotent_on_same_answers_and_conflicts_on_different
                 text: None,
                 answers: BTreeMap::from([("mode".into(), json!("strict"))]),
                 delegated_actor: None,
+                expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -996,6 +1003,7 @@ async fn questions_resolve_idempotent_on_same_answers_and_conflicts_on_different
                     ("speed".into(), json!("fast")),
                 ]),
                 delegated_actor: None,
+                expected_revision: None,
             },
             Actor::person("bob", Surface::Cli),
         )
@@ -1013,6 +1021,7 @@ async fn questions_resolve_idempotent_on_same_answers_and_conflicts_on_different
                 text: None,
                 answers: BTreeMap::from([("mode".into(), json!("lenient"))]),
                 delegated_actor: None,
+                expected_revision: None,
             },
             Actor::person("bob", Surface::Cli),
         )
@@ -1031,6 +1040,7 @@ async fn questions_resolve_idempotent_on_same_answers_and_conflicts_on_different
                 text: None,
                 answers: BTreeMap::from([("mode".into(), json!("bogus"))]),
                 delegated_actor: None,
+                expected_revision: None,
             },
             Actor::person("bob", Surface::Cli),
         )
@@ -1135,6 +1145,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::from([("confirm".into(), json!(true))]),
                 delegated_actor: None,
+                expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1207,6 +1218,7 @@ async fn parked_resume_handles_capabilities_false_runner_mismatch_and_minimal_ev
                 text: None,
                 answers: BTreeMap::from([("env".into(), json!("dev"))]),
                 delegated_actor: None,
+                expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1330,6 +1342,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::from([("confirm".into(), json!(true))]),
                 delegated_actor: None,
+                expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
         )

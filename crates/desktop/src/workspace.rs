@@ -402,6 +402,7 @@ impl WorkflowEditorState {
                 });
             }
             Err(err) => {
+                let (line, column, length) = err.span.to_caret(&self.draft_source);
                 self.check_view = Some(WorkflowCheckView {
                     ok: false,
                     diagnostics: vec![WorkflowDiagnosticView {
@@ -409,6 +410,9 @@ impl WorkflowEditorState {
                         message: err.to_string(),
                         fix: "Fix the YAML syntax or schema rule highlighted in the editor."
                             .to_string(),
+                        line: Some(line),
+                        column: Some(column),
+                        length: Some(length),
                     }],
                 });
             }

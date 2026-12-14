@@ -340,7 +340,7 @@ async fn fetch_provider_metadata(
     Ok(meta)
 }
 
-fn validate_oidc_url(raw: &str, issuer: &str, field: &str) -> Result<Url, ProtocolError> {
+fn validate_oidc_url(raw: &str, reference_url: &str, field: &str) -> Result<Url, ProtocolError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return Err(ProtocolError::invalid(
@@ -354,12 +354,14 @@ fn validate_oidc_url(raw: &str, issuer: &str, field: &str) -> Result<Url, Protoc
             format!("OIDC `{field}` URL `{trimmed}` is invalid: {err}"),
         )
     })?;
-    let allow_http = issuer.starts_with("http://");
+    let allow_http = reference_url.starts_with("http://");
     let scheme_ok = parsed.scheme() == "https" || (allow_http && parsed.scheme() == "http");
     if !scheme_ok || parsed.host_str().is_none() {
         return Err(ProtocolError::invalid(
             "oidc_invalid_url",
-            format!("OIDC `{field}` URL `{trimmed}` must use https:// (matching issuer scheme)"),
+            format!(
+                "OIDC `{field}` URL `{trimmed}` must use https:// (matching reference URL scheme)"
+            ),
         ));
     }
     Ok(parsed)

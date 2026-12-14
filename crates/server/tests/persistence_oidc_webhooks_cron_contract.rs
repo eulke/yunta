@@ -474,6 +474,7 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
             text: None,
             answers: BTreeMap::new(),
             delegated_actor: None,
+            expected_revision: None,
         }),
     )
     .await;
@@ -491,6 +492,7 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
             text: None,
             answers: BTreeMap::new(),
             delegated_actor: None,
+            expected_revision: None,
         }),
     )
     .await;
@@ -1409,6 +1411,7 @@ async fn background_http_webhook_delivery_hmac_retry_and_dead_letter() {
                 request_timeout: Duration::from_secs(5),
                 max_attempts: 3,
                 ca_pem: None,
+                allow_private_ips: true,
             },
             disp.subscribe_shutdown(),
         )
@@ -1595,6 +1598,7 @@ async fn cron_scheduler_yaml_catchup_and_overlap_queue_end_to_end() {
             text: None,
             answers: BTreeMap::new(),
             delegated_actor: None,
+            expected_revision: None,
         }),
     )
     .await;
@@ -1871,6 +1875,7 @@ runners:
                 request_timeout: Duration::from_secs(5),
                 max_attempts: 2,
                 ca_pem: None,
+                allow_private_ips: true,
             },
             disp.subscribe_shutdown(),
         )
@@ -2613,6 +2618,7 @@ async fn delegated_actor_rejects_non_bridge_roles_and_namespaces_replay_after_ma
                 external_account_id: "octocat".into(),
                 webhook_event_id: "forged-ev-1".into(),
             }),
+            expected_revision: None,
         }),
     )
     .await;
@@ -2702,7 +2708,166 @@ async fn delegated_actor_rejects_non_bridge_roles_and_namespaces_replay_after_ma
                 external_account_id: "acct-bob".into(),
                 webhook_event_id: "shared-ev-42".into(),
             }),
+            expected_revision: None,
         }),
     )
     .await;
+}
+
+#[test]
+fn persisted_policy_bundle_rehydrates_across_schema_evolution_formats() {
+    fn to_canonical_json_bytes(v: &serde_json::Value) -> Vec<u8> {
+        fn sort_value(v: &serde_json::Value) -> serde_json::Value {
+            match v {
+                serde_json::Value::Object(map) => {
+                    let mut keys: Vec<&String> = map.keys().collect();
+                    keys.sort();
+                    let mut out = serde_json::Map::new();
+                    for k in keys {
+                        out.insert(k.clone(), sort_value(&map[k]));
+                    }
+                    serde_json::Value::Object(out)
+                }
+                serde_json::Value::Array(arr) => {
+                    serde_json::Value::Array(arr.iter().map(sort_value).collect())
+                }
+                other => other.clone(),
+            }
+        }
+        serde_json::to_vec(&sort_value(v)).unwrap()
+    }
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    let sock = tmp.path().join("yunta.sock");
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    init_project_dir(&project, &[]);
+
+    let disp1 = open_dispatcher(&project, &person, &data, &sock, "admin");
+    let kp = disp1.policy().keypair().clone();
+    let store = disp1.engine().store_arc();
+    let policy = OrgPolicy {
+        models_allow: vec!["claude-sonnet-4-6".into()],
+        ..OrgPolicy::default()
+    };
+
+    // Case 1: Persisted bundle omitting `learning_writable_allow` and `signed_payload_json`.
+    let mut pol_no_learning = serde_json::to_value(&policy).unwrap();
+    pol_no_learning
+        .as_object_mut()
+        .unwrap()
+        .remove("learning_writable_allow");
+    let env1 = json!({
+        "domain": "yunta-policy-bundle",
+        "key_id": kp.key_id(),
+        "issued_at_ms": 1_000,
+        "expires_at_ms": 9_999_999_999_999i64,
+        "policy": pol_no_learning,
+    });
+    let sig1 = kp.sign_hex(&to_canonical_json_bytes(&env1));
+    let raw_bundle_1 = serde_json::to_string(&json!({
+        "policy": pol_no_learning,
+        "issued_at_ms": 1_000,
+        "expires_at_ms": 9_999_999_999_999i64,
+        "key_id": kp.key_id(),
+        "signature_hex": sig1,
+    }))
+    .unwrap();
+    store.save_policy_bundle_json(&raw_bundle_1, 1_000).unwrap();
+    let reloaded1 = open_dispatcher(&project, &person, &data, &sock, "admin");
+    assert_eq!(
+        reloaded1.policy().active_policy().unwrap().models_allow,
+        vec!["claude-sonnet-4-6"]
+    );
+
+    // Case 2: Persisted bundle explicitly including `"learning_writable_allow":[]` without `signed_payload_json`.
+    let mut pol_with_empty = serde_json::to_value(&policy).unwrap();
+    pol_with_empty
+        .as_object_mut()
+        .unwrap()
+        .insert("learning_writable_allow".into(), json!([]));
+    let env2 = json!({
+        "domain": "yunta-policy-bundle",
+        "key_id": kp.key_id(),
+        "issued_at_ms": 1_000,
+        "expires_at_ms": 9_999_999_999_999i64,
+        "policy": pol_with_empty,
+    });
+    let sig2 = kp.sign_hex(&to_canonical_json_bytes(&env2));
+    let raw_bundle_2 = serde_json::to_string(&json!({
+        "policy": pol_with_empty,
+        "issued_at_ms": 1_000,
+        "expires_at_ms": 9_999_999_999_999i64,
+        "key_id": kp.key_id(),
+        "signature_hex": sig2,
+    }))
+    .unwrap();
+    store.save_policy_bundle_json(&raw_bundle_2, 1_001).unwrap();
+    let reloaded2 = open_dispatcher(&project, &person, &data, &sock, "admin");
+    assert_eq!(
+        reloaded2.policy().active_policy().unwrap().models_allow,
+        vec!["claude-sonnet-4-6"]
+    );
+
+    // Case 3: Newly saved bundle stores `signed_payload_json` and reloads cleanly.
+    reloaded2
+        .policy()
+        .save_policy(policy, 2_000, Some(60_000), false)
+        .unwrap();
+    let saved_raw = store.load_policy_bundle_json().unwrap().unwrap();
+    assert!(saved_raw.contains("signed_payload_json"));
+    let reloaded3 = open_dispatcher(&project, &person, &data, &sock, "admin");
+    assert_eq!(
+        reloaded3.policy().active_policy().unwrap().models_allow,
+        vec!["claude-sonnet-4-6"]
+    );
+}
+
+#[tokio::test]
+async fn run_resume_grant_tokens_cannot_exceed_org_policy_max_tokens_per_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("project");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    let sock = tmp.path().join("daemon.sock");
+    init_project_dir(&project, &[]);
+
+    let disp = open_dispatcher(&project, &person, &data, &sock, "alice");
+    let admin = AuthContext::local_admin("alice".to_string());
+
+    // Set org ceiling `max_tokens_per_run = 5_000`.
+    let now_ms = jiff::Timestamp::now().as_millisecond();
+    let org_policy = OrgPolicy {
+        max_tokens_per_run: Some(5_000),
+        ..Default::default()
+    };
+    disp.policy()
+        .save_policy(org_policy, now_ms, None, false)
+        .unwrap();
+    disp.engine()
+        .set_active_policy(disp.policy().active_policy());
+
+    // Start a gated run so it waits in `Waiting` status, then try to resume with a grant > ceiling.
+    let run: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!({ "workflow": "gate-flow" }),
+    )
+    .await;
+    let err = rpc_err(
+        &disp,
+        &admin,
+        "run.resume",
+        json!({
+            "run_id": run.id,
+            "grant_tokens": 10_000,
+        }),
+    )
+    .await;
+    assert_eq!(err.code, ErrorCode::Refused);
+    assert_eq!(err.rule.as_deref(), Some("policy_max_tokens_per_run"));
 }

@@ -381,6 +381,10 @@ impl SqliteStore {
                 .execute([rid])?;
             tx.prepare_cached("DELETE FROM decisions WHERE run_id = ?1")?
                 .execute([rid])?;
+            tx.prepare_cached("DELETE FROM decision_runs WHERE run_id = ?1")?
+                .execute([rid])?;
+            tx.prepare_cached("DELETE FROM run_open_findings WHERE run_id = ?1")?
+                .execute([rid])?;
             tx.prepare_cached("DELETE FROM run_starters WHERE run_id = ?1")?
                 .execute([rid])?;
             tx.prepare_cached("DELETE FROM worker_leases WHERE run_id = ?1")?
@@ -2485,6 +2489,18 @@ impl EventStore for SqliteStore {
         Ok(out)
     }
 
+    fn decision_run_id(&self, decision: &DecisionId) -> Result<Option<RunId>, StoreError> {
+        let conn = self.lock()?;
+        let row: Option<String> = conn
+            .prepare_cached("SELECT run_id FROM decision_runs WHERE decision_id = ?1")?
+            .query_row([decision.as_str()], |r| r.get(0))
+            .optional()?;
+        match row {
+            Some(rid) => Ok(Some(RunId::parse(rid)?)),
+            None => Ok(None),
+        }
+    }
+
     fn record_object_ref(
         &self,
         owner: ObjectRefOwner,
@@ -2588,6 +2604,8 @@ impl EventStore for SqliteStore {
         tx.execute("DELETE FROM runs", [])?;
         tx.execute("DELETE FROM run_snapshots", [])?;
         tx.execute("DELETE FROM decisions", [])?;
+        tx.execute("DELETE FROM decision_runs", [])?;
+        tx.execute("DELETE FROM run_open_findings", [])?;
         tx.execute("DELETE FROM active_branches", [])?;
         tx.execute("DELETE FROM active_worktrees", [])?;
         tx.execute("DELETE FROM object_refs WHERE owner_kind = 'run'", [])?;
@@ -3000,6 +3018,10 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
                 at_ms,
                 expires_at.map(Timestamp::as_millis),
             ])?;
+            tx.prepare_cached(
+                "INSERT OR REPLACE INTO decision_runs (decision_id, run_id) VALUES (?1, ?2)",
+            )?
+            .execute(params![decision.as_str(), run_id])?;
             let is_untrusted_gate = i64::from(u8::from(
                 node.as_str() == yunta_domain::ingestion::UNTRUSTED_ENTRY_NODE_PATH,
             ));
@@ -3039,18 +3061,27 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
             )?
             .execute(params![run_id, seq, at_ms])?;
         }
-        EventBody::FindingPosted { .. } => {
+        EventBody::FindingPosted { id, .. } => {
             tx.prepare_cached(
-                "UPDATE runs SET open_findings = open_findings + 1, last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
+                "INSERT OR IGNORE INTO run_open_findings (run_id, finding_id) VALUES (?1, ?2)",
+            )?
+            .execute(params![run_id, id.as_str()])?;
+            tx.prepare_cached(
+                "UPDATE runs SET open_findings = (SELECT COUNT(*) FROM run_open_findings WHERE run_id = ?1),
+                 last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
             )?
             .execute(params![run_id, seq, at_ms])?;
             for digest in event_digests(&event.body) {
                 insert_run_object_ref(tx, run_id, digest)?;
             }
         }
-        EventBody::FindingWithdrawn { .. } | EventBody::FindingSettled { .. } => {
+        EventBody::FindingWithdrawn { id, .. } | EventBody::FindingSettled { id, .. } => {
             tx.prepare_cached(
-                "UPDATE runs SET open_findings = CASE WHEN open_findings > 0 THEN open_findings - 1 ELSE 0 END,
+                "DELETE FROM run_open_findings WHERE run_id = ?1 AND finding_id = ?2",
+            )?
+            .execute(params![run_id, id.as_str()])?;
+            tx.prepare_cached(
+                "UPDATE runs SET open_findings = (SELECT COUNT(*) FROM run_open_findings WHERE run_id = ?1),
                  last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
             )?
             .execute(params![run_id, seq, at_ms])?;

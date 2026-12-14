@@ -30,6 +30,7 @@ use yunta_protocol::methods::{
 use yunta_protocol::views::{DecisionView, RunView};
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
+use yunta_store::traits::EventStore;
 
 const BRIDGE_CFG: &str = r#"version: 1
 runners:
@@ -320,7 +321,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
     use yunta_protocol::error::ErrorCode;
     use yunta_protocol::methods::{DecisionResolveParams, RunActionParams};
 
-    let (tmp, _forge, disp) = setup_repo();
+    let (tmp, forge, disp) = setup_repo();
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
@@ -407,6 +408,7 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
                 text: None,
                 answers: BTreeMap::new(),
                 delegated_actor: None,
+                expected_revision: None,
             },
         )
         .await
@@ -798,6 +800,34 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         .unwrap();
     assert_eq!(fork_json["ignored"], "fork_pull_request");
 
+    // Deleted-fork PR webhook where `head.repo` is null must also fail closed as `fork_pull_request`.
+    let deleted_fork_payload = serde_json::to_vec(&serde_json::json!({
+        "action": "synchronize",
+        "repository": { "full_name": "acme/app" },
+        "sender": { "id": 99, "login": "octocat", "type": "User" },
+        "pull_request": {
+            "number": 42,
+            "body": "Deleted fork PR",
+            "head": { "repo": null },
+            "base": { "repo": { "full_name": "acme/app", "fork": false } }
+        }
+    }))
+    .unwrap();
+    let deleted_fork_sig = sign_github_webhook(secret, &deleted_fork_payload);
+    let deleted_fork_json: serde_json::Value = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-github-event", "pull_request")
+        .header("x-github-delivery", "del-deleted-fork")
+        .header("x-hub-signature-256", deleted_fork_sig)
+        .body(deleted_fork_payload)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(deleted_fork_json["ignored"], "fork_pull_request");
+
     let spoof_issue_payload = serde_json::to_vec(&serde_json::json!({
         "action": "created",
         "repository": { "full_name": "acme/app" },
@@ -880,6 +910,72 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         "missing X-GitHub-Delivery must fail 400 even for bot PR callbacks"
     );
 
+    // Seed a real tracked pull request `#42` on both the engine event log and the mock forge
+    // so `run.sync` executes a live `forge.get_pull_request(42)` call rather than returning early,
+    // and verify a webhook for PR `#42` on a DIFFERENT repository is ignored (`untracked_pr`).
+    let pr42_url = "https://github.com/acme/app/pull/42".to_string();
+    forge.seed_pull_request(yunta_forge::port::PullRequestRecord {
+        number: 42,
+        url: pr42_url.clone(),
+        head_branch: "yunta/run-42".into(),
+        base_branch: "main".into(),
+        head_sha: "deadbeef42".into(),
+        title: "Tracked PR #42".into(),
+        body: "Seeded PR for sync verification".into(),
+        state: PullRequestState::Open,
+        draft: false,
+    });
+    let existing_events = disp.engine().events_for_run(&run_id).unwrap();
+    let next_seq = existing_events
+        .last()
+        .map_or(yunta_domain::id::Seq::FIRST, |e| e.seq.next());
+    disp.engine()
+        .store_arc()
+        .append(&yunta_domain::event::Event {
+            run: run_id.clone(),
+            seq: next_seq,
+            at: Timestamp::from_millis(1_700_000_000_500),
+            actor: yunta_domain::event::Actor::engine(),
+            body: EventBody::PullRequestOpened {
+                number: 42,
+                url: pr42_url,
+                receipt: yunta_domain::id::Digest::of_bytes(b"seeded-pr-42"),
+            },
+        })
+        .unwrap();
+
+    let wrong_repo_pr_payload = serde_json::to_vec(&serde_json::json!({
+        "action": "synchronize",
+        "repository": { "full_name": "other-org/other-app" },
+        "sender": { "id": 99, "login": "octocat", "type": "User" },
+        "pull_request": {
+            "number": 42,
+            "body": format!("Marker <!-- yunta:run={} -->", run_id.as_str()),
+            "head": { "repo": { "full_name": "other-org/other-app", "fork": false } },
+            "base": { "repo": { "full_name": "other-org/other-app", "fork": false } }
+        }
+    }))
+    .unwrap();
+    let wrong_repo_sig = sign_github_webhook(secret, &wrong_repo_pr_payload);
+    let wrong_repo_resp: serde_json::Value = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-github-event", "pull_request")
+        .header("x-github-delivery", "del-pr-wrong-repo-42")
+        .header("x-hub-signature-256", wrong_repo_sig)
+        .body(wrong_repo_pr_payload)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        wrong_repo_resp["ignored"],
+        serde_json::json!("untracked_pr"),
+        "PR #42 from a different repository must not match acme/app's run: {wrong_repo_resp}"
+    );
+    assert_eq!(forge.get_pull_request_calls(42), 0);
+
     let pr_first = http
         .post(format!("{bridge_url}/webhook"))
         .header("x-github-event", "pull_request")
@@ -897,6 +993,10 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         "pull_request webhook for tracked #42 must actually execute run.sync: {pr_first_json}"
     );
     assert_eq!(pr_first_json["run_id"], serde_json::json!(run_id_str));
+    assert!(
+        forge.get_pull_request_calls(42) >= 1,
+        "run.sync must invoke forge.get_pull_request(42) for tracked PR #42"
+    );
     let pr_replay = http
         .post(format!("{bridge_url}/webhook"))
         .header("x-github-event", "pull_request")

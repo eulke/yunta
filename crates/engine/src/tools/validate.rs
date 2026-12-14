@@ -397,6 +397,76 @@ pub fn validate_recommendation(
     Ok(())
 }
 
+/// Validates a submitted [`yunta_domain::document::QuestionsDocument`] (`shape`):
+/// non-empty question list, unique question IDs, non-empty prompt text, non-empty choice
+/// values for `Choice` questions, and valid `assumes` defaults matching the question type.
+pub fn validate_questions(
+    doc: &yunta_domain::document::QuestionsDocument,
+) -> Result<(), ToolRefusal> {
+    use yunta_domain::document::{parse_bool_answer, QuestionType};
+
+    if doc.questions.is_empty() {
+        return Err(refusal(
+            RuleId::Shape,
+            Some("`questions` document must include at least one question"),
+        ));
+    }
+    let mut seen_ids = BTreeSet::new();
+    for q in &doc.questions {
+        if !seen_ids.insert(q.id.as_str().to_string()) {
+            return Err(refusal(
+                RuleId::Shape,
+                Some(&format!("duplicate question id `{}`", q.id)),
+            ));
+        }
+        if q.text.trim().is_empty() {
+            return Err(refusal(
+                RuleId::Shape,
+                Some(&format!("question `{}` cannot have empty `text`", q.id)),
+            ));
+        }
+        match q.kind {
+            QuestionType::Choice => {
+                if q.values.is_empty() || q.values.iter().any(|v| v.trim().is_empty()) {
+                    return Err(refusal(
+                        RuleId::Shape,
+                        Some(&format!(
+                            "choice question `{}` must declare non-empty `values`",
+                            q.id
+                        )),
+                    ));
+                }
+                if let Some(ref assumed) = q.assumes {
+                    if !assumed.trim().is_empty() && !q.values.iter().any(|v| v == assumed) {
+                        return Err(refusal(
+                            RuleId::Shape,
+                            Some(&format!(
+                                "question `{}` `assumes` value `{assumed}` is not in `values`",
+                                q.id
+                            )),
+                        ));
+                    }
+                }
+            }
+            QuestionType::Bool => {
+                if let Some(ref assumed) = q.assumes {
+                    if !assumed.trim().is_empty() && parse_bool_answer(assumed).is_none() {
+                        return Err(refusal(
+                            RuleId::Shape,
+                            Some(&format!(
+                                "boolean question `{}` has invalid `assumes` value `{assumed}`",
+                                q.id
+                            )),
+                        ));
+                    }
+                }
+            }
+            QuestionType::Text => {}
+        }
+    }
+    Ok(())
+}
+
 /// Scans added diff lines for disallowed lint/check silencer patterns from `config.silencers`.
 pub fn detect_added_silencers(unified_diff: &str, patterns: &[String]) -> Vec<String> {
     if patterns.is_empty() {

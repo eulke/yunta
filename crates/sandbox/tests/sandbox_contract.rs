@@ -353,7 +353,9 @@ mod unix_contract {
             denied_hosts: BTreeSet::new(),
             allow_open_public: false,
             private_hosts,
+            private_endpoints: BTreeSet::new(),
             host_overrides,
+            upstream_proxy: None,
         })
         .await
         .expect("bind proxy");

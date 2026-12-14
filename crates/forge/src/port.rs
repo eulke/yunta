@@ -208,6 +208,7 @@ struct InMemoryForgeState {
     branch_heads: BTreeMap<String, String>,
     pr_synced_base: BTreeMap<u64, String>,
     prs: BTreeMap<u64, PullRequestRecord>,
+    get_calls: BTreeMap<u64, u64>,
     comments: BTreeMap<u64, Vec<String>>,
     checks: BTreeMap<u64, Vec<CommitCheckSpec>>,
 }
@@ -216,6 +217,23 @@ impl InMemoryForge {
     /// Creates an empty [`InMemoryForge`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Seeds a pull request record directly under `record.number` for deterministic bridge/sync tests.
+    pub fn seed_pull_request(&self, record: PullRequestRecord) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.next_number = guard.next_number.max(record.number);
+            guard.prs.insert(record.number, record);
+        }
+    }
+
+    /// Number of times `get_pull_request(number)` has been invoked on this double.
+    pub fn get_pull_request_calls(&self, number: u64) -> u64 {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.get_calls.get(&number).copied())
+            .unwrap_or(0)
     }
 
     /// Transitions pull request `#number` to `state` (used by tests to simulate reviews/merges).
@@ -320,10 +338,11 @@ impl ForgePort for InMemoryForge {
     }
 
     fn get_pull_request(&self, number: u64) -> Result<PullRequestRecord, ForgeError> {
-        let guard = self
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| ForgeError::Transport("poisoned lock".to_string()))?;
+        *guard.get_calls.entry(number).or_insert(0) += 1;
         guard
             .prs
             .get(&number)

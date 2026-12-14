@@ -36,6 +36,14 @@ const STOP_DRAIN_ATTEMPTS: usize = 20;
 /// Milliseconds between active-client drain checks during graceful daemon shutdown.
 const STOP_DRAIN_POLL_MS: u64 = 10;
 
+/// Maximum retry attempts when `<socket>.lock` encounters transient client shared-lock probe contention (`8 * 5 ms = 40 ms`).
+#[cfg(unix)]
+const LOCK_ACQUIRE_RETRY_ATTEMPTS: usize = 8;
+
+/// Milliseconds slept between transient `<socket>.lock` acquisition retries so descheduled probers can release the shared lock.
+#[cfg(unix)]
+const LOCK_ACQUIRE_RETRY_MS: u64 = 5;
+
 /// Metadata recorded inside `<socket>.lock` while a local daemon holds the exclusive kernel lock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonLockMetadata {
@@ -44,18 +52,25 @@ pub struct DaemonLockMetadata {
     pub build_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exe_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_fingerprint: Option<String>,
     pub started_at_ms: i64,
 }
 
 impl DaemonLockMetadata {
-    /// Captures lock metadata for the current process with optional build fingerprint and exe path.
+    /// Captures lock metadata for the current process with optional build identity, exe path, and exe fingerprint.
     #[must_use]
-    pub fn current(build_id: Option<String>, exe_path: Option<String>) -> Self {
+    pub fn current(
+        build_id: Option<String>,
+        exe_path: Option<String>,
+        exe_fingerprint: Option<String>,
+    ) -> Self {
         let started_at_ms = jiff::Timestamp::now().as_millisecond();
         Self {
             pid: std::process::id(),
             build_id,
             exe_path,
+            exe_fingerprint,
             started_at_ms,
         }
     }
@@ -94,7 +109,6 @@ impl From<std::io::Error> for DaemonBindError {
 /// of a local daemon process. The kernel releases the lock automatically on exit or `SIGKILL`.
 pub struct DaemonLock {
     _file: std::fs::File,
-    path: PathBuf,
 }
 
 impl DaemonLock {
@@ -131,16 +145,25 @@ impl DaemonLock {
             .mode(0o600)
             .open(&lock_path)?;
 
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                let mut raw = String::new();
-                // best-effort: read existing holder metadata for diagnostics.
-                let _ = file.read_to_string(&mut raw);
-                let holder = serde_json::from_str::<DaemonLockMetadata>(raw.trim()).ok();
-                return Err(DaemonBindError::AlreadyRunning(holder));
+        for attempt in 0..LOCK_ACQUIRE_RETRY_ATTEMPTS {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if attempt + 1 < LOCK_ACQUIRE_RETRY_ATTEMPTS {
+                        // Sync daemon startup retry before the async accept loop starts; brief sleep
+                        // prevents false `AlreadyRunning` if a client probe thread is descheduled.
+                        #[allow(clippy::disallowed_methods)]
+                        std::thread::sleep(Duration::from_millis(LOCK_ACQUIRE_RETRY_MS));
+                        continue;
+                    }
+                    let mut raw = String::new();
+                    // best-effort: read existing holder metadata for diagnostics.
+                    let _ = file.read_to_string(&mut raw);
+                    let holder = serde_json::from_str::<DaemonLockMetadata>(raw.trim()).ok();
+                    return Err(DaemonBindError::AlreadyRunning(holder));
+                }
+                Err(std::fs::TryLockError::Error(err)) => return Err(DaemonBindError::Io(err)),
             }
-            Err(std::fs::TryLockError::Error(err)) => return Err(DaemonBindError::Io(err)),
         }
 
         // Enforce `0600` even if the lock file already existed with looser permissions.
@@ -154,10 +177,7 @@ impl DaemonLock {
         // best-effort: flush lock metadata for immediate diagnostic visibility.
         let _ = file.sync_data();
 
-        Ok(Self {
-            _file: file,
-            path: lock_path,
-        })
+        Ok(Self { _file: file })
     }
 
     /// Probes whether another process currently holds `<socket>.lock` without blocking.
@@ -170,7 +190,10 @@ impl DaemonLock {
         let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
             return false;
         };
-        matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+        matches!(
+            file.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        )
     }
 
     /// Reads the last persisted lock metadata from `<socket>.lock`, if readable.
@@ -178,12 +201,6 @@ impl DaemonLock {
     pub fn read_metadata(socket_path: &Path) -> Option<DaemonLockMetadata> {
         let raw = std::fs::read_to_string(Self::lock_path_for(socket_path)).ok()?;
         serde_json::from_str(raw.trim()).ok()
-    }
-
-    /// Returns the filesystem path of `<socket>.lock`.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 }
 
@@ -242,7 +259,11 @@ impl LocalDaemon {
         dispatcher: Arc<Dispatcher>,
         options: LocalDaemonOptions,
     ) -> Result<Self, std::io::Error> {
-        let meta = DaemonLockMetadata::current(dispatcher.build_id(), dispatcher.exe_path());
+        let meta = DaemonLockMetadata::current(
+            dispatcher.build_id(),
+            dispatcher.exe_path(),
+            dispatcher.exe_fingerprint(),
+        );
         let lock = DaemonLock::try_acquire(&socket_path, &meta).map_err(|err| match err {
             DaemonBindError::AlreadyRunning(holder) => {
                 let detail = holder.map_or_else(
@@ -499,11 +520,13 @@ impl LocalDaemon {
 
     /// Stops the daemon accept loop, drains brief in-flight replies, safely removes its
     /// Unix socket if still owned, flushes SQLite WAL, and releases `<socket>.lock`.
+    ///
+    /// Cancellation-safe: `self.stopped` flips to `true` only after socket unlink and storage
+    /// flush complete, so dropping a cancelled `stop()` task still cleans up via `Drop`.
     pub async fn stop(mut self) {
         if self.stopped {
             return;
         }
-        self.stopped = true;
         self.dispatcher.request_shutdown();
         if let Some(h) = self.task.take() {
             h.abort();
@@ -521,6 +544,7 @@ impl LocalDaemon {
         remove_socket_if_owned(&self.socket_path, self.bound_inode);
         self.dispatcher.audit().flush_async().await;
         self.dispatcher.engine().flush_storage();
+        self.stopped = true;
         // Release kernel lock LAST after socket unlink, audit flush, and WAL checkpoint complete.
         drop(self._lock.take());
     }

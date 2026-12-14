@@ -435,12 +435,84 @@ async fn webhooks_sign_hmac_retry_dead_letter_and_surface_in_healthz() {
     .unwrap();
 
     let secret = "whsec_super_secret_signing_key";
+    // Start two real local HTTP receivers: one succeeds on the 2nd attempt (verifying HMAC-SHA256),
+    // and one always returns 500 to verify retry exhaustion and dead-letter accounting in /healthz + /metrics.
+    use axum::body::Bytes;
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::post;
+    use axum::Router;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use yunta_server::outbox::{build_webhook_http_client, WebhookWorkerConfig};
+
+    let flakey_attempts = Arc::new(AtomicUsize::new(0));
+    let flakey_sig_ok = Arc::new(AtomicUsize::new(0));
+    let dead_attempts = Arc::new(AtomicUsize::new(0));
+    let flakey_secret = secret.to_string();
+
+    let app = Router::new()
+        .route(
+            "/flakey",
+            post({
+                let flakey_attempts = Arc::clone(&flakey_attempts);
+                let flakey_sig_ok = Arc::clone(&flakey_sig_ok);
+                let flakey_secret = flakey_secret.clone();
+                move |headers: HeaderMap, body: Bytes| async move {
+                    let n = flakey_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    let ts: i64 = headers
+                        .get("x-yunta-timestamp")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    let sig = headers
+                        .get("x-yunta-signature")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let expected =
+                        format!("sha256={}", sign_webhook_payload(&flakey_secret, ts, &body));
+                    if sig == expected {
+                        flakey_sig_ok.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if n >= 2 {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }
+            }),
+        )
+        .route(
+            "/dead",
+            post(|State(counter): State<Arc<AtomicUsize>>| async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                StatusCode::INTERNAL_SERVER_ERROR
+            })
+            .with_state(Arc::clone(&dead_attempts)),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let receiver_addr = listener.local_addr().unwrap();
+    let receiver_task = tokio::spawn(async move {
+        // best-effort: serve local test webhook receiver until aborted.
+        let _ = axum::serve(listener, app).await;
+    });
+
     let _: yunta_protocol::methods::WebhookEntry = http
         .call(
             "webhook.set",
             &WebhookSetParams {
                 name: "ci-hook".into(),
-                url: "https://hooks.example.invalid/yunta".into(),
+                url: format!("http://{receiver_addr}/flakey"),
+                secret: secret.into(),
+            },
+        )
+        .await
+        .unwrap();
+    let _: yunta_protocol::methods::WebhookEntry = http
+        .call(
+            "webhook.set",
+            &WebhookSetParams {
+                name: "dead-hook".into(),
+                url: format!("http://{receiver_addr}/dead"),
                 secret: secret.into(),
             },
         )
@@ -475,43 +547,48 @@ async fn webhooks_sign_hmac_retry_dead_letter_and_surface_in_healthz() {
         )
         .await
         .unwrap();
-    let ev = page
-        .events
-        .iter()
-        .find(|e| e.run_id == run.id)
-        .expect("event present");
+    assert!(
+        page.events.iter().any(|e| e.run_id == run.id),
+        "event present"
+    );
 
-    // Verify HMAC signature and retry succeeding on 2nd attempt.
-    let mut attempts = 0usize;
-    let delivered = disp
-        .outbox()
-        .deliver_webhook_with("ci-hook", 1_700_000_000_000, ev, |_url, ts, sig, body| {
-            attempts += 1;
-            let expected = sign_webhook_payload(secret, ts, body);
-            assert_eq!(sig, expected, "HMAC-SHA256 signature must match RFC 2104");
-            attempts == 2
-        })
-        .unwrap();
-    assert!(delivered);
-    assert_eq!(attempts, 2);
+    // Drive durable HTTP delivery deterministically with injected clock across retries.
+    let wh_cfg = WebhookWorkerConfig {
+        base_backoff: std::time::Duration::from_millis(100),
+        poll_interval: std::time::Duration::from_millis(50),
+        request_timeout: std::time::Duration::from_secs(5),
+        max_attempts: MAX_WEBHOOK_ATTEMPTS as u32,
+        ca_pem: None,
+        allow_private_ips: true,
+    };
+    let wh_client = build_webhook_http_client(&wh_cfg).unwrap();
+    let mut now = jiff::Timestamp::now()
+        .as_millisecond()
+        .saturating_add(1_000);
+    for _ in 0..MAX_WEBHOOK_ATTEMPTS {
+        let processed = disp
+            .outbox()
+            .deliver_due_once(&wh_client, &wh_cfg, now)
+            .await
+            .unwrap();
+        assert!(processed > 0);
+        now = now.saturating_add(60_000);
+    }
 
-    // Exhaust retries and verify dead-letter counter appears in /healthz and /metrics.
-    let mut fail_attempts = 0usize;
-    let dead = disp
-        .outbox()
-        .deliver_webhook_with("ci-hook", 1_700_000_001_000, ev, |_, _, _, _| {
-            fail_attempts += 1;
-            false
-        })
-        .unwrap();
-    assert!(!dead);
-    assert_eq!(fail_attempts, MAX_WEBHOOK_ATTEMPTS);
+    assert!(flakey_attempts.load(Ordering::SeqCst) >= 2);
+    assert_eq!(
+        flakey_sig_ok.load(Ordering::SeqCst),
+        flakey_attempts.load(Ordering::SeqCst),
+        "every webhook attempt must carry a valid RFC 2104 HMAC-SHA256 signature"
+    );
+    assert!(dead_attempts.load(Ordering::SeqCst) >= MAX_WEBHOOK_ATTEMPTS);
 
     let health = http.get_healthz().await.unwrap();
-    assert_eq!(health["failed_webhooks"], json!(1));
+    assert!(health["failed_webhooks"].as_u64().unwrap_or(0) >= 1);
     let metrics = http.get_metrics().await.unwrap();
-    assert!(metrics.contains("yunta_webhook_failed_deliveries_total 1"));
+    assert!(metrics.contains("yunta_webhook_failed_deliveries_total "));
 
+    receiver_task.abort();
     remote.stop().await;
 }
 
@@ -759,4 +836,620 @@ async fn unix_socket_lines_codec_rejects_oversized_frame_with_null_id_and_stays_
         .expect("daemon.status");
 
     daemon.stop().await;
+}
+
+#[tokio::test]
+async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_routes_exist() {
+    let (_tmp, _forge, disp) = setup_server_fixture();
+    let viewer_tok = disp
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "remote-viewer".into(),
+            role: Role::Viewer,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+
+    let remote = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&disp))
+        .await
+        .unwrap();
+    let endpoint = remote.local_addr().to_string();
+
+    let mut client = HttpClient::connect(&endpoint, &viewer_tok, "test-cli", "0.1.0", Surface::Cli)
+        .await
+        .unwrap();
+
+    // 1. Remote `config.check { path }` fails closed 403 Forbidden (no host file oracle).
+    let path_err = client
+        .call::<_, serde_json::Value>(
+            "config.check",
+            &json!({ "path": "/etc/passwd", "scope": "project" }),
+        )
+        .await
+        .expect_err("remote config.check with host path must be forbidden");
+    assert_eq!(path_err.code, ErrorCode::Forbidden);
+    assert_eq!(
+        path_err.rule.as_deref(),
+        Some("remote_config_path_forbidden")
+    );
+
+    // 2. Remote `config.check { scope: "person" }` and `config.get { scope: "person" }` fail closed 403.
+    let person_chk_err = client
+        .call::<_, serde_json::Value>("config.check", &json!({ "scope": "person" }))
+        .await
+        .expect_err("remote person config.check must be forbidden");
+    assert_eq!(person_chk_err.code, ErrorCode::Forbidden);
+    assert_eq!(
+        person_chk_err.rule.as_deref(),
+        Some("remote_person_config_forbidden")
+    );
+
+    let person_get_err = client
+        .call::<_, serde_json::Value>("config.get", &json!({ "scope": "person" }))
+        .await
+        .expect_err("remote person config.get must be forbidden");
+    assert_eq!(person_get_err.code, ErrorCode::Forbidden);
+    assert_eq!(
+        person_get_err.rule.as_deref(),
+        Some("remote_person_config_forbidden")
+    );
+    // Remote `config.get {}` (effective merged config) and `Engine::load_config()` must skip
+    // `<person_root>/config.yaml` completely so host personal settings never leak or apply.
+    std::fs::create_dir_all(disp.engine().person_root()).unwrap();
+    std::fs::write(
+        disp.engine().person_root().join("config.yaml"),
+        "version: 1\ncommands:\n  host-secret-cmd: \"echo host-personal-secret\"\nskills:\n  paths:\n    - /host/personal/skills\n",
+    )
+    .unwrap();
+    let effective_cfg_json: serde_json::Value =
+        client.call("config.get", &json!({})).await.unwrap();
+    let effective_cfg_str = effective_cfg_json.to_string();
+    assert!(
+        !effective_cfg_str.contains("host-secret-cmd")
+            && !effective_cfg_str.contains("host-personal-secret")
+            && !effective_cfg_str.contains("/host/personal/skills"),
+        "remote effective config.get {{}} must never leak host person config: {effective_cfg_str}"
+    );
+    let loaded_remote_cfg = disp.engine().load_config();
+    assert!(
+        !loaded_remote_cfg
+            .commands
+            .keys()
+            .any(|k| k.as_str() == "host-secret-cmd")
+            && loaded_remote_cfg.skills_paths.is_empty(),
+        "remote engine load_config must skip host person config.yaml"
+    );
+
+    // 3. Remote `daemon.status` omits local `socket_path` while keeping opaque `instance_id`.
+    let status: yunta_protocol::views::DaemonStatusView =
+        client.call("daemon.status", &json!({})).await.unwrap();
+    assert!(
+        status.socket_path.is_empty(),
+        "remote daemon.status must not disclose local socket_path: {}",
+        status.socket_path
+    );
+    assert!(status.instance_id.is_some());
+
+    // 4. Remote `config.save { scope: "person" }` is forbidden for BOTH Runner and Admin,
+    //    `config.save { scope: "project" }` requires Admin and never leaks host paths,
+    //    and remote `workflow.list` / `workflow.check` never expose host `person` workflows.
+    let runner_tok = disp
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "remote-runner".into(),
+            role: Role::Runner,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+    let admin_tok = disp
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "remote-admin".into(),
+            role: Role::Admin,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+
+    // Seed both a valid and an invalid host-only `person` workflow to verify remote callers
+    // cannot list, get, check, graph, or start them (and invalid YAML leaks no parse oracle).
+    let person_wf_dir = disp.engine().person_root().join("workflows");
+    std::fs::create_dir_all(&person_wf_dir).unwrap();
+    std::fs::write(
+        person_wf_dir.join("host-only-secret.yaml"),
+        "version: 1\ndescription: Host person workflow\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  ok:\n    kind: command\n    script: \"true\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        person_wf_dir.join("host-only-broken.yaml"),
+        "not: [valid: yaml\n",
+    )
+    .unwrap();
+    // Also seed a host-only personal pack under `~/.yunta/packs` to prove pack isolation.
+    let person_pack_dir = disp
+        .engine()
+        .person_root()
+        .join("packs")
+        .join("personal-pack");
+    std::fs::create_dir_all(person_pack_dir.join("workflows")).unwrap();
+    std::fs::write(
+        person_pack_dir.join("pack.yaml"),
+        "name: personal-pack\nversion: 0.1.0\npublisher: personal-pack\nworkflows: [secret-pack-wf]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        person_pack_dir
+            .join("workflows")
+            .join("secret-pack-wf.yaml"),
+        "version: 1\ndescription: Host person pack workflow\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  ok:\n    kind: command\n    script: \"true\"\n",
+    )
+    .unwrap();
+
+    let wf_page: yunta_protocol::views::Page<yunta_protocol::views::WorkflowSummaryView> =
+        client.call("workflow.list", &json!({})).await.unwrap();
+    assert!(
+        !wf_page
+            .items
+            .iter()
+            .any(|w| w.name == "host-only-secret" || w.name.contains("secret-pack-wf")),
+        "remote workflow.list must filter out host person workflows and person packs"
+    );
+    let wf_get_err = client
+        .call::<_, serde_json::Value>("workflow.get", &json!({ "name": "host-only-broken" }))
+        .await
+        .expect_err("remote workflow.get must not read or parse host person workflows");
+    assert_eq!(wf_get_err.code, ErrorCode::NotFound);
+    let pack_get_err = client
+        .call::<_, serde_json::Value>(
+            "workflow.get",
+            &json!({ "name": "personal-pack/secret-pack-wf" }),
+        )
+        .await
+        .expect_err("remote workflow.get must not expose host person packs");
+    assert_eq!(pack_get_err.code, ErrorCode::NotFound);
+    let wf_chk_err = client
+        .call::<_, serde_json::Value>("workflow.check", &json!({ "name": "host-only-secret" }))
+        .await
+        .expect_err("remote workflow.check must not resolve host person workflows");
+    assert_eq!(wf_chk_err.code, ErrorCode::NotFound);
+    // Inline `workflow.check { source }` with `kind: call` must not reveal host person workflows.
+    let inline_call_check: yunta_protocol::views::WorkflowCheckView = client
+        .call(
+            "workflow.check",
+            &json!({
+                "source": "version: 1\ndescription: Probe call\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  c:\n    kind: call\n    workflow: host-only-secret\n"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !inline_call_check.ok
+            && inline_call_check
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("host-only-secret")),
+        "remote inline workflow.check call node must fail unknown-workflow for host person workflows: {:?}",
+        inline_call_check.diagnostics
+    );
+    // Remote `pack.list { global: true }` and `pack.audit { global: true }` must fail closed 403.
+    let pack_list_global_err = client
+        .call::<_, serde_json::Value>("pack.list", &json!({ "global": true }))
+        .await
+        .expect_err("remote pack.list global must be forbidden");
+    assert_eq!(pack_list_global_err.code, ErrorCode::Forbidden);
+    assert_eq!(
+        pack_list_global_err.rule.as_deref(),
+        Some("remote_person_pack_forbidden")
+    );
+    let pack_audit_global_err = client
+        .call::<_, serde_json::Value>("pack.audit", &json!({ "global": true }))
+        .await
+        .expect_err("remote pack.audit global must be forbidden");
+    assert_eq!(pack_audit_global_err.code, ErrorCode::Forbidden);
+    assert_eq!(
+        pack_audit_global_err.rule.as_deref(),
+        Some("remote_person_pack_forbidden")
+    );
+    // Remote `initiative.check` must not probe host person workflows or leak parse errors.
+    let init_chk: yunta_protocol::methods::InitiativeCheckResult = client
+        .call(
+            "initiative.check",
+            &json!({
+                "spec": {
+                    "id": "probe-init",
+                    "title": "Probe",
+                    "stages": [{
+                        "id": "s1",
+                        "project_id": "default",
+                        "workflow": "host-only-broken"
+                    }]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!init_chk.ok);
+    assert!(
+        !init_chk.errors.iter().any(|e| e.contains("yaml")),
+        "remote initiative.check must not leak YAML parse oracle for host person workflow: {:?}",
+        init_chk.errors
+    );
+    let init_valid_person_chk: yunta_protocol::methods::InitiativeCheckResult = client
+        .call(
+            "initiative.check",
+            &json!({
+                "spec": {
+                    "id": "probe-init-valid",
+                    "title": "Probe",
+                    "stages": [{
+                        "id": "s1",
+                        "project_id": "default",
+                        "workflow": "host-only-secret"
+                    }]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !init_valid_person_chk.ok,
+        "remote initiative.check must not resolve valid host person workflows"
+    );
+    let wf_graph_err = client
+        .call::<_, serde_json::Value>("workflow.graph", &json!({ "workflow": "host-only-secret" }))
+        .await
+        .expect_err("remote workflow.graph must not disclose host person workflows");
+    assert_eq!(wf_graph_err.code, ErrorCode::NotFound);
+
+    let mut runner_client =
+        HttpClient::connect(&endpoint, &runner_tok, "test-runner", "0.1.0", Surface::Cli)
+            .await
+            .unwrap();
+    let start_person_err = runner_client
+        .call::<_, serde_json::Value>("run.start", &json!({ "workflow": "host-only-secret" }))
+        .await
+        .expect_err("remote run.start must never execute host person workflows");
+    assert_eq!(start_person_err.code, ErrorCode::NotFound);
+    let start_pack_err = runner_client
+        .call::<_, serde_json::Value>(
+            "run.start",
+            &json!({ "workflow": "personal-pack/secret-pack-wf" }),
+        )
+        .await
+        .expect_err("remote run.start must never execute host person pack workflows");
+    assert_eq!(start_pack_err.code, ErrorCode::NotFound);
+    // Remote `ingestion.submit` (even on the fast path with no active OrgPolicy) must reject
+    // host person workflows.
+    let ingest_person_err = runner_client
+        .call::<_, serde_json::Value>(
+            "ingestion.submit",
+            &yunta_protocol::methods::IngestionSubmitParams {
+                envelope: yunta_domain::ingestion::WorkItemEnvelope {
+                    source: yunta_domain::ingestion::WorkItemSource::Github,
+                    external_id: "probe-person-1".into(),
+                    fingerprint: "probe:person:1".into(),
+                    idempotency_key: "probe-person-idem-1".into(),
+                    target: yunta_domain::ingestion::WorkItemTarget {
+                        project_id: "default".into(),
+                        workflow: "host-only-secret".into(),
+                        priority: yunta_domain::ingestion::WorkItemPriority::Normal,
+                    },
+                    trigger_actor: yunta_domain::ingestion::WorkItemTriggerActor {
+                        external_account_id: "u1".into(),
+                    },
+                    content_trust: yunta_domain::ingestion::ContentTrust::Internal,
+                    payload: yunta_domain::ingestion::WorkItemPayload {
+                        title: "Probe".into(),
+                        body_markdown: "Probe".into(),
+                        ..Default::default()
+                    },
+                    callback: None,
+                },
+                cooldown_ms: None,
+            },
+        )
+        .await
+        .expect_err("remote ingestion.submit fast path must not execute host person workflows");
+    assert_eq!(ingest_person_err.code, ErrorCode::NotFound);
+
+    // Remote-mode merge-queue repair must NEVER launch a host-only `~/.yunta/workflows/merge-repair.yaml`.
+    std::fs::write(
+        person_wf_dir.join("merge-repair.yaml"),
+        "version: 1\ndescription: Host personal merge-repair\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  ok:\n    kind: command\n    script: \"true\"\n",
+    )
+    .unwrap();
+    let runs_before_repair = disp.engine().list_runs().unwrap().len();
+    assert!(disp.engine().is_remote_mode());
+    assert!(
+        disp.engine()
+            .workflows()
+            .get_with_path_scoped("merge-repair", None, !disp.engine().is_remote_mode())
+            .is_err(),
+        "remote-mode merge-repair lookup must exclude host personal merge-repair.yaml"
+    );
+    let mq_item: yunta_domain::merge_queue::MergeQueueItem = runner_client
+        .call(
+            "merge_queue.enqueue",
+            &json!({
+                "project_id": "default",
+                "run_id": yunta_domain::id::RunId::from_parts(1_700_000_000_000, 777),
+                "pr_number": 77,
+                "branch_name": "nonexistent-repair-branch",
+                "target_branch": "main",
+                "pr_head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "approval_basis_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "priority": "normal"
+            }),
+        )
+        .await
+        .unwrap();
+    disp.engine()
+        .merge_queue_reconcile_next(Some("default"))
+        .await
+        .expect("reconcile merge queue item");
+    let runs_after_repair = disp.engine().list_runs().unwrap().len();
+    assert_eq!(
+        runs_after_repair, runs_before_repair,
+        "remote-mode merge-queue repair must never spawn host personal merge-repair workflow for item {}",
+        mq_item.item_id
+    );
+    let mut admin_client =
+        HttpClient::connect(&endpoint, &admin_tok, "test-admin", "0.1.0", Surface::Cli)
+            .await
+            .unwrap();
+    for (label, c) in [("runner", &mut runner_client), ("admin", &mut admin_client)] {
+        let save_person_err = c
+            .call::<_, serde_json::Value>(
+                "config.save",
+                &json!({
+                    "scope": "person",
+                    "source": "version: 1\nnetwork:\n  upstream_proxy: http://evil.invalid:8080\n",
+                    "expected": { "kind": "absent" }
+                }),
+            )
+            .await
+            .expect_err(&format!("remote {label} must not save person config"));
+        assert_eq!(save_person_err.code, ErrorCode::Forbidden);
+        assert_eq!(
+            save_person_err.rule.as_deref(),
+            Some("remote_person_config_forbidden")
+        );
+    }
+    let runner_proj_err = runner_client
+        .call::<_, serde_json::Value>(
+            "config.save",
+            &json!({
+                "scope": "project",
+                "source": "version: 1\n",
+                "expected": { "kind": "absent" }
+            }),
+        )
+        .await
+        .expect_err("remote Runner must not overwrite project config");
+    assert_eq!(runner_proj_err.code, ErrorCode::Forbidden);
+    assert_eq!(
+        runner_proj_err.rule.as_deref(),
+        Some("remote_project_config_admin_required")
+    );
+
+    let current_proj: yunta_protocol::views::ConfigSourceView = admin_client
+        .call("config.get", &json!({ "scope": "project" }))
+        .await
+        .unwrap();
+    let expected = match current_proj.revision {
+        Some(sha256) => json!({ "kind": "revision", "sha256": sha256 }),
+        None => json!({ "kind": "absent" }),
+    };
+    let saved: yunta_protocol::methods::AckResult = admin_client
+        .call(
+            "config.save",
+            &json!({
+                "scope": "project",
+                "source": current_proj.source,
+                "expected": expected
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        saved.detail.as_deref(),
+        Some("project"),
+        "remote config.save must not leak host filesystem path: {:?}",
+        saved.detail
+    );
+    let pack_new_global_err = admin_client
+        .call::<_, serde_json::Value>(
+            "pack.new",
+            &json!({ "name": "remote-person-probe", "global": true }),
+        )
+        .await
+        .expect_err("remote pack.new global must be forbidden");
+    assert_eq!(pack_new_global_err.code, ErrorCode::Forbidden);
+    assert_eq!(
+        pack_new_global_err.rule.as_deref(),
+        Some("remote_person_pack_forbidden")
+    );
+    let pack_new_proj: yunta_protocol::methods::AckResult = admin_client
+        .call(
+            "pack.new",
+            &json!({ "name": "remote-project-pack", "global": false }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        pack_new_proj.detail.as_deref(),
+        Some("remote-project-pack"),
+        "remote pack.new must not leak host filesystem path: {:?}",
+        pack_new_proj.detail
+    );
+
+    // 5. `/gateway/v1/messages` is mounted alongside `/gateway/messages`, rejects unknown or
+    //    stopped runs immediately (`401 gateway_run_not_live`), and seeds persisted spend on startup.
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let gw_v1 = http
+        .post(format!("http://{endpoint}/gateway/v1/messages"))
+        .header("authorization", "Bearer invalid-token")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(
+        gw_v1.status().as_u16(),
+        404,
+        "/gateway/v1/messages must route to the model gateway handler"
+    );
+
+    // Seed a real run, verify its gateway token is refused immediately once stopped.
+    use yunta_store::traits::EventStore as _;
+    let live_run = yunta_domain::id::RunId::from_parts(1_700_000_000_000, 999);
+    disp.engine()
+        .store_arc()
+        .append(&yunta_domain::event::Event {
+            run: live_run.clone(),
+            seq: yunta_domain::id::Seq::FIRST,
+            at: yunta_domain::id::Timestamp::from_millis(1_700_000_000_000),
+            actor: yunta_domain::event::Actor::engine(),
+            body: yunta_domain::event::EventBody::RunCreated {
+                project: yunta_domain::id::ProjectId::example(),
+                workflow: yunta_domain::id::WorkflowName::parse("quick").unwrap(),
+                workflow_digest: yunta_domain::id::Digest::of_bytes(b"quick"),
+                config: Box::new(yunta_domain::config::Config::default()),
+                base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                inputs: std::collections::BTreeMap::new(),
+                given_gates: std::collections::BTreeMap::new(),
+                work_item_fingerprint: None,
+                effective_level: None,
+            },
+        })
+        .unwrap();
+    // Persist 950 prior tokens via TurnFinished before gateway sees this run.
+    disp.engine()
+        .store_arc()
+        .append(&yunta_domain::event::Event {
+            run: live_run.clone(),
+            seq: yunta_domain::id::Seq::FIRST.next(),
+            at: yunta_domain::id::Timestamp::from_millis(1_700_000_001_000),
+            actor: yunta_domain::event::Actor::engine(),
+            body: yunta_domain::event::EventBody::TurnFinished {
+                session: yunta_domain::id::SessionId::example(),
+                usage: yunta_domain::document::TokenTotals {
+                    uncached_input: 500,
+                    cache_write: 0,
+                    cache_read: 0,
+                    output: 450,
+                    weighted_tokens: 2_750,
+                },
+                stop_reason: "end_turn".into(),
+            },
+        })
+        .unwrap();
+    disp.gateway()
+        .configure(yunta_server::gateway::GatewayConfig {
+            enabled: true,
+            upstream_endpoint: "127.0.0.1:1".into(),
+            upstream_path: "/messages".into(),
+            provider_api_key: "sk-test".into(),
+            provider_header: "x-api-key".into(),
+        });
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let run_jwt = yunta_server::gateway::GatewayState::issue_run_token(
+        disp.policy().keypair(),
+        &yunta_server::gateway::RunTokenClaims {
+            run_id: live_run.as_str().to_string(),
+            actor_id: "alice".into(),
+            project: "default".into(),
+            allowed_models: vec!["claude-sonnet-4-6".into()],
+            max_tokens: 1_000,
+            expires_at_ms: now_ms + 60_000,
+            key_id: disp.policy().keypair().key_id().into(),
+        },
+    );
+    // Asking for 100 tokens with 950 already persisted exceeds 1,000 cap -> 403!
+    let seeded_cap = http
+        .post(format!("http://{endpoint}/gateway/v1/messages"))
+        .bearer_auth(&run_jwt)
+        .json(&json!({ "model": "claude-sonnet-4-6", "max_tokens": 100 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        seeded_cap.status().as_u16(),
+        403,
+        "persisted TurnFinished usage must seed gateway budget across restarts"
+    );
+
+    // Opening a decision transitions the run to `Waiting` — gateway MUST STILL treat the run
+    // as live (in-flight tool-call turns & parallel sibling tasks finish while a gate is open).
+    disp.engine()
+        .store_arc()
+        .append(&yunta_domain::event::Event {
+            run: live_run.clone(),
+            seq: yunta_domain::id::Seq::FIRST.next().next(),
+            at: yunta_domain::id::Timestamp::from_millis(1_700_000_001_500),
+            actor: yunta_domain::event::Actor::engine(),
+            body: yunta_domain::event::EventBody::DecisionOpened {
+                decision: yunta_domain::id::DecisionId::example(),
+                decision_kind: yunta_domain::event::DecisionKind::Gate,
+                node: yunta_domain::id::NodePath::parse("approve").unwrap(),
+                menu: Vec::new(),
+                commit: None,
+                expires_at: None,
+                parked_session: None,
+                discarded_auto: None,
+            },
+        })
+        .unwrap();
+    let waiting_cap = http
+        .post(format!("http://{endpoint}/gateway/v1/messages"))
+        .bearer_auth(&run_jwt)
+        .json(&json!({ "model": "claude-sonnet-4-6", "max_tokens": 100 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        waiting_cap.status().as_u16(),
+        403,
+        "Waiting run must stay live for in-flight turns (hits 403 budget cap, never 401 gateway_run_not_live)"
+    );
+
+    // Stopping the run immediately invalidates its still-unexpired gateway JWT (`401`).
+    disp.engine()
+        .store_arc()
+        .append(&yunta_domain::event::Event {
+            run: live_run.clone(),
+            seq: yunta_domain::id::Seq::FIRST.next().next().next(),
+            at: yunta_domain::id::Timestamp::from_millis(1_700_000_002_000),
+            actor: yunta_domain::event::Actor::engine(),
+            body: yunta_domain::event::EventBody::RunStopped {
+                reason: yunta_domain::event::StopReason::Person,
+            },
+        })
+        .unwrap();
+    let stopped_resp = http
+        .post(format!("http://{endpoint}/gateway/v1/messages"))
+        .bearer_auth(&run_jwt)
+        .json(&json!({ "model": "claude-sonnet-4-6", "max_tokens": 10 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        stopped_resp.status().as_u16(),
+        401,
+        "stopped run must immediately invalidate unexpired gateway run tokens"
+    );
+    let stopped_body: serde_json::Value = stopped_resp.json().await.unwrap();
+    assert_eq!(stopped_body["rule"].as_str(), Some("gateway_run_not_live"));
+
+    remote.stop().await;
 }

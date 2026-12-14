@@ -72,8 +72,14 @@ pub struct ProxyConfig {
     /// Hosts explicitly marked `private: true` allowed to resolve to loopback/RFC1918 addresses
     /// and non-standard ports (for local gateways or tests).
     pub private_hosts: BTreeSet<String>,
+    /// Exact `(host, port)` private endpoints (such as an active model gateway listener) permitted
+    /// without opening other ports on the same host.
+    pub private_endpoints: BTreeSet<(String, u16)>,
     /// Optional local test override mapping `host -> SocketAddr` so unit tests need zero external DNS.
     pub host_overrides: BTreeMap<String, SocketAddr>,
+    /// Optional corporate upstream HTTP proxy (`http://[user:pass@]host[:port]`) to chain all
+    /// permitted outbound HTTP and CONNECT traffic through after host/port policy checks pass.
+    pub upstream_proxy: Option<String>,
 }
 
 /// Recorded byte counters per contacted host returned when the session closes.
@@ -390,9 +396,10 @@ async fn handle_proxy_request(
         }
     };
 
-    let normalized_host = target.host.trim_end_matches('.').to_string();
+    let normalized_host = target.host.trim().trim_end_matches('.').to_string();
     let is_denied = cfg.denied_hosts.iter().any(|d| {
-        d.trim_end_matches('.')
+        d.trim()
+            .trim_end_matches('.')
             .eq_ignore_ascii_case(&normalized_host)
     });
     if is_denied {
@@ -403,25 +410,60 @@ async fn handle_proxy_request(
         );
     }
 
-    let is_allowed = cfg.allowed_hosts.iter().any(|a| {
-        a.trim_end_matches('.')
-            .eq_ignore_ascii_case(&normalized_host)
+    let is_private_endpoint = cfg.private_endpoints.iter().any(|(h, p)| {
+        *p == target.port
+            && h.trim()
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(&normalized_host)
     });
+    let is_allowed = is_private_endpoint
+        || cfg.allowed_hosts.iter().any(|a| {
+            a.trim()
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(&normalized_host)
+        });
     if !cfg.allow_open_public && !is_allowed {
         record_denied(&stats);
         return text_response(StatusCode::FORBIDDEN, "host not in session allowlist\n");
     }
 
-    let allow_private = cfg.private_hosts.iter().any(|p| {
-        p.trim_end_matches('.')
-            .eq_ignore_ascii_case(&normalized_host)
-    });
+    let allow_private = is_private_endpoint
+        || cfg.private_hosts.iter().any(|p| {
+            p.trim()
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(&normalized_host)
+        });
     if !validate_port_policy(is_connect, target.port, allow_private) {
         record_denied(&stats);
         return text_response(
             StatusCode::FORBIDDEN,
             "port not permitted by proxy policy\n",
         );
+    }
+
+    // Pinned local/private destinations (such as the daemon's loopback model gateway) MUST
+    // connect directly instead of chaining through an external corporate `upstream_proxy`,
+    // which would both fail to reach host loopback and leak `Authorization` run tokens.
+    if !allow_private {
+        if let Some(ref upstream_raw) = cfg.upstream_proxy {
+            if let Err((status, body)) =
+                validate_upstream_target_ssrf(&normalized_host, target.port).await
+            {
+                record_denied(&stats);
+                return text_response(status, body);
+            }
+            return forward_via_upstream_proxy(
+                req,
+                upstream_raw,
+                is_connect,
+                &normalized_host,
+                target.port,
+                target.origin_uri,
+                stats,
+                shutdown_rx,
+            )
+            .await;
+        }
     }
 
     let target_addr = match resolve_target(&target.host, target.port, allow_private, &cfg).await {
@@ -621,6 +663,281 @@ async fn forward_plain_http(
     let (mut resp_parts, resp_body) = upstream_resp.into_parts();
     strip_hop_by_hop_headers(&mut resp_parts.headers);
     let counted_resp_body = CountingBody::new(resp_body, stats, host.to_string()).boxed();
+    Response::from_parts(resp_parts, counted_resp_body)
+}
+
+/// Enforces private-IP and cloud-metadata SSRF protection before forwarding a non-private
+/// target through an `upstream_proxy`. Rejects canonical and non-canonical WHATWG IP literals
+/// (decimal, hex, octal, shorthand IPv4, IPv6), case-insensitive `localhost`/`.local`/metadata
+/// hostnames, and any host that locally resolves to a non-global IP address.
+///
+/// Note: in split-horizon corporate networks where local DNS cannot resolve external hostnames
+/// that the upstream corporate proxy resolves on the session's behalf, a local DNS lookup failure
+/// does not block domain names (IP literals and reserved local/metadata names remain denied
+/// unconditionally); operators running an `upstream_proxy` must enforce their own corporate egress
+/// DNS/SSRF policy against DNS rebinding.
+async fn validate_upstream_target_ssrf(
+    normalized_host: &str,
+    port: u16,
+) -> Result<(), (StatusCode, &'static str)> {
+    let stripped = normalized_host
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if let Ok(ip) = stripped.parse::<IpAddr>() {
+        if is_forbidden_ip(ip) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "private or metadata IP destination forbidden\n",
+            ));
+        }
+        return Ok(());
+    }
+    // Parse with WHATWG `url::Host` to normalize non-canonical IPv4/IPv6 literals
+    // (for example `2852039166`, `0xa9fea9fe`, `127.1`, `0177.0.0.1`) and IDNA domain names
+    // that raw `CONNECT` authorities pass without URL normalization; fail closed on invalid hosts.
+    let domain = match url::Host::parse(normalized_host) {
+        Ok(url::Host::Ipv4(v4)) => {
+            if is_forbidden_ip(IpAddr::V4(v4)) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "private or metadata IP destination forbidden\n",
+                ));
+            }
+            return Ok(());
+        }
+        Ok(url::Host::Ipv6(v6)) => {
+            if is_forbidden_ip(IpAddr::V6(v6)) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "private or metadata IP destination forbidden\n",
+                ));
+            }
+            return Ok(());
+        }
+        Ok(url::Host::Domain(domain)) => domain,
+        Err(_) => {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "invalid target host destination forbidden\n",
+            ));
+        }
+    };
+    let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower == "metadata.google.internal"
+        || lower == "metadata.goog"
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "private or metadata hostname destination forbidden\n",
+        ));
+    }
+    if let Ok(addrs) = tokio::net::lookup_host((lower.as_str(), port)).await {
+        for addr in addrs {
+            if is_forbidden_ip(addr.ip()) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "resolved private or metadata IP destination forbidden\n",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Maximum response header bytes read from an upstream HTTP proxy `CONNECT` handshake (`16 KiB`).
+const MAX_UPSTREAM_CONNECT_HDR_BYTES: usize = 16 * 1024;
+
+#[allow(clippy::too_many_arguments)]
+async fn forward_via_upstream_proxy(
+    req: Request<Incoming>,
+    upstream_raw: &str,
+    is_connect: bool,
+    target_host: &str,
+    target_port: u16,
+    origin_uri: Option<Uri>,
+    stats: Arc<Mutex<ProxyStats>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Response<ProxyBody> {
+    use base64::Engine as _;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Ok(parsed) = url::Url::parse(upstream_raw.trim()) else {
+        return text_response(StatusCode::BAD_GATEWAY, "invalid upstream_proxy URL\n");
+    };
+    if parsed.scheme() != "http" {
+        return text_response(
+            StatusCode::BAD_GATEWAY,
+            "upstream_proxy must use http:// scheme\n",
+        );
+    }
+    let Some(up_host) = parsed.host_str() else {
+        return text_response(StatusCode::BAD_GATEWAY, "upstream_proxy missing host\n");
+    };
+    let up_port = parsed.port_or_known_default().unwrap_or(DEFAULT_HTTP_PORT);
+    let upstream_auth = if !parsed.username().is_empty() || parsed.password().is_some() {
+        let creds = format!("{}:{}", parsed.username(), parsed.password().unwrap_or(""));
+        Some(format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(creds)
+        ))
+    } else {
+        None
+    };
+
+    let connect_host = up_host.trim_start_matches('[').trim_end_matches(']');
+    let Ok(mut upstream) = TcpStream::connect((connect_host, up_port)).await else {
+        return text_response(StatusCode::BAD_GATEWAY, "upstream proxy connect failed\n");
+    };
+
+    let authority = if target_host.contains(':') {
+        format!("[{target_host}]:{target_port}")
+    } else {
+        format!("{target_host}:{target_port}")
+    };
+
+    if is_connect {
+        let mut connect_req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+        if let Some(ref auth) = upstream_auth {
+            connect_req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+        }
+        connect_req.push_str("\r\n");
+        if upstream.write_all(connect_req.as_bytes()).await.is_err() {
+            return text_response(StatusCode::BAD_GATEWAY, "upstream CONNECT write failed\n");
+        }
+        let mut hdr_buf = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            match upstream.read(&mut byte).await {
+                Ok(0) | Err(_) => {
+                    return text_response(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream CONNECT closed before response\n",
+                    );
+                }
+                Ok(_) => {
+                    hdr_buf.push(byte[0]);
+                    if hdr_buf.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                    if hdr_buf.len() >= MAX_UPSTREAM_CONNECT_HDR_BYTES {
+                        return text_response(
+                            StatusCode::BAD_GATEWAY,
+                            "upstream CONNECT response header too large\n",
+                        );
+                    }
+                }
+            }
+        }
+        let first_line = String::from_utf8_lossy(&hdr_buf)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let status_ok = first_line
+            .split_whitespace()
+            .nth(1)
+            .is_some_and(|code| code.starts_with('2'));
+        if !status_ok {
+            return text_response(StatusCode::BAD_GATEWAY, "upstream CONNECT rejected\n");
+        }
+
+        let stats_tunnel = Arc::clone(&stats);
+        let host_tunnel = target_host.to_string();
+        tokio::spawn(async move {
+            let upgraded = tokio::select! {
+                res = hyper::upgrade::on(req) => match res {
+                    Ok(u) => u,
+                    Err(_) => return,
+                },
+                _ = wait_for_shutdown(&mut shutdown_rx) => return,
+            };
+            let mut client_io = TokioIo::new(upgraded);
+            tokio::select! {
+                res = tokio::io::copy_bidirectional(&mut client_io, &mut upstream) => {
+                    if let Ok((tx_bytes, rx_bytes)) = res {
+                        record_bytes(
+                            &stats_tunnel,
+                            &host_tunnel,
+                            tx_bytes.saturating_add(rx_bytes),
+                        );
+                    }
+                }
+                _ = wait_for_shutdown(&mut shutdown_rx) => {}
+            }
+        });
+        return Response::builder()
+            .status(StatusCode::OK)
+            .body(empty_body())
+            .unwrap_or_else(|_| text_response(StatusCode::OK, ""));
+    }
+
+    // Plain HTTP request chained through upstream HTTP proxy using absolute-form URI.
+    let io = TokioIo::new(upstream);
+    let Ok((mut sender, conn)) = hyper::client::conn::http1::Builder::new()
+        .preserve_header_case(true)
+        .title_case_headers(true)
+        .handshake(io)
+        .await
+    else {
+        return text_response(StatusCode::BAD_GATEWAY, "upstream proxy handshake failed\n");
+    };
+    let mut conn_shutdown = shutdown_rx.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            // best-effort: drive chained upstream HTTP/1.1 connection until completion.
+            _ = conn => {}
+            _ = wait_for_shutdown(&mut conn_shutdown) => {}
+        }
+    });
+
+    let (mut parts, body) = req.into_parts();
+    let path_and_query = origin_uri
+        .as_ref()
+        .and_then(|u| u.path_and_query())
+        .map_or("/", |pq| pq.as_str());
+    let host_authority = if target_host.contains(':') {
+        if target_port == DEFAULT_HTTP_PORT {
+            format!("[{target_host}]")
+        } else {
+            format!("[{target_host}]:{target_port}")
+        }
+    } else if target_port == DEFAULT_HTTP_PORT {
+        target_host.to_string()
+    } else {
+        format!("{target_host}:{target_port}")
+    };
+    let abs_uri = format!("http://{host_authority}{path_and_query}");
+    let Ok(parsed_uri) = abs_uri.parse::<Uri>() else {
+        return text_response(StatusCode::BAD_REQUEST, "invalid chained request URI\n");
+    };
+    parts.uri = parsed_uri;
+    strip_hop_by_hop_headers(&mut parts.headers);
+    if let Ok(host_hdr) = http::HeaderValue::from_str(&host_authority) {
+        parts.headers.insert(header::HOST, host_hdr);
+    }
+    if let Some(auth) = upstream_auth {
+        if let Ok(auth_hdr) = http::HeaderValue::from_str(&auth) {
+            parts.headers.insert(header::PROXY_AUTHORIZATION, auth_hdr);
+        }
+    }
+
+    let counted_req_body = CountingBody::new(body, Arc::clone(&stats), target_host.to_string());
+    let out_req = Request::from_parts(parts, counted_req_body);
+    let upstream_resp = tokio::select! {
+        res = sender.send_request(out_req) => match res {
+            Ok(resp) => resp,
+            Err(_) => return text_response(StatusCode::BAD_GATEWAY, "upstream proxy request failed\n"),
+        },
+        _ = wait_for_shutdown(&mut shutdown_rx) => {
+            return text_response(StatusCode::BAD_GATEWAY, "session proxy closed\n");
+        }
+    };
+    let (mut resp_parts, resp_body) = upstream_resp.into_parts();
+    strip_hop_by_hop_headers(&mut resp_parts.headers);
+    let counted_resp_body = CountingBody::new(resp_body, stats, target_host.to_string()).boxed();
     Response::from_parts(resp_parts, counted_resp_body)
 }
 
@@ -832,7 +1149,9 @@ mod tests {
             denied_hosts: BTreeSet::new(),
             allow_open_public: false,
             private_hosts,
+            private_endpoints: BTreeSet::new(),
             host_overrides,
+            upstream_proxy: None,
         })
         .await
         .unwrap();
@@ -930,7 +1249,9 @@ mod tests {
             denied_hosts: BTreeSet::new(),
             allow_open_public: false,
             private_hosts,
+            private_endpoints: BTreeSet::new(),
             host_overrides,
+            upstream_proxy: None,
         })
         .await
         .unwrap();
@@ -1006,5 +1327,293 @@ mod tests {
             matches!(post_close_tun, Ok(0) | Err(_)),
             "closed proxy must close existing CONNECT tunnel, got: {post_close_tun:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn upstream_proxy_chains_plain_http_and_connect_while_enforcing_denied_hosts() {
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let (http_seen_tx, http_seen_rx) = tokio::sync::oneshot::channel::<String>();
+        let (connect_seen_tx, connect_seen_rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            // 1. Plain HTTP forwarded to upstream proxy with absolute-form URI + upstream auth.
+            if let Ok((mut s, _)) = up_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let _ = http_seen_tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nchained")
+                    .await;
+            }
+            // 2. CONNECT forwarded to upstream proxy, then echoes bytes through tunnel.
+            if let Ok((mut s, _)) = up_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let _ = connect_seen_tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await;
+                let mut echo = [0u8; 4];
+                if s.read_exact(&mut echo).await.is_ok() {
+                    let _ = s.write_all(&echo).await;
+                }
+            }
+        });
+
+        let mut allowed_hosts = BTreeSet::new();
+        allowed_hosts.insert("api.allowed.example".to_string());
+        let mut denied_hosts = BTreeSet::new();
+        denied_hosts.insert("blocked.example".to_string());
+
+        let proxy = EgressProxy::bind_tcp(ProxyConfig {
+            token: "sess-tok".to_string(),
+            allowed_hosts,
+            denied_hosts,
+            allow_open_public: false,
+            private_hosts: BTreeSet::new(),
+            private_endpoints: BTreeSet::new(),
+            host_overrides: BTreeMap::new(),
+            upstream_proxy: Some(format!("http://corp:pass@{up_addr}")),
+        })
+        .await
+        .unwrap();
+        let ProxyEndpoint::LoopbackTcp { port, .. } = proxy.endpoint() else {
+            panic!("expected loopback tcp");
+        };
+
+        // Denied host MUST still fail 403 locally before contacting upstream_proxy.
+        let mut c0 = TcpStream::connect(("127.0.0.1", *port)).await.unwrap();
+        c0.write_all(b"GET http://blocked.example/ HTTP/1.1\r\nHost: blocked.example\r\nProxy-Authorization: Bearer sess-tok\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut buf = [0u8; 512];
+        let n0 = c0.read(&mut buf).await.unwrap();
+        assert!(std::str::from_utf8(&buf[..n0])
+            .unwrap()
+            .starts_with("HTTP/1.1 403"));
+
+        // Plain HTTP chains through upstream_proxy with corporate Basic auth.
+        let mut c1 = TcpStream::connect(("127.0.0.1", *port)).await.unwrap();
+        c1.write_all(b"GET http://api.allowed.example/api HTTP/1.1\r\nHost: api.allowed.example\r\nProxy-Authorization: Bearer sess-tok\r\nConnection: close\r\n\r\n").await.unwrap();
+        let n1 = c1.read(&mut buf).await.unwrap();
+        assert!(std::str::from_utf8(&buf[..n1]).unwrap().contains("chained"));
+        let seen_http = http_seen_rx.await.unwrap();
+        assert!(seen_http.starts_with("GET http://api.allowed.example/api HTTP/1.1"));
+        let expected_corp_auth = base64::engine::general_purpose::STANDARD.encode("corp:pass");
+        assert!(seen_http.contains(&format!("Basic {expected_corp_auth}")));
+
+        // CONNECT chains through upstream_proxy and relays tunnel traffic.
+        let mut c2 = TcpStream::connect(("127.0.0.1", *port)).await.unwrap();
+        c2.write_all(b"CONNECT api.allowed.example:443 HTTP/1.1\r\nHost: api.allowed.example:443\r\nProxy-Authorization: Bearer sess-tok\r\n\r\n").await.unwrap();
+        let n2 = c2.read(&mut buf).await.unwrap();
+        assert!(std::str::from_utf8(&buf[..n2])
+            .unwrap()
+            .starts_with("HTTP/1.1 200"));
+        let seen_connect = connect_seen_rx.await.unwrap();
+        assert!(seen_connect.starts_with("CONNECT api.allowed.example:443 HTTP/1.1"));
+        assert!(seen_connect.contains(&format!("Basic {expected_corp_auth}")));
+        c2.write_all(b"pong").await.unwrap();
+        let mut reply = [0u8; 4];
+        c2.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"pong");
+
+        let _ = proxy.close().await;
+    }
+
+    #[tokio::test]
+    async fn private_endpoint_pins_exact_port_and_upstream_proxy_enforces_ssrf_guard() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Start a fake local gateway listener on port A and a second local service on port B.
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_port = gw_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = gw_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+        let secret_svc = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secret_port = secret_svc.local_addr().unwrap().port();
+
+        let mut private_endpoints = BTreeSet::new();
+        private_endpoints.insert(("127.0.0.1".to_string(), gw_port));
+        let proxy = EgressProxy::bind_tcp(ProxyConfig {
+            token: "tok-pin".to_string(),
+            allow_open_public: true,
+            private_endpoints,
+            upstream_proxy: None,
+            ..ProxyConfig::default()
+        })
+        .await
+        .unwrap();
+        let ProxyEndpoint::LoopbackTcp { port, .. } = proxy.endpoint() else {
+            panic!("expected loopback tcp");
+        };
+
+        // 1. Exact pinned gateway port on 127.0.0.1 succeeds.
+        let mut c_ok = TcpStream::connect(("127.0.0.1", *port)).await.unwrap();
+        c_ok.write_all(
+            format!(
+                "GET http://127.0.0.1:{gw_port}/gateway/v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{gw_port}\r\nProxy-Authorization: Bearer tok-pin\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut buf = [0u8; 512];
+        let n_ok = c_ok.read(&mut buf).await.unwrap();
+        assert!(
+            std::str::from_utf8(&buf[..n_ok])
+                .unwrap()
+                .starts_with("HTTP/1.1 200"),
+            "pinned gateway port must be allowed"
+        );
+
+        // 2. Unpinned port on the same 127.0.0.1 host MUST be refused 403!
+        let mut c_other = TcpStream::connect(("127.0.0.1", *port)).await.unwrap();
+        c_other
+            .write_all(
+                format!(
+                    "CONNECT 127.0.0.1:{secret_port} HTTP/1.1\r\nHost: 127.0.0.1:{secret_port}\r\nProxy-Authorization: Bearer tok-pin\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let n_other = c_other.read(&mut buf).await.unwrap();
+        assert!(
+            std::str::from_utf8(&buf[..n_other])
+                .unwrap()
+                .starts_with("HTTP/1.1 403"),
+            "other loopback port must be forbidden: {}",
+            String::from_utf8_lossy(&buf[..n_other])
+        );
+        let _ = proxy.close().await;
+        drop(secret_svc);
+
+        // 3. Even with `upstream_proxy` + `allow_open_public`, IMDS, loopback, RFC1918, localhost,
+        //    and non-canonical IPv4 `CONNECT` literals MUST be refused 403 locally before
+        //    contacting the upstream proxy, while a pinned local gateway in `private_endpoints`
+        //    MUST bypass `upstream_proxy` and connect directly (never leaking run tokens upstream).
+        let direct_gw = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_gw_addr = direct_gw.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = direct_gw.accept().await {
+                let mut req = [0u8; 256];
+                let _ = s.read(&mut req).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\ndirect-gw")
+                    .await;
+            }
+        });
+        let trap_upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trap_upstream_addr = trap_upstream.local_addr().unwrap();
+        let trap_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let trap_hits_srv = Arc::clone(&trap_hits);
+        tokio::spawn(async move {
+            while let Ok((_s, _)) = trap_upstream.accept().await {
+                trap_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let mut up_private_ep = BTreeSet::new();
+        up_private_ep.insert(("127.0.0.1".to_string(), direct_gw_addr.port()));
+        let up_proxy = EgressProxy::bind_tcp(ProxyConfig {
+            token: "tok-up".to_string(),
+            allow_open_public: true,
+            private_endpoints: up_private_ep,
+            upstream_proxy: Some(format!("http://{trap_upstream_addr}")),
+            ..ProxyConfig::default()
+        })
+        .await
+        .unwrap();
+        let ProxyEndpoint::LoopbackTcp { port: up_p, .. } = up_proxy.endpoint() else {
+            panic!("expected loopback tcp");
+        };
+        // Pinned local gateway bypasses `upstream_proxy` and hits `direct_gw` directly.
+        let mut c_direct = TcpStream::connect(("127.0.0.1", *up_p)).await.unwrap();
+        c_direct
+            .write_all(
+                format!(
+                    "GET http://127.0.0.1:{}/gateway/v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: Bearer tok-up\r\nAuthorization: Bearer run-jwt\r\nConnection: close\r\n\r\n",
+                    direct_gw_addr.port(),
+                    direct_gw_addr.port(),
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let n_direct = c_direct.read(&mut buf).await.unwrap();
+        let direct_resp = String::from_utf8_lossy(&buf[..n_direct]);
+        assert!(
+            direct_resp.starts_with("HTTP/1.1 200") && direct_resp.contains("direct-gw"),
+            "pinned private_endpoint must bypass upstream_proxy and connect directly: {direct_resp}"
+        );
+        assert_eq!(
+            trap_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "upstream_proxy must NEVER receive local pinned gateway traffic"
+        );
+
+        for target in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1/",
+            "http://10.0.0.1/",
+            "http://localhost/",
+            "http://METADATA.GOOGLE.INTERNAL/",
+        ] {
+            let mut c = TcpStream::connect(("127.0.0.1", *up_p)).await.unwrap();
+            c.write_all(
+                format!(
+                    "GET {target} HTTP/1.1\r\nHost: target\r\nProxy-Authorization: Bearer tok-up\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let n = c.read(&mut buf).await.unwrap();
+            assert!(
+                std::str::from_utf8(&buf[..n])
+                    .unwrap()
+                    .starts_with("HTTP/1.1 403"),
+                "upstream_proxy target `{target}` must fail closed 403, got: {}",
+                String::from_utf8_lossy(&buf[..n])
+            );
+        }
+        // Non-canonical IPv4 `CONNECT` literals MUST also fail closed 403.
+        for connect_auth in [
+            "2852039166:443",
+            "0xa9fea9fe:443",
+            "127.1:443",
+            "0177.0.0.1:443",
+            "METADATA.GOOGLE.INTERNAL:443",
+        ] {
+            let mut c = TcpStream::connect(("127.0.0.1", *up_p)).await.unwrap();
+            c.write_all(
+                format!(
+                    "CONNECT {connect_auth} HTTP/1.1\r\nHost: {connect_auth}\r\nProxy-Authorization: Bearer tok-up\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let n = c.read(&mut buf).await.unwrap();
+            assert!(
+                std::str::from_utf8(&buf[..n])
+                    .unwrap()
+                    .starts_with("HTTP/1.1 403"),
+                "upstream_proxy CONNECT `{connect_auth}` must fail closed 403, got: {}",
+                String::from_utf8_lossy(&buf[..n])
+            );
+        }
+        assert_eq!(
+            trap_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "forbidden SSRF targets must never reach upstream_proxy"
+        );
+        let _ = up_proxy.close().await;
     }
 }

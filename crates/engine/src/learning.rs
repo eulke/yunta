@@ -8,10 +8,10 @@ use yunta_domain::event::{PublicEvent, RunOutcome};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::RunId;
 use yunta_domain::learning::{
-    check_learning_proposal_guard, cluster_learning_signals, LearningProposal,
-    LearningProposalStatus, LearningSignal, LearningSignalKind, ProposedFileChange,
-    DEFAULT_LEARNING_MAX_RUNS_PER_DAY, DEFAULT_LEARNING_MAX_SIGNALS_PER_BATCH,
-    DEFAULT_LEARNING_MIN_CLUSTER_RUNS, DEFAULT_LEARNING_MIN_INCIDENCE_PCT,
+    cluster_learning_signals, LearningProposal, LearningProposalStatus, LearningSignal,
+    LearningSignalKind, ProposedFileChange, DEFAULT_LEARNING_MAX_RUNS_PER_DAY,
+    DEFAULT_LEARNING_MAX_SIGNALS_PER_BATCH, DEFAULT_LEARNING_MIN_CLUSTER_RUNS,
+    DEFAULT_LEARNING_MIN_INCIDENCE_PCT,
 };
 use yunta_domain::metrics::ActorAttributionCeiling;
 use yunta_domain::policy::OrgPolicy;
@@ -186,7 +186,9 @@ pub fn trigger_learning_proposals(
 
     // 1. Reject path traversal / forbidden `.git/**` / `spec/**` and enforce strict AST anti-weakening guard
     //    against the authoritative `base_branch` content (never trusting caller-supplied `before`).
-    let base_branch = engine.load_config().project_base;
+    let cfg = engine.load_config();
+    let base_branch = cfg.project_base;
+    let judge_patterns = cfg.judges;
     let target_source = params
         .target_source_id
         .clone()
@@ -196,6 +198,7 @@ pub fn trigger_learning_proposals(
             .any(|s| s.source_id == target_source && s.required)
     });
     let mut verified_changes = Vec::with_capacity(params.changes.len());
+    let mut caller_changes = Vec::with_capacity(params.changes.len());
     let mut has_untracked_caller_before = false;
     for change in &params.changes {
         validate_safe_proposal_path(&change.path)?;
@@ -203,14 +206,25 @@ pub fn trigger_learning_proposals(
         if authoritative_before.is_none() && !change.before.is_empty() {
             has_untracked_caller_before = true;
         }
+        let required_doc = change.is_required_source_doc || target_source_is_required;
         verified_changes.push(ProposedFileChange {
             path: change.path.clone(),
             before: authoritative_before.unwrap_or_default(),
             after: change.after.clone(),
-            is_required_source_doc: change.is_required_source_doc || target_source_is_required,
+            is_required_source_doc: required_doc,
+        });
+        caller_changes.push(ProposedFileChange {
+            path: change.path.clone(),
+            before: change.before.clone(),
+            after: change.after.clone(),
+            is_required_source_doc: required_doc,
         });
     }
-    let mut verdict = check_learning_proposal_guard(&verified_changes).map_err(|e| {
+    let mut verdict = yunta_domain::learning::check_learning_proposal_guard_with_judges(
+        &verified_changes,
+        &judge_patterns,
+    )
+    .map_err(|e| {
         ProtocolError::new(
             ErrorCode::Forbidden,
             Some("learning_guard_violation"),
@@ -218,7 +232,11 @@ pub fn trigger_learning_proposals(
         )
     })?;
     if has_untracked_caller_before {
-        let caller_verdict = check_learning_proposal_guard(&params.changes).map_err(|e| {
+        let caller_verdict = yunta_domain::learning::check_learning_proposal_guard_with_judges(
+            &caller_changes,
+            &judge_patterns,
+        )
+        .map_err(|e| {
             ProtocolError::new(
                 ErrorCode::Forbidden,
                 Some("learning_guard_violation"),

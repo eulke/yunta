@@ -296,9 +296,44 @@ impl RemoteServer {
         let listener = TcpListener::bind(bind_addr).await?;
         let addr = listener.local_addr()?;
         let tls_enabled = rustls_cfg.is_some();
-        if mode == ServerMode::Remote && dispatcher.public_base_url().is_none() {
+        if mode == ServerMode::Remote {
             let scheme = if tls_enabled { "https" } else { "http" };
-            dispatcher.set_public_base_url(format!("{scheme}://{addr}"));
+            let reachable_host = match addr.ip() {
+                std::net::IpAddr::V4(v4) if v4.is_unspecified() => {
+                    if tls_enabled {
+                        "localhost".to_string()
+                    } else {
+                        "127.0.0.1".to_string()
+                    }
+                }
+                std::net::IpAddr::V6(v6) if v6.is_unspecified() => {
+                    if tls_enabled {
+                        "localhost".to_string()
+                    } else {
+                        "[::1]".to_string()
+                    }
+                }
+                std::net::IpAddr::V4(v4) => {
+                    if tls_enabled && v4.is_loopback() {
+                        "localhost".to_string()
+                    } else {
+                        v4.to_string()
+                    }
+                }
+                std::net::IpAddr::V6(v6) => {
+                    if tls_enabled && v6.is_loopback() {
+                        "localhost".to_string()
+                    } else {
+                        format!("[{v6}]")
+                    }
+                }
+            };
+            let local_base = format!("{scheme}://{reachable_host}:{}", addr.port());
+            if dispatcher.public_base_url().is_none() {
+                dispatcher.set_public_base_url(local_base.clone());
+            }
+            let gw_server_base = dispatcher.public_base_url().unwrap_or(local_base);
+            dispatcher.attach_gateway_session_hook(gw_server_base);
         }
         let trusted_proxies = Arc::new(trusted_proxies_from_env());
         let state = HttpAppState {
@@ -524,6 +559,14 @@ fn build_router(state: HttpAppState) -> Router {
         .route("/.well-known/jwks.json", get(handle_jwks))
         .route("/.well-known/yunta-oidc", get(handle_oidc_discovery))
         .route("/gateway/messages", post(handle_gateway_messages))
+        .route("/gateway/v1/messages", post(handle_gateway_messages))
+        .route("/gateway/chat/completions", post(handle_gateway_messages))
+        .route(
+            "/gateway/v1/chat/completions",
+            post(handle_gateway_messages),
+        )
+        .route("/gateway/responses", post(handle_gateway_messages))
+        .route("/gateway/v1/responses", post(handle_gateway_messages))
         .route(
             "/internal/opened-places",
             get(handle_opened_places_get).post(handle_opened_places_post),
@@ -862,23 +905,54 @@ async fn handle_gateway_messages(
     if state.mode != ServerMode::Remote {
         return not_found_response();
     }
-    let Some(run_token) = extract_bearer(header_str(&headers, AUTHORIZATION)) else {
+    let run_token = extract_bearer(header_str(&headers, AUTHORIZATION)).or_else(|| {
+        headers
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
+    let Some(run_token) = run_token else {
         return json_bytes_response(
             StatusCode::UNAUTHORIZED,
             b"{\"error\":\"missing gateway run token\"}",
         );
     };
     let now_ms = current_epoch_ms();
+    let claims = match crate::gateway::GatewayState::verify_run_token(
+        run_token,
+        &state.disp.policy().keypair().public_key_bytes(),
+        now_ms,
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            let payload = serde_json::to_vec(&err).unwrap_or_default();
+            return json_vec_response(StatusCode::UNAUTHORIZED, payload);
+        }
+    };
+    if !state.disp.engine().is_run_live(&claims.run_id) {
+        let err = ProtocolError::new(
+            ErrorCode::Unauthenticated,
+            Some("gateway_run_not_live"),
+            format!(
+                "gateway run token for `{}` is no longer active because the run is stopped, finished, closed, or missing",
+                claims.run_id
+            ),
+        );
+        let payload = serde_json::to_vec(&err).unwrap_or_default();
+        return json_vec_response(StatusCode::UNAUTHORIZED, payload);
+    }
+    if !state.disp.gateway().has_run_usage_entry(&claims.run_id) {
+        let persisted = state.disp.engine().persisted_run_tokens(&claims.run_id);
+        state
+            .disp
+            .gateway()
+            .seed_run_usage_if_absent(&claims.run_id, persisted);
+    }
     match state
         .disp
         .gateway()
-        .forward_request_stream(
-            state.disp.policy().keypair(),
-            run_token,
-            &body,
-            &headers,
-            now_ms,
-        )
+        .forward_request_stream_for_claims(&claims, &body, &headers)
         .await
     {
         Ok(upstream) => {
@@ -1127,21 +1201,14 @@ async fn handle_fallback(
         if let Some((dec_id, place)) = parse_decision_place_visit(clean_path, uri.query())
             .or_else(|| parse_decision_place_visit_from_href(&next_loc))
         {
-            state
+            if state
                 .disp
-                .record_opened_place(&auth.actor_id, &dec_id, &place);
-            if let Some(existing_cookie) = jar.get(WEB_SESSION_COOKIE_NAME) {
-                if let Ok((_, existing_ctx)) = state
+                .check_decision_project_scope(&auth, &dec_id)
+                .is_ok()
+            {
+                state
                     .disp
-                    .web_sessions()
-                    .authenticate_session_id(existing_cookie.value(), now_ms)
-                {
-                    if existing_ctx.actor_id != auth.actor_id {
-                        state
-                            .disp
-                            .record_opened_place(&existing_ctx.actor_id, &dec_id, &place);
-                    }
-                }
+                    .record_opened_place(&auth.actor_id, &dec_id, &place);
             }
         }
         let sid = match state.disp.web_sessions().create_session(auth, now_ms) {
@@ -1166,15 +1233,15 @@ async fn handle_fallback(
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
 
-    let cookie_actor = jar.get(WEB_SESSION_COOKIE_NAME).and_then(|c| {
+    let cookie_auth = jar.get(WEB_SESSION_COOKIE_NAME).and_then(|c| {
         state
             .disp
             .web_sessions()
             .authenticate_session_id(c.value(), now_ms)
             .ok()
-            .map(|(_, ctx)| ctx.actor_id)
+            .map(|(_, ctx)| ctx)
     });
-    if state.mode == ServerMode::LocalWeb && cookie_actor.is_none() {
+    if state.mode == ServerMode::LocalWeb && cookie_auth.is_none() {
         let expired_html = "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Yunta</title></head>\n<body><main><h1>Web session expired</h1><p>Run <code>yunta open</code> to start a new local web session.</p></main></body>\n</html>\n";
         let header_csp = build_web_csp_header(host.as_deref(), is_tls);
         return html_csp_response(
@@ -1184,13 +1251,27 @@ async fn handle_fallback(
         );
     }
     if let Some((dec_id, place)) = parse_decision_place_visit(clean_path, uri.query()) {
-        if let Some(actor_id) = cookie_actor {
-            state.disp.record_opened_place(&actor_id, &dec_id, &place);
-        } else if let Some(raw_token) = extract_bearer(header_str(&headers, AUTHORIZATION)) {
-            if let Ok(ctx) = authenticate_remote_bearer(&state.disp, raw_token, now_ms).await {
+        if let Some(ctx) = cookie_auth {
+            if state
+                .disp
+                .check_decision_project_scope(&ctx, &dec_id)
+                .is_ok()
+            {
                 state
                     .disp
                     .record_opened_place(&ctx.actor_id, &dec_id, &place);
+            }
+        } else if let Some(raw_token) = extract_bearer(header_str(&headers, AUTHORIZATION)) {
+            if let Ok(ctx) = authenticate_remote_bearer(&state.disp, raw_token, now_ms).await {
+                if state
+                    .disp
+                    .check_decision_project_scope(&ctx, &dec_id)
+                    .is_ok()
+                {
+                    state
+                        .disp
+                        .record_opened_place(&ctx.actor_id, &dec_id, &place);
+                }
             }
         }
     }
@@ -1275,15 +1356,17 @@ async fn authenticate_opened_places_actor(
     jar: &CookieJar,
 ) -> Result<AuthContext, Response> {
     let now_ms = current_epoch_ms();
-    if let Some(raw_token) = extract_bearer(header_str(headers, AUTHORIZATION)) {
-        return authenticate_remote_bearer(&state.disp, raw_token, now_ms)
-            .await
-            .map_err(|err| {
-                json_vec_response(
-                    StatusCode::UNAUTHORIZED,
-                    serde_json::to_vec(&err).unwrap_or_default(),
-                )
-            });
+    if state.mode == ServerMode::Remote {
+        if let Some(raw_token) = extract_bearer(header_str(headers, AUTHORIZATION)) {
+            return authenticate_remote_bearer(&state.disp, raw_token, now_ms)
+                .await
+                .map_err(|err| {
+                    json_vec_response(
+                        StatusCode::UNAUTHORIZED,
+                        serde_json::to_vec(&err).unwrap_or_default(),
+                    )
+                });
+        }
     }
     if let Some(c) = jar.get(WEB_SESSION_COOKIE_NAME) {
         if let Ok((_, ctx)) = state
@@ -1316,19 +1399,11 @@ fn resolve_opened_places_target<'a>(
                 b"{\"error\":\"bridge relay must specify both provider and external_user_id\"}",
             )),
         },
-        yunta_protocol::methods::Role::Admin => match (prov, ext) {
-            (Some(p), Some(e)) => Ok(Some((p, e))),
-            (None, None) => Ok(None),
-            _ => Err(json_bytes_response(
-                StatusCode::BAD_REQUEST,
-                b"{\"error\":\"provider and external_user_id must be specified together\"}",
-            )),
-        },
         _ => {
             if has_external {
                 Err(json_bytes_response(
                     StatusCode::FORBIDDEN,
-                    b"{\"error\":\"delegated opened-places access requires bridge_relay or admin role\"}",
+                    b"{\"error\":\"delegated opened-places access requires bridge_relay role\"}",
                 ))
             } else {
                 Ok(None)

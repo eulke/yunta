@@ -99,6 +99,7 @@ async fn main() -> ExitCode {
         }) => {
             return run_login_cmd(
                 &flags,
+                stream,
                 issuer.clone(),
                 client_id.clone(),
                 *device,
@@ -161,21 +162,34 @@ fn current_epoch_ms() -> i64 {
 
 async fn run_login_cmd(
     flags: &GlobalFlags,
+    stream: StreamContext,
     issuer: Option<String>,
     client_id: Option<String>,
     device_flow: bool,
     no_browser: bool,
     scope: Option<String>,
 ) -> ExitCode {
+    let emit_login_err = |err: yunta_protocol::error::ProtocolError, code: u8| -> ExitCode {
+        if flags.json {
+            let mut out = render_error_output(&err, flags, stream);
+            out.exit_code = code;
+            emit_cli_output(&out)
+        } else {
+            eprintln!("yunta login: {err}");
+            ExitCode::from(code)
+        }
+    };
+
     let Some(server) = flags
         .server
         .clone()
         .or_else(|| std::env::var("YUNTA_SERVER").ok().filter(|s| !s.is_empty()))
     else {
-        eprintln!(
-            "yunta login: specify `--server <url>` (or set `YUNTA_SERVER`) to authenticate with a remote server"
+        let err = yunta_protocol::error::ProtocolError::invalid(
+            "missing_server",
+            "specify `--server <url>` (or set `YUNTA_SERVER`) to authenticate with a remote server",
         );
-        return ExitCode::from(2);
+        return emit_login_err(err, 2);
     };
 
     let mut opts = yunta_client::oidc::OidcLoginOptions::new(server);
@@ -210,8 +224,7 @@ async fn run_login_cmd(
     let login = match res {
         Ok(ok) => ok,
         Err(err) => {
-            eprintln!("yunta login: {err}");
-            return ExitCode::from(1);
+            return emit_login_err(err, 1);
         }
     };
 
@@ -224,8 +237,12 @@ async fn run_login_cmd(
         updated_at_ms: current_epoch_ms(),
     };
     if let Err(err) = yunta_client::credentials::save_credential(&creds_path, &login.server, cred) {
-        eprintln!("yunta login: failed saving credentials: {err}");
-        return ExitCode::from(1);
+        return emit_login_err(
+            yunta_protocol::error::ProtocolError::internal(format!(
+                "failed saving credentials: {err}"
+            )),
+            1,
+        );
     }
 
     if flags.json {
@@ -892,7 +909,8 @@ fn run_restore_cmd(flags: &GlobalFlags, source: PathBuf) -> ExitCode {
         );
         return ExitCode::from(1);
     }
-    let lock_meta = DaemonLockMetadata::current(Some(yunta::CLIENT_BUILD_ID.to_string()), None);
+    let lock_meta =
+        DaemonLockMetadata::current(Some(yunta::CLIENT_BUILD_ID.to_string()), None, None);
     // Hold `<socket>.lock` exclusively across the restore copy so no daemon can start mid-restore.
     let _restore_lock = match DaemonLock::try_acquire(&socket, &lock_meta) {
         Ok(lock) => lock,
@@ -1037,26 +1055,32 @@ async fn run_local_daemon_restart(flags: &GlobalFlags, stream: StreamContext) ->
                 }
             }
         }
+        let previous_pid = yunta_client::socket::read_local_daemon_lock_pid(&socket);
         // best-effort: request graceful shutdown of existing daemon.
         let _ = client
             .call_raw(Method::DaemonStop.name(), serde_json::json!({}))
             .await;
         drop(client);
-        if !yunta::SocketRpcTransport::wait_for_daemon_stop(&socket).await {
+        if yunta_client::socket::wait_for_local_daemon_stop(&socket, previous_pid, || false).await
+            == yunta_client::socket::DaemonStopWait::TimedOut
+        {
             eprintln!(
                 "yunta daemon restart: timed out waiting for previous daemon on `{}` to stop",
                 socket.display()
             );
             return ExitCode::from(1);
         }
-    } else if yunta_server::socket::DaemonLock::is_locked(&socket)
-        && !yunta::SocketRpcTransport::wait_for_daemon_stop(&socket).await
-    {
-        eprintln!(
-            "yunta daemon restart: timed out waiting for locked daemon on `{}` to release its lock",
-            socket.display()
-        );
-        return ExitCode::from(1);
+    } else if yunta_client::socket::is_local_daemon_lock_held(&socket) {
+        let previous_pid = yunta_client::socket::read_local_daemon_lock_pid(&socket);
+        if yunta_client::socket::wait_for_local_daemon_stop(&socket, previous_pid, || false).await
+            == yunta_client::socket::DaemonStopWait::TimedOut
+        {
+            eprintln!(
+                "yunta daemon restart: timed out waiting for locked daemon on `{}` to release its lock",
+                socket.display()
+            );
+            return ExitCode::from(1);
+        }
     }
 
     let transport = yunta::SocketRpcTransport::new(socket.clone(), Surface::Cli, true)
@@ -1158,11 +1182,14 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         idle_exit
     };
 
-    let exe_path = std::env::current_exe()
-        .ok()
-        .map(|p| yunta::canonical_exe_path(&p));
+    let current_exe = std::env::current_exe().ok();
+    let exe_path = current_exe.as_deref().map(yunta::canonical_exe_path);
+    let exe_fingerprint = current_exe
+        .as_deref()
+        .and_then(yunta_client::socket::compute_exe_fingerprint);
     let build_id = Some(yunta::CLIENT_BUILD_ID.to_string());
-    let lock_meta = DaemonLockMetadata::current(build_id.clone(), exe_path.clone());
+    let lock_meta =
+        DaemonLockMetadata::current(build_id.clone(), exe_path.clone(), exe_fingerprint.clone());
 
     // Register POSIX termination signal handlers BEFORE acquiring `<socket>.lock`
     // or binding the Unix socket so a fast SIGTERM/SIGINT right after socket bind
@@ -1404,6 +1431,10 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
             }
         }
     };
+    engine.set_receipt_renderer(Arc::new(|receipt, digest, wf_name, events| {
+        let doc = yunta_render::views::render_receipt_pr_document(receipt, digest, wf_name, events);
+        surco_markdown::page(&doc)
+    }));
     let env_backend_pref = std::env::var("YUNTA_ENV_BACKEND").ok();
     if env_backend_pref.as_deref() != Some("inmemory") {
         if let Some(endpoint) = yunta_sandbox::compose::ComposeBackend::detect_bollard_endpoint() {
@@ -1429,7 +1460,7 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     for secret in storage_secrets {
         dispatcher.register_secret(secret);
     }
-    dispatcher.set_build_info(build_id, exe_path);
+    dispatcher.set_build_info(build_id, exe_path, exe_fingerprint);
 
     let oidc_cfg = if let Some(issuer) = opts.oidc_issuer.clone() {
         let audience = opts
@@ -1574,8 +1605,13 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         },
         _ => None,
     };
+    let allow_private_webhooks = matches!(
+        std::env::var("YUNTA_WEBHOOK_ALLOW_PRIVATE").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes")
+    );
     let webhook_cfg = yunta_server::outbox::WebhookWorkerConfig {
         ca_pem: webhook_ca,
+        allow_private_ips: allow_private_webhooks,
         ..yunta_server::outbox::WebhookWorkerConfig::default()
     };
 

@@ -253,6 +253,58 @@ fn rewrite_index_html(html: &str, csp: &str) -> String {
     rewrite_str(html, settings).unwrap_or_else(|_| html.to_string())
 }
 
+/// Returns `true` when `dir` contains both `index.html` and at least one regular file
+/// inside `assets/` (descending recursively while skipping symlinks to avoid cycles).
+#[must_use]
+pub fn is_complete_web_bundle_dir(dir: &Path) -> bool {
+    dir.join("index.html").is_file() && dir_has_any_file(&dir.join("assets"))
+}
+
+fn dir_has_any_file(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            return true;
+        }
+        if meta.is_dir() && dir_has_any_file(&path) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when a built web bundle is available from explicit `dist_dir`, `YUNTA_WEB_DIST`,
+/// the compile-time embedded bundle, or on-disk `target/web-dist` development candidates.
+#[must_use]
+pub fn has_web_bundle(dist_dir: Option<&Path>) -> bool {
+    if let Some(dir) = dist_dir {
+        if is_complete_web_bundle_dir(dir) {
+            return true;
+        }
+    }
+    if let Ok(override_dir) = std::env::var("YUNTA_WEB_DIST") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() && is_complete_web_bundle_dir(Path::new(trimmed)) {
+            return true;
+        }
+    }
+    if EmbeddedWebDist::get("index.html").is_some() {
+        return true;
+    }
+    dev_dist_candidates()
+        .iter()
+        .any(|candidate| is_complete_web_bundle_dir(candidate))
+}
+
 fn load_raw_asset(dist_dir: Option<&Path>, rel: &str) -> Option<Vec<u8>> {
     // Precedence: explicit per-server `dist_dir` -> `YUNTA_WEB_DIST` env override -> compile-time `rust-embed` bundle -> on-disk `target/web-dist` dev fallback.
     if let Some(dir) = dist_dir {
@@ -430,5 +482,27 @@ mod tests {
             content_type_for_path("assets/domain_wasm_bg.wasm"),
             "application/wasm"
         );
+    }
+
+    #[test]
+    fn is_complete_web_bundle_dir_requires_index_and_nested_asset_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(!is_complete_web_bundle_dir(&empty));
+
+        let index_only = tmp.path().join("index-only");
+        std::fs::create_dir_all(index_only.join("assets")).unwrap();
+        std::fs::write(index_only.join("index.html"), "<html></html>").unwrap();
+        assert!(
+            !is_complete_web_bundle_dir(&index_only),
+            "empty assets/ directory must not count as a complete web bundle"
+        );
+
+        let nested = tmp.path().join("complete-nested");
+        std::fs::create_dir_all(nested.join("assets/chunks")).unwrap();
+        std::fs::write(nested.join("index.html"), "<html></html>").unwrap();
+        std::fs::write(nested.join("assets/chunks/app.js"), "console.log(1);").unwrap();
+        assert!(is_complete_web_bundle_dir(&nested));
     }
 }

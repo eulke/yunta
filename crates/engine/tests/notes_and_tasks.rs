@@ -484,6 +484,7 @@ nodes:
                 text: Some("Please tighten".into()),
                 answers: BTreeMap::new(),
                 delegated_actor: None,
+                expected_revision: None,
             },
             actor.clone(),
         )
@@ -507,6 +508,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 delegated_actor: None,
+                expected_revision: None,
             },
             actor.clone(),
         )

@@ -697,10 +697,11 @@ async fn gateway_issues_rfc7515_eddsa_jwt_enforces_max_tokens_and_streams_sse_li
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
+    let run_jwt_cap = seed_live_run(&disp, 1);
     let run_jwt = GatewayState::issue_run_token(
         disp.policy().keypair(),
         &RunTokenClaims {
-            run_id: "run-jwt-cap".into(),
+            run_id: run_jwt_cap.clone(),
             actor_id: "alice".into(),
             project: "default".into(),
             allowed_models: vec!["claude-sonnet-4-6".into()],
@@ -756,7 +757,7 @@ async fn gateway_issues_rfc7515_eddsa_jwt_enforces_max_tokens_and_streams_sse_li
         .await
         .unwrap();
     assert_eq!(r1.status().as_u16(), 200);
-    assert_eq!(disp.gateway().recorded_tokens("run-jwt-cap"), 600);
+    assert_eq!(disp.gateway().recorded_tokens(&run_jwt_cap), 600);
 
     // Second request asking for 500 more exceeds remaining 400 -> refused 403!
     let r2_over = http
@@ -777,7 +778,7 @@ async fn gateway_issues_rfc7515_eddsa_jwt_enforces_max_tokens_and_streams_sse_li
         .await
         .unwrap();
     assert_eq!(r2_ok.status().as_u16(), 200);
-    assert_eq!(disp.gateway().recorded_tokens("run-jwt-cap"), 1_200);
+    assert_eq!(disp.gateway().recorded_tokens(&run_jwt_cap), 1_200);
 
     // Subsequent request is refused even without explicit `max_tokens`.
     let r3_exhausted = http
@@ -790,10 +791,11 @@ async fn gateway_issues_rfc7515_eddsa_jwt_enforces_max_tokens_and_streams_sse_li
     assert_eq!(r3_exhausted.status().as_u16(), 403);
 
     // 4. Zero-buffering SSE streaming: chunk 1 arrives BEFORE upstream is unlocked to emit chunk 2!
+    let run_sse = seed_live_run(&disp, 2);
     let sse_jwt = GatewayState::issue_run_token(
         disp.policy().keypair(),
         &RunTokenClaims {
-            run_id: "run-sse-stream".into(),
+            run_id: run_sse.clone(),
             actor_id: "alice".into(),
             project: "default".into(),
             allowed_models: vec!["claude-sonnet-4-6".into()],
@@ -839,10 +841,36 @@ async fn gateway_issues_rfc7515_eddsa_jwt_enforces_max_tokens_and_streams_sse_li
         rest.extend_from_slice(&chunk.unwrap());
     }
     assert!(String::from_utf8_lossy(&rest).contains("message_delta"));
-    assert_eq!(disp.gateway().recorded_tokens("run-sse-stream"), 30);
+    assert_eq!(disp.gateway().recorded_tokens(&run_sse), 30);
 
     srv.stop().await;
     upstream_task.abort();
+}
+
+fn seed_live_run(disp: &Arc<Dispatcher>, nonce: u128) -> String {
+    use yunta_store::traits::EventStore as _;
+    let rid = yunta_domain::id::RunId::from_parts(1_700_000_000_000, nonce);
+    disp.engine()
+        .store_arc()
+        .append(&yunta_domain::event::Event {
+            run: rid.clone(),
+            seq: yunta_domain::id::Seq::FIRST,
+            at: yunta_domain::id::Timestamp::from_millis(1_700_000_000_000),
+            actor: yunta_domain::event::Actor::engine(),
+            body: yunta_domain::event::EventBody::RunCreated {
+                project: yunta_domain::id::ProjectId::example(),
+                workflow: yunta_domain::id::WorkflowName::parse("ship").unwrap(),
+                workflow_digest: yunta_domain::id::Digest::of_bytes(b"ship"),
+                config: Box::new(yunta_domain::config::Config::default()),
+                base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                inputs: std::collections::BTreeMap::new(),
+                given_gates: std::collections::BTreeMap::new(),
+                work_item_fingerprint: None,
+                effective_level: None,
+            },
+        })
+        .unwrap();
+    rid.as_str().to_string()
 }
 
 async fn raw_send(addr: SocketAddr, raw: &str) -> (u16, String, Vec<u8>) {
@@ -1002,11 +1030,12 @@ async fn gateway_hardening_chunked_json_cap_fail_closed_claims_concurrent_burst_
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
-    let make_jwt = |run_id: &str, max_tokens: u64| {
-        GatewayState::issue_run_token(
+    let make_jwt = |nonce: u128, max_tokens: u64| {
+        let rid = seed_live_run(&disp, nonce);
+        let tok = GatewayState::issue_run_token(
             disp.policy().keypair(),
             &RunTokenClaims {
-                run_id: run_id.into(),
+                run_id: rid.clone(),
                 actor_id: "alice".into(),
                 project: "default".into(),
                 allowed_models: vec!["claude-sonnet-4-6".into()],
@@ -1014,11 +1043,12 @@ async fn gateway_hardening_chunked_json_cap_fail_closed_claims_concurrent_burst_
                 expires_at_ms: now_ms + 60_000,
                 key_id: disp.policy().keypair().key_id().into(),
             },
-        )
+        );
+        (rid, tok)
     };
 
     // 1. Fail-closed validation: non-JSON, missing model, float max_tokens, and multi-field max_tokens.
-    let val_jwt = make_jwt("run-val", 1_000);
+    let (_val_run, val_jwt) = make_jwt(10, 1_000);
     let non_json = http
         .post(format!("{gw_base}/gateway/messages"))
         .bearer_auth(&val_jwt)
@@ -1069,7 +1099,7 @@ async fn gateway_hardening_chunked_json_cap_fail_closed_claims_concurrent_burst_
     assert_eq!(multi_field_bypass.status().as_u16(), 403);
 
     // 2. Chunked JSON response (no Content-Length) still records usage and blocks subsequent calls.
-    let chunk_jwt = make_jwt("run-chunked-json", 1_000);
+    let (chunk_run, chunk_jwt) = make_jwt(11, 1_000);
     let r_chunked = http
         .post(format!("{gw_base}/gateway/messages"))
         .bearer_auth(&chunk_jwt)
@@ -1078,7 +1108,7 @@ async fn gateway_hardening_chunked_json_cap_fail_closed_claims_concurrent_burst_
         .await
         .unwrap();
     assert_eq!(r_chunked.status().as_u16(), 200);
-    assert_eq!(disp.gateway().recorded_tokens("run-chunked-json"), 1_100);
+    assert_eq!(disp.gateway().recorded_tokens(&chunk_run), 1_100);
     let r_after_chunked = http
         .post(format!("{gw_base}/gateway/messages"))
         .bearer_auth(&chunk_jwt)
@@ -1089,7 +1119,7 @@ async fn gateway_hardening_chunked_json_cap_fail_closed_claims_concurrent_burst_
     assert_eq!(r_after_chunked.status().as_u16(), 403);
 
     // 3. Concurrent burst reservation blocks a parallel request exceeding remaining cap.
-    let burst_jwt = make_jwt("run-burst", 1_000);
+    let (burst_run, burst_jwt) = make_jwt(12, 1_000);
     let http_bg = http.clone();
     let gw_url = format!("{gw_base}/gateway/messages");
     let jwt_bg = burst_jwt.clone();
@@ -1122,10 +1152,10 @@ async fn gateway_hardening_chunked_json_cap_fail_closed_claims_concurrent_burst_
 
     burst_gate.notify_one();
     assert_eq!(req1.await.unwrap(), 200);
-    assert_eq!(disp.gateway().recorded_tokens("run-burst"), 150);
+    assert_eq!(disp.gateway().recorded_tokens(&burst_run), 150);
 
     // 4. Upstream 307 redirect is NEVER followed (real provider API key never hits redirect target).
-    let redir_jwt = make_jwt("run-redir", 1_000);
+    let (_redir_run, redir_jwt) = make_jwt(13, 1_000);
     let redir_resp = http
         .post(format!("{gw_base}/gateway/messages"))
         .bearer_auth(&redir_jwt)
@@ -1516,10 +1546,11 @@ async fn gateway_sse_passthrough_normalizes_mixed_case_content_type_and_skips_gz
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
+    let sse_run_gzip = seed_live_run(&disp, 20);
     let sse_jwt = GatewayState::issue_run_token(
         disp.policy().keypair(),
         &RunTokenClaims {
-            run_id: "run-sse-gzip-check".into(),
+            run_id: sse_run_gzip.clone(),
             actor_id: "alice".into(),
             project: "default".into(),
             allowed_models: vec!["claude-sonnet-4-6".into()],
@@ -1599,7 +1630,7 @@ async fn gateway_sse_passthrough_normalizes_mixed_case_content_type_and_skips_gz
         "missing second SSE event: {}",
         String::from_utf8_lossy(&tail)
     );
-    assert_eq!(disp.gateway().recorded_tokens("run-sse-gzip-check"), 40);
+    assert_eq!(disp.gateway().recorded_tokens(&sse_run_gzip), 40);
 
     srv.stop().await;
     upstream_task.abort();

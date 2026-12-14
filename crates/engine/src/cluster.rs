@@ -2,7 +2,7 @@
 //! failover coordination, and Kubernetes ephemeral environment controller backed by
 //! typed `k8s-openapi` resources and the `kube` API client.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -492,8 +492,18 @@ impl K8sEnvManager {
                 self.parallel_limit,
             ));
         };
-        if guard.len() >= usize::try_from(self.parallel_limit).unwrap_or(usize::MAX)
-            && !guard.contains_key(&stack_id)
+        let Ok(reserving) = self.reserving.lock() else {
+            return Err(EnvValidationError::ParallelLimitExceeded(
+                spec.name.clone(),
+                self.parallel_limit,
+            ));
+        };
+        if let Some(existing) = guard.get(&stack_id) {
+            return Ok(existing.clone());
+        }
+        let total = guard.len().saturating_add(reserving.len());
+        if reserving.contains(&stack_id)
+            || total >= usize::try_from(self.parallel_limit).unwrap_or(usize::MAX)
         {
             return Err(EnvValidationError::ParallelLimitExceeded(
                 spec.name.clone(),
@@ -519,6 +529,25 @@ impl K8sEnvManager {
         let (resources, manifests) = build_typed_k8s_resources(run_id, spec, allowed_registries)
             .map_err(|e| e.to_string())?;
         let stack_id = format!("k8s__{run_id}__{}", spec.name);
+        struct K8sReservingGuard {
+            reserving: Arc<Mutex<BTreeSet<String>>>,
+            stack_id: Option<String>,
+        }
+        impl K8sReservingGuard {
+            fn defuse(&mut self) {
+                self.stack_id = None;
+            }
+        }
+        impl Drop for K8sReservingGuard {
+            fn drop(&mut self) {
+                if let Some(id) = self.stack_id.take() {
+                    if let Ok(mut set) = self.reserving.lock() {
+                        set.remove(&id);
+                    }
+                }
+            }
+        }
+
         {
             let guard = self
                 .active
@@ -546,6 +575,10 @@ impl K8sEnvManager {
             }
             reserving.insert(stack_id.clone());
         }
+        let mut reserve_guard = K8sReservingGuard {
+            reserving: Arc::clone(&self.reserving),
+            stack_id: Some(stack_id.clone()),
+        };
 
         let apply_all: Result<(), String> = async {
             if let K8sEnvBackend::Cluster(ref client) = self.backend {
@@ -599,12 +632,7 @@ impl K8sEnvManager {
         }
         .await;
 
-        if let Err(err) = apply_all {
-            if let Ok(mut reserving) = self.reserving.lock() {
-                reserving.remove(&stack_id);
-            }
-            return Err(err);
-        }
+        apply_all?;
 
         let rec = ProvisionedK8sEnv {
             stack_id: stack_id.clone(),
@@ -617,6 +645,7 @@ impl K8sEnvManager {
         if let Ok(mut reserving) = self.reserving.lock() {
             reserving.remove(&stack_id);
         }
+        reserve_guard.defuse();
         guard.insert(stack_id, rec.clone());
         Ok(rec)
     }

@@ -51,6 +51,10 @@ use crate::workspace::{
 /// Capacity of the epoch-tagged broadcast bus carrying daemon push notifications.
 const DESKTOP_NOTIFICATION_CAPACITY: usize = 256;
 
+/// Sentinel generation indicating stale-daemon handoff has not yet completed for the active target.
+#[cfg(unix)]
+const UNCHECKED_HANDOFF_GEN: u64 = u64::MAX;
+
 /// Target daemon endpoint selectable at launch or at runtime in the titlebar switcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonTarget {
@@ -157,6 +161,11 @@ pub trait DesktopTransport: Send + Sync {
         None
     }
 
+    /// Returns any non-error stale-daemon handoff notice tagged with the transport generation.
+    fn handoff_notice(&self) -> Option<(u64, String)> {
+        None
+    }
+
     /// Switches the active daemon target at runtime, incrementing the generation epoch.
     fn switch_target<'a>(
         &'a self,
@@ -208,9 +217,14 @@ pub struct TargetDesktopTransport {
     auto_spawn_idle_exit: String,
     #[cfg(unix)]
     unix_client: tokio::sync::Mutex<UnixSlot>,
+    #[cfg(unix)]
+    unix_connect_lock: tokio::sync::Mutex<()>,
+    #[cfg(unix)]
+    upgrade_checked_gen: AtomicU64,
     wss_client: tokio::sync::Mutex<WssSlot>,
     subscribed_topics: Mutex<BTreeSet<String>>,
     connected_role: RwLock<Option<Role>>,
+    handoff_notice: RwLock<Option<(u64, String)>>,
     notifications_tx: broadcast::Sender<EpochNotification>,
     generation: Arc<AtomicU64>,
 }
@@ -243,9 +257,14 @@ impl TargetDesktopTransport {
             auto_spawn_idle_exit: yunta_client::default_auto_spawn_idle_exit(),
             #[cfg(unix)]
             unix_client: tokio::sync::Mutex::new(None),
+            #[cfg(unix)]
+            unix_connect_lock: tokio::sync::Mutex::new(()),
+            #[cfg(unix)]
+            upgrade_checked_gen: AtomicU64::new(UNCHECKED_HANDOFF_GEN),
             wss_client: tokio::sync::Mutex::new(None),
             subscribed_topics: Mutex::new(BTreeSet::new()),
             connected_role: RwLock::new(None),
+            handoff_notice: RwLock::new(None),
             notifications_tx,
             generation: Arc::new(AtomicU64::new(0)),
         }
@@ -304,42 +323,99 @@ impl TargetDesktopTransport {
         path: &Path,
         auto_start: bool,
     ) -> Result<yunta_client::socket::UnixSocketClient, Box<ProtocolError>> {
-        let mut slot = self.unix_client.lock().await;
-        if self.generation.load(Ordering::Acquire) != expected_gen {
-            return Err(Box::new(daemon_switched_err("before connecting")));
-        }
-        if let Some((slot_gen, existing_path, existing)) = slot.as_ref() {
-            if *slot_gen == expected_gen && existing_path == path && !existing.is_closed() {
-                return Ok(existing.clone());
+        // 1. Fast-path check under short-lived `unix_client` lock.
+        {
+            let mut slot = self.unix_client.lock().await;
+            if self.generation.load(Ordering::Acquire) != expected_gen {
+                return Err(Box::new(daemon_switched_err("before connecting")));
             }
-            *slot = None;
+            if let Some((slot_gen, existing_path, existing)) = slot.as_ref() {
+                if *slot_gen == expected_gen && existing_path == path && !existing.is_closed() {
+                    return Ok(existing.clone());
+                }
+                *slot = None;
+            }
         }
-        if auto_start {
-            yunta_client::socket::ensure_local_daemon_running(
-                path,
-                self.yunta_bin.as_deref(),
-                &self.auto_spawn_idle_exit,
-            )
-            .await
-            .map_err(Box::new)?;
-        }
-        if self.generation.load(Ordering::Acquire) != expected_gen {
-            return Err(Box::new(daemon_switched_err("during auto-start")));
-        }
-        let client = yunta_client::socket::UnixSocketClient::connect(
-            path,
-            "yunta-desktop",
-            env!("CARGO_PKG_VERSION"),
-            Surface::Desktop,
-        )
-        .await
-        .map_err(Box::new)?;
 
+        // 2. Coalesce concurrent connect/handoff attempts for the same generation without
+        //    blocking `switch_target` (which never acquires `unix_connect_lock`).
+        let _connect_guard = self.unix_connect_lock.lock().await;
+
+        // 3. Re-check generation and cached slot after acquiring `unix_connect_lock`.
+        {
+            let mut slot = self.unix_client.lock().await;
+            if self.generation.load(Ordering::Acquire) != expected_gen {
+                return Err(Box::new(daemon_switched_err("before connecting")));
+            }
+            if let Some((slot_gen, existing_path, existing)) = slot.as_ref() {
+                if *slot_gen == expected_gen && existing_path == path && !existing.is_closed() {
+                    return Ok(existing.clone());
+                }
+                *slot = None;
+            }
+        }
+
+        // 4. Connect with single-shot safe idle handoff and generation-aware abort predicate.
+        let opts = yunta_client::socket::LocalDaemonConnectOptions {
+            socket_path: path.to_path_buf(),
+            client_name: "yunta-desktop".to_string(),
+            client_version: env!("CARGO_PKG_VERSION").to_string(),
+            surface: Surface::Desktop,
+            auto_start,
+            auto_spawn_idle_exit: self.auto_spawn_idle_exit.clone(),
+            daemon_exe: self.yunta_bin.clone(),
+            expected_build_id: None,
+            expected_exe_path: None,
+            expected_exe_fingerprint: None,
+            skip_upgrade_check: self.upgrade_checked_gen.load(Ordering::Acquire) == expected_gen,
+            allow_any_exe: false,
+        };
+        let (client, outcome) =
+            match yunta_client::socket::connect_local_daemon_with_handoff(&opts, || {
+                self.generation.load(Ordering::Acquire) != expected_gen
+            })
+            .await
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if self.generation.load(Ordering::Acquire) != expected_gen {
+                        return Err(Box::new(daemon_switched_err("during handshake")));
+                    }
+                    return Err(Box::new(err));
+                }
+            };
+
+        // 5. Fence generation BEFORE mutating any shared state so a concurrent `switch_target`
+        //    is never overwritten by a stale connect attempt.
         if self.generation.load(Ordering::Acquire) != expected_gen {
             return Err(Box::new(daemon_switched_err("during handshake")));
         }
+        self.upgrade_checked_gen
+            .store(expected_gen, Ordering::Release);
+        if let yunta_client::socket::HandoffOutcome::SkippedWarning {
+            server_build,
+            reason,
+            ..
+        } = outcome
+        {
+            let msg = match server_build.as_deref() {
+                Some(sb) => format!(
+                    "Local daemon build '{sb}' differs from current binary ({reason}); run `yunta daemon restart` when ready."
+                ),
+                None => format!(
+                    "Local daemon is an older daemon without build identity ({reason}); run `yunta daemon restart` when ready."
+                ),
+            };
+            if let Ok(mut guard) = self.handoff_notice.write() {
+                if self.generation.load(Ordering::Acquire) == expected_gen {
+                    *guard = Some((expected_gen, msg));
+                }
+            }
+        }
         if let Ok(mut guard) = self.connected_role.write() {
-            *guard = Some(client.server_info().role);
+            if self.generation.load(Ordering::Acquire) == expected_gen {
+                *guard = Some(client.server_info().role);
+            }
         }
 
         self.spawn_notification_forwarder(expected_gen, client.subscribe_notifications());
@@ -359,7 +435,13 @@ impl TargetDesktopTransport {
         if self.generation.load(Ordering::Acquire) != expected_gen {
             return Err(Box::new(daemon_switched_err("before activation")));
         }
-        *slot = Some((expected_gen, path.to_path_buf(), client.clone()));
+        {
+            let mut slot = self.unix_client.lock().await;
+            if self.generation.load(Ordering::Acquire) != expected_gen {
+                return Err(Box::new(daemon_switched_err("before activation")));
+            }
+            *slot = Some((expected_gen, path.to_path_buf(), client.clone()));
+        }
         Ok(client)
     }
 
@@ -596,6 +678,10 @@ impl DesktopTransport for TargetDesktopTransport {
         self.connected_role.read().ok().and_then(|g| *g)
     }
 
+    fn handoff_notice(&self) -> Option<(u64, String)> {
+        self.handoff_notice.read().ok().and_then(|g| g.clone())
+    }
+
     fn switch_target<'a>(
         &'a self,
         target_id: &'a str,
@@ -627,8 +713,13 @@ impl DesktopTransport for TargetDesktopTransport {
             if let Ok(mut role_guard) = self.connected_role.write() {
                 *role_guard = None;
             }
+            if let Ok(mut notice_guard) = self.handoff_notice.write() {
+                *notice_guard = None;
+            }
             #[cfg(unix)]
             {
+                self.upgrade_checked_gen
+                    .store(UNCHECKED_HANDOFF_GEN, Ordering::Release);
                 *self.unix_client.lock().await = None;
             }
             if let Some((_, _, old_ws)) = self.wss_client.lock().await.take() {
@@ -891,8 +982,16 @@ impl DaemonConnection {
                     // best-effort: attach initiatives push stream.
                     let _ = transport.subscribe("initiatives", None).await;
                     let role = transport.connected_role();
+                    let handoff_notice = transport.handoff_notice();
 
-                    Ok::<_, ProtocolError>((runs.items, workflows, projects, daemon_status, role))
+                    Ok::<_, ProtocolError>((
+                        runs.items,
+                        workflows,
+                        projects,
+                        daemon_status,
+                        role,
+                        handoff_notice,
+                    ))
                 })
                 .await;
 
@@ -903,7 +1002,7 @@ impl DaemonConnection {
             cx.update(|cx: &mut App| {
                 let mut synced = false;
                 store.update(cx, |s, cx| match result {
-                    Ok(Ok((runs, workflows, projects, status, role))) => {
+                    Ok(Ok((runs, workflows, projects, status, role, handoff_notice))) => {
                         s.connection_state = ConnectionState::Connected;
                         s.latency_ms = Some(latency);
                         s.daemon_status = status;
@@ -917,7 +1016,13 @@ impl DaemonConnection {
                             s.operational_state = OperationalState::Normal;
                         }
                         s.apply_runs_snapshot(runs);
-                        s.status_notice = None;
+                        s.status_notice =
+                            handoff_notice
+                                .filter(|(g, _)| *g == req_epoch)
+                                .map(|(_, message)| StatusNotice {
+                                    message,
+                                    is_error: false,
+                                });
                         synced = true;
                         cx.notify();
                     }
@@ -1406,6 +1511,7 @@ impl DaemonConnection {
                                 text,
                                 answers,
                                 delegated_actor: None,
+                                expected_revision: None,
                             }),
                         )
                         .await

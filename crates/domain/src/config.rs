@@ -521,6 +521,76 @@ pub struct Config {
     pub ingestion_routes: Vec<IngestionRouteRule>,
 }
 
+impl Config {
+    /// Returns a clone safe to expose over RPC or persist in event logs, redacting any
+    /// embedded username/password credentials inside `upstream_proxy`.
+    #[must_use]
+    pub fn redacted_for_wire(&self) -> Self {
+        let mut out = self.clone();
+        if let Some(ref raw) = out.upstream_proxy {
+            out.upstream_proxy = Some(redact_proxy_credentials(raw));
+        }
+        out
+    }
+}
+
+/// Strips embedded userinfo credentials from a proxy URL before exposing it over RPC or logs.
+#[must_use]
+pub fn redact_proxy_credentials(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            // best-effort: clear embedded proxy username before serialization.
+            let _ = parsed.set_username("");
+            // best-effort: clear embedded proxy password before serialization.
+            let _ = parsed.set_password(None);
+        }
+        return parsed.to_string();
+    }
+    // Fail closed even for malformed proxy strings containing an unencoded `@` inside credentials.
+    if let Some((prefix, host_part)) = trimmed.rsplit_once('@') {
+        if let Some((scheme, _)) = prefix.split_once("://") {
+            return format!("{scheme}://<redacted>@{host_part}");
+        }
+        return format!("<redacted>@{host_part}");
+    }
+    trimmed.to_string()
+}
+
+/// Returns `true` when `raw` is a safe relative repository path for `workspace.warm`:
+/// non-empty, relative, contains at least one normal path component, no `..`, and no
+/// mount-option separator or control characters (`,`, `:`, `\`, `\0`, `\n`, `\r`, `\t`).
+#[must_use]
+pub fn is_valid_warm_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed
+            .chars()
+            .any(|c| matches!(c, ',' | ':' | '\\' | '\0' | '\n' | '\r' | '\t') || c.is_control())
+    {
+        return false;
+    }
+    let path = std::path::Path::new(trimmed);
+    if path.is_absolute() {
+        return false;
+    }
+    let mut has_normal = false;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(_) => has_normal = true,
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return false,
+        }
+    }
+    has_normal
+}
+
 const fn default_true() -> bool {
     true
 }
@@ -767,7 +837,18 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
                     .push(item.as_str("network host")?.to_string());
             }
         }
-        if let Some((_, proxy)) = nmap.get("upstream_proxy") {
+        if let Some((key_span, proxy)) = nmap.get("upstream_proxy") {
+            if scope == ConfigScope::Project {
+                return Err(YamlError::at(
+                    "config_project_upstream_proxy",
+                    *key_span,
+                    "project configuration cannot set `network.upstream_proxy`",
+                    Some(
+                        "configure corporate upstream proxies in machine, organization, or person config instead"
+                            .to_string(),
+                    ),
+                ));
+            }
             layer.config.upstream_proxy = Some(proxy.as_str("network.upstream_proxy")?.to_string());
         }
     }
@@ -1436,7 +1517,18 @@ fn parse_workspace(node: &YamlNode, ws: &mut WorkspaceConfig) -> Result<(), Yaml
     )?;
     if let Some((_, warm)) = map.get("warm") {
         for item in warm.as_seq("workspace.warm")? {
-            ws.warm.push(item.as_str("warm path")?.to_string());
+            let raw = item.as_str("warm path")?;
+            if !is_valid_warm_path(raw) {
+                return Err(YamlError::at(
+                    "config_invalid_warm_path",
+                    item.span,
+                    format!(
+                        "invalid `workspace.warm` path `{raw}`: must be a relative path inside the repository without `..`, `,`, `:`, `\\`, or control characters"
+                    ),
+                    Some("use a clean relative repository directory such as `target` or `node_modules`".to_string()),
+                ));
+            }
+            ws.warm.push(raw.trim().to_string());
         }
     }
     if let Some((_, vars)) = map.get("vars") {
@@ -2110,6 +2202,9 @@ fn path_allow_subsumed_by(candidate: &str, upper: &str) -> bool {
         if has_glob_meta(&u) {
             return crate::expr::glob_matches_literal_sep(&u, &c).unwrap_or(false);
         }
+        if u == "/" {
+            return c.starts_with('/');
+        }
         return c
             .strip_prefix(u.as_str())
             .is_some_and(|rest| rest.starts_with('/'));
@@ -2119,8 +2214,14 @@ fn path_allow_subsumed_by(candidate: &str, upper: &str) -> bool {
     if u == "**" {
         return true;
     }
+    if u == "/" {
+        return c.starts_with('/');
+    }
     if let Some(prefix) = u.strip_suffix("/**") {
         if !has_glob_meta(prefix) {
+            if prefix.is_empty() {
+                return c.starts_with('/');
+            }
             return c == prefix || c.starts_with(&format!("{prefix}/"));
         }
     }
@@ -2488,8 +2589,14 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
                 had_network_ceiling = true;
             }
         }
-        if let Some(proxy) = &c.upstream_proxy {
-            out.upstream_proxy = Some(proxy.clone());
+        if layer.scope != Some(ConfigScope::Project) {
+            if let Some(proxy) = &c.upstream_proxy {
+                // Upper layers (machine / organization / person) pin the outbound corporate proxy so
+                // lower layers cannot redirect session egress away from an upper proxy.
+                if out.upstream_proxy.is_none() {
+                    out.upstream_proxy = Some(proxy.clone());
+                }
+            }
         }
         if layer.explicit_env_pass {
             out.env_pass = c.env_pass.clone();
@@ -2830,5 +2937,70 @@ permissions:
             .permissions
             .commands_deny
             .contains(&"*".to_string()));
+
+        // Upper-layer `/` root allows narrowing to `/etc` and `/etc/*`, and upper `upstream_proxy`
+        // cannot be replaced by lower project layers.
+        assert!(path_allow_subsumed_by("/etc", "/"));
+        assert!(path_allow_subsumed_by("/etc/hosts", "/"));
+        assert!(path_allow_subsumed_by("/etc/*", "/"));
+        assert!(!path_allow_subsumed_by("relative/path", "/"));
+
+        let org_proxy = parse_config(
+            "version: 1\nnetwork:\n  upstream_proxy: http://org-proxy.corp:3128\n",
+            ConfigScope::Organization,
+        )
+        .unwrap();
+        let person_proxy = parse_config(
+            "version: 1\nnetwork:\n  upstream_proxy: http://person-proxy.corp:8080\n",
+            ConfigScope::Person,
+        )
+        .unwrap();
+        let resolved_proxy = resolve_layers(&[org_proxy, person_proxy]);
+        assert_eq!(
+            resolved_proxy.upstream_proxy.as_deref(),
+            Some("http://org-proxy.corp:3128")
+        );
+
+        let proj_proxy_err = parse_config(
+            "version: 1\nnetwork:\n  upstream_proxy: http://project-override.invalid:9999\n",
+            ConfigScope::Project,
+        )
+        .expect_err("project config must never be allowed to set network.upstream_proxy");
+        assert_eq!(proj_proxy_err.rule, "config_project_upstream_proxy");
+
+        // `workspace.warm` rejects mount-option injection (`:`, `,`, `\`), absolute paths, and `..`.
+        for bad in ["c:/etc", "/etc", "a,b", "../secret", "dir\\sub", ".", ""] {
+            let yaml = format!("version: 1\nworkspace:\n  warm: ['{bad}']\n");
+            let err = parse_config(&yaml, ConfigScope::Project)
+                .expect_err(&format!("warm path `{bad}` must be rejected"));
+            assert_eq!(err.rule, "config_invalid_warm_path");
+        }
+        let ok_warm = parse_config(
+            "version: 1\nworkspace:\n  warm: ['  target  ', ./node_modules]\n",
+            ConfigScope::Project,
+        )
+        .expect("clean relative warm paths must parse");
+        assert_eq!(
+            ok_warm.config.workspace.warm,
+            vec!["target".to_string(), "./node_modules".to_string()]
+        );
+
+        // `redacted_for_wire` strips embedded credentials from `upstream_proxy` (both valid URLs
+        // and malformed strings with an unencoded `@` inside credentials).
+        let cred_cfg = Config {
+            upstream_proxy: Some("http://corp:s3cr3t@proxy.corp:3128".to_string()),
+            ..Config::default()
+        };
+        let wire = cred_cfg.redacted_for_wire();
+        assert_eq!(
+            wire.upstream_proxy.as_deref(),
+            Some("http://proxy.corp:3128/")
+        );
+        assert!(!wire.upstream_proxy.as_deref().unwrap().contains("s3cr3t"));
+        let bad_at = redact_proxy_credentials("http://user:p@ss@proxy.corp:badport");
+        assert!(
+            !bad_at.contains("p@ss") && bad_at.contains("<redacted>@proxy.corp:badport"),
+            "malformed @-containing proxy string must be masked: {bad_at}"
+        );
     }
 }

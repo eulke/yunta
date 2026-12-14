@@ -291,6 +291,7 @@ pub fn all_stories() -> Vec<Story> {
         pull_request: None,
         receipt: None,
         worker_recovery: None,
+        work_item_fingerprint: None,
     };
 
     let graph = WorkflowGraphView {
@@ -338,6 +339,9 @@ pub fn all_stories() -> Vec<Story> {
                     rule: "known-names".into(),
                     message: "unknown runner `ghost`".into(),
                     fix: "define `ghost` under `runners:` in config".into(),
+                    line: Some(12),
+                    column: Some(5),
+                    length: Some(5),
                 }],
             }),
         },
@@ -373,6 +377,8 @@ pub fn all_stories() -> Vec<Story> {
                 socket_path: "/tmp/yunta.sock".into(),
                 build_id: None,
                 exe_path: None,
+                exe_fingerprint: None,
+                instance_id: None,
                 active_clients: 1,
                 failed_deliveries: 0,
             }),

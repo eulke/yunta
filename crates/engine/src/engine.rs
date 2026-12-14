@@ -80,6 +80,19 @@ use crate::workflows::{sha256_hex, WorkflowStore};
 /// Injected clock closure so tests run deterministically with zero wall-clock sleeps.
 pub type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 
+/// Optional composition-root renderer producing the pull request body Markdown from a canonical
+/// [`Receipt`] and run event log without introducing presentation crate dependencies in `yunta-engine`.
+pub type ReceiptBodyRenderer =
+    Arc<dyn Fn(&Receipt, &Digest, &str, &[Event]) -> String + Send + Sync>;
+
+/// Optional gateway session hook minting a short-lived run token and gateway endpoint for live
+/// provider sessions. Returns `(gateway_base_url, auth_header_name, jwt_token)` when enabled.
+pub type GatewayTokenHook = Arc<
+    dyn Fn(&RunId, &SessionId, &str, &str, &str, u64, i64) -> Option<(String, String, String)>
+        + Send
+        + Sync,
+>;
+
 /// Resolves the configured git remote URL for `project_root` via [`yunta_workspace::git::HermeticGit`],
 /// cleaning up its temporary scratch directory before returning.
 pub fn resolve_git_remote_url(project_root: &Path, remote: &str) -> Option<String> {
@@ -303,9 +316,12 @@ pub struct Engine {
     provider_factory: Mutex<ProviderFactory>,
     voice_sink: Mutex<Option<VoiceSink>>,
     run_event_sink: Arc<Mutex<Option<RunEventSink>>>,
+    receipt_renderer: Arc<Mutex<Option<ReceiptBodyRenderer>>>,
+    gateway_token_hook: Arc<Mutex<Option<GatewayTokenHook>>>,
     run_prs: Mutex<BTreeMap<RunId, u64>>,
     worker_control_signals: Mutex<BTreeMap<RunId, Vec<yunta_domain::cluster::WorkerControlSignal>>>,
     external_sandbox: bool,
+    remote_mode: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Engine {
@@ -413,9 +429,12 @@ impl Engine {
             provider_factory: Mutex::new(default_provider_factory()),
             voice_sink: Mutex::new(None),
             run_event_sink: Arc::new(Mutex::new(None)),
+            receipt_renderer: Arc::new(Mutex::new(None)),
+            gateway_token_hook: Arc::new(Mutex::new(None)),
             run_prs: Mutex::new(BTreeMap::new()),
             worker_control_signals: Mutex::new(BTreeMap::new()),
             external_sandbox,
+            remote_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -481,10 +500,26 @@ impl Engine {
             provider_factory: Mutex::new(provider_factory),
             voice_sink: Mutex::new(voice_sink),
             run_event_sink: Arc::clone(&self.run_event_sink),
+            receipt_renderer: Arc::clone(&self.receipt_renderer),
+            gateway_token_hook: Arc::clone(&self.gateway_token_hook),
             run_prs: Mutex::new(BTreeMap::new()),
             worker_control_signals: Mutex::new(BTreeMap::new()),
             external_sandbox: self.external_sandbox,
+            remote_mode: Arc::clone(&self.remote_mode),
         })
+    }
+
+    /// Marks this engine (and its shared peer-project engines) as serving a remote listener so
+    /// post-restart workflow path rehydration never resolves host `WorkflowPlace::Person` files.
+    pub fn set_remote_mode(&self, enabled: bool) {
+        self.remote_mode
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Returns whether this engine is serving a remote listener.
+    #[must_use]
+    pub fn is_remote_mode(&self) -> bool {
+        self.remote_mode.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Replaces the provider runtime factory (defaults to real [`yunta_providers::driver_for_kind`]).
@@ -515,6 +550,61 @@ impl Engine {
         if let Ok(mut guard) = self.spend_hook.lock() {
             *guard = Some(hook);
         }
+    }
+
+    /// Registers a presentation-layer PR receipt Markdown renderer supplied by the composition root.
+    pub fn set_receipt_renderer(&self, renderer: ReceiptBodyRenderer) {
+        if let Ok(mut guard) = self.receipt_renderer.lock() {
+            *guard = Some(renderer);
+        }
+    }
+
+    /// Renders a PR receipt body through the registered renderer if present.
+    pub(crate) fn render_receipt_pr_body(
+        &self,
+        receipt: &Receipt,
+        receipt_digest: &Digest,
+        wf_name: &str,
+        events: &[Event],
+    ) -> Option<String> {
+        let renderer = self.receipt_renderer.lock().ok().and_then(|g| g.clone())?;
+        Some(renderer(receipt, receipt_digest, wf_name, events))
+    }
+
+    /// Registers a model-gateway token hook minting short-lived EdDSA JWT credentials for live sessions.
+    pub fn set_gateway_token_hook(&self, hook: GatewayTokenHook) {
+        if let Ok(mut guard) = self.gateway_token_hook.lock() {
+            *guard = Some(hook);
+        }
+    }
+
+    /// Mints a short-lived gateway credential `(gateway_base_url, auth_header, jwt_token)` when
+    /// the included model gateway is active.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mint_gateway_session_token(
+        &self,
+        run_id: &RunId,
+        session_id: &SessionId,
+        project_id: &str,
+        actor_id: &str,
+        provider_kind: &str,
+        max_tokens: u64,
+        ttl_ms: i64,
+    ) -> Option<(String, String, String)> {
+        let hook = self
+            .gateway_token_hook
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())?;
+        hook(
+            run_id,
+            session_id,
+            project_id,
+            actor_id,
+            provider_kind,
+            max_tokens,
+            ttl_ms,
+        )
     }
 
     /// Resolves the persisted spend-accounting project key for `run_id`, falling back to `fallback`.
@@ -757,7 +847,10 @@ impl Engine {
             EventBody::RunCreated { workflow, .. } => Some(workflow.clone()),
             _ => None,
         })?;
-        let (_, path) = self.workflows.resolve_path(wf_name.as_str(), None).ok()?;
+        let (_, path) = self
+            .workflows
+            .resolve_path_scoped(wf_name.as_str(), None, !self.is_remote_mode())
+            .ok()?;
         if let Ok(mut m) = self.run_workflow_paths.lock() {
             m.insert(run_id.clone(), path.clone());
         }
@@ -1727,6 +1820,28 @@ impl Engine {
         preloaded_config: Option<(Arc<Config>, Option<u64>)>,
         audit_row: Option<(i64, String, String, String)>,
     ) -> Result<(IngestionSubmitResult, bool), ProtocolError> {
+        self.ingest_work_item_with_config_scoped(
+            params,
+            policy,
+            actor,
+            preloaded_config,
+            audit_row,
+            true,
+        )
+        .await
+    }
+
+    /// Variant of [`Self::ingest_work_item_with_config`] that excludes host `WorkflowPlace::Person`
+    /// workflows and person-installed packs when `allow_person` is `false` (remote servers).
+    pub async fn ingest_work_item_with_config_scoped(
+        self: &Arc<Self>,
+        params: &IngestionSubmitParams,
+        policy: Option<&OrgPolicy>,
+        actor: Actor,
+        preloaded_config: Option<(Arc<Config>, Option<u64>)>,
+        audit_row: Option<(i64, String, String, String)>,
+        allow_person: bool,
+    ) -> Result<(IngestionSubmitResult, bool), ProtocolError> {
         let permit = Arc::clone(&self.ingest_permits)
             .acquire_owned()
             .await
@@ -1742,6 +1857,7 @@ impl Engine {
                 policy_owned.as_ref(),
                 &actor_for_prep,
                 preloaded_config,
+                allow_person,
             )
         })
         .await
@@ -1752,12 +1868,48 @@ impl Engine {
             _ => (prep.prepared, false),
         };
 
-        let (dedup, _appended_follow_up) = self.commit_prepared_ingest_group(prepared).await?;
+        if let Some(req_txt) = prep.request_text.as_ref() {
+            if let Ok(mut map) = self.requests.lock() {
+                map.insert(prep.candidate_run_id.clone(), req_txt.clone());
+            }
+        }
+        if let Ok(mut map) = self.run_workflows.lock() {
+            map.insert(prep.candidate_run_id.clone(), prep.checked.clone());
+        }
+        if let Ok(mut map) = self.run_workflow_paths.lock() {
+            map.insert(prep.candidate_run_id.clone(), prep.wf_path.clone());
+        }
+
+        let commit_res = self.commit_prepared_ingest_group(prepared).await;
+        let (dedup, _appended_follow_up) = match commit_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Ok(mut map) = self.requests.lock() {
+                    map.remove(&prep.candidate_run_id);
+                }
+                if let Ok(mut map) = self.run_workflows.lock() {
+                    map.remove(&prep.candidate_run_id);
+                }
+                if let Ok(mut map) = self.run_workflow_paths.lock() {
+                    map.remove(&prep.candidate_run_id);
+                }
+                return Err(err);
+            }
+        };
         if let IncidentCheck::Deduplicated {
             active_run_id,
             occurrence_count,
         } = dedup
         {
+            if let Ok(mut map) = self.requests.lock() {
+                map.remove(&prep.candidate_run_id);
+            }
+            if let Ok(mut map) = self.run_workflows.lock() {
+                map.remove(&prep.candidate_run_id);
+            }
+            if let Ok(mut map) = self.run_workflow_paths.lock() {
+                map.remove(&prep.candidate_run_id);
+            }
             return Ok((
                 IngestionSubmitResult {
                     accepted: false,
@@ -1771,17 +1923,6 @@ impl Engine {
             ));
         }
 
-        if let Some(req_txt) = prep.request_text {
-            if let Ok(mut map) = self.requests.lock() {
-                map.insert(prep.candidate_run_id.clone(), req_txt);
-            }
-        }
-        if let Ok(mut map) = self.run_workflows.lock() {
-            map.insert(prep.candidate_run_id.clone(), prep.checked);
-        }
-        if let Ok(mut map) = self.run_workflow_paths.lock() {
-            map.insert(prep.candidate_run_id.clone(), prep.wf_path);
-        }
         self.emit_run_event(&prep.candidate_run_id);
 
         if prep.needs_drive {
@@ -1936,7 +2077,9 @@ impl Engine {
             return Ok(());
         };
         let mut findings = self.packs.audit_with_policy(false, Some(org))?;
-        findings.extend(self.packs.audit_with_policy(true, Some(org))?);
+        if !self.is_remote_mode() {
+            findings.extend(self.packs.audit_with_policy(true, Some(org))?);
+        }
         if !findings.is_empty() {
             return Err(ProtocolError::new(
                 ErrorCode::Forbidden,
@@ -1953,6 +2096,7 @@ impl Engine {
         policy: Option<&OrgPolicy>,
         actor: &Actor,
         preloaded_config: Option<(Arc<Config>, Option<u64>)>,
+        allow_person: bool,
     ) -> Result<PreparedIngestion, ProtocolError> {
         let env = &params.envelope;
         let effective_policy = policy.cloned().or_else(|| self.active_policy());
@@ -1990,7 +2134,9 @@ impl Engine {
         // Resolve workflow source and validate untrusted-input & organization policy rules
         // before allocating an incident slot. Read `active_policy` once so config clamping,
         // policy validation, ask-floor enforcement, and cache eligibility observe one snapshot.
-        let (src_view, mut wf, wf_path) = self.workflows.get_with_path(wf_name_raw, None)?;
+        let (src_view, mut wf, wf_path) =
+            self.workflows
+                .get_with_path_scoped(wf_name_raw, None, allow_person)?;
         let mut cfg = (*raw_cfg_arc).clone();
         if let Some(org) = effective_policy.as_ref() {
             apply_policy_to_config(&mut cfg, org);
@@ -2031,10 +2177,12 @@ impl Engine {
                             ));
                         }
                     }
-                    let check = self.workflows.check_source_with_profile(
+                    let check = self.workflows.check_source_with_context_scoped(
                         &src_view.source,
                         &cfg,
+                        Some(&wf_path),
                         CheckProfile::UntrustedSafe,
+                        allow_person,
                     );
                     if !check.ok {
                         let msg = check
@@ -2090,9 +2238,12 @@ impl Engine {
                 }
             }
             None => {
-                let check_ctx =
-                    self.workflows
-                        .build_check_context(&wf, Some(&wf_path), CheckProfile::Standard);
+                let check_ctx = self.workflows.build_check_context_scoped(
+                    &wf,
+                    Some(&wf_path),
+                    CheckProfile::Standard,
+                    allow_person,
+                );
                 let checked = check_workflow(wf, &cfg, &check_ctx).map_err(|diags| {
                     let msg = diags
                         .iter()
@@ -2147,7 +2298,7 @@ impl Engine {
                 project: project_typed,
                 workflow: wf_typed,
                 workflow_digest: wf_digest.clone(),
-                config: Box::new(cfg),
+                config: Box::new(cfg.redacted_for_wire()),
                 base_sha,
                 inputs,
                 given_gates: BTreeMap::new(),
@@ -2267,7 +2418,11 @@ impl Engine {
     /// Loads the unclamped layered config as a cached [`Arc<Config>`] alongside its revision counter.
     pub fn load_raw_config_with_rev_arc(&self) -> (Arc<Config>, Option<u64>) {
         let machine = std::fs::read(Path::new("/etc/yunta/config.yaml")).ok();
-        let person = std::fs::read(self.person_root.join("config.yaml")).ok();
+        let person = if self.is_remote_mode() {
+            None
+        } else {
+            std::fs::read(self.person_root.join("config.yaml")).ok()
+        };
         let project = std::fs::read(self.project_root.join(".yunta/config.yaml")).ok();
 
         if let Ok(guard) = self.config_cache.lock() {
@@ -2341,13 +2496,26 @@ impl Engine {
 
     /// Validates `req` without mutating state or starting any session.
     pub fn preflight(&self, req: &RunRequest) -> Result<PreflightReport, ProtocolError> {
+        self.preflight_scoped(req, true)
+    }
+
+    /// Validates `req` without mutating state or starting any session, excluding host
+    /// `WorkflowPlace::Person` workflows and person packs when `allow_person` is `false`.
+    pub fn preflight_scoped(
+        &self,
+        req: &RunRequest,
+        allow_person: bool,
+    ) -> Result<PreflightReport, ProtocolError> {
         let mut errors = Vec::new();
         let warnings = Vec::new();
 
         let cfg = self.load_config();
         let active_policy = self.active_policy();
-        match self.workflows.get(&req.workflow, None) {
-            Ok((src_view, wf)) => {
+        match self
+            .workflows
+            .get_with_path_scoped(&req.workflow, None, allow_person)
+        {
+            Ok((src_view, wf, wf_path)) => {
                 if let Some(pol) = active_policy.as_ref() {
                     if let Err(err) = validate_policy_for_run(&wf, &cfg, self.external_sandbox, pol)
                     {
@@ -2358,16 +2526,12 @@ impl Engine {
                         ));
                     }
                 }
-                let wf_path = self
-                    .workflows
-                    .resolve_path(&req.workflow, None)
-                    .ok()
-                    .map(|(_, p)| p);
-                let check = self.workflows.check_source_with_context(
+                let check = self.workflows.check_source_with_context_scoped(
                     &src_view.source,
                     &cfg,
-                    wf_path.as_deref(),
+                    Some(&wf_path),
                     CheckProfile::Standard,
+                    allow_person,
                 );
                 if !check.ok {
                     for d in check.diagnostics {
@@ -2428,6 +2592,19 @@ impl Engine {
         project_key: Option<&str>,
         actor: Actor,
     ) -> Result<RunView, ProtocolError> {
+        self.start_run_for_project_scoped(req, project_key, actor, true)
+            .await
+    }
+
+    /// Variant of [`Self::start_run_for_project`] that excludes host `WorkflowPlace::Person`
+    /// workflows and person-installed packs when `allow_person` is `false` (remote servers).
+    pub async fn start_run_for_project_scoped(
+        &self,
+        req: &RunRequest,
+        project_key: Option<&str>,
+        actor: Actor,
+        allow_person: bool,
+    ) -> Result<RunView, ProtocolError> {
         if let Some(key) = &req.idempotency_key {
             if let Ok(map) = self.idempotency.lock() {
                 if let Some(existing_id) = map.get(key) {
@@ -2445,7 +2622,9 @@ impl Engine {
             ));
         }
 
-        let (src_view, mut wf, wf_path) = self.workflows.get_with_path(&req.workflow, None)?;
+        let (src_view, mut wf, wf_path) =
+            self.workflows
+                .get_with_path_scoped(&req.workflow, None, allow_person)?;
         let mut effective_gates = req.gates.clone();
         let active_pol = self.active_policy();
         if let Some(pol) = active_pol.as_ref() {
@@ -2484,9 +2663,12 @@ impl Engine {
         } else {
             None
         };
-        let check_ctx =
-            self.workflows
-                .build_check_context(&wf, Some(&wf_path), CheckProfile::Standard);
+        let check_ctx = self.workflows.build_check_context_scoped(
+            &wf,
+            Some(&wf_path),
+            CheckProfile::Standard,
+            allow_person,
+        );
         let checked = check_workflow(wf, &cfg, &check_ctx).map_err(|diags| {
             let msg = diags
                 .iter()
@@ -2546,7 +2728,7 @@ impl Engine {
                 project: project_id,
                 workflow: wf_name,
                 workflow_digest: wf_digest.clone(),
-                config: Box::new(cfg),
+                config: Box::new(cfg.redacted_for_wire()),
                 base_sha: effective_base,
                 inputs,
                 given_gates: effective_gates,
@@ -2554,7 +2736,29 @@ impl Engine {
                 effective_level: frozen_effective_level,
             },
         };
-        self.append_event(&created)?;
+        if let Some(r) = &req.request {
+            if let Ok(mut map) = self.requests.lock() {
+                map.insert(run_id.clone(), r.clone());
+            }
+        }
+        if let Ok(mut map) = self.run_workflows.lock() {
+            map.insert(run_id.clone(), checked);
+        }
+        if let Ok(mut map) = self.run_workflow_paths.lock() {
+            map.insert(run_id.clone(), wf_path);
+        }
+        if let Err(err) = self.append_event(&created) {
+            if let Ok(mut map) = self.requests.lock() {
+                map.remove(&run_id);
+            }
+            if let Ok(mut map) = self.run_workflows.lock() {
+                map.remove(&run_id);
+            }
+            if let Ok(mut map) = self.run_workflow_paths.lock() {
+                map.remove(&run_id);
+            }
+            return Err(err);
+        }
         // best-effort: record workflow blob reachability for garbage collection.
         let _ = self
             .store
@@ -2576,17 +2780,6 @@ impl Engine {
             if let Ok(mut map) = self.idempotency.lock() {
                 map.insert(key.clone(), run_id.clone());
             }
-        }
-        if let Some(r) = &req.request {
-            if let Ok(mut map) = self.requests.lock() {
-                map.insert(run_id.clone(), r.clone());
-            }
-        }
-        if let Ok(mut map) = self.run_workflows.lock() {
-            map.insert(run_id.clone(), checked);
-        }
-        if let Ok(mut map) = self.run_workflow_paths.lock() {
-            map.insert(run_id.clone(), wf_path);
         }
 
         self.drive_run(&run_id, actor).await?;
@@ -2775,14 +2968,25 @@ impl Engine {
                             },
                         )?;
                     }
-                    Step::OpenFailureDecision { node, menu, .. } => {
+                    Step::OpenFailureDecision {
+                        node,
+                        failure,
+                        menu,
+                        ..
+                    } => {
                         let dec_id = self.next_decision_id();
+                        let decision_kind =
+                            if matches!(failure, yunta_domain::event::Failure::Cap { .. }) {
+                                DecisionKind::Cap
+                            } else {
+                                DecisionKind::Failure
+                            };
                         self.append_next(
                             run_id,
                             Actor::engine(),
                             EventBody::DecisionOpened {
                                 decision: dec_id,
-                                decision_kind: DecisionKind::Failure,
+                                decision_kind,
                                 node,
                                 menu,
                                 commit: Some(state.head_commit.clone()),
@@ -3263,6 +3467,34 @@ impl Engine {
             _ => None,
         };
 
+        let cap_grant_spec =
+            if open_dec.kind == DecisionKind::Cap && params.option.as_str() == "grant" {
+                let (cap, failed_limit) = events
+                    .iter()
+                    .rev()
+                    .find_map(|ev| match &ev.body {
+                        EventBody::NodeFailed {
+                            node,
+                            failure: yunta_domain::event::Failure::Cap { cap, allowed, .. },
+                            ..
+                        } if node == &open_dec.node => Some((*cap, *allowed)),
+                        _ => None,
+                    })
+                    .unwrap_or((CapKind::Tokens, 1));
+                let amount = params
+                    .text
+                    .as_deref()
+                    .and_then(|raw| raw.trim().parse::<u64>().ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or_else(|| failed_limit.max(1));
+                if cap == CapKind::Tokens {
+                    self.enforce_org_token_cap_for_grant(&params.run_id, amount)?;
+                }
+                Some((cap, amount))
+            } else {
+                None
+            };
+
         let resolved_body = EventBody::DecisionResolved {
             decision: params.decision_id.clone(),
             option: params.option.clone(),
@@ -3471,7 +3703,40 @@ impl Engine {
                     }
                 }
             }
-            DecisionKind::Questions | DecisionKind::JudgeChange | DecisionKind::Cap => {}
+            DecisionKind::Cap => {
+                if params.option.as_str() == "stop" {
+                    let cap = events
+                        .iter()
+                        .rev()
+                        .find_map(|ev| match &ev.body {
+                            EventBody::NodeFailed {
+                                node,
+                                failure: yunta_domain::event::Failure::Cap { cap, .. },
+                                ..
+                            } if node == &open_dec.node => Some(*cap),
+                            _ => None,
+                        })
+                        .unwrap_or(CapKind::Tokens);
+                    crate::exec_loop::judge::execute_release_tree(self, &params.run_id, &state)?;
+                    self.release_all_leases_for_run(&params.run_id);
+                    self.append_next(
+                        &params.run_id,
+                        actor,
+                        EventBody::RunStopped {
+                            reason: StopReason::Cap { cap },
+                        },
+                    )?;
+                    return self.get_run(&params.run_id);
+                }
+                if let Some((cap, amount)) = cap_grant_spec {
+                    self.append_next(
+                        &params.run_id,
+                        actor.clone(),
+                        EventBody::GrantRecorded { cap, amount },
+                    )?;
+                }
+            }
+            DecisionKind::Questions | DecisionKind::JudgeChange => {}
         }
 
         self.drive_run(&params.run_id, actor).await?;
@@ -4351,7 +4616,9 @@ impl Engine {
             .fold(0u64, |acc, (_, sz)| acc.saturating_add(*sz));
         // Commit DB run deletion and the `RunsPruned` public event atomically BEFORE
         // best-effort filesystem worktree/blob reclamation so failed DB commits never
-        // destroy live run artifacts; the event records the planned cleanup targets.
+        // destroy live run artifacts. Because filesystem cleanup follows the DB commit,
+        // the event labels filesystem counts explicitly as `planned_*` rather than
+        // overstating them as already-reclaimed.
         let event_meta = public_event_kind.map(|kind| {
             let at_ms = (self.clock)().as_millis();
             (
@@ -4360,10 +4627,11 @@ impl Engine {
                 serde_json::json!({
                     "event": kind,
                     "include_finished": params.include_finished,
-                    "removed_trees": planned_trees,
-                    "removed_branches": planned_branches,
-                    "removed_blobs": candidate_blobs.len(),
-                    "reclaimed_bytes": planned_reclaimed_bytes,
+                    "reclamation": "planned",
+                    "planned_trees": planned_trees,
+                    "planned_branches": planned_branches,
+                    "planned_blobs": candidate_blobs.len(),
+                    "planned_reclaimed_bytes": planned_reclaimed_bytes,
                 }),
             )
         });
@@ -4501,7 +4769,13 @@ impl Engine {
             .requests
             .lock()
             .ok()
-            .and_then(|m| m.get(run_id).cloned());
+            .and_then(|m| m.get(run_id).cloned())
+            .or_else(|| {
+                events.iter().find_map(|ev| match &ev.body {
+                    EventBody::RunCreated { inputs, .. } => inputs.get("request").cloned(),
+                    _ => None,
+                })
+            });
         Ok(project_run_view(run_id, &events, wf.as_ref(), req))
     }
 
@@ -4510,6 +4784,40 @@ impl Engine {
     #[must_use]
     pub fn run_status_counts(&self) -> (usize, usize) {
         self.run_counts.snapshot()
+    }
+
+    /// Returns `true` only when `run_id` exists in durable storage and is still active
+    /// (`Running` or `Waiting`, since in-flight tool-call turns and parallel task waves
+    /// continue finishing their active provider turn while a decision is open). Rejects
+    /// `Stopped`, `Finished`, `Closed`, and missing runs immediately.
+    #[must_use]
+    pub fn is_run_live(&self, run_id: &str) -> bool {
+        matches!(
+            self.store.get_run_status(run_id),
+            Ok(Some(ref s))
+                if s == yunta_domain::event::RunStatus::Running.as_str()
+                    || s == yunta_domain::event::RunStatus::Waiting.as_str()
+        )
+    }
+
+    /// Returns cumulative tokens already recorded in the durable event log for `run_id`
+    /// (`TurnFinished` events), so gateway run-token caps survive daemon restarts.
+    #[must_use]
+    pub fn persisted_run_tokens(&self, run_id: &str) -> u64 {
+        let Ok(parsed) = RunId::parse(run_id) else {
+            return 0;
+        };
+        let Ok(events) = self.store.events_for_run(&parsed) else {
+            return 0;
+        };
+        events.iter().fold(0u64, |acc, ev| match &ev.body {
+            EventBody::TurnFinished { usage, .. } => acc
+                .saturating_add(usage.uncached_input)
+                .saturating_add(usage.cache_write)
+                .saturating_add(usage.cache_read)
+                .saturating_add(usage.output),
+            _ => acc,
+        })
     }
 
     /// Lists all runs in the store as [`RunView`] snapshots.
@@ -5127,9 +5435,11 @@ impl Engine {
                                         d.report == yunta_domain::config::CommandReportFormat::JunitXml
                                     }),
                                     flake_sensitive: cmd_spec.is_some_and(|d| d.flake_sensitive),
-                                    repeatable: cmd_spec.is_none_or(|d| d.repeatable),
-                                    environment: cmd_spec
-                                        .and_then(|d| d.environment.as_ref())
+                                    repeatable: cmd_spec.is_some_and(|d| d.repeatable),
+                                    environment: c
+                                        .environment
+                                        .as_ref()
+                                        .or_else(|| cmd_spec.and_then(|d| d.environment.as_ref()))
                                         .map(|e| e.as_str().to_string()),
                                 });
                             }
@@ -5138,17 +5448,29 @@ impl Engine {
                 }
             }
             if let Ok(events) = self.events_for_run(&parent_id) {
+                let accepted_contested =
+                    crate::exec_loop::collect_accepted_contested_criteria(&events);
                 let (plan, spec) = crate::exec_loop::prompt::latest_plan_and_spec(self, &events);
                 if let Some(tasks_doc) = plan {
                     for task in &tasks_doc.tasks {
-                        specs.extend(crate::exec_loop::closing::task_check_specs(
-                            task,
-                            &cfg,
-                            spec.as_ref(),
-                        ));
+                        for spec_item in
+                            crate::exec_loop::closing::task_check_specs(task, &cfg, spec.as_ref())
+                        {
+                            if !crate::exec_loop::is_non_contestable_criterion(
+                                &spec_item.id,
+                                spec_item.is_guard,
+                            ) && accepted_contested.contains(&spec_item.id)
+                            {
+                                continue;
+                            }
+                            specs.push(spec_item);
+                        }
                         for (id, needle, in_glob, _) in
                             crate::exec_loop::closing::task_gone_specs(task)
                         {
+                            if accepted_contested.contains(&id) {
+                                continue;
+                            }
                             gone_checks.push((id, needle, in_glob));
                         }
                     }
@@ -5307,12 +5629,16 @@ impl Engine {
                         Ok(outcome) if outcome.passed => {}
                         Ok(outcome) => {
                             for v in &outcome.verdicts {
-                                if v.status != yunta_exec::judge::CheckStatus::Green {
+                                if matches!(
+                                    v.status,
+                                    yunta_exec::judge::CheckStatus::Red
+                                        | yunta_exec::judge::CheckStatus::NoResult
+                                ) {
                                     let status_label = match v.status {
-                                        yunta_exec::judge::CheckStatus::Green => "green",
                                         yunta_exec::judge::CheckStatus::Red => "red",
                                         yunta_exec::judge::CheckStatus::NoResult => "no_result",
-                                        yunta_exec::judge::CheckStatus::Skipped => "skipped",
+                                        yunta_exec::judge::CheckStatus::Green
+                                        | yunta_exec::judge::CheckStatus::Skipped => continue,
                                     };
                                     failures.push(format!("{} ({status_label})", v.id));
                                 }
@@ -5373,9 +5699,14 @@ impl Engine {
             .unwrap_or_else(|_| item.pr_head_sha.clone());
 
         // Spawn a real `yunta/merge-repair` (or `merge-repair`) child run when installed.
+        let allow_person = !self.is_remote_mode();
         let repair_wf = ["yunta/merge-repair", "merge-repair"]
             .into_iter()
-            .find(|name| self.workflows.get_with_path(name, None).is_ok());
+            .find(|name| {
+                self.workflows
+                    .get_with_path_scoped(name, None, allow_person)
+                    .is_ok()
+            });
 
         if let Some(wf_name) = repair_wf {
             let mut inputs = BTreeMap::new();
@@ -5440,7 +5771,12 @@ impl Engine {
                 )),
             };
             let child = self
-                .start_run_for_project(&req, Some(&item.project_id), Actor::engine())
+                .start_run_for_project_scoped(
+                    &req,
+                    Some(&item.project_id),
+                    Actor::engine(),
+                    allow_person,
+                )
                 .await?;
             // best-effort: bind repair child run to existing PR branch name.
             let _ = self.bind_run_branch(
@@ -6691,6 +7027,16 @@ impl Engine {
         &self,
         spec: &yunta_domain::initiative::InitiativeSpec,
     ) -> yunta_protocol::methods::InitiativeCheckResult {
+        self.initiative_check_scoped(spec, true)
+    }
+
+    /// Variant of [`Self::initiative_check`] that excludes host `WorkflowPlace::Person`
+    /// workflows and `~/.yunta/packs` when `allow_person` is `false` (remote servers).
+    pub fn initiative_check_scoped(
+        &self,
+        spec: &yunta_domain::initiative::InitiativeSpec,
+        allow_person: bool,
+    ) -> yunta_protocol::methods::InitiativeCheckResult {
         let mut errors = match yunta_domain::initiative::check_initiative_spec(spec) {
             Ok(()) => Vec::new(),
             Err(errs) => errs,
@@ -6700,7 +7046,10 @@ impl Engine {
                 let by_id: BTreeMap<String, String> = projects.into_iter().collect();
                 for stage in &spec.stages {
                     if stage.project_id == "default" {
-                        if let Err(err) = self.workflows.get_with_path(&stage.workflow, None) {
+                        if let Err(err) =
+                            self.workflows
+                                .get_with_path_scoped(&stage.workflow, None, allow_person)
+                        {
                             errors.push(format!(
                                 "stage `{}` workflow `{}` in `default` project invalid: {}",
                                 stage.id, stage.workflow, err.fix
@@ -6716,7 +7065,9 @@ impl Engine {
                         Some(root) => {
                             let ws =
                                 WorkflowStore::new(PathBuf::from(root), self.person_root.clone());
-                            if let Err(err) = ws.get_with_path(&stage.workflow, None) {
+                            if let Err(err) =
+                                ws.get_with_path_scoped(&stage.workflow, None, allow_person)
+                            {
                                 errors.push(format!(
                                     "stage `{}` workflow `{}` not found or invalid in project `{}`: {}",
                                     stage.id, stage.workflow, stage.project_id, err.fix
@@ -6738,7 +7089,17 @@ impl Engine {
         &self,
         spec: &yunta_domain::initiative::InitiativeSpec,
     ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
-        let check = self.initiative_check(spec);
+        self.initiative_define_scoped(spec, true)
+    }
+
+    /// Variant of [`Self::initiative_define`] that excludes host `WorkflowPlace::Person`
+    /// workflows and `~/.yunta/packs` when `allow_person` is `false` (remote servers).
+    pub fn initiative_define_scoped(
+        &self,
+        spec: &yunta_domain::initiative::InitiativeSpec,
+        allow_person: bool,
+    ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
+        let check = self.initiative_check_scoped(spec, allow_person);
         if !check.ok {
             return Err(ProtocolError::invalid(
                 "initiative_invalid",
@@ -7059,10 +7420,11 @@ impl Engine {
                     .ok()?;
                 }
                 let wf_path = self.run_workflow_path(run_id);
-                let ctx = self.workflows.build_check_context(
+                let ctx = self.workflows.build_check_context_scoped(
                     &wf,
                     wf_path.as_deref(),
                     CheckProfile::Standard,
+                    !self.is_remote_mode(),
                 );
                 let checked = check_workflow(wf, &config, &ctx).ok()?;
                 if let Ok(mut map) = self.run_workflows.lock() {
@@ -7715,6 +8077,7 @@ nodes:
                     text: None,
                     answers: BTreeMap::new(),
                     delegated_actor: None,
+                    expected_revision: None,
                 },
                 actor.clone(),
             )

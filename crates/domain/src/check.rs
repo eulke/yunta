@@ -973,6 +973,25 @@ fn check_known_names(
                     });
                 }
             }
+            for (out_name, out_ty) in &c.outputs {
+                let restricted_kind = match out_ty {
+                    OutputType::Document(DocumentKind::Tasks) => Some("tasks"),
+                    OutputType::Document(DocumentKind::Spec) => Some("spec"),
+                    OutputType::Document(DocumentKind::Recommendation) => Some("recommendation"),
+                    _ => None,
+                };
+                if let Some(kind_label) = restricted_kind {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span: node.common.span,
+                        node: Some(id.clone()),
+                        message: format!(
+                            "command node `{id}` cannot declare `{out_name}` of document kind `{kind_label}`"
+                        ),
+                        fix: "use a `kind: agent` node for `tasks`, `spec`, or `recommendation` outputs so engine plan, proof, and judge-approval checks apply".to_string(),
+                    });
+                }
+            }
         }
         NodeKind::Tasks(t) => {
             if let Some(r) = t.runner.as_ref().or(workflow.defaults.runner.as_ref()) {
@@ -2353,5 +2372,59 @@ pub fn simulate_walk(checked: &CheckedWorkflow, opts: &WalkOptions) -> WalkTrace
         entries,
         final_gates: gates,
         invariants: checked.invariants.clone(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_node_rejects_tasks_spec_and_recommendation_outputs_but_allows_findings_and_questions(
+    ) {
+        let cfg = Config::default();
+        for kind in ["tasks", "spec", "recommendation"] {
+            let yaml = format!(
+                r#"version: 1
+description: Reject restricted command output
+defaults:
+  on_failure: {{ "*": ask }}
+nodes:
+  cmd:
+    kind: command
+    script: "true"
+    outputs: {{ out: {kind} }}
+"#
+            );
+            let wf = crate::workflow::parse_workflow(&yaml).unwrap();
+            let err = check_workflow(wf, &cfg, &CheckContext::default())
+                .expect_err(&format!("command node declaring `{kind}` must fail check"));
+            assert!(
+                err.iter().any(|d| d.message.contains("cannot declare")),
+                "expected cannot-declare diagnostic for `{kind}`, got: {err:?}"
+            );
+        }
+
+        let allowed_yaml = r#"version: 1
+description: Allow findings and questions command outputs
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  cmd:
+    kind: command
+    script: "true"
+    outputs: { f: findings, q: questions, note: text }
+  gate-settle:
+    kind: gate
+    after: [cmd]
+    shows: [nodes.cmd.f]
+    ask: always
+    options:
+      - { id: ok, label: Ok }
+"#;
+        let wf = crate::workflow::parse_workflow(allowed_yaml).unwrap();
+        check_workflow(wf, &cfg, &CheckContext::default())
+            .expect("command node must permit findings, questions, and text outputs");
     }
 }

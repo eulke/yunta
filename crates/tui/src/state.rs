@@ -4047,6 +4047,7 @@ pub fn seeded_app() -> TuiApp {
         pull_request: None,
         receipt: None,
         worker_recovery: None,
+        work_item_fingerprint: None,
     };
 
     let run_running = RunView {
@@ -4081,6 +4082,7 @@ pub fn seeded_app() -> TuiApp {
         pull_request: None,
         receipt: None,
         worker_recovery: None,
+        work_item_fingerprint: None,
     };
 
     let run_stopped = RunView {
@@ -4105,6 +4107,7 @@ pub fn seeded_app() -> TuiApp {
         pull_request: None,
         receipt: None,
         worker_recovery: None,
+        work_item_fingerprint: None,
     };
 
     let graph = WorkflowGraphView {
@@ -4186,4 +4189,47 @@ pub fn seeded_app() -> TuiApp {
         (DEFAULT_VIEWPORT_COLS, DEFAULT_VIEWPORT_ROWS),
     ));
     app
+}
+
+#[cfg(test)]
+mod in_flight_graph_tests {
+    use super::*;
+
+    #[test]
+    fn in_flight_run_graphs_clears_on_run_deleted_connection_changed_and_error() {
+        let mut app = seeded_app();
+        let rid = app.runs[0].id.clone();
+
+        // 1. RunDeleted clears the deleted run's in-flight graph marker.
+        app.in_flight_run_graphs.insert(rid.clone());
+        let _ = app.apply_news(News::RunDeleted(rid.clone()));
+        assert!(
+            !app.in_flight_run_graphs.contains(&rid),
+            "RunDeleted must remove the deleted run from in_flight_run_graphs"
+        );
+
+        // 2. ConnectionChanged clears all in-flight graph markers.
+        app.in_flight_run_graphs.insert(rid.clone());
+        let _ = app.apply_news(News::ConnectionChanged {
+            connected: false,
+            resyncing: true,
+            detail: Some("reconnecting".into()),
+        });
+        assert!(
+            app.in_flight_run_graphs.is_empty(),
+            "ConnectionChanged must clear in_flight_run_graphs"
+        );
+
+        // 3. Error clears all in-flight graph markers so subsequent retries are not wedged.
+        app.in_flight_run_graphs.insert(rid);
+        let _ = app.apply_news(News::Error(yunta_protocol::error::ProtocolError::new(
+            yunta_protocol::error::ErrorCode::Unavailable,
+            Some("graph_fetch_failed"),
+            "failed to fetch run graph",
+        )));
+        assert!(
+            app.in_flight_run_graphs.is_empty(),
+            "Error must clear in_flight_run_graphs"
+        );
+    }
 }

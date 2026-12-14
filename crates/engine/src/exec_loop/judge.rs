@@ -9,21 +9,22 @@ use globset::GlobBuilder;
 use yunta_domain::check::CheckedWorkflow;
 use yunta_domain::config::ReadMode;
 use yunta_domain::document::{
-    AcceptedDeviation, DocumentKind, Receipt, ReceiptSession, SpecDocument, TasksDocument,
+    AcceptedDeviation, DocumentKind, FindingsDocument, QuestionsDocument, Receipt, ReceiptSession,
+    SpecDocument, TasksDocument,
 };
 use yunta_domain::event::{
     Actor, CriterionJudgment, CriterionPhase, CriterionVerdict, DecisionKind, DecisionOption,
-    DecisionResolutionHow, Event, EventBody, Failure, RunOutcome, StopReason,
+    DecisionResolutionHow, Event, EventBody, Failure, ReadBinding, RunOutcome, StopReason,
 };
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{
-    Digest, NodeId, NodePath, OptionId, RunId, Seq, SessionId, StepId, StepKind,
+    Digest, NodeId, NodePath, OptionId, OutputName, RunId, Seq, SessionId, StepId, StepKind,
 };
 use yunta_domain::naming::{
     resolve_workspace_names, BranchNamingConfig, NamingContext, WorkspaceNamingConfig,
     WorktreeNamingConfig,
 };
-use yunta_domain::workflow::{NetworkSpec, NodeKind};
+use yunta_domain::workflow::{NetworkSpec, NodeKind, OutputType, ReadKind};
 use yunta_exec::command::run_confined_command;
 use yunta_exec::judge::{judge_phase, CheckSpec, CheckStatus, JudgeOptions, JudgmentPhase};
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
@@ -241,18 +242,6 @@ pub async fn execute_run_command(
     visit: u32,
 ) -> Result<(), ProtocolError> {
     let base_commit = state.head_commit.clone();
-    engine.append_next_event(
-        run_id,
-        Actor::engine(),
-        EventBody::NodeStarted {
-            node: node.clone(),
-            visit,
-            base_commit,
-            reads: Vec::new(),
-            owed_by_route: None,
-            run_changed_digest: None,
-        },
-    )?;
 
     let wf_node = NodeId::parse(node.as_str())
         .ok()
@@ -278,6 +267,40 @@ pub async fn execute_run_command(
     let writable =
         cmd_node.is_some_and(|c| c.permissions == yunta_domain::workflow::PermissionsMode::Edit);
     ensure_run_tree_leased(engine, run_id, state, &node, writable)?;
+    let tree = engine.resolve_tree_for_run(run_id);
+
+    let (context_sections, read_bindings) =
+        if let Some(cnode) = cmd_node.filter(|c| !c.context.is_empty()) {
+            let events = engine.events_for_run(run_id)?;
+            let sections = crate::exec_loop::prompt::resolve_context_reads(
+                engine,
+                run_id,
+                state,
+                &events,
+                checked,
+                &tree,
+                &cnode.context,
+                None,
+            )
+            .await;
+            let bindings = collect_command_read_bindings(state, &cnode.context);
+            (sections, bindings)
+        } else {
+            (String::new(), Vec::new())
+        };
+
+    engine.append_next_event(
+        run_id,
+        Actor::engine(),
+        EventBody::NodeStarted {
+            node: node.clone(),
+            visit,
+            base_commit,
+            reads: read_bindings,
+            owed_by_route: None,
+            run_changed_digest: None,
+        },
+    )?;
     let merged_network = match (
         cmd_node.and_then(|c| c.network.as_ref()),
         cmd_def.map(|d| d.network.as_slice()).unwrap_or(&[]),
@@ -325,12 +348,16 @@ pub async fn execute_run_command(
         .await
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
 
+    let mut proxy_config = state.config.clone();
+    if let Some(live_proxy) = engine.load_config().upstream_proxy {
+        proxy_config.upstream_proxy = Some(live_proxy);
+    }
     let proxy = bind_session_proxy_with_policy(
         &sess_dir,
         format!("cmd-{run_id}-{visit}"),
         None,
         merged_network.as_ref(),
-        &state.config,
+        &proxy_config,
         &[],
         engine.is_external_sandbox(),
         active_policy.as_ref(),
@@ -339,7 +366,6 @@ pub async fn execute_run_command(
     .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("proxy"), e))?;
     let proxy_ep = proxy.as_ref().map(|p| p.endpoint().clone());
 
-    let tree = engine.resolve_tree_for_run(run_id);
     let run_changed_before = if writable && tree.join(".git").exists() {
         let git = engine.workspace().git().clone();
         let tree_for_git = tree.clone();
@@ -370,6 +396,33 @@ pub async fn execute_run_command(
     .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
     let (run_env_eps, run_env_vars) = engine.active_run_env_bindings(run_id);
     super::confinement::apply_env_endpoints(&mut conf, &run_env_eps, &run_env_vars);
+
+    if !context_sections.is_empty() {
+        let ctx_path = sess_dir.join("context.md");
+        tokio::fs::write(&ctx_path, context_sections.as_bytes())
+            .await
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::fs::Permissions;
+            use std::os::unix::fs::PermissionsExt;
+            // best-effort: mark materialized command context file read-only inside session dir.
+            let _ = tokio::fs::set_permissions(&ctx_path, Permissions::from_mode(0o444)).await;
+        }
+        conf.protected.push(ctx_path.clone());
+        conf.env
+            .insert("YUNTA_CONTEXT".to_string(), ctx_path.display().to_string());
+    }
+
+    let declared_outputs: BTreeMap<OutputName, OutputType> = cmd_node
+        .map(|c| c.outputs.iter().map(|(k, v)| (k.clone(), *v)).collect())
+        .unwrap_or_default();
+    let outputs_path = (!declared_outputs.is_empty()).then(|| {
+        let p = sess_dir.join("outputs.json");
+        conf.env
+            .insert("YUNTA_OUTPUTS".to_string(), p.display().to_string());
+        p
+    });
 
     let outcome = run_confined_command(
         &conf,
@@ -499,13 +552,47 @@ pub async fn execute_run_command(
                 )?;
             }
         }
+        let validated_outputs = if let Some(ref out_path) = outputs_path {
+            match load_and_validate_command_outputs(
+                engine,
+                run_id,
+                &node,
+                visit,
+                out_path,
+                &declared_outputs,
+            ) {
+                Ok(map) => map,
+                Err(detail) => {
+                    let output = declared_outputs
+                        .keys()
+                        .next()
+                        .cloned()
+                        .unwrap_or_else(OutputName::example);
+                    return engine.append_next_event(
+                        run_id,
+                        Actor::engine(),
+                        EventBody::NodeFailed {
+                            node,
+                            visit,
+                            failure: Failure::Document {
+                                output,
+                                problems: vec![detail],
+                            },
+                            retry_at: None,
+                        },
+                    );
+                }
+            }
+        } else {
+            BTreeMap::new()
+        };
         engine.append_next_event(
             run_id,
             Actor::engine(),
             EventBody::NodeFinished {
                 node,
                 visit,
-                outputs: BTreeMap::new(),
+                outputs: validated_outputs,
             },
         )
     } else {
@@ -1302,7 +1389,11 @@ pub async fn execute_open_pull_request(
     let fresh_events = engine.events_for_run(run_id)?;
     let (pr_receipt, receipt_obj) =
         build_and_store_receipt(engine, run_id, state, &fresh_events, true)?;
-    let body = render_receipt_markdown(&receipt_obj, &pr_receipt, &wf_name, &fresh_events);
+    let body = engine
+        .render_receipt_pr_body(&receipt_obj, &pr_receipt, &wf_name, &fresh_events)
+        .unwrap_or_else(|| {
+            render_receipt_markdown(&receipt_obj, &pr_receipt, &wf_name, &fresh_events)
+        });
 
     let existing_pr = engine.existing_pr_for_run(run_id);
     let forge = engine.forge_arc();
@@ -1409,6 +1500,261 @@ pub async fn execute_open_pull_request(
     )
 }
 
+fn collect_command_read_bindings(
+    state: &RunState,
+    reads: &[yunta_domain::workflow::ReadSpec],
+) -> Vec<ReadBinding> {
+    let mut out = Vec::new();
+    for spec in reads {
+        if let ReadKind::NodeOutput { node, output, .. } = &spec.kind {
+            let path = NodePath::from_node(node);
+            if let Some(ns) = state.nodes.get(&path) {
+                let src_visit = ns.last_finished_visit.unwrap_or_else(|| ns.visits.max(1));
+                let digest = if let Some(d) = ns.documents.get(output) {
+                    Some(d.clone())
+                } else {
+                    ns.outputs.get(output).and_then(|val| {
+                        let bytes = serde_json::to_vec(val).ok()?;
+                        Digest::parse(format!("sha256:{}", sha256_hex(&bytes))).ok()
+                    })
+                };
+                if let Some(d) = digest {
+                    out.push(ReadBinding {
+                        read: format!("nodes.{node}.{output}"),
+                        visit: src_visit,
+                        digest: d,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn load_and_validate_command_outputs(
+    engine: &Engine,
+    run_id: &RunId,
+    node: &NodePath,
+    visit: u32,
+    outputs_path: &Path,
+    declared: &BTreeMap<OutputName, OutputType>,
+) -> Result<BTreeMap<OutputName, serde_json::Value>, String> {
+    use std::io::Read as _;
+
+    // Open with `O_NOFOLLOW | O_NONBLOCK` on Unix so symlink replacement cannot race between
+    // metadata check and open AND a FIFO (`mkfifo "$YUNTA_OUTPUTS"`) never deadlocks the open
+    // waiting for a writer; then validate regular-file type, single hardlink (`nlink == 1`),
+    // and size limit directly on the open file descriptor.
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts
+            .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits());
+    }
+    let file = open_opts.open(outputs_path).map_err(|err| {
+        let names = declared
+            .keys()
+            .map(OutputName::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "cannot open `$YUNTA_OUTPUTS` (`{}`) for command node `{node}` outputs [{names}] (must be a non-symlink regular file): {err}",
+            outputs_path.display()
+        )
+    })?;
+    let meta = file.metadata().map_err(|err| {
+        format!(
+            "cannot inspect `$YUNTA_OUTPUTS` (`{}`): {err}",
+            outputs_path.display()
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "`$YUNTA_OUTPUTS` (`{}`) must be a regular file, not a symlink or special file",
+            outputs_path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.nlink() > 1 {
+            return Err(format!(
+                "`$YUNTA_OUTPUTS` (`{}`) must not be a hard link (nlink={})",
+                outputs_path.display(),
+                meta.nlink()
+            ));
+        }
+    }
+    if meta.len() > MAX_STORED_OUTPUT_BYTES {
+        return Err(format!(
+            "`$YUNTA_OUTPUTS` size ({} bytes) exceeds limit ({MAX_STORED_OUTPUT_BYTES} bytes)",
+            meta.len()
+        ));
+    }
+    let mut raw_bytes = Vec::new();
+    file.take(MAX_STORED_OUTPUT_BYTES.saturating_add(1))
+        .read_to_end(&mut raw_bytes)
+        .map_err(|err| format!("cannot read `$YUNTA_OUTPUTS`: {err}"))?;
+    if u64::try_from(raw_bytes.len()).unwrap_or(u64::MAX) > MAX_STORED_OUTPUT_BYTES {
+        return Err(format!(
+            "`$YUNTA_OUTPUTS` exceeds maximum size ({MAX_STORED_OUTPUT_BYTES} bytes)"
+        ));
+    }
+    let raw = String::from_utf8(raw_bytes)
+        .map_err(|err| format!("`$YUNTA_OUTPUTS` is not valid UTF-8: {err}"))?;
+
+    let parsed: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|err| format!("invalid JSON written to `$YUNTA_OUTPUTS`: {err}"))?;
+    let Some(obj) = parsed.as_object() else {
+        return Err(
+            "`$YUNTA_OUTPUTS` must contain a JSON object mapping output names to values"
+                .to_string(),
+        );
+    };
+
+    // Validate and store every declared output BEFORE appending any events so a validation
+    // error on a later output never leaves partial `DocumentAccepted` / `FindingPosted`
+    // events committed in the run log.
+    let mut validated = BTreeMap::new();
+    let mut pending_events: Vec<EventBody> = Vec::new();
+    let mut seen_finding_ids = BTreeSet::new();
+    for (out_name, out_ty) in declared {
+        let Some(val) = obj.get(out_name.as_str()) else {
+            return Err(format!(
+                "missing declared command output `{out_name}` in `$YUNTA_OUTPUTS`"
+            ));
+        };
+        match out_ty {
+            OutputType::Text => {
+                if !val.is_string() {
+                    return Err(format!("command output `{out_name}` must be a JSON string"));
+                }
+                validated.insert(out_name.clone(), val.clone());
+            }
+            OutputType::Int => {
+                if !val.is_i64() && !val.is_u64() {
+                    return Err(format!(
+                        "command output `{out_name}` must be a JSON integer"
+                    ));
+                }
+                validated.insert(out_name.clone(), val.clone());
+            }
+            OutputType::Bool => {
+                if !val.is_boolean() {
+                    return Err(format!(
+                        "command output `{out_name}` must be a JSON boolean"
+                    ));
+                }
+                validated.insert(out_name.clone(), val.clone());
+            }
+            OutputType::Paths => {
+                let valid = val
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().all(serde_json::Value::is_string));
+                if !valid {
+                    return Err(format!(
+                        "command output `{out_name}` must be a JSON array of path strings"
+                    ));
+                }
+                validated.insert(out_name.clone(), val.clone());
+            }
+            OutputType::Document(doc_kind) => {
+                let mut extra_events = Vec::new();
+                let (bytes, stored_val) = match doc_kind {
+                    DocumentKind::Tasks | DocumentKind::Spec | DocumentKind::Recommendation => {
+                        return Err(format!(
+                            "command node `{node}` cannot emit `{out_name}` of restricted document kind; use an `agent` node so engine plan, proof, and judge-approval invariants apply"
+                        ));
+                    }
+                    DocumentKind::Findings => {
+                        let doc: FindingsDocument = serde_json::from_value(val.clone())
+                            .map_err(|e| format!("invalid `findings` output `{out_name}`: {e}"))?;
+                        for item in &doc.findings {
+                            if !seen_finding_ids.insert(item.id.as_str().to_string()) {
+                                return Err(format!(
+                                    "invalid `findings` output `{out_name}`: duplicate finding id `{}`",
+                                    item.id
+                                ));
+                            }
+                            if item.proposed_criterion.is_some() {
+                                return Err(format!(
+                                    "invalid `findings` output `{out_name}`: command node finding `{}` cannot attach `proposed_criterion` (requires an `agent` review node to prove red on head)",
+                                    item.id
+                                ));
+                            }
+                        }
+                        let b = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
+                        let d = engine
+                            .blobs()
+                            .put(&b, MAX_STORED_OUTPUT_BYTES)
+                            .map_err(|e| e.to_string())?;
+                        let ids: Vec<&str> = doc.findings.iter().map(|f| f.id.as_str()).collect();
+                        for item in &doc.findings {
+                            extra_events.push(EventBody::FindingPosted {
+                                id: item.id.clone(),
+                                node: node.clone(),
+                                severity: item.severity,
+                                title: item.title.clone(),
+                                location: item.location.clone(),
+                            });
+                        }
+                        (
+                            d.clone(),
+                            serde_json::json!({ "digest": d.as_str(), "findings": ids }),
+                        )
+                    }
+                    DocumentKind::Questions => {
+                        let doc: QuestionsDocument = serde_json::from_value(val.clone())
+                            .map_err(|e| format!("invalid `questions` output `{out_name}`: {e}"))?;
+                        crate::tools::validate::validate_questions(&doc).map_err(|e| {
+                            format!("invalid `questions` output `{out_name}`: {}", e.why)
+                        })?;
+                        let b = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
+                        let d = engine
+                            .blobs()
+                            .put(&b, MAX_STORED_OUTPUT_BYTES)
+                            .map_err(|e| e.to_string())?;
+                        (d.clone(), serde_json::json!(d.as_str()))
+                    }
+                    DocumentKind::Text => {
+                        let text = val.as_str().ok_or_else(|| {
+                            format!("command text document output `{out_name}` must be a string")
+                        })?;
+                        let d = engine
+                            .blobs()
+                            .put(text.as_bytes(), MAX_STORED_OUTPUT_BYTES)
+                            .map_err(|e| e.to_string())?;
+                        (d, serde_json::json!(text))
+                    }
+                };
+                pending_events.push(EventBody::DocumentAccepted {
+                    node: node.clone(),
+                    visit,
+                    output: out_name.clone(),
+                    doc_kind: *doc_kind,
+                    digest: bytes,
+                    session: None,
+                });
+                pending_events.extend(extra_events);
+                validated.insert(out_name.clone(), stored_val);
+            }
+        }
+    }
+
+    if !pending_events.is_empty() {
+        let batch: Vec<(Actor, EventBody)> = pending_events
+            .into_iter()
+            .map(|body| (Actor::engine(), body))
+            .collect();
+        engine
+            .append_next_events(run_id, batch)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(validated)
+}
+
 fn render_receipt_markdown(
     receipt: &Receipt,
     receipt_digest: &Digest,
@@ -1434,6 +1780,66 @@ fn render_receipt_markdown(
         receipt.log_digest,
     ));
 
+    // Per-task 4-phase breakdown (`base -> proof -> head -> delivered`).
+    let mut task_phases: BTreeMap<String, [Option<&'static str>; 4]> = BTreeMap::new();
+    let mut task_digests: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for ev in events {
+        if let EventBody::CriteriaJudged {
+            task: Some(task_id),
+            results,
+            ..
+        } = &ev.body
+        {
+            let entry = task_phases
+                .entry(task_id.as_str().to_string())
+                .or_insert([None, None, None, None]);
+            for r in results {
+                let idx = match r.phase {
+                    CriterionPhase::Base => 0,
+                    CriterionPhase::Proof => 1,
+                    CriterionPhase::Head => 2,
+                    CriterionPhase::Delivered => 3,
+                };
+                let label = match &r.verdict {
+                    CriterionVerdict::Green => "green",
+                    CriterionVerdict::Red { .. } => "red",
+                    CriterionVerdict::Skipped { .. } => "skipped",
+                    CriterionVerdict::NoResult { .. } => "no_result",
+                };
+                if let Some(slot) = entry.get_mut(idx) {
+                    *slot = Some(label);
+                }
+                if let Some(d) = &r.output {
+                    task_digests
+                        .entry(task_id.as_str().to_string())
+                        .or_default()
+                        .insert(d.as_str().to_string());
+                }
+            }
+        }
+    }
+    if !task_phases.is_empty() {
+        out.push_str("\n### Task Verification (base -> proof -> head -> delivered)\n");
+        for (task_id, phases) in &task_phases {
+            let digests = task_digests
+                .get(task_id)
+                .map(|s| s.iter().cloned().collect::<Vec<_>>().join(", "))
+                .unwrap_or_default();
+            let digest_suffix = if digests.is_empty() {
+                String::new()
+            } else {
+                format!(" (outputs: `{digests}`)")
+            };
+            out.push_str(&format!(
+                "- `{task_id}`: base=`{}` -> proof=`{}` -> head=`{}` -> delivered=`{}`{digest_suffix}\n",
+                phases[0].unwrap_or("-"),
+                phases[1].unwrap_or("-"),
+                phases[2].unwrap_or("-"),
+                phases[3].unwrap_or("-"),
+            ));
+        }
+    }
+
     out.push_str("\n### Delivery Verification\n");
     let latest_delivery = events.iter().rev().find_map(|e| match &e.body {
         EventBody::DeliveryJudged { results, .. } => Some(results),
@@ -1448,10 +1854,81 @@ fn render_receipt_markdown(
                     CriterionVerdict::Skipped { .. } => "skipped",
                     CriterionVerdict::NoResult { .. } => "no_result",
                 };
-                out.push_str(&format!("- `{}`: {status}\n", r.name));
+                let digest_note = r
+                    .output
+                    .as_ref()
+                    .map(|d| format!(" (`{}`)", d.as_str()))
+                    .unwrap_or_default();
+                out.push_str(&format!("- `{}`: {status}{digest_note}\n", r.name));
             }
         }
         _ => out.push_str("- No delivery criteria declared.\n"),
+    }
+
+    // Gate decisions & human notes.
+    let mut dec_nodes: BTreeMap<String, String> = BTreeMap::new();
+    let mut dec_notes: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dec_answers: usize = 0;
+    let mut resolved_decisions: Vec<(String, String, String, String, usize)> = Vec::new();
+    for ev in events {
+        match &ev.body {
+            EventBody::DecisionOpened { decision, node, .. } => {
+                dec_nodes.insert(decision.as_str().to_string(), node.as_str().to_string());
+            }
+            EventBody::DecisionNoted {
+                decision,
+                text: Some(_),
+                ..
+            } => {
+                *dec_notes.entry(decision.as_str().to_string()).or_insert(0) += 1;
+            }
+            EventBody::NoteAnswered { .. } => {
+                dec_answers += 1;
+            }
+            EventBody::DecisionResolved {
+                decision,
+                option,
+                how,
+                ..
+            } => {
+                let node = dec_nodes
+                    .get(decision.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| "decision".to_string());
+                let notes = dec_notes.get(decision.as_str()).copied().unwrap_or(0);
+                let how_s = how.as_str().to_string();
+                resolved_decisions.push((
+                    node,
+                    option.as_str().to_string(),
+                    how_s,
+                    ev.actor.id.clone(),
+                    notes,
+                ));
+            }
+            _ => {}
+        }
+    }
+    if !resolved_decisions.is_empty() {
+        out.push_str("\n### Decisions & Notes\n");
+        for (node, opt, how, actor, notes) in &resolved_decisions {
+            out.push_str(&format!(
+                "- `{node}`: `{opt}` ({how}, by `{actor}`, {notes} notes)\n"
+            ));
+        }
+        if dec_answers > 0 {
+            out.push_str(&format!("- Session note answers recorded: {dec_answers}\n"));
+        }
+    }
+
+    if !receipt.knowledge_pins.is_empty() {
+        out.push_str("\n### Knowledge Pins\n");
+        for pin in &receipt.knowledge_pins {
+            let sha = pin.pinned_sha.as_deref().unwrap_or("local");
+            out.push_str(&format!(
+                "- `{}` (`{}`): `{sha}` ({} docs)\n",
+                pin.source_id, pin.kind, pin.doc_count
+            ));
+        }
     }
 
     if !receipt.sessions.is_empty() {
@@ -1463,8 +1940,18 @@ fn render_receipt_markdown(
             ));
         }
     }
+    let total_input = receipt
+        .tokens
+        .uncached_input
+        .saturating_add(receipt.tokens.cache_write)
+        .saturating_add(receipt.tokens.cache_read);
+    let cache_hit_pct = if total_input == 0 {
+        0.0
+    } else {
+        (receipt.tokens.cache_read as f64 / total_input as f64) * 100.0
+    };
     out.push_str(&format!(
-        "\n### Usage\n- Weighted tokens: {} (uncached: {}, cache_write: {}, cache_read: {}, output: {})\n",
+        "\n### Usage\n- Weighted tokens: {} (uncached: {}, cache_write: {}, cache_read: {}, output: {})\n- KV cache hit rate: {cache_hit_pct:.1}%\n",
         receipt.tokens.weighted_tokens,
         receipt.tokens.uncached_input,
         receipt.tokens.cache_write,
@@ -1918,4 +2405,494 @@ async fn run_single_base_flake_pass(
     let _ = engine.workspace().remove_tree(&jt.path);
     res.and_then(|r| r.verdicts.into_iter().next())
         .and_then(|v| v.report_xml)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use yunta_domain::config::Config;
+    use yunta_domain::environment::{
+        EnvResetStrategy, EnvServiceResources, EnvServiceSpec, EnvironmentSpec,
+    };
+    use yunta_domain::id::{EnvName, Timestamp};
+    use yunta_forge::port::UnconfiguredForge;
+    use yunta_sandbox::compose::ComposeBackend;
+
+    fn test_clock() -> crate::engine::Clock {
+        Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
+    }
+
+    #[tokio::test]
+    async fn delivery_flake_diagnosis_classifies_preexisting_base_flake_and_resets_virgin_env() {
+        let td = tempfile::tempdir().expect("tempdir");
+        let project = td.path().join("repo");
+        let person = td.path().join("person");
+        let data = td.path().join("data");
+        std::fs::create_dir_all(&project).expect("project");
+        std::fs::create_dir_all(&person).expect("person");
+        std::fs::create_dir_all(&data).expect("data");
+
+        // Initialize a real Git repo with a base commit and a single test marker file.
+        let git = yunta_workspace::git::HermeticGit::new(td.path().join("git-home")).expect("git");
+        git.run(&project, &["init", "-b", "main"]).expect("init");
+        std::fs::write(project.join("README.md"), "base\n").expect("readme");
+        git.run(&project, &["add", "."]).expect("add");
+        git.run(&project, &["commit", "-m", "initial"])
+            .expect("commit");
+        let base_sha = git.rev_parse(&project, "HEAD").expect("rev_parse");
+
+        let engine = Engine::open(
+            project.clone(),
+            person,
+            data,
+            Arc::new(UnconfiguredForge::new("test")),
+            test_clock(),
+            true,
+        )
+        .expect("open engine");
+        engine
+            .set_compose_backend(ComposeBackend::InMemory)
+            .expect("inmemory compose");
+
+        // 1. Exercise `reset_virgin_envs_and_reseed` on a real provisioned virgin env lease.
+        let env_name = EnvName::parse("db").expect("env name");
+        let seed_marker = td.path().join("seed-count.txt");
+        let pinned_img = format!("postgres@sha256:{}", "a".repeat(64));
+        let mut cfg = Config::default();
+        cfg.commands.insert(
+            yunta_domain::id::CommandName::parse("seed-db").expect("cmd name"),
+            yunta_domain::config::CommandSpec {
+                cmd: format!("echo seeded >> {}", seed_marker.display()),
+                report: yunta_domain::config::CommandReportFormat::default(),
+                flake_sensitive: false,
+                repeatable: true,
+                environment: None,
+                network: Vec::new(),
+                secrets: Vec::new(),
+            },
+        );
+        cfg.workspace.environments.insert(
+            env_name.clone(),
+            EnvironmentSpec {
+                name: "db".to_string(),
+                max_total_ttl_secs: 60,
+                reset_strategy: EnvResetStrategy::Recreate,
+                seed_command: Some("seed-db".to_string()),
+                services: BTreeMap::from([(
+                    "pg".to_string(),
+                    EnvServiceSpec {
+                        image: pinned_img,
+                        port: 5432,
+                        env: BTreeMap::new(),
+                        readiness: None,
+                        resources: EnvServiceResources::default(),
+                    },
+                )]),
+            },
+        );
+        use yunta_store::traits::EventStore as _;
+        let run_id = RunId::example();
+        engine
+            .store_arc()
+            .append(&Event {
+                run: run_id.clone(),
+                seq: Seq::FIRST,
+                at: engine.now(),
+                actor: Actor::engine(),
+                body: EventBody::RunCreated {
+                    project: yunta_domain::id::ProjectId::example(),
+                    workflow: yunta_domain::id::WorkflowName::parse("ci").expect("wf name"),
+                    workflow_digest: Digest::example(),
+                    config: Box::new(cfg.clone()),
+                    base_sha: base_sha.clone(),
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    work_item_fingerprint: None,
+                    effective_level: None,
+                },
+            })
+            .expect("seed run created");
+        let mut lease = crate::environments::provision_virgin_envs_for_delivery(
+            &engine,
+            &run_id,
+            &cfg,
+            std::slice::from_ref(&env_name),
+            &project,
+            1,
+        )
+        .await
+        .expect("provision virgin env");
+        crate::environments::reset_virgin_envs_and_reseed(
+            &engine, &run_id, &cfg, &project, &mut lease,
+        )
+        .await
+        .expect("reset and reseed virgin env");
+        let seed_lines = std::fs::read_to_string(&seed_marker)
+            .expect("seed marker")
+            .lines()
+            .count();
+        assert_eq!(
+            seed_lines, 2,
+            "initial provision plus reset_virgin_envs_and_reseed must run seed_command twice"
+        );
+        crate::environments::release_virgin_envs(&engine, &lease.stack_ids).await;
+
+        // 2. Exercise `run_single_base_flake_pass` + `diagnose_guard_flakiness` classifying
+        //    `PreexistingBaseFlake` when failing head JUnit tests also fail on `base_sha`.
+        let state = RunState {
+            base_sha,
+            config: cfg,
+            ..Default::default()
+        };
+        let spec = CheckSpec {
+            id: "guard:flaky_suite".to_string(),
+            proves: "suite passes".to_string(),
+            command: concat!(
+                "cat > \"$YUNTA_REPORT\" <<'EOF'\n",
+                "<testsuite name=\"s\"><testcase classname=\"c\" name=\"t_flake\">",
+                "<failure message=\"base flaky\"/></testcase></testsuite>\n",
+                "EOF\nexit 1"
+            )
+            .to_string(),
+            is_guard: true,
+            is_compile_fast_fail: false,
+            has_proof_files: false,
+            report_junit: true,
+            flake_sensitive: true,
+            repeatable: true,
+            environment: None,
+        };
+        let xml_p1 = run_single_base_flake_pass(&engine, &run_id, &state, &spec, None, 10, 1)
+            .await
+            .expect("base pass 1 junit xml");
+        let xml_p2 = run_single_base_flake_pass(&engine, &run_id, &state, &spec, None, 10, 2)
+            .await
+            .expect("base pass 2 junit xml");
+        let diag = engine
+            .diagnose_guard_flakiness(
+                &run_id,
+                "default",
+                &spec.id,
+                false,
+                &xml_p1,
+                &[xml_p1.as_str(), xml_p2.as_str()],
+            )
+            .expect("diagnose guard flakiness");
+        assert!(
+            matches!(
+                diag,
+                yunta_domain::flakiness::FlakeDiagnosis::PreexistingBaseFlake { .. }
+            ),
+            "expected PreexistingBaseFlake, got {diag:?}"
+        );
+    }
+
+    #[test]
+    fn command_outputs_rejects_symlinks_validates_atomically_and_emits_tasks_and_findings() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path().join("project");
+        let person = tmp.path().join("person");
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&project).expect("project");
+        std::fs::create_dir_all(&person).expect("person");
+        std::fs::create_dir_all(&data).expect("data");
+        std::fs::write(project.join("README.md"), "base\n").expect("readme");
+        let git = yunta_workspace::git::HermeticGit::new(tmp.path().join("git-scratch")).unwrap();
+        git.run(&project, &["init", "-b", "main"]).unwrap();
+        git.run(&project, &["config", "user.name", "Test"]).unwrap();
+        git.run(&project, &["config", "user.email", "t@example.invalid"])
+            .unwrap();
+        git.run(&project, &["add", "."]).unwrap();
+        git.run(&project, &["commit", "-m", "init"]).unwrap();
+        let base_sha = git.rev_parse(&project, "HEAD").unwrap();
+
+        let forge: Arc<dyn yunta_forge::port::ForgePort> =
+            Arc::new(yunta_forge::port::InMemoryForge::new());
+        let clock: crate::engine::Clock =
+            Arc::new(|| yunta_domain::id::Timestamp::from_millis(1_700_000_000_000));
+        let engine = Engine::open(project, person, data, forge, clock, true).unwrap();
+        use yunta_store::traits::EventStore;
+        let run_id = RunId::example();
+        engine
+            .store_arc()
+            .append(&Event {
+                run: run_id.clone(),
+                seq: yunta_domain::id::Seq::FIRST,
+                at: yunta_domain::id::Timestamp::from_millis(1_700_000_000_000),
+                actor: Actor::engine(),
+                body: EventBody::RunCreated {
+                    project: yunta_domain::id::ProjectId::example(),
+                    workflow: yunta_domain::id::WorkflowName::parse("wf").unwrap(),
+                    workflow_digest: Digest::of_bytes(b"wf"),
+                    base_sha,
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    work_item_fingerprint: None,
+                    effective_level: None,
+                    config: Box::new(yunta_domain::config::Config::default()),
+                },
+            })
+            .unwrap();
+
+        let node = NodePath::parse("cmd").unwrap();
+        let mut declared = BTreeMap::new();
+        declared.insert(
+            OutputName::parse("a-findings").unwrap(),
+            OutputType::Document(DocumentKind::Findings),
+        );
+        declared.insert(
+            OutputName::parse("b-questions").unwrap(),
+            OutputType::Document(DocumentKind::Questions),
+        );
+
+        // 1. Symlink and hardlink `$YUNTA_OUTPUTS` are rejected on open (`O_NOFOLLOW` / `nlink`).
+        #[cfg(unix)]
+        {
+            let target = tmp.path().join("real-secret.json");
+            std::fs::write(&target, "{}").unwrap();
+            let sym = tmp.path().join("symlink-outputs.json");
+            std::os::unix::fs::symlink(&target, &sym).unwrap();
+            let err =
+                load_and_validate_command_outputs(&engine, &run_id, &node, 1, &sym, &declared)
+                    .unwrap_err();
+            assert!(
+                err.contains("non-symlink") || err.contains("symlink"),
+                "expected symlink error, got {err}"
+            );
+
+            let hard = tmp.path().join("hardlink-outputs.json");
+            std::fs::hard_link(&target, &hard).unwrap();
+            let hard_err =
+                load_and_validate_command_outputs(&engine, &run_id, &node, 1, &hard, &declared)
+                    .unwrap_err();
+            assert!(
+                hard_err.contains("hard link"),
+                "expected hardlink error, got {hard_err}"
+            );
+
+            // FIFO (`mkfifo`) must fail immediately without blocking (`O_NONBLOCK` + `!is_file()`).
+            let fifo = tmp.path().join("fifo-outputs.json");
+            nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+            let fifo_err =
+                load_and_validate_command_outputs(&engine, &run_id, &node, 1, &fifo, &declared)
+                    .unwrap_err();
+            assert!(
+                fifo_err.contains("regular file"),
+                "expected regular-file error for FIFO without hanging, got {fifo_err}"
+            );
+        }
+
+        // 2. Restricted documents (`tasks`, `spec`, `recommendation`) are refused on command nodes.
+        let mut restricted_decl = BTreeMap::new();
+        restricted_decl.insert(
+            OutputName::parse("plan").unwrap(),
+            OutputType::Document(DocumentKind::Tasks),
+        );
+        let restricted_path = tmp.path().join("restricted.json");
+        std::fs::write(&restricted_path, r#"{"plan":{"summary":"x","tasks":[]}}"#).unwrap();
+        let restricted_err = load_and_validate_command_outputs(
+            &engine,
+            &run_id,
+            &node,
+            1,
+            &restricted_path,
+            &restricted_decl,
+        )
+        .unwrap_err();
+        assert!(restricted_err.contains("restricted document kind"));
+
+        // 3. Partial failure (valid findings + invalid questions, or duplicate finding IDs) commits ZERO events.
+        let finding_1 = "01JABCDEFGHJKMNPQRSTVWXY04";
+        let finding_2 = "01JABCDEFGHJKMNPQRSTVWXY05";
+        let partial_path = tmp.path().join("partial-outputs.json");
+        std::fs::write(
+            &partial_path,
+            serde_json::json!({
+                "a-findings": {
+                    "findings": [{
+                        "id": finding_1,
+                        "severity": "major",
+                        "title": "SQL injection",
+                        "detail": "Unsanitized query",
+                        "location": { "kind": "tree", "path": "src/db.rs", "line": 10 }
+                    }]
+                },
+                "b-questions": { "not_valid_questions": true }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(load_and_validate_command_outputs(
+            &engine,
+            &run_id,
+            &node,
+            1,
+            &partial_path,
+            &declared,
+        )
+        .is_err());
+
+        let dup_path = tmp.path().join("dup-findings.json");
+        std::fs::write(
+            &dup_path,
+            serde_json::json!({
+                "a-findings": {
+                    "findings": [
+                        {
+                            "id": finding_1,
+                            "severity": "major",
+                            "title": "First",
+                            "detail": "Detail 1",
+                            "location": { "kind": "tree", "path": "src/db.rs", "line": 10 }
+                        },
+                        {
+                            "id": finding_1,
+                            "severity": "minor",
+                            "title": "Duplicate",
+                            "detail": "Detail 2",
+                            "location": { "kind": "tree", "path": "src/db.rs", "line": 12 }
+                        }
+                    ]
+                },
+                "b-questions": { "questions": [] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let dup_err =
+            load_and_validate_command_outputs(&engine, &run_id, &node, 1, &dup_path, &declared)
+                .unwrap_err();
+        assert!(dup_err.contains("duplicate finding id"));
+
+        // Cross-output duplicate finding IDs and `proposed_criterion` on command findings MUST fail.
+        let mut two_findings_decl = BTreeMap::new();
+        two_findings_decl.insert(
+            OutputName::parse("f-one").unwrap(),
+            OutputType::Document(DocumentKind::Findings),
+        );
+        two_findings_decl.insert(
+            OutputName::parse("f-two").unwrap(),
+            OutputType::Document(DocumentKind::Findings),
+        );
+        let cross_dup_path = tmp.path().join("cross-dup-findings.json");
+        std::fs::write(
+            &cross_dup_path,
+            serde_json::json!({
+                "f-one": {
+                    "findings": [{
+                        "id": finding_1,
+                        "severity": "major",
+                        "title": "First",
+                        "detail": "Detail 1",
+                        "location": { "kind": "tree", "path": "src/db.rs", "line": 10 }
+                    }]
+                },
+                "f-two": {
+                    "findings": [{
+                        "id": finding_1,
+                        "severity": "minor",
+                        "title": "Cross duplicate",
+                        "detail": "Detail 2",
+                        "location": { "kind": "tree", "path": "src/db.rs", "line": 12 }
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cross_dup_err = load_and_validate_command_outputs(
+            &engine,
+            &run_id,
+            &node,
+            1,
+            &cross_dup_path,
+            &two_findings_decl,
+        )
+        .unwrap_err();
+        assert!(cross_dup_err.contains("duplicate finding id"));
+
+        let proposed_path = tmp.path().join("proposed-criterion-finding.json");
+        std::fs::write(
+            &proposed_path,
+            serde_json::json!({
+                "a-findings": {
+                    "findings": [{
+                        "id": finding_1,
+                        "severity": "major",
+                        "title": "Has proposed criterion",
+                        "detail": "Not allowed on command node",
+                        "location": { "kind": "tree", "path": "src/db.rs", "line": 10 },
+                        "proposed_criterion": { "cmd": "false", "proves": "fails" }
+                    }]
+                },
+                "b-questions": { "questions": [] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let prop_err = load_and_validate_command_outputs(
+            &engine,
+            &run_id,
+            &node,
+            1,
+            &proposed_path,
+            &declared,
+        )
+        .unwrap_err();
+        assert!(prop_err.contains("proposed_criterion"));
+
+        let after_fail = engine.events_for_run(&run_id).unwrap();
+        assert!(
+            !after_fail.iter().any(|e| matches!(
+                e.body,
+                EventBody::DocumentAccepted { .. } | EventBody::FindingPosted { .. }
+            )),
+            "failed output validation must emit zero DocumentAccepted or FindingPosted events"
+        );
+
+        // 4. Valid findings + questions commits atomically and emits FindingPosted events.
+        let good_path = tmp.path().join("good-outputs.json");
+        std::fs::write(
+            &good_path,
+            serde_json::json!({
+                "a-findings": {
+                    "findings": [{
+                        "id": finding_2,
+                        "severity": "major",
+                        "title": "Missing check",
+                        "detail": "Add validation",
+                        "location": { "kind": "tree", "path": "src/lib.rs", "line": 5 }
+                    }]
+                },
+                "b-questions": {
+                    "questions": [{
+                        "id": "q-one",
+                        "text": "Keep fallback flag?",
+                        "type": "bool",
+                        "required": true
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let out =
+            load_and_validate_command_outputs(&engine, &run_id, &node, 1, &good_path, &declared)
+                .expect("valid command outputs");
+        let findings_val = out.get(&OutputName::parse("a-findings").unwrap()).unwrap();
+        assert_eq!(
+            findings_val["findings"],
+            serde_json::json!([finding_2]),
+            "findings summary must expose finding IDs array"
+        );
+        let events = engine.events_for_run(&run_id).unwrap();
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.body,
+                EventBody::FindingPosted { id, .. } if id.as_str() == finding_2
+            )),
+            "Findings command output must emit FindingPosted events"
+        );
+    }
 }

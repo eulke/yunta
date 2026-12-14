@@ -99,7 +99,8 @@ impl Role {
             Self::Viewer => matches!(method.min_role(), Self::Viewer),
             Self::BridgeRelay => matches!(
                 method,
-                Method::EventsSince
+                Method::DaemonStatus
+                    | Method::EventsSince
                     | Method::EventsAck
                     | Method::RunSync
                     | Method::RunGet
@@ -812,6 +813,8 @@ pub struct InitializeResult {
     pub build_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exe_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_fingerprint: Option<String>,
 }
 
 /// Parameters for `subscribe` and `unsubscribe`.
@@ -1001,6 +1004,8 @@ pub struct DecisionResolveParams {
     pub answers: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_actor: Option<DelegatedActor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
 }
 
 /// Parameters for `session.steer` and `session.interrupt`.
@@ -1338,7 +1343,8 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<EmptyParams>(),
             schema_val::<DaemonStatusView>(),
         ),
-        Method::DaemonRestart | Method::DaemonStop | Method::DaemonRebuild => {
+        Method::DaemonStop => (schema_val::<DaemonStopParams>(), schema_val::<AckResult>()),
+        Method::DaemonRestart | Method::DaemonRebuild => {
             (schema_val::<EmptyParams>(), schema_val::<AckResult>())
         }
         Method::DaemonGc => (schema_val::<GcParams>(), schema_val::<AckResult>()),
@@ -1607,6 +1613,15 @@ pub struct TokenView {
     pub expires_at_ms: Option<i64>,
 }
 
+/// Parameters for `daemon.stop`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonStopParams {
+    /// When `true`, refuse shutdown with `Conflict` (`daemon_busy`) unless the daemon is
+    /// atomically idle (`live_runs == 0`, `active_clients <= 1`, and no active local web sessions).
+    #[serde(default)]
+    pub only_if_idle: bool,
+}
+
 /// One-time response returned by `token.create` carrying the plaintext bearer token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TokenCreatedView {
@@ -1615,6 +1630,9 @@ pub struct TokenCreatedView {
     /// Optional loopback web URL returned when `purpose == web` starts the local web listener.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_url: Option<String>,
+    /// Populated only on local `purpose == web` tokens to report whether the daemon has a built web bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_bundle_available: Option<bool>,
 }
 
 /// Parameters for `token.revoke`.

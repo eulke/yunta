@@ -72,7 +72,7 @@ impl Drop for DaemonCleanupGuard {
             .stderr(Stdio::null())
             .status();
         if let Some(meta) = DaemonLock::read_metadata(&self.socket) {
-            if DaemonLock::is_locked(&self.socket) {
+            if meta.pid != std::process::id() && DaemonLock::is_locked(&self.socket) {
                 let _ = Command::new("kill")
                     .args(["-TERM", &meta.pid.to_string()])
                     .stdout(Stdio::null())
@@ -665,7 +665,7 @@ async fn stale_build_handoff_respects_exe_path_and_active_clients() {
     );
     let disp =
         Arc::new(Dispatcher::new(Arc::clone(&engine), sock.clone(), "alice".to_string()).unwrap());
-    disp.set_build_info(Some("stale-build-000".into()), Some(exe_str.clone()));
+    disp.set_build_info(Some("stale-build-000".into()), Some(exe_str.clone()), None);
     let mut shut_rx = disp.subscribe_shutdown();
     let daemon = LocalDaemon::bind(sock.clone(), Arc::clone(&disp))
         .await
@@ -824,4 +824,231 @@ async fn stale_build_handoff_respects_exe_path_and_active_clients() {
         "idle same-exe upgrade handoff must seamlessly reconnect to the fresh binary"
     );
     stop_task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_handles_fingerprint_rebuild_pre_build_id_unlinked_exe_and_in_process_protection() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+    use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcResponse};
+
+    let tmp = TempDir::new().unwrap();
+    let (repo, home, data, sock) = init_temp_repo_with_hold(tmp.path(), None);
+    let _guard = DaemonCleanupGuard {
+        socket: sock.clone(),
+        home: home.clone(),
+    };
+
+    let wrapper = tmp.path().join("yunta");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexport HOME=\"{}\"\ncd \"{}\"\nexec \"{}\" \"$@\"\n",
+            home.display(),
+            repo.display(),
+            yunta_bin().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let wrapper_canon = canonical_exe_path(&wrapper);
+
+    // 1. In-process `LocalDaemon::bind` WITHOUT `set_build_info` (holds `<socket>.lock` with
+    //    `build_id: None, exe_path: None`) must NEVER be treated as stale or stopped.
+    let engine_inproc = Arc::new(
+        Engine::open(
+            repo.clone(),
+            home.join(".yunta"),
+            data.clone(),
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            true,
+        )
+        .unwrap(),
+    );
+    let disp_inproc = Arc::new(
+        Dispatcher::new(
+            Arc::clone(&engine_inproc),
+            sock.clone(),
+            "alice".to_string(),
+        )
+        .unwrap(),
+    );
+    let daemon_inproc = LocalDaemon::bind(sock.clone(), Arc::clone(&disp_inproc))
+        .await
+        .unwrap();
+    let tx_inproc = SocketRpcTransport::new(sock.clone(), Surface::Cli, true)
+        .with_quiet_notices(true)
+        .with_daemon_exe(wrapper.clone());
+    let st_inproc: DaemonStatusView = serde_json::from_value(
+        tx_inproc
+            .invoke(Method::DaemonStatus, json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st_inproc.build_id, None);
+    assert!(
+        !disp_inproc.is_shutting_down(),
+        "unconfigured in-process LocalDaemon holding lock must never be stopped by handoff"
+    );
+    drop(tx_inproc);
+    daemon_inproc.stop().await;
+
+    // 2. Same-commit binary rebuild: identical `build_id`, mismatched `exe_fingerprint` -> auto-handoff replaces idle daemon!
+    let sock_fp = tmp.path().join("fp-handoff.sock");
+    let _guard_fp = DaemonCleanupGuard {
+        socket: sock_fp.clone(),
+        home: home.clone(),
+    };
+    let disp_fp = Arc::new(
+        Dispatcher::new(
+            Arc::clone(&engine_inproc),
+            sock_fp.clone(),
+            "alice".to_string(),
+        )
+        .unwrap(),
+    );
+    disp_fp.set_build_info(
+        Some(CLIENT_BUILD_ID.to_string()),
+        Some(format!("{wrapper_canon} (deleted)")),
+        Some("fp:1:1:1:1:1".to_string()),
+    );
+    let mut shut_fp = disp_fp.subscribe_shutdown();
+    let daemon_fp = LocalDaemon::bind(sock_fp.clone(), Arc::clone(&disp_fp))
+        .await
+        .unwrap();
+    let stop_fp = tokio::spawn(async move {
+        if shut_fp.recv().await.is_ok() {
+            daemon_fp.stop().await;
+        }
+    });
+    let tx_fp = SocketRpcTransport::new(sock_fp.clone(), Surface::Cli, true)
+        .with_quiet_notices(true)
+        .with_daemon_exe(wrapper.clone())
+        .with_auto_spawn_idle_exit("2m".to_string());
+    let st_fp: DaemonStatusView =
+        serde_json::from_value(tx_fp.invoke(Method::DaemonStatus, json!({})).await.unwrap())
+            .unwrap();
+    assert_eq!(st_fp.build_id.as_deref(), Some(CLIENT_BUILD_ID));
+    assert_ne!(
+        st_fp.exe_fingerprint.as_deref(),
+        Some("fp:1:1:1:1:1"),
+        "same-commit exe_fingerprint mismatch (even with Linux deleted suffix) must trigger idle handoff"
+    );
+    stop_fp.await.unwrap();
+    drop(tx_fp);
+
+    // 3. Unlinked-package upgrade (`server_exe` ends in `yunta` and no longer exists on disk) -> auto-handoff replaces idle daemon!
+    let sock_unlinked = tmp.path().join("unlinked-handoff.sock");
+    let _guard_unlinked = DaemonCleanupGuard {
+        socket: sock_unlinked.clone(),
+        home: home.clone(),
+    };
+    let disp_unlinked = Arc::new(
+        Dispatcher::new(
+            Arc::clone(&engine_inproc),
+            sock_unlinked.clone(),
+            "alice".to_string(),
+        )
+        .unwrap(),
+    );
+    disp_unlinked.set_build_info(
+        Some("older-pkg-build".to_string()),
+        Some(
+            tmp.path()
+                .join("removed-cellar/bin/yunta")
+                .display()
+                .to_string(),
+        ),
+        Some("fp:2:2:2:2:2".to_string()),
+    );
+    let mut shut_unlinked = disp_unlinked.subscribe_shutdown();
+    let daemon_unlinked = LocalDaemon::bind(sock_unlinked.clone(), Arc::clone(&disp_unlinked))
+        .await
+        .unwrap();
+    let stop_unlinked = tokio::spawn(async move {
+        if shut_unlinked.recv().await.is_ok() {
+            daemon_unlinked.stop().await;
+        }
+    });
+    let tx_unlinked = SocketRpcTransport::new(sock_unlinked.clone(), Surface::Cli, true)
+        .with_quiet_notices(true)
+        .with_daemon_exe(wrapper.clone())
+        .with_auto_spawn_idle_exit("2m".to_string());
+    let st_unlinked: DaemonStatusView = serde_json::from_value(
+        tx_unlinked
+            .invoke(Method::DaemonStatus, json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st_unlinked.build_id.as_deref(), Some(CLIENT_BUILD_ID));
+    stop_unlinked.await.unwrap();
+    drop(tx_unlinked);
+
+    // 4. Pre-lock standalone daemon (no `<socket>.lock`, `build_id: None`, `exe_path: None`,
+    //    minimal `{ "live_runs": 0 }` `daemon.status`) -> auto-handoff stops it and spawns fresh daemon!
+    let sock_old = tmp.path().join("pre-build-id.sock");
+    let _guard_old = DaemonCleanupGuard {
+        socket: sock_old.clone(),
+        home: home.clone(),
+    };
+    let listener = UnixListener::bind(&sock_old).unwrap();
+    let sock_old_bg = sock_old.clone();
+    let mock_old = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let (read_half, mut write_half) = stream.into_split();
+            let mut lines = BufReader::new(read_half).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(RpcFrame::Request(req)) = parse_frame(line.as_bytes()) else {
+                    continue;
+                };
+                let (result, should_exit) = match req.method.as_str() {
+                    "initialize" => (
+                        json!({
+                            "protocol_version": 1,
+                            "server_version": "0.1.0",
+                            "capabilities": [],
+                            "actor_id": "alice",
+                            "role": "admin"
+                        }),
+                        false,
+                    ),
+                    "daemon.status" => (json!({ "live_runs": 0 }), false),
+                    "daemon.stop" => (json!({ "ok": true, "detail": "daemon.stop" }), true),
+                    _ => (json!({}), false),
+                };
+                let resp = RpcResponse::ok(req.id, result);
+                let mut out = serde_json::to_string(&resp).unwrap();
+                out.push('\n');
+                let _ = write_half.write_all(out.as_bytes()).await;
+                let _ = write_half.flush().await;
+                if should_exit {
+                    break;
+                }
+            }
+        }
+        drop(listener);
+        let _ = std::fs::remove_file(&sock_old_bg);
+    });
+
+    let tx_old = SocketRpcTransport::new(sock_old.clone(), Surface::Cli, true)
+        .with_quiet_notices(true)
+        .with_daemon_exe(wrapper)
+        .with_auto_spawn_idle_exit("2m".to_string());
+    let st_old: DaemonStatusView = serde_json::from_value(
+        tx_old
+            .invoke(Method::DaemonStatus, json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        st_old.build_id.as_deref(),
+        Some(CLIENT_BUILD_ID),
+        "pre-lock standalone daemon without build identity must hand off cleanly to fresh binary"
+    );
+    mock_old.await.unwrap();
 }

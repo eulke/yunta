@@ -392,13 +392,22 @@ nodes:
             String::from_utf8_lossy(&events_out.stderr)
         );
         let ev_json: Value = serde_json::from_slice(&events_out.stdout).unwrap();
-        let has_runs_pruned = ev_json["events"]
+        let runs_pruned_ev = ev_json["events"]
             .as_array()
-            .is_some_and(|arr| arr.iter().any(|e| e["kind"] == "RunsPruned"));
+            .and_then(|arr| arr.iter().find(|e| e["kind"] == "RunsPruned"));
         assert!(
-            has_runs_pruned,
+            runs_pruned_ev.is_some(),
             "prune --apply must emit structured RunsPruned public event: {ev_json}"
         );
+        let pruned_payload = &runs_pruned_ev.unwrap()["payload"];
+        assert_eq!(
+            pruned_payload["reclamation"],
+            Value::String("planned".into())
+        );
+        assert!(pruned_payload.get("planned_trees").is_some());
+        assert!(pruned_payload.get("planned_branches").is_some());
+        assert!(pruned_payload.get("planned_blobs").is_some());
+        assert!(pruned_payload.get("planned_reclaimed_bytes").is_some());
 
         // 11. Extra positional arg on `check`, duplicate `--decision` on `decide`, unknown/empty `--format` on `graph`,
         //     `run <unknown>`, and `--json` parse error (pure JSON on stderr, exit 2).
@@ -984,6 +993,58 @@ nodes:
         );
         std::fs::write(tmp.path().join("stop-slow"), "done\n").unwrap();
         let _ = slow_task.await;
+
+        // 13. `yunta --json login` without `--server` emits structured JSON error on stderr (exit 2).
+        let login_err = tokio::task::spawn_blocking({
+            let sock_c = sock.clone();
+            let proj_c = proj.clone();
+            move || {
+                Command::new(env!("CARGO_BIN_EXE_yunta"))
+                    .current_dir(&proj_c)
+                    .env_remove("YUNTA_SERVER")
+                    .env_remove("YUNTA_TOKEN")
+                    .arg("--socket")
+                    .arg(&sock_c)
+                    .args(["--json", "login"])
+                    .output()
+                    .expect("spawn yunta --json login")
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(login_err.status.code(), Some(2));
+        assert!(
+            login_err.stdout.is_empty(),
+            "login --json error must keep stdout empty: {}",
+            String::from_utf8_lossy(&login_err.stdout)
+        );
+        let login_err_json: Value = serde_json::from_slice(&login_err.stderr)
+            .expect("login --json error stderr must be valid JSON");
+        assert_eq!(login_err_json["rule"].as_str(), Some("missing_server"));
+
+        // 14. Daemon-side `config.check` (no local file path) returns YAML line/column/length spans.
+        let orig_cfg = std::fs::read_to_string(proj.join(".yunta/config.yaml")).unwrap();
+        std::fs::write(
+            proj.join(".yunta/config.yaml"),
+            "version: 1\nunknown_top_key: true\n",
+        )
+        .unwrap();
+        let cfg_check = tokio::task::spawn_blocking({
+            let sock_c = sock.clone();
+            let proj_c = proj.clone();
+            move || run_bin(&sock_c, &proj_c, &["--json", "check", "--config"], &[])
+        })
+        .await
+        .unwrap();
+        std::fs::write(proj.join(".yunta/config.yaml"), orig_cfg).unwrap();
+        assert_eq!(cfg_check.status.code(), Some(2));
+        let cfg_json: Value = serde_json::from_slice(&cfg_check.stdout).unwrap();
+        assert_eq!(cfg_json["ok"], Value::Bool(false));
+        let first_diag = &cfg_json["diagnostics"][0];
+        assert_eq!(first_diag["line"].as_u64(), Some(2));
+        assert_eq!(first_diag["column"].as_u64(), Some(1));
+        assert!(first_diag["length"].as_u64().unwrap_or(0) >= 1);
+
         daemon.stop().await;
     }
 }

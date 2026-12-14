@@ -13,8 +13,11 @@ use surco_core::{
 };
 use surco_tokens::Tone;
 use yunta_domain::document::Receipt;
-use yunta_domain::event::{DecisionKind, RunOutcome, RunStatus, StopReason};
-use yunta_domain::id::RunId;
+use yunta_domain::event::{
+    CriterionPhase, CriterionVerdict, DecisionKind, Event, EventBody, RunOutcome, RunStatus,
+    StopReason,
+};
+use yunta_domain::id::{Digest, RunId};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::{
     DaemonStatusView, PackSummary, PreflightReport, ProviderStatusView, RunView, StatsView,
@@ -396,10 +399,12 @@ pub fn render_workflow_check(report: &WorkflowCheckView) -> Document {
     }
     let mut doc = titled_doc("Workflow check failed");
     for d in &report.diagnostics {
-        doc = doc.with(problem_callout(
-            format!("[{}] {}", d.rule, d.message),
-            Some(&d.fix),
-        ));
+        let heading = match (d.line, d.column) {
+            (Some(line), Some(col)) => format!("[{}] line {line}:{col}: {}", d.rule, d.message),
+            (Some(line), None) => format!("[{}] line {line}: {}", d.rule, d.message),
+            _ => format!("[{}] {}", d.rule, d.message),
+        };
+        doc = doc.with(problem_callout(heading, Some(&d.fix)));
     }
     doc
 }
@@ -413,10 +418,12 @@ pub fn render_config_check(report: &WorkflowCheckView) -> Document {
     }
     let mut doc = titled_doc("Configuration check failed");
     for d in &report.diagnostics {
-        doc = doc.with(problem_callout(
-            format!("[{}] {}", d.rule, d.message),
-            Some(&d.fix),
-        ));
+        let heading = match (d.line, d.column) {
+            (Some(line), Some(col)) => format!("[{}] line {line}:{col}: {}", d.rule, d.message),
+            (Some(line), None) => format!("[{}] line {line}: {}", d.rule, d.message),
+            _ => format!("[{}] {}", d.rule, d.message),
+        };
+        doc = doc.with(problem_callout(heading, Some(&d.fix)));
     }
     doc
 }
@@ -727,9 +734,19 @@ pub fn render_preflight(report: &PreflightReport) -> Document {
     doc
 }
 
-/// Renders a run receipt for CLI display or PR descriptions.
+/// Renders a run receipt for CLI display or compact summaries.
 #[must_use]
 pub fn render_receipt(receipt: &Receipt) -> Document {
+    let total_input = receipt
+        .tokens
+        .uncached_input
+        .saturating_add(receipt.tokens.cache_write)
+        .saturating_add(receipt.tokens.cache_read);
+    let cache_hit_pct = if total_input == 0 {
+        0.0
+    } else {
+        (receipt.tokens.cache_read as f64 / total_input as f64) * 100.0
+    };
     let mut rows = vec![
         kv_code("run", receipt.run.as_str()),
         kv("through seq", receipt.through.get().to_string()),
@@ -749,6 +766,7 @@ pub fn render_receipt(receipt: &Receipt) -> Document {
                 receipt.tokens.weighted_tokens
             ),
         ),
+        kv("cache hit rate", format!("{cache_hit_pct:.1}%")),
     ];
     if !receipt.accepted_without_evidence.is_empty() {
         rows.push(kv(
@@ -764,6 +782,311 @@ pub fn render_receipt(receipt: &Receipt) -> Document {
         ));
     }
     titled_doc("Run receipt").with(kv_block(rows))
+}
+
+/// Renders a full pull-request delivery receipt [`Document`] from a canonical [`Receipt`] and
+/// run event log, covering accepted deviations, per-task 4-phase verification (`base -> proof ->
+/// head -> delivered`), delivery verdicts with output digests, gate decisions and notes,
+/// knowledge pins, sessions, and KV cache efficiency.
+#[must_use]
+pub fn render_receipt_pr_document(
+    receipt: &Receipt,
+    receipt_digest: &Digest,
+    wf_name: &str,
+    events: &[Event],
+) -> Document {
+    let mut doc = titled_doc("Yunta Delivery Receipt");
+
+    if !receipt.accepted_without_evidence.is_empty() {
+        let rows: Vec<TableRow> = receipt
+            .accepted_without_evidence
+            .iter()
+            .map(|dev| {
+                TableRow::new(vec![
+                    cell_strong(&dev.criterion),
+                    cell_plain(dev.node.as_str()),
+                    cell_plain(&dev.accepted_by),
+                    cell_plain(&dev.reason),
+                ])
+            })
+            .collect();
+        doc = doc.with(section_toned(
+            Tone::Warning,
+            "Accepted Without Evidence",
+            vec![table_block(
+                vec![
+                    col_left("Criterion"),
+                    col_left("Node"),
+                    col_left("Accepted By"),
+                    col_left("Reason"),
+                ],
+                rows,
+            )],
+        ));
+    }
+
+    doc = doc.with(kv_block(vec![
+        kv_code("run", receipt.run.as_str()),
+        kv_code("workflow", wf_name),
+        kv_code(
+            "delivered commit",
+            receipt.delivered_commit.as_deref().unwrap_or("none"),
+        ),
+        kv_code("receipt digest", receipt_digest.as_str()),
+        kv_code(
+            format!("log digest (through seq {})", receipt.through.get()),
+            receipt.log_digest.as_str(),
+        ),
+    ]));
+
+    // Per-task 4-phase breakdown (`base -> proof -> head -> delivered`).
+    let mut task_phases: BTreeMap<String, [Option<&'static str>; 4]> = BTreeMap::new();
+    let mut task_digests: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for ev in events {
+        if let EventBody::CriteriaJudged {
+            task: Some(task_id),
+            results,
+            ..
+        } = &ev.body
+        {
+            let entry = task_phases
+                .entry(task_id.as_str().to_string())
+                .or_insert([None, None, None, None]);
+            for r in results {
+                let idx = match r.phase {
+                    CriterionPhase::Base => 0,
+                    CriterionPhase::Proof => 1,
+                    CriterionPhase::Head => 2,
+                    CriterionPhase::Delivered => 3,
+                };
+                let label = match &r.verdict {
+                    CriterionVerdict::Green => "green",
+                    CriterionVerdict::Red { .. } => "red",
+                    CriterionVerdict::Skipped { .. } => "skipped",
+                    CriterionVerdict::NoResult { .. } => "no_result",
+                };
+                if let Some(slot) = entry.get_mut(idx) {
+                    *slot = Some(label);
+                }
+                if let Some(d) = &r.output {
+                    task_digests
+                        .entry(task_id.as_str().to_string())
+                        .or_default()
+                        .insert(d.as_str().to_string());
+                }
+            }
+        }
+    }
+    if !task_phases.is_empty() {
+        let rows: Vec<TableRow> = task_phases
+            .iter()
+            .map(|(task_id, phases)| {
+                let digests = task_digests
+                    .get(task_id)
+                    .map(|set| set.iter().cloned().collect::<Vec<_>>().join(", "))
+                    .unwrap_or_else(|| "-".to_string());
+                TableRow::new(vec![
+                    cell_strong(task_id),
+                    cell_plain(phases[0].unwrap_or("-")),
+                    cell_plain(phases[1].unwrap_or("-")),
+                    cell_plain(phases[2].unwrap_or("-")),
+                    cell_plain(phases[3].unwrap_or("-")),
+                    cell_plain(digests),
+                ])
+            })
+            .collect();
+        doc = doc.with(section(
+            "Task Verification (base -> proof -> head -> delivered)",
+            vec![table_block(
+                vec![
+                    col_left("Task"),
+                    col_left("Base"),
+                    col_left("Proof"),
+                    col_left("Head"),
+                    col_left("Delivered"),
+                    col_left("Output Digests"),
+                ],
+                rows,
+            )],
+        ));
+    }
+
+    let latest_delivery = events.iter().rev().find_map(|e| match &e.body {
+        EventBody::DeliveryJudged { results, .. } => Some(results),
+        _ => None,
+    });
+    let delivery_children = match latest_delivery {
+        Some(results) if !results.is_empty() => {
+            let rows: Vec<TableRow> = results
+                .iter()
+                .map(|r| {
+                    let (status, tone) = match &r.verdict {
+                        CriterionVerdict::Green => ("green", Tone::Success),
+                        CriterionVerdict::Red { .. } => ("red", Tone::Danger),
+                        CriterionVerdict::Skipped { .. } => ("skipped", Tone::Muted),
+                        CriterionVerdict::NoResult { .. } => ("no_result", Tone::Warning),
+                    };
+                    let digest = r
+                        .output
+                        .as_ref()
+                        .map(|d| d.as_str().to_string())
+                        .unwrap_or_else(|| "-".to_string());
+                    TableRow::new(vec![
+                        cell_strong(&r.name),
+                        cell_toned(tone, status),
+                        cell_plain(digest),
+                    ])
+                })
+                .collect();
+            vec![table_block(
+                vec![
+                    col_left("Criterion"),
+                    col_left("Verdict"),
+                    col_left("Output Digest"),
+                ],
+                rows,
+            )]
+        }
+        _ => vec![prose("No delivery criteria declared.")],
+    };
+    doc = doc.with(section("Delivery Verification", delivery_children));
+
+    // Gate decisions & human notes / session answers.
+    let mut dec_nodes: BTreeMap<String, String> = BTreeMap::new();
+    let mut dec_notes: BTreeMap<String, usize> = BTreeMap::new();
+    let mut answered_notes: usize = 0;
+    let mut resolved_rows: Vec<TableRow> = Vec::new();
+    for ev in events {
+        match &ev.body {
+            EventBody::DecisionOpened { decision, node, .. } => {
+                dec_nodes.insert(decision.as_str().to_string(), node.as_str().to_string());
+            }
+            EventBody::DecisionNoted {
+                decision,
+                text: Some(_),
+                ..
+            } => {
+                *dec_notes.entry(decision.as_str().to_string()).or_insert(0) += 1;
+            }
+            EventBody::NoteAnswered { .. } => {
+                answered_notes += 1;
+            }
+            EventBody::DecisionResolved {
+                decision,
+                option,
+                how,
+                ..
+            } => {
+                let node = dec_nodes
+                    .get(decision.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| "decision".to_string());
+                let notes = dec_notes.get(decision.as_str()).copied().unwrap_or(0);
+                let how_s = how.as_str();
+                resolved_rows.push(TableRow::new(vec![
+                    cell_strong(node),
+                    cell_plain(option.as_str()),
+                    cell_plain(how_s),
+                    cell_plain(&ev.actor.id),
+                    cell_plain(notes.to_string()),
+                ]));
+            }
+            _ => {}
+        }
+    }
+    if !resolved_rows.is_empty() {
+        let mut children = vec![table_block(
+            vec![
+                col_left("Node"),
+                col_left("Option"),
+                col_left("How"),
+                col_left("Actor"),
+                col_right("Notes"),
+            ],
+            resolved_rows,
+        )];
+        if answered_notes > 0 {
+            children.push(note(format!(
+                "Session note answers recorded: {answered_notes}"
+            )));
+        }
+        doc = doc.with(section("Decisions & Notes", children));
+    }
+
+    if !receipt.knowledge_pins.is_empty() {
+        let rows: Vec<TableRow> = receipt
+            .knowledge_pins
+            .iter()
+            .map(|pin| {
+                TableRow::new(vec![
+                    cell_strong(&pin.source_id),
+                    cell_plain(&pin.kind),
+                    cell_plain(pin.pinned_sha.as_deref().unwrap_or("local")),
+                    cell_plain(pin.doc_count.to_string()),
+                ])
+            })
+            .collect();
+        doc = doc.with(section(
+            "Knowledge Pins",
+            vec![table_block(
+                vec![
+                    col_left("Source"),
+                    col_left("Kind"),
+                    col_left("Pinned SHA"),
+                    col_right("Docs"),
+                ],
+                rows,
+            )],
+        ));
+    }
+
+    if !receipt.sessions.is_empty() {
+        let rows: Vec<TableRow> = receipt
+            .sessions
+            .iter()
+            .map(|s| {
+                TableRow::new(vec![
+                    cell_strong(s.provider.as_str()),
+                    cell_plain(&s.model),
+                    cell_plain(&s.sandbox),
+                ])
+            })
+            .collect();
+        doc = doc.with(section(
+            "Sessions",
+            vec![table_block(
+                vec![col_left("Provider"), col_left("Model"), col_left("Sandbox")],
+                rows,
+            )],
+        ));
+    }
+
+    let total_input = receipt
+        .tokens
+        .uncached_input
+        .saturating_add(receipt.tokens.cache_write)
+        .saturating_add(receipt.tokens.cache_read);
+    let cache_hit_pct = if total_input == 0 {
+        0.0
+    } else {
+        (receipt.tokens.cache_read as f64 / total_input as f64) * 100.0
+    };
+    doc = doc.with(section(
+        "Usage & Cache Efficiency",
+        vec![kv_block(vec![
+            kv(
+                "weighted tokens",
+                receipt.tokens.weighted_tokens.to_string(),
+            ),
+            kv("uncached input", receipt.tokens.uncached_input.to_string()),
+            kv("cache write", receipt.tokens.cache_write.to_string()),
+            kv("cache read", receipt.tokens.cache_read.to_string()),
+            kv("output", receipt.tokens.output.to_string()),
+            kv("KV cache hit rate", format!("{cache_hit_pct:.1}%")),
+        ])],
+    ));
+
+    doc
 }
 
 /// Renders a receipt verification report (`yunta verify`).
@@ -1117,6 +1440,7 @@ mod tests {
             pull_request: None,
             receipt: None,
             worker_recovery: None,
+            work_item_fingerprint: None,
         };
 
         fn find_first_id_cell(blocks: &[Block]) -> Option<&RichText> {

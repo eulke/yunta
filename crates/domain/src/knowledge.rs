@@ -336,8 +336,8 @@ pub fn parse_frontmatter_checked(
             };
             let body = raw.get(body_start..).unwrap_or("").to_string();
             return match parse_yaml_meta_checked(header) {
-                Ok(meta) => Ok((meta, body)),
-                Err(()) => Err((fail_closed_metadata(), body)),
+                Some(meta) => Ok((meta, body)),
+                None => Err((fail_closed_metadata(), body)),
             };
         }
         if !has_nl {
@@ -355,6 +355,12 @@ pub fn parse_frontmatter_checked(
 #[must_use]
 pub fn parse_index_yaml(raw: &str) -> KnowledgeMetadata {
     parse_yaml_meta(raw)
+}
+
+/// Checked variant of [`parse_index_yaml`] returning `None` when YAML parsing fails.
+#[must_use]
+pub fn parse_index_yaml_checked(raw: &str) -> Option<KnowledgeMetadata> {
+    parse_yaml_meta_checked(raw)
 }
 
 #[serde_as]
@@ -385,25 +391,30 @@ fn fail_closed_metadata() -> KnowledgeMetadata {
 }
 
 fn parse_yaml_meta(raw: &str) -> KnowledgeMetadata {
-    parse_yaml_meta_checked(raw).unwrap_or_else(|()| fail_closed_metadata())
+    parse_yaml_meta_checked(raw).unwrap_or_else(fail_closed_metadata)
 }
 
-fn parse_yaml_meta_checked(raw: &str) -> Result<KnowledgeMetadata, ()> {
+fn parse_yaml_meta_checked(raw: &str) -> Option<KnowledgeMetadata> {
     let has_content = raw.lines().any(|l| {
         let t = l.trim();
         !t.is_empty() && !t.starts_with('#')
     });
     if !has_content {
-        return Ok(KnowledgeMetadata::default());
+        return Some(KnowledgeMetadata::default());
     }
-    let parsed = serde_saphyr::from_str::<RawKnowledgeMetadata>(raw).map_err(|_| ())?;
+    let parsed = serde_saphyr::from_str::<RawKnowledgeMetadata>(raw).ok()?;
     let area = parsed.area.filter(|s| !s.trim().is_empty());
-    let allowed_projects = parsed
+    let allowed_projects: Vec<String> = parsed
         .allowed_projects
         .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    let visibility = match parsed.visibility {
+        Some(v) => v,
+        None if !allowed_projects.is_empty() => KnowledgeVisibility::AllowedProjects,
+        None => KnowledgeVisibility::default(),
+    };
     let applies_when = parsed
         .applies_when
         .into_iter()
@@ -416,9 +427,9 @@ fn parse_yaml_meta_checked(raw: &str) -> Result<KnowledgeMetadata, ()> {
             (k, cleaned)
         })
         .collect();
-    Ok(KnowledgeMetadata {
+    Some(KnowledgeMetadata {
         mode: parsed.mode,
-        visibility: parsed.visibility.unwrap_or_default(),
+        visibility,
         allowed_projects,
         applies_when,
         area,

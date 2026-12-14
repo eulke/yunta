@@ -38,6 +38,9 @@ use yunta_protocol::views::VoiceMessage;
 /// Per-request HTTP timeout in seconds for presigned blob uploads and downloads.
 const BLOB_TRANSFER_TIMEOUT_SECS: u64 = 120;
 
+/// Maximum downloadable source bundle size (`64 MiB`), matching the Control Plane and S3 upload ceiling.
+pub const MAX_SOURCE_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Configuration for one standalone `yunta-worker` instance.
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
@@ -310,16 +313,17 @@ impl WorkerRunner {
         Ok(())
     }
 
-    /// Downloads `digest` from object storage through a Control Plane presigned `GET` URL
-    /// and verifies its SHA-256 integrity.
+    /// Downloads `digest` from object storage through a Control Plane presigned `GET` URL,
+    /// streaming under the strict `max_bytes` ceiling, and verifies its SHA-256 integrity.
     pub async fn download_blob_presigned(
         &mut self,
         run_id: &RunId,
         lease_epoch: u64,
         digest: &Digest,
+        max_bytes: u64,
     ) -> Result<Vec<u8>, ProtocolError> {
         let signed = self.presign_get(run_id, lease_epoch, digest).await?;
-        let resp = self.blob_http.get(&signed.url).send().await.map_err(|e| {
+        let mut resp = self.blob_http.get(&signed.url).send().await.map_err(|e| {
             ProtocolError::new(
                 ErrorCode::Internal,
                 Some("blob_download"),
@@ -339,22 +343,7 @@ impl WorkerRunner {
                 ),
             ));
         }
-        let bytes = resp.bytes().await.map_err(|e| {
-            ProtocolError::new(
-                ErrorCode::Internal,
-                Some("blob_download"),
-                format!("cannot read presigned GET body: {e}"),
-            )
-        })?;
-        let vec = bytes.to_vec();
-        if Digest::of_bytes(&vec) != *digest {
-            return Err(ProtocolError::new(
-                ErrorCode::Internal,
-                Some("blob_corrupt"),
-                format!("downloaded blob `{digest}` failed SHA-256 verification"),
-            ));
-        }
-        Ok(vec)
+        read_bounded_blob_response(&mut resp, digest, max_bytes).await
     }
 
     /// Gracefully releases a run lease fenced by `lease_epoch`.
@@ -394,5 +383,103 @@ impl WorkerRunner {
     /// Distills confined execution output using [`yunta_exec::distill::distill_output`].
     pub fn distill_step_output(raw: &str, max_bytes: usize) -> String {
         distill_output(raw, max_bytes)
+    }
+}
+
+async fn read_bounded_blob_response(
+    resp: &mut reqwest::Response,
+    digest: &Digest,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ProtocolError> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes {
+            return Err(ProtocolError::invalid(
+                "blob_too_large",
+                format!(
+                    "presigned blob `{digest}` size ({len} bytes) exceeds limit ({max_bytes} bytes)"
+                ),
+            ));
+        }
+    }
+    let max_len = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let mut vec = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        ProtocolError::new(
+            ErrorCode::Internal,
+            Some("blob_download"),
+            format!("cannot read presigned GET body: {e}"),
+        )
+    })? {
+        let next_len = vec.len().saturating_add(chunk.len());
+        if next_len > max_len {
+            return Err(ProtocolError::invalid(
+                "blob_too_large",
+                format!(
+                    "presigned blob `{digest}` exceeded maximum download size ({max_bytes} bytes)"
+                ),
+            ));
+        }
+        vec.extend_from_slice(&chunk);
+    }
+    if Digest::of_bytes(&vec) != *digest {
+        return Err(ProtocolError::new(
+            ErrorCode::Internal,
+            Some("blob_corrupt"),
+            format!("downloaded blob `{digest}` failed SHA-256 verification"),
+        ));
+    }
+    Ok(vec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn bounded_blob_download_rejects_oversized_content_length_and_chunked_streams() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            // Request 1: oversized Content-Length header.
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let body = vec![b'a'; 64];
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(&body).await;
+            }
+            // Request 2: chunked stream without Content-Length exceeding limit.
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n18\r\n012345678901234567890123\r\n18\r\n012345678901234567890123\r\n0\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().expect("http");
+        let url = format!("http://{addr}/blob");
+        let digest = Digest::of_bytes(b"unused");
+
+        let mut resp1 = client.get(&url).send().await.expect("req1");
+        let err1 = read_bounded_blob_response(&mut resp1, &digest, 32)
+            .await
+            .expect_err("Content-Length > limit must fail");
+        assert_eq!(err1.rule.as_deref(), Some("blob_too_large"));
+
+        let mut resp2 = client.get(&url).send().await.expect("req2");
+        let err2 = read_bounded_blob_response(&mut resp2, &digest, 32)
+            .await
+            .expect_err("chunked body > limit must fail");
+        assert_eq!(err2.rule.as_deref(), Some("blob_too_large"));
     }
 }

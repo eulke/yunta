@@ -35,24 +35,14 @@ pub const CLIENT_BUILD_ID: &str = env!("YUNTA_BUILD_ID");
 /// Default idle-exit duration passed when CLI/TUI/MCP auto-starts a local daemon.
 pub const DEFAULT_AUTO_SPAWN_IDLE_EXIT: &str = yunta_client::DEFAULT_AUTO_SPAWN_IDLE_EXIT;
 
-/// Maximum poll iterations waiting for a stopping local daemon to release `<socket>.lock` (80 * 50ms = 4s).
-#[cfg(unix)]
-const DAEMON_STOP_POLL_ATTEMPTS: usize = 80;
-
-/// Milliseconds between polls when waiting for a stopping local daemon socket.
-#[cfg(unix)]
-const DAEMON_START_POLL_MS: u64 = 50;
-
 /// Capacity of the transport notification relay broadcast channel.
 const TRANSPORT_NOTIFICATION_CAPACITY: usize = 256;
 
-/// Returns the canonicalized filesystem path string for `path`, falling back to `path` as-is.
+/// Returns the normalized executable path string for `path`, stripping any trailing Linux
+/// `" (deleted)"` suffix and canonicalizing symlinks when present.
 #[must_use]
 pub fn canonical_exe_path(path: &Path) -> String {
-    std::fs::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .display()
-        .to_string()
+    yunta_client::canonical_exe_path(path)
 }
 
 /// Returns the configured `--idle-exit` duration string for auto-spawned local daemons
@@ -387,6 +377,7 @@ pub struct SocketRpcTransport {
     upgrade_checked: AtomicBool,
     client_build_id: String,
     client_exe_path: Option<String>,
+    client_exe_fingerprint: Option<String>,
     daemon_exe: Option<PathBuf>,
     auto_spawn_idle_exit: String,
     client: tokio::sync::Mutex<Option<yunta_client::socket::UnixSocketClient>>,
@@ -403,7 +394,6 @@ impl SocketRpcTransport {
     pub fn new(socket_path: PathBuf, surface: Surface, auto_start: bool) -> Self {
         let (notifications_tx, _) = broadcast::channel(TRANSPORT_NOTIFICATION_CAPACITY);
         let (transport_events_tx, _) = broadcast::channel(TRANSPORT_NOTIFICATION_CAPACITY);
-        let client_exe_path = std::env::current_exe().ok().map(|p| canonical_exe_path(&p));
         Self {
             socket_path,
             surface,
@@ -412,7 +402,8 @@ impl SocketRpcTransport {
             skip_upgrade_check: false,
             upgrade_checked: AtomicBool::new(false),
             client_build_id: CLIENT_BUILD_ID.to_string(),
-            client_exe_path,
+            client_exe_path: None,
+            client_exe_fingerprint: None,
             daemon_exe: None,
             auto_spawn_idle_exit: default_auto_spawn_idle_exit(),
             client: tokio::sync::Mutex::new(None),
@@ -445,6 +436,13 @@ impl SocketRpcTransport {
         self
     }
 
+    /// Overrides the client executable fingerprint used for stale-daemon checks.
+    #[must_use]
+    pub fn with_exe_fingerprint(mut self, exe_fingerprint: Option<String>) -> Self {
+        self.client_exe_fingerprint = exe_fingerprint;
+        self
+    }
+
     /// Overrides the executable spawned when auto-starting a local daemon (defaults to `current_exe()`).
     #[must_use]
     pub fn with_daemon_exe(mut self, exe: PathBuf) -> Self {
@@ -459,119 +457,11 @@ impl SocketRpcTransport {
         self
     }
 
-    /// Probes the socket with a real `UnixStream::connect` (never `try_exists`), spawning an
-    /// on-demand local daemon with `--idle-exit` only when unreachable (`NotFound` / `ConnectionRefused`)
-    /// and `auto_start` is enabled.
-    async fn ensure_daemon_running(&self) -> Result<(), ProtocolError> {
-        if !self.auto_start {
-            return Ok(());
-        }
-        let exe_opt = self
-            .daemon_exe
-            .clone()
-            .or_else(|| std::env::current_exe().ok());
-        // best-effort: fall through to connect so callers get uniform errors if auto-spawn fails.
-        let _ = yunta_client::socket::ensure_local_daemon_running(
-            &self.socket_path,
-            exe_opt.as_deref(),
-            &self.auto_spawn_idle_exit,
-        )
-        .await;
-        Ok(())
-    }
-
-    /// Waits for a stopping local daemon to release `<socket>.lock` and close its socket.
+    /// Waits for a stopping local daemon to release `<socket>.lock` and close its socket,
+    /// or be replaced by an OS service supervisor.
     pub async fn wait_for_daemon_stop(socket_path: &Path) -> bool {
-        for _ in 0..DAEMON_STOP_POLL_ATTEMPTS {
-            let locked = yunta_server::socket::DaemonLock::is_locked(socket_path);
-            let reachable = tokio::net::UnixStream::connect(socket_path).await.is_ok();
-            if !locked && !reachable {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(DAEMON_START_POLL_MS)).await;
-        }
-        false
-    }
-
-    async fn maybe_handoff_stale_daemon(
-        &self,
-        fresh: yunta_client::socket::UnixSocketClient,
-    ) -> Result<yunta_client::socket::UnixSocketClient, ProtocolError> {
-        if self.skip_upgrade_check || self.upgrade_checked.swap(true, Ordering::SeqCst) {
-            return Ok(fresh);
-        }
-        let Some(server_build) = fresh.server_info().build_id.clone() else {
-            return Ok(fresh);
-        };
-        if server_build == self.client_build_id {
-            return Ok(fresh);
-        }
-
-        let status: Option<yunta_protocol::views::DaemonStatusView> = fresh
-            .call_raw(Method::DaemonStatus.name(), serde_json::json!({}))
-            .await
-            .ok()
-            .and_then(|v| serde_json::from_value(v).ok());
-
-        let server_exe = status
-            .as_ref()
-            .and_then(|s| s.exe_path.clone())
-            .or_else(|| fresh.server_info().exe_path.clone())
-            .map(|p| canonical_exe_path(Path::new(&p)));
-        let client_exe = self
-            .client_exe_path
-            .as_deref()
-            .map(|p| canonical_exe_path(Path::new(p)));
-
-        let same_exe =
-            matches!((server_exe.as_deref(), client_exe.as_deref()), (Some(a), Some(b)) if a == b);
-        let live_runs = status.as_ref().map_or(usize::MAX, |s| s.live_runs);
-        let active_clients = status.as_ref().map_or(usize::MAX, |s| s.active_clients);
-
-        if self.auto_start && same_exe && live_runs == 0 && active_clients <= 1 {
-            // Safe idle upgrade handoff: stop stale daemon, wait for lock release, respawn, reconnect.
-            // best-effort: ask stale idle daemon to stop cleanly.
-            let _ = fresh
-                .call_raw(Method::DaemonStop.name(), serde_json::json!({}))
-                .await;
-            drop(fresh);
-            if !Self::wait_for_daemon_stop(&self.socket_path).await {
-                return Err(ProtocolError::new(
-                    ErrorCode::Unavailable,
-                    Some("daemon_stop_timeout"),
-                    "timed out waiting for stale local daemon to stop; run `yunta daemon restart`",
-                ));
-            }
-            self.ensure_daemon_running().await?;
-            let reconnected = yunta_client::socket::UnixSocketClient::connect(
-                &self.socket_path,
-                "yunta",
-                env!("CARGO_PKG_VERSION"),
-                self.surface,
-            )
-            .await?;
-            if !self.quiet_notices {
-                eprintln!("yunta: restarted idle local daemon for updated binary");
-            }
-            return Ok(reconnected);
-        }
-
-        if !self.quiet_notices {
-            let reason = if !same_exe {
-                "running daemon uses a different binary path"
-            } else if live_runs > 0 {
-                "active runs in progress"
-            } else if active_clients > 1 {
-                "other clients connected"
-            } else {
-                "auto-start disabled"
-            };
-            eprintln!(
-                "yunta: warning: local daemon build `{server_build}` differs from CLI build `{}` ({reason}); run `yunta daemon restart` when ready",
-                self.client_build_id
-            );
-        }
-        Ok(fresh)
+        yunta_client::socket::wait_for_local_daemon_stop(socket_path, None, || false).await
+            != yunta_client::socket::DaemonStopWait::TimedOut
     }
 
     async fn get_or_connect(
@@ -587,15 +477,57 @@ impl SocketRpcTransport {
                 }
             }
         }
-        self.ensure_daemon_running().await?;
-        let connected = yunta_client::socket::UnixSocketClient::connect(
-            &self.socket_path,
-            "yunta",
-            env!("CARGO_PKG_VERSION"),
-            self.surface,
-        )
-        .await?;
-        let fresh = self.maybe_handoff_stale_daemon(connected).await?;
+        let daemon_exe = self
+            .daemon_exe
+            .clone()
+            .or_else(|| std::env::current_exe().ok());
+        let opts = yunta_client::socket::LocalDaemonConnectOptions {
+            socket_path: self.socket_path.clone(),
+            client_name: "yunta".to_string(),
+            client_version: env!("CARGO_PKG_VERSION").to_string(),
+            surface: self.surface,
+            auto_start: self.auto_start,
+            auto_spawn_idle_exit: self.auto_spawn_idle_exit.clone(),
+            daemon_exe,
+            expected_build_id: Some(self.client_build_id.clone()),
+            expected_exe_path: self.client_exe_path.clone(),
+            expected_exe_fingerprint: self.client_exe_fingerprint.clone(),
+            skip_upgrade_check: self.skip_upgrade_check
+                || self.upgrade_checked.load(Ordering::SeqCst),
+            allow_any_exe: false,
+        };
+        let (fresh, outcome) =
+            yunta_client::socket::connect_local_daemon_with_handoff(&opts, || false).await?;
+        self.upgrade_checked.store(true, Ordering::SeqCst);
+        if !self.quiet_notices {
+            match outcome {
+                yunta_client::socket::HandoffOutcome::UpToDate => {}
+                yunta_client::socket::HandoffOutcome::Restarted { .. } => {
+                    eprintln!("yunta: restarted idle local daemon for updated binary");
+                }
+                yunta_client::socket::HandoffOutcome::SkippedWarning {
+                    server_build,
+                    expected_build,
+                    reason,
+                } => match (server_build.as_deref(), expected_build.as_deref()) {
+                    (Some(sb), Some(eb)) if sb != eb => {
+                        eprintln!(
+                            "yunta: note: local daemon build '{sb}' differs from CLI build '{eb}' ({reason}); run `yunta daemon restart` when ready"
+                        );
+                    }
+                    (Some(_), Some(_)) => {
+                        eprintln!(
+                            "yunta: note: local daemon binary differs from current CLI binary ({reason}); run `yunta daemon restart` when ready"
+                        );
+                    }
+                    _ => {
+                        eprintln!(
+                            "yunta: note: local daemon is an older daemon without build identity ({reason}); run `yunta daemon restart` when ready"
+                        );
+                    }
+                },
+            }
+        }
 
         // Advance generation and install replacement client BEFORE spawning/notifying so a
         // superseded connection's teardown can never emit Disconnected after Reconnected.

@@ -599,6 +599,7 @@ pub async fn execute_bridge_command(
                         text,
                         answers: BTreeMap::new(),
                         delegated_actor,
+                        expected_revision: None,
                     },
                 )
                 .await?;

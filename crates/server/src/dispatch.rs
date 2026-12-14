@@ -24,22 +24,23 @@ use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AckResult, AdoptionPromoteParams, AdoptionStatusParams, AuditExportParams, BackupParams,
     BlobPresignGetParams, BlobPresignPutParams, BlobPresignResult, BoxRunParams, Capability,
-    ConfigCheckParams, ConfigGetParams, ConfigSaveParams, DecisionGetParams, DecisionListParams,
-    DecisionNoteParams, DecisionResolveParams, DelegatedActor, DeploymentStatusParams,
-    DiagnoseBundle, DiagnoseParams, DocumentShapeParams, EventsAckParams, EventsSinceParams,
-    GcParams, IngestionSubmitParams, InitializeParams, InitializeResult, InitiativeDefineParams,
-    InitiativeIdParams, KnowledgeGetParams, KnowledgeResolveParams, KnowledgeSearchParams,
-    KnowledgeSourcesResult, KnowledgeSyncParams, LearningDismissParams, LearningPurgeActorParams,
-    LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams, MergeQueueEnqueueParams,
-    MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams, PackParams,
-    PolicySaveParams, ProjectParams, RunActionParams, RunDeleteParams, RunGrantParams, RunIdParams,
-    RunListParams, RunPruneParams, RunRequest, RunResumeParams, RunStatsParams, ScheduleCatchup,
-    ScheduleFireParams, ScheduleFireResult, ScheduleNameParams, ScheduleOverlap, ScheduleSetParams,
-    SessionMessageParams, SubscribeParams, SubscribeResult, TokenCreateParams, TokenRevokeParams,
-    WebhookNameParams, WebhookSetParams, WorkerAppendEventsParams, WorkerClaimParams,
-    WorkerControlStreamParams, WorkerHeartbeatParams, WorkerRegisterParams, WorkerReleaseParams,
-    WorkerVoiceStreamParams, WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams,
-    WorkflowSaveParams, WorkflowSaveResult, WorkspacePreviewParams, PROTOCOL_VERSION,
+    ConfigCheckParams, ConfigGetParams, ConfigSaveParams, DaemonStopParams, DecisionGetParams,
+    DecisionListParams, DecisionNoteParams, DecisionResolveParams, DelegatedActor,
+    DeploymentStatusParams, DiagnoseBundle, DiagnoseParams, DocumentShapeParams, EventsAckParams,
+    EventsSinceParams, GcParams, IngestionSubmitParams, InitializeParams, InitializeResult,
+    InitiativeDefineParams, InitiativeIdParams, KnowledgeGetParams, KnowledgeResolveParams,
+    KnowledgeSearchParams, KnowledgeSourcesResult, KnowledgeSyncParams, LearningDismissParams,
+    LearningPurgeActorParams, LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams,
+    MergeQueueEnqueueParams, MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams,
+    PackParams, PolicySaveParams, ProjectParams, RunActionParams, RunDeleteParams, RunGrantParams,
+    RunIdParams, RunListParams, RunPruneParams, RunRequest, RunResumeParams, RunStatsParams,
+    ScheduleCatchup, ScheduleFireParams, ScheduleFireResult, ScheduleNameParams, ScheduleOverlap,
+    ScheduleSetParams, SessionMessageParams, SubscribeParams, SubscribeResult, TokenCreateParams,
+    TokenRevokeParams, WebhookNameParams, WebhookSetParams, WorkerAppendEventsParams,
+    WorkerClaimParams, WorkerControlStreamParams, WorkerHeartbeatParams, WorkerRegisterParams,
+    WorkerReleaseParams, WorkerVoiceStreamParams, WorkflowCheckParams, WorkflowGetParams,
+    WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult, WorkspacePreviewParams,
+    PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{
@@ -138,6 +139,7 @@ pub struct Dispatcher {
     is_remote_server: AtomicBool,
     build_id: Mutex<Option<String>>,
     exe_path: Mutex<Option<String>>,
+    exe_fingerprint: Mutex<Option<String>>,
     started_at: Instant,
     socket_path: PathBuf,
     actor_id: String,
@@ -271,9 +273,6 @@ impl Dispatcher {
         // best-effort: report unavailability lazily on preflight/status if the host cannot sandbox.
         let _ = yunta_sandbox::probe::probe_sandbox(engine.is_external_sandbox());
 
-        let default_exe = std::env::current_exe()
-            .ok()
-            .map(|p| std::fs::canonicalize(&p).unwrap_or(p).display().to_string());
         let inst_hi = RandomState::new().build_hasher().finish();
         let inst_lo = RandomState::new().build_hasher().finish();
         let instance_id = format!("pod-{inst_hi:016x}{inst_lo:016x}");
@@ -305,8 +304,9 @@ impl Dispatcher {
             requests_total: AtomicU64::new(0),
             active_clients: Arc::new(AtomicUsize::new(0)),
             is_remote_server: AtomicBool::new(false),
-            build_id: Mutex::new(Some(env!("CARGO_PKG_VERSION").to_string())),
-            exe_path: Mutex::new(default_exe),
+            build_id: Mutex::new(None),
+            exe_path: Mutex::new(None),
+            exe_fingerprint: Mutex::new(None),
             started_at: Instant::now(),
             socket_path,
             actor_id,
@@ -325,15 +325,72 @@ impl Dispatcher {
     }
 
     /// Marks this dispatcher as serving a remote HTTP/HTTPS listener so background
-    /// schedules satisfy `execution: remote_only` organization policy checks.
+    /// schedules satisfy `execution: remote_only` organization policy checks and
+    /// post-restart workflow path lookups exclude host personal workflows.
     pub fn set_remote_mode(&self, enabled: bool) {
         self.is_remote_server.store(enabled, Ordering::Release);
+        self.engine.set_remote_mode(enabled);
     }
 
     /// Returns `true` when this dispatcher serves a remote HTTP/HTTPS listener.
     #[must_use]
     pub fn is_remote_mode(&self) -> bool {
         self.is_remote_server.load(Ordering::Acquire)
+    }
+
+    /// Attaches the live model-gateway session token hook to the engine using `server_base_url`
+    /// (for example `https://yunta.internal:8443`). When the included model gateway is enabled and
+    /// its configured upstream path matches the session's provider protocol, every newly opened
+    /// session receives a short-lived RFC 7515 EdDSA JWT run token scoped to the run.
+    pub fn attach_gateway_session_hook(&self, server_base_url: String) {
+        /// Minimum gateway session JWT lifetime (1 hour in milliseconds).
+        const MIN_GATEWAY_SESSION_TOKEN_TTL_MS: i64 = 60 * 60 * 1_000;
+        /// Maximum gateway session JWT lifetime (24 hours in milliseconds).
+        const MAX_GATEWAY_SESSION_TOKEN_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
+        /// Fallback per-run gateway token ceiling when neither run config nor org policy sets a cap (`2,000,000` tokens).
+        const DEFAULT_GATEWAY_RUN_TOKEN_CAP: u64 = 2_000_000;
+
+        let gateway = Arc::clone(&self.gateway);
+        let policy = Arc::clone(&self.policy);
+        let gw_base = format!("{}/gateway", server_base_url.trim_end_matches('/'));
+        self.engine.set_gateway_token_hook(Arc::new(
+            move |run_id, _session_id, project_id, actor_id, provider_kind, max_tokens, ttl_ms| {
+                let cfg = gateway.snapshot();
+                if !cfg.enabled || !cfg.serves_provider_kind(provider_kind) {
+                    return None;
+                }
+                let allowed_models = policy
+                    .active_policy()
+                    .map(|p| p.models_allow)
+                    .unwrap_or_default();
+                let keypair = policy.keypair();
+                let clamped_ttl_ms = ttl_ms.clamp(
+                    MIN_GATEWAY_SESSION_TOKEN_TTL_MS,
+                    MAX_GATEWAY_SESSION_TOKEN_TTL_MS,
+                );
+                let effective_max_tokens = if max_tokens > 0 {
+                    max_tokens
+                } else {
+                    DEFAULT_GATEWAY_RUN_TOKEN_CAP
+                };
+                let claims = crate::gateway::RunTokenClaims {
+                    run_id: run_id.as_str().to_string(),
+                    actor_id: actor_id.to_string(),
+                    project: project_id.to_string(),
+                    allowed_models,
+                    max_tokens: effective_max_tokens,
+                    expires_at_ms: now_epoch_ms().saturating_add(clamped_ttl_ms),
+                    key_id: keypair.key_id().to_string(),
+                };
+                let jwt = crate::gateway::GatewayState::issue_run_token(keypair, &claims);
+                if jwt.is_empty() {
+                    return None;
+                }
+                // Report the gateway's own authentication header (`Authorization`) rather than
+                // the server-to-upstream provider key header.
+                Some((gw_base.clone(), "Authorization".to_string(), jwt))
+            },
+        ));
     }
 
     /// Auto-resumes every run still marked `Running` after a daemon crash or remote
@@ -357,13 +414,22 @@ impl Dispatcher {
         self.oidc.lock().ok().and_then(|g| g.clone())
     }
 
-    /// Configures the local daemon's compile-time build fingerprint and canonical executable path.
-    pub fn set_build_info(&self, build_id: Option<String>, exe_path: Option<String>) {
+    /// Configures the local daemon's compile-time build identity, canonical executable path,
+    /// and runtime executable fingerprint captured at startup.
+    pub fn set_build_info(
+        &self,
+        build_id: Option<String>,
+        exe_path: Option<String>,
+        exe_fingerprint: Option<String>,
+    ) {
         if let Ok(mut g) = self.build_id.lock() {
             *g = build_id;
         }
         if let Ok(mut g) = self.exe_path.lock() {
             *g = exe_path;
+        }
+        if let Ok(mut g) = self.exe_fingerprint.lock() {
+            *g = exe_fingerprint;
         }
     }
 
@@ -377,6 +443,12 @@ impl Dispatcher {
     #[must_use]
     pub fn exe_path(&self) -> Option<String> {
         self.exe_path.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Returns the runtime executable fingerprint captured at daemon startup, if set.
+    #[must_use]
+    pub fn exe_fingerprint(&self) -> Option<String> {
+        self.exe_fingerprint.lock().ok().and_then(|g| g.clone())
     }
 
     /// Registers one active client connection until the returned guard drops.
@@ -716,54 +788,18 @@ impl Dispatcher {
             return Ok(());
         };
         let store = self.engine.store_arc();
-        let open_rows = yunta_store::traits::EventStore::list_open_decisions(store.as_ref())
-            .map_err(|err| {
-                ProtocolError::new(
-                    ErrorCode::Forbidden,
-                    Some("project_scope_denied"),
-                    format!(
-                        "cannot verify project scope `{scoped}` for decision `{decision_id}`: {err}"
-                    ),
-                )
-            })?;
-        let mut owning_run = open_rows
-            .into_iter()
-            .find(|r| r.decision == *decision_id)
-            .map(|r| r.run);
-        if owning_run.is_none() {
-            let runs =
-                yunta_store::traits::EventStore::list_runs(store.as_ref()).map_err(|err| {
+        let owning_run =
+            yunta_store::traits::EventStore::decision_run_id(store.as_ref(), decision_id).map_err(
+                |err| {
                     ProtocolError::new(
                         ErrorCode::Forbidden,
                         Some("project_scope_denied"),
                         format!(
-                        "cannot verify project scope `{scoped}` for decision `{decision_id}`: {err}"
-                    ),
+                    "cannot verify project scope `{scoped}` for decision `{decision_id}`: {err}"
+                ),
                     )
-                })?;
-            for summary in runs {
-                let events =
-                    yunta_store::traits::EventStore::events_for_run(store.as_ref(), &summary.run)
-                        .map_err(|err| {
-                            ProtocolError::new(
-                                ErrorCode::Forbidden,
-                                Some("project_scope_denied"),
-                                format!(
-                                    "cannot verify project scope `{scoped}` for decision `{decision_id}`: {err}"
-                                ),
-                            )
-                        })?;
-                if events.iter().any(|ev| {
-                    matches!(
-                        &ev.body,
-                        EventBody::DecisionOpened { decision, .. } if decision == decision_id
-                    )
-                }) {
-                    owning_run = Some(summary.run);
-                    break;
-                }
-            }
-        }
+                },
+            )?;
         let Some(run_id) = owning_run else {
             return Err(ProtocolError::new(
                 ErrorCode::Forbidden,
@@ -1214,10 +1250,10 @@ impl Dispatcher {
                 if self.gateway.is_enabled() {
                     capabilities.push(Capability::Gateway);
                 }
-                let (build_id, exe_path) = if auth.remote {
-                    (None, None)
+                let (build_id, exe_path, exe_fingerprint) = if auth.remote {
+                    (None, None, None)
                 } else {
-                    (self.build_id(), self.exe_path())
+                    (self.build_id(), self.exe_path(), self.exe_fingerprint())
                 };
                 to_val(InitializeResult {
                     protocol_version: PROTOCOL_VERSION,
@@ -1227,6 +1263,7 @@ impl Dispatcher {
                     role: auth.role,
                     build_id,
                     exe_path,
+                    exe_fingerprint,
                 })
             }
             "subscribe" => {
@@ -1324,7 +1361,7 @@ impl Dispatcher {
                 })
             }
             "workflow.list" => {
-                let items = self.engine.workflows().list()?;
+                let items = self.engine.workflows().list_scoped(!auth.remote)?;
                 to_val(Page {
                     items,
                     next_cursor: None,
@@ -1359,10 +1396,10 @@ impl Dispatcher {
                     };
                     return to_val(view);
                 }
-                let (view, _) = self.engine.workflows().get(&p.name, p.place)?;
-                if auth.remote && view.place == WorkflowPlace::Person {
-                    return Err(ProtocolError::not_found("workflow", &p.name));
-                }
+                let (view, _) =
+                    self.engine
+                        .workflows()
+                        .get_scoped(&p.name, p.place, !auth.remote)?;
                 to_val(view)
             }
             "workflow.check" => {
@@ -1371,8 +1408,10 @@ impl Dispatcher {
                 let (source, wf_path) = if let Some(src) = p.source {
                     (src, None)
                 } else if let Some(name) = p.name {
-                    let (_, path) = self.engine.workflows().resolve_path(&name, None)?;
-                    let (view, _) = self.engine.workflows().get(&name, None)?;
+                    let (view, _, path) =
+                        self.engine
+                            .workflows()
+                            .get_with_path_scoped(&name, None, !auth.remote)?;
                     (view.source, Some(path))
                 } else {
                     return Err(ProtocolError::invalid(
@@ -1384,11 +1423,12 @@ impl Dispatcher {
                     Some("untrusted-safe") => CheckProfile::UntrustedSafe,
                     _ => CheckProfile::Standard,
                 };
-                let report = self.engine.workflows().check_source_with_context(
+                let report = self.engine.workflows().check_source_with_context_scoped(
                     &source,
                     &cfg,
                     wf_path.as_deref(),
                     profile,
+                    !auth.remote,
                 );
                 to_val(report)
             }
@@ -1429,10 +1469,14 @@ impl Dispatcher {
                     if let Some(recorded) = eng.workflow_for_run(&run.id) {
                         recorded
                     } else {
-                        eng.workflows().get(&workflow_name, None)?.1
+                        eng.workflows()
+                            .get_scoped(&workflow_name, None, !auth.remote)?
+                            .1
                     }
                 } else {
-                    eng.workflows().get(&workflow_name, None)?.1
+                    eng.workflows()
+                        .get_scoped(&workflow_name, None, !auth.remote)?
+                        .1
                 };
                 let mut graph =
                     yunta_engine::workflows::WorkflowStore::build_graph(&workflow_name, &wf);
@@ -1501,7 +1545,13 @@ impl Dispatcher {
                         WorkflowPlace::Person => unreachable!(),
                     };
                     let cfg = self.engine.load_config();
-                    let report = self.engine.workflows().check_source(&p.source, &cfg);
+                    let report = self.engine.workflows().check_source_with_context_scoped(
+                        &p.source,
+                        &cfg,
+                        None,
+                        CheckProfile::Standard,
+                        false,
+                    );
                     if !report.ok {
                         let summary = report
                             .diagnostics
@@ -1567,7 +1617,7 @@ impl Dispatcher {
             }
             "run.preflight" => {
                 let p: RunRequest = parse_params(params)?;
-                to_val(self.engine.preflight(&p)?)
+                to_val(self.engine.preflight_scoped(&p, !auth.remote)?)
             }
             "run.start" => {
                 let p: RunRequest = parse_params(params)?;
@@ -1579,6 +1629,7 @@ impl Dispatcher {
                     &p.workflow,
                     &p.runners,
                     &cfg,
+                    !auth.remote,
                 );
                 self.policy.check_run_start_for_project_with_runners(
                     project_id,
@@ -1588,7 +1639,7 @@ impl Dispatcher {
                     now_epoch_ms(),
                 )?;
                 let run = target_engine
-                    .start_run_for_project(&p, Some(project_id), actor)
+                    .start_run_for_project_scoped(&p, Some(project_id), actor, !auth.remote)
                     .await?;
                 self.record_run_starter(&run.id, &auth.actor_id, project_id);
                 if auth.remote {
@@ -1647,6 +1698,7 @@ impl Dispatcher {
                             r.workflow.as_str(),
                             &BTreeMap::new(),
                             &cfg,
+                            !auth.remote,
                         )
                     })
                 };
@@ -1902,6 +1954,13 @@ impl Dispatcher {
             }
             "pack.list" => {
                 let p: PackParams = parse_params(params)?;
+                if auth.remote && p.global {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Forbidden,
+                        Some("remote_person_pack_forbidden"),
+                        "remote servers do not expose personal host packs",
+                    ));
+                }
                 let items = self.engine.packs().list(p.global)?;
                 to_val(Page {
                     items,
@@ -1910,6 +1969,13 @@ impl Dispatcher {
             }
             "pack.add" | "pack.update" => {
                 let p: PackParams = parse_params(params)?;
+                if auth.remote && p.global {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Forbidden,
+                        Some("remote_person_pack_forbidden"),
+                        "remote servers do not expose personal host packs",
+                    ));
+                }
                 let src = p.source.ok_or_else(|| {
                     ProtocolError::invalid("missing_source", "pass `source` path for pack")
                 })?;
@@ -1926,6 +1992,13 @@ impl Dispatcher {
             }
             "pack.remove" => {
                 let p: PackParams = parse_params(params)?;
+                if auth.remote && p.global {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Forbidden,
+                        Some("remote_person_pack_forbidden"),
+                        "remote servers do not expose personal host packs",
+                    ));
+                }
                 let name = p.name.ok_or_else(|| {
                     ProtocolError::invalid("missing_name", "pass `name` of pack to remove")
                 })?;
@@ -1937,6 +2010,13 @@ impl Dispatcher {
             }
             "pack.audit" => {
                 let p: PackParams = parse_params(params)?;
+                if auth.remote && p.global {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Forbidden,
+                        Some("remote_person_pack_forbidden"),
+                        "remote servers do not expose personal host packs",
+                    ));
+                }
                 let active_policy = self.policy.active_policy();
                 let findings = self
                     .engine
@@ -1953,13 +2033,24 @@ impl Dispatcher {
             }
             "pack.new" => {
                 let p: PackParams = parse_params(params)?;
+                if auth.remote && p.global {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Forbidden,
+                        Some("remote_person_pack_forbidden"),
+                        "remote servers do not expose personal host packs",
+                    ));
+                }
                 let name = p.name.ok_or_else(|| {
                     ProtocolError::invalid("missing_name", "pass `name` for new pack")
                 })?;
                 let path = self.engine.packs().scaffold_new(&name, p.global)?;
                 to_val(AckResult {
                     ok: true,
-                    detail: Some(path.display().to_string()),
+                    detail: if auth.remote {
+                        Some(name)
+                    } else {
+                        Some(path.display().to_string())
+                    },
                 })
             }
             "provider.list" | "provider.status" => to_val(self.engine.provider_statuses()),
@@ -1986,7 +2077,16 @@ impl Dispatcher {
                 let p: ConfigGetParams = parse_params(params)?;
                 if let Some(scope_name) = p.scope {
                     let path = match scope_name.as_str() {
-                        "person" => self.engine.person_root().join("config.yaml"),
+                        "person" => {
+                            if auth.remote {
+                                return Err(ProtocolError::new(
+                                    ErrorCode::Forbidden,
+                                    Some("remote_person_config_forbidden"),
+                                    "remote servers do not expose personal host configuration",
+                                ));
+                            }
+                            self.engine.person_root().join("config.yaml")
+                        }
                         "project" => self.engine.project_root().join(".yunta/config.yaml"),
                         other => {
                             return Err(ProtocolError::invalid(
@@ -2020,12 +2120,28 @@ impl Dispatcher {
                         revision,
                     })
                 } else {
-                    let cfg = self.engine.load_config();
+                    let cfg = self.engine.load_config().redacted_for_wire();
                     to_val(cfg)
                 }
             }
             "config.check" => {
                 let p: ConfigCheckParams = parse_params(params)?;
+                if auth.remote {
+                    if p.path.is_some() {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Forbidden,
+                            Some("remote_config_path_forbidden"),
+                            "remote callers cannot check arbitrary host file paths; pass `source` or omit `path` to check project config",
+                        ));
+                    }
+                    if p.scope.as_deref() == Some("person") {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Forbidden,
+                            Some("remote_person_config_forbidden"),
+                            "remote servers do not maintain a personal host configuration layer",
+                        ));
+                    }
+                }
                 let scope = match p.scope.as_deref() {
                     Some("machine") => yunta_domain::config::ConfigScope::Machine,
                     Some("organization" | "org") => yunta_domain::config::ConfigScope::Organization,
@@ -2041,12 +2157,16 @@ impl Dispatcher {
                 let mut diagnostics = Vec::new();
                 if let Some(src) = p.source {
                     if let Err(err) = yunta_domain::config::parse_config(&src, scope) {
+                        let (line, column, length) = err.span.to_caret(&src);
                         diagnostics.push(WorkflowDiagnosticView {
                             rule: err.rule.to_string(),
                             message: err.message,
                             fix: err
                                 .fix
                                 .unwrap_or_else(|| "fix configuration YAML syntax or key".into()),
+                            line: Some(line),
+                            column: Some(column),
+                            length: Some(length),
                         });
                     }
                 } else if let Some(raw_path) = p.path {
@@ -2060,17 +2180,23 @@ impl Dispatcher {
                         ProtocolError::not_found("config", &format!("{}: {e}", resolved.display()))
                     })?;
                     if let Err(err) = yunta_domain::config::parse_config(&src, scope) {
+                        let (line, column, length) = err.span.to_caret(&src);
                         diagnostics.push(WorkflowDiagnosticView {
                             rule: err.rule.to_string(),
                             message: err.message,
                             fix: err
                                 .fix
                                 .unwrap_or_else(|| "fix configuration YAML syntax or key".into()),
+                            line: Some(line),
+                            column: Some(column),
+                            length: Some(length),
                         });
                     }
                 } else {
                     let mut layers = Vec::new();
-                    if p.scope.is_none() || scope == yunta_domain::config::ConfigScope::Person {
+                    if !auth.remote
+                        && (p.scope.is_none() || scope == yunta_domain::config::ConfigScope::Person)
+                    {
                         layers.push((
                             self.engine.person_root().join("config.yaml"),
                             yunta_domain::config::ConfigScope::Person,
@@ -2089,6 +2215,7 @@ impl Dispatcher {
                                     if let Err(err) =
                                         yunta_domain::config::parse_config(&src, layer_scope)
                                     {
+                                        let (line, column, length) = err.span.to_caret(&src);
                                         diagnostics.push(WorkflowDiagnosticView {
                                             rule: err.rule.to_string(),
                                             message: format!(
@@ -2099,6 +2226,9 @@ impl Dispatcher {
                                             fix: err.fix.unwrap_or_else(|| {
                                                 "fix configuration YAML syntax or key".into()
                                             }),
+                                            line: Some(line),
+                                            column: Some(column),
+                                            length: Some(length),
                                         });
                                     }
                                 }
@@ -2110,6 +2240,9 @@ impl Dispatcher {
                                             cfg_path.display()
                                         ),
                                         fix: "ensure configuration file is readable UTF-8".into(),
+                                        line: None,
+                                        column: None,
+                                        length: None,
                                     });
                                 }
                             }
@@ -2124,14 +2257,45 @@ impl Dispatcher {
             "config.save" => {
                 let p: ConfigSaveParams = parse_params(params)?;
                 let (scope, path) = match p.scope.as_str() {
-                    "person" => (
-                        yunta_domain::config::ConfigScope::Person,
-                        self.engine.person_root().join("config.yaml"),
-                    ),
-                    "project" => (
-                        yunta_domain::config::ConfigScope::Project,
-                        self.engine.project_root().join(".yunta/config.yaml"),
-                    ),
+                    "person" => {
+                        if auth.remote {
+                            return Err(ProtocolError::new(
+                                ErrorCode::Forbidden,
+                                Some("remote_person_config_forbidden"),
+                                "remote servers do not maintain a personal host configuration layer",
+                            ));
+                        }
+                        (
+                            yunta_domain::config::ConfigScope::Person,
+                            self.engine.person_root().join("config.yaml"),
+                        )
+                    }
+                    "project" => {
+                        if auth.remote {
+                            if auth.role != yunta_protocol::methods::Role::Admin {
+                                return Err(ProtocolError::new(
+                                    ErrorCode::Forbidden,
+                                    Some("remote_project_config_admin_required"),
+                                    "remote project configuration updates require the `admin` role",
+                                ));
+                            }
+                            if let Some(scoped) = auth.project.as_deref() {
+                                if scoped != "default" {
+                                    return Err(ProtocolError::new(
+                                        ErrorCode::Forbidden,
+                                        Some("project_scope_denied"),
+                                        format!(
+                                            "actor is scoped to project `{scoped}` and cannot modify default project configuration"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        (
+                            yunta_domain::config::ConfigScope::Project,
+                            self.engine.project_root().join(".yunta/config.yaml"),
+                        )
+                    }
                     other => {
                         return Err(ProtocolError::invalid(
                             "config_scope",
@@ -2183,7 +2347,11 @@ impl Dispatcher {
                     })?;
                 to_val(AckResult {
                     ok: true,
-                    detail: Some(path.display().to_string()),
+                    detail: if auth.remote {
+                        Some(p.scope)
+                    } else {
+                        Some(path.display().to_string())
+                    },
                 })
             }
             "daemon.status" => {
@@ -2192,10 +2360,15 @@ impl Dispatcher {
                     yunta_sandbox::probe::probe_sandbox(self.engine.is_external_sandbox())
                         .map(|r| r.backend.as_str().to_string())
                         .unwrap_or_else(|_| "unavailable".to_string());
-                let (build_id, exe_path) = if auth.remote {
-                    (None, None)
+                let (build_id, exe_path, exe_fingerprint, socket_path) = if auth.remote {
+                    (None, None, None, String::new())
                 } else {
-                    (self.build_id(), self.exe_path())
+                    (
+                        self.build_id(),
+                        self.exe_path(),
+                        self.exe_fingerprint(),
+                        self.socket_path.display().to_string(),
+                    )
                 };
                 to_val(DaemonStatusView {
                     version: env!("CARGO_PKG_VERSION").to_string(),
@@ -2203,9 +2376,11 @@ impl Dispatcher {
                     sandbox_backend: backend,
                     live_runs,
                     waiting_runs,
-                    socket_path: self.socket_path.display().to_string(),
+                    socket_path,
                     build_id,
                     exe_path,
+                    exe_fingerprint,
+                    instance_id: Some(self.instance_id.clone()),
                     active_clients: self.active_clients(),
                     failed_deliveries: self.outbox.total_failed_deliveries(),
                 })
@@ -2280,6 +2455,18 @@ impl Dispatcher {
                 })
             }
             "daemon.stop" => {
+                let p: DaemonStopParams = parse_params(params)?;
+                if p.only_if_idle
+                    && (self.live_running_count() != 0
+                        || self.active_clients() > 1
+                        || self.has_active_web_sessions())
+                {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Conflict,
+                        Some("daemon_busy"),
+                        "daemon has active runs, connected clients, or an active local web session",
+                    ));
+                }
                 self.request_shutdown();
                 self.audit.flush_async().await;
                 to_val(AckResult {
@@ -2330,6 +2517,8 @@ impl Dispatcher {
                         }
                         let mut created = self.tokens.create_with_locality(&p, true)?;
                         self.register_secret(created.token.clone());
+                        created.web_bundle_available =
+                            Some(crate::web_assets::has_web_bundle(None));
                         match self.ensure_local_web_listener().await {
                             Ok(Some(addr)) => {
                                 created.web_url =
@@ -2651,7 +2840,9 @@ impl Dispatcher {
             "learning.trigger" => {
                 let p: LearningTriggerParams = parse_params(params)?;
                 let active_policy = self.policy.active_policy();
-                to_val(self.engine.learning_trigger(&p, active_policy.as_ref())?)
+                let res = self.engine.learning_trigger(&p, active_policy.as_ref())?;
+                self.outbox.notify_deliveries();
+                to_val(res)
             }
             "learning.purge_run" => {
                 let p: LearningPurgeRunParams = parse_params(params)?;
@@ -2703,13 +2894,15 @@ impl Dispatcher {
             }
             "initiative.define" => {
                 let p: InitiativeDefineParams = parse_params(params)?;
-                let view = self.engine.initiative_define(&p.spec)?;
+                let view = self
+                    .engine
+                    .initiative_define_scoped(&p.spec, !auth.remote)?;
                 self.publish_initiative_change(&view.id, view.state);
                 to_val(view)
             }
             "initiative.check" => {
                 let p: InitiativeDefineParams = parse_params(params)?;
-                to_val(self.engine.initiative_check(&p.spec))
+                to_val(self.engine.initiative_check_scoped(&p.spec, !auth.remote))
             }
             "initiative.start" => {
                 let p: InitiativeIdParams = parse_params(params)?;
@@ -3116,7 +3309,14 @@ impl Dispatcher {
             active_policy.is_some() || self.has_non_default_projects.load(Ordering::Acquire);
         let (res, audit_committed) = if !needs_routing_or_policy {
             self.engine
-                .ingest_work_item_with_config(&p, None, ingest_actor, None, audit_row)
+                .ingest_work_item_with_config_scoped(
+                    &p,
+                    None,
+                    ingest_actor,
+                    None,
+                    audit_row,
+                    !auth.remote,
+                )
                 .await?
         } else {
             let root_engine = Arc::clone(&self.engine);
@@ -3155,6 +3355,7 @@ impl Dispatcher {
                         wf_name,
                         &BTreeMap::new(),
                         &cfg,
+                        !auth.remote,
                     )
                 };
                 self.policy.check_run_start_for_project_with_runners(
@@ -3167,12 +3368,13 @@ impl Dispatcher {
             }
             let preloaded = same_engine.then_some((raw_cfg, cfg_rev));
             target_engine
-                .ingest_work_item_with_config(
+                .ingest_work_item_with_config_scoped(
                     &p,
                     active_policy.as_ref(),
                     ingest_actor,
                     preloaded,
                     audit_row,
+                    !auth.remote,
                 )
                 .await?
         };
@@ -3365,10 +3567,14 @@ impl Dispatcher {
         workflow_name: &str,
         overrides: &BTreeMap<String, yunta_domain::id::RunnerName>,
         cfg: &yunta_domain::config::Config,
+        allow_person: bool,
     ) -> Option<Vec<String>> {
         use yunta_domain::workflow::NodeKind;
 
-        let (_, wf) = engine.workflows().get(workflow_name, None).ok()?;
+        let (_, wf) = engine
+            .workflows()
+            .get_scoped(workflow_name, None, allow_person)
+            .ok()?;
         let mut names: Vec<String> = Vec::new();
         let default_runner = wf
             .defaults
@@ -3482,6 +3688,7 @@ impl Dispatcher {
             &entry.workflow,
             &BTreeMap::new(),
             &cfg,
+            !remote,
         );
         self.policy.check_run_start_for_project_with_runners(
             "default",
@@ -3507,7 +3714,7 @@ impl Dispatcher {
         let starter_id = actor.id.clone();
         match self
             .engine
-            .start_run_for_project(&req, Some("default"), actor)
+            .start_run_for_project_scoped(&req, Some("default"), actor, !remote)
             .await
         {
             Ok(run) => {
@@ -3711,14 +3918,44 @@ impl Dispatcher {
         let _ = self.events_tx.send(notif);
     }
 
-    /// Runs one leader-gated PR-only merge queue reconciliation tick and notifies subscribers.
+    /// Runs one leader-gated PR-only merge queue reconciliation tick routed through the next
+    /// queued item's owning project engine, waking pending webhook deliveries on both transitions
+    /// and eviction error paths.
     pub async fn tick_merge_queue_once(&self) -> Option<yunta_domain::merge_queue::MergeQueueItem> {
-        match self.engine.merge_queue_reconcile_next(None).await {
+        let next_project = self
+            .engine
+            .store_arc()
+            .list_merge_queue_items(None)
+            .ok()
+            .and_then(|items| {
+                items
+                    .into_iter()
+                    .find(|item| {
+                        item.state == yunta_domain::merge_queue::MergeQueueItemState::Queued
+                    })
+                    .map(|item| item.project_id)
+            });
+        let (target_engine, filter_project) = match next_project {
+            Some(ref proj) => match self.engine_for_project(proj) {
+                Ok(eng) => (eng, Some(proj.as_str())),
+                Err(_) => (Arc::clone(&self.engine), Some(proj.as_str())),
+            },
+            None => (Arc::clone(&self.engine), None),
+        };
+        match target_engine
+            .merge_queue_reconcile_next(filter_project)
+            .await
+        {
             Ok(Some(item)) => {
                 self.publish_merge_queue_change(Some(&item.project_id));
                 Some(item)
             }
-            _ => None,
+            Ok(None) => None,
+            Err(_) => {
+                // Wake outbox deliveries in case reconciliation recorded an eviction public event before returning an error.
+                self.outbox.notify_deliveries();
+                None
+            }
         }
     }
 
@@ -3782,6 +4019,7 @@ impl Dispatcher {
                         &stage.workflow,
                         &BTreeMap::new(),
                         &cfg,
+                        !auth.remote,
                     );
                     self.policy.check_run_start_for_project_with_runners(
                         &stage.project_id,
@@ -4027,7 +4265,7 @@ impl Dispatcher {
                 if self
                     .engine
                     .workflows()
-                    .get_with_path(&stage_spec.workflow, None)
+                    .get_with_path_scoped(&stage_spec.workflow, None, !remote)
                     .is_err()
                 {
                     continue;
@@ -4051,6 +4289,7 @@ impl Dispatcher {
                 &stage_spec.workflow,
                 &BTreeMap::new(),
                 &cfg,
+                !remote,
             );
             self.policy.check_run_start_for_project_with_runners(
                 &stage_spec.project_id,
@@ -4075,7 +4314,12 @@ impl Dispatcher {
                 idempotency_key: Some(format!("initiative:{}:{}", spec.id, stage_spec.id)),
             };
             let child_run = target_engine
-                .start_run_for_project(&req, Some(&stage_spec.project_id), actor.clone())
+                .start_run_for_project_scoped(
+                    &req,
+                    Some(&stage_spec.project_id),
+                    actor.clone(),
+                    !remote,
+                )
                 .await?;
             self.record_run_starter(&child_run.id, &actor.id, &stage_spec.project_id);
             self.publish_run_change(&child_run);
