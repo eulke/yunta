@@ -782,13 +782,12 @@ impl Engine {
     /// engine's control store, blob store, run-indexed runtime state maps, clock, policy,
     /// ID counter, provider factory, and event sinks.
     pub fn for_project_root(&self, project_root: PathBuf) -> Result<Self, ProtocolError> {
-        if project_yunta_collides_with_person(&project_root, &self.person_root) {
+        if crate::workflows::is_unsafe_implicit_init_root(&project_root, &self.person_root) {
             return Err(ProtocolError::refused(
                 "unsafe_project_root",
                 format!(
-                    "refusing to bind project engine at `{}` because its `.yunta` directory collides with personal config directory `{}`",
+                    "refusing to bind project engine at `{}` because it is `/` or collides with your home or personal configuration directory",
                     project_root.display(),
-                    self.person_root.display()
                 ),
             ));
         }

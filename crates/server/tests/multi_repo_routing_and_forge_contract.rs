@@ -2158,4 +2158,212 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
         "explicit proj-b ingestion must succeed on uninitialized default workspace: {:?}",
         explicit_b_ok.error
     );
+
+    // 6. Updating startup-repo config via `config.save` refreshes the startup engine's forge for
+    //    both `run.start` and subsequent `engine_for_run` operations (`run.sync`), and cross-project
+    //    ingestion routing rules override non-empty default envelope workflows.
+    struct FreshPerBuildForgeFactory {
+        built: Mutex<Vec<Arc<InMemoryForge>>>,
+    }
+    impl ForgeFactory for FreshPerBuildForgeFactory {
+        fn build_for_project(&self, _project_root: &Path) -> Arc<dyn ForgePort> {
+            let f = Arc::new(InMemoryForge::new());
+            self.built.lock().unwrap().push(Arc::clone(&f));
+            f
+        }
+    }
+
+    let refresh_repo = tmp.path().join("refresh-repo");
+    let refresh_data = tmp.path().join("refresh-data");
+    std::fs::create_dir_all(&refresh_data).unwrap();
+    init_git_repo(&refresh_repo, cfg_a, &[("wf-a.yaml", FAST_WF_A)]);
+
+    let refresh_factory = Arc::new(FreshPerBuildForgeFactory {
+        built: Mutex::new(Vec::new()),
+    });
+    let initial_forge = refresh_factory.build_for_project(&refresh_repo);
+    let refresh_eng = Arc::new(
+        Engine::open(
+            refresh_repo.clone(),
+            person.clone(),
+            refresh_data,
+            initial_forge,
+            fixed_clock(),
+            true,
+        )
+        .unwrap(),
+    );
+    refresh_eng.set_forge_factory(Arc::clone(&refresh_factory) as Arc<dyn ForgeFactory>);
+    let refresh_disp = Arc::new(
+        Dispatcher::new(
+            Arc::clone(&refresh_eng),
+            tmp.path().join("refresh.sock"),
+            "alice".into(),
+        )
+        .unwrap(),
+    );
+    refresh_disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(30),
+                "project.add",
+                json!({ "name": "proj-b", "path": repo_b.display().to_string() }),
+            ),
+            Surface::Cli,
+            &admin,
+        )
+        .await
+        .result
+        .unwrap();
+
+    // Start a `"default"` run before saving updated project config.
+    let pre_run: RunView = serde_json::from_value(
+        refresh_disp
+            .handle_with_auth(
+                RpcRequest::new(
+                    RpcId::Number(31),
+                    "run.start",
+                    json!({ "workflow": "wf-a", "inputs": {} }),
+                ),
+                Surface::Cli,
+                &admin,
+            )
+            .await
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(refresh_factory.built.lock().unwrap().len(), 1);
+
+    // Save project config adding an ingestion route that overrides a non-empty incoming workflow
+    // (`"triage"` -> `"wf-b"` on `"proj-b"`).
+    let updated_cfg = "\
+version: 1
+commands:
+  ok-a: \"true\"
+server:
+  ingestion:
+    routing:
+      - match:
+          labels: [hotfix]
+        project_id: proj-b
+        workflow: wf-b
+        priority: urgent
+";
+    let cur_cfg = refresh_disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(320),
+                "config.get",
+                json!({ "scope": "project" }),
+            ),
+            Surface::Cli,
+            &admin,
+        )
+        .await
+        .result
+        .unwrap();
+    let cur_rev = cur_cfg["revision"].as_str().unwrap().to_string();
+    let save_cfg = refresh_disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(32),
+                "config.save",
+                json!({
+                    "scope": "project",
+                    "source": updated_cfg,
+                    "expected": { "kind": "revision", "sha256": cur_rev }
+                }),
+            ),
+            Surface::Cli,
+            &admin,
+        )
+        .await;
+    assert!(
+        save_cfg.error.is_none(),
+        "config.save failed: {:?}",
+        save_cfg.error
+    );
+
+    // `run.sync` goes through `engine_for_run` for `"default"` and MUST observe the refreshed
+    // peer engine built via `ForgeFactory` (incrementing build count from 1 -> 2).
+    let sync_res = refresh_disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(33),
+                "run.sync",
+                json!({ "run_id": pre_run.id }),
+            ),
+            Surface::Cli,
+            &admin,
+        )
+        .await;
+    assert!(
+        sync_res.error.is_none(),
+        "run.sync after config.save failed: {:?}",
+        sync_res.error
+    );
+    assert_eq!(
+        refresh_factory.built.lock().unwrap().len(),
+        2,
+        "engine_for_run must rebuild and use the refreshed default engine after config.save"
+    );
+
+    // Cross-project `ingestion.submit` with non-empty default workflow `"triage"` + label `hotfix`
+    // must route to `proj-b` AND override workflow to `"wf-b"`.
+    let route_override_params =
+        serde_json::to_value(yunta_protocol::methods::IngestionSubmitParams {
+            envelope: yunta_domain::ingestion::WorkItemEnvelope {
+                source: yunta_domain::ingestion::WorkItemSource::Github,
+                external_id: "acme/app#777".into(),
+                fingerprint: yunta_domain::ingestion::WorkItemEnvelope::github_fingerprint(
+                    "acme", "app", 777,
+                ),
+                idempotency_key: "route-override-777".into(),
+                target: yunta_domain::ingestion::WorkItemTarget {
+                    project_id: "default".into(),
+                    workflow: "triage".into(),
+                    priority: yunta_domain::ingestion::WorkItemPriority::Normal,
+                },
+                trigger_actor: yunta_domain::ingestion::WorkItemTriggerActor {
+                    external_account_id: "alice".into(),
+                },
+                content_trust: yunta_domain::ingestion::ContentTrust::Internal,
+                payload: yunta_domain::ingestion::WorkItemPayload {
+                    title: "Hotfix override".into(),
+                    body_markdown: "Verify routing rule overrides non-empty workflow".into(),
+                    issue_type: Some("Bug".into()),
+                    labels: vec!["hotfix".into()],
+                    acceptance_criteria: Vec::new(),
+                    artifacts: Vec::new(),
+                },
+                callback: None,
+            },
+            cooldown_ms: None,
+        })
+        .unwrap();
+    let route_res = refresh_disp
+        .handle_with_auth(
+            RpcRequest::new(RpcId::Number(34), "ingestion.submit", route_override_params),
+            Surface::Bridge,
+            &admin,
+        )
+        .await;
+    assert!(
+        route_res.error.is_none(),
+        "cross-project route with workflow override must succeed: {:?}",
+        route_res.error
+    );
+    let routed_run_id = RunId::parse(
+        route_res
+            .result
+            .as_ref()
+            .and_then(|v| v.get("run_id"))
+            .and_then(Value::as_str)
+            .expect("ingestion.submit must return run_id"),
+    )
+    .unwrap();
+    let routed_run = refresh_eng.get_run(&routed_run_id).unwrap();
+    assert_eq!(routed_run.workflow, "wf-b");
+    assert_eq!(routed_run.status, RunStatus::Finished);
 }

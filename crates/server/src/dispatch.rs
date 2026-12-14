@@ -982,13 +982,8 @@ impl Dispatcher {
         raw: &str,
     ) -> Result<LocalProjectContext, ProtocolError> {
         let canon = validate_local_project_root_path(raw)?;
-        if yunta_engine::engine::project_yunta_collides_with_person(
-            &canon,
-            self.engine.person_root(),
-        ) || yunta_engine::workflows::is_unsafe_implicit_init_root(
-            &canon,
-            self.engine.person_root(),
-        ) {
+        if yunta_engine::workflows::is_unsafe_implicit_init_root(&canon, self.engine.person_root())
+        {
             return Ok(LocalProjectContext::Unregistered(canon));
         }
         if yunta_engine::workflows::is_git_toplevel(&canon)
@@ -1445,10 +1440,7 @@ impl Dispatcher {
                     _ => self.engine.project_root().display().to_string(),
                 });
                 let path_ref = Path::new(&path);
-                if yunta_engine::engine::project_yunta_collides_with_person(
-                    path_ref,
-                    self.engine.person_root(),
-                ) || yunta_engine::workflows::is_unsafe_implicit_init_root(
+                if yunta_engine::workflows::is_unsafe_implicit_init_root(
                     path_ref,
                     self.engine.person_root(),
                 ) {
@@ -1501,16 +1493,26 @@ impl Dispatcher {
                 let name = p.name.ok_or_else(|| {
                     ProtocolError::invalid("missing_name", "pass `name` to remove a project")
                 })?;
-                let prev_path = self
-                    .engine
-                    .store_arc()
-                    .get_project(&name)
-                    .map_err(store_err)?;
-                let removed = self
-                    .engine
-                    .store_arc()
-                    .remove_project(&name)
-                    .map_err(store_err)?;
+                let (prev_path, removed) = {
+                    let _reg_guard = self.project_register_lock.lock().map_err(|_| {
+                        ProtocolError::new(
+                            ErrorCode::Internal,
+                            Some("lock_poisoned"),
+                            "project registration lock poisoned",
+                        )
+                    })?;
+                    let prev = self
+                        .engine
+                        .store_arc()
+                        .get_project(&name)
+                        .map_err(store_err)?;
+                    let rem = self
+                        .engine
+                        .store_arc()
+                        .remove_project(&name)
+                        .map_err(store_err)?;
+                    (prev, rem)
+                };
                 if let Ok(mut stores) = self.other_project_stores.lock() {
                     stores.remove(&name);
                 }
@@ -3989,7 +3991,7 @@ impl Dispatcher {
             let same_engine = target_engine.project_root() == root_engine.project_root();
             if !same_engine {
                 p.envelope.target.project_id = resolved_project.clone();
-                if p.envelope.target.workflow.trim().is_empty() && !resolved_wf.trim().is_empty() {
+                if !resolved_wf.trim().is_empty() {
                     p.envelope.target.workflow = resolved_wf.clone();
                 }
                 p.envelope.target.priority = resolved_prio;
@@ -4442,9 +4444,10 @@ impl Dispatcher {
         actor: Actor,
         remote: bool,
     ) -> Result<ScheduleFireResult, ProtocolError> {
-        let cfg = self.engine.load_config();
+        let default_eng = self.active_default_engine();
+        let cfg = default_eng.load_config();
         let runners =
-            self.referenced_runners_for_workflow(&self.engine, &entry.workflow, &cfg, !remote);
+            self.referenced_runners_for_workflow(&default_eng, &entry.workflow, &cfg, !remote);
         self.policy.check_run_start_for_project_with_runners(
             "default",
             &cfg,
@@ -4466,8 +4469,7 @@ impl Dispatcher {
             runners: BTreeMap::new(),
             idempotency_key: Some(format!("schedule:{}@{fire_at_ms}", entry.name)),
         };
-        match self
-            .engine
+        match default_eng
             .start_run_for_project_scoped(&req, Some("default"), actor, !remote)
             .await
         {
@@ -5112,6 +5114,17 @@ impl Dispatcher {
         }
         match local_ctx {
             Some(LocalProjectContext::Bound(canon)) => {
+                if !yunta_engine::workflows::is_git_toplevel(canon)
+                    && !self.is_registered_project_path(canon)?
+                {
+                    return Err(ProtocolError::refused(
+                        "unregistered_project_root",
+                        format!(
+                            "directory `{}` is neither a git repository nor a registered project; run `git init` or `yunta project add <name> <path>` first",
+                            canon.display()
+                        ),
+                    ));
+                }
                 if register_if_new {
                     self.ensure_local_project_registered(canon)
                 } else {
@@ -5121,10 +5134,7 @@ impl Dispatcher {
                 }
             }
             Some(LocalProjectContext::Unregistered(canon))
-                if yunta_engine::engine::project_yunta_collides_with_person(
-                    canon,
-                    self.engine.person_root(),
-                ) || yunta_engine::workflows::is_unsafe_implicit_init_root(
+                if yunta_engine::workflows::is_unsafe_implicit_init_root(
                     canon,
                     self.engine.person_root(),
                 ) =>
@@ -5168,16 +5178,16 @@ impl Dispatcher {
             return Ok((proj.to_string(), self.engine_for_project(proj)?));
         }
         match local_ctx {
-            Some(LocalProjectContext::Bound(canon)) => {
+            Some(LocalProjectContext::Bound(canon))
+                if yunta_engine::workflows::is_git_toplevel(canon)
+                    || self.is_registered_project_path(canon)? =>
+            {
                 let (proj, _) = self.resolve_or_predict_local_project_id(canon)?;
                 let eng = self.engine_for_local_root(canon)?;
                 Ok((proj, eng))
             }
             Some(LocalProjectContext::Unregistered(canon))
-                if !yunta_engine::engine::project_yunta_collides_with_person(
-                    canon,
-                    self.engine.person_root(),
-                ) && !yunta_engine::workflows::is_unsafe_implicit_init_root(
+                if !yunta_engine::workflows::is_unsafe_implicit_init_root(
                     canon,
                     self.engine.person_root(),
                 ) && self.is_registered_project_path(canon)? =>
@@ -5186,7 +5196,7 @@ impl Dispatcher {
                 let eng = self.engine_for_local_root(canon)?;
                 Ok((proj, eng))
             }
-            None | Some(LocalProjectContext::Unregistered(_)) => {
+            None | Some(LocalProjectContext::Bound(_) | LocalProjectContext::Unregistered(_)) => {
                 Ok(("default".to_string(), self.active_default_engine()))
             }
         }
@@ -5199,10 +5209,7 @@ impl Dispatcher {
     ) -> Result<(bool, Arc<yunta_engine::engine::Engine>), ProtocolError> {
         if !auth.remote && auth.project.is_none() {
             if let Some(LocalProjectContext::Unregistered(canon)) = local_ctx {
-                if yunta_engine::engine::project_yunta_collides_with_person(
-                    canon,
-                    self.engine.person_root(),
-                ) || yunta_engine::workflows::is_unsafe_implicit_init_root(
+                if yunta_engine::workflows::is_unsafe_implicit_init_root(
                     canon,
                     self.engine.person_root(),
                 ) || !self.is_registered_project_path(canon)?
@@ -5283,7 +5290,7 @@ impl Dispatcher {
                 return self.engine_for_project(&proj);
             }
         }
-        Ok(Arc::clone(&self.engine))
+        Ok(self.active_default_engine())
     }
 
     /// Resolves `(engine, repo_available)` for store-backed historical reads, stop, close,
@@ -5306,7 +5313,7 @@ impl Dispatcher {
                 };
             }
         }
-        Ok((Arc::clone(&self.engine), true))
+        Ok((self.active_default_engine(), true))
     }
 
     fn engine_for_run_store_backed(
@@ -5351,15 +5358,15 @@ impl Dispatcher {
                 continue;
             };
             let target_engine = if stage_spec.project_id == "default" {
-                if self
-                    .engine
+                let default_eng = self.active_default_engine();
+                if default_eng
                     .workflows()
                     .get_with_path_scoped(&stage_spec.workflow, None, !remote)
                     .is_err()
                 {
                     continue;
                 }
-                Arc::clone(&self.engine)
+                default_eng
             } else {
                 let Ok(Some(root)) = self.engine.store_arc().get_project(&stage_spec.project_id)
                 else {

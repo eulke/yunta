@@ -1530,9 +1530,7 @@ fn validate_local_project_root_without_store(
     person_dir: &Path,
 ) -> Result<LocalProjectContext, ProtocolError> {
     let canon = validate_local_project_root_path(raw)?;
-    if yunta_engine::engine::project_yunta_collides_with_person(&canon, person_dir)
-        || yunta_engine::workflows::is_unsafe_implicit_init_root(&canon, person_dir)
-    {
+    if yunta_engine::workflows::is_unsafe_implicit_init_root(&canon, person_dir) {
         return Ok(LocalProjectContext::Unregistered(canon));
     }
     if yunta_engine::workflows::is_git_toplevel(&canon) {

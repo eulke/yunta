@@ -2072,7 +2072,7 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     let data_dir = default_data_dir();
     let resolved_cwd = yunta_engine::workflows::resolve_local_project_root(&raw_cwd);
     let project_root = if raw_cwd.parent().is_none()
-        || yunta_engine::engine::project_yunta_collides_with_person(&resolved_cwd, &person_dir)
+        || yunta_engine::workflows::is_unsafe_implicit_init_root(&resolved_cwd, &person_dir)
     {
         // Service managers (`launchd` / `systemd`) and Finder launches often start in `/`
         // or `$HOME`. Anchor the fallback default root at a dedicated workspace directory
