@@ -5603,9 +5603,10 @@ fn target_transport_allows_concurrent_http_rpcs_and_nonblocking_switch_on_stalle
         release_slow.notify_one();
         let slow_res = slow_task.await.unwrap().expect("slow provider.models succeeds");
         assert_eq!(slow_res, json!([]));
-        srv_handle.abort();
 
-        // Part 2: `switch_target` must never wait on a stalled WSS handshake.
+        // Part 2: `switch_target` must never wait on a stalled WSS handshake, and switching
+        // from a stalled Remote A directly to a healthy Remote B must immediately serve RPCs
+        // without deadlocking behind `wss_connect_lock` / `http_connect_lock`.
         let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let stall_addr = stall_listener.local_addr().unwrap();
         let accepted = Arc::new(Notify::new());
@@ -5620,13 +5621,23 @@ fn target_transport_allows_concurrent_http_rpcs_and_nonblocking_switch_on_stalle
         });
 
         let stalled_target = DaemonTarget::RemoteHttp {
-            label: "Stalled Remote".into(),
+            label: "Stalled Remote A".into(),
             endpoint: format!("http://{stall_addr}"),
             token: "test-tok".into(),
         };
+        let healthy_remote_b = DaemonTarget::RemoteHttp {
+            label: "Healthy Remote B".into(),
+            endpoint: format!("http://{addr}"),
+            token: "test-tok".into(),
+        };
+        let healthy_remote_b_id = healthy_remote_b.id();
         let switch_transport = Arc::new(TargetDesktopTransport::with_targets(
             stalled_target.clone(),
-            vec![stalled_target, DaemonTarget::OfflinePreview],
+            vec![
+                stalled_target,
+                healthy_remote_b,
+                DaemonTarget::OfflinePreview,
+            ],
             None,
         ));
         let tx_invoke = Arc::clone(&switch_transport);
@@ -5637,18 +5648,45 @@ fn target_transport_allows_concurrent_http_rpcs_and_nonblocking_switch_on_stalle
             .await
             .expect("stalled TCP server must accept WSS handshake");
 
-        let switched = tokio::time::timeout(
+        // Switch from stalled Remote A -> healthy Remote B: must return immediately AND
+        // cancel the gen-0 connect so Remote B acquires the connect lock right away!
+        let switched_b = tokio::time::timeout(
+            Duration::from_millis(500),
+            switch_transport.switch_target(&healthy_remote_b_id),
+        )
+        .await
+        .expect("switch_target must not block on stalled WSS handshake")
+        .expect("switch_target to healthy Remote B must succeed");
+        assert!(!switched_b.1.is_preview);
+
+        let gen0_err = tokio::time::timeout(Duration::from_secs(1), invoke_task)
+            .await
+            .expect("stalled Remote A connect must abort promptly on switch_target")
+            .unwrap()
+            .expect_err("orphaned Remote A call must fail with daemon_switched");
+        assert_eq!(gen0_err.rule.as_deref(), Some("daemon_switched"));
+
+        let remote_b_status = tokio::time::timeout(
+            Duration::from_secs(1),
+            switch_transport.invoke(Method::DaemonStatus, json!({})),
+        )
+        .await
+        .expect("Remote B DaemonStatus must not hang behind stalled Remote A connect lock")
+        .expect("healthy Remote B DaemonStatus must succeed");
+        assert_eq!(remote_b_status["uptime_secs"], json!(12));
+
+        let switched_preview = tokio::time::timeout(
             Duration::from_millis(500),
             switch_transport.switch_target("preview"),
         )
         .await
-        .expect("switch_target must not block on stalled WSS handshake")
+        .expect("switch_target to preview must succeed immediately")
         .expect("switch_target to preview must succeed");
-        assert!(switched.1.is_preview);
+        assert!(switched_preview.1.is_preview);
 
         release_stall.notify_one();
-        invoke_task.abort();
         stall_handle.abort();
+        srv_handle.abort();
     });
 }
 

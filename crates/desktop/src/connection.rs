@@ -238,6 +238,7 @@ pub struct TargetDesktopTransport {
     handoff_notice: RwLock<Option<(u64, String)>>,
     notifications_tx: broadcast::Sender<EpochNotification>,
     generation: Arc<AtomicU64>,
+    gen_tx: tokio::sync::watch::Sender<u64>,
 }
 
 impl TargetDesktopTransport {
@@ -259,6 +260,7 @@ impl TargetDesktopTransport {
             available_targets.insert(0, target.clone());
         }
         let (notifications_tx, _) = broadcast::channel(DESKTOP_NOTIFICATION_CAPACITY);
+        let (gen_tx, _) = tokio::sync::watch::channel(0_u64);
         Self {
             active: RwLock::new((0, target)),
             targets: RwLock::new(available_targets),
@@ -281,6 +283,7 @@ impl TargetDesktopTransport {
             handoff_notice: RwLock::new(None),
             notifications_tx,
             generation: Arc::new(AtomicU64::new(0)),
+            gen_tx,
         }
     }
 
@@ -482,8 +485,16 @@ impl TargetDesktopTransport {
         }
 
         // 2. Coalesce concurrent WSS handshakes without blocking `switch_target`
-        //    (which never acquires `wss_connect_lock`).
-        let _connect_guard = self.wss_connect_lock.lock().await;
+        //    (which never acquires `wss_connect_lock`) and abort promptly on target switch
+        //    so switching from a stalled Remote A to a healthy Remote B never hangs.
+        let mut gen_rx = self.gen_tx.subscribe();
+        let _connect_guard = tokio::select! {
+            biased;
+            () = wait_for_gen_change(&mut gen_rx, expected_gen) => {
+                return Err(Box::new(daemon_switched_err("while awaiting remote connect lock")));
+            }
+            guard = self.wss_connect_lock.lock() => guard,
+        };
 
         // 3. Re-check generation and cached slot after acquiring `wss_connect_lock`.
         {
@@ -501,16 +512,21 @@ impl TargetDesktopTransport {
             }
         }
 
-        // 4. Perform the network handshake and subscription restore with `wss_client` unlocked.
-        let client = WssClient::connect(
-            endpoint,
-            token,
-            "yunta-desktop",
-            env!("CARGO_PKG_VERSION"),
-            Surface::Desktop,
-        )
-        .await
-        .map_err(Box::new)?;
+        // 4. Perform the network handshake and subscription restore with `wss_client` unlocked,
+        //    cancelling immediately if `switch_target` advances the generation.
+        let client = tokio::select! {
+            biased;
+            () = wait_for_gen_change(&mut gen_rx, expected_gen) => {
+                return Err(Box::new(daemon_switched_err("during remote handshake")));
+            }
+            res = WssClient::connect(
+                endpoint,
+                token,
+                "yunta-desktop",
+                env!("CARGO_PKG_VERSION"),
+                Surface::Desktop,
+            ) => res.map_err(Box::new)?,
+        };
 
         if self.generation.load(Ordering::Acquire) != expected_gen {
             client.close();
@@ -534,8 +550,17 @@ impl TargetDesktopTransport {
                 client.close();
                 return Err(Box::new(daemon_switched_err("during remote subscribe")));
             }
-            // best-effort: restore subscribed topics over WSS.
-            let _ = client.subscribe(&topic, None).await;
+            tokio::select! {
+                biased;
+                () = wait_for_gen_change(&mut gen_rx, expected_gen) => {
+                    client.close();
+                    return Err(Box::new(daemon_switched_err("during remote subscribe")));
+                }
+                res = client.subscribe(&topic, None) => {
+                    // best-effort: restore subscribed topics over WSS.
+                    let _ = res;
+                }
+            }
         }
 
         // 5. Commit into `wss_client` under short-lived lock, fencing generation again.
@@ -570,8 +595,16 @@ impl TargetDesktopTransport {
             }
         }
 
-        // 2. Coalesce concurrent HTTP fallback handshakes without blocking `switch_target`.
-        let _connect_guard = self.http_connect_lock.lock().await;
+        // 2. Coalesce concurrent HTTP fallback handshakes without blocking `switch_target`
+        //    and abort promptly if the active generation advances.
+        let mut gen_rx = self.gen_tx.subscribe();
+        let _connect_guard = tokio::select! {
+            biased;
+            () = wait_for_gen_change(&mut gen_rx, expected_gen) => {
+                return Err(Box::new(daemon_switched_err("while awaiting HTTP connect lock")));
+            }
+            guard = self.http_connect_lock.lock() => guard,
+        };
 
         {
             let mut slot = self.http_client.lock().await;
@@ -586,15 +619,19 @@ impl TargetDesktopTransport {
             }
         }
 
-        let client = HttpClient::connect(
-            endpoint,
-            token,
-            "yunta-desktop",
-            env!("CARGO_PKG_VERSION"),
-            Surface::Desktop,
-        )
-        .await
-        .map_err(Box::new)?;
+        let client = tokio::select! {
+            biased;
+            () = wait_for_gen_change(&mut gen_rx, expected_gen) => {
+                return Err(Box::new(daemon_switched_err("during HTTP handshake")));
+            }
+            res = HttpClient::connect(
+                endpoint,
+                token,
+                "yunta-desktop",
+                env!("CARGO_PKG_VERSION"),
+                Surface::Desktop,
+            ) => res.map_err(Box::new)?,
+        };
 
         if self.generation.load(Ordering::Acquire) != expected_gen {
             return Err(Box::new(daemon_switched_err("during HTTP handshake")));
@@ -623,6 +660,11 @@ fn daemon_switched_err(stage: &str) -> ProtocolError {
         Some("daemon_switched"),
         format!("daemon target switched {stage}"),
     )
+}
+
+async fn wait_for_gen_change(rx: &mut tokio::sync::watch::Receiver<u64>, expected_gen: u64) {
+    // best-effort: sender lives on `TargetDesktopTransport`, so closure means transport drop.
+    let _ = rx.wait_for(|&g| g != expected_gen).await;
 }
 
 impl DesktopTransport for TargetDesktopTransport {
@@ -826,6 +868,7 @@ impl DesktopTransport for TargetDesktopTransport {
                 })?;
                 let g = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
                 *cur = (g, next);
+                let _prev = self.gen_tx.send_replace(g);
                 g
             };
             if let Ok(mut topics) = self.subscribed_topics.lock() {

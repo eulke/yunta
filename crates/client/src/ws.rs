@@ -369,10 +369,19 @@ async fn open_ws_stream(
         http::header::HeaderName::from_static("x-yunta-surface"),
         http::HeaderValue::from_static(surface_header),
     );
-    let (stream, _resp) =
-        tokio_tungstenite::connect_async_tls_with_config(req, None, false, connector)
-            .await
-            .map_err(map_ws_connect_error)?;
+    let (stream, _resp) = tokio::time::timeout(
+        Duration::from_secs(RPC_TIMEOUT_SECS),
+        tokio_tungstenite::connect_async_tls_with_config(req, None, false, connector),
+    )
+    .await
+    .map_err(|_| {
+        ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("ws_connect_timeout"),
+            format!("timed out connecting WebSocket `{ws_url}` after {RPC_TIMEOUT_SECS}s"),
+        )
+    })?
+    .map_err(map_ws_connect_error)?;
     Ok(stream)
 }
 

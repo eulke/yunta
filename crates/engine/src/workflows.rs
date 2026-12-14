@@ -60,7 +60,19 @@ impl WorkflowStore {
         force: bool,
         dry_run: bool,
     ) -> Result<ProjectInitView, ProtocolError> {
-        let detected_providers = probe_installed_providers();
+        self.init_project_with_search_path(force, dry_run, None)
+    }
+
+    /// Variant of [`Self::init_project`] that searches `provider_search_path` instead of
+    /// the process ambient `PATH` when `Some`.
+    pub fn init_project_with_search_path(
+        &self,
+        force: bool,
+        dry_run: bool,
+        provider_search_path: Option<&str>,
+    ) -> Result<ProjectInitView, ProtocolError> {
+        let detected_providers =
+            probe_installed_providers(provider_search_path, &self.project_root);
         let primary_provider = detected_providers
             .first()
             .cloned()
@@ -868,10 +880,14 @@ fn read_pack_publisher(pack_dir: &Path) -> Option<String> {
         .and_then(|doc| doc.publisher)
 }
 
-fn probe_installed_providers() -> Vec<String> {
+fn probe_installed_providers(provider_search_path: Option<&str>, cwd: &Path) -> Vec<String> {
     let mut found = Vec::new();
     for decl in yunta_providers::declaration::builtin_declarations() {
-        if which::which(&decl.binary).is_ok() {
+        let located = match provider_search_path {
+            Some(custom) => which::which_in(&decl.binary, Some(custom), cwd).is_ok(),
+            None => which::which(&decl.binary).is_ok(),
+        };
+        if located {
             found.push(decl.id);
         }
     }

@@ -241,10 +241,14 @@ fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_p
 
     // 4. CLI `--help` surfaces every evolution/readiness command and flag cleanly.
     let bin = env!("CARGO_BIN_EXE_yunta");
-    let mut help_cases: Vec<(&[&str], &[&str])> = vec![
+    let bin_label = if cfg!(windows) { "yunta.exe" } else { "yunta" };
+    let provider_usage = format!("Usage: {bin_label} provider");
+    let provider_models_usage = format!("Usage: {bin_label} provider models");
+    let doctor_usage = format!("Usage: {bin_label} doctor");
+    let mut help_cases: Vec<(&[&str], Vec<&str>)> = vec![
         (
             &["migrate", "--help"],
-            &[
+            vec![
                 "--check",
                 "--apply",
                 "--include-advisory",
@@ -252,19 +256,21 @@ fn evolution_protocol_methods_and_views_have_full_cross_surface_schema_and_sdk_p
                 "--postgres-url",
             ],
         ),
-        (&["init", "--help"], &["--dry-run", "--force"]),
+        (&["init", "--help"], vec!["--dry-run", "--force"]),
         (
             &["provider", "--help"],
-            &["Usage: yunta provider", "models"],
+            vec![provider_usage.as_str(), "models"],
         ),
         (
             &["provider", "models", "--help"],
-            &["Usage: yunta provider models"],
+            vec![provider_models_usage.as_str()],
         ),
-        (&["doctor", "--help"], &["Usage: yunta doctor"]),
+        (&["doctor", "--help"], vec![doctor_usage.as_str()]),
     ];
     #[cfg(unix)]
-    help_cases.push((&["restore", "--help"], &["Usage: yunta restore"]));
+    let restore_usage = format!("Usage: {bin_label} restore");
+    #[cfg(unix)]
+    help_cases.push((&["restore", "--help"], vec![restore_usage.as_str()]));
 
     for (args, expected_tokens) in help_cases {
         let out = Command::new(bin).args(args).output().unwrap();

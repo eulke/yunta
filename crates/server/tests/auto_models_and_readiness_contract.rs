@@ -1820,4 +1820,16 @@ async fn remote_viewer_four_method_matrix_leaks_zero_host_paths_person_items_or_
         !spawn_log.exists(),
         "remote Viewer calls across all 4 methods must trigger ZERO host subprocess spawns"
     );
+
+    // Positive control: a local Admin `provider.models` call DOES spawn the spy codex binary,
+    // proving the zero-spawn check above is non-vacuous.
+    let _local_models = call_rpc(&disp, &local_admin(), "provider.models", json!({}))
+        .await
+        .unwrap();
+    let logged = std::fs::read_to_string(&spawn_log)
+        .expect("local Admin provider.models must invoke the spy codex binary");
+    assert!(
+        logged.lines().any(|l| l.trim() == "codex"),
+        "expected positive-control codex spawn entry in spy log, got: {logged:?}"
+    );
 }

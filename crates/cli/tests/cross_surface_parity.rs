@@ -983,6 +983,11 @@ nodes:
             assert_eq!(init_out.exit_code, 0, "stderr: {}", init_out.stderr);
             let init_view: ProjectInitView = serde_json::from_str(&init_out.stdout).unwrap();
             assert!(init_view.wrote_config);
+            assert_eq!(
+                init_view.detected_providers,
+                vec!["claude".to_string()],
+                "init_project must probe engine.provider_search_path rather than ambient PATH"
+            );
 
             let started =
                 run_cli_with_transport(&argv(&["--json", "run", "onboard", "Onboard parity"]), &tx)
