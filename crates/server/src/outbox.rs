@@ -26,8 +26,8 @@ use zeroize::Zeroizing;
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Callback building the active [`SecretRedactor`] applied to every outbound webhook payload.
-pub type RedactorFn = Arc<dyn Fn() -> SecretRedactor + Send + Sync>;
+/// Callback returning the cached active [`SecretRedactor`] applied to every outbound webhook payload.
+pub type RedactorFn = Arc<dyn Fn() -> Arc<SecretRedactor> + Send + Sync>;
 
 /// Named cursor stream for global outward public events (`events.since` / `events.ack`).
 const PUBLIC_EVENTS_STREAM: &str = "public_events";
@@ -171,12 +171,12 @@ impl OutboxHub {
         }
     }
 
-    fn active_redactor(&self) -> SecretRedactor {
+    fn active_redactor(&self) -> Arc<SecretRedactor> {
         self.redactor_fn
             .lock()
             .ok()
             .and_then(|g| g.clone())
-            .map_or_else(SecretRedactor::default, |f| f())
+            .map_or_else(|| Arc::new(SecretRedactor::default()), |f| f())
     }
 
     /// Returns `true` (all outbox hubs persist durably to a [`ControlStore`]).
@@ -227,6 +227,19 @@ impl OutboxHub {
 
     /// Reads a page of public events after `params.since` or the cursor saved for `params.reader`.
     pub fn since(&self, params: &EventsSinceParams) -> Result<EventsSincePage, ProtocolError> {
+        self.since_filtered(params, |_| true)
+    }
+
+    /// Reads a page of public events filtered by `include_run` (for tenant-scoped callers),
+    /// advancing `next_cursor` across skipped foreign-project events so scoped readers never stall.
+    pub fn since_filtered<F>(
+        &self,
+        params: &EventsSinceParams,
+        include_run: F,
+    ) -> Result<EventsSincePage, ProtocolError>
+    where
+        F: Fn(&RunId) -> bool,
+    {
         let limit = params.limit.unwrap_or(DEFAULT_EVENTS_PAGE_LIMIT).max(1);
         let start_after = if let Some(c) = params.since {
             c
@@ -237,27 +250,46 @@ impl OutboxHub {
         } else {
             0
         };
-        let rows = self
-            .store
-            .list_public_event_records_since(start_after, limit)
-            .map_err(store_err)?;
-        let mut items = Vec::with_capacity(rows.len());
-        for row in rows {
-            let run_id = RunId::parse(&row.run_id).unwrap_or_else(|_| RunId::example());
-            let mut payload: serde_json::Value =
-                serde_json::from_str(&row.body_json).unwrap_or_else(|_| serde_json::json!({}));
-            mirror_decision_id_field(&mut payload);
-            items.push(PublicEventRecord {
-                position: row.position,
-                kind: row.kind,
-                run_id,
-                payload,
-            });
+        let mut items = Vec::with_capacity(limit);
+        let mut cursor = start_after;
+        loop {
+            let rows = self
+                .store
+                .list_public_event_records_since(cursor, limit)
+                .map_err(store_err)?;
+            if rows.is_empty() {
+                break;
+            }
+            let batch_len = rows.len();
+            for row in rows {
+                cursor = row.position;
+                let run_id = RunId::parse(&row.run_id).unwrap_or_else(|_| RunId::example());
+                if !include_run(&run_id) {
+                    continue;
+                }
+                let mut payload: serde_json::Value =
+                    serde_json::from_str(&row.body_json).unwrap_or_else(|_| serde_json::json!({}));
+                mirror_decision_id_field(&mut payload);
+                items.push(PublicEventRecord {
+                    position: row.position,
+                    kind: row.kind,
+                    run_id,
+                    payload,
+                });
+                if items.len() >= limit {
+                    return Ok(EventsSincePage {
+                        events: items,
+                        next_cursor: cursor,
+                    });
+                }
+            }
+            if batch_len < limit {
+                break;
+            }
         }
-        let next_cursor = items.last().map_or(start_after, |e| e.position);
         Ok(EventsSincePage {
             events: items,
-            next_cursor,
+            next_cursor: cursor,
         })
     }
 

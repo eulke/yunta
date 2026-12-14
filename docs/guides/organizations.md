@@ -7,13 +7,13 @@ Organization governance in Yunta is completely inactive when no policy bundle ex
 An organization policy sits above project and person configuration layers and expresses ceilings only:
 
 - `providers_allow` and `models_allow` restrict which providers and models any project can invoke.
-- `network_ceiling` (`none` < `allowlist` < `open`) and `network_hosts_deny` limit egress reach at preflight, run start, and proxy bind time.
-- `permissions_paths_deny`, `guards_required`, `ask_floor`, `sandbox_external_forbid`, and `packs_publishers_allow` enforce repository write denials, mandatory guard commands, unbypassable approval gates, native confinement requirements, and permitted pack publishers.
-- `execution` (`local` or `remote_only`) forces sensitive repositories to execute exclusively on the team server.
+- `network_ceiling` (`none` < `allowlist` < `open`) and wildcard-capable `network_hosts_deny` (`*.example.com`, glob patterns) limit egress reach at preflight, run start, run resume, and proxy bind time. Under `network_ceiling: none`, only built-in provider API hosts (or the configured model gateway endpoint, filtered by `network_hosts_deny`) are permitted; project-declared `providers.*.hosts`, `mcp.*.hosts`, and `commands.*.network` are rejected.
+- `permissions_paths_deny`, `guards_required`, `ask_floor`, `sandbox_external_forbid`, and `packs_publishers_allow` enforce repository write denials, mandatory guard commands, unbypassable approval gates, native confinement requirements (including on `box.run` and `run.resume`), and permitted pack publishers.
+- `execution` (`local` or `remote_only`) forces sensitive repositories to execute exclusively on the team server (including `box.run` and `run.resume`).
 - `no_self_approval` persists run starters in SQLite so the actor who started a run cannot resolve its approval gates even across daemon restarts.
 - `max_tokens_per_run`, `daily_spend_ceiling_cents`, `monthly_spend_ceiling_cents` (tracked per registered project—including auto-registered local git repositories—in the control store with automatic UTC midnight and month-boundary rollover; pair with `execution: remote_only` when strict centralized enforcement on the team server is required), and `rate_limit_per_minute` cap run cost and request bursts.
 - `redaction_patterns` adds regular expressions to the secret filter across daemon logs, `daemon.diagnose`, and command outputs.
-- `metrics_allowed` and `learning_allowed` toggle aggregate metrics (`GET /metrics`) and learning independently.
+- `metrics_allowed`, `actor_attribution_ceiling` (`none`, `team`, `individual`), and `learning_allowed` toggle aggregate metrics (`GET /metrics`, `run.stats`, `metrics.*`), per-actor/per-team attribution ceilings across metrics and learning reads/writes, and learning independently.
 
 Lower configuration layers can tighten ceilings further but can never widen them.
 

@@ -1747,11 +1747,13 @@ pub(crate) async fn run_confined_session(
                     std::process::id()
                 ))
             };
-            let tool_server = RunToolServer::bind_with_inline_limit(
+            let run_digests = engine.run_blob_digests(&inv.run_id);
+            let tool_server = RunToolServer::bind_scoped(
                 &tool_sock,
                 allowed_tools,
                 handler,
                 Arc::clone(engine.blobs()),
+                run_digests,
                 max_object_bytes,
                 effective_inline_limit(&inv.state.config),
             )

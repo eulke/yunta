@@ -16,7 +16,7 @@ use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{InitializeParams, SubscribeParams};
 use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcId, RpcResponse, MAX_RPC_FRAME_BYTES};
 
-use crate::dispatch::{notification_matches, Dispatcher, LocalProjectContext};
+use crate::dispatch::{Dispatcher, LocalProjectContext};
 use crate::maintenance::DaemonService;
 
 /// Default interval between socket-inode liveness checks (5 seconds detects deleted temp dirs promptly without overhead).
@@ -339,7 +339,6 @@ impl LocalDaemon {
     ) -> Result<Self, std::io::Error> {
         use futures_util::StreamExt;
         use std::os::unix::fs::MetadataExt;
-        use tokio::net::UnixListener;
         use tokio::sync::broadcast;
         use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
 
@@ -350,8 +349,7 @@ impl LocalDaemon {
         if tokio::fs::symlink_metadata(&socket_path).await.is_ok() {
             tokio::fs::remove_file(&socket_path).await?;
         }
-        let listener = UnixListener::bind(&socket_path)?;
-        tokio::fs::set_permissions(&socket_path, socket_mode_0600()).await?;
+        let listener = bind_unix_listener_atomic_0600(&socket_path).await?;
         let bound_meta = tokio::fs::symlink_metadata(&socket_path).await?;
         let bound_inode = (bound_meta.dev(), bound_meta.ino());
 
@@ -550,7 +548,11 @@ impl LocalDaemon {
                                             break;
                                         }
                                         if let Some(sub) = post_subscribe {
-                                            let initial_frames = svc_conn.build_initial_subscription_frames(&sub);
+                                            let local_auth = crate::auth::AuthContext::local_admin(
+                                                "local".to_string(),
+                                            );
+                                            let initial_frames = svc_conn
+                                                .build_initial_subscription_frames(&local_auth, &sub);
                                             for notif in initial_frames {
                                                 if write_json_line(&mut write_half, &notif).await.is_err() {
                                                     return;
@@ -561,10 +563,19 @@ impl LocalDaemon {
                                     pushed = notif_rx.recv() => {
                                         match pushed {
                                             Ok(notif) => {
-                                                if notification_matches(&subscribed, &notif)
-                                                    && write_json_line(&mut write_half, &notif).await.is_err()
+                                                let local_auth = crate::auth::AuthContext::local_admin(
+                                                    "local".to_string(),
+                                                );
+                                                if let Some(filtered) = svc_conn
+                                                    .filter_notification_for_auth(
+                                                        &local_auth,
+                                                        &subscribed,
+                                                        notif,
+                                                    )
                                                 {
-                                                    break;
+                                                    if write_json_line(&mut write_half, &filtered).await.is_err() {
+                                                        break;
+                                                    }
                                                 }
                                             }
                                             Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -690,4 +701,61 @@ where
 fn socket_mode_0600() -> std::fs::Permissions {
     use std::os::unix::fs::PermissionsExt;
     std::fs::Permissions::from_mode(0o600)
+}
+
+/// Binds a Unix domain socket at `socket_path` without exposing a pre-`chmod` permission
+/// window by binding inside a private `0700` staging directory, setting `0600`, and
+/// atomically renaming the bound socket inode into `socket_path`.
+#[cfg(unix)]
+async fn bind_unix_listener_atomic_0600(
+    socket_path: &Path,
+) -> Result<tokio::net::UnixListener, std::io::Error> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::net::UnixListener;
+
+    /// Conservative Unix domain socket path byte cap below macOS `sun_path` limit (104 bytes).
+    const MAX_STAGED_SUN_PATH_BYTES: usize = 96;
+    static STAGE_NONCE: AtomicU64 = AtomicU64::new(1);
+
+    let parent = socket_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let nonce = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = parent.join(format!(".ys-{}-{nonce:x}", std::process::id()));
+    let stage_sock = stage_dir.join("s");
+
+    if stage_sock.as_os_str().len() <= MAX_STAGED_SUN_PATH_BYTES {
+        let mut dir_builder = tokio::fs::DirBuilder::new();
+        dir_builder.mode(0o700);
+        if dir_builder.create(&stage_dir).await.is_ok() {
+            match UnixListener::bind(&stage_sock) {
+                Ok(listener) => {
+                    if let Err(err) =
+                        tokio::fs::set_permissions(&stage_sock, socket_mode_0600()).await
+                    {
+                        // best-effort: clean up private staging socket on chmod error.
+                        let _ = tokio::fs::remove_file(&stage_sock).await;
+                        // best-effort: clean up private staging directory on chmod error.
+                        let _ = tokio::fs::remove_dir(&stage_dir).await;
+                        return Err(err);
+                    }
+                    let rename_res = tokio::fs::rename(&stage_sock, socket_path).await;
+                    // best-effort: remove empty private staging directory after atomic rename.
+                    let _ = tokio::fs::remove_dir(&stage_dir).await;
+                    rename_res?;
+                    return Ok(listener);
+                }
+                Err(err) => {
+                    // best-effort: remove unused staging directory after bind error.
+                    let _ = tokio::fs::remove_dir(&stage_dir).await;
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    let listener = UnixListener::bind(socket_path)?;
+    tokio::fs::set_permissions(socket_path, socket_mode_0600()).await?;
+    Ok(listener)
 }

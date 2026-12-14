@@ -534,6 +534,14 @@ impl GatewayState {
         }
     }
 
+    /// Evicts a finished, closed, or deleted run's in-memory token-budget tracker entry
+    /// so long-running daemons bound memory across thousands of runs.
+    pub fn evict_run(&self, run_id: &str) {
+        if let Ok(mut guard) = self.usage_by_run.lock() {
+            guard.remove(run_id);
+        }
+    }
+
     /// Issues a standard RFC 7515 EdDSA JWT run token via `jsonwebtoken`
     /// (`<base64url(header)>.<base64url(claims)>.<base64url(ed25519_sig)>`).
     #[must_use]

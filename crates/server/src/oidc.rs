@@ -8,13 +8,16 @@
 //! privileges.
 
 use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use jsonwebtoken::jwk::{AlgorithmParameters, EllipticCurve, Jwk, JwkSet, PublicKeyUse};
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
-use url::Url;
+use url::{Host, Url};
+use yunta_domain::rag::{is_cloud_metadata_ip, is_non_global_ip};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::Role;
 
@@ -184,6 +187,7 @@ struct OpenIdProviderMetadata {
 #[derive(Default)]
 struct CachedJwks {
     jwks_uri: Option<String>,
+    discovered_at_ms: i64,
     keys: Vec<Jwk>,
     fetched_at_ms: i64,
     static_keys: bool,
@@ -200,7 +204,8 @@ pub struct OidcVerifier {
 impl OidcVerifier {
     /// Creates an [`OidcVerifier`] that discovers and caches keys from `config.issuer`.
     pub fn new(config: OidcConfig) -> Result<Self, ProtocolError> {
-        let http = build_oidc_http_client(config.ca_cert_pem.as_deref())?;
+        let allow_loopback = issuer_is_loopback(&config.issuer);
+        let http = build_oidc_http_client(config.ca_cert_pem.as_deref(), allow_loopback)?;
         Ok(Self {
             config,
             http,
@@ -211,12 +216,14 @@ impl OidcVerifier {
 
     /// Creates an [`OidcVerifier`] backed by a static in-memory JWK set (for deterministic tests).
     pub fn with_static_jwks(config: OidcConfig, keys: Vec<Jwk>) -> Result<Self, ProtocolError> {
-        let http = build_oidc_http_client(config.ca_cert_pem.as_deref())?;
+        let allow_loopback = issuer_is_loopback(&config.issuer);
+        let http = build_oidc_http_client(config.ca_cert_pem.as_deref(), allow_loopback)?;
         Ok(Self {
             config,
             http,
             cache: RwLock::new(CachedJwks {
                 jwks_uri: None,
+                discovered_at_ms: i64::MAX / 2,
                 keys,
                 fetched_at_ms: i64::MAX / 2,
                 static_keys: true,
@@ -366,7 +373,13 @@ impl OidcVerifier {
             if !expired && (!unknown_kid || !cooldown_ok) {
                 return Ok(());
             }
-            guard.jwks_uri.clone()
+            let discovery_expired =
+                now_ms.saturating_sub(guard.discovered_at_ms) >= JWKS_CACHE_TTL_MS;
+            if discovery_expired {
+                None
+            } else {
+                guard.jwks_uri.clone()
+            }
         };
 
         let (jwks_uri, discovered_uri) = if let Some(uri) = cached_jwks_uri {
@@ -411,21 +424,27 @@ impl OidcVerifier {
             (validated.clone(), Some(validated))
         };
 
-        let resp = self.http.get(&jwks_uri).send().await.map_err(|err| {
-            ProtocolError::new(
-                ErrorCode::Unavailable,
-                Some("oidc_jwks_failed"),
-                format!("failed to fetch OIDC JWKS `{jwks_uri}`: {err}"),
-            )
-        })?;
+        let resp = match self.http.get(&jwks_uri).send().await {
+            Ok(r) => r,
+            Err(err) => {
+                // Drop cached `jwks_uri` on transport failure so the next refresh re-discovers.
+                let mut guard = self.cache.write().await;
+                guard.jwks_uri = None;
+                return Err(ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("oidc_jwks_failed"),
+                    format!("failed to fetch OIDC JWKS `{jwks_uri}`: {err}"),
+                ));
+            }
+        };
         if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let mut guard = self.cache.write().await;
+            guard.jwks_uri = None;
             return Err(ProtocolError::new(
                 ErrorCode::Unavailable,
                 Some("oidc_jwks_failed"),
-                format!(
-                    "OIDC JWKS `{jwks_uri}` returned HTTP {}",
-                    resp.status().as_u16()
-                ),
+                format!("OIDC JWKS `{jwks_uri}` returned HTTP {status}"),
             ));
         }
         let doc: JwkSet = resp.json().await.map_err(|err| {
@@ -438,6 +457,7 @@ impl OidcVerifier {
         let mut guard = self.cache.write().await;
         if let Some(uri) = discovered_uri {
             guard.jwks_uri = Some(uri);
+            guard.discovered_at_ms = now_ms;
         }
         guard.keys = doc.keys;
         guard.fetched_at_ms = now_ms;
@@ -681,6 +701,28 @@ pub fn parse_role_name(raw: &str) -> Result<Role, ProtocolError> {
     }
 }
 
+fn issuer_is_loopback(issuer: &str) -> bool {
+    let Ok(parsed) = Url::parse(issuer) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(Host::Ipv6(v6)) => v6.is_loopback(),
+        Some(Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+fn is_oidc_ip_forbidden(ip: IpAddr, allow_loopback: bool) -> bool {
+    if is_cloud_metadata_ip(ip) {
+        return true;
+    }
+    if allow_loopback && ip.is_loopback() {
+        return false;
+    }
+    is_non_global_ip(ip)
+}
+
 fn validate_oidc_endpoint_url(
     raw: &str,
     issuer: &str,
@@ -703,15 +745,91 @@ fn validate_oidc_endpoint_url(
             format!("OIDC `{field}` URL `{trimmed}` must use https:// (matching issuer scheme)"),
         ));
     }
+    let allow_loopback = issuer_is_loopback(issuer);
+    match parsed.host() {
+        Some(Host::Ipv4(v4)) if is_oidc_ip_forbidden(IpAddr::V4(v4), allow_loopback) => {
+            return Err(ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("oidc_ssrf_blocked"),
+                format!("OIDC `{field}` URL `{trimmed}` resolves to forbidden IP `{v4}`"),
+            ));
+        }
+        Some(Host::Ipv6(v6)) if is_oidc_ip_forbidden(IpAddr::V6(v6), allow_loopback) => {
+            return Err(ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("oidc_ssrf_blocked"),
+                format!("OIDC `{field}` URL `{trimmed}` resolves to forbidden IP `{v6}`"),
+            ));
+        }
+        Some(Host::Domain(domain)) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower == "metadata.google.internal"
+                || lower == "metadata.goog"
+                || (!allow_loopback
+                    && (lower == "localhost"
+                        || lower.ends_with(".localhost")
+                        || lower.ends_with(".local")))
+            {
+                return Err(ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("oidc_ssrf_blocked"),
+                    format!("OIDC `{field}` host `{domain}` is forbidden by SSRF policy"),
+                ));
+            }
+        }
+        _ => {}
+    }
     Ok(parsed.to_string())
 }
 
-fn build_oidc_http_client(ca_pem: Option<&[u8]>) -> Result<reqwest::Client, ProtocolError> {
+struct OidcSsrfDnsResolver {
+    allow_loopback: bool,
+}
+
+impl reqwest::dns::Resolve for OidcSsrfDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let allow_loopback = self.allow_loopback;
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            let mut filtered = Vec::with_capacity(addrs.len());
+            for addr in addrs {
+                let ip = addr.ip();
+                if is_oidc_ip_forbidden(ip, allow_loopback) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("OIDC host `{host}` resolved to blocked IP `{ip}`"),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                filtered.push(addr);
+            }
+            if filtered.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    format!("OIDC host `{host}` resolved to zero addresses"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: reqwest::dns::Addrs = Box::new(filtered.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+fn build_oidc_http_client(
+    ca_pem: Option<&[u8]>,
+    allow_loopback: bool,
+) -> Result<reqwest::Client, ProtocolError> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(OIDC_HTTP_TIMEOUT_SECS))
         .timeout(Duration::from_secs(OIDC_HTTP_TIMEOUT_SECS))
         .redirect(reqwest::redirect::Policy::none())
-        .no_proxy();
+        .no_proxy()
+        .dns_resolver(Arc::new(OidcSsrfDnsResolver { allow_loopback }));
     if let Some(pem) = ca_pem {
         let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|err| {
             ProtocolError::invalid(
@@ -740,4 +858,51 @@ fn build_oidc_http_client(ca_pem: Option<&[u8]>) -> Result<reqwest::Client, Prot
 
 fn unauth(rule: &'static str, msg: impl Into<String>) -> ProtocolError {
     ProtocolError::new(ErrorCode::Unauthenticated, Some(rule), msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oidc_endpoint_ssrf_guard_blocks_imds_private_and_loopback_on_public_issuer() {
+        let public_issuer = "https://idp.example.com";
+        for bad in [
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.5/jwks.json",
+            "https://127.0.0.1/jwks.json",
+            "https://localhost/jwks.json",
+            "https://metadata.google.internal/computeMetadata/",
+        ] {
+            let err = validate_oidc_endpoint_url(bad, public_issuer, "jwks_uri")
+                .expect_err("public issuer must reject SSRF jwks_uri target");
+            assert_eq!(err.rule.as_deref(), Some("oidc_ssrf_blocked"));
+        }
+        // Loopback issuer permits loopback jwks_uri (for local tests), while STILL blocking IMDS & RFC1918.
+        let local_issuer = "http://127.0.0.1:8080";
+        assert!(validate_oidc_endpoint_url(
+            "http://127.0.0.1:8080/jwks.json",
+            local_issuer,
+            "jwks_uri"
+        )
+        .is_ok());
+        assert_eq!(
+            validate_oidc_endpoint_url(
+                "http://169.254.169.254/latest/meta-data",
+                local_issuer,
+                "jwks_uri"
+            )
+            .unwrap_err()
+            .rule
+            .as_deref(),
+            Some("oidc_ssrf_blocked")
+        );
+        assert_eq!(
+            validate_oidc_endpoint_url("http://10.0.0.1/jwks.json", local_issuer, "jwks_uri")
+                .unwrap_err()
+                .rule
+                .as_deref(),
+            Some("oidc_ssrf_blocked")
+        );
+    }
 }

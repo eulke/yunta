@@ -25,6 +25,9 @@ const TOKEN_ENTROPY_BYTES: usize = 32;
 /// Web session inactivity timeout in milliseconds after the last browser connection closes (`10` minutes).
 pub const DEFAULT_WEB_SESSION_IDLE_MS: i64 = 10 * 60 * 1_000;
 
+/// Maximum simultaneous in-memory browser sessions retained before evicting oldest idle entries.
+const MAX_WEB_SESSIONS: usize = 4_096;
+
 /// HTTP cookie name carrying the browser session secret (`HttpOnly; SameSite=Strict`).
 pub const WEB_SESSION_COOKIE_NAME: &str = "yunta_session";
 
@@ -620,12 +623,30 @@ impl WebSessionStore {
             .unwrap_or(DEFAULT_WEB_SESSION_IDLE_MS)
     }
 
-    /// Creates a new browser session for `auth`, storing only its SHA-256 hash
-    /// and returning the plaintext cookie value once.
+    /// Creates a new browser session for `auth`, pruning expired sessions and enforcing
+    /// a hard in-memory capacity cap so long-running remote daemons never leak memory.
     pub fn create_session(&self, auth: AuthContext, now_ms: i64) -> Result<String, ProtocolError> {
         let secret = format!("yws_{}", csprng_hex()?);
         let hash = sha256_hex(secret.as_bytes());
+        let timeout_ms = self.idle_timeout_ms();
         let mut guard = self.sessions.lock().map_err(|_| lock_err())?;
+        guard
+            .retain(|_, s| s.active_ws > 0 || now_ms.saturating_sub(s.last_active_ms) < timeout_ms);
+        while guard.len() >= MAX_WEB_SESSIONS {
+            let oldest_idle = guard
+                .iter()
+                .filter(|(_, s)| s.active_ws == 0)
+                .min_by_key(|(_, s)| s.last_active_ms)
+                .map(|(k, _)| k.clone());
+            let Some(victim) = oldest_idle else {
+                return Err(ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("web_session_capacity"),
+                    "maximum active browser web sessions reached",
+                ));
+            };
+            guard.remove(&victim);
+        }
         guard.insert(
             hash,
             StoredWebSession {
@@ -740,4 +761,38 @@ fn lock_err() -> ProtocolError {
         Some("lock"),
         "token store mutex poisoned",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_session_store_bounds_capacity_and_prunes_expired_entries() {
+        let store = WebSessionStore::default();
+        let base_ms = 1_700_000_000_000i64;
+        // Fill past MAX_WEB_SESSIONS: oldest idle sessions are evicted and cap holds strictly.
+        let first_sid = store
+            .create_session(AuthContext::local_admin("user-0".into()), base_ms)
+            .unwrap();
+        for i in 1..=(MAX_WEB_SESSIONS + 5) {
+            let _ = store
+                .create_session(
+                    AuthContext::local_admin(format!("user-{i}")),
+                    base_ms + i64::try_from(i).unwrap_or(0),
+                )
+                .unwrap();
+        }
+        let check_ms = base_ms + i64::try_from(MAX_WEB_SESSIONS + 10).unwrap_or(0);
+        assert_eq!(store.prune_and_count(check_ms), MAX_WEB_SESSIONS);
+        assert!(
+            store.authenticate_session_id(&first_sid, check_ms).is_err(),
+            "oldest idle web session must be evicted when capacity cap is reached"
+        );
+        // Advancing past idle timeout prunes every inactive session.
+        assert_eq!(
+            store.prune_and_count(base_ms + DEFAULT_WEB_SESSION_IDLE_MS + 100_000),
+            0
+        );
+    }
 }

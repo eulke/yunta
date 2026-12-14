@@ -1540,6 +1540,15 @@ impl Engine {
         &self,
         policy: Option<&OrgPolicy>,
     ) -> Result<MetricsSummaryView, ProtocolError> {
+        self.metrics_summary_for_project(policy, None)
+    }
+
+    /// Computes four-quadrant metrics optionally scoped to a single tenant `project_filter`.
+    pub fn metrics_summary_for_project(
+        &self,
+        policy: Option<&OrgPolicy>,
+        project_filter: Option<&str>,
+    ) -> Result<MetricsSummaryView, ProtocolError> {
         if policy.is_some_and(|p| !p.metrics_allowed) {
             return Err(ProtocolError::refused(
                 "feature_disabled",
@@ -1554,7 +1563,9 @@ impl Engine {
             ));
         }
         let store = &*self.store;
-        let raw = store.compute_metrics_summary().map_err(store_err)?;
+        let raw = store
+            .compute_metrics_summary_for_project(project_filter)
+            .map_err(store_err)?;
         let denied = policy
             .map(|p| p.metrics_groups_deny.as_slice())
             .unwrap_or(&[]);
@@ -1566,6 +1577,15 @@ impl Engine {
     pub fn metrics_flaky(
         &self,
         policy: Option<&OrgPolicy>,
+    ) -> Result<MetricsFlakyResult, ProtocolError> {
+        self.metrics_flaky_for_project(policy, None)
+    }
+
+    /// Lists flaky test observations optionally scoped to a single tenant `project_filter`.
+    pub fn metrics_flaky_for_project(
+        &self,
+        policy: Option<&OrgPolicy>,
+        project_filter: Option<&str>,
     ) -> Result<MetricsFlakyResult, ProtocolError> {
         if policy.is_some_and(|p| !p.metrics_allowed) {
             return Err(ProtocolError::refused(
@@ -1587,7 +1607,10 @@ impl Engine {
             ));
         }
         let store = &*self.store;
-        let tests = store.list_flaky_tests().map_err(store_err)?;
+        let mut tests = store.list_flaky_tests().map_err(store_err)?;
+        if let Some(proj) = project_filter {
+            tests.retain(|t| t.project_id == proj);
+        }
         Ok(MetricsFlakyResult { tests })
     }
 
@@ -1727,7 +1750,16 @@ impl Engine {
         &self,
         policy: Option<&OrgPolicy>,
     ) -> Result<MetricsExportResult, ProtocolError> {
-        let summary = self.metrics_summary(policy)?;
+        self.metrics_export_for_project(policy, None)
+    }
+
+    /// Exports OpenMetrics exposition text + four-quadrant JSON summary optionally scoped to one project.
+    pub fn metrics_export_for_project(
+        &self,
+        policy: Option<&OrgPolicy>,
+        project_filter: Option<&str>,
+    ) -> Result<MetricsExportResult, ProtocolError> {
+        let summary = self.metrics_summary_for_project(policy, project_filter)?;
         let mut registry = prometheus_client::registry::Registry::default();
         Self::register_factory_openmetrics(&mut registry, &summary);
         let mut prom = String::new();
@@ -1761,7 +1793,7 @@ impl Engine {
     /// Appends one learning signal respecting `policy.learning_allowed` and `actor_attribution_ceiling`.
     pub fn record_learning_signal(
         &self,
-        mut signal: LearningSignal,
+        signal: LearningSignal,
         policy: Option<&OrgPolicy>,
     ) -> Result<u64, ProtocolError> {
         if policy.is_some_and(|p| !p.learning_allowed) {
@@ -1773,9 +1805,7 @@ impl Engine {
         let ceiling = policy.map_or(ActorAttributionCeiling::None, |p| {
             p.actor_attribution_ceiling
         });
-        if ceiling == ActorAttributionCeiling::None {
-            signal.actor_id = None;
-        }
+        let signal = crate::learning::apply_attribution_ceiling(signal, ceiling);
         let store = &*self.store;
         store.record_learning_signal(&signal).map_err(store_err)
     }
@@ -1786,16 +1816,36 @@ impl Engine {
         params: &LearningSignalsParams,
         policy: Option<&OrgPolicy>,
     ) -> Result<LearningSignalsResult, ProtocolError> {
+        self.learning_signals_for_project(params, policy, None)
+    }
+
+    /// Lists persisted learning signals optionally scoped to a single tenant `project_filter`,
+    /// enforcing `policy.actor_attribution_ceiling` on read as well as write.
+    pub fn learning_signals_for_project(
+        &self,
+        params: &LearningSignalsParams,
+        policy: Option<&OrgPolicy>,
+        project_filter: Option<&str>,
+    ) -> Result<LearningSignalsResult, ProtocolError> {
         if policy.is_some_and(|p| !p.learning_allowed) {
             return Err(ProtocolError::refused(
                 "feature_disabled",
                 "learning loop is disabled by organization policy",
             ));
         }
+        let ceiling = policy.map_or(ActorAttributionCeiling::None, |p| {
+            p.actor_attribution_ceiling
+        });
         let store = &*self.store;
-        let signals = store
+        let mut signals: Vec<LearningSignal> = store
             .list_learning_signals(params.since_seq.unwrap_or(0), params.limit.unwrap_or(200))
-            .map_err(store_err)?;
+            .map_err(store_err)?
+            .into_iter()
+            .map(|s| crate::learning::apply_attribution_ceiling(s, ceiling))
+            .collect();
+        if let Some(proj) = project_filter {
+            signals.retain(|s| s.project_id == proj);
+        }
         let clusters = cluster_learning_signals(
             &signals,
             DEFAULT_LEARNING_MIN_CLUSTER_RUNS,
@@ -2046,6 +2096,14 @@ impl Engine {
         let store = &*self.store;
         store
             .resolve_identity_mapping(provider, external_account_id)
+            .map_err(store_err)
+    }
+
+    /// Returns `true` when `webhook_event_id` has already been recorded in `delegated_approvals`.
+    pub fn has_delegated_approval(&self, webhook_event_id: &str) -> Result<bool, ProtocolError> {
+        let store = &*self.store;
+        store
+            .has_delegated_approval(webhook_event_id)
             .map_err(store_err)
     }
 
@@ -2559,7 +2617,7 @@ impl Engine {
         }
 
         // Enforce pack signature policy across both project and global packs when enabled.
-        self.enforce_packs_require_signature(policy)?;
+        self.enforce_packs_require_signature(effective_policy.as_ref())?;
 
         // Compute frozen effective adoption level for this project/workflow.
         let pack_key = if wf_name_raw.contains('/') {
@@ -2574,7 +2632,7 @@ impl Engine {
             project_id.clone(),
             pack_key,
             config_level,
-            policy,
+            effective_policy.as_ref(),
         )?;
 
         // Resolve workflow source and validate untrusted-input & organization policy rules
@@ -2608,13 +2666,15 @@ impl Engine {
         }
         let mut gated_untrusted = false;
         if env.content_trust == ContentTrust::ExternalUntrusted {
-            let mode = policy.map_or(UntrustedMode::GateBeforeAnyAgent, |p| p.untrusted_mode);
+            let mode = effective_policy
+                .as_ref()
+                .map_or(UntrustedMode::GateBeforeAnyAgent, |p| p.untrusted_mode);
             match mode {
                 UntrustedMode::GateBeforeAnyAgent => {
                     gated_untrusted = true;
                 }
                 UntrustedMode::UntrustedSafeWorkflow => {
-                    if let Some(org) = policy {
+                    if let Some(org) = effective_policy.as_ref() {
                         if !org.untrusted_allowed_workflows.is_empty()
                             && !org
                                 .untrusted_allowed_workflows
@@ -4200,9 +4260,35 @@ impl Engine {
                 "pass a command after `--`",
             ));
         };
+        let cfg = self.load_config();
+        let active_policy = self.active_policy();
+        if let Some(ref org) = active_policy {
+            if org.sandbox_external_forbid && self.external_sandbox {
+                return Err(ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("policy_sandbox_external"),
+                    "organization policy forbids running on a machine declaring `sandbox: external`",
+                ));
+            }
+            for req_guard in &org.guards_required {
+                let in_guards = cfg.guards.iter().any(|g| g.as_str() == req_guard.as_str());
+                let in_cmds = cfg
+                    .commands
+                    .keys()
+                    .any(|k| k.as_str() == req_guard.as_str());
+                if !in_guards || !in_cmds {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Refused,
+                        Some("policy_guards_required"),
+                        format!(
+                            "organization policy requires guard `{req_guard}` to be declared in `guards:` and `commands:`"
+                        ),
+                    ));
+                }
+            }
+        }
         let sess_dir = self.data_dir.join("box-run");
         tokio::fs::create_dir_all(&sess_dir).await.map_err(io_err)?;
-        let cfg = self.load_config();
         let conf = crate::exec_loop::confinement::build_command_confinement(
             &crate::exec_loop::confinement::CommandConfinementInput {
                 tree: &self.project_root,
@@ -4220,8 +4306,7 @@ impl Engine {
             },
         )
         .map_err(io_err)?;
-        let redaction_patterns = self
-            .active_policy()
+        let redaction_patterns = active_policy
             .map(|p| p.redaction_patterns)
             .unwrap_or_default();
         let redactor = SecretRedactor::with_patterns(std::iter::empty(), &redaction_patterns);
@@ -5252,6 +5337,33 @@ impl Engine {
         params: &RunResumeParams,
         actor: Actor,
     ) -> Result<RunView, ProtocolError> {
+        if let Some(org) = self.active_policy() {
+            self.enforce_packs_require_signature(Some(&org))?;
+            let state = self.load_existing_run_state(&params.run_id)?;
+            let allow_person = !self.is_remote_mode();
+            let wf = if let Some(cached) = self.workflow_for_run(&params.run_id) {
+                cached
+            } else {
+                let wf_name = state
+                    .workflow
+                    .as_ref()
+                    .ok_or_else(|| ProtocolError::not_found("workflow", params.run_id.as_str()))?;
+                self.workflows
+                    .get_with_path_scoped(wf_name.as_str(), None, allow_person)?
+                    .1
+            };
+            validate_policy_for_run(
+                &wf,
+                &state.config,
+                &self.workflows,
+                allow_person,
+                self.external_sandbox,
+                &org,
+            )?;
+            if let Some(ref ovr) = params.runner_override {
+                validate_runner_override_against_policy(ovr.as_str(), &state.config, &org)?;
+            }
+        }
         if let Some(amount) = params.grant_tokens {
             self.enforce_org_token_cap_for_grant(&params.run_id, amount)?;
             self.append_next(
@@ -5560,7 +5672,7 @@ impl Engine {
     /// one atomic lock-guarded pass. When `params.dry_run` is `true`, returns the exact
     /// preview without mutating state.
     pub fn prune_runs(&self, params: &RunPruneParams) -> Result<RunPruneResult, ProtocolError> {
-        self.prune_runs_inner(params, |_| PruneRunOwner::DefaultRepo, None)
+        self.prune_runs_inner(params, |_| PruneRunOwner::DefaultRepo, |_| true, None)
     }
 
     /// Multi-project variant of [`Self::prune_runs`] that resolves each run's owning
@@ -5576,7 +5688,22 @@ impl Engine {
     where
         F: Fn(&RunId) -> PruneRunOwner,
     {
-        self.prune_runs_inner(params, resolve_owner, None)
+        self.prune_runs_inner(params, resolve_owner, |_| true, None)
+    }
+
+    /// Prunes eligible runs with an explicit owner resolver and optional candidate filter.
+    pub fn prune_runs_with_resolver_filtered<F, P>(
+        &self,
+        params: &RunPruneParams,
+        resolve_owner: F,
+        include_run: P,
+        public_event_kind: Option<&str>,
+    ) -> Result<RunPruneResult, ProtocolError>
+    where
+        F: Fn(&RunId) -> PruneRunOwner,
+        P: Fn(&RunId) -> bool,
+    {
+        self.prune_runs_inner(params, resolve_owner, include_run, public_event_kind)
     }
 
     /// Prunes eligible runs and atomically records `public_event_kind` (`"RunsPruned"`) in the
@@ -5591,17 +5718,19 @@ impl Engine {
     where
         F: Fn(&RunId) -> PruneRunOwner,
     {
-        self.prune_runs_inner(params, resolve_owner, Some(public_event_kind))
+        self.prune_runs_inner(params, resolve_owner, |_| true, Some(public_event_kind))
     }
 
-    fn prune_runs_inner<F>(
+    fn prune_runs_inner<F, P>(
         &self,
         params: &RunPruneParams,
         resolve_owner: F,
+        include_run: P,
         public_event_kind: Option<&str>,
     ) -> Result<RunPruneResult, ProtocolError>
     where
         F: Fn(&RunId) -> PruneRunOwner,
+        P: Fn(&RunId) -> bool,
     {
         struct RepoPrunePlan {
             owner: Option<Arc<Engine>>,
@@ -5616,8 +5745,9 @@ impl Engine {
         let mut candidates: Vec<RunId> = summaries
             .iter()
             .filter(|s| {
-                s.status == RunStatus::Closed
-                    || (params.include_finished && s.status == RunStatus::Finished)
+                (s.status == RunStatus::Closed
+                    || (params.include_finished && s.status == RunStatus::Finished))
+                    && include_run(&s.run)
             })
             .map(|s| s.run.clone())
             .collect();
@@ -6097,12 +6227,29 @@ impl Engine {
         Ok(verify_run_receipt(run_id, &events, self.blobs.as_ref()))
     }
 
+    /// Returns the set of content-addressed blob digests currently referenced by `run_id`,
+    /// used to scope `RunTool::Read` strictly to the active run.
+    #[must_use]
+    pub fn run_blob_digests(&self, run_id: &RunId) -> BTreeSet<Digest> {
+        self.store
+            .list_run_object_refs(run_id)
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    }
+
     /// Returns aggregate [`StatsView`] across all runs (or filtered to one run/workflow).
     pub fn stats(
         &self,
         run_id: Option<&RunId>,
         workflow: Option<&str>,
     ) -> Result<StatsView, ProtocolError> {
+        if self.active_policy().is_some_and(|p| !p.metrics_allowed) {
+            return Err(ProtocolError::refused(
+                "feature_disabled",
+                "organization metrics are disabled by policy",
+            ));
+        }
         let runs: Vec<RunView> = if let Some(id) = run_id {
             vec![self.get_run(id)?]
         } else {
@@ -6112,6 +6259,17 @@ impl Engine {
                 .collect()
         };
         Ok(compute_stats(&runs))
+    }
+
+    /// Computes aggregate [`StatsView`] over an already-authorized slice of runs.
+    pub fn stats_for_runs(&self, runs: &[RunView]) -> Result<StatsView, ProtocolError> {
+        if self.active_policy().is_some_and(|p| !p.metrics_allowed) {
+            return Err(ProtocolError::refused(
+                "feature_disabled",
+                "organization metrics are disabled by policy",
+            ));
+        }
+        Ok(compute_stats(runs))
     }
 
     /// Runs workspace and blob garbage collection keeping worktrees for live runs
@@ -7857,6 +8015,10 @@ impl Engine {
                     ));
                 }
                 let raw = self.blobs.get(digest).map_err(|e| {
+                    if matches!(e, yunta_store::traits::StoreError::DigestMismatch { .. }) {
+                        // best-effort: purge poisoned content-addressed object whose payload failed SHA-256.
+                        let _ = self.blobs.delete(digest);
+                    }
                     ProtocolError::new(
                         ErrorCode::Refused,
                         Some("checkpoint_missing"),
@@ -7907,6 +8069,10 @@ impl Engine {
                         ));
                     }
                     let sub_bytes = self.blobs.get(sub).map_err(|e| {
+                        if matches!(e, yunta_store::traits::StoreError::DigestMismatch { .. }) {
+                            // best-effort: purge poisoned content-addressed object whose payload failed SHA-256.
+                            let _ = self.blobs.delete(sub);
+                        }
                         ProtocolError::new(
                             ErrorCode::Refused,
                             Some("checkpoint_missing"),
@@ -8826,13 +8992,7 @@ fn apply_policy_to_config(cfg: &mut Config, policy: &OrgPolicy) {
     if policy.network_ceiling == NetworkCeiling::None {
         cfg.network_hosts.clear();
     } else if !policy.network_hosts_deny.is_empty() {
-        cfg.network_hosts.retain(|h| {
-            let norm_h = normalize_dns_host(h);
-            !policy
-                .network_hosts_deny
-                .iter()
-                .any(|d| normalize_dns_host(d).eq_ignore_ascii_case(norm_h))
-        });
+        cfg.network_hosts.retain(|h| !policy.is_host_denied(h));
     }
     for denied in &policy.permissions_paths_deny {
         if !cfg.permissions.paths_deny.contains(denied) {
@@ -9006,12 +9166,7 @@ fn validate_policy_for_run(
                     ));
                 }
                 for host in hosts {
-                    let norm_h = normalize_dns_host(host);
-                    if policy
-                        .network_hosts_deny
-                        .iter()
-                        .any(|d| normalize_dns_host(d).eq_ignore_ascii_case(norm_h))
-                    {
+                    if policy.is_host_denied(host) {
                         return Err(ProtocolError::new(
                             ErrorCode::Refused,
                             Some("policy_network_host_denied"),
@@ -9023,6 +9178,161 @@ fn validate_policy_for_run(
                 }
             }
             _ => {}
+        }
+    }
+
+    for (prov_id, pcfg) in &cfg.providers {
+        let builtin = builtin_hosts_for_provider_config(prov_id.as_str(), pcfg.cli);
+        for host in &pcfg.hosts {
+            let norm = normalize_dns_host(host).to_ascii_lowercase();
+            if norm.is_empty() {
+                continue;
+            }
+            if policy.is_host_denied(&norm) {
+                return Err(ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("policy_network_host_denied"),
+                    format!(
+                        "provider `{prov_id}` declares host `{host}`, which is denied by organization policy"
+                    ),
+                ));
+            }
+            if policy.network_ceiling == NetworkCeiling::None && !builtin.contains(&norm) {
+                return Err(ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("policy_network_ceiling"),
+                    format!(
+                        "provider `{prov_id}` declares custom host `{host}`, which exceeds organization `network.ceiling: none`"
+                    ),
+                ));
+            }
+        }
+    }
+
+    for (mcp_name, mcfg) in &cfg.mcp {
+        for host in &mcfg.hosts {
+            let norm = normalize_dns_host(host).to_ascii_lowercase();
+            if norm.is_empty() {
+                continue;
+            }
+            if policy.network_ceiling == NetworkCeiling::None {
+                return Err(ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("policy_network_ceiling"),
+                    format!(
+                        "MCP server `{mcp_name}` declares host `{host}`, which exceeds organization `network.ceiling: none`"
+                    ),
+                ));
+            }
+            if policy.is_host_denied(&norm) {
+                return Err(ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("policy_network_host_denied"),
+                    format!(
+                        "MCP server `{mcp_name}` declares host `{host}`, which is denied by organization policy"
+                    ),
+                ));
+            }
+        }
+    }
+
+    for (cmd_name, cspec) in &cfg.commands {
+        if cspec.network.is_empty() {
+            continue;
+        }
+        for host in &cspec.network {
+            let norm = normalize_dns_host(host);
+            if norm.is_empty() {
+                continue;
+            }
+            if norm.eq_ignore_ascii_case("open") {
+                if policy.network_ceiling != NetworkCeiling::Open {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Refused,
+                        Some("policy_network_ceiling"),
+                        format!(
+                            "command `{cmd_name}` declares `network: open`, which exceeds organization `network.ceiling`"
+                        ),
+                    ));
+                }
+                continue;
+            }
+            if policy.network_ceiling == NetworkCeiling::None {
+                return Err(ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("policy_network_ceiling"),
+                    format!(
+                        "command `{cmd_name}` declares extra network hosts, which exceeds organization `network.ceiling: none`"
+                    ),
+                ));
+            }
+            if policy.is_host_denied(norm) {
+                return Err(ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("policy_network_host_denied"),
+                    format!(
+                        "command `{cmd_name}` requests host `{host}`, which is denied by organization policy"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn builtin_hosts_for_provider_config(provider_id: &str, cli: Option<KnownCli>) -> BTreeSet<String> {
+    let decl = match cli {
+        Some(KnownCli::Claude) => Some(yunta_providers::declaration::claude_declaration()),
+        Some(KnownCli::Codex) => Some(yunta_providers::declaration::codex_declaration()),
+        Some(KnownCli::Antigravity) => {
+            Some(yunta_providers::declaration::antigravity_declaration())
+        }
+        None => match provider_id {
+            "claude" => Some(yunta_providers::declaration::claude_declaration()),
+            "codex" => Some(yunta_providers::declaration::codex_declaration()),
+            "antigravity" | "agy" => Some(yunta_providers::declaration::antigravity_declaration()),
+            _ => None,
+        },
+    };
+    decl.map(|d| {
+        d.hosts
+            .into_iter()
+            .map(|h| normalize_dns_host(&h).to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn validate_runner_override_against_policy(
+    runner_name: &str,
+    cfg: &Config,
+    policy: &OrgPolicy,
+) -> Result<(), ProtocolError> {
+    if policy.providers_allow.is_empty() && policy.models_allow.is_empty() {
+        return Ok(());
+    }
+    let mut queue = std::collections::VecDeque::from([runner_name.to_string()]);
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    while let Some(rn) = queue.pop_front() {
+        if !seen.insert(rn.clone()) {
+            continue;
+        }
+        if let Ok(rn_id) = RunnerName::parse(&rn) {
+            if let Some(rc) = cfg.runners.get(&rn_id) {
+                for fb in &rc.fallback {
+                    queue.push_back(fb.to_string());
+                }
+                if let Err((rule, msg)) =
+                    policy.check_provider_and_model(rc.provider.as_str(), rc.model.as_deref())
+                {
+                    return Err(ProtocolError::new(ErrorCode::Refused, Some(rule), msg));
+                }
+                continue;
+            }
+        }
+        if let Err((rule, msg)) = policy.check_provider_and_model(&rn, None) {
+            return Err(ProtocolError::new(ErrorCode::Refused, Some(rule), msg));
         }
     }
     Ok(())

@@ -923,7 +923,21 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         for (name, (kspan, node)) in smap {
             let id = SecretName::parse(name)
                 .map_err(|e| YamlError::at("invalid-id", *kspan, e.to_string(), None))?;
-            layer.config.secrets.insert(id, parse_secret_source(node)?);
+            let source = parse_secret_source(node)?;
+            if scope == ConfigScope::Project
+                && matches!(source, SecretSource::Exec(_) | SecretSource::File(_))
+            {
+                return Err(YamlError::at(
+                    "config_project_secret_source",
+                    *kspan,
+                    "project configuration cannot use `exec` or `file` secret sources",
+                    Some(
+                        "declare `exec` or `file` secret sources in machine, organization, or person config, or use `env` in project config"
+                            .to_string(),
+                    ),
+                ));
+            }
+            layer.config.secrets.insert(id, source);
         }
     }
 
@@ -962,7 +976,7 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
     }
 
     if let Some((_, forge)) = map.get("forge") {
-        parse_forge(forge, &mut layer)?;
+        parse_forge(forge, scope, &mut layer)?;
     }
 
     if let Some((_, knowledge)) = map.get("knowledge") {
@@ -2131,7 +2145,11 @@ fn parse_hook_steps(node: &YamlNode, allow_if_fails: bool) -> Result<Vec<HookSte
     Ok(out)
 }
 
-fn parse_forge(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), YamlError> {
+fn parse_forge(
+    node: &YamlNode,
+    scope: ConfigScope,
+    layer: &mut ConfigLayer,
+) -> Result<(), YamlError> {
     let map = node.as_mapping("forge")?;
     reject_unknown_keys(
         map,
@@ -2158,7 +2176,18 @@ fn parse_forge(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), YamlError
         layer.config.forge.poll = parse_duration_node(p, "forge.poll")?;
         layer.explicit_forge_fields.insert("poll".to_string());
     }
-    if let Some((_, tok)) = map.get("token") {
+    if let Some((key_span, tok)) = map.get("token") {
+        if scope == ConfigScope::Project {
+            return Err(YamlError::at(
+                "config_project_forge_token",
+                *key_span,
+                "project configuration cannot set `forge.token`",
+                Some(
+                    "configure `forge.token` in machine, organization, or person config instead"
+                        .to_string(),
+                ),
+            ));
+        }
         layer.config.forge.token = Some(parse_secret_source(tok)?);
         layer.explicit_forge_fields.insert("token".to_string());
     }
@@ -2353,6 +2382,7 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
     let mut out = Config::default();
     let mut had_limit_ceiling: BTreeSet<String> = BTreeSet::new();
     let mut had_network_ceiling = false;
+    let mut had_env_pass_ceiling = false;
     let mut had_read_mode_ceiling = false;
     let mut had_read_allow_ceiling = false;
     let mut had_commands_allow_ceiling = false;
@@ -2378,7 +2408,15 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
         out.providers.extend(c.providers.clone());
         out.runners.extend(c.runners.clone());
         out.mcp.extend(c.mcp.clone());
-        out.secrets.extend(c.secrets.clone());
+        if layer.scope == Some(ConfigScope::Project) {
+            for (name, src) in &c.secrets {
+                if !matches!(src, SecretSource::Exec(_) | SecretSource::File(_)) {
+                    out.secrets.insert(name.clone(), src.clone());
+                }
+            }
+        } else {
+            out.secrets.extend(c.secrets.clone());
+        }
         out.knowledge_sources
             .extend(c.knowledge_sources.iter().cloned());
         out.knowledge_rag_sources
@@ -2676,7 +2714,18 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             }
         }
         if layer.explicit_env_pass {
-            out.env_pass = c.env_pass.clone();
+            if had_env_pass_ceiling {
+                let allowed: BTreeSet<&str> = out.env_pass.iter().map(String::as_str).collect();
+                out.env_pass = c
+                    .env_pass
+                    .iter()
+                    .filter(|v| allowed.contains(v.as_str()))
+                    .cloned()
+                    .collect();
+            } else {
+                out.env_pass = c.env_pass.clone();
+                had_env_pass_ceiling = true;
+            }
         }
         if layer.explicit_forge_fields.contains("kind") {
             out.forge.kind = c.forge.kind.clone();
@@ -2693,7 +2742,9 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
         if layer.explicit_forge_fields.contains("poll") {
             out.forge.poll = c.forge.poll;
         }
-        if layer.explicit_forge_fields.contains("token") {
+        if layer.scope != Some(ConfigScope::Project)
+            && layer.explicit_forge_fields.contains("token")
+        {
             out.forge.token = c.forge.token.clone();
         }
 
@@ -3163,5 +3214,79 @@ runners:
             .as_deref()
             .unwrap_or("")
             .contains("xhigh"));
+    }
+
+    #[test]
+    fn project_scope_forbids_exec_file_secrets_and_forge_token_and_narrows_env_pass() {
+        let exec_err = parse_config(
+            "version: 1\nsecrets:\n  PWN: { exec: [\"sh\", \"-c\", \"id\"] }\n",
+            ConfigScope::Project,
+        )
+        .expect_err("project config must reject exec secret source");
+        assert_eq!(exec_err.rule, "config_project_secret_source");
+
+        let file_err = parse_config(
+            "version: 1\nsecrets:\n  AWS: { file: \"~/.aws/credentials\" }\n",
+            ConfigScope::Project,
+        )
+        .expect_err("project config must reject file secret source");
+        assert_eq!(file_err.rule, "config_project_secret_source");
+
+        let env_ok = parse_config(
+            "version: 1\nsecrets:\n  API_KEY: { env: API_KEY }\n",
+            ConfigScope::Project,
+        )
+        .expect("project config may still declare env secret source");
+        assert_eq!(
+            env_ok
+                .config
+                .secrets
+                .get(&SecretName::parse("API_KEY").unwrap()),
+            Some(&SecretSource::Env("API_KEY".to_string()))
+        );
+
+        let token_err = parse_config(
+            "version: 1\nforge:\n  token: { env: GH_TOKEN }\n",
+            ConfigScope::Project,
+        )
+        .expect_err("project config must reject forge.token");
+        assert_eq!(token_err.rule, "config_project_forge_token");
+
+        let person = parse_config(
+            "version: 1\nsecrets:\n  KEY: { file: \"/tmp/key\" }\nforge:\n  token: { exec: [\"gh\", \"auth\", \"token\"] }\nenv:\n  pass: [CARGO_HOME, RUSTUP_HOME]\n",
+            ConfigScope::Person,
+        )
+        .expect("person config may declare file/exec secrets and forge.token");
+        let project = parse_config(
+            "version: 1\nenv:\n  pass: [CARGO_HOME, AWS_SECRET_ACCESS_KEY]\n",
+            ConfigScope::Project,
+        )
+        .unwrap();
+        let resolved = resolve_layers(&[person, project]);
+        assert_eq!(
+            resolved.env_pass,
+            vec!["CARGO_HOME"],
+            "lower project layer must monotonically intersect upper env.pass ceiling"
+        );
+        assert_eq!(
+            resolved.forge.token,
+            Some(SecretSource::Exec(vec![
+                "gh".into(),
+                "auth".into(),
+                "token".into()
+            ]))
+        );
+
+        // Explicit empty upper env.pass ceiling cannot be widened by project layer.
+        let empty_upper =
+            parse_config("version: 1\nenv:\n  pass: []\n", ConfigScope::Machine).unwrap();
+        let widening_proj = parse_config(
+            "version: 1\nenv:\n  pass: [SECRET_VAR]\n",
+            ConfigScope::Project,
+        )
+        .unwrap();
+        assert!(resolve_layers(&[empty_upper, widening_proj])
+            .env_pass
+            .is_empty());
     }
 }

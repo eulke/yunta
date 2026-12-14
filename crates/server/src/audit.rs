@@ -71,7 +71,19 @@ impl Drop for FlushingResetGuard {
 
 impl Drop for AuditLog {
     fn drop(&mut self) {
-        self.flush();
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| self.flush());
+            }
+            Ok(_) => {
+                // Never block a current_thread async worker on `Condvar::wait`; flush
+                // unowned pending rows synchronously without blocking on an active flusher.
+                flush_non_blocking(&self.store, &self.group_queue, &self.flushed_cv);
+            }
+            Err(_) => {
+                self.flush();
+            }
+        }
     }
 }
 
@@ -351,14 +363,37 @@ impl AuditLog {
             .list_audit_since(after, limit)
             .map_err(yunta_engine::engine::store_error_to_protocol)?;
         let mut records = Vec::with_capacity(rows.len());
+        let mut max_seq = after;
         for row in rows {
-            if let Ok(mut rec) = serde_json::from_str::<AuditRecord>(&row.detail_json) {
-                rec.seq = row.seq;
-                records.push(rec);
+            max_seq = max_seq.max(row.seq);
+            match serde_json::from_str::<AuditRecord>(&row.detail_json) {
+                Ok(mut rec) => {
+                    rec.seq = row.seq;
+                    records.push(rec);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        seq = row.seq,
+                        method = %row.method,
+                        error = %err,
+                        "audit row JSON failed deserialization; preserving fallback record"
+                    );
+                    records.push(AuditRecord {
+                        seq: row.seq,
+                        timestamp_ms: row.at_ms,
+                        actor_id: row.actor_id,
+                        role: Role::Viewer,
+                        surface: Surface::Cli,
+                        method: row.method,
+                        allowed: false,
+                        error_code: Some(ErrorCode::Internal),
+                        rule: Some("audit_row_corrupt".to_string()),
+                    });
+                }
             }
         }
 
-        let next_seq = records.last().map_or(after, |r| r.seq);
+        let next_seq = max_seq;
         let mut lines = Vec::with_capacity(records.len());
         for rec in &records {
             if let Ok(line) = serde_json::to_string(rec) {
@@ -423,16 +458,35 @@ fn spawn_flusher_task(
             }
             (std::mem::take(&mut q.pending), q.enqueued_seq)
         };
-        commit_audit_batch(&db_arc, batch);
+        let committed_ok = commit_audit_batch(&db_arc, batch);
         let ready = {
             let Ok(mut q) = queue_arc.lock() else {
                 break;
             };
-            q.committed_seq = q.committed_seq.max(batch_max_seq);
-            let committed = q.committed_seq;
-            let ready = take_ready_waiters(&mut q.flush_waiters, committed);
-            cv_arc.notify_all();
-            ready
+            if committed_ok {
+                q.committed_seq = q.committed_seq.max(batch_max_seq);
+                let committed = q.committed_seq;
+                let ready = take_ready_waiters(&mut q.flush_waiters, committed);
+                cv_arc.notify_all();
+                ready
+            } else {
+                // Do not advance `committed_seq` on durable store failure; wake flush waiters
+                // and terminate this flusher pass so callers do not deadlock.
+                let ready: Vec<tokio::sync::oneshot::Sender<()>> =
+                    std::mem::take(&mut q.flush_waiters)
+                        .into_iter()
+                        .map(|(_, done)| done)
+                        .collect();
+                q.flushing = false;
+                guard.disarm();
+                cv_arc.notify_all();
+                drop(q);
+                for done in ready {
+                    // best-effort: unblock flush waiters after store error.
+                    let _ = done.send(());
+                }
+                break;
+            }
         };
         for done in ready {
             // best-effort: wake async flush barrier whose target sequence is now durable.
@@ -441,7 +495,7 @@ fn spawn_flusher_task(
     });
 }
 
-fn commit_audit_batch(db: &Arc<ControlStore>, batch: Vec<PendingAuditItem>) {
+fn commit_audit_batch(db: &Arc<ControlStore>, batch: Vec<PendingAuditItem>) -> bool {
     let mut rows = Vec::with_capacity(batch.len());
     let mut waiters = Vec::with_capacity(batch.len());
     for item in batch {
@@ -450,10 +504,66 @@ fn commit_audit_batch(db: &Arc<ControlStore>, batch: Vec<PendingAuditItem>) {
             waiters.push(done);
         }
     }
-    // best-effort: commit coalesced protocol audit batch to durable store.
-    let _ = db.append_audit_batch(&rows);
+    let committed_ok = match db.append_audit_batch(&rows) {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::error!(
+                row_count = rows.len(),
+                error = %err,
+                "failed to commit coalesced audit batch to durable store"
+            );
+            false
+        }
+    };
     for done in waiters {
         // best-effort: wake caller waiting on durable audit commit.
+        let _ = done.send(());
+    }
+    committed_ok
+}
+
+fn flush_non_blocking(
+    db: &Arc<ControlStore>,
+    queue: &Arc<Mutex<AuditGroupQueue>>,
+    cv: &Arc<Condvar>,
+) {
+    let Ok(mut q) = queue.lock() else {
+        return;
+    };
+    if q.flushing || q.pending.is_empty() {
+        return;
+    }
+    q.flushing = true;
+    let batch_max_seq = q.enqueued_seq;
+    let batch = std::mem::take(&mut q.pending);
+    drop(q);
+
+    let mut guard = FlushingResetGuard {
+        queue: Arc::clone(queue),
+        cv: Arc::clone(cv),
+        armed: true,
+    };
+    let committed_ok = commit_audit_batch(db, batch);
+
+    let Ok(mut next_q) = queue.lock() else {
+        return;
+    };
+    let ready: Vec<tokio::sync::oneshot::Sender<()>> = if committed_ok {
+        next_q.committed_seq = next_q.committed_seq.max(batch_max_seq);
+        let committed = next_q.committed_seq;
+        take_ready_waiters(&mut next_q.flush_waiters, committed)
+    } else {
+        std::mem::take(&mut next_q.flush_waiters)
+            .into_iter()
+            .map(|(_, done)| done)
+            .collect()
+    };
+    next_q.flushing = false;
+    guard.disarm();
+    cv.notify_all();
+    drop(next_q);
+    for done in ready {
+        // best-effort: wake async flush waiters after non-blocking drain.
         let _ = done.send(());
     }
 }
@@ -469,6 +579,10 @@ fn flush_store(db: &Arc<ControlStore>, queue: &Arc<Mutex<AuditGroupQueue>>, cv: 
                 return;
             };
             q = next;
+            if !q.flushing && q.pending.is_empty() && q.committed_seq < target {
+                // Background flusher stopped after a durable store error without advancing committed_seq.
+                return;
+            }
             continue;
         }
         if q.pending.is_empty() {
@@ -484,14 +598,21 @@ fn flush_store(db: &Arc<ControlStore>, queue: &Arc<Mutex<AuditGroupQueue>>, cv: 
             cv: Arc::clone(cv),
             armed: true,
         };
-        commit_audit_batch(db, batch);
+        let committed_ok = commit_audit_batch(db, batch);
 
         let Ok(mut next_q) = queue.lock() else {
             return;
         };
-        next_q.committed_seq = next_q.committed_seq.max(batch_max_seq);
-        let committed = next_q.committed_seq;
-        let ready = take_ready_waiters(&mut next_q.flush_waiters, committed);
+        let ready: Vec<tokio::sync::oneshot::Sender<()>> = if committed_ok {
+            next_q.committed_seq = next_q.committed_seq.max(batch_max_seq);
+            let committed = next_q.committed_seq;
+            take_ready_waiters(&mut next_q.flush_waiters, committed)
+        } else {
+            std::mem::take(&mut next_q.flush_waiters)
+                .into_iter()
+                .map(|(_, done)| done)
+                .collect()
+        };
         next_q.flushing = false;
         guard.disarm();
         cv.notify_all();
@@ -499,6 +620,9 @@ fn flush_store(db: &Arc<ControlStore>, queue: &Arc<Mutex<AuditGroupQueue>>, cv: 
         for done in ready {
             // best-effort: wake async flush waiters satisfied by this synchronous flush batch.
             let _ = done.send(());
+        }
+        if !committed_ok {
+            return;
         }
         let Ok(re_q) = queue.lock() else {
             return;
@@ -663,5 +787,76 @@ mod tests {
             .await
             .unwrap();
         assert!(page.records.iter().any(|r| r.actor_id == "marker"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn current_thread_drop_does_not_deadlock_and_export_preserves_corrupt_rows() {
+        let store = Arc::new(ControlStore::open_in_memory().unwrap());
+        {
+            let audit = AuditLog::with_store(Arc::clone(&store));
+            audit
+                .record_async_buffered(
+                    1_700_000_000_001,
+                    "viewer-1",
+                    Role::Viewer,
+                    Surface::Cli,
+                    "daemon.status",
+                    true,
+                    None,
+                    None,
+                )
+                .await;
+            // Dropping inside a `current_thread` Tokio runtime must not block or panic.
+            drop(audit);
+        }
+
+        // Inject a malformed JSON row directly into `audit_log` alongside a valid row.
+        store
+            .append_audit_batch(&[
+                (
+                    1_700_000_000_002,
+                    "corrupt-actor".to_string(),
+                    "daemon.status".to_string(),
+                    "{not valid json".to_string(),
+                ),
+                (
+                    1_700_000_000_003,
+                    "ok-actor".to_string(),
+                    "daemon.status".to_string(),
+                    serde_json::to_string(&AuditRecord {
+                        seq: 0,
+                        timestamp_ms: 1_700_000_000_003,
+                        actor_id: "ok-actor".to_string(),
+                        role: Role::Viewer,
+                        surface: Surface::Cli,
+                        method: "daemon.status".to_string(),
+                        allowed: true,
+                        error_code: None,
+                        rule: None,
+                    })
+                    .unwrap(),
+                ),
+            ])
+            .unwrap();
+
+        let audit = AuditLog::with_store(Arc::clone(&store));
+        let page = audit
+            .export_async(&AuditExportParams {
+                since_seq: Some(0),
+                limit: Some(10),
+            })
+            .await
+            .unwrap();
+        assert!(
+            page.records
+                .iter()
+                .any(|r| r.rule.as_deref() == Some("audit_row_corrupt")),
+            "corrupt audit rows must be preserved with synthetic audit_row_corrupt marker: {:?}",
+            page.records
+        );
+        assert!(
+            page.records.iter().any(|r| r.actor_id == "ok-actor"),
+            "valid rows after corrupt rows must still export cleanly"
+        );
     }
 }

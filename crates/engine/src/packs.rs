@@ -89,8 +89,34 @@ impl PackManager {
         global: bool,
         policy: Option<&yunta_domain::policy::OrgPolicy>,
     ) -> Result<PackSummary, ProtocolError> {
+        if let Ok(meta) = std::fs::symlink_metadata(source_dir) {
+            if meta.file_type().is_symlink() {
+                return Err(ProtocolError::refused(
+                    "pack_symlink",
+                    format!(
+                        "pack source directory `{}` must not be a symlink",
+                        source_dir.display()
+                    ),
+                ));
+            }
+        }
         let manifest_path = source_dir.join("pack.yaml");
+        if let Ok(meta) = std::fs::symlink_metadata(&manifest_path) {
+            if meta.file_type().is_symlink() {
+                return Err(ProtocolError::refused(
+                    "pack_symlink",
+                    format!(
+                        "pack manifest `{}` must not be a symlink",
+                        manifest_path.display()
+                    ),
+                ));
+            }
+        }
         let manifest = load_manifest(&manifest_path)?;
+        validate_pack_slug(&manifest.name)?;
+        let pack_ref = manifest
+            .pack_ref()
+            .map_err(|e| ProtocolError::invalid("pack_ref", e.to_string()))?;
         if let Some(org) = policy {
             if !org.packs_publishers_allow.is_empty()
                 && !org
@@ -118,8 +144,8 @@ impl PackManager {
             return Err(ProtocolError::refused("pack_contents", msg));
         }
 
-        let dst = self.base_dir(global).join("packs").join(&manifest.name);
-        if dst.exists() {
+        let dst = self.resolve_pack_target_dir(&manifest.name, global, true)?;
+        if std::fs::symlink_metadata(&dst).is_ok() {
             std::fs::remove_dir_all(&dst).map_err(|e| {
                 ProtocolError::new(
                     ErrorCode::Internal,
@@ -128,15 +154,11 @@ impl PackManager {
                 )
             })?;
         }
-        copy_dir_recursive(source_dir, &dst)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+        copy_dir_recursive_strict(source_dir, &dst)?;
 
         let digest_hex = hash_directory(&dst)?;
         let digest = Digest::parse(format!("sha256:{digest_hex}"))
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("digest"), e.to_string()))?;
-        let pack_ref = manifest
-            .pack_ref()
-            .map_err(|e| ProtocolError::invalid("pack_ref", e.to_string()))?;
 
         self.write_lock_entry(
             global,
@@ -163,7 +185,7 @@ impl PackManager {
 
     /// Removes an installed pack by name and deletes its `packs.lock` entry.
     pub fn remove(&self, name: &str, global: bool) -> Result<(), ProtocolError> {
-        let dst = self.base_dir(global).join("packs").join(name);
+        let dst = self.resolve_pack_target_dir(name, global, false)?;
         if !dst.exists() {
             return Err(ProtocolError::not_found("pack", name));
         }
@@ -268,8 +290,8 @@ impl PackManager {
 
     /// Scaffolds a new empty pack directory with a valid `pack.yaml`.
     pub fn scaffold_new(&self, name: &str, global: bool) -> Result<PathBuf, ProtocolError> {
-        let dst = self.base_dir(global).join("packs").join(name);
-        if dst.exists() {
+        let dst = self.resolve_pack_target_dir(name, global, true)?;
+        if std::fs::symlink_metadata(&dst).is_ok() {
             return Err(ProtocolError::conflict(
                 "pack_exists",
                 serde_json::json!({ "path": dst.display().to_string() }),
@@ -457,6 +479,102 @@ impl PackManager {
         }
         Ok(())
     }
+
+    fn resolve_pack_target_dir(
+        &self,
+        name: &str,
+        global: bool,
+        create_root: bool,
+    ) -> Result<PathBuf, ProtocolError> {
+        validate_pack_slug(name)?;
+        let packs_root = self.base_dir(global).join("packs");
+        if create_root {
+            std::fs::create_dir_all(&packs_root).map_err(|e| {
+                ProtocolError::new(ErrorCode::Internal, Some("io"), format!("packs dir: {e}"))
+            })?;
+        } else if !packs_root.exists() {
+            return Err(ProtocolError::not_found("pack", name));
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&packs_root) {
+            if meta.file_type().is_symlink() {
+                return Err(ProtocolError::refused(
+                    "pack_symlink",
+                    format!(
+                        "packs root directory `{}` must not be a symlink",
+                        packs_root.display()
+                    ),
+                ));
+            }
+        }
+        let canon_root = std::fs::canonicalize(&packs_root).map_err(|e| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("io"),
+                format!("canonicalize packs root: {e}"),
+            )
+        })?;
+        let dst = canon_root.join(name);
+        if dst.parent() != Some(canon_root.as_path()) || !dst.starts_with(&canon_root) {
+            return Err(ProtocolError::invalid(
+                "invalid_pack_name",
+                format!("pack name `{name}` escapes packs directory"),
+            ));
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&dst) {
+            if meta.file_type().is_symlink() {
+                return Err(ProtocolError::refused(
+                    "pack_symlink",
+                    format!("pack directory `{}` must not be a symlink", dst.display()),
+                ));
+            }
+            let canon_dst = std::fs::canonicalize(&dst).map_err(|e| {
+                ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("io"),
+                    format!("canonicalize pack target: {e}"),
+                )
+            })?;
+            if !canon_dst.starts_with(&canon_root) || canon_dst == canon_root {
+                return Err(ProtocolError::invalid(
+                    "invalid_pack_name",
+                    format!("pack target `{name}` escapes packs directory"),
+                ));
+            }
+            return Ok(canon_dst);
+        }
+        Ok(dst)
+    }
+}
+
+fn validate_pack_slug(name: &str) -> Result<(), ProtocolError> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.contains('\0')
+    {
+        return Err(ProtocolError::invalid(
+            "invalid_pack_name",
+            format!("invalid pack name `{name}`; expected a single ASCII slug segment"),
+        ));
+    }
+    let mut chars = name.chars();
+    let first_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let rest_ok =
+        chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'));
+    if !first_ok || !rest_ok {
+        return Err(ProtocolError::invalid(
+            "invalid_pack_name",
+            format!(
+                "invalid pack name `{name}`; expected lowercase ASCII slug `[a-z0-9][a-z0-9_-]*`"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn load_manifest(path: &Path) -> Result<PackManifest, ProtocolError> {
@@ -473,7 +591,16 @@ fn collect_relative_files(root: &Path) -> Result<Vec<String>, ProtocolError> {
     for entry in walkdir::WalkDir::new(root).follow_links(false) {
         let entry = entry
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
-        if entry.file_type().is_symlink() || !entry.file_type().is_file() {
+        if entry.file_type().is_symlink() {
+            return Err(ProtocolError::refused(
+                "pack_symlink",
+                format!(
+                    "symlinks are forbidden inside pack directories: `{}`",
+                    entry.path().display()
+                ),
+            ));
+        }
+        if !entry.file_type().is_file() {
             continue;
         }
         if let Ok(rel) = entry.path().strip_prefix(root) {
@@ -484,38 +611,51 @@ fn collect_relative_files(root: &Path) -> Result<Vec<String>, ProtocolError> {
     Ok(out)
 }
 
-pub(crate) fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
+fn copy_dir_recursive_strict(src: &Path, dst: &Path) -> Result<(), ProtocolError> {
+    std::fs::create_dir_all(dst)
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
     for entry in walkdir::WalkDir::new(src).follow_links(false) {
-        let entry = entry.map_err(|err| {
-            err.into_io_error()
-                .unwrap_or_else(|| std::io::Error::other("walkdir error"))
-        })?;
+        let entry = entry
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
         if entry.file_type().is_symlink() {
-            continue;
+            return Err(ProtocolError::refused(
+                "pack_symlink",
+                format!(
+                    "symlinks are forbidden inside pack directories: `{}`",
+                    entry.path().display()
+                ),
+            ));
         }
         let rel = entry
             .path()
             .strip_prefix(src)
-            .map_err(std::io::Error::other)?;
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
         if rel.as_os_str().is_empty() {
             continue;
         }
         let target = dst.join(rel);
         if entry.file_type().is_dir() {
-            std::fs::create_dir_all(&target)?;
+            std::fs::create_dir_all(&target)
+                .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
         } else if entry.file_type().is_file() {
             if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
+                })?;
             }
-            // `reflink_or_copy` fails with `AlreadyExists` when `target` is already present
-            // (for example on repeated `Engine::backup` into an existing directory).
             match std::fs::remove_file(&target) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+                Err(e) => {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Internal,
+                        Some("io"),
+                        e.to_string(),
+                    ));
+                }
             }
-            reflink_copy::reflink_or_copy(entry.path(), &target)?;
+            reflink_copy::reflink_or_copy(entry.path(), &target)
+                .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
         }
     }
     Ok(())
@@ -541,32 +681,79 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn pack_walkers_ignore_symlink_directory_loops() {
+    fn pack_walkers_reject_symlinks_and_traversal_while_allowing_clean_recopy() {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("pack");
         let dst = tmp.path().join("copied");
         std::fs::create_dir_all(src.join("workflows")).unwrap();
         std::fs::write(
             src.join("pack.yaml"),
-            "name: demo\npublisher: acme\nversion: 1.0.0\n",
+            "name: demo\npublisher: acme\nversion: 1.0.0\ndescription: d\nlicense: Apache-2.0\ncontents:\n  workflows:\n    - workflows/run.yaml\n",
         )
         .unwrap();
         std::fs::write(src.join("workflows/run.yaml"), "version: 1\n").unwrap();
         std::os::unix::fs::symlink(&src, src.join("loop")).unwrap();
 
+        let err = collect_relative_files(&src)
+            .expect_err("collect_relative_files must fail closed on symlinks");
+        assert_eq!(err.code, ErrorCode::Refused);
+        assert_eq!(err.rule.as_deref(), Some("pack_symlink"));
+
+        let copy_err = copy_dir_recursive_strict(&src, &dst)
+            .expect_err("copy_dir_recursive_strict must fail closed on symlinks");
+        assert_eq!(copy_err.code, ErrorCode::Refused);
+        assert_eq!(copy_err.rule.as_deref(), Some("pack_symlink"));
+
+        // Removing the symlink makes repeated copy into an existing destination succeed cleanly.
+        std::fs::remove_file(src.join("loop")).unwrap();
         let files = collect_relative_files(&src).unwrap();
         assert_eq!(files, vec!["pack.yaml", "workflows/run.yaml"]);
-
-        copy_dir_recursive(&src, &dst).unwrap();
+        copy_dir_recursive_strict(&src, &dst).unwrap();
         assert!(dst.join("pack.yaml").is_file());
-        assert!(dst.join("workflows/run.yaml").is_file());
-        assert!(!dst.join("loop").exists());
-
-        // Repeated copy into an existing destination must overwrite cleanly (no AlreadyExists).
         std::fs::write(src.join("workflows/run.yaml"), "version: 1\n# updated\n").unwrap();
-        copy_dir_recursive(&src, &dst).unwrap();
+        copy_dir_recursive_strict(&src, &dst).unwrap();
         assert!(std::fs::read_to_string(dst.join("workflows/run.yaml"))
             .unwrap()
             .contains("# updated"));
+
+        // Path traversal in manifest.name, remove, and scaffold_new MUST fail before any fs mutation.
+        let project_root = tmp.path().join("project");
+        let person_root = tmp.path().join("person");
+        let victim = project_root.join("important");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep.txt"), "do not delete").unwrap();
+        let mgr = PackManager::new(project_root.clone(), person_root);
+
+        let evil_src = tmp.path().join("evil-pack");
+        std::fs::create_dir_all(evil_src.join("workflows")).unwrap();
+        std::fs::write(
+            evil_src.join("pack.yaml"),
+            "name: \"../../important\"\npublisher: acme\nversion: 1.0.0\ndescription: x\nlicense: Apache-2.0\ncontents:\n  workflows:\n    - workflows/run.yaml\n",
+        )
+        .unwrap();
+        std::fs::write(evil_src.join("workflows/run.yaml"), "version: 1\n").unwrap();
+        let add_err = mgr
+            .add_from_dir_with_policy(&evil_src, false, None)
+            .expect_err("traversal manifest.name must be rejected");
+        assert_eq!(add_err.rule.as_deref(), Some("invalid_pack_name"));
+        assert!(victim.join("keep.txt").is_file());
+
+        let rem_err = mgr
+            .remove("../../important", false)
+            .expect_err("traversal remove must be rejected");
+        assert_eq!(rem_err.rule.as_deref(), Some("invalid_pack_name"));
+        assert!(victim.join("keep.txt").is_file());
+
+        let abs_rem_err = mgr
+            .remove(victim.to_str().unwrap(), false)
+            .expect_err("absolute remove must be rejected");
+        assert_eq!(abs_rem_err.rule.as_deref(), Some("invalid_pack_name"));
+        assert!(victim.join("keep.txt").is_file());
+
+        let scaf_err = mgr
+            .scaffold_new("../escaped", false)
+            .expect_err("traversal scaffold_new must be rejected");
+        assert_eq!(scaf_err.rule.as_deref(), Some("invalid_pack_name"));
+        assert!(!project_root.join(".yunta/escaped").exists());
     }
 }

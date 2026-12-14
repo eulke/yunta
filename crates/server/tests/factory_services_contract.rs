@@ -114,17 +114,22 @@ async fn continuous_worker_daemon_local_blobs_wfq_checkpoint_and_fencing_e2e() {
         .expect("bind remote");
     let endpoint = format!("http://{}", remote.local_addr());
 
-    let worker_tok = disp
-        .tokens()
-        .create(&TokenCreateParams {
-            name: "wrk-service".into(),
-            role: Role::Worker,
-            project: None,
-            purpose: TokenPurpose::Service,
-            expires_at_ms: None,
-        })
-        .unwrap()
-        .token;
+    let mint_worker_tok = |wid: &str| {
+        disp.tokens()
+            .create(&TokenCreateParams {
+                name: wid.to_string(),
+                role: Role::Worker,
+                project: None,
+                purpose: TokenPurpose::Service,
+                expires_at_ms: None,
+            })
+            .unwrap()
+            .token
+    };
+    let w1_tok = mint_worker_tok("01JABCDEFGHJKMNPQRSTVWXY01");
+    let w2_intruder_tok = mint_worker_tok("01JABCDEFGHJKMNPQRSTVWXY02");
+    let w3_tok = mint_worker_tok("01JABCDEFGHJKMNPQRSTVWXY03");
+    let w9_rival_tok = mint_worker_tok("01JABCDEFGHJKMNPQRSTVWXY09");
 
     // Create Run A and Run B, enqueue Run A with a real confined work command that modifies
     // tracked.txt, creates an untracked artifact, and writes a warm cache file under target/.
@@ -177,7 +182,7 @@ async fn continuous_worker_daemon_local_blobs_wfq_checkpoint_and_fencing_e2e() {
         worker: WorkerConfig {
             worker_id: "01JABCDEFGHJKMNPQRSTVWXY01".to_string(),
             control_plane_endpoint: endpoint.clone(),
-            worker_token: worker_tok.clone(),
+            worker_token: w1_tok,
             capabilities: WorkerCapabilities {
                 pool: "linux-default".to_string(),
                 os: std::env::consts::OS.to_string(),
@@ -215,7 +220,7 @@ async fn continuous_worker_daemon_local_blobs_wfq_checkpoint_and_fencing_e2e() {
     let (mut intruder, _) = WorkerRunner::connect_and_register(WorkerConfig {
         worker_id: "01JABCDEFGHJKMNPQRSTVWXY02".to_string(),
         control_plane_endpoint: endpoint.clone(),
-        worker_token: worker_tok.clone(),
+        worker_token: w2_intruder_tok,
         capabilities: WorkerCapabilities {
             pool: "linux-default".to_string(),
             os: std::env::consts::OS.to_string(),
@@ -319,7 +324,7 @@ async fn continuous_worker_daemon_local_blobs_wfq_checkpoint_and_fencing_e2e() {
     let (mut rival, _) = WorkerRunner::connect_and_register(WorkerConfig {
         worker_id: "01JABCDEFGHJKMNPQRSTVWXY09".to_string(),
         control_plane_endpoint: endpoint.clone(),
-        worker_token: worker_tok.clone(),
+        worker_token: w9_rival_tok,
         capabilities: WorkerCapabilities {
             pool: "linux-default".to_string(),
             os: std::env::consts::OS.to_string(),
@@ -451,7 +456,7 @@ async fn continuous_worker_daemon_local_blobs_wfq_checkpoint_and_fencing_e2e() {
         worker: WorkerConfig {
             worker_id: "01JABCDEFGHJKMNPQRSTVWXY03".to_string(),
             control_plane_endpoint: endpoint.clone(),
-            worker_token: worker_tok.clone(),
+            worker_token: w3_tok,
             capabilities: WorkerCapabilities {
                 pool: "linux-default".to_string(),
                 os: std::env::consts::OS.to_string(),
@@ -737,10 +742,21 @@ async fn postgres_minio_multi_pod_failover_notify_backup_and_worker_recovery_e2e
     }
 
     // 3. Real S3 SigV4 presigned bundle + checkpoint transfer via Worker 1 -> crash reap -> Worker 2 restore!
-    let worker_tok = disp1
+    let w11_tok = disp1
         .tokens()
         .create(&TokenCreateParams {
-            name: "s3-worker".into(),
+            name: "01JABCDEFGHJKMNPQRSTVWXY11".into(),
+            role: Role::Worker,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+    let w12_tok = disp1
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "01JABCDEFGHJKMNPQRSTVWXY12".into(),
             role: Role::Worker,
             project: None,
             purpose: TokenPurpose::Service,
@@ -776,7 +792,7 @@ async fn postgres_minio_multi_pod_failover_notify_backup_and_worker_recovery_e2e
         worker: WorkerConfig {
             worker_id: "01JABCDEFGHJKMNPQRSTVWXY11".to_string(),
             control_plane_endpoint: url1.clone(),
-            worker_token: worker_tok.clone(),
+            worker_token: w11_tok,
             capabilities: WorkerCapabilities {
                 pool: "linux-default".to_string(),
                 os: std::env::consts::OS.to_string(),
@@ -857,7 +873,7 @@ async fn postgres_minio_multi_pod_failover_notify_backup_and_worker_recovery_e2e
         worker: WorkerConfig {
             worker_id: "01JABCDEFGHJKMNPQRSTVWXY12".to_string(),
             control_plane_endpoint: url2.clone(),
-            worker_token: worker_tok,
+            worker_token: w12_tok,
             capabilities: WorkerCapabilities {
                 pool: "linux-default".to_string(),
                 os: std::env::consts::OS.to_string(),

@@ -712,12 +712,34 @@ impl DaemonService {
     }
 
     /// Builds initial subscription snapshot frames for a newly subscribed topic
-    /// (empty while in Maintenance Mode).
+    /// scoped to `auth.project` (empty while in Maintenance Mode).
     #[must_use]
-    pub fn build_initial_subscription_frames(&self, sub: &SubscribeParams) -> Vec<RpcNotification> {
+    pub fn build_initial_subscription_frames(
+        &self,
+        auth: &AuthContext,
+        sub: &SubscribeParams,
+    ) -> Vec<RpcNotification> {
         match self.runtime() {
-            DaemonRuntime::Ready(disp) => build_initial_subscription_frames(&disp, sub),
+            DaemonRuntime::Ready(disp) => build_initial_subscription_frames(&disp, auth, sub),
             DaemonRuntime::Maintenance(_) => Vec::new(),
+        }
+    }
+
+    /// Filters a live push notification against `subscribed` topics and `auth.project`
+    /// tenant boundaries, returning `None` when the notification is unsubscribed or belongs
+    /// to a different project.
+    #[must_use]
+    pub fn filter_notification_for_auth(
+        &self,
+        auth: &AuthContext,
+        subscribed: &std::collections::HashSet<String>,
+        notif: RpcNotification,
+    ) -> Option<RpcNotification> {
+        match self.runtime() {
+            DaemonRuntime::Ready(disp) => {
+                disp.filter_notification_for_auth(auth, subscribed, notif)
+            }
+            DaemonRuntime::Maintenance(_) => None,
         }
     }
 

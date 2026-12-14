@@ -295,6 +295,10 @@ impl ControlStore {
         )
     }
 
+    pub fn has_delegated_approval(&self, webhook_event_id: &str) -> Result<bool, StoreError> {
+        dispatch_store!(self, has_delegated_approval(webhook_event_id))
+    }
+
     pub fn record_delegated_approval_once(
         &self,
         webhook_event_id: &str,
@@ -367,6 +371,13 @@ impl ControlStore {
 
     pub fn compute_metrics_summary(&self) -> Result<MetricsSummaryView, StoreError> {
         dispatch_store!(self, compute_metrics_summary())
+    }
+
+    pub fn compute_metrics_summary_for_project(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<MetricsSummaryView, StoreError> {
+        dispatch_store!(self, compute_metrics_summary_for_project(project_id))
     }
 
     pub fn publish_public_event(

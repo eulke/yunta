@@ -26,7 +26,7 @@ yunta pack list
 yunta pack audit
 ```
 
-During installation, Yunta checks that every file inside the pack directory is declared in `pack.yaml`, rejects symlinks or path traversal escaping the pack root, computes the SHA-256 tree digest, and records the locked entry in `packs.lock`. `yunta pack audit` recomputes the digest against `packs.lock` and reports any unexpected file modifications or drift.
+During installation, removal, or scaffolding, Yunta validates that every pack name is a single ASCII slug segment with no path separators or `..` segments, verifies that target directories stay inside the canonical pack root, checks that every file inside the pack directory is declared in `pack.yaml`, fails closed on any symlink (`pack_symlink`), computes the SHA-256 tree digest, and records the locked entry in `packs.lock`. Remote callers cannot access or mutate personal host packs (`global: true`). `yunta pack audit` recomputes the digest against `packs.lock` and reports any unexpected file modifications or drift.
 
 ## Bundled packs
 

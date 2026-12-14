@@ -119,7 +119,6 @@ impl Role {
                     | Method::SessionInterrupt
                     | Method::TokenCreate
                     | Method::IngestionSubmit
-                    | Method::BlobPresignPut
             ),
             Self::Worker => matches!(
                 method,

@@ -50,7 +50,7 @@ yunta token list
 yunta token revoke tok-1
 ```
 
-Every remote RPC call enforces the closed role matrix (`viewer`, `runner`, `approver`, `admin`, `worker`, `bridge_relay`, `deployer`). Service tokens require `admin`, `bridge_relay` may only mint single-use viewer-scoped `gate_link` tokens (`15m` max lifetime), and single-use `web` and `gate_link` tokens cannot authenticate as persistent Bearer API tokens.
+Every remote RPC call enforces the closed role matrix (`viewer`, `runner`, `approver`, `admin`, `worker`, `bridge_relay`, `deployer`). Service tokens require `admin`, `bridge_relay` may only mint single-use viewer-scoped `gate_link` tokens (`15m` max lifetime) and cannot presign blob uploads, `worker` tokens are bound strictly to their own `worker_id` (`worker_id_mismatch`), project-scoped tokens are isolated to their bound project across RPCs and live WebSocket subscriptions (`project_scope_denied`), and single-use `web` and `gate_link` tokens cannot authenticate as persistent Bearer API tokens. Remote callers cannot access personal host configuration (`config.get`/`config.check`/`config.save` with `scope: "person"`), arbitrary host paths via `config.check(path)`, or personal host packs (`pack.*` with `global: true`).
 
 ## Connecting from remote hosts and Windows
 

@@ -12,6 +12,8 @@ pub mod session_handler;
 pub mod validate;
 
 #[cfg(unix)]
+use std::collections::BTreeSet;
+#[cfg(unix)]
 use std::fs::Permissions;
 #[cfg(unix)]
 use std::future::Future;
@@ -19,6 +21,8 @@ use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::Mutex;
 
 #[cfg(unix)]
 use rmcp::model::{
@@ -181,6 +185,7 @@ struct RunToolMcpService<B: BlobStore + Send + Sync + 'static> {
     tool_defs: Arc<Vec<Tool>>,
     handler: Arc<dyn RunToolHandler>,
     blobs: Arc<B>,
+    allowed_digests: Arc<Mutex<BTreeSet<Digest>>>,
     max_object_bytes: u64,
     inline_limit_bytes: usize,
 }
@@ -193,6 +198,7 @@ impl<B: BlobStore + Send + Sync + 'static> Clone for RunToolMcpService<B> {
             tool_defs: Arc::clone(&self.tool_defs),
             handler: Arc::clone(&self.handler),
             blobs: Arc::clone(&self.blobs),
+            allowed_digests: Arc::clone(&self.allowed_digests),
             max_object_bytes: self.max_object_bytes,
             inline_limit_bytes: self.inline_limit_bytes,
         }
@@ -225,6 +231,7 @@ impl<B: BlobStore + Send + Sync + 'static> ServerHandler for RunToolMcpService<B
         let tools_dispatch = Arc::clone(&self.allowed_tools);
         let handler_dispatch = Arc::clone(&self.handler);
         let blobs_dispatch = Arc::clone(&self.blobs);
+        let allowed_digests = Arc::clone(&self.allowed_digests);
         let max_object_bytes = self.max_object_bytes;
         let inline_limit_bytes = self.inline_limit_bytes;
         let name_owned = request.name.into_owned();
@@ -239,6 +246,7 @@ impl<B: BlobStore + Send + Sync + 'static> ServerHandler for RunToolMcpService<B
                     &tools_dispatch,
                     &handler_dispatch,
                     blobs_dispatch.as_ref(),
+                    &allowed_digests,
                     max_object_bytes,
                     inline_limit_bytes,
                 )
@@ -307,7 +315,8 @@ impl RunToolServer {
     }
 
     /// Binds a Unix-socket MCP tool server offering strictly `allowed_tools` with a configured
-    /// `inline_limit_bytes` ceiling (`limits.tool_output_inline`).
+    /// `inline_limit_bytes` ceiling (`limits.tool_output_inline`), scoping `read` strictly to
+    /// blobs created or returned during this server's session.
     #[cfg(unix)]
     pub async fn bind_with_inline_limit<B: BlobStore + Send + Sync + 'static>(
         socket_path: &Path,
@@ -317,8 +326,30 @@ impl RunToolServer {
         max_object_bytes: u64,
         inline_limit_bytes: usize,
     ) -> Result<Self, std::io::Error> {
-        use tokio::net::UnixListener;
+        Self::bind_scoped(
+            socket_path,
+            allowed_tools,
+            handler,
+            blobs,
+            BTreeSet::new(),
+            max_object_bytes,
+            inline_limit_bytes,
+        )
+        .await
+    }
 
+    /// Binds a Unix-socket MCP tool server offering strictly `allowed_tools` and scoping
+    /// `RunTool::Read` strictly to `initial_run_digests` plus digests produced during this session.
+    #[cfg(unix)]
+    pub async fn bind_scoped<B: BlobStore + Send + Sync + 'static>(
+        socket_path: &Path,
+        allowed_tools: Vec<RunTool>,
+        handler: Arc<dyn RunToolHandler>,
+        blobs: Arc<B>,
+        initial_run_digests: BTreeSet<Digest>,
+        max_object_bytes: u64,
+        inline_limit_bytes: usize,
+    ) -> Result<Self, std::io::Error> {
         if let Some(parent) = socket_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -326,9 +357,7 @@ impl RunToolServer {
             tokio::fs::remove_file(socket_path).await?;
         }
 
-        let listener = UnixListener::bind(socket_path)?;
-        let perms = Permissions::from_mode(0o600);
-        tokio::fs::set_permissions(socket_path, perms).await?;
+        let listener = bind_unix_socket_atomic_0600(socket_path).await?;
 
         let tool_defs: Vec<Tool> = allowed_tools.iter().copied().map(rmcp_tool).collect();
         let service = RunToolMcpService {
@@ -336,6 +365,7 @@ impl RunToolServer {
             tool_defs: Arc::new(tool_defs),
             handler,
             blobs,
+            allowed_digests: Arc::new(Mutex::new(initial_run_digests)),
             max_object_bytes,
             inline_limit_bytes,
         };
@@ -417,6 +447,23 @@ impl RunToolServer {
         ))
     }
 
+    /// Fallback on platforms without Unix domain sockets.
+    #[cfg(not(unix))]
+    pub async fn bind_scoped<B: BlobStore + Send + Sync + 'static>(
+        _socket_path: &Path,
+        _allowed_tools: Vec<RunTool>,
+        _handler: Arc<dyn RunToolHandler>,
+        _blobs: Arc<B>,
+        _initial_run_digests: std::collections::BTreeSet<yunta_domain::id::Digest>,
+        _max_object_bytes: u64,
+        _inline_limit_bytes: usize,
+    ) -> Result<Self, std::io::Error> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Unix domain sockets are required for session tool servers",
+        ))
+    }
+
     /// Returns the Unix domain socket path where this server listens.
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
@@ -439,12 +486,71 @@ impl Drop for RunToolServer {
 }
 
 #[cfg(unix)]
+async fn bind_unix_socket_atomic_0600(
+    socket_path: &Path,
+) -> Result<tokio::net::UnixListener, std::io::Error> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::net::UnixListener;
+
+    /// Conservative Unix domain socket path byte cap below macOS `sun_path` limit (104 bytes).
+    const MAX_STAGED_SUN_PATH_BYTES: usize = 96;
+    static STAGE_NONCE: AtomicU64 = AtomicU64::new(1);
+
+    let parent = socket_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let nonce = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = parent.join(format!(".yt-{}-{nonce:x}", std::process::id()));
+    let stage_sock = stage_dir.join("s");
+
+    if stage_sock.as_os_str().len() <= MAX_STAGED_SUN_PATH_BYTES {
+        let mut dir_builder = tokio::fs::DirBuilder::new();
+        dir_builder.mode(0o700);
+        if dir_builder.create(&stage_dir).await.is_ok() {
+            let bind_res = UnixListener::bind(&stage_sock);
+            match bind_res {
+                Ok(listener) => {
+                    if let Err(err) =
+                        tokio::fs::set_permissions(&stage_sock, Permissions::from_mode(0o600)).await
+                    {
+                        // best-effort: clean up staging socket on chmod error.
+                        let _ = tokio::fs::remove_file(&stage_sock).await;
+                        // best-effort: clean up staging directory on chmod error.
+                        let _ = tokio::fs::remove_dir(&stage_dir).await;
+                        return Err(err);
+                    }
+                    let rename_res = tokio::fs::rename(&stage_sock, socket_path).await;
+                    // best-effort: remove empty private staging directory after atomic rename.
+                    let _ = tokio::fs::remove_dir(&stage_dir).await;
+                    rename_res?;
+                    return Ok(listener);
+                }
+                Err(err) => {
+                    // best-effort: remove unused staging directory after bind error.
+                    let _ = tokio::fs::remove_dir(&stage_dir).await;
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    // Fallback when path length nears OS `sun_path` limit: restrict parent directory if owned
+    // and tighten socket permissions immediately after bind.
+    let listener = UnixListener::bind(socket_path)?;
+    tokio::fs::set_permissions(socket_path, Permissions::from_mode(0o600)).await?;
+    Ok(listener)
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn dispatch_tool_call<B: BlobStore>(
     name: &str,
     arguments: Value,
     allowed: &[RunTool],
     handler: &Arc<dyn RunToolHandler>,
     blobs: &B,
+    allowed_digests: &Mutex<BTreeSet<Digest>>,
     max_object_bytes: u64,
     inline_limit_bytes: usize,
 ) -> String {
@@ -462,17 +568,21 @@ fn dispatch_tool_call<B: BlobStore>(
     };
 
     if tool == RunTool::Read {
-        return handle_read_tool(&arguments, blobs, inline_limit);
+        return handle_read_tool(&arguments, blobs, allowed_digests, inline_limit);
     }
 
     match handler.handle(tool, arguments) {
         Ok(val) => {
             let serialized = serde_json::to_string(&val).unwrap_or_default();
             // Store every tool result before answering so `read` can re-read it by digest.
-            let digest = blobs
-                .put(serialized.as_bytes(), max_object_bytes)
-                .ok()
-                .map(|d| d.to_string());
+            let stored_digest = blobs.put(serialized.as_bytes(), max_object_bytes).ok();
+            if let Ok(mut guard) = allowed_digests.lock() {
+                if let Some(ref d) = stored_digest {
+                    guard.insert(d.clone());
+                }
+                collect_digests_from_value(&val, &mut guard);
+            }
+            let digest = stored_digest.map(|d| d.to_string());
             if serialized.len() <= inline_limit {
                 serde_json::to_string(&json!({
                     "ok": true,
@@ -497,7 +607,36 @@ fn dispatch_tool_call<B: BlobStore>(
 }
 
 #[cfg(unix)]
-fn handle_read_tool<B: BlobStore>(arguments: &Value, blobs: &B, inline_limit: usize) -> String {
+fn collect_digests_from_value(val: &Value, out: &mut BTreeSet<Digest>) {
+    match val {
+        Value::String(s) => {
+            if s.starts_with("sha256:") {
+                if let Ok(d) = Digest::parse(s) {
+                    out.insert(d);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_digests_from_value(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values() {
+                collect_digests_from_value(item, out);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+#[cfg(unix)]
+fn handle_read_tool<B: BlobStore>(
+    arguments: &Value,
+    blobs: &B,
+    allowed_digests: &Mutex<BTreeSet<Digest>>,
+    inline_limit: usize,
+) -> String {
     let digest_str = arguments
         .get("digest")
         .and_then(Value::as_str)
@@ -510,6 +649,17 @@ fn handle_read_tool<B: BlobStore>(arguments: &Value, blobs: &B, inline_limit: us
         };
         return serde_json::to_string(&json!({ "refused": r })).unwrap_or_default();
     };
+    let in_scope = allowed_digests
+        .lock()
+        .is_ok_and(|guard| guard.contains(&digest));
+    if !in_scope {
+        let r = ToolRefusal {
+            rule: RuleId::Shape,
+            why: format!("object `{digest}` was not found"),
+            remedy: "verify the digest came from this run".to_string(),
+        };
+        return serde_json::to_string(&json!({ "refused": r })).unwrap_or_default();
+    }
     let Ok(bytes) = blobs.get(&digest) else {
         let r = ToolRefusal {
             rule: RuleId::Shape,

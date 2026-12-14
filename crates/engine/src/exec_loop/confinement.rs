@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use yunta_domain::config::{Config, ReadMode};
 use yunta_domain::workflow::NetworkSpec;
 use yunta_providers::declaration::{
+    antigravity_declaration, claude_declaration, codex_declaration,
     expand_home_path as expand_provider_home_path, ProviderDeclaration, ProviderKind,
 };
 use yunta_sandbox::confinement::{Confinement, Network, ProxyEndpoint, ResourceLimits};
@@ -417,6 +418,8 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
     let mut private_endpoints: BTreeSet<(String, u16)> = BTreeSet::new();
     let mut allow_open_public = false;
 
+    let ceiling = policy.map_or(NetworkCeiling::Open, |p| p.network_ceiling);
+
     if let Some(pol) = policy {
         for h in &pol.network_hosts_deny {
             let norm = normalize_proxy_host(h);
@@ -426,18 +429,42 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
         }
     }
 
-    if let Some(decl) = declaration {
-        for h in &decl.hosts {
+    if ceiling == NetworkCeiling::None {
+        if !mcp_hosts.is_empty() {
+            return Err(
+                "MCP network hosts are forbidden under organization `network.ceiling: none`"
+                    .to_string(),
+            );
+        }
+        if let Some(decl) = declaration {
+            let builtin = builtin_hosts_for_declaration(decl);
+            for h in &decl.hosts {
+                let norm = normalize_proxy_host(h);
+                if norm.is_empty() {
+                    continue;
+                }
+                if !builtin.contains(&norm) {
+                    return Err(format!(
+                        "provider host `{norm}` is forbidden under organization `network.ceiling: none`"
+                    ));
+                }
+                allowed.insert(norm);
+            }
+        }
+    } else {
+        if let Some(decl) = declaration {
+            for h in &decl.hosts {
+                let norm = normalize_proxy_host(h);
+                if !norm.is_empty() {
+                    allowed.insert(norm);
+                }
+            }
+        }
+        for h in mcp_hosts {
             let norm = normalize_proxy_host(h);
             if !norm.is_empty() {
                 allowed.insert(norm);
             }
-        }
-    }
-    for h in mcp_hosts {
-        let norm = normalize_proxy_host(h);
-        if !norm.is_empty() {
-            allowed.insert(norm);
         }
     }
     for (h, port) in extra_private_endpoints {
@@ -447,8 +474,6 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
         }
     }
 
-    let ceiling = policy.map_or(NetworkCeiling::Open, |p| p.network_ceiling);
-
     match network_spec {
         Some(NetworkSpec::None) => {
             // Agent sessions still reach provider + MCP hosts; commands have no provider so no proxy.
@@ -457,8 +482,14 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
             }
         }
         Some(NetworkSpec::Open) => {
+            if ceiling == NetworkCeiling::None {
+                return Err(
+                    "`network: open` is forbidden under organization `network.ceiling: none`"
+                        .to_string(),
+                );
+            }
             allow_open_public = ceiling == NetworkCeiling::Open;
-            if declaration.is_some() && ceiling != NetworkCeiling::None {
+            if declaration.is_some() {
                 for h in &config.network_hosts {
                     let norm = normalize_proxy_host(h);
                     if !norm.is_empty() {
@@ -468,7 +499,17 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
             }
         }
         Some(NetworkSpec::Hosts(extra)) => {
-            if ceiling != NetworkCeiling::None {
+            if ceiling == NetworkCeiling::None {
+                if !extra.is_empty() {
+                    return Err(
+                        "extra network hosts are forbidden under organization `network.ceiling: none`"
+                            .to_string(),
+                    );
+                }
+                if declaration.is_none() && extra_private_endpoints.is_empty() {
+                    return Ok(None);
+                }
+            } else {
                 if declaration.is_some() {
                     for h in &config.network_hosts {
                         let norm = normalize_proxy_host(h);
@@ -483,11 +524,6 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
                         allowed.insert(norm);
                     }
                 }
-            } else if declaration.is_none()
-                && mcp_hosts.is_empty()
-                && extra_private_endpoints.is_empty()
-            {
-                return Ok(None);
             }
         }
         None => {
@@ -507,7 +543,16 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
         }
     }
 
-    allowed.retain(|h| !denied.contains(h));
+    allowed.retain(|h| {
+        !denied
+            .iter()
+            .any(|d| yunta_domain::policy::host_matches_deny_pattern(h, d))
+    });
+    private_endpoints.retain(|(h, _)| {
+        !denied
+            .iter()
+            .any(|d| yunta_domain::policy::host_matches_deny_pattern(h, d))
+    });
 
     let proxy_cfg = ProxyConfig {
         token,
@@ -540,6 +585,24 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
     };
 
     Ok(Some(proxy))
+}
+
+fn builtin_hosts_for_declaration(decl: &ProviderDeclaration) -> BTreeSet<String> {
+    let builtin = match decl.id.as_str() {
+        "claude" => Some(claude_declaration()),
+        "codex" => Some(codex_declaration()),
+        "antigravity" | "agy" => Some(antigravity_declaration()),
+        _ => None,
+    };
+    builtin
+        .map(|d| {
+            d.hosts
+                .into_iter()
+                .map(|h| normalize_proxy_host(&h))
+                .filter(|h| !h.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Parameters for building a confined command or delivery-judgment [`Confinement`].

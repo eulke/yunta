@@ -192,15 +192,21 @@ impl S3BlobStore {
     }
 
     /// Generates a real AWS SigV4 query-parameter presigned `PUT` URL scoped to `digest`
-    /// expiring after `ttl_secs`.
+    /// expiring after `ttl_secs` and signing the exact `content-length` (`max_bytes`).
     pub fn presign_put(
         &self,
         digest: &Digest,
-        _max_bytes: u64,
+        max_bytes: u64,
         now_ms: i64,
         ttl_secs: u64,
     ) -> Result<PresignedBlobUrl, StoreError> {
-        self.presign_query("PUT", digest, now_ms, ttl_secs)
+        if max_bytes == 0 || max_bytes > MAX_S3_BLOB_BYTES {
+            return Err(StoreError::ObjectTooLarge {
+                size: max_bytes,
+                limit: MAX_S3_BLOB_BYTES,
+            });
+        }
+        self.presign_query("PUT", digest, Some(max_bytes), now_ms, ttl_secs)
     }
 
     /// Generates a real AWS SigV4 query-parameter presigned `GET` URL scoped to `digest`
@@ -211,7 +217,7 @@ impl S3BlobStore {
         now_ms: i64,
         ttl_secs: u64,
     ) -> Result<PresignedBlobUrl, StoreError> {
-        self.presign_query("GET", digest, now_ms, ttl_secs)
+        self.presign_query("GET", digest, None, now_ms, ttl_secs)
     }
 
     /// Ensures the configured S3 bucket exists, creating it if absent (useful for S3/MinIO test setup).
@@ -319,6 +325,7 @@ impl S3BlobStore {
         &self,
         method: &str,
         digest: &Digest,
+        signed_content_length: Option<u64>,
         now_ms: i64,
         ttl_secs: u64,
     ) -> Result<PresignedBlobUrl, StoreError> {
@@ -357,10 +364,17 @@ impl S3BlobStore {
             .map_err(|e| StoreError::S3(format!("sigv4 presign params error: {e}")))?
             .into();
 
+        let content_length_str = signed_content_length.map(|n| n.to_string());
+        let mut headers: Vec<(&str, &str)> = Vec::with_capacity(2);
+        if let Some(ref cl) = content_length_str {
+            headers.push(("content-length", cl.as_str()));
+        }
+        headers.push(("host", host_header.as_str()));
+
         let signable = SignableRequest::new(
             method,
             target_url.as_str(),
-            std::iter::once(("host", host_header.as_str())),
+            headers.into_iter(),
             SignableBody::UnsignedPayload,
         )
         .map_err(|e| StoreError::S3(format!("sigv4 signable request error: {e}")))?;
@@ -369,10 +383,14 @@ impl S3BlobStore {
             .map_err(|e| StoreError::S3(format!("sigv4 presign failed: {e}")))?
             .into_parts();
 
-        let mut req = http::Request::builder()
+        let mut req_builder = http::Request::builder()
             .method(method)
             .uri(target_url.as_str())
-            .header(http::header::HOST, &host_header)
+            .header(http::header::HOST, &host_header);
+        if let Some(ref cl) = content_length_str {
+            req_builder = req_builder.header(http::header::CONTENT_LENGTH, cl.as_str());
+        }
+        let mut req = req_builder
             .body(())
             .map_err(|e| StoreError::S3(format!("cannot build presigned http request: {e}")))?;
         instructions.apply_to_request_http1x(&mut req);
@@ -964,14 +982,28 @@ mod tests {
             .contains("X-Amz-Credential=AKIAEXAMPLE%2F20231114%2Fus-east-1%2Fs3%2Faws4_request"));
         assert!(put_url.url.contains("X-Amz-Date=20231114T221320Z"));
         assert!(put_url.url.contains("X-Amz-Expires=300"));
-        assert!(put_url.url.contains("X-Amz-SignedHeaders=host"));
+        assert!(put_url
+            .url
+            .contains("X-Amz-SignedHeaders=content-length%3Bhost"));
         assert!(put_url.url.contains("X-Amz-Signature="));
         assert_eq!(put_url.signature.len(), 64);
+        assert!(s3
+            .presign_put(&digest, 0, 1_700_000_000_000, DEFAULT_PRESIGN_TTL_SECS)
+            .is_err());
+        assert!(s3
+            .presign_put(
+                &digest,
+                MAX_S3_BLOB_BYTES + 1,
+                1_700_000_000_000,
+                DEFAULT_PRESIGN_TTL_SECS
+            )
+            .is_err());
 
         let get_url = s3
             .presign_get(&digest, 1_700_000_000_000, DEFAULT_PRESIGN_TTL_SECS)
             .unwrap();
         assert_eq!(get_url.method, "GET");
+        assert!(get_url.url.contains("X-Amz-SignedHeaders=host"));
         assert_ne!(put_url.signature, get_url.signature);
         assert!(get_url.url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
     }

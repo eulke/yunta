@@ -307,13 +307,21 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         .filter(|t| *t != RunTool::RequestReopen)
         .collect();
 
+    let foreign_sample = blobs
+        .put(b"other run secret blob content\n", 1024 * 1024)
+        .unwrap();
+    let mut initial_run_digests = std::collections::BTreeSet::new();
+    initial_run_digests.insert(stored_sample.clone());
+
     let sock = tmp.path().join("t.sock");
-    let server = RunToolServer::bind(
+    let server = RunToolServer::bind_scoped(
         &sock,
         offered_tools.clone(),
         handler,
         Arc::clone(&blobs),
+        initial_run_digests,
         4 * 1024 * 1024,
+        0,
     )
     .await
     .unwrap();
@@ -932,6 +940,21 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         .as_str()
         .unwrap()
         .contains("line two needle"));
+
+    // Cross-run blob read MUST be refused even when the digest exists in the shared BlobStore.
+    let foreign_read = socket_rpc(
+        &mut reader,
+        &mut wr,
+        111,
+        "tools/call",
+        json!({
+            "name": "read",
+            "arguments": { "digest": foreign_sample.as_str() }
+        }),
+    )
+    .await;
+    assert_eq!(foreign_read["result"]["isError"], true);
+    assert!(foreign_read["result"]["structuredContent"]["refused"].is_object());
 
     let kb_search = socket_rpc(
         &mut reader,
@@ -6770,30 +6793,38 @@ nodes:
     // declared in `.yunta/config.yaml` when invoked via `run: <name>`.
     let tmp3 = TempDir::new().unwrap();
     let repo3 = tmp3.path().join("repo");
+    let person3 = tmp3.path().join("person");
     let secret_file = tmp3.path().join("api_secret.txt");
     std::fs::write(&secret_file, "SECRET_FROM_CMD_SPEC_VALUE\n").unwrap();
     std::fs::create_dir_all(repo3.join(".yunta")).unwrap();
+    std::fs::create_dir_all(&person3).unwrap();
     std::fs::write(repo3.join("lib.rs"), "pub fn ok() {}\n").unwrap();
     std::fs::write(
-        repo3.join(".yunta/config.yaml"),
+        person3.join("config.yaml"),
         format!(
             r#"version: 1
 secrets:
   CMD_API_KEY: {{ file: "{}" }}
+"#,
+            secret_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        repo3.join(".yunta/config.yaml"),
+        r#"version: 1
 commands:
   check-env:
     cmd: 'test "$CMD_API_KEY" = "SECRET_FROM_CMD_SPEC_VALUE" && test -n "$HTTPS_PROXY"'
     secrets: [CMD_API_KEY]
     network: [example.com]
 "#,
-            secret_file.display()
-        ),
     )
     .unwrap();
     init_git_repo(&repo3, tmp3.path());
     let engine3 = Engine::open(
         repo3.clone(),
-        tmp3.path().join("person"),
+        person3,
         tmp3.path().join("data"),
         Arc::new(InMemoryForge::new()),
         fixed_clock(),
