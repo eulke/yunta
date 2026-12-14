@@ -507,7 +507,6 @@ impl LocalDaemon {
                                                     .await;
                                                 if resp.error.is_none() {
                                                     if let Some(init) = pending_init {
-                                                        surface = init.surface;
                                                         match init.project_root.as_deref() {
                                                             Some(raw) => {
                                                                 match svc_conn
@@ -515,6 +514,7 @@ impl LocalDaemon {
                                                                         raw,
                                                                     ) {
                                                                     Ok(ctx) => {
+                                                                        surface = init.surface;
                                                                         local_project_ctx =
                                                                             Some(ctx);
                                                                     }
@@ -525,7 +525,10 @@ impl LocalDaemon {
                                                                     }
                                                                 }
                                                             }
-                                                            None => local_project_ctx = None,
+                                                            None => {
+                                                                surface = init.surface;
+                                                                local_project_ctx = None;
+                                                            }
                                                         }
                                                     }
                                                     if resp.error.is_none() {

@@ -2421,7 +2421,7 @@ impl Dispatcher {
                             target_engine.person_root().join("config.yaml")
                         }
                         "project" => {
-                            if yunta_engine::engine::project_yunta_collides_with_person(
+                            if yunta_engine::workflows::is_unsafe_implicit_init_root(
                                 target_engine.project_root(),
                                 target_engine.person_root(),
                             ) {
@@ -2656,19 +2656,6 @@ impl Dispatcher {
                         )
                     }
                     "project" => {
-                        if auth.remote {
-                            if let Some(scoped) = auth.project.as_deref() {
-                                if scoped != "default" {
-                                    return Err(ProtocolError::new(
-                                        ErrorCode::Forbidden,
-                                        Some("project_scope_denied"),
-                                        format!(
-                                            "actor is scoped to project `{scoped}` and cannot modify default project configuration"
-                                        ),
-                                    ));
-                                }
-                            }
-                        }
                         if yunta_engine::workflows::is_unsafe_implicit_init_root(
                             target_engine.project_root(),
                             target_engine.person_root(),
@@ -3315,8 +3302,11 @@ impl Dispatcher {
                     // Never trust client-supplied `actor_groups` on remote RPC calls.
                     p.actor_groups = auth.groups.clone();
                 }
-                let (_, target_engine) =
+                let (proj_id, target_engine) =
                     self.resolve_request_project_engine(auth, local_ctx, false)?;
+                if p.project_id.is_none() {
+                    p.project_id = Some(proj_id);
+                }
                 to_val(target_engine.resolve_knowledge(&p)?)
             }
             "knowledge.search" => {
@@ -3325,8 +3315,11 @@ impl Dispatcher {
                     // Never trust client-supplied `actor_groups` on remote RPC calls.
                     p.actor_groups = auth.groups.clone();
                 }
-                let (_, target_engine) =
+                let (proj_id, target_engine) =
                     self.resolve_request_project_engine(auth, local_ctx, false)?;
+                if p.project_id.is_none() {
+                    p.project_id = Some(proj_id.clone());
+                }
                 if let Some(ref sid) = p.source_id {
                     if target_engine.rag().has_source(sid) {
                         let node_path = yunta_domain::id::NodePath::parse("rpc")
@@ -3343,10 +3336,7 @@ impl Dispatcher {
                             node_path,
                             visit_index: 1,
                             step_id,
-                            project_id: p
-                                .project_id
-                                .clone()
-                                .unwrap_or_else(|| "default".to_string()),
+                            project_id: p.project_id.clone().unwrap_or(proj_id),
                             actor_kind: if !auth.remote || auth.oidc_token.is_some() {
                                 ActorKind::Person
                             } else {
@@ -3392,8 +3382,11 @@ impl Dispatcher {
                     // Never trust client-supplied `actor_groups` on remote RPC calls.
                     p.actor_groups = auth.groups.clone();
                 }
-                let (_, target_engine) =
+                let (proj_id, target_engine) =
                     self.resolve_request_project_engine(auth, local_ctx, false)?;
+                if p.project_id.is_none() {
+                    p.project_id = Some(proj_id);
+                }
                 to_val(target_engine.get_knowledge(&p)?)
             }
             "knowledge.sync" => {
@@ -3471,14 +3464,71 @@ impl Dispatcher {
                 })
             }
             "merge_queue.enqueue" => {
-                let p: MergeQueueEnqueueParams = parse_params(params)?;
-                let item = self.engine.merge_queue_enqueue(&p)?;
+                let mut p: MergeQueueEnqueueParams = parse_params(params)?;
+                let explicit_proj = p
+                    .project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let run_proj = self.resolve_run_spend_project(&p.run_id);
+                if let Some(scoped) = auth.project.as_deref() {
+                    if let Some(ref exp) = explicit_proj {
+                        if exp != scoped {
+                            return Err(ProtocolError::new(
+                                ErrorCode::Forbidden,
+                                Some("project_scope_denied"),
+                                format!(
+                                    "token is scoped to project `{scoped}`; cannot enqueue merge item for `{exp}`"
+                                ),
+                            ));
+                        }
+                    }
+                    if let Some(ref rp) = run_proj {
+                        if rp != scoped {
+                            return Err(ProtocolError::new(
+                                ErrorCode::Forbidden,
+                                Some("project_scope_denied"),
+                                format!(
+                                    "token is scoped to project `{scoped}`; run `{}` belongs to `{rp}`",
+                                    p.run_id
+                                ),
+                            ));
+                        }
+                    }
+                }
+                let resolved_proj = if let Some(exp) = explicit_proj {
+                    exp
+                } else if let Some(rp) = run_proj {
+                    rp
+                } else if let Some(scoped) = auth.project.as_deref() {
+                    scoped.to_string()
+                } else if !auth.remote && local_ctx.is_some() {
+                    self.resolve_request_project_engine(auth, local_ctx, true)?
+                        .0
+                } else {
+                    "default".to_string()
+                };
+                let target_engine = self.engine_for_project(&resolved_proj)?;
+                p.project_id = Some(resolved_proj);
+                let item = target_engine.merge_queue_enqueue(&p)?;
                 self.publish_merge_queue_change(Some(&item.project_id));
                 to_val(item)
             }
             "merge_queue.status" => {
                 let p: MergeQueueStatusParams = parse_params(params)?;
-                to_val(self.engine.merge_queue_status(&p)?)
+                let target_engine = if let Some(proj) = p
+                    .project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.engine_for_project(proj)?
+                } else {
+                    self.resolve_request_project_or_default_engine(auth, local_ctx)?
+                        .1
+                };
+                to_val(target_engine.merge_queue_status(&p)?)
             }
             "merge_queue.pause" => {
                 let p: MergeQueueItemIdParams = parse_params(params)?;
@@ -3494,21 +3544,17 @@ impl Dispatcher {
             }
             "merge_queue.evict" => {
                 let p: MergeQueueEvictParams = parse_params(params)?;
-                let item = if let Some(existing) = self
+                let Some(existing) = self
                     .engine
                     .store_arc()
                     .get_merge_queue_item(&p.item_id)
                     .map_err(store_err)?
-                {
-                    match self.engine_for_project(&existing.project_id) {
-                        Ok(eng) => eng.merge_queue_evict(&p)?,
-                        Err(err) if err.code == ErrorCode::NotFound => {
-                            self.engine.merge_queue_evict_store_only(&p)?
-                        }
-                        Err(err) => return Err(err),
-                    }
-                } else {
-                    self.active_default_engine().merge_queue_evict(&p)?
+                else {
+                    return Err(ProtocolError::not_found("merge_queue_item", &p.item_id));
+                };
+                let item = match self.engine_for_project(&existing.project_id) {
+                    Ok(eng) => eng.merge_queue_evict(&p)?,
+                    Err(_) => self.engine.merge_queue_evict_store_only(&p)?,
                 };
                 self.publish_merge_queue_change(Some(&item.project_id));
                 to_val(item)
@@ -4261,7 +4307,7 @@ impl Dispatcher {
     ) -> Vec<PendingMigrationView> {
         let mut candidates = Vec::new();
         if include_project
-            && !yunta_engine::engine::project_yunta_collides_with_person(
+            && !yunta_engine::workflows::is_unsafe_implicit_init_root(
                 engine.project_root(),
                 engine.person_root(),
             )

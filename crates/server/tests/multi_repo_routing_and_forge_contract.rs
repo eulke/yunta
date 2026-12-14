@@ -2526,6 +2526,160 @@ server:
         forge_a.comments_for(pr_a.number).is_empty(),
         "orphaned merge_queue.evict must NEVER post comment on repo-a startup forge"
     );
+    let evicted_orphan = evict_eng
+        .store_arc()
+        .get_merge_queue_item("mq-evict-orphan")
+        .unwrap()
+        .expect("evicted orphan item must remain persisted");
+    assert_eq!(
+        evicted_orphan.state,
+        yunta_domain::merge_queue::MergeQueueItemState::Evicted
+    );
+
+    // 7b. `merge_queue.enqueue` with `project_id: None` inherits the run's owning project (`proj-b`),
+    //     enforces `auth.project` scope against cross-project targets, and fails closed (`NotFound`)
+    //     on unregistered explicit `project_id`.
+    let proj_b_admin =
+        AuthContext::remote_principal("admin-b".into(), Role::Admin, Some("proj-b".into()));
+    let proj_b_run: RunView = serde_json::from_value(
+        evict_disp
+            .handle_with_auth(
+                RpcRequest::new(
+                    RpcId::Number(47),
+                    "run.start",
+                    json!({ "workflow": "wf-b", "inputs": {} }),
+                ),
+                Surface::Cli,
+                &proj_b_admin,
+            )
+            .await
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    let enqueued_b: yunta_domain::merge_queue::MergeQueueItem = serde_json::from_value(
+        evict_disp
+            .handle_with_auth(
+                RpcRequest::new(
+                    RpcId::Number(48),
+                    "merge_queue.enqueue",
+                    json!({
+                        "pr_number": pr_b.number,
+                        "run_id": proj_b_run.id,
+                        "branch_name": "feat-b-inferred",
+                        "target_branch": "main",
+                        "pr_head_sha": "beefcafe"
+                    }),
+                ),
+                Surface::Cli,
+                &admin,
+            )
+            .await
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        enqueued_b.project_id, "proj-b",
+        "merge_queue.enqueue with project_id=None must inherit run's owning project"
+    );
+    let cross_enqueue_err = evict_disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(49),
+                "merge_queue.enqueue",
+                json!({
+                    "project_id": "default",
+                    "pr_number": pr_a.number,
+                    "run_id": proj_b_run.id,
+                    "branch_name": "feat-cross",
+                    "target_branch": "main",
+                    "pr_head_sha": "11112222"
+                }),
+            ),
+            Surface::Cli,
+            &proj_b_admin,
+        )
+        .await
+        .error
+        .expect("project-scoped token must not enqueue into another project")
+        .data;
+    assert_eq!(cross_enqueue_err.code, ErrorCode::Forbidden);
+    assert_eq!(
+        cross_enqueue_err.rule.as_deref(),
+        Some("project_scope_denied")
+    );
+    let ghost_enqueue_err = evict_disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(50),
+                "merge_queue.enqueue",
+                json!({
+                    "project_id": "ghost-proj",
+                    "pr_number": 99,
+                    "run_id": proj_b_run.id,
+                    "branch_name": "feat-ghost",
+                    "target_branch": "main",
+                    "pr_head_sha": "33334444"
+                }),
+            ),
+            Surface::Cli,
+            &admin,
+        )
+        .await
+        .error
+        .expect("explicit unregistered project_id on merge_queue.enqueue must fail closed")
+        .data;
+    assert_eq!(ghost_enqueue_err.code, ErrorCode::NotFound);
+
+    // 7c. Remote project-scoped Admin `config.save(scope = "project")` writes strictly to its own
+    //     registered project (`repo_b/.yunta/config.yaml`) without touching `repo_a`.
+    let repo_a_cfg_before = std::fs::read_to_string(repo_a.join(".yunta/config.yaml")).unwrap();
+    let cur_b_cfg = evict_disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(51),
+                "config.get",
+                json!({ "scope": "project" }),
+            ),
+            Surface::Web,
+            &proj_b_admin,
+        )
+        .await
+        .result
+        .unwrap();
+    let cur_b_rev = cur_b_cfg["revision"].as_str().unwrap().to_string();
+    let new_b_cfg = "version: 1\ncommands:\n  ok-b: \"true\"\n  extra-b: \"true\"\n";
+    let save_b_res = evict_disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(52),
+                "config.save",
+                json!({
+                    "scope": "project",
+                    "source": new_b_cfg,
+                    "expected": { "kind": "revision", "sha256": cur_b_rev }
+                }),
+            ),
+            Surface::Web,
+            &proj_b_admin,
+        )
+        .await;
+    assert!(
+        save_b_res.error.is_none(),
+        "remote project-scoped Admin config.save must succeed on its own project: {:?}",
+        save_b_res.error
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_b.join(".yunta/config.yaml")).unwrap(),
+        new_b_cfg,
+        "remote project-scoped Admin config.save must update proj-b config"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_a.join(".yunta/config.yaml")).unwrap(),
+        repo_a_cfg_before,
+        "remote project-scoped Admin config.save must never touch repo-a startup config"
+    );
 
     // 8. `learning.trigger` refuses unregistered non-git directories with
     //    `unregistered_project_root` instead of mutating the startup repo, and removing a
@@ -2614,5 +2768,42 @@ server:
             .unwrap()
             .is_none(),
         "removed non-git project must remain absent after refused run.start"
+    );
+
+    // Put a starter pinned model in `repo_a`'s config and verify `migration.plan` on the removed
+    // non-git `Bound` context does NOT propose `config.project.auto_models` against `repo_a`.
+    std::fs::write(
+        repo_a.join(".yunta/config.yaml"),
+        "version: 1\ncommands:\n  ok-a: \"true\"\nrunners:\n  claude:\n    model: claude-sonnet-4-5\n",
+    )
+    .unwrap();
+    let mig_plan = evict_disp
+        .handle_with_local_context(
+            RpcRequest::new(RpcId::Number(53), "migration.plan", json!({})),
+            Surface::Cli,
+            &admin,
+            Some(&bound_non_git_ctx),
+            true,
+        )
+        .await;
+    assert!(
+        mig_plan.error.is_none(),
+        "migration.plan failed: {:?}",
+        mig_plan.error
+    );
+    let has_project_mig = mig_plan
+        .result
+        .as_ref()
+        .and_then(|v| v.get("items"))
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("id").and_then(Value::as_str) == Some("config.project.auto_models")
+            })
+        });
+    assert!(
+        !has_project_mig,
+        "removed non-git Bound context must not propose project config migrations targeting startup repo: {:?}",
+        mig_plan.result
     );
 }

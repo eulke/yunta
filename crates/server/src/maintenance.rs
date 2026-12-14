@@ -1074,7 +1074,7 @@ impl DaemonService {
                 if let Ok(text) = tokio::fs::read_to_string(&person_cfg_path).await {
                     raw_cfg_parts.push(format!("# {}\n{text}", person_cfg_path.display()));
                 }
-                if !yunta_engine::engine::project_yunta_collides_with_person(
+                if !yunta_engine::workflows::is_unsafe_implicit_init_root(
                     effective_project_root,
                     &maint.ctx.person_dir,
                 ) {
