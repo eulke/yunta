@@ -602,11 +602,12 @@ pub async fn execute_parsed(
             if !ctx.is_remote_target() {
                 if let Ok(cwd) = std::env::current_dir() {
                     if yunta_client::socket::is_unsafe_implicit_project_root(&cwd) {
+                        let resolved = yunta_client::socket::resolve_local_project_root(&cwd);
                         let err = ProtocolError::refused(
                             "unsafe_project_root",
                             format!(
                                 "refusing to initialize a project at `{}`; move into a git repository directory instead of `/` or your home directory",
-                                cwd.display()
+                                resolved.display()
                             ),
                         );
                         return ctx.render_error(&err);

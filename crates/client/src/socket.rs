@@ -447,17 +447,16 @@ pub fn local_project_root_from_cwd(cwd: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Returns `true` when `path` is filesystem root `/` or the user's home directory without a `.git`
-/// marker, making it unsafe as an implicit `project.init` root.
+/// Returns `true` when `path` (or its resolved git repository root) is filesystem root `/` or
+/// the user's home directory, making it unsafe as an implicit `project.init` root even when
+/// `$HOME/.git` exists for a dotfiles repository.
 #[cfg(unix)]
 #[must_use]
 pub fn is_unsafe_implicit_project_root(path: &Path) -> bool {
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolved = resolve_local_project_root(path);
+    let canonical = std::fs::canonicalize(&resolved).unwrap_or(resolved);
     if canonical == Path::new("/") {
         return true;
-    }
-    if std::fs::symlink_metadata(canonical.join(".git")).is_ok() {
-        return false;
     }
     let home_from_env = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())

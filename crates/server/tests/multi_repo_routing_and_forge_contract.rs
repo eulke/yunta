@@ -1348,3 +1348,542 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
     assert_eq!(collide_err.code, ErrorCode::Refused);
     assert_eq!(collide_err.rule.as_deref(), Some("unsafe_project_root"));
 }
+
+#[tokio::test]
+async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract() {
+    let tmp = TempDir::new().unwrap();
+    let repo_a = tmp.path().join("alpha-repo");
+    let repo_b = tmp.path().join("beta-repo");
+    let repo_fresh = tmp.path().join("fresh-repo");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+
+    let cfg_a = "version: 1\ncommands:\n  ok-a: \"true\"\n";
+    let cfg_b = "version: 1\ncommands:\n  ok-b: \"true\"\n";
+    init_git_repo(&repo_a, cfg_a, &[("wf-a.yaml", FAST_WF_A)]);
+    init_git_repo(&repo_b, cfg_b, &[("wf-b.yaml", FAST_WF_B)]);
+    init_git_repo(&repo_fresh, cfg_a, &[("wf-a.yaml", FAST_WF_A)]);
+
+    let head_a = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo_a)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let factory = Arc::new(PerProjectMemoryForgeFactory::new());
+    let admin = AuthContext::local_admin("alice".to_string());
+
+    // 1. Daemon #1 starts in `repo_a`. A local client bound to `repo_a` starts a run.
+    //    Even though `repo_a` is daemon #1's own startup root, it must be registered under a
+    //    stable slug (NOT `"default"`) so respawning daemon #2 from `repo_b` still routes
+    //    `repo_a`'s runs and branch cleanup strictly to `repo_a`.
+    let branch_name = "yunta/respawn-branch";
+    {
+        let eng1 = Arc::new(
+            Engine::open(
+                repo_a.clone(),
+                person.clone(),
+                data.clone(),
+                factory.build_for_project(&repo_a),
+                fixed_clock(),
+                true,
+            )
+            .unwrap(),
+        );
+        eng1.set_forge_factory(Arc::clone(&factory) as Arc<dyn ForgeFactory>);
+        let disp1 = Arc::new(
+            Dispatcher::new(
+                Arc::clone(&eng1),
+                tmp.path().join("d1.sock"),
+                "alice".into(),
+            )
+            .unwrap(),
+        );
+        let ctx_a = disp1
+            .validate_local_project_root(&repo_a.display().to_string())
+            .unwrap();
+        let start_res = disp1
+            .handle_with_local_context(
+                RpcRequest::new(
+                    RpcId::Number(1),
+                    "run.start",
+                    json!({ "workflow": "wf-a", "inputs": {} }),
+                ),
+                Surface::Cli,
+                &admin,
+                Some(&ctx_a),
+                true,
+            )
+            .await;
+        assert!(
+            start_res.error.is_none(),
+            "run.start failed: {:?}",
+            start_res.error
+        );
+        let run_a: RunView = serde_json::from_value(start_res.result.unwrap()).unwrap();
+
+        let evs_a = eng1.store_arc().events_for_run(&run_a.id).unwrap();
+        let spend_proj_a = evs_a.iter().find_map(|ev| match &ev.body {
+            EventBody::RunCreated { spend_project, .. } => spend_project.clone(),
+            _ => None,
+        });
+        assert_eq!(
+            spend_proj_a.as_deref(),
+            Some("alpha-repo"),
+            "startup repo run must register under its stable slug, never `default`"
+        );
+
+        // Append a mid-node `RunCreated` + `NodeStarted` on a fresh synthetic run owned by
+        // `alpha-repo`, plus create a same-named branch in BOTH `repo_a` and `repo_b`.
+        for repo in [&repo_a, &repo_b] {
+            let st = Command::new("git")
+                .args(["branch", branch_name])
+                .current_dir(repo)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+        let interrupted_id = RunId::from_parts(1_760_000_000_000, 0xA101);
+        let snap = eng1.blobs().put(FAST_WF_A.as_bytes(), 1024 * 1024).unwrap();
+        eng1.store_arc()
+            .append(&Event {
+                run: interrupted_id.clone(),
+                seq: Seq::FIRST,
+                at: Timestamp::from_millis(1_760_000_000_000),
+                actor: Actor::person("alice", Surface::Cli),
+                body: EventBody::RunCreated {
+                    project: ProjectId::from_origin("alpha-repo"),
+                    workflow: WorkflowName::parse("wf-a").unwrap(),
+                    workflow_digest: snap.clone(),
+                    config: Box::new(eng1.load_config()),
+                    base_sha: head_a.clone(),
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    work_item_fingerprint: None,
+                    effective_level: None,
+                    spend_project: Some("alpha-repo".into()),
+                },
+            })
+            .unwrap();
+        eng1.store_arc()
+            .append(&Event {
+                run: interrupted_id.clone(),
+                seq: Seq::new(2).unwrap(),
+                at: Timestamp::from_millis(1_760_000_000_001),
+                actor: Actor::engine(),
+                body: EventBody::NodeStarted {
+                    node: yunta_domain::id::NodePath::from_node(
+                        &yunta_domain::id::NodeId::parse("step-a").unwrap(),
+                    ),
+                    visit: 1,
+                    base_commit: head_a.clone(),
+                    reads: Vec::new(),
+                    owed_by_route: None,
+                    run_changed_digest: None,
+                },
+            })
+            .unwrap();
+        eng1.store_arc()
+            .record_run_starter(interrupted_id.as_str(), "alice", "cli", 1_760_000_000_000)
+            .unwrap();
+
+        // Drop daemon #1 and respawn daemon #2 with `repo_b` as its default root!
+        drop(disp1);
+        drop(eng1);
+
+        let eng2 = Arc::new(
+            Engine::open(
+                repo_b.clone(),
+                person.clone(),
+                data.clone(),
+                factory.build_for_project(&repo_b),
+                fixed_clock(),
+                true,
+            )
+            .unwrap(),
+        );
+        eng2.set_forge_factory(Arc::clone(&factory) as Arc<dyn ForgeFactory>);
+        let disp2 = Arc::new(
+            Dispatcher::new(
+                Arc::clone(&eng2),
+                tmp.path().join("d2.sock"),
+                "alice".into(),
+            )
+            .unwrap(),
+        );
+
+        let resumed = disp2.resume_interrupted_runs().await;
+        assert!(
+            resumed.contains(&interrupted_id),
+            "daemon #2 rooted at repo_b must resume repo_a's run"
+        );
+        let after_resume = eng2.get_run(&interrupted_id).unwrap();
+        assert_eq!(
+            after_resume.status,
+            RunStatus::Finished,
+            "repo_a's interrupted run must finish on repo_a's engine (`ok-a` exists only in repo_a)"
+        );
+
+        // Close an active run owned by `alpha-repo` on daemon #2: `repo_b`'s same-named branch
+        // must stay untouched while `repo_a`'s branch is cleaned up.
+        let close_id = RunId::from_parts(1_760_000_000_100, 0xA102);
+        let snap2 = eng2.blobs().put(FAST_WF_A.as_bytes(), 1024 * 1024).unwrap();
+        eng2.store_arc()
+            .append(&Event {
+                run: close_id.clone(),
+                seq: Seq::FIRST,
+                at: Timestamp::from_millis(1_760_000_000_100),
+                actor: Actor::person("alice", Surface::Cli),
+                body: EventBody::RunCreated {
+                    project: ProjectId::from_origin("alpha-repo"),
+                    workflow: WorkflowName::parse("wf-a").unwrap(),
+                    workflow_digest: snap2,
+                    config: Box::new(eng2.load_config()),
+                    base_sha: head_a.clone(),
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    work_item_fingerprint: None,
+                    effective_level: None,
+                    spend_project: Some("alpha-repo".into()),
+                },
+            })
+            .unwrap();
+        eng2.store_arc()
+            .append(&Event {
+                run: close_id.clone(),
+                seq: Seq::new(2).unwrap(),
+                at: Timestamp::from_millis(1_760_000_000_101),
+                actor: Actor::engine(),
+                body: EventBody::BranchBound {
+                    branch_name: branch_name.into(),
+                    remote: "origin".into(),
+                },
+            })
+            .unwrap();
+        eng2.store_arc()
+            .record_run_starter(close_id.as_str(), "alice", "cli", 1_760_000_000_100)
+            .unwrap();
+        let close_res = disp2
+            .handle_with_auth(
+                RpcRequest::new(RpcId::Number(2), "run.close", json!({ "run_id": close_id })),
+                Surface::Cli,
+                &admin,
+            )
+            .await;
+        assert!(
+            close_res.error.is_none(),
+            "run.close failed: {:?}",
+            close_res.error
+        );
+
+        let repo_b_branch = Command::new("git")
+            .args([
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{branch_name}"),
+            ])
+            .current_dir(&repo_b)
+            .output()
+            .unwrap();
+        assert!(
+            repo_b_branch.status.success(),
+            "closing repo_a's run after respawn in repo_b must NEVER delete repo_b's branch"
+        );
+        let repo_a_branch = Command::new("git")
+            .args([
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{branch_name}"),
+            ])
+            .current_dir(&repo_a)
+            .output()
+            .unwrap();
+        assert!(
+            !repo_a_branch.status.success(),
+            "closing repo_a's run must delete repo_a's own branch"
+        );
+
+        // 2. `ingestion.submit` from an unregistered non-git directory must refuse with
+        //    `unregistered_project_root`, and after `project.add` on the same connection it must
+        //    route to the newly registered project instead of `"default"`.
+        let scratch = tmp.path().join("scratch-non-git");
+        std::fs::create_dir_all(scratch.join(".yunta/workflows")).unwrap();
+        std::fs::write(scratch.join(".yunta/config.yaml"), cfg_a).unwrap();
+        std::fs::write(scratch.join(".yunta/workflows/wf-a.yaml"), FAST_WF_A).unwrap();
+        let scratch_ctx = disp2
+            .validate_local_project_root(&scratch.display().to_string())
+            .unwrap();
+        let ingest_params = serde_json::to_value(yunta_protocol::methods::IngestionSubmitParams {
+            envelope: yunta_domain::ingestion::WorkItemEnvelope {
+                source: yunta_domain::ingestion::WorkItemSource::Github,
+                external_id: "acme/scratch#1".into(),
+                fingerprint: yunta_domain::ingestion::WorkItemEnvelope::github_fingerprint(
+                    "acme", "scratch", 1,
+                ),
+                idempotency_key: "scratch-unreg-1".into(),
+                target: yunta_domain::ingestion::WorkItemTarget {
+                    project_id: "default".into(),
+                    workflow: "wf-a".into(),
+                    priority: yunta_domain::ingestion::WorkItemPriority::Normal,
+                },
+                trigger_actor: yunta_domain::ingestion::WorkItemTriggerActor {
+                    external_account_id: "alice".into(),
+                },
+                content_trust: yunta_domain::ingestion::ContentTrust::Internal,
+                payload: yunta_domain::ingestion::WorkItemPayload {
+                    title: "Unregistered dir test".into(),
+                    body_markdown: "Verify fail-closed routing".into(),
+                    issue_type: Some("Task".into()),
+                    labels: Vec::new(),
+                    acceptance_criteria: Vec::new(),
+                    artifacts: Vec::new(),
+                },
+                callback: None,
+            },
+            cooldown_ms: None,
+        })
+        .unwrap();
+        let ingest_err = disp2
+            .handle_with_local_context(
+                RpcRequest::new(RpcId::Number(3), "ingestion.submit", ingest_params.clone()),
+                Surface::Cli,
+                &admin,
+                Some(&scratch_ctx),
+                true,
+            )
+            .await
+            .error
+            .expect("ingestion.submit from unregistered non-git dir must refuse")
+            .data;
+        assert_eq!(ingest_err.code, ErrorCode::Refused);
+        assert_eq!(
+            ingest_err.rule.as_deref(),
+            Some("unregistered_project_root")
+        );
+
+        // Initialize git in `scratch` and register it via `project.add` while keeping the original
+        // `LocalProjectContext::Unregistered` handshake handle to prove post-handshake routing.
+        init_git_repo(&scratch, cfg_a, &[("wf-a.yaml", FAST_WF_A)]);
+
+        let add_scratch = disp2
+            .handle_with_local_context(
+                RpcRequest::new(
+                    RpcId::Number(4),
+                    "project.add",
+                    json!({ "name": "scratch-proj" }),
+                ),
+                Surface::Cli,
+                &admin,
+                Some(&scratch_ctx),
+                true,
+            )
+            .await;
+        assert!(
+            add_scratch.error.is_none(),
+            "project.add failed: {:?}",
+            add_scratch.error
+        );
+
+        let ingest_ok = disp2
+            .handle_with_local_context(
+                RpcRequest::new(RpcId::Number(5), "ingestion.submit", ingest_params),
+                Surface::Cli,
+                &admin,
+                Some(&scratch_ctx),
+                true,
+            )
+            .await;
+        assert!(
+            ingest_ok.error.is_none(),
+            "ingestion.submit after project.add on same connection must route: {:?}",
+            ingest_ok.error
+        );
+        let ingest_run_id = RunId::parse(
+            ingest_ok
+                .result
+                .as_ref()
+                .and_then(|v| v.get("run_id"))
+                .and_then(Value::as_str)
+                .expect("ingestion.submit must return run_id"),
+        )
+        .unwrap();
+        let ingest_evs = eng2.store_arc().events_for_run(&ingest_run_id).unwrap();
+        let ingest_spend_proj = ingest_evs.iter().find_map(|ev| match &ev.body {
+            EventBody::RunCreated { spend_project, .. } => spend_project.clone(),
+            _ => None,
+        });
+        assert_eq!(
+            ingest_spend_proj.as_deref(),
+            Some("scratch-proj"),
+            "ingestion.submit must bind the run to the registered project"
+        );
+
+        // 3. `run.preflight` on a brand-new unregistered git repo must check policy/spend against
+        //    the predicted slug (matching `run.start`), NOT against `"default"`.
+        let save_pol = disp2
+            .handle_with_auth(
+                RpcRequest::new(
+                    RpcId::Number(6),
+                    "policy.save",
+                    json!(yunta_protocol::methods::PolicySaveParams {
+                        policy: yunta_domain::policy::OrgPolicy {
+                            daily_spend_ceiling_cents: Some(100),
+                            ..Default::default()
+                        },
+                        ttl_ms: Some(3_600_000),
+                    }),
+                ),
+                Surface::Cli,
+                &admin,
+            )
+            .await;
+        assert!(
+            save_pol.error.is_none(),
+            "policy.save failed: {:?}",
+            save_pol.error
+        );
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        disp2
+            .policy()
+            .record_spend_cents_for_project("default", 250, now_ms)
+            .unwrap();
+
+        let fresh_ctx = disp2
+            .validate_local_project_root(&repo_fresh.display().to_string())
+            .unwrap();
+        let preflight_res = disp2
+            .handle_with_local_context(
+                RpcRequest::new(
+                    RpcId::Number(7),
+                    "run.preflight",
+                    json!({ "workflow": "wf-a" }),
+                ),
+                Surface::Cli,
+                &admin,
+                Some(&fresh_ctx),
+                true,
+            )
+            .await;
+        assert!(
+            preflight_res.error.is_none(),
+            "run.preflight error: {:?}",
+            preflight_res.error
+        );
+        assert_eq!(
+            preflight_res
+                .result
+                .as_ref()
+                .and_then(|v| v.get("ok"))
+                .and_then(Value::as_bool),
+            Some(true),
+            "fresh repo preflight must not be blocked by `default` spend ceiling: {:?}",
+            preflight_res.result
+        );
+    }
+
+    // 4. `$HOME/.git` dotfiles repo must still refuse `project.init --force` without overwriting
+    //    personal `~/.yunta/config.yaml`, must not auto-register `$HOME`, and `config.get --scope
+    //    project` must never leak personal `forge.token`.
+    let dotfiles_home = tmp.path().join("dotfiles-home");
+    let dotfiles_person = dotfiles_home.join(".yunta");
+    let dotfiles_data = tmp.path().join("dotfiles-data");
+    std::fs::create_dir_all(&dotfiles_person).unwrap();
+    std::fs::create_dir_all(&dotfiles_data).unwrap();
+    let personal_cfg = "version: 1\nforge:\n  token: ghp_super_secret_personal_token\n";
+    init_git_repo(&dotfiles_home, personal_cfg, &[]);
+
+    let dot_eng = Arc::new(
+        Engine::open(
+            repo_a.clone(),
+            dotfiles_person.clone(),
+            dotfiles_data,
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            true,
+        )
+        .unwrap(),
+    );
+    let dot_disp = Arc::new(
+        Dispatcher::new(
+            Arc::clone(&dot_eng),
+            tmp.path().join("dot.sock"),
+            "alice".into(),
+        )
+        .unwrap(),
+    );
+    let dot_ctx = dot_disp
+        .validate_local_project_root(&dotfiles_home.display().to_string())
+        .unwrap();
+    let init_err = dot_disp
+        .handle_with_local_context(
+            RpcRequest::new(
+                RpcId::Number(8),
+                "project.init",
+                json!({ "force": true, "dry_run": false }),
+            ),
+            Surface::Cli,
+            &admin,
+            Some(&dot_ctx),
+            true,
+        )
+        .await
+        .error
+        .expect("project.init on $HOME/.git dotfiles repo must be refused")
+        .data;
+    assert_eq!(init_err.code, ErrorCode::Refused);
+    assert_eq!(init_err.rule.as_deref(), Some("unsafe_project_root"));
+    assert_eq!(
+        std::fs::read_to_string(dotfiles_person.join("config.yaml")).unwrap(),
+        personal_cfg,
+        "personal config.yaml must remain untouched after refused project.init"
+    );
+    let dot_projects = dot_eng.store_arc().list_projects().unwrap();
+    assert!(
+        dot_projects
+            .iter()
+            .all(|(id, path)| id == "default" && Path::new(path) != dotfiles_home),
+        "refused project.init must not auto-register dotfiles home directory: {dot_projects:?}"
+    );
+
+    let cfg_get = dot_disp
+        .handle_with_local_context(
+            RpcRequest::new(
+                RpcId::Number(9),
+                "config.get",
+                json!({ "scope": "project" }),
+            ),
+            Surface::Cli,
+            &admin,
+            Some(&dot_ctx),
+            true,
+        )
+        .await;
+    assert!(
+        cfg_get.error.is_none(),
+        "config.get failed: {:?}",
+        cfg_get.error
+    );
+    let cfg_src = cfg_get
+        .result
+        .as_ref()
+        .and_then(|v| v.get("source"))
+        .and_then(Value::as_str)
+        .unwrap_or("<missing>");
+    assert!(
+        cfg_src.is_empty(),
+        "config.get(scope=project) on colliding dotfiles home must never leak personal config: {cfg_src}"
+    );
+}

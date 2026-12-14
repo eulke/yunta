@@ -39,9 +39,10 @@ pub fn resolve_local_project_root(cwd: &Path) -> PathBuf {
     canonical
 }
 
-/// Returns `true` when `project_root` is `/` or the user's home directory / person-layer parent
-/// without a `.git` marker, preventing `project.init` from silently writing project config into
-/// filesystem root or `~/.yunta/`.
+/// Returns `true` when `project_root` is `/` or collides with the user's home directory or
+/// personal configuration root (`person_root`), preventing `project.init` from silently writing
+/// project config into filesystem root or overwriting `~/.yunta/config.yaml` (even when
+/// `$HOME/.git` exists for a dotfiles repository).
 #[must_use]
 pub fn is_unsafe_implicit_init_root(project_root: &Path, person_root: &Path) -> bool {
     let canonical_root =
@@ -49,12 +50,7 @@ pub fn is_unsafe_implicit_init_root(project_root: &Path, person_root: &Path) -> 
     if canonical_root == Path::new("/") {
         return true;
     }
-    if is_git_toplevel(&canonical_root) {
-        return false;
-    }
-    let canonical_person =
-        std::fs::canonicalize(person_root).unwrap_or_else(|_| person_root.to_path_buf());
-    if canonical_root.join(".yunta") == canonical_person {
+    if crate::engine::project_yunta_collides_with_person(&canonical_root, person_root) {
         return true;
     }
     let home_from_env = std::env::var_os("HOME")

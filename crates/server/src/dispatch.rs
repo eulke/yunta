@@ -972,22 +972,9 @@ impl Dispatcher {
     }
 
     fn is_registered_project_path(&self, canonical: &Path) -> Result<bool, ProtocolError> {
-        let default_canon = std::fs::canonicalize(self.engine.project_root())
-            .unwrap_or_else(|_| self.engine.project_root().to_path_buf());
-        if canonical == default_canon {
-            return Ok(true);
-        }
-        let projects = self.engine.store_arc().list_projects().map_err(store_err)?;
-        for (_, root) in projects {
-            let p = Path::new(&root);
-            if p.is_dir() {
-                let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-                if c == canonical {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
+        Ok(self
+            .find_registered_project_id_for_root(canonical)?
+            .is_some())
     }
 
     fn config_write_lock_for(&self, path: &Path) -> Arc<tokio::sync::Mutex<()>> {
@@ -1375,8 +1362,8 @@ impl Dispatcher {
             "project.init" => {
                 let p: ProjectInitParams = parse_params(params)?;
                 if !auth.remote {
-                    if let Some(LocalProjectContext::Unregistered(path)) = local_ctx {
-                        if !self.is_registered_project_path(path)? {
+                    match local_ctx {
+                        Some(LocalProjectContext::Bound(path)) => {
                             if yunta_engine::workflows::is_unsafe_implicit_init_root(
                                 path,
                                 self.engine.person_root(),
@@ -1389,14 +1376,31 @@ impl Dispatcher {
                                     ),
                                 ));
                             }
-                            return Err(ProtocolError::refused(
-                                "unregistered_project_root",
-                                format!(
-                                    "directory `{}` is neither a git repository nor a registered project; run `git init` or `yunta project add <name> <path>` first",
-                                    path.display()
-                                ),
-                            ));
                         }
+                        Some(LocalProjectContext::Unregistered(path)) => {
+                            if yunta_engine::workflows::is_unsafe_implicit_init_root(
+                                path,
+                                self.engine.person_root(),
+                            ) {
+                                return Err(ProtocolError::refused(
+                                    "unsafe_project_root",
+                                    format!(
+                                        "refusing to initialize a project at `{}`; move into a git repository directory instead of `/` or your home directory",
+                                        path.display()
+                                    ),
+                                ));
+                            }
+                            if !self.is_registered_project_path(path)? {
+                                return Err(ProtocolError::refused(
+                                    "unregistered_project_root",
+                                    format!(
+                                        "directory `{}` is neither a git repository nor a registered project; run `git init` or `yunta project add <name> <path>` first",
+                                        path.display()
+                                    ),
+                                ));
+                            }
+                        }
+                        None => {}
                     }
                 }
                 let (project_id, target_engine) =
@@ -2384,7 +2388,19 @@ impl Dispatcher {
                             }
                             target_engine.person_root().join("config.yaml")
                         }
-                        "project" => target_engine.project_root().join(".yunta/config.yaml"),
+                        "project" => {
+                            if yunta_engine::engine::project_yunta_collides_with_person(
+                                target_engine.project_root(),
+                                target_engine.person_root(),
+                            ) {
+                                return to_val(ConfigSourceView {
+                                    scope: scope_name,
+                                    source: String::new(),
+                                    revision: None,
+                                });
+                            }
+                            target_engine.project_root().join(".yunta/config.yaml")
+                        }
                         other => {
                             return Err(ProtocolError::invalid(
                                 "config_scope",
@@ -3861,16 +3877,16 @@ impl Dispatcher {
         let active_policy = self.policy.active_policy();
         let ingest_actor = self.resolve_ingestion_actor(auth, actor, &p.envelope)?;
         let target_proj_trimmed = p.envelope.target.project_id.trim();
-        let local_bound = !auth.remote
+        let local_routed = !auth.remote
             && auth.project.is_none()
-            && matches!(local_ctx, Some(LocalProjectContext::Bound(_)))
+            && local_ctx.is_some()
             && (target_proj_trimmed.is_empty() || target_proj_trimmed == "default");
         let explicit_non_default =
             !target_proj_trimmed.is_empty() && target_proj_trimmed != "default";
         let needs_routing_or_policy = active_policy.is_some()
             || self.has_non_default_projects.load(Ordering::Acquire)
             || explicit_non_default
-            || local_bound;
+            || local_routed;
         let (res, audit_committed) = if !needs_routing_or_policy {
             self.engine
                 .ingest_work_item_with_config_scoped(
@@ -3883,12 +3899,12 @@ impl Dispatcher {
                 )
                 .await?
         } else {
-            let (base_project_id, root_engine) = if local_bound {
+            let (base_project_id, root_engine) = if local_routed {
                 self.resolve_request_project_engine(auth, local_ctx, true)?
             } else {
                 ("default".to_string(), Arc::clone(&self.engine))
             };
-            if local_bound && base_project_id != "default" {
+            if local_routed && base_project_id != "default" {
                 p.envelope.target.project_id = base_project_id;
             }
             let env_for_route = p.envelope.clone();
@@ -4931,13 +4947,11 @@ impl Dispatcher {
         &self,
         canonical_root: &Path,
     ) -> Result<Option<String>, ProtocolError> {
-        let default_canon = std::fs::canonicalize(self.engine.project_root())
-            .unwrap_or_else(|_| self.engine.project_root().to_path_buf());
-        if canonical_root == default_canon {
-            return Ok(Some("default".to_string()));
-        }
         let rows = self.engine.store_arc().list_projects().map_err(store_err)?;
         for (id, root) in rows {
+            if id == "default" {
+                continue;
+            }
             let p = Path::new(&root);
             if p.is_dir() {
                 let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
@@ -4949,20 +4963,15 @@ impl Dispatcher {
         Ok(None)
     }
 
-    fn ensure_local_project_registered(
+    /// Computes the deterministic project slug for `canonical_root` without mutating the store:
+    /// returns `(existing_id, true)` when already registered, otherwise `(candidate_slug, false)`
+    /// matching what [`Self::ensure_local_project_registered`] assigns.
+    fn resolve_or_predict_local_project_id(
         &self,
         canonical_root: &Path,
-    ) -> Result<(String, Arc<yunta_engine::engine::Engine>), ProtocolError> {
-        let _reg_guard = self.project_register_lock.lock().map_err(|_| {
-            ProtocolError::new(
-                ErrorCode::Internal,
-                Some("lock_poisoned"),
-                "project registration lock poisoned",
-            )
-        })?;
+    ) -> Result<(String, bool), ProtocolError> {
         if let Some(existing_id) = self.find_registered_project_id_for_root(canonical_root)? {
-            let eng = self.engine_for_local_root(canonical_root)?;
-            return Ok((existing_id, eng));
+            return Ok((existing_id, true));
         }
         let base_slug = sanitize_local_project_slug(canonical_root);
         let path_hash =
@@ -4980,8 +4989,7 @@ impl Dispatcher {
             let existing_canon = std::fs::canonicalize(Path::new(existing_root))
                 .unwrap_or_else(|_| PathBuf::from(existing_root));
             if existing_canon == canonical_root {
-                let eng = self.engine_for_local_root(canonical_root)?;
-                return Ok((base_slug, eng));
+                return Ok((base_slug, true));
             }
         }
         let candidate =
@@ -4994,16 +5002,37 @@ impl Dispatcher {
             } else {
                 base_slug
             };
-        self.engine
-            .store_arc()
-            .upsert_project(&candidate, &canonical_root.display().to_string())
-            .map_err(store_err)?;
-        self.has_non_default_projects.store(true, Ordering::Release);
+        Ok((candidate, false))
+    }
+
+    fn ensure_local_project_registered(
+        &self,
+        canonical_root: &Path,
+    ) -> Result<(String, Arc<yunta_engine::engine::Engine>), ProtocolError> {
+        let project_id = {
+            let _reg_guard = self.project_register_lock.lock().map_err(|_| {
+                ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("lock_poisoned"),
+                    "project registration lock poisoned",
+                )
+            })?;
+            let (candidate, already_registered) =
+                self.resolve_or_predict_local_project_id(canonical_root)?;
+            if !already_registered {
+                self.engine
+                    .store_arc()
+                    .upsert_project(&candidate, &canonical_root.display().to_string())
+                    .map_err(store_err)?;
+                self.has_non_default_projects.store(true, Ordering::Release);
+            }
+            candidate
+        };
         let eng = self.engine_for_local_root(canonical_root)?;
         if let Ok(mut guard) = self.project_engines.lock() {
-            guard.insert(candidate.clone(), Arc::clone(&eng));
+            guard.insert(project_id.clone(), Arc::clone(&eng));
         }
-        Ok((candidate, eng))
+        Ok((project_id, eng))
     }
 
     fn resolve_request_project_engine(
@@ -5021,9 +5050,7 @@ impl Dispatcher {
                 if register_if_new {
                     self.ensure_local_project_registered(canon)
                 } else {
-                    let proj = self
-                        .find_registered_project_id_for_root(canon)?
-                        .unwrap_or_else(|| "default".to_string());
+                    let (proj, _) = self.resolve_or_predict_local_project_id(canon)?;
                     let eng = self.engine_for_local_root(canon)?;
                     Ok((proj, eng))
                 }
@@ -5031,9 +5058,7 @@ impl Dispatcher {
             Some(LocalProjectContext::Unregistered(canon))
                 if self.is_registered_project_path(canon)? =>
             {
-                let proj = self
-                    .find_registered_project_id_for_root(canon)?
-                    .unwrap_or_else(|| "default".to_string());
+                let (proj, _) = self.resolve_or_predict_local_project_id(canon)?;
                 let eng = self.engine_for_local_root(canon)?;
                 Ok((proj, eng))
             }
@@ -5062,18 +5087,14 @@ impl Dispatcher {
         }
         match local_ctx {
             Some(LocalProjectContext::Bound(canon)) => {
-                let proj = self
-                    .find_registered_project_id_for_root(canon)?
-                    .unwrap_or_else(|| "default".to_string());
+                let (proj, _) = self.resolve_or_predict_local_project_id(canon)?;
                 let eng = self.engine_for_local_root(canon)?;
                 Ok((proj, eng))
             }
             Some(LocalProjectContext::Unregistered(canon))
                 if self.is_registered_project_path(canon)? =>
             {
-                let proj = self
-                    .find_registered_project_id_for_root(canon)?
-                    .unwrap_or_else(|| "default".to_string());
+                let (proj, _) = self.resolve_or_predict_local_project_id(canon)?;
                 let eng = self.engine_for_local_root(canon)?;
                 Ok((proj, eng))
             }

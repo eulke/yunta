@@ -3635,15 +3635,16 @@ impl Engine {
         actor: Actor,
         allow_person: bool,
     ) -> Result<RunView, ProtocolError> {
+        let canon_project_root = tokio::fs::canonicalize(&self.project_root)
+            .await
+            .unwrap_or_else(|_| self.project_root.clone());
         let idempotency_scope = format!(
             "{}\0{}",
             project_key
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("default"),
-            std::fs::canonicalize(&self.project_root)
-                .unwrap_or_else(|_| self.project_root.clone())
-                .display()
+            canon_project_root.display()
         );
         if let Some(key) = &req.idempotency_key {
             let existing_id = self
