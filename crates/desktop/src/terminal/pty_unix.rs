@@ -9,9 +9,11 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 
+use nix::sys::signal::{killpg, Signal};
+use nix::unistd::{getpgrp, Pid};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use tokio::sync::watch;
 
@@ -75,9 +77,10 @@ pub struct TerminalSnapshot {
 pub struct UnixPtySession {
     cwd: PathBuf,
     shell_label: String,
-    master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    writer: Mutex<Option<Box<dyn Write + Send>>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
+    child_pgid: Option<i32>,
     parser: Arc<Mutex<vt100::Parser>>,
     exited: Arc<AtomicBool>,
     updates_rx: watch::Receiver<u64>,
@@ -134,7 +137,14 @@ impl UnixPtySession {
             .map_err(|err| format!("failed to spawn `{program}` in PTY: {err}"))?;
         drop(pair.slave);
 
+        let child_pgid = pair
+            .master
+            .process_group_leader()
+            .filter(|&pgid| pgid > 0)
+            .or_else(|| child.process_id().and_then(|p| i32::try_from(p).ok()));
+
         let cleanup_child = |c: &mut Box<dyn portable_pty::Child + Send + Sync>| {
+            signal_child_group(child_pgid, Signal::SIGKILL);
             // best-effort: ensure spawned child is terminated and reaped on setup failure.
             let _ = c.kill();
             // best-effort: reap exited child to prevent zombies.
@@ -164,7 +174,9 @@ impl UnixPtySession {
         let exited = Arc::new(AtomicBool::new(false));
         let (updates_tx, updates_rx) = watch::channel(0u64);
 
-        let parser_bg = Arc::clone(&parser);
+        // Reader thread holds only a `Weak` reference so `vt100::Parser` scrollback memory
+        // frees immediately on `UnixPtySession::drop` even if EOF lags behind teardown.
+        let parser_bg: Weak<Mutex<vt100::Parser>> = Arc::downgrade(&parser);
         let exited_bg = Arc::clone(&exited);
         let reader_thread = match std::thread::Builder::new()
             .name("yunta-pty-reader".to_string())
@@ -181,8 +193,12 @@ impl UnixPtySession {
                             break;
                         }
                         Ok(n) => {
+                            let Some(parser_arc) = parser_bg.upgrade() else {
+                                exited_bg.store(true, Ordering::Release);
+                                break;
+                            };
                             if let Some(chunk) = buf.get(..n) {
-                                if let Ok(mut p) = parser_bg.lock() {
+                                if let Ok(mut p) = parser_arc.lock() {
                                     p.process(chunk);
                                 }
                             }
@@ -209,9 +225,10 @@ impl UnixPtySession {
         Ok(Self {
             cwd: cwd.to_path_buf(),
             shell_label,
-            master: Mutex::new(pair.master),
-            writer: Mutex::new(writer),
+            master: Mutex::new(Some(pair.master)),
+            writer: Mutex::new(Some(writer)),
             child: Mutex::new(child),
+            child_pgid,
             parser,
             exited,
             updates_rx,
@@ -246,10 +263,13 @@ impl UnixPtySession {
             .writer
             .lock()
             .map_err(|_| "PTY writer lock poisoned".to_string())?;
-        guard
+        let Some(writer) = guard.as_mut() else {
+            return Err("PTY writer already closed".to_string());
+        };
+        writer
             .write_all(bytes)
             .map_err(|err| format!("PTY write failed: {err}"))?;
-        guard
+        writer
             .flush()
             .map_err(|err| format!("PTY flush failed: {err}"))?;
         Ok(())
@@ -259,15 +279,17 @@ impl UnixPtySession {
     pub fn resize(&self, rows: u16, cols: u16) -> Result<(), String> {
         let rows = rows.max(2);
         let cols = cols.max(10);
-        if let Ok(master) = self.master.lock() {
-            master
-                .resize(PtySize {
-                    rows,
-                    cols,
-                    pixel_width: 0,
-                    pixel_height: 0,
-                })
-                .map_err(|err| format!("PTY resize failed: {err}"))?;
+        if let Ok(guard) = self.master.lock() {
+            if let Some(master) = guard.as_ref() {
+                master
+                    .resize(PtySize {
+                        rows,
+                        cols,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    })
+                    .map_err(|err| format!("PTY resize failed: {err}"))?;
+            }
         }
         if let Ok(mut parser) = self.parser.lock() {
             parser.screen_mut().set_size(rows, cols);
@@ -359,15 +381,56 @@ impl UnixPtySession {
     }
 }
 
+fn signal_child_group(pgid: Option<i32>, sig: Signal) {
+    let Some(raw) = pgid.filter(|&p| p > 1) else {
+        return;
+    };
+    let current = getpgrp().as_raw();
+    if raw == current {
+        return;
+    }
+    // best-effort: process group may already have exited.
+    let _ = killpg(Pid::from_raw(raw), sig);
+}
+
 impl Drop for UnixPtySession {
     fn drop(&mut self) {
+        // Capture current foreground process group leader before dropping master,
+        // so foreground jobs started inside the shell are also signaled cleanly.
+        let active_fg_pgid = self
+            .master
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|m| m.process_group_leader()))
+            .filter(|&p| p > 1 && Some(p) != self.child_pgid);
+
+        // Release our master + writer handles before signaling child process groups
+        // (the reader thread holds a cloned master fd until EOF or process exit).
+        if let Ok(mut w) = self.writer.lock() {
+            *w = None;
+        }
+        if let Ok(mut m) = self.master.lock() {
+            *m = None;
+        }
+
+        // Terminate the entire PTY process group (and distinct active foreground pgrp)
+        // before reaping the child so pgids cannot be reused prior to SIGKILL.
+        let pgids = [self.child_pgid, active_fg_pgid];
+        for pgid in pgids {
+            signal_child_group(pgid, Signal::SIGHUP);
+            signal_child_group(pgid, Signal::SIGTERM);
+        }
         if let Ok(mut child) = self.child.lock() {
+            for pgid in pgids {
+                signal_child_group(pgid, Signal::SIGKILL);
+            }
             // best-effort: child may already have exited cleanly.
             let _ = child.kill();
             // best-effort: reap child to prevent zombies.
             let _ = child.wait();
         }
-        // Drop the reader join handle without blocking UI teardown if the OS holds EOF briefly.
+        // Drop the reader join handle without blocking UI teardown; reader holds only a
+        // `Weak` reference so `vt100::Parser` scrollback frees immediately when `self.parser` drops.
         if let Some(handle) = self.reader_thread.take() {
             drop(handle);
         }
@@ -378,6 +441,80 @@ impl Drop for UnixPtySession {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn unix_pty_drop_terminates_background_grandchild_and_releases_parser() {
+        let dir = tempfile::TempDir::new().expect("temp worktree");
+        let canonical = std::fs::canonicalize(dir.path()).expect("canonical dir");
+        let session = UnixPtySession::spawn_program(
+            "/bin/sh",
+            &["-c", "sleep 60 & echo GPID=$!; wait"],
+            &canonical,
+            12,
+            80,
+        )
+        .expect("spawn grandchild script in PTY");
+        let weak_parser = Arc::downgrade(&session.parser);
+        let mut updates = session.subscribe_updates();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("tokio rt");
+        let gpid: i32 = rt
+            .block_on(async {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    let text = session.contents();
+                    if let Some((_, rest)) = text.split_once("GPID=") {
+                        let digits: String =
+                            rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                        if let Ok(pid) = digits.parse::<i32>() {
+                            if pid > 0 {
+                                return Some(pid);
+                            }
+                        }
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let _ = tokio::time::timeout(
+                        remaining.min(Duration::from_millis(50)),
+                        updates.changed(),
+                    )
+                    .await;
+                }
+                None
+            })
+            .expect("capture grandchild pid from PTY output");
+
+        assert!(
+            weak_parser.upgrade().is_some(),
+            "parser must remain alive while UnixPtySession lives"
+        );
+
+        drop(session);
+
+        assert!(
+            weak_parser.upgrade().is_none(),
+            "vt100::Parser scrollback buffer must release immediately when UnixPtySession drops"
+        );
+
+        // Confirm the backgrounded grandchild received SIGKILL and exited (no orphan).
+        let gone = rt.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut tick = tokio::time::interval(Duration::from_millis(20));
+            while Instant::now() < deadline {
+                if nix::sys::signal::kill(Pid::from_raw(gpid), None).is_err() {
+                    return true;
+                }
+                tick.tick().await;
+            }
+            false
+        });
+        assert!(
+            gone,
+            "background grandchild pid {gpid} must not survive UnixPtySession::drop"
+        );
+    }
 
     #[test]
     fn unix_pty_runs_pwd_resizes_and_tears_down_cleanly() {

@@ -294,7 +294,7 @@ function ConfigYamlEditorCard({
           {savedNotice ? (
             <div
               role="status"
-              className="flex items-center gap-2 border-y border-border-subtle py-2 text-label text-tone-success-fg"
+              className="flex items-center gap-2 border-l-2 border-tone-success-solid bg-tone-success-bg/40 px-3 py-2 text-label text-tone-success-fg"
             >
               <Check className="h-4 w-4" />
               <span>{savedNotice}</span>
@@ -517,7 +517,7 @@ function WorkspaceNamingPreviewSection({ effectiveConfig }: { effectiveConfig: C
       {previewError ? (
         <p className="text-caption text-tone-danger-fg">{previewError}</p>
       ) : resolved ? (
-        <dl className="grid grid-cols-1 gap-3 border-y border-border-subtle py-3 text-body sm:grid-cols-2">
+        <dl className="grid grid-cols-1 gap-3 border-t border-border-subtle pt-3 text-body sm:grid-cols-2">
           <div>
             <dt className="text-caption text-ink-muted">Resolved branch</dt>
             <dd className="font-mono text-code text-ink-primary">{resolved.branch_name}</dd>
@@ -617,7 +617,7 @@ function OrganizationPolicySection({
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle pb-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 pb-1">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <Shield className="h-4 w-4 text-ink-muted" />
@@ -650,7 +650,7 @@ function OrganizationPolicySection({
       {savedNotice ? (
         <div
           role="status"
-          className="flex items-center gap-2 border-y border-border-subtle py-2 text-label text-tone-success-fg"
+          className="flex items-center gap-2 border-l-2 border-tone-success-solid bg-tone-success-bg/40 px-3 py-2 text-label text-tone-success-fg"
         >
           <Check className="h-4 w-4" />
           <span>{savedNotice}</span>
@@ -935,7 +935,7 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
               </div>
             </div>
 
-            <div className="divide-y divide-border-subtle border-y border-border-subtle">
+            <div className="divide-y divide-border-subtle border-t border-border-subtle">
               <ToggleRow
                 id="settings-reduced-motion"
                 label="Reduce motion"
@@ -1053,11 +1053,11 @@ export function SettingsPage({ scope }: { scope: SettingsScope }) {
 
               <div className="flex flex-wrap items-center justify-between gap-2 py-3">
                 <div>
-                  <p className="font-medium text-ink-primary">Knowledge mounts & bridges</p>
+                  <p className="font-medium text-ink-primary">Knowledge sources & triggers</p>
                   <p className="text-caption text-ink-muted">
-                    {effectiveConfig?.knowledge_sources?.length ?? 0} knowledge sources ·{" "}
-                    {effectiveConfig?.knowledge_rag_sources?.length ?? 0} RAG sources ·{" "}
-                    {effectiveConfig?.ingestion_routes?.length ?? 0} ingestion routes
+                    {effectiveConfig?.knowledge_sources?.length ?? 0} sources ·{" "}
+                    {effectiveConfig?.knowledge_rag_sources?.length ?? 0} search indexes ·{" "}
+                    {effectiveConfig?.ingestion_routes?.length ?? 0} event triggers
                   </p>
                 </div>
                 <Link to="/knowledge" className="text-label text-tone-accent-fg hover:underline">

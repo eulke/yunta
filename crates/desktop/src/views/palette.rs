@@ -6,23 +6,30 @@
 //! and a nested Action Panel toggled by pressing `Cmd+K` again while open.
 
 use gpui::{
-    div, prelude::*, px, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
-    Render, SharedString, Window,
+    div, prelude::*, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, Render,
+    SharedString, Window,
 };
+use surco_tokens::{RadiusStep, Space, TypeRole};
 
 use crate::actions::PRIMARY_MOD_LABEL;
 use crate::connection::DaemonConnection;
 use crate::theme::mono_font_family;
 use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::workspace::{
-    DesktopStore, OperationalState, PaletteCommand, PaletteItem, PaletteTarget,
+    DesktopStore, OperationalState, PaletteCommand, PaletteItem, PaletteTarget, WindowOrigin,
 };
 
-/// Palette overlay width in logical pixels (`680px`).
+/// Palette overlay width in logical pixels (`680px`, scaled with active UI zoom).
 const PALETTE_WIDTH_PX: f32 = 680.0;
 
-/// Palette overlay height in logical pixels (`460px`).
+/// Palette overlay height in logical pixels (`460px`, scaled with active UI zoom).
 const PALETTE_HEIGHT_PX: f32 = 460.0;
+
+/// Palette top offset from window chrome in logical pixels (`96px`, scaled with active UI zoom).
+const PALETTE_TOP_OFFSET_PX: f32 = 96.0;
+
+/// Nested action panel width in logical pixels (`240px`, scaled with active UI zoom).
+const ACTION_PANEL_WIDTH_PX: f32 = 240.0;
 
 /// Maximum visible list rows rendered inside the palette list viewport (`12`).
 const MAX_VISIBLE_PALETTE_ROWS: usize = 12;
@@ -30,12 +37,15 @@ const MAX_VISIBLE_PALETTE_ROWS: usize = 12;
 /// Callback invoked when the user triggers tear-off from the palette or Action Panel.
 type TearOffCallback = std::rc::Rc<dyn Fn(&mut gpui::App)>;
 
-/// GPUI entity driving the `Cmd+K` Raycast-style continuity switcher.
+/// GPUI entity driving the `Cmd+K` Raycast-style continuity switcher scoped to `origin`.
 pub struct PaletteOverlay {
     store: Entity<DesktopStore>,
     connection: Entity<DaemonConnection>,
+    origin: WindowOrigin,
     input: Entity<TextInput>,
     focus: FocusHandle,
+    previous_focus: Option<FocusHandle>,
+    was_open: bool,
     on_tear_off: TearOffCallback,
 }
 
@@ -46,10 +56,11 @@ impl Focusable for PaletteOverlay {
 }
 
 impl PaletteOverlay {
-    /// Creates a new [`PaletteOverlay`] observing `store`.
+    /// Creates a new [`PaletteOverlay`] observing `store` for `origin`.
     pub fn new(
         store: Entity<DesktopStore>,
         connection: Entity<DaemonConnection>,
+        origin: WindowOrigin,
         on_tear_off: impl Fn(&mut gpui::App) + 'static,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -80,7 +91,7 @@ impl PaletteOverlay {
                     if s.palette_actions_open {
                         s.palette_actions_open = false;
                     } else {
-                        s.palette_open = false;
+                        s.close_palette();
                     }
                     cx.notify();
                 });
@@ -98,25 +109,39 @@ impl PaletteOverlay {
         Self {
             store,
             connection,
+            origin,
             input,
             focus: cx.focus_handle(),
+            previous_focus: None,
+            was_open: false,
             on_tear_off: std::rc::Rc::new(on_tear_off),
         }
     }
 
-    /// Opens the palette and immediately auto-focuses the search input.
+    /// Saves the prior window focus handle, opens the palette for this window, and focuses search.
     pub fn open_and_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let already_in_palette = self.focus.is_focused(window)
+            || self.input.read(cx).focus_handle(cx).is_focused(window);
+        if !already_in_palette {
+            if let Some(prev) = window.focused(cx) {
+                self.previous_focus = Some(prev);
+            }
+        }
+        let origin = self.origin;
         self.store.update(cx, |s, cx| {
-            s.palette_open = true;
-            s.palette_actions_open = false;
-            s.palette_query.clear();
-            s.palette_selected_index = 0;
+            s.open_palette_in(origin);
             cx.notify();
         });
         self.input.update(cx, |inp, cx| inp.clear(cx));
         let handle = self.input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
         cx.notify();
+    }
+
+    fn restore_previous_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(prev) = self.previous_focus.take() {
+            window.focus(&prev, cx);
+        }
     }
 
     /// Executes the currently highlighted palette item and closes the palette.
@@ -146,8 +171,7 @@ impl PaletteOverlay {
             PaletteTarget::SwitchSession(session_id) => {
                 self.store.update(cx, |s, cx| {
                     s.switch_session(&session_id);
-                    s.palette_open = false;
-                    s.palette_actions_open = false;
+                    s.close_palette();
                     cx.notify();
                 });
                 self.connection
@@ -159,8 +183,7 @@ impl PaletteOverlay {
             } => {
                 self.store.update(cx, |s, cx| {
                     s.open_decision_tab(&run_id, &decision_id);
-                    s.palette_open = false;
-                    s.palette_actions_open = false;
+                    s.close_palette();
                     cx.notify();
                 });
                 self.connection.update(cx, |c, cx| {
@@ -171,8 +194,7 @@ impl PaletteOverlay {
             PaletteTarget::OpenFactoryView(section) => {
                 self.store.update(cx, |s, cx| {
                     s.open_factory_tab(section);
-                    s.palette_open = false;
-                    s.palette_actions_open = false;
+                    s.close_palette();
                     cx.notify();
                 });
                 self.connection
@@ -181,8 +203,7 @@ impl PaletteOverlay {
             PaletteTarget::OpenFile(path) => {
                 self.store.update(cx, |s, cx| {
                     s.open_file_tab(path, Some(1));
-                    s.palette_open = false;
-                    s.palette_actions_open = false;
+                    s.close_palette();
                     cx.notify();
                 });
             }
@@ -190,8 +211,7 @@ impl PaletteOverlay {
                 let needs_load = !self.store.read(cx).workflow_editors.contains_key(&name);
                 self.store.update(cx, |s, cx| {
                     s.open_workflow_tab(name.clone());
-                    s.palette_open = false;
-                    s.palette_actions_open = false;
+                    s.close_palette();
                     cx.notify();
                 });
                 if needs_load {
@@ -201,8 +221,7 @@ impl PaletteOverlay {
             }
             PaletteTarget::RunCommand(cmd) => {
                 self.store.update(cx, |s, cx| {
-                    s.palette_open = false;
-                    s.palette_actions_open = false;
+                    s.close_palette();
                     match cmd {
                         PaletteCommand::ToggleLeftDock => {
                             s.left_dock_open = !s.left_dock_open;
@@ -311,14 +330,20 @@ impl PaletteOverlay {
                 cx.stop_propagation();
             }
             "escape" => {
-                self.store.update(cx, |s, cx| {
+                let closed = self.store.update(cx, |s, cx| {
                     if s.palette_actions_open {
                         s.palette_actions_open = false;
+                        cx.notify();
+                        false
                     } else {
-                        s.palette_open = false;
+                        s.close_palette();
+                        cx.notify();
+                        true
                     }
-                    cx.notify();
                 });
+                if closed {
+                    self.restore_previous_focus(window, cx);
+                }
                 cx.stop_propagation();
             }
             _ => {}
@@ -327,11 +352,11 @@ impl PaletteOverlay {
 }
 
 impl Render for PaletteOverlay {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (open, query, selected_idx, actions_open, theme) = {
             let s = self.store.read(cx);
             (
-                s.palette_open,
+                s.is_palette_open_in(self.origin),
                 s.palette_query.clone(),
                 s.palette_selected_index,
                 s.palette_actions_open,
@@ -339,8 +364,13 @@ impl Render for PaletteOverlay {
             )
         };
         if !open {
+            if self.was_open {
+                self.was_open = false;
+                self.restore_previous_focus(window, cx);
+            }
             return div().into_any_element();
         }
+        self.was_open = true;
 
         let items = self.store.read(cx).search_palette(&query);
         let clamped_idx = if items.is_empty() {
@@ -353,17 +383,17 @@ impl Render for PaletteOverlay {
         let mut list_col = div()
             .flex()
             .flex_col()
-            .w(px(PALETTE_WIDTH_PX * 0.60))
+            .w(theme.scaled(PALETTE_WIDTH_PX * 0.60))
             .h_full()
             .overflow_hidden()
-            .py(px(6.0));
+            .py(theme.space(Space::Xs));
 
         if items.is_empty() {
             list_col = list_col.child(
                 div()
-                    .px(px(14.0))
-                    .py(px(20.0))
-                    .text_size(theme.scaled(12.5))
+                    .px(theme.space(Space::Md))
+                    .py(theme.space(Space::Lg))
+                    .text_size(theme.type_px(TypeRole::Body))
                     .text_color(theme.ink_muted())
                     .child("No matching sessions, decisions, files, or commands."),
             );
@@ -380,10 +410,10 @@ impl Render for PaletteOverlay {
                     last_group = Some(item.group);
                     list_col = list_col.child(
                         div()
-                            .px(px(12.0))
-                            .pt(px(6.0))
-                            .pb(px(2.0))
-                            .text_size(theme.scaled(10.5))
+                            .px(theme.space(Space::Md))
+                            .pt(theme.space(Space::Xs))
+                            .pb(theme.space(Space::Xxs))
+                            .text_size(theme.type_px(TypeRole::Caption))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme.ink_muted())
                             .child(item.group.label()),
@@ -400,7 +430,7 @@ impl Render for PaletteOverlay {
                         .items_center()
                         .justify_between()
                         .h(theme.scaled(34.0))
-                        .px(px(12.0))
+                        .px(theme.space(Space::Md))
                         .bg(if is_sel {
                             theme.control_selected()
                         } else {
@@ -422,7 +452,7 @@ impl Render for PaletteOverlay {
                                 ))
                                 .child(
                                     div()
-                                        .text_size(theme.scaled(11.0))
+                                        .text_size(theme.type_px(TypeRole::Caption))
                                         .text_color(theme.ink_muted())
                                         .child(SharedString::from(item.subtitle.clone())),
                                 ),
@@ -430,7 +460,7 @@ impl Render for PaletteOverlay {
                         .child(
                             div()
                                 .font_family(mono_font_family())
-                                .text_size(theme.scaled(11.0))
+                                .text_size(theme.type_px(TypeRole::Caption))
                                 .text_color(theme.ink_muted())
                                 .child(SharedString::from(item.accessory.clone())),
                         ),
@@ -443,15 +473,15 @@ impl Render for PaletteOverlay {
             .h_full()
             .flex()
             .flex_col()
-            .gap(px(6.0))
-            .p(px(12.0))
+            .gap(theme.space(Space::Xs))
+            .p(theme.space(Space::Md))
             .bg(theme.surface_raised())
             .border_l_1()
             .border_color(theme.border_subtle())
             .overflow_hidden()
             .child(
                 div()
-                    .text_size(theme.scaled(12.0))
+                    .text_size(theme.type_px(TypeRole::Label))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme.ink_primary())
                     .child(SharedString::from(
@@ -465,7 +495,7 @@ impl Render for PaletteOverlay {
                 p.preview_lines.into_iter().map(move |line| {
                     div()
                         .font_family(mono_font_family())
-                        .text_size(theme.scaled(11.5))
+                        .text_size(theme.type_px(TypeRole::Caption))
                         .text_color(theme.ink_body())
                         .child(SharedString::from(line))
                 })
@@ -474,37 +504,39 @@ impl Render for PaletteOverlay {
         let action_panel = actions_open.then(|| {
             let on_tear = self.on_tear_off.clone();
             let store_close = self.store.clone();
+            let tear_label = if self.origin == WindowOrigin::Main {
+                format!("Open in Tear-Off Window  {PRIMARY_MOD_LABEL}+Shift+O")
+            } else {
+                format!("Re-dock to Main Window  {PRIMARY_MOD_LABEL}+Shift+O")
+            };
             div()
                 .absolute()
-                .bottom(px(40.0))
-                .right(px(10.0))
-                .w(px(240.0))
-                .p(px(6.0))
-                .rounded(theme.radius(surco_tokens::RadiusStep::Md))
+                .bottom(theme.scaled(40.0))
+                .right(theme.space(Space::Md))
+                .w(theme.scaled(ACTION_PANEL_WIDTH_PX))
+                .p(theme.space(Space::Xs))
+                .rounded(theme.radius(RadiusStep::Md))
                 .bg(theme.surface_overlay())
                 .border_1()
                 .border_color(theme.border_default())
                 .shadow(theme.shadow(theme.tokens.shadows.md))
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(theme.space(Space::Xxs))
                 .child(
                     div()
                         .id("palette-action-tearoff")
                         .cursor_pointer()
-                        .px(px(8.0))
-                        .py(px(5.0))
-                        .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                        .px(theme.space(Space::Sm))
+                        .py(theme.space(Space::Xs))
+                        .rounded(theme.radius(RadiusStep::Xs))
                         .hover(|s| s.bg(theme.control_highlight()))
-                        .text_size(theme.scaled(12.0))
+                        .text_size(theme.type_px(TypeRole::Label))
                         .text_color(theme.ink_primary())
-                        .child(format!(
-                            "Open in Tear-Off Window  {PRIMARY_MOD_LABEL}+Shift+O"
-                        ))
+                        .child(SharedString::from(tear_label))
                         .on_click(move |_, _, cx| {
                             store_close.update(cx, |s, cx| {
-                                s.palette_open = false;
-                                s.palette_actions_open = false;
+                                s.close_palette();
                                 cx.notify();
                             });
                             on_tear(cx);
@@ -523,11 +555,10 @@ impl Render for PaletteOverlay {
             .flex()
             .justify_center()
             .items_start()
-            .pt(px(96.0))
+            .pt(theme.scaled(PALETTE_TOP_OFFSET_PX))
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 store_dismiss.update(cx, |s, cx| {
-                    s.palette_open = false;
-                    s.palette_actions_open = false;
+                    s.close_palette();
                     cx.notify();
                 });
             })
@@ -536,11 +567,11 @@ impl Render for PaletteOverlay {
                 div()
                     .id("palette-card")
                     .relative()
-                    .w(px(PALETTE_WIDTH_PX))
-                    .h(px(PALETTE_HEIGHT_PX))
+                    .w(theme.scaled(PALETTE_WIDTH_PX))
+                    .h(theme.scaled(PALETTE_HEIGHT_PX))
                     .flex()
                     .flex_col()
-                    .rounded(theme.radius(surco_tokens::RadiusStep::Lg))
+                    .rounded(theme.radius(RadiusStep::Lg))
                     .bg(theme.surface_overlay())
                     .border_1()
                     .border_color(theme.border_default())
@@ -551,7 +582,7 @@ impl Render for PaletteOverlay {
                     })
                     .child(
                         div()
-                            .p(px(10.0))
+                            .p(theme.space(Space::Sm))
                             .border_b_1()
                             .border_color(theme.border_subtle())
                             .child(self.input.clone()),
@@ -572,11 +603,11 @@ impl Render for PaletteOverlay {
                             .items_center()
                             .justify_between()
                             .h(theme.scaled(32.0))
-                            .px(px(12.0))
+                            .px(theme.space(Space::Md))
                             .bg(theme.surface_subtle())
                             .border_t_1()
                             .border_color(theme.border_subtle())
-                            .text_size(theme.scaled(11.5))
+                            .text_size(theme.type_px(TypeRole::Caption))
                             .text_color(theme.ink_muted())
                             .child("Continuity switcher")
                             .child(SharedString::from(format!(

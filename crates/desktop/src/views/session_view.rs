@@ -227,7 +227,7 @@ impl Render for AgentDockView {
             .items_center()
             .justify_between()
             .h(theme.scaled(AGENT_HEADER_PX))
-            .px(px(10.0))
+            .px(theme.space(surco_tokens::Space::Md))
             .bg(theme.surface_subtle())
             .border_b_1()
             .border_color(theme.border_subtle())
@@ -236,7 +236,7 @@ impl Render for AgentDockView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(theme.space(surco_tokens::Space::Sm))
                     .child(
                         div()
                             .font_family(mono_font_family())
@@ -251,7 +251,7 @@ impl Render for AgentDockView {
                     )
                     .child(
                         div()
-                            .text_size(theme.scaled(11.5))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(theme.ink_muted())
                             .child(SharedString::from(model_caption)),
                     ),
@@ -260,13 +260,13 @@ impl Render for AgentDockView {
                 div()
                     .id("agent-interrupt-btn")
                     .when(can_control, |el| el.cursor_pointer())
-                    .px(px(6.0))
-                    .py(px(2.0))
+                    .px(theme.space(surco_tokens::Space::Sm))
+                    .py(theme.space(surco_tokens::Space::Xxs))
                     .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                     .when(can_control, |el| {
                         el.hover(|s| s.bg(theme.control_highlight()))
                     })
-                    .text_size(theme.scaled(11.5))
+                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                     .text_color(if can_control {
                         theme.ink_muted()
                     } else {
@@ -291,9 +291,9 @@ impl Render for AgentDockView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
-                    .px(px(10.0))
-                    .py(px(8.0))
+                    .gap(theme.space(surco_tokens::Space::Xs))
+                    .px(theme.space(surco_tokens::Space::Md))
+                    .py(theme.space(surco_tokens::Space::Sm))
                     .bg(theme.tone_danger_bg())
                     .border_b_1()
                     .border_color(theme.border_subtle())
@@ -311,13 +311,13 @@ impl Render for AgentDockView {
                         div()
                             .id("agent-worker-resume-btn")
                             .when(!is_readonly, |el| el.cursor_pointer())
-                            .px(px(8.0))
-                            .py(px(3.0))
+                            .px(theme.space(surco_tokens::Space::Sm))
+                            .py(theme.space(surco_tokens::Space::Xs))
                             .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                             .bg(theme.surface_base())
                             .border_1()
                             .border_color(theme.border_default())
-                            .text_size(theme.scaled(11.5))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(if is_readonly {
                                 theme.ink_disabled()
                             } else {
@@ -343,7 +343,7 @@ impl Render for AgentDockView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .px(px(12.0))
+                    .px(theme.space(surco_tokens::Space::Md))
                     .text_size(theme.scaled(12.0))
                     .text_color(theme.ink_muted())
                     .child("Listening for live agent voice and tool calls...")
@@ -374,7 +374,7 @@ impl Render for AgentDockView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .px(px(12.0))
+                .px(theme.space(surco_tokens::Space::Md))
                 .text_size(theme.scaled(12.0))
                 .text_color(theme.ink_muted())
                 .child("Select a run session to view its live agent stream.")
@@ -388,8 +388,8 @@ impl Render for AgentDockView {
         let footer = div()
             .flex()
             .flex_col()
-            .gap(px(6.0))
-            .p(px(10.0))
+            .gap(theme.space(surco_tokens::Space::Sm))
+            .p(theme.space(surco_tokens::Space::Md))
             .bg(theme.surface_subtle())
             .border_t_1()
             .border_color(theme.border_subtle())
@@ -403,7 +403,7 @@ impl Render for AgentDockView {
                     .h(theme.scaled(24.0))
                     .child(
                         div()
-                            .text_size(theme.scaled(11.0))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(theme.ink_muted())
                             .child(if is_readonly {
                                 "Read-only observer mode"
@@ -417,8 +417,8 @@ impl Render for AgentDockView {
                         div()
                             .id("agent-steer-send-btn")
                             .when(can_control, |el| el.cursor_pointer())
-                            .px(px(10.0))
-                            .py(px(3.0))
+                            .px(theme.space(surco_tokens::Space::Md))
+                            .py(theme.space(surco_tokens::Space::Xs))
                             .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                             .bg(if can_control {
                                 theme.control_primary_bg()
@@ -489,25 +489,25 @@ fn render_voice_row(
 ) -> gpui::AnyElement {
     match &entry.kind {
         VoiceEntryKind::AgentProse => div()
-            .px(px(12.0))
-            .py(px(6.0))
+            .px(theme.space(surco_tokens::Space::Md))
+            .py(theme.space(surco_tokens::Space::Sm))
             .text_size(theme.scaled(13.0))
             .line_height(theme.code_line_px())
             .text_color(theme.ink_body())
             .child(SharedString::from(entry.text.clone()))
             .into_any_element(),
         VoiceEntryKind::OperatorSteer => div()
-            .mx(px(12.0))
-            .my(px(4.0))
-            .pl(px(8.0))
+            .mx(theme.space(surco_tokens::Space::Md))
+            .my(theme.space(surco_tokens::Space::Xs))
+            .pl(theme.space(surco_tokens::Space::Sm))
             .border_l_2()
             .border_color(theme.control_selected_border())
             .flex()
             .flex_col()
-            .gap(px(2.0))
+            .gap(theme.space(surco_tokens::Space::Xxs))
             .child(
                 div()
-                    .text_size(theme.scaled(11.0))
+                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(theme.ink_muted())
                     .child("You"),
@@ -528,66 +528,71 @@ fn render_voice_row(
             let rid = run_id.clone();
             let expanded = entry.expanded;
             let caret = if expanded { "▾" } else { "▸" };
-            let mut container = div().px(px(10.0)).py(px(2.0)).flex().flex_col().child(
-                div()
-                    .id(("voice-tool-row", idx))
-                    .cursor_pointer()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .h(theme.scaled(24.0))
-                    .px(px(6.0))
-                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                    .hover(|s| s.bg(theme.surface_raised()))
-                    .on_click(move |_, _, cx| {
-                        store.update(cx, |s, cx| {
-                            s.toggle_voice_tool_expanded(&rid, idx);
-                            cx.notify();
-                        });
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .text_size(theme.scaled(11.0))
-                                    .text_color(theme.ink_muted())
-                                    .child(caret),
-                            )
-                            .child(
-                                div()
-                                    .text_size(theme.scaled(12.0))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme.ink_primary())
-                                    .child(SharedString::from(tool.clone())),
-                            )
-                            .child(
-                                div()
-                                    .font_family(mono_font_family())
-                                    .text_size(theme.mono_compact_px())
-                                    .text_color(theme.ink_muted())
-                                    .child(SharedString::from(argument.clone())),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .font_family(mono_font_family())
-                            .text_size(theme.scaled(11.0))
-                            .text_color(theme.tone_success_fg())
-                            .child(SharedString::from(status.clone())),
-                    ),
-            );
+            let mut container = div()
+                .px(theme.space(surco_tokens::Space::Md))
+                .py(theme.space(surco_tokens::Space::Xxs))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id(("voice-tool-row", idx))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .h(theme.scaled(24.0))
+                        .px(theme.space(surco_tokens::Space::Sm))
+                        .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                        .hover(|s| s.bg(theme.surface_raised()))
+                        .on_click(move |_, _, cx| {
+                            store.update(cx, |s, cx| {
+                                s.toggle_voice_tool_expanded(&rid, idx);
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(theme.space(surco_tokens::Space::Sm))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                                        .text_color(theme.ink_muted())
+                                        .child(caret),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme.scaled(12.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.ink_primary())
+                                        .child(SharedString::from(tool.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono_font_family())
+                                        .text_size(theme.mono_compact_px())
+                                        .text_color(theme.ink_muted())
+                                        .child(SharedString::from(argument.clone())),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono_font_family())
+                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                                .text_color(theme.tone_success_fg())
+                                .child(SharedString::from(status.clone())),
+                        ),
+                );
             if expanded {
                 container = container.child(
                     div()
-                        .mt(px(2.0))
-                        .ml(px(14.0))
-                        .p(px(6.0))
+                        .mt(theme.space(surco_tokens::Space::Xxs))
+                        .ml(theme.space(surco_tokens::Space::Md))
+                        .p(theme.space(surco_tokens::Space::Sm))
                         .bg(theme.surface_base())
                         .border_l_1()
                         .border_color(theme.border_subtle())
@@ -600,9 +605,9 @@ fn render_voice_row(
             container.into_any_element()
         }
         VoiceEntryKind::SystemNotice => div()
-            .px(px(12.0))
-            .py(px(4.0))
-            .text_size(theme.scaled(11.5))
+            .px(theme.space(surco_tokens::Space::Md))
+            .py(theme.space(surco_tokens::Space::Xs))
+            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
             .text_color(theme.ink_muted())
             .child(SharedString::from(entry.text.clone()))
             .into_any_element(),

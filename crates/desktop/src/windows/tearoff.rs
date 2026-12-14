@@ -17,10 +17,12 @@ use gpui::{
     SharedString, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
 };
 
+use surco_tokens::{RadiusStep, Space, TypeRole};
+
 use crate::actions::{
-    ArmAdjust, ArmApprove, CloseTab, CycleTheme, DismissOverlay, OpenSettings, QuitApp,
-    RefreshDaemon, ToggleDiffMode, ToggleProofFold, ToggleTearOff, ZoomIn, ZoomOut, ZoomReset,
-    PRIMARY_MOD_LABEL,
+    ArmAdjust, ArmApprove, CloseTab, CycleTheme, DismissOverlay, OpenPalette, OpenSettings,
+    QuitApp, RefreshDaemon, ToggleDiffMode, ToggleProofFold, ToggleTearOff, ZoomIn, ZoomOut,
+    ZoomReset, PRIMARY_MOD_LABEL,
 };
 use crate::connection::DaemonConnection;
 use crate::theme::{mono_font_family, ui_font_family, DesktopTheme, ZOOM_STEP};
@@ -28,6 +30,7 @@ use crate::views::canvas::WorkflowCanvasView;
 use crate::views::confirmation::ConfirmationSheet;
 use crate::views::diff_and_plan::{render_highlighted_file_pane, PlanReviewView};
 use crate::views::factory_views::FactoryWorkspaceView;
+use crate::views::palette::PaletteOverlay;
 use crate::workspace::{
     DesktopStore, EditorTab, FactorySection, OperationalState, TabKind, TearOffToggleOutcome,
     WindowOrigin,
@@ -54,6 +57,7 @@ pub struct TearOffWindow {
     tab: EditorTab,
     store: Entity<DesktopStore>,
     connection: Entity<DaemonConnection>,
+    palette: Entity<PaletteOverlay>,
     confirmation: Entity<ConfirmationSheet>,
     plan_review: Entity<PlanReviewView>,
     workflow_canvas: Entity<WorkflowCanvasView>,
@@ -80,6 +84,19 @@ impl TearOffWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let origin = WindowOrigin::TearOff(tear_off_id);
+        let store_for_tear = store.clone();
+        let conn_for_tear = connection.clone();
+        let palette = cx.new(|cx| {
+            PaletteOverlay::new(
+                store.clone(),
+                connection.clone(),
+                origin,
+                move |cx| {
+                    execute_canonical_tear_off(None, origin, &store_for_tear, &conn_for_tear, cx);
+                },
+                cx,
+            )
+        });
         let confirmation =
             cx.new(|cx| ConfirmationSheet::new(store.clone(), connection.clone(), origin, cx));
         let plan_review = cx.new(|cx| {
@@ -139,12 +156,27 @@ impl TearOffWindow {
             tab,
             store,
             connection,
+            palette,
             confirmation,
             plan_review,
             workflow_canvas,
             factory_view,
             focus: cx.focus_handle(),
             _bounds_persist_task: None,
+        }
+    }
+
+    fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let origin = WindowOrigin::TearOff(self.tear_off_id);
+        let is_open_here = self.store.read(cx).is_palette_open_in(origin);
+        if is_open_here {
+            self.store.update(cx, |s, cx| {
+                s.palette_actions_open = !s.palette_actions_open;
+                cx.notify();
+            });
+        } else {
+            self.palette
+                .update(cx, |p, cx| p.open_and_focus(window, cx));
         }
     }
 
@@ -205,7 +237,7 @@ impl Render for TearOffWindow {
             .items_center()
             .justify_between()
             .h(theme.scaled(TEAROFF_HEADER_PX))
-            .px(px(12.0))
+            .px(theme.space(Space::Md))
             .bg(theme.surface_subtle())
             .border_b_1()
             .border_color(theme.border_subtle())
@@ -214,16 +246,16 @@ impl Render for TearOffWindow {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(theme.space(Space::Sm))
                     .child(
                         div()
-                            .text_size(theme.scaled(12.0))
+                            .text_size(theme.type_px(TypeRole::Label))
                             .text_color(theme.tone_warning_fg())
                             .child(self.tab.glyph()),
                     )
                     .child(
                         div()
-                            .text_size(theme.scaled(13.0))
+                            .text_size(theme.type_px(TypeRole::Body))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme.ink_primary())
                             .child(SharedString::from(self.tab.title.clone())),
@@ -231,7 +263,7 @@ impl Render for TearOffWindow {
                     .child(
                         div()
                             .font_family(mono_font_family())
-                            .text_size(theme.scaled(11.0))
+                            .text_size(theme.type_px(TypeRole::Caption))
                             .text_color(theme.ink_muted())
                             .child(SharedString::from(format!("session {}", self.session_id))),
                     ),
@@ -240,14 +272,14 @@ impl Render for TearOffWindow {
                 div()
                     .id("tearoff-redock-btn")
                     .cursor_pointer()
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                    .px(theme.space(Space::Sm))
+                    .py(theme.space(Space::Xxs))
+                    .rounded(theme.radius(RadiusStep::Xs))
                     .border_1()
                     .border_color(theme.border_default())
                     .bg(theme.surface_base())
                     .hover(|s| s.bg(theme.control_highlight()))
-                    .text_size(theme.scaled(11.5))
+                    .text_size(theme.type_px(TypeRole::Caption))
                     .text_color(theme.ink_primary())
                     .child(SharedString::from(format!(
                         "Re-dock ({PRIMARY_MOD_LABEL}+Shift+O)"
@@ -274,6 +306,9 @@ impl Render for TearOffWindow {
             .font_family(ui_font_family())
             .bg(theme.surface_base())
             .text_color(theme.ink_body())
+            .on_action(cx.listener(|this, _: &OpenPalette, window, cx| {
+                this.toggle_palette(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleTearOff, window, cx| {
                 this.redock_and_close(window, cx);
             }))
@@ -311,7 +346,16 @@ impl Render for TearOffWindow {
                 let origin = WindowOrigin::TearOff(this.tear_off_id);
                 let mut handled = false;
                 this.store.update(cx, |s, cx| {
-                    if s.armed_confirmation
+                    if s.is_palette_open_in(origin) {
+                        if s.palette_actions_open {
+                            s.palette_actions_open = false;
+                        } else {
+                            s.close_palette();
+                        }
+                        handled = true;
+                        cx.notify();
+                    } else if s
+                        .armed_confirmation
                         .as_ref()
                         .is_some_and(|a| a.source_window == origin)
                     {
@@ -362,6 +406,7 @@ impl Render for TearOffWindow {
             }))
             .child(header)
             .child(body)
+            .child(self.palette.clone())
             .child(self.confirmation.clone())
     }
 }
@@ -458,8 +503,12 @@ pub fn execute_canonical_tear_off(
         }
         TearOffToggleOutcome::Closed { window_handle, .. } => {
             if let Some(handle) = window_handle {
-                // best-effort: OS window may already be closing.
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                // Defer `handle.update` so callers invoked inside the tear-off window's own
+                // event/palette handler never fail with a re-entrant window borrow error.
+                cx.defer(move |cx| {
+                    // best-effort: OS window may already be closing.
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                });
             }
         }
         TearOffToggleOutcome::NothingToTearOff => {}
@@ -587,8 +636,8 @@ pub fn render_tab_body(
     if let Some((bg, fg, msg)) = state_banner {
         root = root.child(
             div()
-                .px(px(12.0))
-                .py(px(6.0))
+                .px(theme.space(surco_tokens::Space::Md))
+                .py(theme.space(surco_tokens::Space::Sm))
                 .bg(bg)
                 .border_b_1()
                 .border_color(theme.border_subtle())
@@ -615,8 +664,8 @@ fn render_state_panel(
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(8.0))
-        .p(px(24.0))
+        .gap(theme.space(surco_tokens::Space::Sm))
+        .p(theme.space(surco_tokens::Space::Xl))
         .bg(theme.surface_base())
         .child(
             div()
@@ -636,9 +685,9 @@ fn render_state_panel(
             div()
                 .id("state-primary-action")
                 .cursor_pointer()
-                .mt(px(4.0))
-                .px(px(12.0))
-                .py(px(5.0))
+                .mt(theme.space(surco_tokens::Space::Xs))
+                .px(theme.space(surco_tokens::Space::Md))
+                .py(theme.space(surco_tokens::Space::Xs))
                 .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
                 .bg(theme.control_primary_bg())
                 .hover(|s| s.bg(theme.control_primary_highlight()))
@@ -675,17 +724,17 @@ fn render_session_pane(
         .flex()
         .flex_col()
         .overflow_y_scroll()
-        .p(px(16.0))
-        .gap(px(12.0))
+        .p(theme.space(surco_tokens::Space::Lg))
+        .gap(theme.space(surco_tokens::Space::Md))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(3.0))
+                .gap(theme.space(surco_tokens::Space::Xs))
                 .child(
                     div()
                         .font_family(mono_font_family())
-                        .text_size(theme.scaled(11.5))
+                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                         .text_color(theme.ink_muted())
                         .child(SharedString::from(format!(
                             "r/{} | workflow {} | rev {} | base {}",
@@ -711,13 +760,13 @@ fn render_session_pane(
     let mut route_col = div()
         .border_t_1()
         .border_color(theme.border_subtle())
-        .pt(px(10.0))
+        .pt(theme.space(surco_tokens::Space::Md))
         .flex()
         .flex_col()
-        .gap(px(4.0))
+        .gap(theme.space(surco_tokens::Space::Xs))
         .child(
             div()
-                .text_size(theme.scaled(11.0))
+                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.ink_muted())
                 .child("ROUTE"),
@@ -747,7 +796,7 @@ fn render_session_pane(
                 .child(
                     div()
                         .font_family(mono_font_family())
-                        .text_size(theme.scaled(11.5))
+                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                         .text_color(color)
                         .child(SharedString::from(format!(
                             "{} x{}",
@@ -762,9 +811,9 @@ fn render_session_pane(
         div()
             .border_t_1()
             .border_color(theme.border_subtle())
-            .pt(px(10.0))
+            .pt(theme.space(surco_tokens::Space::Md))
             .font_family(mono_font_family())
-            .text_size(theme.scaled(11.5))
+            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
             .text_color(theme.ink_muted())
             .child(SharedString::from(format!(
                 "Tokens: {} weighted / {} cap | Cache hit: {:.0}%",

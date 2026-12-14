@@ -257,7 +257,8 @@ nodes:
 
         let mut mcp = StdioMcpProcess::spawn(&proj, &["--socket", &sock, "mcp"]).await;
 
-        // 1. tools/list advertises hardened schemas (`execute`, `confirmation_token`, `format`).
+        // 1. tools/list advertises exact 1:1 parity with every non-internal protocol method
+        //    plus hardened schemas (`execute`, `confirmation_token`, `format`).
         mcp.send(&json!({
             "jsonrpc": "2.0",
             "id": 10,
@@ -268,6 +269,36 @@ nodes:
         let list = mcp.recv().await;
         assert_eq!(list["id"], 10);
         let tools = list["result"]["tools"].as_array().unwrap();
+        let advertised_names: std::collections::BTreeSet<String> = tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        let expected_names: std::collections::BTreeSet<String> =
+            yunta_protocol::methods::Method::ALL
+                .iter()
+                .copied()
+                .filter(|m| !m.is_internal())
+                .map(yunta_mcp::tool_name)
+                .collect();
+        assert_eq!(
+            advertised_names, expected_names,
+            "live MCP tools/list must match every non-internal yunta-protocol method 1:1"
+        );
+        let schema_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../protocol/schemas/methods.json");
+        let schema_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(&schema_path).unwrap()).unwrap();
+        let schema_public_tools: std::collections::BTreeSet<String> = schema_json["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| !entry["internal"].as_bool().unwrap_or(false))
+            .map(|entry| entry["mcp_tool"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            advertised_names, schema_public_tools,
+            "live MCP tools/list must match crates/protocol/schemas/methods.json 1:1"
+        );
         let prune_tool = tools.iter().find(|t| t["name"] == "run_prune").unwrap();
         assert_eq!(
             prune_tool["inputSchema"]["properties"]["execute"]["type"],

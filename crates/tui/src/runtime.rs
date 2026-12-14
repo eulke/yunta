@@ -9,7 +9,7 @@
 //! for clean `Ctrl+Z` suspend/resume.
 
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,7 @@ use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::Method;
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{RunView, RunViewSurface};
+use yunta_render::plan::{format_plan_review_message, PlanReviewMessage};
 
 use crate::backend::SurcoTtyBackend;
 use crate::editor::run_external_editor;
@@ -129,6 +130,9 @@ pub struct DaemonPerformer<T: TuiTransport + 'static> {
     pump_started: AtomicBool,
     watched_run: Arc<Mutex<Option<String>>>,
     watch_tx: mpsc::UnboundedSender<WatchRequest>,
+    resync_needed: Arc<AtomicBool>,
+    disconnect_epoch: Arc<AtomicU64>,
+    resync_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl<T: TuiTransport + 'static> DaemonPerformer<T> {
@@ -136,6 +140,9 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
     #[must_use]
     pub fn new(transport: Arc<T>, runtime: tokio::runtime::Handle) -> Self {
         let watched_run = Arc::new(Mutex::new(None));
+        let resync_needed = Arc::new(AtomicBool::new(false));
+        let disconnect_epoch = Arc::new(AtomicU64::new(0));
+        let resync_lock = Arc::new(tokio::sync::Mutex::new(()));
         let (watch_tx, mut watch_rx) = mpsc::unbounded_channel::<WatchRequest>();
 
         // Single serialized actor prevents rapid Run A -> B -> A switches from racing
@@ -175,6 +182,9 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
             pump_started: AtomicBool::new(false),
             watched_run,
             watch_tx,
+            resync_needed,
+            disconnect_epoch,
+            resync_lock,
         }
     }
 
@@ -199,6 +209,9 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
 
         let tx = Arc::clone(&self.transport);
         let watched = Arc::clone(&self.watched_run);
+        let resync_needed = Arc::clone(&self.resync_needed);
+        let disconnect_epoch = Arc::clone(&self.disconnect_epoch);
+        let resync_lock = Arc::clone(&self.resync_lock);
         let mail = news_tx.clone();
         self.runtime.spawn(async move {
             subscribe_global_topics(tx.as_ref()).await;
@@ -212,9 +225,20 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                             forward_notification(tx.as_ref(), &mut core, &mail, notif).await;
                         }
                         Ok(TransportEvent::Lagged(_)) => {
-                            resync_after_lag(tx.as_ref(), &watched, &mail).await;
+                            resync_after_lag(
+                                tx.as_ref(),
+                                &watched,
+                                &resync_needed,
+                                &disconnect_epoch,
+                                &resync_lock,
+                                true,
+                                &mail,
+                            )
+                            .await;
                         }
                         Ok(TransportEvent::Disconnected(reason)) => {
+                            disconnect_epoch.fetch_add(1, Ordering::AcqRel);
+                            resync_needed.store(true, Ordering::Release);
                             // best-effort: surface offline state cleanly if receiver is still live.
                             let _ = mail.send(News::ConnectionChanged {
                                 connected: false,
@@ -224,12 +248,33 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                         }
                         Ok(TransportEvent::Reconnected) => {
                             subscribe_global_topics(tx.as_ref()).await;
-                            resync_after_lag(tx.as_ref(), &watched, &mail).await;
+                            resubscribe_watched_run(tx.as_ref(), &watched).await;
+                            resync_after_lag(
+                                tx.as_ref(),
+                                &watched,
+                                &resync_needed,
+                                &disconnect_epoch,
+                                &resync_lock,
+                                true,
+                                &mail,
+                            )
+                            .await;
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            resync_after_lag(tx.as_ref(), &watched, &mail).await;
+                            resync_after_lag(
+                                tx.as_ref(),
+                                &watched,
+                                &resync_needed,
+                                &disconnect_epoch,
+                                &resync_lock,
+                                true,
+                                &mail,
+                            )
+                            .await;
                         }
                         Err(broadcast::error::RecvError::Closed) => {
+                            disconnect_epoch.fetch_add(1, Ordering::AcqRel);
+                            resync_needed.store(true, Ordering::Release);
                             // best-effort: surface offline state cleanly if receiver is still live.
                             let _ = mail.send(News::ConnectionChanged {
                                 connected: false,
@@ -247,9 +292,20 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                             forward_notification(tx.as_ref(), &mut core, &mail, notif).await;
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            resync_after_lag(tx.as_ref(), &watched, &mail).await;
+                            resync_after_lag(
+                                tx.as_ref(),
+                                &watched,
+                                &resync_needed,
+                                &disconnect_epoch,
+                                &resync_lock,
+                                true,
+                                &mail,
+                            )
+                            .await;
                         }
                         Err(broadcast::error::RecvError::Closed) => {
+                            disconnect_epoch.fetch_add(1, Ordering::AcqRel);
+                            resync_needed.store(true, Ordering::Release);
                             // best-effort: surface offline state cleanly if receiver is still live.
                             let _ = mail.send(News::ConnectionChanged {
                                 connected: false,
@@ -278,6 +334,29 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
         self.ensure_subscription_pump(news_tx);
         if let Some(run_id) = effect.target_run_id() {
             self.watch_run_topics(run_id.as_str().to_string(), None);
+        }
+        if matches!(effect, Effect::ListRuns { all: true })
+            && self.resync_needed.load(Ordering::Acquire)
+        {
+            let tx = Arc::clone(&self.transport);
+            let watched = Arc::clone(&self.watched_run);
+            let resync_needed = Arc::clone(&self.resync_needed);
+            let disconnect_epoch = Arc::clone(&self.disconnect_epoch);
+            let resync_lock = Arc::clone(&self.resync_lock);
+            let mail = news_tx.clone();
+            self.runtime.spawn(async move {
+                resync_after_lag(
+                    tx.as_ref(),
+                    &watched,
+                    &resync_needed,
+                    &disconnect_epoch,
+                    &resync_lock,
+                    false,
+                    &mail,
+                )
+                .await;
+            });
+            return;
         }
         let tx = Arc::clone(&self.transport);
         let watch_tx = self.watch_tx.clone();
@@ -315,25 +394,62 @@ async fn subscribe_global_topics(tx: &dyn TuiTransport) {
     let _ = tx.subscribe("initiatives", None).await;
 }
 
+async fn resubscribe_watched_run(tx: &dyn TuiTransport, watched_run: &Arc<Mutex<Option<String>>>) {
+    let watched = watched_run.lock().ok().and_then(|g| g.clone());
+    if let Some(run_id) = watched {
+        // best-effort: re-attach per-run live topic after reconnect.
+        let _ = tx.subscribe(&format!("run:{run_id}"), None).await;
+        // best-effort: re-attach per-run voice stream after reconnect.
+        let _ = tx.subscribe(&format!("run:{run_id}/voice"), None).await;
+    }
+}
+
 async fn resync_after_lag(
     tx: &dyn TuiTransport,
     watched_run: &Arc<Mutex<Option<String>>>,
+    resync_needed: &Arc<AtomicBool>,
+    disconnect_epoch: &Arc<AtomicU64>,
+    resync_lock: &Arc<tokio::sync::Mutex<()>>,
+    emit_connected_progress: bool,
     mail: &mpsc::UnboundedSender<News>,
 ) {
-    // best-effort: notify UI that a resync snapshot is in progress.
-    let _ = mail.send(News::ConnectionChanged {
-        connected: true,
-        resyncing: true,
-        detail: Some("Event stream lagged; resyncing snapshots.".to_string()),
-    });
+    let _serial_guard = resync_lock.lock().await;
+    let start_epoch = disconnect_epoch.load(Ordering::Acquire);
+    resync_needed.store(true, Ordering::Release);
+    if emit_connected_progress {
+        if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
+            return;
+        }
+        // best-effort: notify UI that a resync snapshot is in progress.
+        let _ = mail.send(News::ConnectionChanged {
+            connected: true,
+            resyncing: true,
+            detail: Some("Event stream lagged; resyncing snapshots.".to_string()),
+        });
+    }
     match tx.invoke(Method::RunList, json!({ "all": true })).await {
         Ok(val) => {
+            if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
+                resync_needed.store(true, Ordering::Release);
+                return;
+            }
             let news = Effect::ListRuns { all: true }.decode_response(val);
+            if matches!(news, News::Error(_)) {
+                resync_needed.store(true, Ordering::Release);
+                // best-effort: surface decode failure and stay in resyncing state.
+                let _ = mail.send(news);
+                return;
+            }
             // best-effort: receiver may close during shutdown.
             let _ = mail.send(news);
         }
         Err(err) => {
-            // Clear resyncing and surface offline/error status rather than sticking forever.
+            resync_needed.store(true, Ordering::Release);
+            if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
+                return;
+            }
+            // Clear resyncing and surface offline/error status rather than sticking forever,
+            // while keeping `resync_needed` true so pressing `r` once back online retries resync.
             // best-effort: receiver may close during shutdown.
             let _ = mail.send(News::ConnectionChanged {
                 connected: false,
@@ -345,45 +461,125 @@ async fn resync_after_lag(
             return;
         }
     }
-    if let Ok(val) = tx.invoke(Method::MergeQueueStatus, json!({})).await {
-        let news = Effect::GetMergeQueueStatus.decode_response(val);
-        // best-effort: receiver may close during shutdown.
-        let _ = mail.send(news);
+
+    let mut all_ok = true;
+    match tx.invoke(Method::MergeQueueStatus, json!({})).await {
+        Ok(val) => {
+            if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
+                resync_needed.store(true, Ordering::Release);
+                return;
+            }
+            let news = Effect::GetMergeQueueStatus.decode_response(val);
+            if matches!(news, News::Error(_)) {
+                all_ok = false;
+            }
+            // best-effort: receiver may close during shutdown.
+            let _ = mail.send(news);
+        }
+        Err(err) => {
+            if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
+                resync_needed.store(true, Ordering::Release);
+                return;
+            }
+            all_ok = false;
+            // best-effort: surface merge queue refresh failure while keeping resyncing active.
+            let _ = mail.send(News::Error(err));
+        }
     }
+
     let watched = watched_run.lock().ok().and_then(|g| g.clone());
     if let Some(run_id_str) = watched {
-        if let Ok(val) = tx
+        match tx
             .invoke(Method::RunGet, json!({ "run_id": run_id_str }))
             .await
         {
-            if let Ok(run) = serde_json::from_value::<RunView>(val) {
-                let open_dec_id = run.decisions.iter().find(|d| d.open).map(|d| d.id.clone());
-                let rid = run.id.clone();
-                // best-effort: refresh active_run after lag recovery.
-                let _ = mail.send(News::RunUpdated(run));
-                if let Some(dec_id) = open_dec_id {
-                    let dec_news = execute_effect(
-                        tx,
-                        Effect::GetDecision {
-                            run_id: rid,
-                            decision_id: dec_id,
-                        },
-                    )
-                    .await;
-                    // best-effort: refresh open plan_review BEFORE clearing resyncing guard.
-                    let _ = mail.send(dec_news);
+            Ok(val) => {
+                if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
+                    resync_needed.store(true, Ordering::Release);
+                    return;
+                }
+                match serde_json::from_value::<RunView>(val) {
+                    Ok(run) => {
+                        let open_dec_id =
+                            run.decisions.iter().find(|d| d.open).map(|d| d.id.clone());
+                        let rid = run.id.clone();
+                        // best-effort: refresh active_run after lag recovery.
+                        let _ = mail.send(News::RunUpdated(run));
+                        if let Some(dec_id) = open_dec_id {
+                            let dec_news = execute_effect(
+                                tx,
+                                Effect::GetDecision {
+                                    run_id: rid,
+                                    decision_id: dec_id,
+                                },
+                            )
+                            .await;
+                            if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
+                                resync_needed.store(true, Ordering::Release);
+                                return;
+                            }
+                            // Only actual RPC/decode errors keep global resync active; a moving run
+                            // whose decision snapshot returned `revision: None` keeps Plan Review
+                            // fail-closed without blocking lifecycle confirmations on other runs.
+                            if matches!(dec_news, News::Error(_)) {
+                                all_ok = false;
+                            }
+                            // best-effort: refresh open plan_review BEFORE clearing resyncing guard.
+                            let _ = mail.send(dec_news);
+                        }
+                    }
+                    Err(err) => {
+                        all_ok = false;
+                        // best-effort: report decode failure and keep resyncing active.
+                        let _ = mail.send(News::Error(ProtocolError::new(
+                            ErrorCode::Internal,
+                            Some("decode_response"),
+                            format!("failed to decode watched run during resync: {err}"),
+                        )));
+                    }
+                }
+            }
+            Err(err) => {
+                if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
+                    resync_needed.store(true, Ordering::Release);
+                    return;
+                }
+                // Missing/deleted run does not stall resync; transport or server errors do.
+                if err.code != ErrorCode::NotFound {
+                    all_ok = false;
+                    // best-effort: report watched run refresh failure and keep resyncing active.
+                    let _ = mail.send(News::Error(err));
                 }
             }
         }
     }
+
+    if disconnect_epoch.load(Ordering::Acquire) != start_epoch {
+        resync_needed.store(true, Ordering::Release);
+        return;
+    }
+
     // Clear `resyncing` ONLY AFTER run list, merge queue, watched run, and open decision
-    // snapshots have all been enqueued on the ordered FIFO channel.
-    // best-effort: receiver may close during shutdown.
-    let _ = mail.send(News::ConnectionChanged {
-        connected: true,
-        resyncing: false,
-        detail: None,
-    });
+    // refresh calls have ALL succeeded and been enqueued on the ordered FIFO channel.
+    if all_ok {
+        resync_needed.store(false, Ordering::Release);
+        // best-effort: receiver may close during shutdown.
+        let _ = mail.send(News::ConnectionChanged {
+            connected: true,
+            resyncing: false,
+            detail: None,
+        });
+    } else {
+        resync_needed.store(true, Ordering::Release);
+        // best-effort: keep resyncing active so confirmation stays blocked until refresh succeeds.
+        let _ = mail.send(News::ConnectionChanged {
+            connected: true,
+            resyncing: true,
+            detail: Some(format_plan_review_message(
+                PlanReviewMessage::ResyncIncomplete,
+            )),
+        });
+    }
 }
 
 async fn forward_notification(
@@ -470,8 +666,9 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
                         revision: rev_before,
                     };
                 }
-                // Fail-closed lower bound: never stamp with rev_after when revision moved mid-read.
-                last_dec = Some((dec, rev_before));
+                // Fail closed when revision moved mid-read or could not be verified:
+                // returning `None` keeps confirmation blocked until a bracketed snapshot lands.
+                last_dec = Some((dec, None));
             }
             if let Some((decision, revision)) = last_dec {
                 return News::DecisionLoaded { decision, revision };
@@ -500,13 +697,11 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
             };
             let rev_after = fetch_run_revision(transport, run_id).await;
             // Only advance the stamped review revision directly when exactly one event
-            // (our own note) landed; otherwise keep fail-closed `rev_before` (or `None`
-            // if the pre-note read failed) so TUI refreshes rather than stamping an
-            // unchecked post-note revision.
+            // (our own note) landed; otherwise fail closed with `None` so TUI disarms
+            // and refreshes rather than stamping a known-stale pre-note revision.
             let revision = match (rev_before, rev_after) {
                 (Some(before), Some(after)) if after == before.saturating_add(1) => Some(after),
-                (Some(before), _) => Some(before),
-                (None, _) => None,
+                _ => None,
             };
             return News::NoteSaved {
                 decision: dec,
@@ -517,23 +712,48 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
         Effect::GetWorkflowGraph {
             run_id: Some(rid), ..
         } => {
-            let rev_before = fetch_run_revision(transport, rid).await;
             let params = effect.to_rpc_params();
-            return match transport.invoke(Method::WorkflowGraph, params).await {
-                Ok(val) => match serde_json::from_value(val) {
-                    Ok(graph) => News::WorkflowGraphLoaded {
+            let mut last_graph: Option<(yunta_protocol::views::WorkflowGraphView, Option<u64>)> =
+                None;
+            for _ in 0..MAX_DECISION_SNAPSHOT_ATTEMPTS {
+                let rev_before = fetch_run_revision(transport, rid).await;
+                let val = match transport
+                    .invoke(Method::WorkflowGraph, params.clone())
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(err) => return News::Error(err),
+                };
+                let graph: yunta_protocol::views::WorkflowGraphView =
+                    match serde_json::from_value(val) {
+                        Ok(g) => g,
+                        Err(err) => {
+                            return News::Error(ProtocolError::new(
+                                ErrorCode::Internal,
+                                Some("decode_response"),
+                                format!("failed to decode workflow graph: {err}"),
+                            ));
+                        }
+                    };
+                let rev_after = fetch_run_revision(transport, rid).await;
+                if rev_before.is_some() && rev_before == rev_after {
+                    return News::WorkflowGraphLoaded {
                         run_id: Some(rid.clone()),
                         graph,
                         revision: rev_before,
-                    },
-                    Err(err) => News::Error(ProtocolError::new(
-                        ErrorCode::Internal,
-                        Some("decode_response"),
-                        format!("failed to decode workflow graph: {err}"),
-                    )),
-                },
-                Err(err) => News::Error(err),
-            };
+                    };
+                }
+                // Fail closed when revision moved mid-read: never stamp an unbracketed
+                // revision into `run_graph_revisions`.
+                last_graph = Some((graph, None));
+            }
+            if let Some((graph, revision)) = last_graph {
+                return News::WorkflowGraphLoaded {
+                    run_id: Some(rid.clone()),
+                    graph,
+                    revision,
+                };
+            }
         }
         _ => {}
     }
@@ -854,5 +1074,441 @@ fn suspend_and_recover(
             Ok(())
         }
         Err(err) => Err(TuiError::Io(err)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use yunta_domain::id::RunId;
+    use yunta_domain::merge_queue::MergeQueueMode;
+    use yunta_protocol::methods::MergeQueueStatusView;
+    use yunta_protocol::views::WorkflowGraphView;
+
+    struct ScriptedTransport {
+        mq_calls: AtomicUsize,
+        fail_first_mq: bool,
+        run_rev_calls: AtomicUsize,
+        mutate_rev_on_second_read: bool,
+        run_id: RunId,
+    }
+
+    impl TuiTransport for ScriptedTransport {
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            _params: Value,
+        ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
+            Box::pin(async move {
+                match method {
+                    Method::RunList => Ok(json!({ "items": [], "next": null })),
+                    Method::MergeQueueStatus => {
+                        let n = self.mq_calls.fetch_add(1, Ordering::SeqCst);
+                        if self.fail_first_mq && n == 0 {
+                            Err(ProtocolError::new(
+                                ErrorCode::Internal,
+                                Some("merge_queue"),
+                                "transient merge queue failure",
+                            ))
+                        } else {
+                            let view = MergeQueueStatusView {
+                                mode: MergeQueueMode::default(),
+                                paused: false,
+                                items: Vec::new(),
+                            };
+                            Ok(serde_json::to_value(view).expect("serialize merge queue view"))
+                        }
+                    }
+                    Method::RunGet => {
+                        let n = self.run_rev_calls.fetch_add(1, Ordering::SeqCst);
+                        let rev = if self.mutate_rev_on_second_read && n % 2 == 1 {
+                            2
+                        } else {
+                            1
+                        };
+                        let mut run = crate::state::seeded_app().runs[0].clone();
+                        run.id = self.run_id.clone();
+                        run.revision = rev;
+                        Ok(serde_json::to_value(run).expect("serialize run view"))
+                    }
+                    Method::WorkflowGraph => {
+                        let graph = WorkflowGraphView {
+                            workflow: "gated".to_string(),
+                            nodes: Vec::new(),
+                            edges: Vec::new(),
+                        };
+                        Ok(serde_json::to_value(graph).expect("serialize graph view"))
+                    }
+                    _ => Err(ProtocolError::new(
+                        ErrorCode::NotFound,
+                        None,
+                        "unexpected test method",
+                    )),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn resync_after_lag_keeps_resyncing_until_all_snapshots_succeed() {
+        let tx = ScriptedTransport {
+            mq_calls: AtomicUsize::new(0),
+            fail_first_mq: true,
+            run_rev_calls: AtomicUsize::new(0),
+            mutate_rev_on_second_read: false,
+            run_id: RunId::from_parts(1_700_000_000_000, 1),
+        };
+        let watched = Arc::new(Mutex::new(None));
+        let resync_needed = Arc::new(AtomicBool::new(false));
+        let disconnect_epoch = Arc::new(AtomicU64::new(0));
+        let resync_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let (mail_tx, mut mail_rx) = mpsc::unbounded_channel();
+
+        // First resync fails MergeQueueStatus -> resyncing MUST remain true.
+        resync_after_lag(
+            &tx,
+            &watched,
+            &resync_needed,
+            &disconnect_epoch,
+            &resync_lock,
+            true,
+            &mail_tx,
+        )
+        .await;
+        assert!(
+            resync_needed.load(Ordering::Acquire),
+            "resync_needed must stay true when MergeQueueStatus fails"
+        );
+        let mut last_conn = None;
+        while let Ok(news) = mail_rx.try_recv() {
+            if let News::ConnectionChanged {
+                connected,
+                resyncing,
+                ..
+            } = news
+            {
+                last_conn = Some((connected, resyncing));
+            }
+        }
+        assert_eq!(last_conn, Some((true, true)));
+
+        // Second resync succeeds on all calls -> resyncing clears to false.
+        resync_after_lag(
+            &tx,
+            &watched,
+            &resync_needed,
+            &disconnect_epoch,
+            &resync_lock,
+            false,
+            &mail_tx,
+        )
+        .await;
+        assert!(
+            !resync_needed.load(Ordering::Acquire),
+            "resync_needed must clear once all resync calls succeed"
+        );
+        while let Ok(news) = mail_rx.try_recv() {
+            if let News::ConnectionChanged {
+                connected,
+                resyncing,
+                ..
+            } = news
+            {
+                last_conn = Some((connected, resyncing));
+            }
+        }
+        assert_eq!(last_conn, Some((true, false)));
+    }
+
+    #[tokio::test]
+    async fn add_note_fails_closed_with_none_revision_when_run_revision_drifts() {
+        struct NoteDriftTransport {
+            run_id: RunId,
+            rev_calls: AtomicUsize,
+        }
+
+        impl TuiTransport for NoteDriftTransport {
+            fn invoke<'a>(
+                &'a self,
+                method: Method,
+                _params: Value,
+            ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
+                Box::pin(async move {
+                    match method {
+                        Method::RunGet => {
+                            let call = self.rev_calls.fetch_add(1, Ordering::SeqCst);
+                            // Pre-note read sees rev 5, post-note read sees rev 7 (concurrent event!).
+                            let rev = if call == 0 { 5 } else { 7 };
+                            let mut run = crate::state::seeded_app().runs[0].clone();
+                            run.id = self.run_id.clone();
+                            run.revision = rev;
+                            Ok(serde_json::to_value(run).expect("serialize run"))
+                        }
+                        Method::DecisionNote => {
+                            let mut dec = yunta_render::stories::sample_plan_review_decision();
+                            dec.run = self.run_id.clone();
+                            Ok(serde_json::to_value(dec).expect("serialize dec"))
+                        }
+                        _ => Err(ProtocolError::new(ErrorCode::NotFound, None, "unexpected")),
+                    }
+                })
+            }
+        }
+
+        let rid = RunId::from_parts(1_700_000_000_000, 9);
+        let dec = yunta_render::stories::sample_plan_review_decision();
+        let tx = NoteDriftTransport {
+            run_id: rid.clone(),
+            rev_calls: AtomicUsize::new(0),
+        };
+        let news = execute_effect(
+            &tx,
+            Effect::AddNote {
+                run_id: rid,
+                decision_id: dec.id,
+                part: yunta_domain::document::Part::Plan,
+                passage: None,
+                text: "Concurrent check".into(),
+                submission_id: 1,
+            },
+        )
+        .await;
+        assert!(
+            matches!(news, News::NoteSaved { revision: None, .. }),
+            "AddNote must return revision: None when post-note revision drifts instead of stamping stale rev_before: {news:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resync_clears_global_guard_even_when_open_decision_revision_is_moving() {
+        struct MovingDecisionTransport {
+            run_id: RunId,
+            rev_calls: AtomicUsize,
+        }
+
+        impl TuiTransport for MovingDecisionTransport {
+            fn invoke<'a>(
+                &'a self,
+                method: Method,
+                _params: Value,
+            ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
+                Box::pin(async move {
+                    match method {
+                        Method::RunList => Ok(json!({ "items": [], "next": null })),
+                        Method::MergeQueueStatus => {
+                            let st = MergeQueueStatusView {
+                                mode: MergeQueueMode::default(),
+                                paused: false,
+                                items: Vec::new(),
+                            };
+                            Ok(serde_json::to_value(st).expect("mq"))
+                        }
+                        Method::RunGet => {
+                            let n = self.rev_calls.fetch_add(1, Ordering::SeqCst) as u64;
+                            let mut run = crate::state::seeded_app().runs[0].clone();
+                            run.id = self.run_id.clone();
+                            run.revision = 10 + n;
+                            Ok(serde_json::to_value(run).expect("run"))
+                        }
+                        Method::DecisionGet => {
+                            let mut dec = yunta_render::stories::sample_plan_review_decision();
+                            dec.run = self.run_id.clone();
+                            Ok(serde_json::to_value(dec).expect("dec"))
+                        }
+                        _ => Err(ProtocolError::new(ErrorCode::NotFound, None, "unexpected")),
+                    }
+                })
+            }
+        }
+
+        let rid = RunId::from_parts(1_700_000_000_000, 10);
+        let tx = MovingDecisionTransport {
+            run_id: rid.clone(),
+            rev_calls: AtomicUsize::new(0),
+        };
+        let watched = Arc::new(Mutex::new(Some(rid.as_str().to_string())));
+        let resync_needed = Arc::new(AtomicBool::new(true));
+        let disconnect_epoch = Arc::new(AtomicU64::new(0));
+        let resync_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let (mail_tx, mut mail_rx) = mpsc::unbounded_channel();
+
+        resync_after_lag(
+            &tx,
+            &watched,
+            &resync_needed,
+            &disconnect_epoch,
+            &resync_lock,
+            true,
+            &mail_tx,
+        )
+        .await;
+        assert!(
+            !resync_needed.load(Ordering::Acquire),
+            "moving decision snapshot must not keep global resync_needed stuck true"
+        );
+        let mut saw_unverified_dec = false;
+        let mut last_conn = None;
+        while let Ok(news) = mail_rx.try_recv() {
+            match news {
+                News::DecisionLoaded { revision: None, .. } => saw_unverified_dec = true,
+                News::ConnectionChanged {
+                    connected,
+                    resyncing,
+                    ..
+                } => last_conn = Some((connected, resyncing)),
+                _ => {}
+            }
+        }
+        assert!(
+            saw_unverified_dec,
+            "Plan Review must still receive unverified DecisionLoaded"
+        );
+        assert_eq!(last_conn, Some((true, false)));
+    }
+
+    #[tokio::test]
+    async fn get_workflow_graph_brackets_run_revision_and_fails_closed_when_drifting() {
+        let rid = RunId::from_parts(1_700_000_000_000, 2);
+        let stable_tx = ScriptedTransport {
+            mq_calls: AtomicUsize::new(0),
+            fail_first_mq: false,
+            run_rev_calls: AtomicUsize::new(0),
+            mutate_rev_on_second_read: false,
+            run_id: rid.clone(),
+        };
+        let stable_news = execute_effect(
+            &stable_tx,
+            Effect::GetWorkflowGraph {
+                workflow: "gated".into(),
+                run_id: Some(rid.clone()),
+            },
+        )
+        .await;
+        assert!(matches!(
+            stable_news,
+            News::WorkflowGraphLoaded {
+                revision: Some(1),
+                ..
+            }
+        ));
+
+        let drifting_tx = ScriptedTransport {
+            mq_calls: AtomicUsize::new(0),
+            fail_first_mq: false,
+            run_rev_calls: AtomicUsize::new(0),
+            mutate_rev_on_second_read: true,
+            run_id: rid.clone(),
+        };
+        let drifting_news = execute_effect(
+            &drifting_tx,
+            Effect::GetWorkflowGraph {
+                workflow: "gated".into(),
+                run_id: Some(rid),
+            },
+        )
+        .await;
+        assert!(matches!(
+            drifting_news,
+            News::WorkflowGraphLoaded { revision: None, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn resync_after_lag_aborts_without_overwriting_offline_state_on_mid_flight_disconnect() {
+        struct MidFlightDisconnectTransport {
+            epoch: Arc<AtomicU64>,
+            bump_on: Method,
+        }
+
+        impl TuiTransport for MidFlightDisconnectTransport {
+            fn invoke<'a>(
+                &'a self,
+                method: Method,
+                _params: Value,
+            ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
+                Box::pin(async move {
+                    if method == self.bump_on {
+                        self.epoch.fetch_add(1, Ordering::AcqRel);
+                    }
+                    match method {
+                        Method::RunList => Ok(json!({ "items": [], "next": null })),
+                        Method::MergeQueueStatus => {
+                            let st = MergeQueueStatusView {
+                                mode: MergeQueueMode::default(),
+                                paused: false,
+                                items: Vec::new(),
+                            };
+                            Ok(serde_json::to_value(st).expect("mq"))
+                        }
+                        _ => Err(ProtocolError::new(ErrorCode::NotFound, None, "unexpected")),
+                    }
+                })
+            }
+        }
+
+        // Case 1: Disconnect arrives during `RunList` -> neither `RunsLoaded` nor `connected: true`
+        // may be emitted, and `resync_needed` stays true.
+        let epoch = Arc::new(AtomicU64::new(0));
+        let tx = MidFlightDisconnectTransport {
+            epoch: Arc::clone(&epoch),
+            bump_on: Method::RunList,
+        };
+        let watched = Arc::new(Mutex::new(None));
+        let resync_needed = Arc::new(AtomicBool::new(true));
+        let resync_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let (mail_tx, mut mail_rx) = mpsc::unbounded_channel();
+        resync_after_lag(
+            &tx,
+            &watched,
+            &resync_needed,
+            &epoch,
+            &resync_lock,
+            false,
+            &mail_tx,
+        )
+        .await;
+        assert!(
+            resync_needed.load(Ordering::Acquire),
+            "disconnect during RunList must keep resync_needed true"
+        );
+        assert!(
+            mail_rx.try_recv().is_err(),
+            "disconnect during RunList must emit no RunsLoaded or connected:true news"
+        );
+
+        // Case 2: Disconnect arrives during `MergeQueueStatus` -> final `connected: true`
+        // must NOT overwrite the offline state, and `resync_needed` stays true.
+        let tx_mq = MidFlightDisconnectTransport {
+            epoch: Arc::clone(&epoch),
+            bump_on: Method::MergeQueueStatus,
+        };
+        resync_after_lag(
+            &tx_mq,
+            &watched,
+            &resync_needed,
+            &epoch,
+            &resync_lock,
+            false,
+            &mail_tx,
+        )
+        .await;
+        assert!(
+            resync_needed.load(Ordering::Acquire),
+            "disconnect during MergeQueueStatus must keep resync_needed true"
+        );
+        while let Ok(news) = mail_rx.try_recv() {
+            assert!(
+                !matches!(
+                    news,
+                    News::ConnectionChanged {
+                        connected: true,
+                        ..
+                    }
+                ),
+                "disconnect mid-resync must never emit connected: true: {news:?}"
+            );
+        }
     }
 }

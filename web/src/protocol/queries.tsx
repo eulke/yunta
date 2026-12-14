@@ -51,6 +51,7 @@ export const queryKeys = {
   runReceipt: (runId: string) => ["runReceipt", runId] as const,
   runVerify: (runId: string) => ["runVerify", runId] as const,
   decision: (runId: string, decisionId: string) => ["decision", runId, decisionId] as const,
+  openedPlaces: (decisionId: string) => ["openedPlaces", decisionId] as const,
   workflows: ["workflows"] as const,
   workflowSource: (name: string, place?: WorkflowPlace | null) =>
     ["workflowSource", name, place ?? null] as const,
@@ -428,6 +429,31 @@ export function useDecision(params: DecisionGetParams) {
     queryFn: () => yuntaClient.call("decision.get", params),
     enabled: params.run_id.length > 0 && params.decision_id.length > 0,
     staleTime: 5_000,
+  });
+}
+
+export function useOpenedPlaces(decisionId: string, enabled: boolean) {
+  return useQuery({
+    queryKey: queryKeys.openedPlaces(decisionId),
+    queryFn: ({ signal }) => yuntaClient.getOpenedPlaces(decisionId, { signal }),
+    enabled: enabled && decisionId.length > 0,
+    staleTime: 0,
+    retry: false,
+  });
+}
+
+export function useRecordOpenedPlace() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ decisionId, place }: { decisionId: string; place: string }) =>
+      yuntaClient.recordOpenedPlace(decisionId, place),
+    onSuccess: (places, vars) => {
+      if (places !== null) {
+        queryClient.setQueryData<string[]>(queryKeys.openedPlaces(vars.decisionId), (prev) =>
+          Array.from(new Set([...(prev ?? []), ...places])),
+        );
+      }
+    },
   });
 }
 

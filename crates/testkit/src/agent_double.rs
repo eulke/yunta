@@ -13,8 +13,8 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, Notify};
 use yunta_domain::document::{
-    GateRecommendation, RecommendationDocument, SpecDocument, TaskChange, TaskCriterion, TaskItem,
-    TasksDocument,
+    GateRecommendation, QuestionItem, QuestionType, QuestionsDocument, RecommendationDocument,
+    SpecDocument, TaskChange, TaskCriterion, TaskItem, TasksDocument,
 };
 use yunta_domain::id::{GateId, OptionId, TaskId};
 use yunta_providers::declaration::{CapabilitySet, ProviderKind};
@@ -62,6 +62,10 @@ pub enum ProtocolTestMode {
     TurnEndedUsageOnly { input: u64, output: u64 },
     /// Block on turn 1 until [`SessionControl::send`] delivers a steer message or [`SessionControl::interrupt`] fires.
     WaitForSteerOrInterrupt,
+    /// On the first turn of the first session, invoke the `ask` tool with a three-question
+    /// [`QuestionsDocument`] (`Bool`, `Choice`, `Text`) to park on a real `DecisionKind::Questions`
+    /// decision, then fulfill normally on subsequent turns.
+    AskQuestions,
 }
 
 /// Shared observer recording every prompt and steer turn delivered to [`ProtocolTestProvider`].
@@ -280,6 +284,33 @@ impl ProviderRuntime for ProtocolTestProvider {
                                 .await;
                             continue;
                         }
+                        ProtocolTestMode::AskQuestions if ordinal == 0 && turn_num == 1 => {
+                            // best-effort: notify receiver if test session is still open.
+                            let _ = events_tx
+                                .send(SessionEvent::Voice {
+                                    delta: "asking clarifying questions\n".to_string(),
+                                })
+                                .await;
+                            if let Err(err) = ask_questions_via_socket(&spec).await {
+                                // best-effort: notify receiver if test session is still open.
+                                let _ = events_tx
+                                    .send(SessionEvent::Notice {
+                                        severity: "warn".to_string(),
+                                        message: err,
+                                    })
+                                    .await;
+                            }
+                            // best-effort: notify receiver if test session is still open.
+                            let _ = events_tx
+                                .send(SessionEvent::TurnEnded {
+                                    turn_id: turn.id,
+                                    stop_reason: StopReason::EndTurn,
+                                    usage: None,
+                                    response_text: "waiting for answers".to_string(),
+                                })
+                                .await;
+                            continue;
+                        }
                         _ => {}
                     }
 
@@ -338,6 +369,55 @@ impl ProviderRuntime for ProtocolTestProvider {
             })
         })
     }
+}
+
+#[cfg(unix)]
+async fn ask_questions_via_socket(spec: &SessionSpec) -> Result<(), String> {
+    let Some(sock) = &spec.mcp_socket else {
+        return Ok(());
+    };
+    let stream = tokio::net::UnixStream::connect(sock)
+        .await
+        .map_err(|e| format!("connect tool socket: {e}"))?;
+    let (rd, mut wr) = stream.into_split();
+    let mut reader = BufReader::new(rd);
+    let _init = rpc_roundtrip(
+        &mut reader,
+        &mut wr,
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "yunta-agent-double", "version": "0.1.0" }
+        }),
+    )
+    .await?;
+    wr.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .map_err(|e| format!("write initialized notification: {e}"))?;
+    wr.flush()
+        .await
+        .map_err(|e| format!("flush initialized notification: {e}"))?;
+
+    let payload = build_output_value("questions", &spec.tree, &BTreeMap::new());
+    let _resp = rpc_roundtrip(
+        &mut reader,
+        &mut wr,
+        2,
+        "tools/call",
+        json!({
+            "name": "ask",
+            "arguments": payload
+        }),
+    )
+    .await?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn ask_questions_via_socket(_spec: &SessionSpec) -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -601,6 +681,37 @@ fn build_output_value(ty: &str, tree: &Path, gate_menus: &BTreeMap<String, Vec<S
                 }
             }
             let doc = RecommendationDocument { gates };
+            serde_json::to_value(doc).unwrap_or_else(|_| json!({}))
+        }
+        "questions" => {
+            let doc = QuestionsDocument {
+                questions: vec![
+                    QuestionItem {
+                        id: TaskId::parse("q-bool").unwrap_or_else(|_| TaskId::example()),
+                        text: "Should empty input return an error?".to_string(),
+                        kind: QuestionType::Bool,
+                        values: Vec::new(),
+                        required: true,
+                        assumes: Some("true".to_string()),
+                    },
+                    QuestionItem {
+                        id: TaskId::parse("q-choice").unwrap_or_else(|_| TaskId::example()),
+                        text: "Select validation strictness".to_string(),
+                        kind: QuestionType::Choice,
+                        values: vec!["strict".to_string(), "lenient".to_string()],
+                        required: true,
+                        assumes: Some("strict".to_string()),
+                    },
+                    QuestionItem {
+                        id: TaskId::parse("q-text").unwrap_or_else(|_| TaskId::example()),
+                        text: "Target release note".to_string(),
+                        kind: QuestionType::Text,
+                        values: Vec::new(),
+                        required: true,
+                        assumes: None,
+                    },
+                ],
+            };
             serde_json::to_value(doc).unwrap_or_else(|_| json!({}))
         }
         "int" => json!(1),

@@ -1477,3 +1477,537 @@ async fn slack_confirmation_modal_detects_same_build_daemon_restart_via_instance
 
     bridge_srv.stop().await;
 }
+
+#[tokio::test]
+async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_places_gatelink() {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::time::Duration;
+    use yunta_bridge_slack::{
+        sign_slack_request, SlackBridgeConfig, SlackBridgeServer, SLACK_CONFIRM_LOCK_MS,
+    };
+    use yunta_domain::policy::OrgPolicy;
+    use yunta_protocol::methods::DecisionResolveParams;
+    use yunta_testkit::parity::{assert_canonical_event_logs_match, CanonicalizeOptions};
+
+    let (_tmp_a, disp_a) = setup_repo();
+    let (_tmp_b, disp_b) = setup_repo();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0);
+    disp_b
+        .policy()
+        .save_policy(
+            OrgPolicy {
+                trusted_identity_mapping: true,
+                no_self_approval: false,
+                ..Default::default()
+            },
+            now_ms,
+            None,
+            false,
+        )
+        .unwrap();
+    disp_b
+        .engine()
+        .set_active_policy(disp_b.policy().active_policy());
+    disp_b
+        .engine()
+        .set_identity_mapping("slack", "U_BOB", "oidc:bob@acme.test")
+        .unwrap();
+    disp_b
+        .engine()
+        .set_identity_mapping("slack", "U_CAROL", "oidc:carol@acme.test")
+        .unwrap();
+
+    let srv_a = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&disp_a))
+        .await
+        .unwrap();
+    let srv_b = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&disp_b))
+        .await
+        .unwrap();
+    let ep_a = srv_a.local_addr().to_string();
+    let ep_b = srv_b.local_addr().to_string();
+
+    let cli_starter_tok_a = disp_a
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "oidc:alice@acme.test".into(),
+            role: Role::Admin,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+    let cli_approver_tok_a = disp_a
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "oidc:bob@acme.test".into(),
+            role: Role::Admin,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+    let admin_tok_b = disp_b
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "oidc:alice@acme.test".into(),
+            role: Role::Admin,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+    let relay_tok_b = disp_b
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "slack-parity-relay".into(),
+            role: Role::BridgeRelay,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+
+    let req = RunRequest {
+        workflow: "review".into(),
+        request: Some("Slack canonical parity".into()),
+        inputs: BTreeMap::new(),
+        gates: BTreeMap::new(),
+        ask_always: false,
+        base: None,
+        with_changes: false,
+        runners: BTreeMap::new(),
+        idempotency_key: Some("slack-canonical-1".into()),
+    };
+
+    // Run A: CLI start (alice) + note & approve (bob, matching delegated Slack identity).
+    let mut cli_starter_a =
+        HttpClient::connect(&ep_a, &cli_starter_tok_a, "cli", "0.1.0", Surface::Cli)
+            .await
+            .unwrap();
+    let run_a: RunView = cli_starter_a.call("run.start", &req).await.unwrap();
+    let dec_a = run_a.decisions.iter().find(|d| d.open).unwrap().id.clone();
+    let mut cli_a = HttpClient::connect(&ep_a, &cli_approver_tok_a, "cli", "0.1.0", Surface::Cli)
+        .await
+        .unwrap();
+    let _: DecisionView = cli_a
+        .call(
+            "decision.note",
+            &DecisionNoteParams {
+                run_id: run_a.id.clone(),
+                decision_id: dec_a.clone(),
+                part: Part::Plan,
+                passage: None,
+                text: "Looks sharp from Slack.".into(),
+                delegated_actor: None,
+            },
+        )
+        .await
+        .unwrap();
+    let _: RunView = cli_a
+        .call(
+            "decision.resolve",
+            &DecisionResolveParams {
+                run_id: run_a.id.clone(),
+                decision_id: dec_a,
+                option: OptionId::parse("approve").unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
+                expected_revision: None,
+                delegated_actor: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Run B: started under Surface::Bridge, then exercised via Web GateLink + bidirectional
+    // `/internal/opened-places` + Slack slash `/yunta note` + Slack 2-step confirmation modal.
+    let mut starter_b = HttpClient::connect(
+        &ep_b,
+        &admin_tok_b,
+        "slack-starter",
+        "0.1.0",
+        Surface::Bridge,
+    )
+    .await
+    .unwrap();
+    let run_b: RunView = starter_b.call("run.start", &req).await.unwrap();
+    let dec_b = run_b.decisions.iter().find(|d| d.open).unwrap().id.clone();
+    let dec_view_b: DecisionView = starter_b
+        .call(
+            "decision.get",
+            &DecisionGetParams {
+                run_id: run_b.id.clone(),
+                decision_id: dec_b.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let first_task_place = dec_view_b
+        .plan
+        .as_ref()
+        .and_then(|p| p.tasks.first())
+        .map(|t| format!("task:{}", t.id))
+        .unwrap_or_else(|| "overview".into());
+
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // 1. Browser redeems GateLink for `oidc:bob@acme.test` landing on `/runs/:id/decisions/:decId?place=overview`.
+    let gate_tok = disp_b
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "oidc:bob@acme.test".into(),
+            role: Role::Approver,
+            project: None,
+            purpose: TokenPurpose::GateLink,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+    let redeem = http
+        .get(format!(
+            "http://{ep_b}/runs/{}/decisions/{}?t={gate_tok}&place=overview",
+            run_b.id, dec_b
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redeem.status().as_u16(), 303);
+    assert_eq!(
+        redeem
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("/runs/{}/decisions/{}?place=overview", run_b.id, dec_b).as_str())
+    );
+    let web_cookie = redeem
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .expect("yunta_session cookie")
+        .to_string();
+
+    // 2. Browser posts `first_task_place` via same-origin cookie `POST /internal/opened-places`.
+    let post_resp = http
+        .post(format!("http://{ep_b}/internal/opened-places"))
+        .header("origin", format!("http://{ep_b}"))
+        .header("cookie", &web_cookie)
+        .json(&serde_json::json!({
+            "decision_id": dec_b.as_str(),
+            "place": first_task_place,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_resp.status().as_u16(), 200);
+    assert!(
+        post_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("no-store")),
+        "POST /internal/opened-places must return Cache-Control: no-store"
+    );
+
+    // 3. BridgeRelay records an additional place (`risks`) for `("slack", "U_BOB")` -> Web cookie
+    //    `GET /internal/opened-places` immediately sees the union of all 3 places with `no-store`!
+    let relay_post = http
+        .post(format!("http://{ep_b}/internal/opened-places"))
+        .bearer_auth(&relay_tok_b)
+        .json(&serde_json::json!({
+            "decision_id": dec_b.as_str(),
+            "place": "risks",
+            "provider": "slack",
+            "external_user_id": "U_BOB",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(relay_post.status().as_u16(), 200);
+
+    let web_get = http
+        .get(format!(
+            "http://{ep_b}/internal/opened-places?decision_id={}",
+            dec_b.as_str()
+        ))
+        .header("cookie", &web_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_get.status().as_u16(), 200);
+    assert!(
+        web_get
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("no-store")),
+        "GET /internal/opened-places must return Cache-Control: no-store"
+    );
+    let web_places_json: serde_json::Value = web_get.json().await.unwrap();
+    let web_places: BTreeSet<String> = web_places_json["places"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert!(web_places.contains("overview"));
+    assert!(web_places.contains(&first_task_place));
+    assert!(web_places.contains("risks"));
+
+    // 4. Start SlackBridgeServer, post `/yunta note`, open confirmation modal (proving Web-opened
+    //    places are NOT listed as unopened in Slack!), wait arm lock, submit modal -> Finished!
+    let signing_secret = "slack-canonical-secret";
+    let clock_ms = Arc::new(AtomicI64::new(1_700_000_200_000));
+    let clock_c = Arc::clone(&clock_ms);
+    let bridge_client = HttpClient::connect(
+        &ep_b,
+        &relay_tok_b,
+        "bridge-slack-parity",
+        "0.1.0",
+        Surface::Bridge,
+    )
+    .await
+    .unwrap();
+    let bridge_srv = SlackBridgeServer::bind_with_clock(
+        SlackBridgeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            signing_secret: signing_secret.into(),
+            reader_name: "bridge-slack-parity".into(),
+            bot_user_id: "U_BOT".into(),
+            default_channel: "C_PAR".into(),
+            allowed_users: BTreeSet::from(["U_BOB".to_string(), "U_CAROL".to_string()]),
+            default_project_id: "default".into(),
+            default_workflow: "review".into(),
+            public_url: Some(format!("http://{ep_b}")),
+            poll_interval: Duration::from_secs(60),
+        },
+        bridge_client,
+        None,
+        Arc::new(move || clock_c.load(Ordering::SeqCst)),
+    )
+    .await
+    .unwrap();
+    let bridge_url = format!("http://{}", bridge_srv.local_addr());
+
+    // Post `/yunta note` via delegated BridgeRelay Slack adapter (`Surface::Bridge`,
+    // resolving `U_BOB` -> `oidc:bob@acme.test` with `relayed_by`).
+    let mut slack_adapter = SlackBridge::connect(&ep_b, &relay_tok_b, ["U_BOB".to_string()])
+        .await
+        .unwrap();
+    slack_adapter
+        .handle_inbound_with_actor(
+            SlackInboundEvent::SlashCommand {
+                slack_user: "U_BOB".into(),
+                run_id: run_b.id.clone(),
+                decision_id: Some(dec_b.clone()),
+                text: "/yunta note plan Looks sharp from Slack.".into(),
+            },
+            Some(yunta_protocol::methods::DelegatedActor {
+                provider: "slack".into(),
+                external_account_id: "U_BOB".into(),
+                webhook_event_id: "slack-parity-note-1".into(),
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Open Slack confirmation modal for `U_BOB` (who opened `overview` + `first_task_place`
+    // on Web and `risks` via relay) AND negative control `U_CAROL` (who opened 0 places!).
+    let all_places = yunta_bridge_slack::blocks::decision_review_places(&dec_view_b);
+    let total_places = all_places.len();
+    let bob_expected_opened = all_places
+        .iter()
+        .filter(|p| web_places.contains(p.as_str()))
+        .count();
+    assert!(
+        bob_expected_opened >= 2,
+        "expected Bob to have at least overview + first task opened, got {web_places:?} vs {all_places:?}"
+    );
+
+    let open_ts = clock_ms.load(Ordering::SeqCst) / 1_000;
+    let open_payload = serde_json::to_string(&serde_json::json!({
+        "type": "block_actions",
+        "user": { "id": "U_BOB" },
+        "trigger_id": "trig-open-1",
+        "actions": [{
+            "action_id": format!("yunta:decide:{dec_b}:approve"),
+            "value": format!("{}:{dec_b}:approve", run_b.id),
+            "action_ts": "1700000200.000000"
+        }]
+    }))
+    .unwrap();
+    let open_form = serde_urlencoded::to_string([("payload", open_payload.as_str())]).unwrap();
+    let open_sig = sign_slack_request(signing_secret, open_ts, open_form.as_bytes());
+    let open_resp = http
+        .post(format!("{bridge_url}/slack/interactions"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-slack-request-timestamp", open_ts.to_string())
+        .header("x-slack-signature", open_sig)
+        .body(open_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(open_resp.status().as_u16(), 200);
+    let open_json: serde_json::Value = open_resp.json().await.unwrap();
+    let modal_blocks = open_json["modal"]["blocks"]
+        .as_array()
+        .expect("modal blocks array");
+    let modal_str = serde_json::to_string(&open_json["modal"]).unwrap();
+    assert!(
+        modal_str.contains(&format!(
+            "*Reviewed places:* {bob_expected_opened}/{total_places}"
+        )),
+        "Bob's Slack confirmation modal must reflect Web-opened places ({bob_expected_opened}/{total_places}): {modal_str}"
+    );
+    let bob_unopened_text: String = modal_blocks
+        .iter()
+        .filter_map(|b| b.pointer("/text/text").and_then(|v| v.as_str()))
+        .filter(|t| t.contains("Unopened place"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !bob_unopened_text.contains("overview") && !bob_unopened_text.contains(&first_task_place),
+        "Bob's Slack modal must NOT list Web-opened `overview` or `{first_task_place}` as unopened: {bob_unopened_text}"
+    );
+
+    // Negative control: `U_CAROL` has NOT opened any place on Web, so her Slack modal MUST show
+    // `0/{total_places}` reviewed and list both `overview` and `first_task_place` as unopened.
+    let carol_payload = serde_json::to_string(&serde_json::json!({
+        "type": "block_actions",
+        "user": { "id": "U_CAROL" },
+        "trigger_id": "trig-open-carol",
+        "actions": [{
+            "action_id": format!("yunta:decide:{dec_b}:approve"),
+            "value": format!("{}:{dec_b}:approve", run_b.id),
+            "action_ts": "1700000200.000001"
+        }]
+    }))
+    .unwrap();
+    let carol_form = serde_urlencoded::to_string([("payload", carol_payload.as_str())]).unwrap();
+    let carol_sig = sign_slack_request(signing_secret, open_ts, carol_form.as_bytes());
+    let carol_resp = http
+        .post(format!("{bridge_url}/slack/interactions"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-slack-request-timestamp", open_ts.to_string())
+        .header("x-slack-signature", carol_sig)
+        .body(carol_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(carol_resp.status().as_u16(), 200);
+    let carol_json: serde_json::Value = carol_resp.json().await.unwrap();
+    let carol_blocks = carol_json["modal"]["blocks"]
+        .as_array()
+        .expect("Carol modal blocks");
+    let carol_modal_str = serde_json::to_string(&carol_json["modal"]).unwrap();
+    assert!(
+        carol_modal_str.contains(&format!("*Reviewed places:* 0/{total_places}")),
+        "Unopened user Carol must show 0/{total_places} reviewed places: {carol_modal_str}"
+    );
+    let carol_unopened_text: String = carol_blocks
+        .iter()
+        .filter_map(|b| b.pointer("/text/text").and_then(|v| v.as_str()))
+        .filter(|t| t.contains("Unopened place"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        carol_unopened_text.contains("overview") && carol_unopened_text.contains(&first_task_place),
+        "Unopened user Carol must list both `overview` and `{first_task_place}` under Unopened places: {carol_unopened_text}"
+    );
+
+    let meta = open_json["modal"]["private_metadata"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Advance past arm lock and submit Slack confirmation modal -> resolves decision!
+    clock_ms.fetch_add(SLACK_CONFIRM_LOCK_MS + 100, Ordering::SeqCst);
+    let sub_ts = clock_ms.load(Ordering::SeqCst) / 1_000;
+    let sub_payload = serde_json::to_string(&serde_json::json!({
+        "type": "view_submission",
+        "user": { "id": "U_BOB" },
+        "view": {
+            "callback_id": "yunta:confirm",
+            "private_metadata": meta,
+            "state": {
+                "values": {
+                    "unopened_ack": {
+                        "ack": {
+                            "selected_options": [{ "value": "ack" }]
+                        }
+                    }
+                }
+            }
+        }
+    }))
+    .unwrap();
+    let sub_form = serde_urlencoded::to_string([("payload", sub_payload.as_str())]).unwrap();
+    let sub_sig = sign_slack_request(signing_secret, sub_ts, sub_form.as_bytes());
+    let sub_resp = http
+        .post(format!("{bridge_url}/slack/interactions"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-slack-request-timestamp", sub_ts.to_string())
+        .header("x-slack-signature", sub_sig)
+        .body(sub_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        sub_resp.status().as_u16(),
+        200,
+        "Slack modal confirm failed: {}",
+        sub_resp.text().await.unwrap_or_default()
+    );
+
+    let evs_a = disp_a.engine().events_for_run(&run_a.id).unwrap();
+    let evs_b = disp_b.engine().events_for_run(&run_b.id).unwrap();
+    let slack_noted = evs_b
+        .iter()
+        .find(|e| matches!(e.body, EventBody::DecisionNoted { .. }))
+        .expect("Slack DecisionNoted");
+    assert_eq!(slack_noted.actor.via, Surface::Bridge);
+    assert_eq!(slack_noted.actor.id, "oidc:bob@acme.test");
+    assert!(
+        slack_noted.actor.relayed_by.is_some(),
+        "delegated Slack `/yunta note` must record relayed_by"
+    );
+    let slack_resolved = evs_b
+        .iter()
+        .find(|e| matches!(e.body, EventBody::DecisionResolved { .. }))
+        .expect("Slack DecisionResolved");
+    assert_eq!(slack_resolved.actor.via, Surface::Bridge);
+    assert_eq!(slack_resolved.actor.id, "oidc:bob@acme.test");
+    assert!(
+        slack_resolved.actor.relayed_by.is_some(),
+        "Slack modal resolve must record relayed_by"
+    );
+
+    assert_canonical_event_logs_match(
+        "cli",
+        &evs_a,
+        Surface::Cli,
+        "slack_bridge",
+        &evs_b,
+        Surface::Bridge,
+        CanonicalizeOptions {
+            normalize_timestamps: false,
+            normalize_relayed_by: true,
+        },
+    );
+
+    bridge_srv.stop().await;
+    srv_a.stop().await;
+    srv_b.stop().await;
+}

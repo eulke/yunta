@@ -5,11 +5,15 @@
 //! `PolicyOff` notices and `ReadOnly` mutation locks) and renders Health
 //! telemetry with GPU `PathBuilder` charts paired with a tabular toggle.
 
+use std::time::{Duration, Instant};
+
 use gpui::{
     canvas, div, point, prelude::*, px, App, Bounds, Context, Entity, FocusHandle, Focusable, Hsla,
     PathBuilder, Pixels, Render, SharedString, Window,
 };
+use surco_tokens::{RadiusStep, Space, TypeRole};
 use yunta_domain::event::RunStatus;
+use yunta_domain::id::RunId;
 use yunta_domain::initiative::{InitiativeStageStatus, InitiativeState};
 use yunta_domain::knowledge::{KnowledgeMode, KnowledgeSourceKind};
 use yunta_domain::learning::LearningProposalStatus;
@@ -26,7 +30,7 @@ use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::workspace::{
     format_run_status, run_status_glyph, ConfigScope, DesktopStore, FactorySection,
-    OperationalState, WorkSubtab,
+    OperationalState, WorkSubtab, CONFIRMATION_ARM_LOCK_MS,
 };
 
 /// Top header strip height inside factory control-plane views (`36px`).
@@ -38,6 +42,19 @@ const HEALTH_CHART_HEIGHT_PX: f32 = 64.0;
 /// Maximum highlighted lines displayed in the Settings YAML preview (`300` lines).
 const MAX_SETTINGS_PREVIEW_LINES: usize = 300;
 
+/// Two-step inline confirmation arm for destructive control-plane mutations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingDestructiveAction {
+    /// Stops an active or waiting run.
+    StopRun(RunId),
+    /// Evicts a queued pull request from the merge queue.
+    EvictQueueItem(String),
+    /// Aborts a multi-repository initiative.
+    AbortInitiative(String),
+    /// Overwrites a conflicting configuration scope with the current draft.
+    OverwriteConfig(ConfigScope),
+}
+
 /// Stateful GPUI entity rendering all six on-demand factory control-plane views.
 pub struct FactoryWorkspaceView {
     store: Entity<DesktopStore>,
@@ -48,6 +65,8 @@ pub struct FactoryWorkspaceView {
     settings_input: Entity<TextInput>,
     last_settings_scope: ConfigScope,
     last_settings_yaml: String,
+    pending_destructive: Option<(PendingDestructiveAction, Instant)>,
+    _destructive_unlock_task: Option<gpui::Task<()>>,
 }
 
 impl Focusable for FactoryWorkspaceView {
@@ -127,6 +146,7 @@ impl FactoryWorkspaceView {
                 .update(cx, |i, _| i.set_theme(theme));
             this.settings_input.update(cx, |i, _| i.set_theme(theme));
             this.sync_settings_input(cx);
+            this.prune_stale_destructive_arm(cx);
             cx.notify();
         })
         .detach();
@@ -140,15 +160,162 @@ impl FactoryWorkspaceView {
             settings_input,
             last_settings_scope: ConfigScope::Project,
             last_settings_yaml: String::new(),
+            pending_destructive: None,
+            _destructive_unlock_task: None,
         }
     }
 
     /// Binds this entity to `section` and keeps Settings editor state synchronized.
     pub fn bind_section(&mut self, section: FactorySection, cx: &mut Context<Self>) {
+        if self.active_section != section {
+            self.disarm_destructive();
+        }
         self.active_section = section;
         if section == FactorySection::Settings {
             self.sync_settings_input(cx);
         }
+    }
+
+    /// Arms a two-step inline confirmation for `action` with a minimum arm-lock window.
+    pub fn arm_destructive(&mut self, action: PendingDestructiveAction, cx: &mut Context<Self>) {
+        self.pending_destructive = Some((action, Instant::now()));
+        self._destructive_unlock_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(CONFIRMATION_ARM_LOCK_MS + 10))
+                .await;
+            // best-effort: factory view may have been dropped before the lock window elapsed.
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }));
+        cx.notify();
+    }
+
+    /// Disarms any pending destructive inline confirmation.
+    pub fn disarm_destructive(&mut self) {
+        self.pending_destructive = None;
+        self._destructive_unlock_task = None;
+    }
+
+    /// Returns the currently armed destructive action, if any.
+    pub fn armed_destructive(&self) -> Option<&PendingDestructiveAction> {
+        self.pending_destructive.as_ref().map(|(a, _)| a)
+    }
+
+    /// Returns the timestamp when the current destructive action was armed, if any.
+    pub fn armed_destructive_at(&self) -> Option<Instant> {
+        self.pending_destructive.as_ref().map(|(_, at)| *at)
+    }
+
+    fn armed_state_for(&self, action: &PendingDestructiveAction) -> Option<bool> {
+        self.pending_destructive
+            .as_ref()
+            .filter(|(a, _)| a == action)
+            .map(|(_, at)| at.elapsed() >= Duration::from_millis(CONFIRMATION_ARM_LOCK_MS))
+    }
+
+    fn is_destructive_target_valid(&self, action: &PendingDestructiveAction, cx: &App) -> bool {
+        let s = self.store.read(cx);
+        if matches!(s.operational_state, OperationalState::ReadOnly(_)) {
+            return false;
+        }
+        match action {
+            PendingDestructiveAction::StopRun(rid) => {
+                self.active_section == FactorySection::Work
+                    && s.work_subtab == WorkSubtab::Runs
+                    && s.runs.iter().any(|r| {
+                        &r.id == rid && matches!(r.status, RunStatus::Running | RunStatus::Waiting)
+                    })
+            }
+            PendingDestructiveAction::EvictQueueItem(item_id) => {
+                self.active_section == FactorySection::Work
+                    && s.work_subtab == WorkSubtab::MergeQueue
+                    && s.merge_queue
+                        .as_ref()
+                        .is_some_and(|mq| mq.items.iter().any(|it| &it.item_id == item_id))
+            }
+            PendingDestructiveAction::AbortInitiative(init_id) => {
+                self.active_section == FactorySection::Work
+                    && s.work_subtab == WorkSubtab::Initiatives
+                    && s.initiatives.iter().any(|it| &it.id == init_id)
+            }
+            PendingDestructiveAction::OverwriteConfig(scope) => {
+                self.active_section == FactorySection::Settings
+                    && s.active_settings_scope == *scope
+                    && s.config_editors
+                        .get(scope)
+                        .is_some_and(|e| !e.read_only && e.conflict_notice.is_some())
+            }
+        }
+    }
+
+    fn prune_stale_destructive_arm(&mut self, cx: &App) {
+        if let Some((ref action, _)) = self.pending_destructive {
+            if !self.is_destructive_target_valid(action, cx) {
+                self.disarm_destructive();
+            }
+        }
+    }
+
+    /// Executes an armed destructive confirmation if the arm-lock delay elapsed and target holds.
+    pub fn try_confirm_destructive(
+        &mut self,
+        expected: &PendingDestructiveAction,
+        now: Instant,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((ref armed_action, armed_at)) = self.pending_destructive else {
+            return false;
+        };
+        if armed_action != expected {
+            return false;
+        }
+        if now.saturating_duration_since(armed_at) < Duration::from_millis(CONFIRMATION_ARM_LOCK_MS)
+        {
+            return false;
+        }
+        if !self.is_destructive_target_valid(expected, cx) {
+            self.disarm_destructive();
+            cx.notify();
+            return false;
+        }
+        let action = expected.clone();
+        self.disarm_destructive();
+        match action {
+            PendingDestructiveAction::StopRun(run_id) => {
+                self.connection.update(cx, |c, cx| {
+                    c.run_lifecycle_action(Method::RunStop, run_id, cx)
+                });
+            }
+            PendingDestructiveAction::EvictQueueItem(item_id) => {
+                self.connection.update(cx, |c, cx| {
+                    c.merge_queue_action(Method::MergeQueueEvict, item_id, cx)
+                });
+            }
+            PendingDestructiveAction::AbortInitiative(init_id) => {
+                self.connection.update(cx, |c, cx| {
+                    c.initiative_action(Method::InitiativeAbort, init_id, cx)
+                });
+            }
+            PendingDestructiveAction::OverwriteConfig(scope) => {
+                let save_req = self.store.read(cx).config_editors.get(&scope).map(|ed| {
+                    let expected_rev = match &ed.conflict_found_revision {
+                        Some(Some(r)) => ExpectedRevision::Revision { sha256: r.clone() },
+                        Some(None) => ExpectedRevision::Absent,
+                        None => match &ed.revision {
+                            Some(r) => ExpectedRevision::Revision { sha256: r.clone() },
+                            None => ExpectedRevision::Absent,
+                        },
+                    };
+                    (ed.draft_source.clone(), expected_rev)
+                });
+                if let Some((draft, expected_rev)) = save_req {
+                    self.connection.update(cx, |c, cx| {
+                        c.save_config_scope(scope, draft, expected_rev, cx)
+                    });
+                }
+            }
+        }
+        cx.notify();
+        true
     }
 
     fn sync_settings_input(&mut self, cx: &mut Context<Self>) {
@@ -192,7 +359,7 @@ impl FactoryWorkspaceView {
             .items_center()
             .justify_between()
             .h(theme.scaled(FACTORY_HEADER_PX))
-            .px(px(12.0))
+            .px(theme.space(surco_tokens::Space::Md))
             .bg(theme.surface_subtle())
             .border_b_1()
             .border_color(theme.border_subtle())
@@ -201,7 +368,7 @@ impl FactoryWorkspaceView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(theme.space(surco_tokens::Space::Xs))
                     .children(FactorySection::ALL.into_iter().map(|sec| {
                         let active = sec == cur;
                         div()
@@ -210,8 +377,8 @@ impl FactoryWorkspaceView {
                                 sec.label().to_ascii_lowercase()
                             )))
                             .cursor_pointer()
-                            .px(px(8.0))
-                            .py(px(3.0))
+                            .px(theme.space(surco_tokens::Space::Sm))
+                            .py(theme.space(surco_tokens::Space::Xs))
                             .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                             .bg(if active {
                                 theme.control_selected()
@@ -275,9 +442,9 @@ impl FactoryWorkspaceView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
-            .px(px(14.0))
-            .py(px(8.0))
+            .gap(theme.space(surco_tokens::Space::Sm))
+            .px(theme.space(surco_tokens::Space::Lg))
+            .py(theme.space(surco_tokens::Space::Sm))
             .border_b_1()
             .border_color(theme.border_subtle())
             .children(
@@ -303,8 +470,8 @@ impl FactoryWorkspaceView {
                     div()
                         .id(SharedString::from(format!("work-subtab-{slug}")))
                         .cursor_pointer()
-                        .px(px(9.0))
-                        .py(px(3.0))
+                        .px(theme.space(surco_tokens::Space::Sm))
+                        .py(theme.space(surco_tokens::Space::Xs))
                         .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                         .bg(if active {
                             theme.control_selected()
@@ -321,6 +488,7 @@ impl FactoryWorkspaceView {
                         .text_color(theme.ink_primary())
                         .child(SharedString::from(label))
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            this.disarm_destructive();
                             this.store.update(cx, |s, cx| {
                                 s.work_subtab = tab;
                                 cx.notify();
@@ -338,21 +506,25 @@ impl FactoryWorkspaceView {
                     (Some(RunStatus::Stopped), "Stopped"),
                     (Some(RunStatus::Finished), "Finished"),
                 ];
-                let filter_bar = div().flex().flex_row().gap(px(6.0)).pb(px(8.0)).children(
-                    filters.into_iter().map(|(st_opt, lbl)| {
+                let filter_bar = div()
+                    .flex()
+                    .flex_row()
+                    .gap(theme.space(surco_tokens::Space::Sm))
+                    .pb(theme.space(surco_tokens::Space::Sm))
+                    .children(filters.into_iter().map(|(st_opt, lbl)| {
                         let active = status_filter == st_opt;
                         div()
                             .id(SharedString::from(format!("work-filter-{lbl}")))
                             .cursor_pointer()
-                            .px(px(7.0))
-                            .py(px(2.0))
+                            .px(theme.space(surco_tokens::Space::Sm))
+                            .py(theme.space(surco_tokens::Space::Xxs))
                             .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                             .bg(if active {
                                 theme.control_selected()
                             } else {
                                 theme.surface_subtle()
                             })
-                            .text_size(theme.scaled(11.5))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(if active {
                                 theme.ink_primary()
                             } else {
@@ -365,19 +537,22 @@ impl FactoryWorkspaceView {
                                     cx.notify();
                                 });
                             }))
-                    }),
-                );
+                    }));
 
                 let filtered: Vec<_> = runs
                     .into_iter()
                     .filter(|r| status_filter.is_none_or(|f| r.status == f))
                     .collect();
 
-                let mut rows = div().flex().flex_col().gap(px(6.0)).child(filter_bar);
+                let mut rows = div()
+                    .flex()
+                    .flex_col()
+                    .gap(theme.space(surco_tokens::Space::Sm))
+                    .child(filter_bar);
                 if filtered.is_empty() {
                     rows = rows.child(
                         div()
-                            .py(px(16.0))
+                            .py(theme.space(surco_tokens::Space::Lg))
                             .text_size(theme.scaled(12.5))
                             .text_color(theme.ink_muted())
                             .child("No runs match the active status filter."),
@@ -406,7 +581,7 @@ impl FactoryWorkspaceView {
                             div()
                                 .id(SharedString::from(format!("work-run-{}", run.id)))
                                 .cursor_pointer()
-                                .p(px(10.0))
+                                .p(theme.space(surco_tokens::Space::Md))
                                 .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
                                 .bg(theme.surface_raised())
                                 .border_1()
@@ -416,7 +591,7 @@ impl FactoryWorkspaceView {
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(10.0))
+                                .gap(theme.space(surco_tokens::Space::Md))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.store.update(cx, |s, cx| {
                                         s.switch_session(&rid_open);
@@ -430,23 +605,27 @@ impl FactoryWorkspaceView {
                                         .flex_1()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(2.0))
+                                        .gap(theme.space(surco_tokens::Space::Xxs))
                                         .child(
                                             div()
                                                 .flex()
                                                 .flex_row()
                                                 .items_center()
-                                                .gap(px(6.0))
+                                                .gap(theme.space(surco_tokens::Space::Sm))
                                                 .child(
                                                     div()
                                                         .text_color(status_col)
-                                                        .text_size(theme.scaled(11.5))
+                                                        .text_size(theme.type_px(
+                                                            surco_tokens::TypeRole::Caption,
+                                                        ))
                                                         .child(run_status_glyph(run.status)),
                                                 )
                                                 .child(
                                                     div()
                                                         .font_family(mono_font_family())
-                                                        .text_size(theme.scaled(11.5))
+                                                        .text_size(theme.type_px(
+                                                            surco_tokens::TypeRole::Caption,
+                                                        ))
                                                         .text_color(theme.ink_muted())
                                                         .child(SharedString::from(format!(
                                                             "r/{} | {}",
@@ -465,7 +644,9 @@ impl FactoryWorkspaceView {
                                         .child(
                                             div()
                                                 .font_family(mono_font_family())
-                                                .text_size(theme.scaled(11.0))
+                                                .text_size(
+                                                    theme.type_px(surco_tokens::TypeRole::Caption),
+                                                )
                                                 .text_color(theme.ink_muted())
                                                 .child(SharedString::from(format!(
                                                     "{} | branch {} | {} weighted tokens",
@@ -479,24 +660,57 @@ impl FactoryWorkspaceView {
                                     div()
                                         .flex()
                                         .flex_row()
-                                        .gap(px(5.0))
+                                        .gap(theme.space(surco_tokens::Space::Xs))
                                         .when(is_running_or_waiting, |r| {
-                                            r.child(small_btn(
-                                                &format!("work-stop-{}", run.id),
-                                                "Stop",
-                                                !is_readonly,
-                                                theme,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.connection.update(cx, |c, cx| {
-                                                        c.run_lifecycle_action(
-                                                            Method::RunStop,
-                                                            rid_stop.clone(),
+                                            let action =
+                                                PendingDestructiveAction::StopRun(rid_stop.clone());
+                                            if let Some(unlocked) = self.armed_state_for(&action) {
+                                                let action_confirm = action.clone();
+                                                r.child(small_btn(
+                                                    &format!("work-stop-cancel-{}", run.id),
+                                                    "Cancel",
+                                                    true,
+                                                    theme,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.disarm_destructive();
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(small_btn(
+                                                    &format!("work-stop-confirm-{}", run.id),
+                                                    if unlocked {
+                                                        "Confirm Stop"
+                                                    } else {
+                                                        "Wait 0.4s..."
+                                                    },
+                                                    !is_readonly && unlocked,
+                                                    theme,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.try_confirm_destructive(
+                                                            &action_confirm,
+                                                            Instant::now(),
                                                             cx,
-                                                        )
-                                                    });
-                                                }),
-                                            ))
+                                                        );
+                                                    }),
+                                                ))
+                                            } else {
+                                                let action_arm = action;
+                                                r.child(small_btn(
+                                                    &format!("work-stop-{}", run.id),
+                                                    "Stop",
+                                                    !is_readonly,
+                                                    theme,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.arm_destructive(
+                                                            action_arm.clone(),
+                                                            cx,
+                                                        );
+                                                    }),
+                                                ))
+                                            }
                                         })
                                         .when(is_stopped, |r| {
                                             r.child(small_btn(
@@ -523,7 +737,10 @@ impl FactoryWorkspaceView {
                 rows.into_any_element()
             }
             WorkSubtab::MergeQueue => {
-                let mut mq_col = div().flex().flex_col().gap(px(8.0));
+                let mut mq_col = div()
+                    .flex()
+                    .flex_col()
+                    .gap(theme.space(surco_tokens::Space::Sm));
                 if let Some(mq) = merge_queue {
                     let mode_label = match mq.mode {
                         MergeQueueMode::PrApiStrict => "PR API Strict",
@@ -531,16 +748,21 @@ impl FactoryWorkspaceView {
                         MergeQueueMode::ManualPrMerge => "Manual PR Merge",
                     };
                     mq_col = mq_col.child(
-                        div().flex().flex_row().items_center().gap(px(8.0)).child(
-                            div()
-                                .font_family(mono_font_family())
-                                .text_size(theme.scaled(12.0))
-                                .text_color(theme.ink_primary())
-                                .child(SharedString::from(format!(
-                                    "Merge Queue Mode: {mode_label}{}",
-                                    if mq.paused { " (PAUSED)" } else { "" }
-                                ))),
-                        ),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(theme.space(surco_tokens::Space::Sm))
+                            .child(
+                                div()
+                                    .font_family(mono_font_family())
+                                    .text_size(theme.scaled(12.0))
+                                    .text_color(theme.ink_primary())
+                                    .child(SharedString::from(format!(
+                                        "Merge Queue Mode: {mode_label}{}",
+                                        if mq.paused { " (PAUSED)" } else { "" }
+                                    ))),
+                            ),
                     );
                     if mq.items.is_empty() {
                         mq_col = mq_col.child(
@@ -557,7 +779,7 @@ impl FactoryWorkspaceView {
                         let state_str = format_mq_state(item.state);
                         mq_col = mq_col.child(
                             div()
-                                .p(px(10.0))
+                                .p(theme.space(surco_tokens::Space::Md))
                                 .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
                                 .bg(theme.surface_raised())
                                 .border_1()
@@ -570,7 +792,7 @@ impl FactoryWorkspaceView {
                                     div()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(2.0))
+                                        .gap(theme.space(surco_tokens::Space::Xxs))
                                         .child(
                                             div()
                                                 .font_family(mono_font_family())
@@ -588,7 +810,9 @@ impl FactoryWorkspaceView {
                                         .child(
                                             div()
                                                 .font_family(mono_font_family())
-                                                .text_size(theme.scaled(11.0))
+                                                .text_size(
+                                                    theme.type_px(surco_tokens::TypeRole::Caption),
+                                                )
                                                 .text_color(theme.ink_muted())
                                                 .child(SharedString::from(format!(
                                                     "project {} | repairs: {}{}",
@@ -606,7 +830,7 @@ impl FactoryWorkspaceView {
                                     div()
                                         .flex()
                                         .flex_row()
-                                        .gap(px(5.0))
+                                        .gap(theme.space(surco_tokens::Space::Xs))
                                         .child(small_btn(
                                             &format!("mq-pause-{}", item.item_id),
                                             "Pause",
@@ -637,21 +861,72 @@ impl FactoryWorkspaceView {
                                                 });
                                             }),
                                         ))
-                                        .child(small_btn(
-                                            &format!("mq-evict-{}", item.item_id),
-                                            "Evict",
-                                            !is_readonly,
-                                            theme,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.connection.update(cx, |c, cx| {
-                                                    c.merge_queue_action(
-                                                        Method::MergeQueueEvict,
+                                        .when(
+                                            self.armed_state_for(
+                                                &PendingDestructiveAction::EvictQueueItem(
+                                                    id_evict.clone(),
+                                                ),
+                                            )
+                                            .is_none(),
+                                            |row| {
+                                                let action_arm =
+                                                    PendingDestructiveAction::EvictQueueItem(
                                                         id_evict.clone(),
-                                                        cx,
-                                                    )
-                                                });
-                                            }),
-                                        )),
+                                                    );
+                                                row.child(small_btn(
+                                                    &format!("mq-evict-{}", item.item_id),
+                                                    "Evict",
+                                                    !is_readonly,
+                                                    theme,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.arm_destructive(
+                                                            action_arm.clone(),
+                                                            cx,
+                                                        );
+                                                    }),
+                                                ))
+                                            },
+                                        )
+                                        .when_some(
+                                            self.armed_state_for(
+                                                &PendingDestructiveAction::EvictQueueItem(
+                                                    id_evict.clone(),
+                                                ),
+                                            ),
+                                            |row, unlocked| {
+                                                let action_confirm =
+                                                    PendingDestructiveAction::EvictQueueItem(
+                                                        id_evict.clone(),
+                                                    );
+                                                row.child(small_btn(
+                                                    &format!("mq-evict-cancel-{}", item.item_id),
+                                                    "Cancel",
+                                                    true,
+                                                    theme,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.disarm_destructive();
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(small_btn(
+                                                    &format!("mq-evict-confirm-{}", item.item_id),
+                                                    if unlocked {
+                                                        "Confirm Evict"
+                                                    } else {
+                                                        "Wait 0.4s..."
+                                                    },
+                                                    !is_readonly && unlocked,
+                                                    theme,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.try_confirm_destructive(
+                                                            &action_confirm,
+                                                            Instant::now(),
+                                                            cx,
+                                                        );
+                                                    }),
+                                                ))
+                                            },
+                                        ),
                                 ),
                         );
                     }
@@ -666,7 +941,10 @@ impl FactoryWorkspaceView {
                 mq_col.into_any_element()
             }
             WorkSubtab::Initiatives => {
-                let mut init_col = div().flex().flex_col().gap(px(10.0));
+                let mut init_col = div()
+                    .flex()
+                    .flex_col()
+                    .gap(theme.space(surco_tokens::Space::Md));
                 if initiatives.is_empty() {
                     init_col = init_col.child(
                         div()
@@ -681,14 +959,14 @@ impl FactoryWorkspaceView {
                     let state_str = format_initiative_state(init.state);
                     init_col = init_col.child(
                         div()
-                            .p(px(10.0))
+                            .p(theme.space(surco_tokens::Space::Md))
                             .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
                             .bg(theme.surface_raised())
                             .border_1()
                             .border_color(theme.border_subtle())
                             .flex()
                             .flex_col()
-                            .gap(px(8.0))
+                            .gap(theme.space(surco_tokens::Space::Sm))
                             .child(
                                 div()
                                     .flex()
@@ -699,7 +977,7 @@ impl FactoryWorkspaceView {
                                         div()
                                             .flex()
                                             .flex_col()
-                                            .gap(px(2.0))
+                                            .gap(theme.space(surco_tokens::Space::Xxs))
                                             .child(
                                                 div()
                                                     .font_family(mono_font_family())
@@ -722,7 +1000,7 @@ impl FactoryWorkspaceView {
                                         div()
                                             .flex()
                                             .flex_row()
-                                            .gap(px(5.0))
+                                            .gap(theme.space(surco_tokens::Space::Xs))
                                             .child(small_btn(
                                                 &format!("init-resume-{}", init.id),
                                                 "Resume",
@@ -738,73 +1016,133 @@ impl FactoryWorkspaceView {
                                                     });
                                                 }),
                                             ))
-                                            .child(small_btn(
-                                                &format!("init-abort-{}", init.id),
-                                                "Abort",
-                                                !is_readonly,
-                                                theme,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.connection.update(cx, |c, cx| {
-                                                        c.initiative_action(
-                                                            Method::InitiativeAbort,
+                                            .when(
+                                                self.armed_state_for(
+                                                    &PendingDestructiveAction::AbortInitiative(
+                                                        id_abort.clone(),
+                                                    ),
+                                                )
+                                                .is_none(),
+                                                |row| {
+                                                    let action_arm =
+                                                        PendingDestructiveAction::AbortInitiative(
                                                             id_abort.clone(),
-                                                            cx,
-                                                        )
-                                                    });
-                                                }),
-                                            )),
+                                                        );
+                                                    row.child(small_btn(
+                                                        &format!("init-abort-{}", init.id),
+                                                        "Abort",
+                                                        !is_readonly,
+                                                        theme,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.arm_destructive(
+                                                                action_arm.clone(),
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    ))
+                                                },
+                                            )
+                                            .when_some(
+                                                self.armed_state_for(
+                                                    &PendingDestructiveAction::AbortInitiative(
+                                                        id_abort.clone(),
+                                                    ),
+                                                ),
+                                                |row, unlocked| {
+                                                    let action_confirm =
+                                                        PendingDestructiveAction::AbortInitiative(
+                                                            id_abort.clone(),
+                                                        );
+                                                    row.child(small_btn(
+                                                        &format!("init-abort-cancel-{}", init.id),
+                                                        "Cancel",
+                                                        true,
+                                                        theme,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.disarm_destructive();
+                                                            cx.notify();
+                                                        }),
+                                                    ))
+                                                    .child(small_btn(
+                                                        &format!("init-abort-confirm-{}", init.id),
+                                                        if unlocked {
+                                                            "Confirm Abort"
+                                                        } else {
+                                                            "Wait 0.4s..."
+                                                        },
+                                                        !is_readonly && unlocked,
+                                                        theme,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.try_confirm_destructive(
+                                                                &action_confirm,
+                                                                Instant::now(),
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    ))
+                                                },
+                                            ),
                                     ),
                             )
-                            .child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(
-                                init.stages.into_iter().map(|st| {
-                                    let st_col = match st.status {
-                                        InitiativeStageStatus::Succeeded => theme.tone_success_fg(),
-                                        InitiativeStageStatus::Running => theme.tone_info_fg(),
-                                        InitiativeStageStatus::Failed
-                                        | InitiativeStageStatus::MergedNeedsCompensation => {
-                                            theme.tone_danger_fg()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(theme.space(surco_tokens::Space::Sm))
+                                    .children(init.stages.into_iter().map(|st| {
+                                        let st_col = match st.status {
+                                            InitiativeStageStatus::Succeeded => {
+                                                theme.tone_success_fg()
+                                            }
+                                            InitiativeStageStatus::Running => theme.tone_info_fg(),
+                                            InitiativeStageStatus::Failed
+                                            | InitiativeStageStatus::MergedNeedsCompensation => {
+                                                theme.tone_danger_fg()
+                                            }
+                                            InitiativeStageStatus::Pending
+                                            | InitiativeStageStatus::NoChanges
+                                            | InitiativeStageStatus::Skipped => theme.ink_muted(),
+                                        };
+                                        let run_jump = st.run_id.clone();
+                                        let mut chip = div()
+                                            .id(SharedString::from(format!(
+                                                "init-stage-{}-{}",
+                                                init.id, st.id
+                                            )))
+                                            .px(theme.space(surco_tokens::Space::Sm))
+                                            .py(theme.space(surco_tokens::Space::Xs))
+                                            .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                                            .bg(theme.surface_base())
+                                            .border_1()
+                                            .border_color(theme.border_subtle())
+                                            .font_family(mono_font_family())
+                                            .text_size(
+                                                theme.type_px(surco_tokens::TypeRole::Caption),
+                                            )
+                                            .text_color(st_col)
+                                            .child(SharedString::from(format!(
+                                                "{} ({}) : {}",
+                                                st.id,
+                                                st.project_id,
+                                                format_stage_status(st.status)
+                                            )));
+                                        if let Some(rid) = run_jump {
+                                            chip = chip.cursor_pointer().on_click(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    this.store.update(cx, |s, cx| {
+                                                        s.switch_session(&rid);
+                                                        cx.notify();
+                                                    });
+                                                    this.connection.update(cx, |c, cx| {
+                                                        c.sync_active_session_data(cx)
+                                                    });
+                                                },
+                                            ));
                                         }
-                                        InitiativeStageStatus::Pending
-                                        | InitiativeStageStatus::NoChanges
-                                        | InitiativeStageStatus::Skipped => theme.ink_muted(),
-                                    };
-                                    let run_jump = st.run_id.clone();
-                                    let mut chip = div()
-                                        .id(SharedString::from(format!(
-                                            "init-stage-{}-{}",
-                                            init.id, st.id
-                                        )))
-                                        .px(px(8.0))
-                                        .py(px(4.0))
-                                        .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                                        .bg(theme.surface_base())
-                                        .border_1()
-                                        .border_color(theme.border_subtle())
-                                        .font_family(mono_font_family())
-                                        .text_size(theme.scaled(11.0))
-                                        .text_color(st_col)
-                                        .child(SharedString::from(format!(
-                                            "{} ({}) : {}",
-                                            st.id,
-                                            st.project_id,
-                                            format_stage_status(st.status)
-                                        )));
-                                    if let Some(rid) = run_jump {
-                                        chip = chip.cursor_pointer().on_click(cx.listener(
-                                            move |this, _, _, cx| {
-                                                this.store.update(cx, |s, cx| {
-                                                    s.switch_session(&rid);
-                                                    cx.notify();
-                                                });
-                                                this.connection.update(cx, |c, cx| {
-                                                    c.sync_active_session_data(cx)
-                                                });
-                                            },
-                                        ));
-                                    }
-                                    chip
-                                }),
-                            )),
+                                        chip
+                                    })),
+                            ),
                     );
                 }
                 init_col.into_any_element()
@@ -822,7 +1160,7 @@ impl FactoryWorkspaceView {
                     .id("factory-work-scroll")
                     .flex_1()
                     .overflow_y_scroll()
-                    .p(px(14.0))
+                    .p(theme.space(surco_tokens::Space::Lg))
                     .child(content),
             )
             .into_any_element()
@@ -848,8 +1186,8 @@ impl FactoryWorkspaceView {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(6.0))
-                .p(px(24.0))
+                .gap(theme.space(surco_tokens::Space::Sm))
+                .p(theme.space(surco_tokens::Space::Xl))
                 .child(
                     div()
                         .text_size(theme.scaled(14.0))
@@ -871,8 +1209,8 @@ impl FactoryWorkspaceView {
             .flex_row()
             .items_center()
             .justify_between()
-            .px(px(14.0))
-            .py(px(8.0))
+            .px(theme.space(surco_tokens::Space::Lg))
+            .py(theme.space(surco_tokens::Space::Sm))
             .border_b_1()
             .border_color(theme.border_subtle())
             .child(
@@ -886,7 +1224,7 @@ impl FactoryWorkspaceView {
                 div()
                     .flex()
                     .flex_row()
-                    .gap(px(6.0))
+                    .gap(theme.space(surco_tokens::Space::Sm))
                     .child(small_btn(
                         "health-mode-toggle",
                         if table_mode {
@@ -953,7 +1291,7 @@ impl FactoryWorkspaceView {
                     .id("factory-health-scroll")
                     .flex_1()
                     .overflow_y_scroll()
-                    .p(px(14.0))
+                    .p(theme.space(surco_tokens::Space::Lg))
                     .child(body),
             )
             .into_any_element()
@@ -974,9 +1312,9 @@ impl FactoryWorkspaceView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.0))
-            .px(px(14.0))
-            .py(px(8.0))
+            .gap(theme.space(surco_tokens::Space::Sm))
+            .px(theme.space(surco_tokens::Space::Lg))
+            .py(theme.space(surco_tokens::Space::Sm))
             .border_b_1()
             .border_color(theme.border_subtle())
             .child(div().flex_1().child(self.knowledge_search_input.clone()))
@@ -1006,31 +1344,35 @@ impl FactoryWorkspaceView {
             .id("factory-knowledge-scroll")
             .flex_1()
             .overflow_y_scroll()
-            .p(px(14.0))
+            .p(theme.space(surco_tokens::Space::Lg))
             .flex()
             .flex_col()
-            .gap(px(14.0));
+            .gap(theme.space(surco_tokens::Space::Lg));
 
         if !hits.is_empty() {
-            let mut hits_col = div().flex().flex_col().gap(px(6.0)).child(section_label(
-                &format!("SEARCH RESULTS ({})", hits.len()),
-                theme,
-            ));
+            let mut hits_col = div()
+                .flex()
+                .flex_col()
+                .gap(theme.space(surco_tokens::Space::Sm))
+                .child(section_label(
+                    &format!("SEARCH RESULTS ({})", hits.len()),
+                    theme,
+                ));
             for hit in hits {
                 hits_col = hits_col.child(
                     div()
-                        .p(px(8.0))
+                        .p(theme.space(surco_tokens::Space::Sm))
                         .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
                         .bg(theme.surface_raised())
                         .border_1()
                         .border_color(theme.border_subtle())
                         .flex()
                         .flex_col()
-                        .gap(px(3.0))
+                        .gap(theme.space(surco_tokens::Space::Xs))
                         .child(
                             div()
                                 .font_family(mono_font_family())
-                                .text_size(theme.scaled(11.5))
+                                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                 .text_color(theme.tone_accent_fg())
                                 .child(SharedString::from(format!(
                                     "{} :: {} (precedence {}, score {})",
@@ -1048,10 +1390,14 @@ impl FactoryWorkspaceView {
             scroll = scroll.child(hits_col);
         }
 
-        let mut src_col = div().flex().flex_col().gap(px(6.0)).child(section_label(
-            &format!("AUTHORIZED KNOWLEDGE SOURCES ({})", sources.len()),
-            theme,
-        ));
+        let mut src_col = div()
+            .flex()
+            .flex_col()
+            .gap(theme.space(surco_tokens::Space::Sm))
+            .child(section_label(
+                &format!("AUTHORIZED KNOWLEDGE SOURCES ({})", sources.len()),
+                theme,
+            ));
         if sources.is_empty() {
             src_col = src_col.child(
                 div()
@@ -1079,7 +1425,7 @@ impl FactoryWorkspaceView {
                 .unwrap_or_default();
             src_col = src_col.child(
                 div()
-                    .p(px(9.0))
+                    .p(theme.space(surco_tokens::Space::Sm))
                     .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
                     .bg(theme.surface_raised())
                     .border_1()
@@ -1092,7 +1438,7 @@ impl FactoryWorkspaceView {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(theme.space(surco_tokens::Space::Xxs))
                             .child(
                                 div()
                                     .font_family(mono_font_family())
@@ -1109,7 +1455,7 @@ impl FactoryWorkspaceView {
                             .child(
                                 div()
                                     .font_family(mono_font_family())
-                                    .text_size(theme.scaled(11.0))
+                                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                     .text_color(theme.ink_muted())
                                     .child(SharedString::from(format!(
                                         "{}{sha_note}",
@@ -1131,10 +1477,14 @@ impl FactoryWorkspaceView {
         }
         scroll = scroll.child(src_col);
 
-        let mut prop_col = div().flex().flex_col().gap(px(6.0)).child(section_label(
-            &format!("LEARNING PROPOSALS / DRAFT PRS ({})", proposals.len()),
-            theme,
-        ));
+        let mut prop_col = div()
+            .flex()
+            .flex_col()
+            .gap(theme.space(surco_tokens::Space::Sm))
+            .child(section_label(
+                &format!("LEARNING PROPOSALS / DRAFT PRS ({})", proposals.len()),
+                theme,
+            ));
         if proposals.is_empty() {
             prop_col = prop_col.child(
                 div()
@@ -1159,7 +1509,7 @@ impl FactoryWorkspaceView {
                 .unwrap_or_default();
             prop_col = prop_col.child(
                 div()
-                    .p(px(9.0))
+                    .p(theme.space(surco_tokens::Space::Sm))
                     .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
                     .bg(theme.surface_raised())
                     .border_1()
@@ -1168,13 +1518,13 @@ impl FactoryWorkspaceView {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(theme.space(surco_tokens::Space::Sm))
                     .child(
                         div()
                             .flex_1()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(theme.space(surco_tokens::Space::Xxs))
                             .child(
                                 div()
                                     .text_size(theme.scaled(12.5))
@@ -1191,7 +1541,7 @@ impl FactoryWorkspaceView {
                             .child(
                                 div()
                                     .font_family(mono_font_family())
-                                    .text_size(theme.scaled(11.0))
+                                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                     .text_color(theme.ink_muted())
                                     .child(SharedString::from(format!(
                                         "{} :: {} | {status_str}{pr_label}{}",
@@ -1245,15 +1595,15 @@ impl FactoryWorkspaceView {
             .flex_row()
             .items_center()
             .justify_between()
-            .px(px(14.0))
-            .py(px(8.0))
+            .px(theme.space(surco_tokens::Space::Lg))
+            .py(theme.space(surco_tokens::Space::Sm))
             .border_b_1()
             .border_color(theme.border_subtle())
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .gap(px(6.0))
+                    .gap(theme.space(surco_tokens::Space::Sm))
                     .children(ConfigScope::ALL.into_iter().map(|sc| {
                         let active = sc == scope;
                         let suffix = if sc == ConfigScope::Organization {
@@ -1267,8 +1617,8 @@ impl FactoryWorkspaceView {
                                 sc.api_scope()
                             )))
                             .cursor_pointer()
-                            .px(px(9.0))
-                            .py(px(3.0))
+                            .px(theme.space(surco_tokens::Space::Sm))
+                            .py(theme.space(surco_tokens::Space::Xs))
                             .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                             .bg(if active {
                                 theme.control_selected()
@@ -1285,6 +1635,7 @@ impl FactoryWorkspaceView {
                             .text_color(theme.ink_primary())
                             .child(SharedString::from(format!("{}{suffix}", sc.label())))
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                this.disarm_destructive();
                                 let needs_load =
                                     !this.store.read(cx).config_editors.contains_key(&sc);
                                 this.store.update(cx, |s, cx| {
@@ -1307,7 +1658,7 @@ impl FactoryWorkspaceView {
                     div()
                         .flex()
                         .flex_row()
-                        .gap(px(6.0))
+                        .gap(theme.space(surco_tokens::Space::Sm))
                         .child(small_btn(
                             "settings-diff-toggle",
                             if show_diff {
@@ -1367,19 +1718,12 @@ impl FactoryWorkspaceView {
         };
 
         let conflict_banner = ed.conflict_notice.as_ref().map(|msg| {
-            let draft_for_overwrite = ed.draft_source.clone();
-            let overwrite_expected = match &ed.conflict_found_revision {
-                Some(Some(r)) => ExpectedRevision::Revision { sha256: r.clone() },
-                Some(None) => ExpectedRevision::Absent,
-                None => match &ed.revision {
-                    Some(r) => ExpectedRevision::Revision { sha256: r.clone() },
-                    None => ExpectedRevision::Absent,
-                },
-            };
             let can_overwrite = !ed.read_only && !global_readonly;
+            let overwrite_action = PendingDestructiveAction::OverwriteConfig(scope);
+            let overwrite_armed = self.armed_state_for(&overwrite_action);
             div()
-                .px(px(14.0))
-                .py(px(6.0))
+                .px(theme.space(surco_tokens::Space::Lg))
+                .py(theme.space(surco_tokens::Space::Sm))
                 .bg(theme.tone_warning_bg())
                 .border_b_1()
                 .border_color(theme.tone_warning_fg())
@@ -1387,10 +1731,10 @@ impl FactoryWorkspaceView {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(theme.space(surco_tokens::Space::Sm))
                 .child(
                     div()
-                        .text_size(theme.scaled(11.5))
+                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                         .text_color(theme.tone_warning_fg())
                         .child(SharedString::from(format!("Conflict: {msg}"))),
                 )
@@ -1398,33 +1742,60 @@ impl FactoryWorkspaceView {
                     div()
                         .flex()
                         .flex_row()
-                        .gap(px(6.0))
+                        .gap(theme.space(Space::Xs))
                         .child(small_btn(
                             "settings-conflict-reload",
                             "Reload",
                             true,
                             theme,
                             cx.listener(move |this, _, _, cx| {
+                                this.disarm_destructive();
                                 this.connection
                                     .update(cx, |c, cx| c.load_config_scope(scope, cx));
                             }),
                         ))
-                        .child(small_btn(
-                            "settings-conflict-overwrite",
-                            "Overwrite Latest",
-                            can_overwrite,
-                            theme,
-                            cx.listener(move |this, _, _, cx| {
-                                this.connection.update(cx, |c, cx| {
-                                    c.save_config_scope(
-                                        scope,
-                                        draft_for_overwrite.clone(),
-                                        overwrite_expected.clone(),
+                        .when(overwrite_armed.is_none(), |row| {
+                            let action_arm = overwrite_action.clone();
+                            row.child(small_btn(
+                                "settings-conflict-overwrite",
+                                "Overwrite Latest",
+                                can_overwrite,
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.arm_destructive(action_arm.clone(), cx);
+                                }),
+                            ))
+                        })
+                        .when_some(overwrite_armed, |row, unlocked| {
+                            let action_confirm = overwrite_action;
+                            row.child(small_btn(
+                                "settings-conflict-overwrite-cancel",
+                                "Cancel",
+                                true,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.disarm_destructive();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(small_btn(
+                                "settings-conflict-overwrite-confirm",
+                                if unlocked {
+                                    "Confirm Overwrite"
+                                } else {
+                                    "Wait 0.4s..."
+                                },
+                                can_overwrite && unlocked,
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.try_confirm_destructive(
+                                        &action_confirm,
+                                        Instant::now(),
                                         cx,
-                                    )
-                                });
-                            }),
-                        )),
+                                    );
+                                }),
+                            ))
+                        }),
                 )
         });
 
@@ -1441,12 +1812,12 @@ impl FactoryWorkspaceView {
                 .flex_1()
                 .h_full()
                 .overflow_y_scroll()
-                .p(px(10.0))
+                .p(theme.space(surco_tokens::Space::Md))
                 .bg(theme.surface_base())
                 .border_l_1()
                 .border_color(theme.border_subtle())
                 .font_family(mono_font_family())
-                .text_size(theme.scaled(11.5));
+                .text_size(theme.type_px(surco_tokens::TypeRole::Caption));
             for r in rows {
                 let (bg, sig, fg) = match r.kind {
                     DiffLineKind::Added => (theme.tone_success_bg(), "+", theme.tone_success_fg()),
@@ -1458,8 +1829,8 @@ impl FactoryWorkspaceView {
                     div()
                         .flex()
                         .flex_row()
-                        .gap(px(6.0))
-                        .px(px(4.0))
+                        .gap(theme.space(surco_tokens::Space::Sm))
+                        .px(theme.space(surco_tokens::Space::Xs))
                         .bg(bg)
                         .child(div().text_color(fg).child(sig))
                         .child(div().text_color(fg).child(SharedString::from(r.raw_text))),
@@ -1478,12 +1849,12 @@ impl FactoryWorkspaceView {
                 .flex_1()
                 .h_full()
                 .overflow_y_scroll()
-                .p(px(10.0))
+                .p(theme.space(surco_tokens::Space::Md))
                 .bg(theme.surface_base())
                 .border_l_1()
                 .border_color(theme.border_subtle())
                 .font_family(mono_font_family())
-                .text_size(theme.scaled(11.5));
+                .text_size(theme.type_px(surco_tokens::TypeRole::Caption));
             for (idx, spans) in highlighted
                 .into_iter()
                 .take(MAX_SETTINGS_PREVIEW_LINES)
@@ -1502,7 +1873,7 @@ impl FactoryWorkspaceView {
                     div()
                         .flex()
                         .flex_row()
-                        .gap(px(8.0))
+                        .gap(theme.space(surco_tokens::Space::Sm))
                         .child(
                             div()
                                 .w(px(28.0))
@@ -1534,7 +1905,7 @@ impl FactoryWorkspaceView {
                             .flex_1()
                             .h_full()
                             .overflow_y_scroll()
-                            .p(px(10.0))
+                            .p(theme.space(surco_tokens::Space::Md))
                             .child(self.settings_input.clone()),
                     )
                     .child(right_preview),
@@ -1548,10 +1919,10 @@ impl FactoryWorkspaceView {
             .id("factory-packs-scroll")
             .flex_1()
             .overflow_y_scroll()
-            .p(px(14.0))
+            .p(theme.space(surco_tokens::Space::Lg))
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(theme.space(surco_tokens::Space::Sm))
             .child(section_label(
                 &format!("INSTALLED PACKS ({})", packs.len()),
                 theme,
@@ -1571,14 +1942,14 @@ impl FactoryWorkspaceView {
             let skill_count = pack.manifest.contents.skills.len();
             col = col.child(
                 div()
-                    .p(px(10.0))
+                    .p(theme.space(surco_tokens::Space::Md))
                     .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
                     .bg(theme.surface_raised())
                     .border_1()
                     .border_color(theme.border_subtle())
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(theme.space(surco_tokens::Space::Xs))
                     .child(
                         div()
                             .flex()
@@ -1599,7 +1970,7 @@ impl FactoryWorkspaceView {
                             .child(
                                 div()
                                     .font_family(mono_font_family())
-                                    .text_size(theme.scaled(11.0))
+                                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                     .text_color(theme.ink_muted())
                                     .child(SharedString::from(format!(
                                         "{} | {}",
@@ -1616,7 +1987,7 @@ impl FactoryWorkspaceView {
                     .child(
                         div()
                             .font_family(mono_font_family())
-                            .text_size(theme.scaled(11.0))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(theme.ink_muted())
                             .child(SharedString::from(format!(
                                 "workflows: {wf_count} | prompts: {prompt_count} | skills: {skill_count}"
@@ -1633,10 +2004,10 @@ impl FactoryWorkspaceView {
             .id("factory-providers-scroll")
             .flex_1()
             .overflow_y_scroll()
-            .p(px(14.0))
+            .p(theme.space(surco_tokens::Space::Lg))
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(theme.space(surco_tokens::Space::Sm))
             .child(section_label(
                 &format!("CONFIGURED PROVIDERS ({})", providers.len()),
                 theme,
@@ -1658,7 +2029,7 @@ impl FactoryWorkspaceView {
             };
             col = col.child(
                 div()
-                    .p(px(10.0))
+                    .p(theme.space(surco_tokens::Space::Md))
                     .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
                     .bg(theme.surface_raised())
                     .border_1()
@@ -1671,7 +2042,7 @@ impl FactoryWorkspaceView {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(theme.space(surco_tokens::Space::Xxs))
                             .child(
                                 div()
                                     .font_family(mono_font_family())
@@ -1686,7 +2057,7 @@ impl FactoryWorkspaceView {
                             .child(
                                 div()
                                     .font_family(mono_font_family())
-                                    .text_size(theme.scaled(11.0))
+                                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                     .text_color(theme.ink_muted())
                                     .child(SharedString::from(format!(
                                         "egress: {hosts}{}",
@@ -1700,8 +2071,8 @@ impl FactoryWorkspaceView {
                     )
                     .child(
                         div()
-                            .px(px(7.0))
-                            .py(px(2.0))
+                            .px(theme.space(surco_tokens::Space::Sm))
+                            .py(theme.space(surco_tokens::Space::Xxs))
                             .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                             .bg(if prov.available {
                                 theme.tone_success_bg()
@@ -1709,7 +2080,7 @@ impl FactoryWorkspaceView {
                                 theme.tone_danger_bg()
                             })
                             .font_family(mono_font_family())
-                            .text_size(theme.scaled(11.0))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(if prov.available {
                                 theme.tone_success_fg()
                             } else {
@@ -1729,6 +2100,7 @@ impl FactoryWorkspaceView {
 
 impl Render for FactoryWorkspaceView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prune_stale_destructive_arm(cx);
         let theme = self.store.read(cx).theme;
         let header = self.render_header(&theme, cx);
         let body = match self.active_section {
@@ -1777,12 +2149,12 @@ fn render_health_quadrants(
     div()
         .flex()
         .flex_col()
-        .gap(px(12.0))
+        .gap(theme.space(surco_tokens::Space::Md))
         .child(
             div()
                 .flex()
                 .flex_row()
-                .gap(px(12.0))
+                .gap(theme.space(surco_tokens::Space::Md))
                 .child(flow_card)
                 .child(quality_card),
         )
@@ -1790,7 +2162,7 @@ fn render_health_quadrants(
             div()
                 .flex()
                 .flex_row()
-                .gap(px(12.0))
+                .gap(theme.space(surco_tokens::Space::Md))
                 .child(harness_card)
                 .child(economics_card),
         )
@@ -1799,14 +2171,14 @@ fn render_health_quadrants(
 fn render_policy_hidden_card(title: &str, theme: &DesktopTheme) -> gpui::Div {
     div()
         .flex_1()
-        .p(px(12.0))
+        .p(theme.space(surco_tokens::Space::Md))
         .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
         .bg(theme.surface_raised())
         .border_1()
         .border_color(theme.border_subtle())
         .flex()
         .flex_col()
-        .gap(px(6.0))
+        .gap(theme.space(surco_tokens::Space::Sm))
         .child(section_label(title, theme))
         .child(
             div()
@@ -1924,14 +2296,14 @@ fn quadrant_card(
 
     div()
         .flex_1()
-        .p(px(12.0))
+        .p(theme.space(surco_tokens::Space::Md))
         .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
         .bg(theme.surface_raised())
         .border_1()
         .border_color(theme.border_subtle())
         .flex()
         .flex_col()
-        .gap(px(6.0))
+        .gap(theme.space(surco_tokens::Space::Sm))
         .child(section_label(title, theme))
         .child(
             div()
@@ -1945,7 +2317,7 @@ fn quadrant_card(
         .child(
             div()
                 .font_family(mono_font_family())
-                .text_size(theme.scaled(11.0))
+                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                 .text_color(theme.ink_muted())
                 .child(SharedString::from(detail.to_string())),
         )
@@ -2087,12 +2459,12 @@ fn render_health_table(
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .px(px(12.0))
-                .py(px(6.0))
+                .px(theme.space(surco_tokens::Space::Md))
+                .py(theme.space(surco_tokens::Space::Sm))
                 .border_b_1()
                 .border_color(theme.border_subtle())
                 .font_family(mono_font_family())
-                .text_size(theme.scaled(11.5))
+                .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                 .child(
                     div()
                         .w(px(110.0))
@@ -2150,7 +2522,7 @@ fn format_stage_status(status: InitiativeStageStatus) -> &'static str {
 
 fn section_label(text: &str, theme: &DesktopTheme) -> gpui::Div {
     div()
-        .text_size(theme.scaled(10.5))
+        .text_size(theme.type_px(TypeRole::Caption))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(theme.ink_muted())
         .child(SharedString::from(text.to_string()))
@@ -2165,13 +2537,13 @@ fn small_btn(
 ) -> gpui::Stateful<gpui::Div> {
     let mut btn = div()
         .id(SharedString::from(id.to_string()))
-        .px(px(8.0))
-        .py(px(3.0))
-        .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+        .px(theme.space(Space::Sm))
+        .py(theme.space(Space::Xxs))
+        .rounded(theme.radius(RadiusStep::Xs))
         .border_1()
         .border_color(theme.border_default())
         .bg(theme.surface_base())
-        .text_size(theme.scaled(11.5))
+        .text_size(theme.type_px(TypeRole::Caption))
         .text_color(if enabled {
             theme.ink_primary()
         } else {

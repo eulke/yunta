@@ -9,12 +9,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::{Duration, Instant};
 
 use gpui::{
     canvas, div, point, prelude::*, px, App, Bounds, Context, Entity, FocusHandle, Focusable, Hsla,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Render,
-    ScrollDelta, ScrollEvent, SharedString, Window,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, PinchEvent, Pixels,
+    Point, Render, ScrollDelta, ScrollEvent, SharedString, Window,
 };
+use surco_tokens::{RadiusStep, Space, TypeRole};
 use yunta_domain::edit::WorkflowEdit;
 use yunta_domain::workflow::{
     parse_workflow, FailureRoute, Node, NodeKind, ReadKind, TaskPlanSource, Workflow,
@@ -26,7 +28,7 @@ use crate::connection::DaemonConnection;
 use crate::syntax::{highlight_lines_for_language, LanguageId};
 use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::text_input::{TextInput, TextInputEvent};
-use crate::workspace::{DesktopStore, OperationalState, StatusNotice};
+use crate::workspace::{DesktopStore, OperationalState, StatusNotice, CONFIRMATION_ARM_LOCK_MS};
 
 /// Maximum node columns rendered in a single horizontal row before wrapping to a new row.
 pub const MAX_CANVAS_COLUMNS: usize = 5;
@@ -52,6 +54,9 @@ const ROW_GAP_PX: f32 = 44.0;
 /// World coordinate margin around the top-left of the laid-out DAG (`28px`).
 const CANVAS_PADDING_PX: f32 = 28.0;
 
+/// Pixels scrolled per discrete wheel line detent when panning the workflow canvas (`24px`).
+const CANVAS_PAN_LINE_PX: f32 = 24.0;
+
 /// Minimum canvas zoom scale (`40%`).
 const MIN_CANVAS_ZOOM: f32 = 0.4;
 
@@ -75,6 +80,21 @@ const ARROWHEAD_SIZE_PX: f32 = 8.0;
 
 /// Maximum lines rendered in the syntax-highlighted YAML preview strip (`400` lines).
 const MAX_YAML_PREVIEW_LINES: usize = 400;
+
+/// Minimum pointer travel in logical pixels before a port press becomes a wire drag (`6px`).
+const WIRE_DRAG_THRESHOLD_PX: f32 = 6.0;
+
+/// Minimum multiplicative zoom factor accepted from a single pinch gesture event (`0.5x`).
+const MIN_PINCH_SCALE_FACTOR: f32 = 0.5;
+
+/// Maximum multiplicative zoom factor accepted from a single pinch gesture event (`2.0x`).
+const MAX_PINCH_SCALE_FACTOR: f32 = 2.0;
+
+fn pointer_distance(a: Point<Pixels>, b: Point<Pixels>) -> f32 {
+    let dx = f32::from(b.x - a.x);
+    let dy = f32::from(b.y - a.y);
+    dx.hypot(dy)
+}
 
 fn scaled_node_size(zoom: f32) -> (f32, f32) {
     (
@@ -548,6 +568,10 @@ pub struct WorkflowCanvasView {
     workflow_name: String,
     focus: FocusHandle,
     drag_pan_anchor: Option<(Point<Pixels>, f32, f32)>,
+    dragging_wire: Option<(String, Point<Pixels>, Point<Pixels>)>,
+    suppress_next_port_click: bool,
+    confirm_overwrite_armed_at: Option<Instant>,
+    _overwrite_unlock_task: Option<gpui::Task<()>>,
     canvas_bounds: Option<Bounds<Pixels>>,
     yaml_input: Entity<TextInput>,
     add_node_id_input: Entity<TextInput>,
@@ -631,6 +655,10 @@ impl WorkflowCanvasView {
             workflow_name: String::new(),
             focus: cx.focus_handle(),
             drag_pan_anchor: None,
+            dragging_wire: None,
+            suppress_next_port_click: false,
+            confirm_overwrite_armed_at: None,
+            _overwrite_unlock_task: None,
             canvas_bounds: None,
             yaml_input,
             add_node_id_input,
@@ -650,16 +678,19 @@ impl WorkflowCanvasView {
     }
 
     fn sync_inputs_from_store(&mut self, cx: &mut Context<Self>) {
-        let (theme, is_readonly, draft) = {
+        let (theme, is_readonly, draft, has_conflict) = {
             let s = self.store.read(cx);
+            let ed = s.workflow_editors.get(&self.workflow_name);
             (
                 s.theme,
                 matches!(s.operational_state, OperationalState::ReadOnly(_)),
-                s.workflow_editors
-                    .get(&self.workflow_name)
-                    .map(|ed| ed.draft_source.clone()),
+                ed.map(|e| e.draft_source.clone()),
+                ed.is_some_and(|e| e.conflict_notice.is_some()),
             )
         };
+        if !has_conflict && self.confirm_overwrite_armed_at.is_some() {
+            self.disarm_conflict_overwrite();
+        }
         for inp in [
             &self.add_node_id_input,
             &self.add_node_detail_input,
@@ -750,10 +781,69 @@ impl WorkflowCanvasView {
         if self.workflow_name != name {
             self.workflow_name = name.to_string();
             self.drag_pan_anchor = None;
+            self.dragging_wire = None;
+            self.suppress_next_port_click = false;
+            self.disarm_conflict_overwrite();
             self.last_synced_yaml.clear();
             self.cached_graph_sig = None;
         }
         self.sync_inputs_from_store(cx);
+    }
+
+    /// Arms two-step inline confirmation for overwriting a workflow save conflict.
+    pub fn arm_conflict_overwrite(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        self.confirm_overwrite_armed_at = Some(now);
+        self._overwrite_unlock_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(CONFIRMATION_ARM_LOCK_MS + 10))
+                .await;
+            // best-effort: canvas entity may have been dropped before the lock window elapsed.
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }));
+        cx.notify();
+    }
+
+    /// Disarms any pending workflow conflict overwrite confirmation.
+    pub fn disarm_conflict_overwrite(&mut self) {
+        self.confirm_overwrite_armed_at = None;
+        self._overwrite_unlock_task = None;
+    }
+
+    /// Returns whether workflow conflict overwrite is currently armed.
+    pub fn is_conflict_overwrite_armed(&self) -> bool {
+        self.confirm_overwrite_armed_at.is_some()
+    }
+
+    /// Returns the timestamp when conflict overwrite confirmation was armed, if any.
+    pub fn conflict_overwrite_armed_at(&self) -> Option<Instant> {
+        self.confirm_overwrite_armed_at
+    }
+
+    /// Attempts to execute an armed workflow conflict overwrite once the arm lock has elapsed.
+    pub fn try_confirm_conflict_overwrite(&mut self, now: Instant, cx: &mut Context<Self>) -> bool {
+        let Some(armed_at) = self.confirm_overwrite_armed_at else {
+            return false;
+        };
+        if now.saturating_duration_since(armed_at) < Duration::from_millis(CONFIRMATION_ARM_LOCK_MS)
+        {
+            return false;
+        }
+        let can_overwrite = {
+            let s = self.store.read(cx);
+            !matches!(s.operational_state, OperationalState::ReadOnly(_))
+                && s.workflow_editors
+                    .get(&self.workflow_name)
+                    .is_some_and(|e| e.conflict_notice.is_some())
+        };
+        self.disarm_conflict_overwrite();
+        if !can_overwrite {
+            cx.notify();
+            return false;
+        }
+        self.save_current_workflow(true, cx);
+        cx.notify();
+        true
     }
 
     /// Applies a single lossless [`WorkflowEdit`] to the currently bound workflow.
@@ -805,9 +895,9 @@ impl WorkflowCanvasView {
         }
     }
 
-    fn adjust_zoom_around(
+    fn set_zoom_around(
         &mut self,
-        delta: f32,
+        target_zoom: f32,
         cursor: Option<Point<Pixels>>,
         cx: &mut Context<Self>,
     ) {
@@ -818,7 +908,7 @@ impl WorkflowCanvasView {
                 return;
             };
             let old_zoom = ed.zoom.max(MIN_CANVAS_ZOOM);
-            let new_zoom = (old_zoom + delta).clamp(MIN_CANVAS_ZOOM, MAX_CANVAS_ZOOM);
+            let new_zoom = target_zoom.clamp(MIN_CANVAS_ZOOM, MAX_CANVAS_ZOOM);
             if (new_zoom - old_zoom).abs() < f32::EPSILON {
                 return;
             }
@@ -834,18 +924,169 @@ impl WorkflowCanvasView {
         });
     }
 
+    fn adjust_zoom_around(
+        &mut self,
+        delta: f32,
+        cursor: Option<Point<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        let wf = self.workflow_name.clone();
+        let old_zoom = self
+            .store
+            .read(cx)
+            .workflow_editors
+            .get(&wf)
+            .map(|e| e.zoom.max(MIN_CANVAS_ZOOM))
+            .unwrap_or(1.0);
+        self.set_zoom_around(old_zoom + delta, cursor, cx);
+    }
+
+    /// Applies a trackpad pinch magnification delta multiplicatively around `cursor`.
+    pub fn apply_pinch_delta(
+        &mut self,
+        delta: f32,
+        cursor: Option<Point<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        if delta.abs() <= 0.001 {
+            return;
+        }
+        let factor = (1.0 + delta).clamp(MIN_PINCH_SCALE_FACTOR, MAX_PINCH_SCALE_FACTOR);
+        let wf = self.workflow_name.clone();
+        let old_zoom = self
+            .store
+            .read(cx)
+            .workflow_editors
+            .get(&wf)
+            .map(|e| e.zoom.max(MIN_CANVAS_ZOOM))
+            .unwrap_or(1.0);
+        self.set_zoom_around(old_zoom * factor, cursor, cx);
+    }
+
     fn handle_scroll_wheel(
         &mut self,
         event: &ScrollEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let dy = match event.delta {
-            ScrollDelta::Pixels(p) => f32::from(p.y) * 0.004,
-            ScrollDelta::Lines(l) => l.y * CANVAS_ZOOM_STEP,
+        let zoom_modifier = event.modifiers.platform || event.modifiers.control;
+        if zoom_modifier {
+            let dy = match event.delta {
+                ScrollDelta::Pixels(p) => f32::from(p.y) * 0.004,
+                ScrollDelta::Lines(l) => l.y * CANVAS_ZOOM_STEP,
+            };
+            if dy.abs() > 0.001 {
+                self.adjust_zoom_around(dy, Some(event.position), cx);
+            }
+            return;
+        }
+        // Plain two-finger trackpad scroll / mouse wheel pans the DAG canvas smoothly.
+        let (dx, dy) = match event.delta {
+            ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
+            ScrollDelta::Lines(l) => (l.x * CANVAS_PAN_LINE_PX, l.y * CANVAS_PAN_LINE_PX),
         };
-        if dy.abs() > 0.001 {
-            self.adjust_zoom_around(dy, Some(event.position), cx);
+        if dx.abs() > 0.01 || dy.abs() > 0.01 {
+            let wf = self.workflow_name.clone();
+            self.store.update(cx, |s, cx| {
+                if let Some(ed) = s.workflow_editors.get_mut(&wf) {
+                    ed.pan_x += dx;
+                    ed.pan_y += dy;
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    fn handle_pinch(&mut self, event: &PinchEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_pinch_delta(event.delta, Some(event.position), cx);
+    }
+
+    /// Starts tracking a potential drag-to-wire gesture from `from_id` output port.
+    pub fn begin_port_press(&mut self, from_id: String, pos: Point<Pixels>) {
+        self.dragging_wire = Some((from_id, pos, pos));
+        self.suppress_next_port_click = false;
+    }
+
+    /// Updates an active drag-to-wire pointer position.
+    pub fn update_port_drag(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some((ref from_id, start_pos, _)) = self.dragging_wire {
+            self.dragging_wire = Some((from_id.clone(), start_pos, pos));
+            cx.notify();
+        }
+    }
+
+    /// Handles a click on an output port, toggling click-to-connect unless a drag consumed it.
+    pub fn toggle_output_port_connect(&mut self, node_id: &str, cx: &mut Context<Self>) {
+        if self.suppress_next_port_click {
+            self.suppress_next_port_click = false;
+            return;
+        }
+        let wf = self.workflow_name.clone();
+        self.store.update(cx, |s, cx| {
+            if let Some(e) = s.workflow_editors.get_mut(&wf) {
+                if e.connect_from_node.as_deref() == Some(node_id) {
+                    e.connect_from_node = None;
+                } else {
+                    e.connect_from_node = Some(node_id.to_string());
+                }
+                cx.notify();
+            }
+        });
+    }
+
+    /// Finishes an active drag-to-wire gesture on `target_id` if one was started from another node.
+    pub fn finish_drag_wire_on(&mut self, target_id: &str, cx: &mut Context<Self>) -> bool {
+        let Some((from_id, start_pos, cur_pos)) = self.dragging_wire.take() else {
+            return false;
+        };
+        let dragged = pointer_distance(start_pos, cur_pos) >= WIRE_DRAG_THRESHOLD_PX;
+        if from_id == target_id {
+            if dragged {
+                self.suppress_next_port_click = true;
+                let wf = self.workflow_name.clone();
+                self.store.update(cx, |s, cx| {
+                    if let Some(e) = s.workflow_editors.get_mut(&wf) {
+                        e.connect_from_node = None;
+                        cx.notify();
+                    }
+                });
+            }
+            cx.notify();
+            return false;
+        }
+        self.suppress_next_port_click = true;
+        self.apply_edit(
+            WorkflowEdit::Connect {
+                from: from_id,
+                to: target_id.to_string(),
+            },
+            cx,
+        );
+        let wf = self.workflow_name.clone();
+        self.store.update(cx, |s, cx| {
+            if let Some(e) = s.workflow_editors.get_mut(&wf) {
+                e.connect_from_node = None;
+                e.selected_node = Some(target_id.to_string());
+                cx.notify();
+            }
+        });
+        true
+    }
+
+    /// Cancels an active wire drag released over empty canvas space.
+    pub fn cancel_wire_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, start_pos, cur_pos)) = self.dragging_wire.take() {
+            if pointer_distance(start_pos, cur_pos) >= WIRE_DRAG_THRESHOLD_PX {
+                self.suppress_next_port_click = true;
+                let wf = self.workflow_name.clone();
+                self.store.update(cx, |s, cx| {
+                    if let Some(e) = s.workflow_editors.get_mut(&wf) {
+                        e.connect_from_node = None;
+                        cx.notify();
+                    }
+                });
+            }
+            cx.notify();
         }
     }
 
@@ -870,6 +1111,14 @@ impl WorkflowCanvasView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.dragging_wire.is_some() {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.cancel_wire_drag(cx);
+            } else {
+                self.update_port_drag(event.position, cx);
+            }
+            return;
+        }
         let Some((origin_pt, start_pan_x, start_pan_y)) = self.drag_pan_anchor else {
             return;
         };
@@ -893,9 +1142,10 @@ impl WorkflowCanvasView {
         &mut self,
         _event: &MouseUpEvent,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         self.drag_pan_anchor = None;
+        self.cancel_wire_drag(cx);
     }
 
     fn save_current_workflow(&mut self, use_conflict_revision: bool, cx: &mut Context<Self>) {
@@ -963,7 +1213,7 @@ impl WorkflowCanvasView {
             .items_center()
             .justify_between()
             .h(theme.scaled(CANVAS_TOOLBAR_HEIGHT_PX))
-            .px(px(10.0))
+            .px(theme.space(surco_tokens::Space::Md))
             .bg(theme.surface_subtle())
             .border_b_1()
             .border_color(theme.border_subtle())
@@ -972,7 +1222,7 @@ impl WorkflowCanvasView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(theme.space(surco_tokens::Space::Sm))
                     .child(
                         div()
                             .font_family(mono_font_family())
@@ -987,8 +1237,8 @@ impl WorkflowCanvasView {
                     )
                     .child(
                         div()
-                            .px(px(6.0))
-                            .py(px(1.0))
+                            .px(theme.space(surco_tokens::Space::Sm))
+                            .py(theme.space(surco_tokens::Space::Xxs))
                             .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                             .bg(if check_ok {
                                 theme.tone_success_bg()
@@ -996,7 +1246,7 @@ impl WorkflowCanvasView {
                                 theme.tone_danger_bg()
                             })
                             .font_family(mono_font_family())
-                            .text_size(theme.scaled(10.5))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(if check_ok {
                                 theme.tone_success_fg()
                             } else {
@@ -1039,9 +1289,9 @@ impl WorkflowCanvasView {
                         div()
                             .id("wf-zoom-reset")
                             .cursor_pointer()
-                            .px(px(5.0))
+                            .px(theme.space(surco_tokens::Space::Xs))
                             .font_family(mono_font_family())
-                            .text_size(theme.scaled(11.0))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(theme.ink_muted())
                             .hover(|st| st.text_color(theme.ink_primary()))
                             .child(SharedString::from(format!("{zoom_pct}%")))
@@ -1072,20 +1322,20 @@ impl WorkflowCanvasView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(theme.space(surco_tokens::Space::Sm))
                     .child(
                         div()
                             .id("wf-place-project")
                             .cursor_pointer()
-                            .px(px(6.0))
-                            .py(px(2.0))
+                            .px(theme.space(surco_tokens::Space::Sm))
+                            .py(theme.space(surco_tokens::Space::Xxs))
                             .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                             .bg(if place == WorkflowPlace::Project {
                                 theme.control_selected()
                             } else {
                                 gpui::transparent_black()
                             })
-                            .text_size(theme.scaled(11.0))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(theme.ink_primary())
                             .child("Project")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1102,15 +1352,15 @@ impl WorkflowCanvasView {
                         div()
                             .id("wf-place-person")
                             .cursor_pointer()
-                            .px(px(6.0))
-                            .py(px(2.0))
+                            .px(theme.space(surco_tokens::Space::Sm))
+                            .py(theme.space(surco_tokens::Space::Xxs))
                             .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                             .bg(if place == WorkflowPlace::Person {
                                 theme.control_selected()
                             } else {
                                 gpui::transparent_black()
                             })
-                            .text_size(theme.scaled(11.0))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(theme.ink_primary())
                             .child("Person")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1161,8 +1411,8 @@ impl WorkflowCanvasView {
                         div()
                             .id("wf-save-btn")
                             .cursor_pointer()
-                            .px(px(10.0))
-                            .py(px(3.0))
+                            .px(theme.space(surco_tokens::Space::Md))
+                            .py(theme.space(surco_tokens::Space::Xs))
                             .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                             .bg(if is_readonly {
                                 theme.surface_raised()
@@ -1176,7 +1426,7 @@ impl WorkflowCanvasView {
                                     st.bg(theme.control_primary_highlight())
                                 }
                             })
-                            .text_size(theme.scaled(11.5))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(if is_readonly {
                                 theme.ink_disabled()
@@ -1223,6 +1473,7 @@ impl WorkflowCanvasView {
         let col_dotted = theme.tone_warning_fg();
         let col_grid = theme.border_subtle();
         let entity_for_bounds = cx.entity().clone();
+        let live_wire_drag = self.dragging_wire.clone();
 
         let edge_layer = canvas(
             move |bounds, _window, cx| {
@@ -1249,6 +1500,26 @@ impl WorkflowCanvasView {
                     },
                     window,
                 );
+                if let Some((ref src_id, start_pt, cursor_pt)) = live_wire_drag {
+                    if pointer_distance(start_pt, cursor_pt) >= WIRE_DRAG_THRESHOLD_PX {
+                        if let Some(&(fx, fy)) = node_positions.get(src_id) {
+                            let (card_w, card_h) = scaled_node_size(zoom);
+                            let sx = f32::from(bounds.origin.x) + pan_x + fx * zoom + card_w;
+                            let sy = f32::from(bounds.origin.y) + pan_y + fy * zoom + card_h * 0.5;
+                            let start = point(px(sx), px(sy));
+                            let end = cursor_pt;
+                            let dx = (f32::from(end.x) - sx).abs().max(40.0) * 0.45;
+                            let ctrl1 = point(px(sx + dx), px(sy));
+                            let ctrl2 = point(px(f32::from(end.x) - dx), end.y);
+                            let mut builder = PathBuilder::stroke(px(2.0));
+                            builder.move_to(start);
+                            builder.cubic_bezier_to(end, ctrl1, ctrl2);
+                            if let Ok(path) = builder.build() {
+                                window.paint_path(path, col_thick);
+                            }
+                        }
+                    }
+                }
             },
         )
         .size_full()
@@ -1264,6 +1535,7 @@ impl WorkflowCanvasView {
             .overflow_hidden()
             .bg(theme.surface_base())
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
+            .on_pinch(cx.listener(Self::handle_pinch))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(Self::handle_canvas_mouse_down),
@@ -1312,8 +1584,8 @@ impl WorkflowCanvasView {
                     .absolute()
                     .left(px(mid_x))
                     .top(px(mid_y))
-                    .px(px(4.0))
-                    .py(px(1.0))
+                    .px(theme.space(surco_tokens::Space::Xs))
+                    .py(theme.space(surco_tokens::Space::Xxs))
                     .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                     .bg(theme.surface_overlay())
                     .border_1()
@@ -1348,8 +1620,11 @@ impl WorkflowCanvasView {
             };
 
             let nid_select = node.id.clone();
+            let nid_card_up = node.id.clone();
             let nid_in = node.id.clone();
+            let nid_in_up = node.id.clone();
             let nid_out = node.id.clone();
+            let nid_out_down = node.id.clone();
             let (card_w, card_h) = scaled_node_size(zoom);
             let card_x = pan_x + node.x * zoom;
             let card_y = pan_y + node.y * zoom;
@@ -1362,7 +1637,7 @@ impl WorkflowCanvasView {
                     .top(px(card_y))
                     .w(px(card_w))
                     .h(px(card_h))
-                    .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
+                    .rounded(theme.radius(RadiusStep::Sm))
                     .bg(if is_sel {
                         theme.control_selected()
                     } else {
@@ -1371,13 +1646,21 @@ impl WorkflowCanvasView {
                     .border_1()
                     .border_color(border_col)
                     .shadow(theme.shadow(theme.tokens.shadows.sm))
-                    .px(px(8.0))
-                    .py(px(6.0))
+                    .px(theme.space(Space::Sm))
+                    .py(theme.space(Space::Xs))
                     .flex()
                     .flex_col()
                     .justify_between()
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            if this.finish_drag_wire_on(&nid_card_up, cx) {
+                                cx.stop_propagation();
+                            }
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let wf = this.workflow_name.clone();
                         let pending_from = this
@@ -1420,13 +1703,13 @@ impl WorkflowCanvasView {
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .gap(px(4.0))
+                            .gap(theme.space(surco_tokens::Space::Xs))
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(5.0))
+                                    .gap(theme.space(surco_tokens::Space::Xs))
                                     .child(
                                         div()
                                             .id(SharedString::from(format!(
@@ -1442,6 +1725,14 @@ impl WorkflowCanvasView {
                                             } else {
                                                 theme.border_strong()
                                             })
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if this.finish_drag_wire_on(&nid_in_up, cx) {
+                                                        cx.stop_propagation();
+                                                    }
+                                                }),
+                                            )
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 let wf = this.workflow_name.clone();
@@ -1488,7 +1779,7 @@ impl WorkflowCanvasView {
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(theme.space(surco_tokens::Space::Xs))
                                     .child(
                                         div()
                                             .font_family(mono_font_family())
@@ -1506,28 +1797,34 @@ impl WorkflowCanvasView {
                                             .w(px(8.0))
                                             .h(px(8.0))
                                             .rounded(px(4.0))
-                                            .bg(if is_connect_src {
-                                                theme.tone_accent_fg()
-                                            } else {
-                                                theme.border_strong()
-                                            })
+                                            .bg(
+                                                if is_connect_src
+                                                    || self
+                                                        .dragging_wire
+                                                        .as_ref()
+                                                        .is_some_and(|(id, _, _)| id == &node.id)
+                                                {
+                                                    theme.tone_accent_fg()
+                                                } else {
+                                                    theme.border_strong()
+                                                },
+                                            )
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    move |this, ev: &MouseDownEvent, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.begin_port_press(
+                                                            nid_out_down.clone(),
+                                                            ev.position,
+                                                        );
+                                                        cx.notify();
+                                                    },
+                                                ),
+                                            )
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                let wf = this.workflow_name.clone();
-                                                this.store.update(cx, |s, cx| {
-                                                    if let Some(e) = s.workflow_editors.get_mut(&wf)
-                                                    {
-                                                        if e.connect_from_node.as_deref()
-                                                            == Some(nid_out.as_str())
-                                                        {
-                                                            e.connect_from_node = None;
-                                                        } else {
-                                                            e.connect_from_node =
-                                                                Some(nid_out.clone());
-                                                        }
-                                                        cx.notify();
-                                                    }
-                                                });
+                                                this.toggle_output_port_connect(&nid_out, cx);
                                             })),
                                     ),
                             ),
@@ -1571,14 +1868,14 @@ impl WorkflowCanvasView {
                     .bottom(px(10.0))
                     .left(px(10.0))
                     .right(px(10.0))
-                    .px(px(10.0))
-                    .py(px(6.0))
+                    .px(theme.space(surco_tokens::Space::Md))
+                    .py(theme.space(surco_tokens::Space::Sm))
                     .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
                     .bg(theme.tone_danger_bg())
                     .border_1()
                     .border_color(theme.tone_danger_fg())
                     .font_family(mono_font_family())
-                    .text_size(theme.scaled(11.5))
+                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                     .text_color(theme.tone_danger_fg())
                     .child(SharedString::from(format!("YAML parse error: {err}"))),
             );
@@ -1588,13 +1885,13 @@ impl WorkflowCanvasView {
                     .absolute()
                     .top(px(10.0))
                     .left(px(10.0))
-                    .px(px(10.0))
-                    .py(px(4.0))
+                    .px(theme.space(surco_tokens::Space::Md))
+                    .py(theme.space(surco_tokens::Space::Xs))
                     .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
                     .bg(theme.tone_info_bg())
                     .border_1()
                     .border_color(theme.tone_info_fg())
-                    .text_size(theme.scaled(11.5))
+                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                     .text_color(theme.tone_info_fg())
                     .child(SharedString::from(format!(
                         "Connecting from `{src}`: click any target node or input port (click `{src}` output dot to cancel)"
@@ -1626,50 +1923,54 @@ impl WorkflowCanvasView {
             .bg(theme.surface_subtle())
             .border_l_1()
             .border_color(theme.border_subtle())
-            .p(px(10.0))
+            .p(theme.space(surco_tokens::Space::Md))
             .flex()
             .flex_col()
-            .gap(px(10.0));
+            .gap(theme.space(surco_tokens::Space::Md));
 
         // Section 1: Add Node (`WorkflowEdit::AddNode`)
         panel = panel.child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(5.0))
-                .pb(px(8.0))
+                .gap(theme.space(surco_tokens::Space::Xs))
+                .pb(theme.space(surco_tokens::Space::Sm))
                 .border_b_1()
                 .border_color(theme.border_subtle())
                 .child(section_heading("ADD NODE", theme))
                 .child(
-                    div().flex().flex_row().gap(px(4.0)).children(
-                        ["agent", "gate", "tasks", "command", "pull_request"]
-                            .into_iter()
-                            .map(|kind| {
-                                let active = self.add_node_kind == kind;
-                                div()
-                                    .id(SharedString::from(format!("wf-kind-{kind}")))
-                                    .cursor_pointer()
-                                    .px(px(5.0))
-                                    .py(px(2.0))
-                                    .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
-                                    .bg(if active {
-                                        theme.control_selected()
-                                    } else {
-                                        theme.surface_base()
-                                    })
-                                    .border_1()
-                                    .border_color(theme.border_subtle())
-                                    .font_family(mono_font_family())
-                                    .text_size(theme.scaled(10.0))
-                                    .text_color(theme.ink_primary())
-                                    .child(kind)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.add_node_kind = kind;
-                                        cx.notify();
-                                    }))
-                            }),
-                    ),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(theme.space(surco_tokens::Space::Xs))
+                        .children(
+                            ["agent", "gate", "tasks", "command", "pull_request"]
+                                .into_iter()
+                                .map(|kind| {
+                                    let active = self.add_node_kind == kind;
+                                    div()
+                                        .id(SharedString::from(format!("wf-kind-{kind}")))
+                                        .cursor_pointer()
+                                        .px(theme.space(surco_tokens::Space::Xs))
+                                        .py(theme.space(surco_tokens::Space::Xxs))
+                                        .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                                        .bg(if active {
+                                            theme.control_selected()
+                                        } else {
+                                            theme.surface_base()
+                                        })
+                                        .border_1()
+                                        .border_color(theme.border_subtle())
+                                        .font_family(mono_font_family())
+                                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
+                                        .text_color(theme.ink_primary())
+                                        .child(kind)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.add_node_kind = kind;
+                                            cx.notify();
+                                        }))
+                                }),
+                        ),
                 )
                 .child(self.add_node_id_input.clone())
                 .child(self.add_node_detail_input.clone())
@@ -1728,8 +2029,8 @@ impl WorkflowCanvasView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
-                    .pb(px(8.0))
+                    .gap(theme.space(surco_tokens::Space::Sm))
+                    .pb(theme.space(surco_tokens::Space::Sm))
                     .border_b_1()
                     .border_color(theme.border_subtle())
                     .child(
@@ -1780,15 +2081,15 @@ impl WorkflowCanvasView {
             let mut deps_box = div()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
-                .pb(px(8.0))
+                .gap(theme.space(surco_tokens::Space::Xs))
+                .pb(theme.space(surco_tokens::Space::Sm))
                 .border_b_1()
                 .border_color(theme.border_subtle())
                 .child(section_heading("DEPENDENCIES (AFTER)", theme));
             if node.after.is_empty() {
                 deps_box = deps_box.child(
                     div()
-                        .text_size(theme.scaled(11.0))
+                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                         .text_color(theme.ink_muted())
                         .child("No upstream `after` edges. Click a node output dot to connect."),
                 );
@@ -1802,14 +2103,14 @@ impl WorkflowCanvasView {
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .px(px(6.0))
-                            .py(px(3.0))
+                            .px(theme.space(surco_tokens::Space::Sm))
+                            .py(theme.space(surco_tokens::Space::Xs))
                             .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                             .bg(theme.surface_base())
                             .child(
                                 div()
                                     .font_family(mono_font_family())
-                                    .text_size(theme.scaled(11.0))
+                                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                     .text_color(theme.ink_body())
                                     .child(SharedString::from(format!("{dep} -> {}", node.id))),
                             )
@@ -1838,8 +2139,8 @@ impl WorkflowCanvasView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(5.0))
-                    .pb(px(8.0))
+                    .gap(theme.space(surco_tokens::Space::Xs))
+                    .pb(theme.space(surco_tokens::Space::Sm))
                     .border_b_1()
                     .border_color(theme.border_subtle())
                     .child(section_heading("KEY / VALUE", theme))
@@ -1849,7 +2150,7 @@ impl WorkflowCanvasView {
                         div()
                             .flex()
                             .flex_row()
-                            .gap(px(6.0))
+                            .gap(theme.space(surco_tokens::Space::Sm))
                             .child(toolbar_btn(
                                 "wf-set-key-btn",
                                 "Set Key",
@@ -1900,8 +2201,8 @@ impl WorkflowCanvasView {
                 let mut opts_box = div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
-                    .pb(px(8.0))
+                    .gap(theme.space(surco_tokens::Space::Xs))
+                    .pb(theme.space(surco_tokens::Space::Sm))
                     .border_b_1()
                     .border_color(theme.border_subtle())
                     .child(section_heading("GATE OPTIONS", theme));
@@ -1926,14 +2227,14 @@ impl WorkflowCanvasView {
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .px(px(6.0))
-                            .py(px(3.0))
+                            .px(theme.space(surco_tokens::Space::Sm))
+                            .py(theme.space(surco_tokens::Space::Xs))
                             .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
                             .bg(theme.surface_base())
                             .child(
                                 div()
                                     .font_family(mono_font_family())
-                                    .text_size(theme.scaled(11.0))
+                                    .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                                     .text_color(theme.ink_primary())
                                     .child(SharedString::from(format!("{}{route_desc}", opt.id))),
                             )
@@ -1941,7 +2242,7 @@ impl WorkflowCanvasView {
                                 div()
                                     .flex()
                                     .flex_row()
-                                    .gap(px(3.0))
+                                    .gap(theme.space(surco_tokens::Space::Xs))
                                     .child(toolbar_btn(
                                         &format!("wf-opt-up-{idx}-{}", opt.id),
                                         "↑",
@@ -2029,7 +2330,7 @@ impl WorkflowCanvasView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(5.0))
+                    .gap(theme.space(surco_tokens::Space::Xs))
                     .child(section_heading("ROUTES (OPTION / ON_FAILURE)", theme))
                     .child(self.route_key_input.clone())
                     .child(self.route_target_input.clone())
@@ -2037,7 +2338,7 @@ impl WorkflowCanvasView {
                         div()
                             .flex()
                             .flex_row()
-                            .gap(px(6.0))
+                            .gap(theme.space(surco_tokens::Space::Sm))
                             .child(toolbar_btn(
                                 "wf-set-route-btn",
                                 "Set Route",
@@ -2089,11 +2390,11 @@ impl WorkflowCanvasView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(5.0))
+                    .gap(theme.space(surco_tokens::Space::Xs))
                     .child(section_heading("WORKFLOW ROOT KEY", theme))
                     .child(
                         div()
-                            .text_size(theme.scaled(11.0))
+                            .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                             .text_color(theme.ink_muted())
                             .child("Select any node card to inspect edges, options, and routes."),
                     )
@@ -2103,7 +2404,7 @@ impl WorkflowCanvasView {
                         div()
                             .flex()
                             .flex_row()
-                            .gap(px(6.0))
+                            .gap(theme.space(surco_tokens::Space::Sm))
                             .child(toolbar_btn(
                                 "wf-root-set-key-btn",
                                 "Set Root Key",
@@ -2167,24 +2468,28 @@ impl WorkflowCanvasView {
             .flex_1()
             .h_full()
             .overflow_y_scroll()
-            .p(px(8.0))
+            .p(theme.space(surco_tokens::Space::Sm))
             .bg(theme.surface_base())
             .border_l_1()
             .border_color(theme.border_subtle())
             .font_family(mono_font_family())
-            .text_size(theme.scaled(11.5));
+            .text_size(theme.type_px(surco_tokens::TypeRole::Caption));
 
         for (idx, spans) in highlighted
             .into_iter()
             .take(MAX_YAML_PREVIEW_LINES)
             .enumerate()
         {
-            let mut row = div().flex().flex_row().gap(px(8.0)).child(
-                div()
-                    .w(px(28.0))
-                    .text_color(theme.ink_disabled())
-                    .child(SharedString::from(format!("{:>3}", idx + 1))),
-            );
+            let mut row = div()
+                .flex()
+                .flex_row()
+                .gap(theme.space(surco_tokens::Space::Sm))
+                .child(
+                    div()
+                        .w(px(28.0))
+                        .text_color(theme.ink_disabled())
+                        .child(SharedString::from(format!("{:>3}", idx + 1))),
+                );
             let mut line_runs = div().flex().flex_row();
             for sp in spans {
                 let col = sp
@@ -2209,19 +2514,19 @@ impl WorkflowCanvasView {
 
         if !diags.is_empty() {
             let mut diag_bar = div()
-                .px(px(10.0))
-                .py(px(4.0))
+                .px(theme.space(surco_tokens::Space::Md))
+                .py(theme.space(surco_tokens::Space::Xs))
                 .bg(theme.tone_danger_bg())
                 .border_b_1()
                 .border_color(theme.border_subtle())
                 .flex()
                 .flex_col()
-                .gap(px(2.0));
+                .gap(theme.space(surco_tokens::Space::Xxs));
             for d in diags.iter().take(3) {
                 diag_bar = diag_bar.child(
                     div()
                         .font_family(mono_font_family())
-                        .text_size(theme.scaled(11.0))
+                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                         .text_color(theme.tone_danger_fg())
                         .child(SharedString::from(format!(
                             "[{}] {} ({})",
@@ -2245,7 +2550,7 @@ impl WorkflowCanvasView {
                             .flex_1()
                             .h_full()
                             .overflow_y_scroll()
-                            .p(px(8.0))
+                            .p(theme.space(surco_tokens::Space::Sm))
                             .child(self.yaml_input.clone()),
                     )
                     .child(preview_col),
@@ -2293,7 +2598,7 @@ impl Render for WorkflowCanvasView {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(8.0))
+                .gap(theme.space(surco_tokens::Space::Sm))
                 .bg(theme.surface_base())
                 .child(
                     div()
@@ -2321,11 +2626,17 @@ impl Render for WorkflowCanvasView {
         self.ensure_cached_graph(&ed.draft_source);
         let graph = self.cached_graph.clone();
         let toolbar = self.render_toolbar(&ed, &theme, is_readonly, cx);
+        if ed.conflict_notice.is_none() && self.confirm_overwrite_armed_at.is_some() {
+            self.disarm_conflict_overwrite();
+        }
+        let overwrite_armed_at = self.confirm_overwrite_armed_at;
+        let overwrite_unlocked = overwrite_armed_at
+            .is_some_and(|at| at.elapsed() >= Duration::from_millis(CONFIRMATION_ARM_LOCK_MS));
         let conflict_banner = ed.conflict_notice.as_ref().map(|msg| {
             let wf_reload = ed.name.clone();
             div()
-                .px(px(10.0))
-                .py(px(6.0))
+                .px(theme.space(surco_tokens::Space::Md))
+                .py(theme.space(surco_tokens::Space::Sm))
                 .bg(theme.tone_warning_bg())
                 .border_b_1()
                 .border_color(theme.tone_warning_fg())
@@ -2333,10 +2644,10 @@ impl Render for WorkflowCanvasView {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(theme.space(surco_tokens::Space::Sm))
                 .child(
                     div()
-                        .text_size(theme.scaled(11.5))
+                        .text_size(theme.type_px(surco_tokens::TypeRole::Caption))
                         .text_color(theme.tone_warning_fg())
                         .child(SharedString::from(format!("Save conflict: {msg}"))),
                 )
@@ -2344,27 +2655,55 @@ impl Render for WorkflowCanvasView {
                     div()
                         .flex()
                         .flex_row()
-                        .gap(px(6.0))
+                        .gap(theme.space(Space::Xs))
                         .child(toolbar_btn(
                             "wf-conflict-reload",
                             "Reload",
                             true,
                             &theme,
                             cx.listener(move |this, _, _, cx| {
+                                this.disarm_conflict_overwrite();
                                 this.connection.update(cx, |c, cx| {
                                     c.load_workflow_source(wf_reload.clone(), cx)
                                 });
                             }),
                         ))
-                        .child(toolbar_btn(
-                            "wf-conflict-overwrite",
-                            "Overwrite Latest",
-                            !is_readonly,
-                            &theme,
-                            cx.listener(|this, _, _, cx| {
-                                this.save_current_workflow(true, cx);
-                            }),
-                        )),
+                        .when(overwrite_armed_at.is_none(), |row| {
+                            row.child(toolbar_btn(
+                                "wf-conflict-overwrite",
+                                "Overwrite Latest",
+                                !is_readonly,
+                                &theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.arm_conflict_overwrite(cx);
+                                }),
+                            ))
+                        })
+                        .when(overwrite_armed_at.is_some(), |row| {
+                            row.child(toolbar_btn(
+                                "wf-conflict-overwrite-cancel",
+                                "Cancel",
+                                true,
+                                &theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.disarm_conflict_overwrite();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(toolbar_btn(
+                                "wf-conflict-overwrite-confirm",
+                                if overwrite_unlocked {
+                                    "Confirm Overwrite"
+                                } else {
+                                    "Wait 0.4s..."
+                                },
+                                !is_readonly && overwrite_unlocked,
+                                &theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.try_confirm_conflict_overwrite(Instant::now(), cx);
+                                }),
+                            ))
+                        }),
                 )
         });
 
@@ -2548,7 +2887,7 @@ fn paint_workflow_edges(
 
 fn section_heading(title: &str, theme: &DesktopTheme) -> gpui::Div {
     div()
-        .text_size(theme.scaled(10.5))
+        .text_size(theme.type_px(TypeRole::Caption))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(theme.ink_muted())
         .child(SharedString::from(title.to_string()))
@@ -2563,13 +2902,13 @@ fn toolbar_btn(
 ) -> gpui::Stateful<gpui::Div> {
     let mut btn = div()
         .id(SharedString::from(id.to_string()))
-        .px(px(7.0))
-        .py(px(2.0))
-        .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+        .px(theme.space(Space::Sm))
+        .py(theme.space(Space::Xxs))
+        .rounded(theme.radius(RadiusStep::Xs))
         .border_1()
         .border_color(theme.border_default())
         .bg(theme.surface_base())
-        .text_size(theme.scaled(11.0))
+        .text_size(theme.type_px(TypeRole::Caption))
         .text_color(if enabled {
             theme.ink_primary()
         } else {

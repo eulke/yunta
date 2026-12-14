@@ -1412,13 +1412,30 @@ fn resolve_opened_places_target<'a>(
     }
 }
 
+fn with_no_store(mut resp: Response) -> Response {
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
 async fn handle_opened_places_get(
     State(state): State<HttpAppState>,
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     uri: Uri,
     headers: HeaderMap,
     jar: CookieJar,
-    Query(q): Query<OpenedPlacesQuery>,
+    query: Result<Query<OpenedPlacesQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    with_no_store(handle_opened_places_get_inner(state, peer_addr, uri, headers, jar, query).await)
+}
+
+async fn handle_opened_places_get_inner(
+    state: HttpAppState,
+    peer_addr: SocketAddr,
+    uri: Uri,
+    headers: HeaderMap,
+    jar: CookieJar,
+    query: Result<Query<OpenedPlacesQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
     if let Some(resp) = check_common_host_origin(&state, peer_addr.ip(), &headers, &uri, false) {
         return resp;
@@ -1426,6 +1443,12 @@ async fn handle_opened_places_get(
     let auth = match authenticate_opened_places_actor(&state, &headers, &jar).await {
         Ok(a) => a,
         Err(resp) => return resp,
+    };
+    let Ok(Query(q)) = query else {
+        return json_bytes_response(
+            StatusCode::BAD_REQUEST,
+            b"{\"error\":\"missing or invalid opened places query\"}",
+        );
     };
     let target_ext = match resolve_opened_places_target(
         &auth,
@@ -1470,6 +1493,17 @@ async fn handle_opened_places_get(
 async fn handle_opened_places_post(
     State(state): State<HttpAppState>,
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    uri: Uri,
+    headers: HeaderMap,
+    jar: CookieJar,
+    body: Bytes,
+) -> Response {
+    with_no_store(handle_opened_places_post_inner(state, peer_addr, uri, headers, jar, body).await)
+}
+
+async fn handle_opened_places_post_inner(
+    state: HttpAppState,
+    peer_addr: SocketAddr,
     uri: Uri,
     headers: HeaderMap,
     jar: CookieJar,

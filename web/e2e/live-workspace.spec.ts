@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { expect, type Page, test } from "@playwright/test";
 
 const BASE_URL = process.env.YUNTA_E2E_URL ?? "http://127.0.0.1:8787";
@@ -9,6 +10,10 @@ const SEEDED_DECISION_ID = process.env.YUNTA_E2E_DECISION_ID ?? "";
 const SEEDED_PLACE = process.env.YUNTA_E2E_PLACE ?? "";
 const SEEDED_LINES = process.env.YUNTA_E2E_LINES ?? "";
 const SEEDED_WORKFLOW = process.env.YUNTA_E2E_WORKFLOW ?? "";
+const YUNTA_E2E_BIN = process.env.YUNTA_E2E_BIN ?? "";
+const YUNTA_E2E_SOCK = process.env.YUNTA_E2E_SOCK ?? "";
+const YUNTA_E2E_HOME = process.env.YUNTA_E2E_HOME ?? "";
+const YUNTA_E2E_REPO = process.env.YUNTA_E2E_REPO ?? "";
 const SCREENSHOT_DIR = process.env.YUNTA_E2E_SCREENSHOT_DIR ?? "";
 
 async function maybeShot(page: Page, projectName: string, slug: string): Promise<void> {
@@ -44,9 +49,9 @@ async function rpcCall<T>(method: string, params: Record<string, unknown>): Prom
   return body.result;
 }
 
-async function mintFreshWebToken(): Promise<string> {
+async function mintFreshWebToken(name = "e2e-person"): Promise<string> {
   const res = await rpcCall<{ token: string }>("token.create", {
-    name: "e2e-person",
+    name,
     role: "admin",
     purpose: "gate_link",
   });
@@ -528,6 +533,277 @@ test.describe("Live Yunta Web Workspace", () => {
         policy: { ...afterPolicy.policy, metrics_allowed: true },
       });
     }
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("live Chromium decision flow matches CLI canonical EventLog byte-for-byte and syncs opened-places via GateLink", async ({
+    page,
+  }, testInfo) => {
+    test.skip(
+      !BEARER_TOKEN ||
+        !SEEDED_WORKFLOW ||
+        !YUNTA_E2E_BIN ||
+        !YUNTA_E2E_SOCK ||
+        testInfo.project.name !== "chromium-desktop",
+      "Desktop Chromium vs CLI live daemon canonical EventLog parity test",
+    );
+
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    const parityReq = "Browser vs CLI canonical parity";
+    const runWeb = await rpcCall<{
+      id: string;
+      decisions: Array<{ id: string; node: string; open: boolean }>;
+    }>("run.start", { workflow: SEEDED_WORKFLOW, request: parityReq, ask_always: true });
+    const runCli = await rpcCall<{
+      id: string;
+      decisions: Array<{ id: string; node: string; open: boolean }>;
+    }>("run.start", { workflow: SEEDED_WORKFLOW, request: parityReq, ask_always: true });
+    const webDec = runWeb.decisions.find((d) => d.open && d.node === "review");
+    const cliDec = runCli.decisions.find((d) => d.open && d.node === "review");
+    expect(webDec).toBeDefined();
+    expect(cliDec).toBeDefined();
+    if (!webDec || !cliDec) return;
+
+    const decView = await rpcCall<{ diff_files?: Record<string, Array<[number, string]>> }>(
+      "decision.get",
+      { run_id: runWeb.id, decision_id: webDec.id },
+    );
+    const firstFile = Object.keys(decView.diff_files ?? {})[0];
+    const firstLine = firstFile ? decView.diff_files?.[firstFile]?.[0]?.[0] : undefined;
+    expect(firstFile).toBeTruthy();
+    expect(firstLine).toBeDefined();
+    if (!firstFile || firstLine === undefined) return;
+
+    type RawEvent = {
+      run: string;
+      seq: number;
+      at: unknown;
+      actor: { kind: string; id: string; via: string; relayed_by?: string | null };
+      body: Record<string, unknown>;
+    };
+
+    const noteText = "Canonical parity note";
+
+    // 1. Drive the note + approval on Run B via the compiled `yunta` CLI binary first so we
+    //    mint Run A's GateLink for the exact same person actor ID (zero actor identity masking!).
+    execFileSync(
+      YUNTA_E2E_BIN,
+      [
+        "--json",
+        "decide",
+        runCli.id,
+        "approve",
+        "--decision",
+        cliDec.id,
+        "--note",
+        `${firstLine}-${firstLine}@changes:${firstFile}`,
+        noteText,
+      ],
+      {
+        cwd: YUNTA_E2E_REPO || undefined,
+        env: {
+          ...process.env,
+          ...(YUNTA_E2E_HOME ? { HOME: YUNTA_E2E_HOME } : {}),
+          YUNTA_SOCKET: YUNTA_E2E_SOCK,
+        },
+        stdio: "pipe",
+      },
+    );
+
+    const cliEventsPage = await rpcCall<{ items: RawEvent[] }>("run.events", {
+      run_id: runCli.id,
+    });
+    const cliEvents = cliEventsPage.items;
+    const cliNoted = cliEvents.find((e) => e.body.kind === "decision_noted");
+    const cliResolved = cliEvents.find((e) => e.body.kind === "decision_resolved");
+    expect(cliNoted).toBeDefined();
+    expect(cliResolved).toBeDefined();
+    const cliActorId = cliNoted?.actor.id ?? "e2e-person";
+
+    // 2. Redeem deep GateLink in real Chromium for the exact same actor ID, assert ?t= stripped +
+    //    ?place=&lines= preserved, and verify browser-cookie `/internal/opened-places` returns `no-store`.
+    const tok = await mintFreshWebToken(cliActorId);
+    const deepPlace = `file:${firstFile}`;
+    const gateUrl = `${BASE_URL}/runs/${runWeb.id}/decisions/${webDec.id}?t=${encodeURIComponent(tok)}&place=${encodeURIComponent(deepPlace)}&lines=${firstLine}`;
+    await page.goto(gateUrl, { waitUntil: "networkidle" });
+    const landed = new URL(page.url());
+    expect(landed.searchParams.has("t")).toBe(false);
+    expect(landed.searchParams.get("place")).toBe(deepPlace);
+    expect(landed.searchParams.get("lines")).toBe(String(firstLine));
+
+    await expect
+      .poll(
+        async () =>
+          page.evaluate(async (decId) => {
+            const resp = await fetch(
+              `/internal/opened-places?decision_id=${encodeURIComponent(decId)}`,
+              { credentials: "same-origin", cache: "no-store" },
+            );
+            const cc = resp.headers.get("cache-control") ?? "";
+            const body = (await resp.json()) as { places?: string[] };
+            return { ok: resp.ok, cc, places: body.places ?? [] };
+          }, webDec.id),
+        { timeout: 10_000 },
+      )
+      .toEqual(
+        expect.objectContaining({
+          ok: true,
+          cc: expect.stringMatching(/no-store/i),
+          places: expect.arrayContaining([deepPlace]),
+        }),
+      );
+
+    // 3. Leave inline note + resolve `approve` in the real Chromium React 19 UI.
+    const noteInput = page.getByLabel(`Add note on L${firstLine}`);
+    await expect(noteInput).toBeVisible();
+    await noteInput.fill(noteText);
+    await page.getByRole("button", { name: "Keep note" }).click();
+    await expect(page.getByText(noteText)).toBeVisible();
+
+    await page
+      .getByRole("button", { name: /approve/i })
+      .first()
+      .click();
+    const signBtn = page.getByRole("button", { name: /sign approve/i });
+    await expect(signBtn).toBeVisible();
+    const ackCheckbox = page.getByRole("checkbox");
+    if ((await ackCheckbox.count()) > 0) {
+      await ackCheckbox.first().check();
+    }
+    await expect(signBtn).toBeEnabled({ timeout: 3_000 });
+    await signBtn.click();
+    await expect(page.getByText(/Resolved with/i)).toBeVisible({ timeout: 10_000 });
+
+    // 4. Fetch Run A `run.events` and verify canonicalized byte-for-byte JSON equality with
+    //    Run B differing ONLY in `actor.via` (`web` vs `cli`), keeping `actor.kind`, `actor.id`,
+    //    and `actor.relayed_by` strictly unmasked.
+    const webEventsPage = await rpcCall<{ items: RawEvent[] }>("run.events", {
+      run_id: runWeb.id,
+    });
+    const webEvents = webEventsPage.items;
+    expect(webEvents.length).toBeGreaterThanOrEqual(5);
+
+    const canonicalize = (events: RawEvent[]): string => {
+      const tables = new Map<string, Map<string, string>>();
+      const mapSlot = (prefix: string, raw: string): string => {
+        let t = tables.get(prefix);
+        if (!t) {
+          t = new Map();
+          tables.set(prefix, t);
+        }
+        const existing = t.get(raw);
+        if (existing) return existing;
+        const next = `<${prefix}_${t.size + 1}>`;
+        t.set(raw, next);
+        return next;
+      };
+      const rawRunIds: Array<[string, string]> = [];
+      const scrubRun = (s: string): string => {
+        let out = s;
+        for (const [raw, ph] of rawRunIds) {
+          out = out.replaceAll(raw, ph);
+          if (raw.length >= 6) {
+            const short = raw.slice(-6);
+            out = out.replaceAll(short, ph).replaceAll(short.toLowerCase(), ph);
+          }
+        }
+        return out;
+      };
+      const normalized = events.map((ev) => {
+        const runPh = mapSlot("RUN", ev.run);
+        if (!rawRunIds.some(([r]) => r === ev.run)) rawRunIds.push([ev.run, runPh]);
+        const body: Record<string, unknown> = { ...ev.body };
+        for (const k of ["decision"]) {
+          if (typeof body[k] === "string") body[k] = mapSlot("DEC", body[k]);
+        }
+        for (const k of ["session", "parked_session"]) {
+          if (typeof body[k] === "string") body[k] = mapSlot("SESS", body[k]);
+        }
+        if (typeof body.lease_id === "string") body.lease_id = mapSlot("LEASE", body.lease_id);
+        if (typeof body.step === "string") body.step = mapSlot("STEP", body.step);
+        for (const k of ["base_sha", "base_commit", "commit", "sha"]) {
+          if (typeof body[k] === "string" && body[k].length > 0) {
+            body[k] = mapSlot("COMMIT", body[k]);
+          }
+        }
+        if (typeof body.tree === "string") {
+          const scrubbed = scrubRun(body.tree);
+          const base = scrubbed.split("/").pop() ?? "tree";
+          body.tree = `${mapSlot("WORKTREE", scrubbed)}:${base}`;
+        }
+        for (const k of ["branch_name", "old_branch", "new_branch"]) {
+          if (typeof body[k] === "string") body[k] = scrubRun(body[k]);
+        }
+        if (typeof body.receipt === "string") body.receipt = mapSlot("RECEIPT", body.receipt);
+        for (const k of ["expires_at", "retry_at", "from", "until"]) {
+          if (body[k] !== undefined && body[k] !== null) {
+            body[k] = "<TS>";
+          }
+        }
+        if (Array.isArray(body.results)) {
+          body.results = body.results.map((r: Record<string, unknown>) =>
+            "duration_ms" in r ? { ...r, duration_ms: 0 } : r,
+          );
+        }
+        if (body.kind === "note_answered" && body.note && typeof body.note === "object") {
+          const noteObj = { ...(body.note as Record<string, unknown>) };
+          if (typeof noteObj.decision === "string") {
+            noteObj.decision = mapSlot("DEC", noteObj.decision);
+          }
+          body.note = noteObj;
+        }
+        if (body.kind === "node_failed" && body.failure && typeof body.failure === "object") {
+          const failObj = { ...(body.failure as Record<string, unknown>) };
+          if (typeof failObj.step === "string") failObj.step = mapSlot("STEP", failObj.step);
+          if (typeof failObj.decision === "string") {
+            failObj.decision = mapSlot("DEC", failObj.decision);
+          }
+          if (Array.isArray(failObj.unanswered)) {
+            failObj.unanswered = failObj.unanswered.map((item: Record<string, unknown>) =>
+              typeof item.decision === "string"
+                ? { ...item, decision: mapSlot("DEC", item.decision) }
+                : item,
+            );
+          }
+          body.failure = failObj;
+        }
+        return {
+          run: runPh,
+          seq: ev.seq,
+          at: "<TS>",
+          actor: {
+            kind: ev.actor.kind,
+            id: ev.actor.id,
+            via: "<SURFACE>",
+            relayed_by: ev.actor.relayed_by ?? null,
+          },
+          body,
+        };
+      });
+      return JSON.stringify(normalized, null, 2);
+    };
+
+    expect(canonicalize(webEvents)).toBe(canonicalize(cliEvents));
+    const webNoted = webEvents.find((e) => e.body.kind === "decision_noted");
+    const webResolved = webEvents.find((e) => e.body.kind === "decision_resolved");
+    expect(webNoted?.actor.via).toBe("web");
+    expect(cliNoted?.actor.via).toBe("cli");
+    expect(webNoted?.actor.id).toBe(cliNoted?.actor.id);
+    expect(webNoted?.actor.relayed_by ?? null).toBeNull();
+    expect(cliNoted?.actor.relayed_by ?? null).toBeNull();
+    expect(webResolved?.actor.via).toBe("web");
+    expect(cliResolved?.actor.via).toBe("cli");
+    expect(webResolved?.actor.id).toBe(cliResolved?.actor.id);
+    expect(webResolved?.actor.relayed_by ?? null).toBeNull();
+    expect(cliResolved?.actor.relayed_by ?? null).toBeNull();
 
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);

@@ -1048,4 +1048,148 @@ mod tests {
         let ranked = fuzzy_rank("auth", &items, |s| (*s).to_string());
         assert_eq!(ranked, vec![1]);
     }
+
+    #[test]
+    fn every_tui_effect_maps_to_a_non_internal_protocol_method() {
+        let run_id = RunId::example();
+        let dec_id = DecisionId::example();
+        let opt_id = OptionId::parse("approve").expect("valid option");
+        let all_effects = vec![
+            Effect::ListRuns { all: false },
+            Effect::ListWorkflows,
+            Effect::GetWorkflow { name: "w".into() },
+            Effect::GetWorkflowGraph {
+                workflow: "w".into(),
+                run_id: Some(run_id.clone()),
+            },
+            Effect::GetRun {
+                run_id: run_id.clone(),
+            },
+            Effect::GetRunReceipt {
+                run_id: run_id.clone(),
+            },
+            Effect::GetRunEvents {
+                run_id: run_id.clone(),
+            },
+            Effect::StartRun {
+                workflow: "w".into(),
+                request: None,
+                gates: BTreeMap::new(),
+                inputs: BTreeMap::new(),
+            },
+            Effect::StopRun {
+                run_id: run_id.clone(),
+            },
+            Effect::ResumeRun {
+                run_id: run_id.clone(),
+                runner: None,
+            },
+            Effect::GrantRun {
+                run_id: run_id.clone(),
+                cap: "tokens".into(),
+                amount: 1000,
+            },
+            Effect::CloseRun {
+                run_id: run_id.clone(),
+            },
+            Effect::DeleteRun {
+                run_id: run_id.clone(),
+                force: false,
+            },
+            Effect::PruneRuns {
+                include_finished: false,
+                dry_run: true,
+            },
+            Effect::SyncRun {
+                run_id: run_id.clone(),
+            },
+            Effect::GetDecision {
+                run_id: run_id.clone(),
+                decision_id: dec_id.clone(),
+            },
+            Effect::AddNote {
+                run_id: run_id.clone(),
+                decision_id: dec_id.clone(),
+                part: Part::Plan,
+                passage: None,
+                text: "note".into(),
+                submission_id: 1,
+            },
+            Effect::ResolveDecision {
+                run_id: run_id.clone(),
+                decision_id: dec_id,
+                option: opt_id,
+                text: None,
+                answers: None,
+                expected_revision: Some(1),
+            },
+            Effect::SteerSession {
+                run_id: run_id.clone(),
+                text: "steer".into(),
+            },
+            Effect::InterruptSession { run_id },
+            Effect::GetDaemonStatus,
+            Effect::GetProviderStatus,
+            Effect::GetMergeQueueStatus,
+            Effect::MergeQueuePause {
+                item_id: "i1".into(),
+            },
+            Effect::MergeQueueResume {
+                item_id: "i1".into(),
+            },
+            Effect::MergeQueueEvict {
+                item_id: "i1".into(),
+            },
+            Effect::ListInitiatives,
+            Effect::InitiativePause { id: "in1".into() },
+            Effect::InitiativeResume { id: "in1".into() },
+            Effect::GetConfig { scope: None },
+            Effect::GetPolicyStatus,
+            Effect::CheckConfig {
+                scope: SettingsScope::Project,
+                source: "version: 1\n".into(),
+                expected_revision: None,
+            },
+            Effect::SaveConfig {
+                scope: SettingsScope::Project,
+                source: "version: 1\n".into(),
+                expected_revision: None,
+            },
+            Effect::CheckWorkflow {
+                name: "w".into(),
+                place: WorkflowPlace::Project,
+                source: "version: 1\n".into(),
+                expected_revision: None,
+            },
+            Effect::SaveWorkflow {
+                name: "w".into(),
+                place: WorkflowPlace::Project,
+                source: "version: 1\n".into(),
+                expected_revision: None,
+            },
+            Effect::GetMetricsSummary,
+            Effect::GetMetricsFlaky,
+            Effect::ListKnowledgeSources,
+            Effect::SearchKnowledge { query: "q".into() },
+            Effect::SyncKnowledge { source_id: None },
+            Effect::ListLearningProposals,
+            Effect::DismissLearningProposal {
+                proposal_id: "p1".into(),
+            },
+            Effect::ListPacks,
+        ];
+
+        for effect in &all_effects {
+            let method = effect.method();
+            assert!(
+                Method::ALL.contains(&method),
+                "effect {effect:?} mapped to unknown method {method:?}"
+            );
+            assert!(
+                !method.is_internal(),
+                "effect {effect:?} must map to a public non-internal method, got {}",
+                method.name()
+            );
+        }
+    }
 }

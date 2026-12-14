@@ -698,7 +698,11 @@ impl Render for TextInput {
             };
 
             if self.multiline && self.text.contains('\n') {
-                let mut col = div().flex().flex_col().w_full().gap(px(2.0));
+                let mut col = div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(self.theme.space(surco_tokens::Space::Xxs));
                 let mut offset = 0usize;
                 for raw_line in self.text.split('\n') {
                     col = col.child(render_line(offset, raw_line));
@@ -737,8 +741,8 @@ impl Render for TextInput {
             .items_start()
             .w_full()
             .min_h(theme.scaled(if self.multiline { 56.0 } else { 28.0 }))
-            .px(px(8.0))
-            .py(px(6.0))
+            .px(self.theme.space(surco_tokens::Space::Sm))
+            .py(self.theme.space(surco_tokens::Space::Sm))
             .rounded(theme.radius(surco_tokens::RadiusStep::Sm))
             .bg(if self.disabled {
                 theme.surface_subtle()

@@ -1061,3 +1061,165 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
     gh_task.abort();
     remote.stop().await;
 }
+
+#[tokio::test]
+async fn github_bridge_full_lifecycle_matches_cli_canonical_event_log_byte_for_byte() {
+    use yunta_protocol::methods::{DecisionResolveParams, RunActionParams};
+    use yunta_testkit::parity::{assert_canonical_event_logs_match, CanonicalizeOptions};
+
+    let (_tmp_a, forge_a, disp_a) = setup_repo();
+    let (_tmp_b, forge_b, disp_b) = setup_repo();
+    let srv_a = RemoteServer::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap(), disp_a.clone())
+        .await
+        .unwrap();
+    let srv_b = RemoteServer::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap(), disp_b.clone())
+        .await
+        .unwrap();
+
+    let tok_a = disp_a
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "alice".into(),
+            role: Role::Admin,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+    let tok_b = disp_b
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "alice".into(),
+            role: Role::Admin,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+
+    let req = RunRequest {
+        workflow: "ship".into(),
+        request: Some("Canonical GitHub bridge parity".into()),
+        inputs: BTreeMap::new(),
+        gates: BTreeMap::new(),
+        ask_always: false,
+        base: None,
+        with_changes: false,
+        runners: BTreeMap::new(),
+        idempotency_key: Some("gh-full-canonical-1".into()),
+    };
+
+    // Run A: CLI drives start -> note -> approve -> PR sync -> Finished.
+    let mut cli_a = HttpClient::connect(
+        &srv_a.local_addr().to_string(),
+        &tok_a,
+        "cli",
+        "0.1.0",
+        Surface::Cli,
+    )
+    .await
+    .unwrap();
+    let run_a: RunView = cli_a.call("run.start", &req).await.unwrap();
+    let dec_a = run_a.decisions.iter().find(|d| d.open).unwrap().id.clone();
+    let _: DecisionView = cli_a
+        .call(
+            "decision.note",
+            &DecisionNoteParams {
+                run_id: run_a.id.clone(),
+                decision_id: dec_a.clone(),
+                part: Part::Plan,
+                passage: None,
+                text: "Tighter scope.".into(),
+                delegated_actor: None,
+            },
+        )
+        .await
+        .unwrap();
+    let _: RunView = cli_a
+        .call(
+            "decision.resolve",
+            &DecisionResolveParams {
+                run_id: run_a.id.clone(),
+                decision_id: dec_a,
+                option: yunta_domain::id::OptionId::parse("approve").unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
+                expected_revision: None,
+                delegated_actor: None,
+            },
+        )
+        .await
+        .unwrap();
+    forge_a.set_state(1, PullRequestState::Approved).unwrap();
+    let _: RunView = cli_a
+        .call(
+            "run.sync",
+            &RunActionParams {
+                run_id: run_a.id.clone(),
+                delegated_actor: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Run B: GitHub bridge drives identical start -> `/yunta note` -> `/yunta decide approve` -> PullRequestReview sync -> Finished.
+    let mut bridge = GitHubBridge::connect(
+        &srv_b.local_addr().to_string(),
+        &tok_b,
+        "github-bridge",
+        forge_b.clone(),
+    )
+    .await
+    .unwrap();
+    let mut gh_client = HttpClient::connect(
+        &srv_b.local_addr().to_string(),
+        &tok_b,
+        "github-bridge",
+        "0.1.0",
+        Surface::Bridge,
+    )
+    .await
+    .unwrap();
+    let run_b: RunView = gh_client.call("run.start", &req).await.unwrap();
+    let dec_b = run_b.decisions.iter().find(|d| d.open).unwrap().id.clone();
+    assert!(bridge
+        .handle_inbound(GitHubInboundEvent::IssueComment {
+            run_id: run_b.id.clone(),
+            decision_id: Some(dec_b.clone()),
+            body: "/yunta note plan Tighter scope.".into(),
+        })
+        .await
+        .unwrap());
+    assert!(bridge
+        .handle_inbound(GitHubInboundEvent::IssueComment {
+            run_id: run_b.id.clone(),
+            decision_id: Some(dec_b),
+            body: "/yunta decide approve".into(),
+        })
+        .await
+        .unwrap());
+    forge_b.set_state(1, PullRequestState::Approved).unwrap();
+    assert!(bridge
+        .handle_inbound(GitHubInboundEvent::PullRequestReview {
+            run_id: run_b.id.clone(),
+        })
+        .await
+        .unwrap());
+
+    let evs_a = disp_a.engine().events_for_run(&run_a.id).unwrap();
+    let evs_b = disp_b.engine().events_for_run(&run_b.id).unwrap();
+    assert_canonical_event_logs_match(
+        "cli",
+        &evs_a,
+        Surface::Cli,
+        "github_bridge",
+        &evs_b,
+        Surface::Bridge,
+        CanonicalizeOptions::default(),
+    );
+
+    srv_a.stop().await;
+    srv_b.stop().await;
+}

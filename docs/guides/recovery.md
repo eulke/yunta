@@ -43,6 +43,12 @@ yunta resume <run-id>
 
 When a provider hits `quota_exhausted` or `authentication`, pass `--runner <alternate-runner>` to `yunta resume` to continue on another configured runner with the Handover Digest while preserving all completed tasks and worktree changes.
 
+### Parked-session native resume and Handover Digest degradation
+
+When an agent session pauses on an open decision (for example an `ask` questions pause or a reopened gate while holding its worktree lease), resolving the decision resumes the same provider and model natively through the recorded `resume_handle`. The engine delivers a concise follow-up turn containing the resolved option, text, and structured answers (including default `assumes` values) without requiring the agent to resubmit already accepted outputs.
+
+If native resume is unavailable or fails before making progress — because the parked session recorded no `resume_handle`, the provider advertises `capabilities.resume: false`, resuming the session returns an error, or the resumed session fails immediately on its first turn — the engine records a `capability_degraded` (`capability: "resume"`) event, starts a fresh session over the intact worktree, and injects a deterministic Handover Digest along with every resolved decision answer and accepted output. Resuming with `--runner <alternate-runner>` on a different provider or model follows the same Handover Digest path directly over the existing worktree.
+
 To end a run without finishing (terminating live sessions and removing its worktree and local branch while keeping the audit record under `yunta list --runs --all`):
 
 ```sh

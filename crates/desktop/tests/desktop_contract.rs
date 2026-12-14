@@ -1525,3 +1525,958 @@ async fn desktop_transport_coalesces_concurrent_connects_handoff_and_nonblocking
     server_a.abort();
     server_b.abort();
 }
+
+#[gpui::test]
+async fn gpui_focus_restoration_tearoff_palette_and_confirmation_details_hold(
+    cx: &mut TestAppContext,
+) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let preview_opt = DaemonOption {
+        id: "preview".to_string(),
+        label: "preview".to_string(),
+        is_remote: false,
+        is_preview: true,
+    };
+    let (store, connection) = cx.update(|cx| {
+        cx.bind_keys(build_keybindings());
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                preview_opt.clone(),
+                vec![preview_opt],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            )
+        });
+        let transport: Arc<dyn DesktopTransport> = Arc::new(StubTransport);
+        let connection =
+            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
+        (store, connection)
+    });
+
+    let main_handle =
+        cx.add_window(|window, cx| MainWindow::new(store.clone(), connection.clone(), window, cx));
+    let mut main_cx = VisualTestContext::from_window(main_handle.into(), cx);
+    main_cx.run_until_parked();
+
+    // 1. Focus the MainWindow root explicitly, open Cmd+K palette, verify focus moves into
+    //    palette input, then Esc closes palette and restores the prior focus handle cleanly!
+    let prior_focus = main_handle
+        .read_with(&main_cx, gpui::Focusable::focus_handle)
+        .unwrap();
+    main_cx.update(|window, cx| window.focus(&prior_focus, cx));
+    main_cx.run_until_parked();
+    let focused_before = main_cx.update(|window, cx| window.focused(cx));
+    assert_eq!(focused_before, Some(prior_focus.clone()));
+
+    main_cx.dispatch_action(yunta_desktop::actions::OpenPalette);
+    main_cx.run_until_parked();
+    store.read_with(&main_cx, |s, _| {
+        assert!(s.is_palette_open_in(WindowOrigin::Main));
+    });
+    let focused_during_palette = main_cx.update(|window, cx| window.focused(cx));
+    assert_ne!(
+        focused_during_palette,
+        Some(prior_focus.clone()),
+        "opening palette must move focus into the palette search input"
+    );
+
+    main_cx.dispatch_action(yunta_desktop::actions::DismissOverlay);
+    main_cx.run_until_parked();
+    store.read_with(&main_cx, |s, _| {
+        assert!(!s.palette_open);
+    });
+    let focused_after_palette = main_cx.update(|window, cx| window.focused(cx));
+    assert_eq!(
+        focused_after_palette,
+        Some(prior_focus.clone()),
+        "dismissing palette must restore the prior window focus handle"
+    );
+
+    // 2. Arm confirmation sheet with rich projection fields (next_round, max_rounds, next_nodes,
+    //    settles_findings, proof-file note_routing) and verify focus restoration on Esc disarm!
+    let (run_id, dec_id) = store.read_with(&main_cx, |s, _| {
+        let r = s.runs.first().expect("waiting run");
+        let d = r.decisions.first().expect("open decision");
+        (r.id.clone(), d.id.clone())
+    });
+    store.update(&mut main_cx, |s, cx| {
+        if let Some(dec) = s.loaded_decisions.get_mut(&dec_id) {
+            if let Some(adjust) = dec.menu.iter_mut().find(|m| m.option.as_str() == "adjust") {
+                adjust.settles_findings.insert("blocking".to_string(), 1);
+                adjust
+                    .note_routing
+                    .push(yunta_protocol::views::NoteDestination {
+                        part: yunta_domain::document::Part::ProofFile {
+                            task: yunta_domain::id::TaskId::parse("retry-backoff").unwrap(),
+                            path: "tests/retry_backoff.rs".to_string(),
+                        },
+                        passage: Some(yunta_domain::document::Passage { start: 12, end: 14 }),
+                        target_kind: "node".to_string(),
+                        target_name: Some("plan".to_string()),
+                        builder_cannot_edit_proof: true,
+                    });
+            }
+        }
+        s.open_decision_tab(&run_id, &dec_id);
+        cx.notify();
+    });
+    main_cx.run_until_parked();
+
+    main_cx.update(|window, cx| window.focus(&prior_focus, cx));
+    main_cx.run_until_parked();
+    main_cx.dispatch_action(yunta_desktop::actions::ArmAdjust);
+    main_cx.run_until_parked();
+
+    store.read_with(&main_cx, |s, _| {
+        let arm = s.armed_confirmation.as_ref().expect("adjust armed");
+        assert_eq!(arm.next_round, Some(3));
+        assert_eq!(arm.max_rounds, Some(3));
+        assert_eq!(arm.settles_findings.get("blocking"), Some(&1));
+        assert!(arm
+            .note_routing
+            .iter()
+            .any(|nr| nr.builder_cannot_edit_proof && nr.passage.is_some()));
+    });
+
+    main_cx.dispatch_action(yunta_desktop::actions::DismissOverlay);
+    main_cx.run_until_parked();
+    store.read_with(&main_cx, |s, _| {
+        assert!(s.armed_confirmation.is_none());
+    });
+    let focused_after_confirm = main_cx.update(|window, cx| window.focused(cx));
+    assert_eq!(
+        focused_after_confirm,
+        Some(prior_focus),
+        "dismissing ConfirmationSheet must restore the prior window focus handle"
+    );
+
+    // 3. Tear off active tab: verify it detaches from main tab strip, Cmd+K opens scoped strictly
+    //    to the tear-off window, and closing the tear-off re-docks the tab cleanly.
+    let detached_tab_id = store.read_with(&main_cx, |s, _| {
+        s.active_session()
+            .and_then(|sess| sess.active_tab())
+            .expect("active tab")
+            .id
+            .clone()
+    });
+    main_cx.update(|_window, cx| {
+        execute_canonical_tear_off(None, WindowOrigin::Main, &store, &connection, cx);
+    });
+    main_cx.run_until_parked();
+
+    let (tear_off_id, tear_handle) = store.read_with(&main_cx, |s, _| {
+        assert!(
+            !s.active_session()
+                .expect("session")
+                .open_tabs
+                .iter()
+                .any(|t| t.id == detached_tab_id),
+            "torn-off tab must not remain duplicated in main window tab strip"
+        );
+        let (&id, entry) = s.torn_off_tabs.iter().next().expect("tear-off entry");
+        (id, entry.window_handle.expect("tear-off handle"))
+    });
+
+    let mut tear_cx = VisualTestContext::from_window(tear_handle, cx);
+    assert_eq!(
+        main_cx.update(|_, cx| cx.windows().len()),
+        2,
+        "tear-off must open a second OS window alongside main window"
+    );
+    tear_cx.dispatch_action(yunta_desktop::actions::OpenPalette);
+    tear_cx.run_until_parked();
+    store.read_with(&tear_cx, |s, _| {
+        assert!(s.is_palette_open_in(WindowOrigin::TearOff(tear_off_id)));
+        assert!(!s.is_palette_open_in(WindowOrigin::Main));
+    });
+    tear_cx.dispatch_action(yunta_desktop::actions::DismissOverlay);
+    tear_cx.run_until_parked();
+    store.read_with(&tear_cx, |s, _| {
+        assert!(!s.palette_open);
+    });
+
+    // Re-dock from inside the tear-off window's own update callback (same path used
+    // when clicking or pressing Enter on the tear-off palette item): must defer closing
+    // the OS window without hitting GPUI's re-entrant update error.
+    tear_cx.update(|_window, cx| {
+        execute_canonical_tear_off(
+            None,
+            WindowOrigin::TearOff(tear_off_id),
+            &store,
+            &connection,
+            cx,
+        );
+    });
+    tear_cx.run_until_parked();
+    main_cx.run_until_parked();
+    assert_eq!(
+        main_cx.update(|_, cx| cx.windows().len()),
+        1,
+        "re-docking from inside the tear-off window must close the tear-off OS window"
+    );
+    store.read_with(&main_cx, |s, _| {
+        assert!(s.torn_off_tabs.is_empty());
+        assert!(
+            s.active_session()
+                .expect("session")
+                .open_tabs
+                .iter()
+                .any(|t| t.id == detached_tab_id),
+            "closing tear-off must return tab cleanly to main session"
+        );
+    });
+}
+
+#[gpui::test]
+async fn gpui_daemon_connection_routes_all_mutations_exclusively_via_protocol_methods(
+    cx: &mut TestAppContext,
+) {
+    use std::collections::BTreeMap;
+    use yunta_domain::document::Part;
+    use yunta_domain::id::{DecisionId, RunId};
+    use yunta_protocol::methods::DecisionNoteParams;
+
+    struct RecordingTransport {
+        calls: Arc<std::sync::Mutex<Vec<(Method, Value)>>>,
+        notify: Arc<tokio::sync::Notify>,
+        run_id: RunId,
+        dec_id: DecisionId,
+    }
+
+    impl DesktopTransport for RecordingTransport {
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            params: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            let calls = Arc::clone(&self.calls);
+            let notify = Arc::clone(&self.notify);
+            let r_id = self.run_id.as_str().to_string();
+            let d_id = self.dec_id.as_str().to_string();
+            Box::pin(async move {
+                calls.lock().unwrap().push((method, params));
+                notify.notify_waiters();
+                let result = match method {
+                    Method::RunStart => json!({
+                        "id": r_id,
+                        "revision": 2,
+                        "workflow": "parity",
+                        "status": "waiting",
+                        "request": "Ship parity",
+                        "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "head_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "route": { "nodes": [] },
+                        "tasks": [],
+                        "decisions": [],
+                        "findings": [],
+                        "sessions": [],
+                        "usage": { "input": 0, "output": 0, "cached": 0, "cost_usd": 0.0 },
+                        "trees": [],
+                        "delivery": []
+                    }),
+                    Method::DecisionNote => json!({
+                        "id": d_id,
+                        "run": r_id,
+                        "kind": "gate",
+                        "node": "approve",
+                        "open": true,
+                        "question": "Approve?",
+                        "menu": [],
+                        "document_deliverers": {},
+                        "base_criteria": [],
+                        "proof_files": {},
+                        "diff_files": {},
+                        "findings": [],
+                        "notes": []
+                    }),
+                    Method::DecisionResolve => json!({
+                        "id": r_id,
+                        "revision": 4,
+                        "workflow": "parity",
+                        "status": "finished",
+                        "request": "Ship parity",
+                        "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "head_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "route": { "nodes": [] },
+                        "tasks": [],
+                        "decisions": [],
+                        "findings": [],
+                        "sessions": [],
+                        "usage": { "input": 0, "output": 0, "cached": 0, "cost_usd": 0.0 },
+                        "trees": [],
+                        "delivery": []
+                    }),
+                    _ => json!({ "items": [], "next_cursor": null }),
+                };
+                Ok(result)
+            })
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let run_id = RunId::example();
+    let dec_id = DecisionId::example();
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let transport: Arc<dyn DesktopTransport> = Arc::new(RecordingTransport {
+        calls: Arc::clone(&recorded),
+        notify: Arc::clone(&notify),
+        run_id: run_id.clone(),
+        dec_id: dec_id.clone(),
+    });
+    let live_opt = DaemonOption {
+        id: "local:/tmp/parity.sock".to_string(),
+        label: "parity-local".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+
+    let (store, connection) = cx.update(|cx| {
+        cx.bind_keys(build_keybindings());
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                live_opt.clone(),
+                vec![live_opt],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            )
+        });
+        let connection =
+            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
+        (store, connection)
+    });
+
+    cx.update(|cx| {
+        connection.update(cx, |conn, cx| {
+            conn.start_run("parity".into(), "Ship parity".into(), cx);
+            conn.add_decision_note(
+                DecisionNoteParams {
+                    run_id: run_id.clone(),
+                    decision_id: dec_id.clone(),
+                    part: Part::Plan,
+                    passage: None,
+                    text: "Looks sharp".into(),
+                    delegated_actor: None,
+                },
+                cx,
+            );
+            conn.resolve_decision(
+                run_id.clone(),
+                dec_id.clone(),
+                OptionId::parse("go").unwrap(),
+                Some("Ship it".into()),
+                BTreeMap::new(),
+                Some(2),
+                cx,
+            );
+        });
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        let has_all = {
+            let g = recorded.lock().unwrap();
+            g.iter().any(|(m, _)| *m == Method::RunStart)
+                && g.iter().any(|(m, _)| *m == Method::DecisionNote)
+                && g.iter().any(|(m, _)| *m == Method::DecisionResolve)
+        };
+        if has_all {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "GPUI DaemonConnection RPCs should execute; saw {:?}",
+            recorded.lock().unwrap()
+        );
+        let wait_notify = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(50), wait_notify.notified()).await
+        });
+    }
+    cx.run_until_parked();
+
+    let calls = recorded.lock().unwrap().clone();
+    let start_params = calls
+        .iter()
+        .find(|(m, _)| *m == Method::RunStart)
+        .map(|(_, p)| p.clone())
+        .expect("run.start recorded");
+    assert_eq!(start_params["workflow"], json!("parity"));
+    assert_eq!(start_params["request"], json!("Ship parity"));
+
+    let note_params = calls
+        .iter()
+        .find(|(m, _)| *m == Method::DecisionNote)
+        .map(|(_, p)| p.clone())
+        .expect("decision.note recorded");
+    assert_eq!(note_params["part"], json!({ "kind": "plan" }));
+    assert_eq!(note_params["text"], json!("Looks sharp"));
+
+    let resolve_params = calls
+        .iter()
+        .find(|(m, _)| *m == Method::DecisionResolve)
+        .map(|(_, p)| p.clone())
+        .expect("decision.resolve recorded");
+    assert_eq!(resolve_params["option"], json!("go"));
+    assert_eq!(resolve_params["text"], json!("Ship it"));
+    assert_eq!(resolve_params["expected_revision"], json!(2));
+
+    let _ = store;
+}
+
+#[test]
+fn session_continuity_close_tab_preserves_active_tab_when_closing_left_tab() {
+    use yunta_desktop::{EditorTab, SessionContinuity};
+
+    let mut sess = SessionContinuity::new("run-1");
+    let t0 = EditorTab::file("src/a.rs", None);
+    let t1 = EditorTab::file("src/b.rs", None);
+    let t2 = EditorTab::file("src/c.rs", None);
+    let id1 = t1.id.clone();
+    let id2 = t2.id.clone();
+    sess.open_or_focus_tab(t0);
+    sess.open_or_focus_tab(t1);
+    sess.open_or_focus_tab(t2);
+    assert_eq!(sess.active_tab().map(|t| t.id.as_str()), Some(id2.as_str()));
+
+    // Closing a tab to the left of the active tab must keep `t2` active.
+    sess.close_tab(0);
+    assert_eq!(sess.active_tab().map(|t| t.id.as_str()), Some(id2.as_str()));
+
+    // Selecting by id resolves the current position safely even if indices shifted.
+    assert!(sess.select_tab_by_id(&id1));
+    assert_eq!(sess.active_tab().map(|t| t.id.as_str()), Some(id1.as_str()));
+    assert!(!sess.select_tab_by_id("missing-tab"));
+}
+
+#[gpui::test]
+async fn gpui_confirmation_sheet_sends_expected_revision_on_resolve(cx: &mut TestAppContext) {
+    use yunta_desktop::views::confirmation::ConfirmationSheet;
+    use yunta_desktop::workspace::CONFIRMATION_ARM_LOCK_MS;
+
+    struct RecordingResolveTransport {
+        calls: Arc<std::sync::Mutex<Vec<(Method, Value)>>>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl DesktopTransport for RecordingResolveTransport {
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            params: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            let calls = Arc::clone(&self.calls);
+            let notify = Arc::clone(&self.notify);
+            Box::pin(async move {
+                calls.lock().unwrap().push((method, params));
+                notify.notify_waiters();
+                Ok(json!({ "ok": true }))
+            })
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let transport: Arc<dyn DesktopTransport> = Arc::new(RecordingResolveTransport {
+        calls: Arc::clone(&recorded),
+        notify: Arc::clone(&notify),
+    });
+    let preview_opt = DaemonOption {
+        id: "preview".to_string(),
+        label: "preview".to_string(),
+        is_remote: false,
+        is_preview: true,
+    };
+
+    let (store, sheet) = cx.update(|cx| {
+        let mut s = DesktopStore::new(
+            preview_opt.clone(),
+            vec![preview_opt],
+            PersistedWorkspaceGeometry::default(),
+            None,
+        );
+        s.active_daemon.is_preview = false;
+        let run_id = s.runs[0].id.clone();
+        s.runs[0].revision = 7;
+        let dec_id = s.runs[0].decisions[0].id.clone();
+        let opt = s
+            .loaded_decisions
+            .get(&dec_id)
+            .and_then(|d| d.menu.iter().find(|m| m.offered).map(|m| m.option.clone()))
+            .expect("offered option in preview decision");
+        s.open_decision_tab(&run_id, &dec_id);
+        let armed_past = Instant::now() - Duration::from_millis(CONFIRMATION_ARM_LOCK_MS + 50);
+        s.arm_confirmation(run_id, dec_id, opt, WindowOrigin::Main, armed_past);
+        assert!(
+            s.armed_confirmation.is_some(),
+            "arm_confirmation must succeed for an offered option"
+        );
+        s.toggle_unopened_acknowledged();
+        let store = cx.new(|_| s);
+        let connection =
+            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
+        let sheet =
+            cx.new(|cx| ConfirmationSheet::new(store.clone(), connection, WindowOrigin::Main, cx));
+        (store, sheet)
+    });
+
+    cx.update(|cx| {
+        sheet.update(cx, |sh, cx| {
+            sh.try_submit(true, false, cx)
+                .expect("submit passes all gates");
+        });
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        if recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, _)| *m == Method::DecisionResolve)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "decision.resolve should dispatch"
+        );
+        let wait_notify = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(50), wait_notify.notified()).await
+        });
+    }
+
+    let calls = recorded.lock().unwrap().clone();
+    let resolve_params = calls
+        .iter()
+        .find(|(m, _)| *m == Method::DecisionResolve)
+        .map(|(_, p)| p.clone())
+        .expect("decision.resolve sent");
+    assert_eq!(
+        resolve_params["expected_revision"],
+        json!(7),
+        "ConfirmationSheet must forward run.revision (7) as expected_revision, not local review_rev"
+    );
+    let _ = store;
+}
+
+#[gpui::test]
+async fn gpui_destructive_inline_confirmations_enforce_arm_lock_and_auto_disarm(
+    cx: &mut TestAppContext,
+) {
+    use yunta_desktop::views::canvas::WorkflowCanvasView;
+    use yunta_desktop::views::factory_views::{FactoryWorkspaceView, PendingDestructiveAction};
+    use yunta_desktop::workspace::{ConfigScopeEditorState, WorkflowEditorState};
+    use yunta_desktop::{ConfigScope, FactorySection};
+    use yunta_protocol::views::{ConfigSourceView, WorkflowPlace, WorkflowSourceView};
+
+    struct CountingTransport {
+        calls: Arc<std::sync::Mutex<Vec<Method>>>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl DesktopTransport for CountingTransport {
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            _params: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            let calls = Arc::clone(&self.calls);
+            let notify = Arc::clone(&self.notify);
+            Box::pin(async move {
+                calls.lock().unwrap().push(method);
+                notify.notify_waiters();
+                Ok(json!({ "ok": true }))
+            })
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let transport: Arc<dyn DesktopTransport> = Arc::new(CountingTransport {
+        calls: Arc::clone(&recorded),
+        notify: Arc::clone(&notify),
+    });
+    let preview_opt = DaemonOption {
+        id: "preview".to_string(),
+        label: "preview".to_string(),
+        is_remote: false,
+        is_preview: true,
+    };
+
+    let (store, factory, canvas, run_id) = cx.update(|cx| {
+        let mut s = DesktopStore::new(
+            preview_opt.clone(),
+            vec![preview_opt],
+            PersistedWorkspaceGeometry::default(),
+            None,
+        );
+        s.active_daemon.is_preview = false;
+        let run_id = s.runs[0].id.clone();
+        let mut cfg = ConfigScopeEditorState::from_source_view(
+            ConfigScope::Project,
+            ConfigSourceView {
+                scope: "project".to_string(),
+                source: "budget: 10\n".to_string(),
+                revision: Some("rev-1".to_string()),
+            },
+        );
+        cfg.conflict_notice = Some("Updated externally".to_string());
+        cfg.conflict_found_revision = Some(Some("rev-2".to_string()));
+        s.config_editors.insert(ConfigScope::Project, cfg);
+
+        let mut wf = WorkflowEditorState::from_source_view(WorkflowSourceView {
+            name: "feature".to_string(),
+            place: WorkflowPlace::Project,
+            source: "name: feature\nnodes:\n  plan:\n    prompt: plan\n".to_string(),
+            revision: "wf-rev-1".to_string(),
+            inputs: Vec::new(),
+            gates: Default::default(),
+        });
+        wf.conflict_notice = Some("Changed on disk".to_string());
+        wf.conflict_found_revision = Some(Some("wf-rev-2".to_string()));
+        s.workflow_editors.insert("feature".to_string(), wf);
+
+        let store = cx.new(|_| s);
+        let connection =
+            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
+        let factory = cx.new(|cx| FactoryWorkspaceView::new(store.clone(), connection.clone(), cx));
+        let canvas = cx.new(|cx| {
+            let mut view = WorkflowCanvasView::new(store.clone(), connection.clone(), cx);
+            view.bind_workflow("feature", cx);
+            view
+        });
+        (store, factory, canvas, run_id)
+    });
+
+    // 1. Factory StopRun arm-lock: double-click (<400ms) blocked; >=400ms succeeds.
+    let stop_action = PendingDestructiveAction::StopRun(run_id.clone());
+    cx.update(|cx| {
+        factory.update(cx, |fv, cx| {
+            fv.arm_destructive(stop_action.clone(), cx);
+            let armed_at = fv.armed_destructive_at().expect("armed");
+            assert!(
+                !fv.try_confirm_destructive(
+                    &stop_action,
+                    armed_at + Duration::from_millis(CONFIRMATION_ARM_LOCK_MS - 50),
+                    cx
+                ),
+                "double-click before arm lock must be blocked"
+            );
+            assert_eq!(fv.armed_destructive(), Some(&stop_action));
+            assert!(
+                fv.try_confirm_destructive(
+                    &stop_action,
+                    armed_at + Duration::from_millis(CONFIRMATION_ARM_LOCK_MS),
+                    cx
+                ),
+                "confirm after arm lock must succeed"
+            );
+            assert!(fv.armed_destructive().is_none());
+        });
+    });
+
+    // 2. Factory OverwriteConfig auto-disarms when conflict clears or scope switches.
+    let cfg_action = PendingDestructiveAction::OverwriteConfig(ConfigScope::Project);
+    cx.update(|cx| {
+        factory.update(cx, |fv, cx| {
+            fv.bind_section(FactorySection::Settings, cx);
+            fv.arm_destructive(cfg_action.clone(), cx);
+            assert_eq!(fv.armed_destructive(), Some(&cfg_action));
+        });
+        store.update(cx, |s, cx| {
+            if let Some(ed) = s.config_editors.get_mut(&ConfigScope::Project) {
+                ed.conflict_notice = None;
+            }
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(
+            factory.read(cx).armed_destructive().is_none(),
+            "clearing settings conflict_notice must auto-disarm overwrite confirmation"
+        );
+    });
+
+    // 3. Canvas conflict Overwrite Latest arm-lock & auto-disarm when conflict clears.
+    cx.update(|cx| {
+        canvas.update(cx, |cv, cx| {
+            cv.arm_conflict_overwrite(cx);
+            let armed_at = cv.conflict_overwrite_armed_at().expect("canvas armed");
+            assert!(
+                !cv.try_confirm_conflict_overwrite(
+                    armed_at + Duration::from_millis(CONFIRMATION_ARM_LOCK_MS - 50),
+                    cx
+                ),
+                "canvas double-click before arm lock must be blocked"
+            );
+            assert!(cv.is_conflict_overwrite_armed());
+        });
+        store.update(cx, |s, cx| {
+            if let Some(ed) = s.workflow_editors.get_mut("feature") {
+                ed.conflict_notice = None;
+            }
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(
+            !canvas.read(cx).is_conflict_overwrite_armed(),
+            "clearing workflow conflict_notice must auto-disarm canvas overwrite confirmation"
+        );
+    });
+}
+
+#[gpui::test]
+async fn gpui_canvas_output_port_click_drag_separation_and_multiplicative_pinch(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{point, px};
+    use yunta_desktop::views::canvas::WorkflowCanvasView;
+    use yunta_desktop::workspace::WorkflowEditorState;
+    use yunta_protocol::views::{WorkflowPlace, WorkflowSourceView};
+
+    struct NoopTransport;
+    impl DesktopTransport for NoopTransport {
+        fn invoke<'a>(
+            &'a self,
+            _method: Method,
+            _params: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            Box::pin(async { Ok(json!({ "ok": true })) })
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let live_opt = DaemonOption {
+        id: "local:/tmp/canvas-port.sock".to_string(),
+        label: "canvas-port".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+
+    let (store, canvas) = cx.update(|cx| {
+        let mut s = DesktopStore::new(
+            live_opt.clone(),
+            vec![live_opt],
+            PersistedWorkspaceGeometry::default(),
+            None,
+        );
+        s.workflow_editors.insert(
+            "flow".to_string(),
+            WorkflowEditorState::from_source_view(WorkflowSourceView {
+                name: "flow".to_string(),
+                place: WorkflowPlace::Project,
+                source:
+                    "name: flow\nnodes:\n  plan:\n    prompt: plan\n  build:\n    prompt: build\n"
+                        .to_string(),
+                revision: "rev-flow".to_string(),
+                inputs: Vec::new(),
+                gates: Default::default(),
+            }),
+        );
+        let store = cx.new(|_| s);
+        let connection = cx.new(|cx| {
+            DaemonConnection::new(
+                Arc::new(NoopTransport),
+                rt.handle().clone(),
+                store.clone(),
+                cx,
+            )
+        });
+        let canvas = cx.new(|cx| {
+            let mut view = WorkflowCanvasView::new(store.clone(), connection, cx);
+            view.bind_workflow("flow", cx);
+            view
+        });
+        (store, canvas)
+    });
+
+    // 1. Plain click on output port (press -> release without drag -> click) toggles connect mode on,
+    //    and a second click toggles it cleanly back off.
+    cx.update(|cx| {
+        canvas.update(cx, |cv, cx| {
+            let p0 = point(px(100.0), px(100.0));
+            cv.begin_port_press("plan".to_string(), p0);
+            assert!(!cv.finish_drag_wire_on("plan", cx));
+            cv.toggle_output_port_connect("plan", cx);
+        });
+        assert_eq!(
+            store.read(cx).workflow_editors["flow"]
+                .connect_from_node
+                .as_deref(),
+            Some("plan"),
+            "first click on output port must enter click-to-connect mode"
+        );
+        canvas.update(cx, |cv, cx| {
+            let p0 = point(px(100.0), px(100.0));
+            cv.begin_port_press("plan".to_string(), p0);
+            assert!(!cv.finish_drag_wire_on("plan", cx));
+            cv.toggle_output_port_connect("plan", cx);
+        });
+        assert_eq!(
+            store.read(cx).workflow_editors["flow"].connect_from_node,
+            None,
+            "second click on output port must cancel click-to-connect mode"
+        );
+    });
+
+    // 2. Dragging >= 6px away and releasing over empty canvas cancels cleanly without leaving
+    //    connect_from_node stuck, and suppresses any trailing synthetic click.
+    cx.update(|cx| {
+        canvas.update(cx, |cv, cx| {
+            cv.begin_port_press("plan".to_string(), point(px(100.0), px(100.0)));
+            cv.update_port_drag(point(px(140.0), px(120.0)), cx);
+            cv.cancel_wire_drag(cx);
+            cv.toggle_output_port_connect("plan", cx);
+        });
+        assert_eq!(
+            store.read(cx).workflow_editors["flow"].connect_from_node,
+            None,
+            "canceled wire drag must not leave connect_from_node stuck"
+        );
+    });
+
+    // 3. Dragging from `plan` output port onto `build` wires `plan -> build` via WorkflowEdit::Connect.
+    cx.update(|cx| {
+        canvas.update(cx, |cv, cx| {
+            cv.begin_port_press("plan".to_string(), point(px(100.0), px(100.0)));
+            cv.update_port_drag(point(px(260.0), px(100.0)), cx);
+            assert!(cv.finish_drag_wire_on("build", cx));
+        });
+        let ed = &store.read(cx).workflow_editors["flow"];
+        assert_eq!(ed.connect_from_node, None);
+        assert!(
+            ed.draft_source.contains("after:") && ed.draft_source.contains("plan"),
+            "drag-to-wire drop must connect plan -> build; draft:\n{}",
+            ed.draft_source
+        );
+    });
+
+    // 4. Pinch zoom scales multiplicatively (at 2.0x zoom, +0.1 delta -> 2.2x, not 2.1x).
+    cx.update(|cx| {
+        store.update(cx, |s, _| {
+            s.workflow_editors.get_mut("flow").unwrap().zoom = 2.0;
+        });
+        canvas.update(cx, |cv, cx| {
+            cv.apply_pinch_delta(0.1, None, cx);
+        });
+        let zoom = store.read(cx).workflow_editors["flow"].zoom;
+        assert!(
+            (zoom - 2.2).abs() < 0.001,
+            "pinch zoom must scale multiplicatively (expected 2.2, got {zoom})"
+        );
+    });
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn target_desktop_transport_handshakes_desktop_surface_and_sends_exact_wire_rpcs() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+    use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcResponse};
+
+    let tmp = TempDir::new().unwrap();
+    let sock_path = tmp.path().join("desktop-surface.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let recorded: Arc<std::sync::Mutex<Vec<(String, Value)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded_srv = Arc::clone(&recorded);
+
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let rec = Arc::clone(&recorded_srv);
+            tokio::spawn(async move {
+                let (rd, mut wr) = stream.into_split();
+                let mut lines = BufReader::new(rd).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let Ok(RpcFrame::Request(req)) = parse_frame(line.as_bytes()) else {
+                        continue;
+                    };
+                    rec.lock()
+                        .unwrap()
+                        .push((req.method.clone(), req.params.clone()));
+                    let result = match req.method.as_str() {
+                        "initialize" => json!({
+                            "protocol_version": 1,
+                            "server_version": "0.1.0",
+                            "capabilities": [],
+                            "actor_id": "local",
+                            "role": "admin"
+                        }),
+                        _ => json!({ "ok": true }),
+                    };
+                    let mut out = serde_json::to_string(&RpcResponse::ok(req.id, result)).unwrap();
+                    out.push('\n');
+                    if wr.write_all(out.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = wr.flush().await;
+                }
+            });
+        }
+    });
+
+    let target = DaemonTarget::LocalSocket {
+        path: sock_path,
+        label: "desktop-surface".into(),
+        auto_start: false,
+    };
+    let transport = TargetDesktopTransport::new(target);
+    let _ = transport
+        .invoke(
+            Method::RunStart,
+            json!({ "workflow": "parity", "request": "Ship parity" }),
+        )
+        .await
+        .unwrap();
+    let _ = transport
+        .invoke(
+            Method::DecisionNote,
+            json!({ "part": { "kind": "plan" }, "text": "Looks sharp" }),
+        )
+        .await
+        .unwrap();
+    let _ = transport
+        .invoke(
+            Method::DecisionResolve,
+            json!({ "option": "go", "text": "Ship it" }),
+        )
+        .await
+        .unwrap();
+
+    let calls = recorded.lock().unwrap().clone();
+    let init = calls
+        .iter()
+        .find(|(m, _)| m == "initialize")
+        .map(|(_, p)| p.clone())
+        .expect("initialize frame");
+    assert_eq!(init["surface"], json!("desktop"));
+    assert!(calls.iter().any(|(m, _)| m == "run.start"));
+    assert!(calls.iter().any(|(m, _)| m == "decision.note"));
+    assert!(calls.iter().any(|(m, _)| m == "decision.resolve"));
+
+    server.abort();
+}

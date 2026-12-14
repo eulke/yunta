@@ -14,7 +14,8 @@ use yunta_domain::document::{
 use yunta_domain::id::OptionId;
 use yunta_protocol::views::{DecisionView, NoteView};
 use yunta_render::plan::{
-    finding_relates_to_task, format_confirm_consequences, format_missing_required_questions,
+    finding_relates_to_task, format_confirm_consequences_with_answers,
+    format_missing_required_questions, format_plan_review_message, PlanReviewMessage,
 };
 
 use crate::geometry::hard_wrap_tokens;
@@ -180,6 +181,9 @@ impl ConfirmState {
 pub struct PlanReviewState {
     pub decision: DecisionView,
     pub review_rev: u64,
+    /// Whether `review_rev` was explicitly verified against a daemon snapshot bracket.
+    /// Confirming a decision stays fail-closed until `true`.
+    pub review_rev_verified: bool,
     pub selected_place: usize,
     pub opened_places: BTreeSet<PlanPlaceKind>,
     pub scroll: usize,
@@ -189,10 +193,7 @@ pub struct PlanReviewState {
     pub visual_anchor: Option<usize>,
     pub visual_end: Option<usize>,
     pub note_draft: Option<ActiveNoteDraft>,
-    /// Monotonic counter identifying each submitted note request so out-of-order replies
-    /// match only their own submission and never clobber a newer draft on any anchor.
-    pub next_note_submission_id: u64,
-    /// In-flight note submissions keyed by monotonic `submission_id -> (anchor, exact text)`.
+    /// In-flight note submissions keyed by app-wide monotonic `submission_id -> (anchor, exact raw text)`.
     pub in_flight_notes: BTreeMap<u64, (NoteAnchorKey, String)>,
     /// Unsent note drafts keyed strictly by exact `<part>:<start>-<end>` anchor.
     pub saved_drafts: BTreeMap<NoteAnchorKey, String>,
@@ -208,9 +209,30 @@ pub struct PlanReviewState {
 }
 
 impl PlanReviewState {
-    /// Initializes a Plan Review Desk for `decision` at `review_rev`.
+    /// Initializes a Plan Review Desk for `decision` at verified `review_rev`.
     #[must_use]
     pub fn new(decision: DecisionView, review_rev: u64, viewport: (u16, u16)) -> Self {
+        Self::new_with_verification(decision, review_rev, true, viewport)
+    }
+
+    /// Initializes a Plan Review Desk for `decision` with an unverified revision (fail-closed
+    /// against confirmation until a verified snapshot arrives).
+    #[must_use]
+    pub fn new_unverified(decision: DecisionView, viewport: (u16, u16)) -> Self {
+        let mut state = Self::new_with_verification(decision, 0, false, viewport);
+        state.validation_error = Some(format_plan_review_message(
+            PlanReviewMessage::ReviewUnverifiedRevision,
+        ));
+        state
+    }
+
+    #[must_use]
+    fn new_with_verification(
+        decision: DecisionView,
+        review_rev: u64,
+        review_rev_verified: bool,
+        viewport: (u16, u16),
+    ) -> Self {
         let mut question_answers = BTreeMap::new();
         if let Some(qdoc) = &decision.questions {
             for q in &qdoc.questions {
@@ -235,6 +257,7 @@ impl PlanReviewState {
         let mut state = Self {
             decision,
             review_rev,
+            review_rev_verified,
             selected_place: 0,
             opened_places: BTreeSet::new(),
             scroll: 0,
@@ -244,7 +267,6 @@ impl PlanReviewState {
             visual_anchor: None,
             visual_end: None,
             note_draft: None,
-            next_note_submission_id: 0,
             in_flight_notes: BTreeMap::new(),
             saved_drafts: BTreeMap::new(),
             question_answers,
@@ -860,29 +882,32 @@ impl PlanReviewState {
         self.clear_visual_selection();
     }
 
-    /// Submits the active note draft as `Effect::AddNote`, returning `None` if empty
-    /// or if the quoted anchor was invalidated by a live refresh.
+    /// Submits the active note draft as `Effect::AddNote`, allocating a monotonic ID from
+    /// `next_submission_id` and recording the exact untrimmed draft buffer so whitespace-only
+    /// post-submission edits are never discarded when the reply arrives.
     #[must_use]
-    pub fn submit_note(&mut self) -> Option<Effect> {
+    pub fn submit_note(&mut self, next_submission_id: &mut u64) -> Option<Effect> {
         let targets = self.note_targets();
         let draft = self.note_draft.as_ref()?;
         if draft.anchor_invalidated {
-            self.validation_error = Some(
-                "Quoted line range changed on refresh; reselect passage before saving.".to_string(),
-            );
+            self.validation_error = Some(format_plan_review_message(
+                PlanReviewMessage::AnchorChangedOnRefresh,
+            ));
             return None;
         }
-        let text = draft.buffer.as_str().trim().to_string();
+        let raw_text = draft.buffer.as_str().to_string();
+        let text = raw_text.trim().to_string();
         if text.is_empty() {
-            self.validation_error = Some("Enter note text before saving.".to_string());
+            self.validation_error =
+                Some(format_plan_review_message(PlanReviewMessage::EmptyNoteText));
             return None;
         }
         let (part, passage) = Self::draft_anchor(&targets, draft)?;
-        self.next_note_submission_id = self.next_note_submission_id.saturating_add(1);
-        let submission_id = self.next_note_submission_id;
+        *next_submission_id = next_submission_id.saturating_add(1);
+        let submission_id = *next_submission_id;
         self.in_flight_notes.insert(
             submission_id,
-            (NoteAnchorKey::from_part(&part, passage), text.clone()),
+            (NoteAnchorKey::from_part(&part, passage), raw_text),
         );
         self.validation_error = None;
         Some(Effect::AddNote {
@@ -908,20 +933,30 @@ impl PlanReviewState {
             .find(|n| &n.part == part && n.passage == passage)
     }
 
-    /// Refreshes the decision view from a live daemon update while preserving
+    /// Refreshes the decision view from a verified live daemon update while preserving
     /// passage-keyed drafts, active place, scroll, and horizontal pan, and
     /// immediately disarming any armed confirmation on revision or content change.
     pub fn refresh_preserving_draft(&mut self, fresh: DecisionView, new_review_rev: u64) {
         let active_kind = self.active_place_kind();
-        let changed = self.review_rev != new_review_rev
+        let changed = !self.review_rev_verified
+            || self.review_rev != new_review_rev
             || self.decision.notes != fresh.notes
             || self.decision.findings != fresh.findings
             || self.decision.open != fresh.open
             || self.decision.menu != fresh.menu;
         self.decision = fresh;
         self.review_rev = new_review_rev;
+        self.review_rev_verified = true;
         if changed {
             self.confirm = None;
+        }
+        if matches!(
+            self.validation_error.as_deref(),
+            Some(msg)
+                if msg == format_plan_review_message(PlanReviewMessage::ReviewUnverifiedRevision)
+                    || msg == format_plan_review_message(PlanReviewMessage::ReviewUnverifiedPressRefresh)
+        ) {
+            self.validation_error = None;
         }
         let places = self.places();
         if let Some(idx) = places.iter().position(|p| p.kind == active_kind) {
@@ -954,37 +989,30 @@ impl PlanReviewState {
                     };
                     if out_of_bounds {
                         draft.anchor_invalidated = true;
-                        self.validation_error = Some(
-                            "Quoted line range shrank on refresh; reselect passage before saving."
-                                .to_string(),
-                        );
+                        self.validation_error = Some(format_plan_review_message(
+                            PlanReviewMessage::AnchorShrankOnRefresh,
+                        ));
                     }
                 }
             } else if let Some(draft) = &mut self.note_draft {
                 draft.anchor_invalidated = true;
-                self.validation_error = Some(
-                    "Note target changed on refresh; reselect passage before saving.".to_string(),
-                );
+                self.validation_error = Some(format_plan_review_message(
+                    PlanReviewMessage::TargetChangedOnRefresh,
+                ));
             }
         }
     }
 
-    /// Applies a confirmed `News::NoteSaved`, clearing ONLY the draft matching the
-    /// exact `submission_id` anchor AND submitted text so out-of-order replies or
-    /// subsequent edits to the same anchor never lose newer operator text.
-    pub fn apply_note_saved(
-        &mut self,
-        fresh: DecisionView,
-        new_review_rev: u64,
-        submission_id: u64,
-    ) {
+    /// Reconciles an acknowledged note submission against local drafts using exact
+    /// non-trimmed string equality so even whitespace-only post-submission edits stay intact.
+    pub fn reconcile_note_submission(&mut self, submission_id: u64) {
         let targets = self.note_targets();
         let submitted = self.in_flight_notes.remove(&submission_id);
         if let Some((ref sub_key, ref sub_text)) = submitted {
             if self
                 .saved_drafts
                 .get(sub_key)
-                .is_some_and(|saved| saved.trim() == sub_text.trim())
+                .is_some_and(|saved| saved == sub_text)
             {
                 self.saved_drafts.remove(sub_key);
             }
@@ -993,7 +1021,7 @@ impl PlanReviewState {
             (Some(draft), Some((sub_key, sub_text))) => Self::draft_anchor(&targets, draft)
                 .map(|(part, passage)| {
                     NoteAnchorKey::from_part(&part, passage) == *sub_key
-                        && draft.buffer.as_str().trim() == sub_text.trim()
+                        && draft.buffer.as_str() == sub_text.as_str()
                 })
                 .unwrap_or(false),
             (Some(_), None) if submission_id == 0 => true,
@@ -1008,6 +1036,17 @@ impl PlanReviewState {
             }
             self.clear_visual_selection();
         }
+    }
+
+    /// Applies a confirmed `News::NoteSaved` with a verified non-decreasing `new_review_rev`,
+    /// clearing ONLY the draft matching the exact `submission_id` anchor AND untrimmed submitted text.
+    pub fn apply_note_saved(
+        &mut self,
+        fresh: DecisionView,
+        new_review_rev: u64,
+        submission_id: u64,
+    ) {
+        self.reconcile_note_submission(submission_id);
         self.confirm = None;
         self.refresh_preserving_draft(fresh, new_review_rev);
     }
@@ -1057,10 +1096,19 @@ impl PlanReviewState {
     }
 
     /// Stages 2-step confirmation for 1-based menu option `ordinal` (`1..=9`),
-    /// validating required questions first and populating full consequence disclosures.
+    /// validating verified revision and required questions first and populating full
+    /// consequence disclosures via `yunta-render`.
     pub fn arm_option(&mut self, ordinal: usize) -> bool {
         if !self.decision.open {
-            self.validation_error = Some("This decision is already resolved.".to_string());
+            self.validation_error = Some(format_plan_review_message(
+                PlanReviewMessage::DecisionAlreadyResolved,
+            ));
+            return false;
+        }
+        if !self.review_rev_verified {
+            self.validation_error = Some(format_plan_review_message(
+                PlanReviewMessage::ReviewUnverifiedRevision,
+            ));
             return false;
         }
         let Some(idx) = ordinal.checked_sub(1) else {
@@ -1070,13 +1118,11 @@ impl PlanReviewState {
             return false;
         };
         if !entry.offered {
-            let reason = entry
-                .not_offered_reason
-                .as_deref()
-                .unwrap_or("option is unavailable");
-            self.validation_error = Some(format!(
-                "{} is unavailable: {reason}",
-                entry.option.as_str()
+            self.validation_error = Some(format_plan_review_message(
+                PlanReviewMessage::OptionUnavailable {
+                    option: entry.option.as_str(),
+                    reason: entry.not_offered_reason.as_deref(),
+                },
             ));
             return false;
         }
@@ -1099,7 +1145,29 @@ impl PlanReviewState {
             .filter(|p| p.kind != PlanPlaceKind::YourNotes && !self.opened_places.contains(&p.kind))
             .map(|p| p.label)
             .collect();
-        let consequences = format_confirm_consequences(ordinal, entry, &self.decision, &unopened);
+        let answered_questions = self.decision.questions.as_ref().and_then(|qdoc| {
+            if qdoc.questions.is_empty() {
+                return None;
+            }
+            let answered = qdoc
+                .questions
+                .iter()
+                .filter(|q| {
+                    self.question_answers
+                        .get(q.id.as_str())
+                        .is_some_and(|v| !v.trim().is_empty())
+                        || q.assumes.as_deref().is_some_and(|a| !a.trim().is_empty())
+                })
+                .count();
+            Some((answered, qdoc.questions.len()))
+        });
+        let consequences = format_confirm_consequences_with_answers(
+            ordinal,
+            entry,
+            &self.decision,
+            &unopened,
+            answered_questions,
+        );
 
         let mut confirm = ConfirmState {
             option_index: idx,
@@ -1121,7 +1189,7 @@ impl PlanReviewState {
 
     /// Commits an armed 2-step confirmation ONLY when terminal is focused,
     /// `Enter` is non-repeat, all wrapped consequences have been read, daemon is
-    /// connected, and `review_rev` has not advanced since arming.
+    /// connected, and verified `review_rev` has not advanced since arming.
     pub fn commit_confirm(
         &mut self,
         is_repeat: bool,
@@ -1132,31 +1200,43 @@ impl PlanReviewState {
             return None;
         }
         if !terminal_focused {
-            self.validation_error =
-                Some("Terminal is unfocused; focus the window before confirming.".to_string());
+            self.validation_error = Some(format_plan_review_message(
+                PlanReviewMessage::TerminalUnfocused,
+            ));
             return None;
         }
         if self.viewport.0 < MIN_FULL_COLS || self.viewport.1 < MIN_FULL_ROWS {
-            self.validation_error =
-                Some("Terminal too small; resize to at least 60x24 before confirming.".to_string());
+            self.validation_error = Some(format_plan_review_message(
+                PlanReviewMessage::TerminalTooSmall {
+                    min_cols: MIN_FULL_COLS,
+                    min_rows: MIN_FULL_ROWS,
+                },
+            ));
             return None;
         }
         if !connected {
-            self.disarm_confirm(Some(
-                "Daemon offline; confirmation disarmed until connection recovers.".to_string(),
-            ));
+            self.disarm_confirm(Some(format_plan_review_message(
+                PlanReviewMessage::DaemonOfflineDisarmed,
+            )));
+            return None;
+        }
+        if !self.review_rev_verified {
+            self.disarm_confirm(Some(format_plan_review_message(
+                PlanReviewMessage::ReviewUnverifiedRevision,
+            )));
             return None;
         }
         let confirm = self.confirm.as_ref()?;
         if confirm.armed_review_rev != self.review_rev {
-            self.disarm_confirm(Some(
-                "Review changed since confirmation was armed; review again before confirming."
-                    .to_string(),
-            ));
+            self.disarm_confirm(Some(format_plan_review_message(
+                PlanReviewMessage::ReviewChangedDisarmed,
+            )));
             return None;
         }
         if !confirm.read_all {
-            self.validation_error = Some("Read remaining consequences (j/k)".to_string());
+            self.validation_error = Some(format_plan_review_message(
+                PlanReviewMessage::ReadRemainingConsequences,
+            ));
             return None;
         }
 

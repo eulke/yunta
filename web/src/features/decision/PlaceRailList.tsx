@@ -1,5 +1,5 @@
 import { AlertTriangle } from "lucide-react";
-import type { DecisionPlace } from "./DecisionPlaces";
+import { type DecisionPlace, isReviewablePlace } from "./DecisionPlaces";
 
 export function PlaceRailList({
   places,
@@ -69,7 +69,7 @@ export function PlaceRailList({
                           <span className="text-caption text-ink-muted tabular-nums">
                             {place.badge}
                           </span>
-                        ) : !opened && place.id !== "overview" ? (
+                        ) : !opened && isReviewablePlace(place) ? (
                           <span
                             title="Not opened yet"
                             className="h-1.5 w-1.5 rounded-full bg-tone-accent-solid"

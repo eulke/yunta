@@ -5,7 +5,7 @@ import { Button, TonePill } from "../../components/ui";
 import { formatOptionLabel, formatPartLabel, formatPassage } from "../../lib/format";
 import { CONFIRM_ARM_DELAY_MS } from "../../lib/ui-helpers";
 import type { DecisionMenuEntry, DecisionView, QuestionItem } from "../../protocol/generated";
-import type { DecisionPlace } from "./DecisionPlaces";
+import { type DecisionPlace, isReviewablePlace } from "./DecisionPlaces";
 
 export function DecisionBar({
   decision,
@@ -140,7 +140,7 @@ export function DecisionBar({
     );
   }
 
-  const reviewablePlaces = places.filter((p) => p.id !== "overview" && p.id !== "notes");
+  const reviewablePlaces = places.filter(isReviewablePlace);
   const unopenedPlaces = reviewablePlaces.filter((p) => !openedPlaces.includes(p.id));
   const openMajorFindings = (decision.findings ?? []).filter(
     (f) => !f.settled && (f.severity === "major" || f.severity === "blocking"),

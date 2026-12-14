@@ -1510,6 +1510,154 @@ pub fn format_menu_entry(ordinal: usize, entry: &DecisionMenuEntry, view: &Decis
     parts.join(" - ")
 }
 
+/// Inline validation and disarm messages owned by `yunta-render` for Plan Review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanReviewMessage<'a> {
+    AnchorChangedOnRefresh,
+    AnchorShrankOnRefresh,
+    TargetChangedOnRefresh,
+    EmptyNoteText,
+    DecisionAlreadyResolved,
+    OptionUnavailable {
+        option: &'a str,
+        reason: Option<&'a str>,
+    },
+    TerminalUnfocused,
+    TerminalTooSmall {
+        min_cols: u16,
+        min_rows: u16,
+    },
+    DaemonOfflineDisarmed,
+    DaemonDisconnectedDisarmed,
+    ResyncingDisarmed,
+    ReviewChangedDisarmed,
+    ReviewUnverifiedRevision,
+    ReviewUnverifiedPressRefresh,
+    ReviewSnapshotLagsLive,
+    NoteSaved,
+    ResyncIncomplete,
+    GateResolvedExternally,
+    SuspendedDisarmed,
+    ReadRemainingConsequences,
+    QuestionChoiceOutOfRange(usize),
+}
+
+/// Formats a user-facing Plan Review validation or disarm message.
+#[must_use]
+pub fn format_plan_review_message(msg: PlanReviewMessage<'_>) -> String {
+    match msg {
+        PlanReviewMessage::AnchorChangedOnRefresh => {
+            "Quoted line range changed on refresh; reselect passage before saving.".to_string()
+        }
+        PlanReviewMessage::AnchorShrankOnRefresh => {
+            "Quoted line range shrank on refresh; reselect passage before saving.".to_string()
+        }
+        PlanReviewMessage::TargetChangedOnRefresh => {
+            "Note target changed on refresh; reselect passage before saving.".to_string()
+        }
+        PlanReviewMessage::EmptyNoteText => "Enter note text before saving.".to_string(),
+        PlanReviewMessage::DecisionAlreadyResolved => {
+            "This decision is already resolved.".to_string()
+        }
+        PlanReviewMessage::OptionUnavailable { option, reason } => {
+            let detail = reason.unwrap_or("option is unavailable");
+            format!("{option} is unavailable: {detail}")
+        }
+        PlanReviewMessage::TerminalUnfocused => {
+            "Terminal is unfocused; focus the window before confirming.".to_string()
+        }
+        PlanReviewMessage::TerminalTooSmall { min_cols, min_rows } => {
+            format!(
+                "Terminal too small; resize to at least {min_cols}x{min_rows} before confirming."
+            )
+        }
+        PlanReviewMessage::DaemonOfflineDisarmed => {
+            "Daemon offline; confirmation disarmed until connection recovers.".to_string()
+        }
+        PlanReviewMessage::DaemonDisconnectedDisarmed => {
+            "Daemon disconnected; confirmation disarmed.".to_string()
+        }
+        PlanReviewMessage::ResyncingDisarmed => {
+            "Resyncing live stream; confirmation disarmed until snapshot catches up.".to_string()
+        }
+        PlanReviewMessage::ReviewChangedDisarmed => {
+            "Review changed since confirmation was armed; review again before confirming."
+                .to_string()
+        }
+        PlanReviewMessage::ReviewUnverifiedRevision => {
+            "Review revision is unverified; refreshing latest decision before confirming."
+                .to_string()
+        }
+        PlanReviewMessage::ReviewUnverifiedPressRefresh => {
+            "Review revision could not be verified; press r to refresh before confirming."
+                .to_string()
+        }
+        PlanReviewMessage::ReviewSnapshotLagsLive => {
+            "Review snapshot lags live run; refreshing latest decision.".to_string()
+        }
+        PlanReviewMessage::NoteSaved => "Note saved.".to_string(),
+        PlanReviewMessage::ResyncIncomplete => "Resync incomplete; press r to retry.".to_string(),
+        PlanReviewMessage::GateResolvedExternally => {
+            "Gate resolved externally; review is now read-only.".to_string()
+        }
+        PlanReviewMessage::SuspendedDisarmed => {
+            "Suspended; re-arm confirmation after returning.".to_string()
+        }
+        PlanReviewMessage::ReadRemainingConsequences => {
+            "Read remaining consequences (j/k)".to_string()
+        }
+        PlanReviewMessage::QuestionChoiceOutOfRange(digit) => {
+            format!(
+                "Choice {digit} is out of range for this question (press d to switch digits to decision options)."
+            )
+        }
+    }
+}
+
+/// Gate state displayed at the bottom of the Plan Review 2-step confirmation footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmFooterStatus<'a> {
+    DaemonOffline,
+    Resyncing,
+    TerminalUnfocused,
+    RevisionUnverified,
+    ReadRemaining { remaining: usize, sep: &'a str },
+    Ready,
+}
+
+/// Formats the title banner of the Plan Review 2-step confirmation footer.
+#[must_use]
+pub fn format_confirm_footer_title(ordinal: usize, option: &str) -> String {
+    format!(" Confirm [{ordinal}] {option} ")
+}
+
+/// Formats the optional note input line inside the Plan Review 2-step confirmation footer.
+#[must_use]
+pub fn format_confirm_note_prompt(before: &str, after: &str) -> String {
+    format!("Note (optional): {before}|{after}")
+}
+
+/// Formats the bottom gate status prompt of the Plan Review 2-step confirmation footer.
+#[must_use]
+pub fn format_confirm_footer_status(status: ConfirmFooterStatus<'_>) -> String {
+    match status {
+        ConfirmFooterStatus::DaemonOffline => "Daemon offline: confirmation blocked.".to_string(),
+        ConfirmFooterStatus::Resyncing => {
+            "Resyncing live stream: wait for catch-up before confirming.".to_string()
+        }
+        ConfirmFooterStatus::TerminalUnfocused => {
+            "Terminal unfocused: focus window before confirming.".to_string()
+        }
+        ConfirmFooterStatus::RevisionUnverified => {
+            "Review revision unverified: wait for refresh before confirming.".to_string()
+        }
+        ConfirmFooterStatus::ReadRemaining { remaining, sep } => {
+            format!("Read remaining consequences {sep} j/k ({remaining} more)")
+        }
+        ConfirmFooterStatus::Ready => "Enter confirm decision | Esc cancel".to_string(),
+    }
+}
+
 /// Formats the validation refusal message when required decision questions remain unanswered.
 #[must_use]
 pub fn format_missing_required_questions(missing_ids: &[String]) -> String {
@@ -1534,7 +1682,26 @@ pub fn format_confirm_consequences(
     view: &DecisionView,
     unopened_places: &[String],
 ) -> Vec<String> {
+    format_confirm_consequences_with_answers(ordinal, entry, view, unopened_places, None)
+}
+
+/// Builds the full list of consequence disclosure lines shown in a Plan Review
+/// 2-step confirmation footer, including answered structured question counts when present.
+#[must_use]
+pub fn format_confirm_consequences_with_answers(
+    ordinal: usize,
+    entry: &DecisionMenuEntry,
+    view: &DecisionView,
+    unopened_places: &[String],
+    answered_questions: Option<(usize, usize)>,
+) -> Vec<String> {
     let mut lines = vec![format_menu_entry(ordinal, entry, view)];
+    if let Some((answered, total)) = answered_questions {
+        if total > 0 {
+            let noun = if total == 1 { "question" } else { "questions" };
+            lines.push(format!("Answered {answered} of {total} {noun}."));
+        }
+    }
     for dest in &entry.note_routing {
         let anchor = match dest.passage {
             Some(p) => format!("{} (lines {}..{})", dest.part, p.start, p.end),

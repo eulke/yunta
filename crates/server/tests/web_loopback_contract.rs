@@ -1356,3 +1356,188 @@ async fn vite_assets_route_serves_immutable_files_and_blocks_traversal() {
 
     srv.stop().await;
 }
+
+#[tokio::test]
+async fn opened_places_cookie_sync_sets_no_store_and_enforces_origin_csrf() {
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    setup_git_project(&project);
+    std::fs::create_dir_all(&person).unwrap();
+
+    let forge = Arc::new(InMemoryForge::new());
+    let engine =
+        Arc::new(Engine::open(project, person, data.clone(), forge, fixed_clock(), true).unwrap());
+    let disp = Arc::new(Dispatcher::new(engine, data.join("daemon.sock"), "admin".into()).unwrap());
+    let srv =
+        RemoteServer::bind_local_web("127.0.0.1:0".parse::<SocketAddr>().unwrap(), disp.clone())
+            .await
+            .unwrap();
+    let addr = srv.local_addr();
+
+    // Create a gated run with an open decision.
+    let wf_yaml = "version: 1\ndescription: opened places contract\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  review:\n    kind: gate\n    options:\n      - id: approve\n        label: Approve\n";
+    let save_resp = disp
+        .handle(
+            RpcRequest::new(
+                RpcId::Number(1),
+                "workflow.save",
+                json!({
+                    "name": "opened-places-wf",
+                    "place": yunta_protocol::views::WorkflowPlace::Project,
+                    "source": wf_yaml,
+                    "expected": yunta_protocol::views::ExpectedRevision::Absent
+                }),
+            ),
+            Surface::Cli,
+        )
+        .await;
+    assert!(save_resp.error.is_none(), "save failed: {save_resp:?}");
+    let start_resp = disp
+        .handle(
+            RpcRequest::new(
+                RpcId::Number(2),
+                "run.start",
+                json!({ "workflow": "opened-places-wf" }),
+            ),
+            Surface::Cli,
+        )
+        .await;
+    assert!(start_resp.error.is_none(), "start failed: {start_resp:?}");
+    let run_val = start_resp.result.unwrap();
+    let dec_id = run_val["decisions"][0]["id"].as_str().unwrap().to_string();
+
+    // Redeem a local web token to obtain a session cookie.
+    let web_tok = disp
+        .tokens()
+        .create_with_locality(
+            &TokenCreateParams {
+                name: "web-places".into(),
+                role: Role::Admin,
+                project: None,
+                purpose: TokenPurpose::Web,
+                expires_at_ms: None,
+            },
+            true,
+        )
+        .unwrap()
+        .token;
+    let (redeem_st, redeem_hdrs, _) = send_req(
+        addr,
+        &format!("GET /?t={web_tok} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(redeem_st, 303);
+    let cookie = extract_set_cookie(&redeem_hdrs).expect("session cookie");
+
+    // Foreign Host on GET omitting `decision_id` must still fail with 403 (Host/Origin checked
+    // before query decoding) AND carry Cache-Control: no-store.
+    let (host_st, host_hdrs, _) = send_req(
+        addr,
+        "GET /internal/opened-places HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(host_st, 403);
+    assert!(
+        host_hdrs
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store"),
+        "403 Host GET /internal/opened-places must emit Cache-Control: no-store, got:\n{host_hdrs}"
+    );
+
+    // Unauthenticated GET omitting `decision_id` must still fail with 401 (auth checked before
+    // query decoding) AND carry Cache-Control: no-store.
+    let (unauth_st, unauth_hdrs, _) = send_req(
+        addr,
+        &format!(
+            "GET /internal/opened-places HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(unauth_st, 401);
+    assert!(
+        unauth_hdrs
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store"),
+        "401 GET /internal/opened-places must emit Cache-Control: no-store, got:\n{unauth_hdrs}"
+    );
+
+    // Authenticated GET omitting `decision_id` must return 400 JSON with Cache-Control: no-store.
+    let (bad_q_st, bad_q_hdrs, _) = send_req(
+        addr,
+        &format!(
+            "GET /internal/opened-places HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(bad_q_st, 400);
+    assert!(
+        bad_q_hdrs
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store"),
+        "400 GET /internal/opened-places must emit Cache-Control: no-store, got:\n{bad_q_hdrs}"
+    );
+
+    // Cookie POST without Origin is refused 403 (CSRF protection) with Cache-Control: no-store.
+    let post_body = serde_json::to_string(&json!({
+        "decision_id": dec_id,
+        "place": "overview",
+    }))
+    .unwrap();
+    let (csrf_st, csrf_hdrs, _) = send_req(
+        addr,
+        &format!(
+            "POST /internal/opened-places HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{post_body}",
+            post_body.len()
+        ),
+    )
+    .await;
+    assert_eq!(csrf_st, 403);
+    assert!(
+        csrf_hdrs
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store"),
+        "403 POST /internal/opened-places must emit Cache-Control: no-store, got:\n{csrf_hdrs}"
+    );
+
+    // Cookie POST with matching same-origin Origin records place and sets Cache-Control: no-store.
+    let (post_st, post_hdrs, post_resp_body) = send_req(
+        addr,
+        &format!(
+            "POST /internal/opened-places HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{post_body}",
+            post_body.len()
+        ),
+    )
+    .await;
+    assert_eq!(post_st, 200);
+    assert!(
+        post_hdrs
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store"),
+        "POST /internal/opened-places must emit Cache-Control: no-store, got:\n{post_hdrs}"
+    );
+    let post_json: serde_json::Value = serde_json::from_slice(&post_resp_body).unwrap();
+    assert_eq!(post_json["places"], json!(["overview"]));
+
+    // Cookie GET returns the recorded places and Cache-Control: no-store.
+    let (get_st, get_hdrs, get_body) = send_req(
+        addr,
+        &format!(
+            "GET /internal/opened-places?decision_id={dec_id} HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(get_st, 200);
+    assert!(
+        get_hdrs
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store"),
+        "GET /internal/opened-places must emit Cache-Control: no-store, got:\n{get_hdrs}"
+    );
+    let get_json: serde_json::Value = serde_json::from_slice(&get_body).unwrap();
+    assert_eq!(get_json["decision_id"], dec_id);
+    assert_eq!(get_json["places"], json!(["overview"]));
+
+    srv.stop().await;
+}

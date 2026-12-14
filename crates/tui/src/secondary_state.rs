@@ -165,11 +165,20 @@ impl HealthState {
         } else {
             harness_buckets
         };
-        let fault_buckets = if harness_denied {
+        // Server-wide policy refusals live in the audit log rather than per-run `RunView`s;
+        // omit per-run fault buckets when policy refusals are non-zero so the sparkline never
+        // contradicts the headline `{refusals}/{faults}` audit count with all-zero buckets.
+        let fault_buckets = if harness_denied || refusals > 0 {
             vec![None; HEALTH_BUCKET_COUNT]
         } else {
             fault_buckets
         };
+        let max_faults = fault_buckets
+            .iter()
+            .copied()
+            .flatten()
+            .fold((refusals + faults) as f64, f64::max)
+            .max(4.0);
 
         vec![
             HealthMetricRow {
@@ -302,9 +311,9 @@ impl HealthState {
                 } else {
                     format!("{faults} faults")
                 },
-                scale_label: format!("0-{}", (refusals + faults).max(4)),
+                scale_label: format!("0-{max_faults:.0}"),
                 min_val: 0.0,
-                max_val: ((refusals + faults).max(4)) as f64,
+                max_val: max_faults,
                 buckets: fault_buckets,
                 policy_denied: harness_denied,
             },
@@ -382,7 +391,8 @@ fn derive_run_buckets(runs: &[RunView]) -> RunBuckets {
     let mut rework_findings = vec![None; HEALTH_BUCKET_COUNT];
     let mut harness_confined = vec![None; HEALTH_BUCKET_COUNT];
     let mut harness_faults = vec![None; HEALTH_BUCKET_COUNT];
-    let mut tokens = vec![None; HEALTH_BUCKET_COUNT];
+    let mut token_sum = vec![0.0_f64; HEALTH_BUCKET_COUNT];
+    let mut token_cnt = vec![0_u64; HEALTH_BUCKET_COUNT];
     let mut cache_sum = vec![0.0_f64; HEALTH_BUCKET_COUNT];
     let mut cache_cnt = vec![0_u64; HEALTH_BUCKET_COUNT];
 
@@ -394,7 +404,7 @@ fn derive_run_buckets(runs: &[RunView]) -> RunBuckets {
             rework_findings,
             harness_confined,
             harness_faults,
-            tokens,
+            tokens: vec![None; HEALTH_BUCKET_COUNT],
             cache: vec![None; HEALTH_BUCKET_COUNT],
         };
     }
@@ -465,21 +475,17 @@ fn derive_run_buckets(runs: &[RunView]) -> RunBuckets {
             }
         }
         if let Some(slot) = harness_faults.get_mut(bucket) {
-            // Count actual faults/refusals, excluding normal operator stops (`StopReason::Person`).
-            let is_fault = match run.stop_reason.as_ref() {
-                None | Some(yunta_domain::event::StopReason::Person) => false,
-                Some(
-                    yunta_domain::event::StopReason::EngineFault { .. }
-                    | yunta_domain::event::StopReason::ProviderLimit { .. }
-                    | yunta_domain::event::StopReason::QuotaExhausted
-                    | yunta_domain::event::StopReason::Authentication
-                    | yunta_domain::event::StopReason::Cap { .. },
-                ) => true,
-            };
+            // Count strictly `StopReason::EngineFault` to match headline `engine_faults`
+            // (excluding operator stops and non-fault provider limits/caps).
+            let is_fault = matches!(
+                run.stop_reason.as_ref(),
+                Some(yunta_domain::event::StopReason::EngineFault { .. })
+            );
             *slot = Some(slot.unwrap_or(0.0) + if is_fault { 1.0 } else { 0.0 });
         }
-        if let Some(slot) = tokens.get_mut(bucket) {
-            *slot = Some(slot.unwrap_or(0.0) + (run.usage.weighted_tokens as f64));
+        if let (Some(sum), Some(cnt)) = (token_sum.get_mut(bucket), token_cnt.get_mut(bucket)) {
+            *sum += run.usage.weighted_tokens as f64;
+            *cnt += 1;
         }
         if run.usage.weighted_tokens > 0 || run.usage.cache_hit_rate > 0.0 {
             let pct = (run.usage.cache_hit_rate * 100.0).clamp(0.0, 100.0);
@@ -493,6 +499,11 @@ fn derive_run_buckets(runs: &[RunView]) -> RunBuckets {
     let quality_clean: Vec<Option<f64>> = quality_sum
         .into_iter()
         .zip(quality_cnt)
+        .map(|(sum, cnt)| (cnt > 0).then_some(sum / (cnt as f64)))
+        .collect();
+    let tokens: Vec<Option<f64>> = token_sum
+        .into_iter()
+        .zip(token_cnt)
         .map(|(sum, cnt)| (cnt > 0).then_some(sum / (cnt as f64)))
         .collect();
     let cache: Vec<Option<f64>> = cache_sum

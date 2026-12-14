@@ -33,6 +33,7 @@ mod unix_pty_gate {
     use yunta_protocol::methods::RunRequest;
     use yunta_server::dispatch::Dispatcher;
     use yunta_server::socket::LocalDaemon;
+    use yunta_store::traits::BlobStore;
 
     /// Maximum wait for a PTY screen transition before failing the test.
     const PTY_WAIT_SECS: u64 = 12;
@@ -78,6 +79,62 @@ nodes:
         label: Adjust
         to: plan
         max: 2
+";
+
+    const DEPLOY_WF: &str = "\
+version: 1
+description: Staged release workflow
+defaults:
+  runner: builder
+  on_failure:
+    \"*\": ask
+nodes:
+  stage:
+    kind: agent
+    prompt: Prepare release artifacts.
+    outputs: { tasks: tasks }
+  ship-gate:
+    kind: gate
+    after: [stage]
+    shows: [nodes.stage.tasks]
+    ask: always
+    options:
+      - id: ship
+        label: Ship
+";
+
+    const QUESTIONS_WF: &str = "\
+version: 1
+description: Structured questions review workflow
+defaults:
+  runner: builder
+  on_failure:
+    \"*\": ask
+nodes:
+  plan:
+    kind: agent
+    prompt: Draft plan with clarifying questions.
+    outputs: { tasks: tasks }
+  plan-gate:
+    kind: gate
+    after: [plan]
+    shows: [nodes.plan.tasks]
+    ask: always
+    options:
+      - id: approve
+        label: Approve
+";
+
+    const PACK_CHECK_WF: &str = "\
+version: 1
+description: Installed pack check workflow
+defaults:
+  on_failure:
+    \"*\": ask
+nodes:
+  verify:
+    kind: command
+    run: check
 ";
 
     /// Inspects `ICANON|ECHO` directly on the PTY master fd (`tcgetattr` on the
@@ -303,6 +360,7 @@ nodes:
         std::fs::create_dir_all(proj.join(".yunta/workflows")).unwrap();
         std::fs::write(proj.join(".yunta/config.yaml"), CFG_YAML).unwrap();
         std::fs::write(proj.join(".yunta/workflows/gated.yaml"), GATED_WF).unwrap();
+        std::fs::write(proj.join(".yunta/workflows/deploy.yaml"), DEPLOY_WF).unwrap();
         std::fs::write(proj.join("README.md"), "pty runtime gate\n").unwrap();
 
         for git_args in [
@@ -347,6 +405,23 @@ nodes:
             )
             .await
             .unwrap();
+        let _deploy_run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "deploy".into(),
+                    request: Some("Release service canary".into()),
+                    gates: Default::default(),
+                    inputs: Default::default(),
+                    ask_always: false,
+                    base: None,
+                    with_changes: false,
+                    runners: Default::default(),
+                    idempotency_key: None,
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap();
 
         let dispatcher =
             Arc::new(Dispatcher::new(engine.clone(), sock.clone(), "alice".to_string()).unwrap());
@@ -365,9 +440,12 @@ nodes:
             let proj_c = proj.clone();
             tokio::task::spawn_blocking(move || {
                 let mut pty = LivePtyHarness::spawn(&sock_c, &proj_c, cols, rows, &[], &[]);
-                pty.wait_for("initial Runs cockpit with seeded run", |scr| {
+                pty.wait_for("initial Runs cockpit with both seeded runs", |scr| {
                     let txt = scr.contents();
-                    scr.alternate_screen() && txt.contains("Runs") && txt.contains("gated")
+                    scr.alternate_screen()
+                        && txt.contains("Runs")
+                        && txt.contains("gated")
+                        && txt.contains("deploy")
                 });
 
                 // Verify real CJK wide-glyph rendering in the vt100 grid (non-vacuous!).
@@ -379,18 +457,42 @@ nodes:
                     );
                 }
 
-                // Drive `/` fuzzy filter and confirm filtered list matches `gated`.
+                // Drive `/` fuzzy filter and prove the non-matching `deploy` row disappears,
+                // then clearing the filter restores both `gated` and `deploy`.
                 pty.send(b"/gated\r");
-                pty.wait_for("fuzzy filter applied", |scr| {
-                    scr.contents().contains("gated")
+                pty.wait_for("fuzzy filter excludes non-matching deploy run", |scr| {
+                    let txt = scr.contents();
+                    txt.contains("gated") && !txt.contains("deploy")
                 });
                 pty.send(b"/\x15\r");
-
-                // Open StartForm (`s`) and verify workflow preview renders before returning.
-                pty.send(b"s");
-                pty.wait_for("StartForm opened", |scr| {
-                    scr.contents().contains("Start a run") && scr.contents().contains("gated")
+                pty.wait_for("cleared filter restores deploy run", |scr| {
+                    let txt = scr.contents();
+                    txt.contains("gated") && txt.contains("deploy")
                 });
+
+                // Open StartForm (`s`) and verify live workflow DAG topology renders for BOTH workflows at 120x35.
+                pty.send(b"s");
+                pty.wait_for("StartForm opened with both workflows", |scr| {
+                    let txt = scr.contents();
+                    txt.contains("Start a run") && txt.contains("deploy") && txt.contains("gated")
+                });
+                if cols >= 100 {
+                    // First workflow alphabetically is `deploy` (nodes `stage` -> `ship-gate`),
+                    // second is `gated` (nodes `plan` -> `plan-gate`).
+                    pty.wait_for("StartForm DAG topology for deploy workflow", |scr| {
+                        let txt = scr.contents();
+                        txt.contains("Topology: deploy")
+                            && txt.contains("stage")
+                            && txt.contains("ship-gate")
+                    });
+                    pty.send(b"j");
+                    pty.wait_for("StartForm DAG topology switched to gated workflow", |scr| {
+                        let txt = scr.contents();
+                        txt.contains("Topology: gated")
+                            && txt.contains("plan")
+                            && txt.contains("plan-gate")
+                    });
+                }
                 pty.send(b"\x1b");
                 pty.wait_for("returned from StartForm", |scr| {
                     scr.contents().contains("Runs")
@@ -669,10 +771,16 @@ fi
                 scr.alternate_screen() && scr.contents().contains("gated")
             });
 
-            // Open StartForm (`s`), wait for workflow detail, then press `e` to launch $EDITOR.
+            // Open StartForm (`s`), select `gated` (`j` after `deploy`), then press `e` to launch $EDITOR.
             pty.send(b"s");
             pty.wait_for("StartForm opened", |scr| {
-                scr.contents().contains("Start a run") && scr.contents().contains("gated")
+                scr.contents().contains("Start a run")
+                    && scr.contents().contains("deploy")
+                    && scr.contents().contains("gated")
+            });
+            pty.send(b"j");
+            pty.wait_for("gated workflow selected in StartForm", |scr| {
+                scr.contents().contains("gated")
             });
             pty.send(b"e");
             pty.wait_for("first interactive $EDITOR received cooked TTY", |scr| {
@@ -972,5 +1080,492 @@ fi
             "panic hook must leave alternate screen even when Drop does not run"
         );
         pty.assert_cooked_termios_restored();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pty_plan_review_structured_questions_block_then_commit() {
+        let tmp = TempDir::new().unwrap();
+        let proj = tmp.path().join("proj");
+        let person = tmp.path().join("person");
+        let data = tmp.path().join("data");
+        let sock = tmp.path().join("daemon.sock");
+        std::fs::create_dir_all(proj.join(".yunta/workflows")).unwrap();
+        std::fs::write(proj.join(".yunta/config.yaml"), CFG_YAML).unwrap();
+        std::fs::write(proj.join(".yunta/workflows/ask-plan.yaml"), QUESTIONS_WF).unwrap();
+        std::fs::write(proj.join("README.md"), "questions gate\n").unwrap();
+
+        for git_args in [
+            &["init", "-b", "main"][..],
+            &["add", "."][..],
+            &["commit", "-m", "init"][..],
+        ] {
+            let st = std::process::Command::new("git")
+                .current_dir(&proj)
+                .env("GIT_AUTHOR_NAME", "Yunta")
+                .env("GIT_AUTHOR_EMAIL", "yunta@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Yunta")
+                .env("GIT_COMMITTER_EMAIL", "yunta@example.invalid")
+                .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+                .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+                .args(git_args)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+
+        let forge = Arc::new(InMemoryForge::new());
+        let engine =
+            Arc::new(Engine::open(proj.clone(), person, data, forge, fixed_clock(), true).unwrap());
+        let trace = yunta_testkit::agent_double::TestProviderTrace::new();
+        engine.set_provider_factory(yunta_testkit::agent_double::ProtocolTestProvider::factory(
+            yunta_testkit::agent_double::ProtocolTestMode::AskQuestions,
+            trace,
+        ));
+        let run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "ask-plan".into(),
+                    request: Some("Clarify validation rules".into()),
+                    gates: Default::default(),
+                    inputs: Default::default(),
+                    ask_always: false,
+                    base: None,
+                    with_changes: false,
+                    runners: Default::default(),
+                    idempotency_key: None,
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap();
+        let run_id = run.id.as_str().to_string();
+        let parsed_run = run.id.clone();
+
+        let dispatcher =
+            Arc::new(Dispatcher::new(engine.clone(), sock.clone(), "alice".to_string()).unwrap());
+        let daemon = LocalDaemon::bind(sock, dispatcher).await.unwrap();
+        let sock_c = daemon.socket_path().to_path_buf();
+        let run_id_c = run_id.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let mut pty =
+                LivePtyHarness::spawn(&sock_c, &proj, 120, 35, &["decide", &run_id_c], &[]);
+            pty.wait_for("Plan Review with questions place loaded", |scr| {
+                let txt = scr.contents();
+                txt.contains("Plan review") && txt.contains("questions (3)")
+            });
+
+            // 1. Pressing `1` before answering required Q3 (`Target release note`) must block inline
+            //    (no CONFIRM) and auto-focus Q3.
+            pty.send(b"1");
+            pty.wait_for("required-question validation error blocks arming", |scr| {
+                let txt = scr.contents();
+                txt.contains("Answer required question")
+                    && !txt.contains("CONFIRM")
+                    && txt.contains("Press a or Space to type an answer.")
+            });
+
+            // 2. Answer Q3 (Text: `a` + text + Enter), step up to Q2 (Choice: `2` -> `1`),
+            //    and step up to Q1 (Bool: `n` -> `y`).
+            pty.send(b"aReady for canary\r");
+            pty.wait_for("Text question answered", |scr| {
+                scr.contents().contains("Ready for canary")
+            });
+            pty.send(b"k");
+            pty.send(b"2");
+            pty.wait_for("Choice question selected lenient", |scr| {
+                scr.contents().contains("[answered: lenient]")
+            });
+            pty.send(b"1");
+            pty.wait_for("Choice question answered strict", |scr| {
+                scr.contents().contains("[answered: strict]")
+            });
+            pty.send(b"k");
+            pty.send(b"n");
+            pty.wait_for("Bool question toggled false", |scr| {
+                scr.contents().contains("[answered: false]")
+            });
+            pty.send(b"y");
+            pty.wait_for("Bool question answered true", |scr| {
+                scr.contents().contains("[answered: true]")
+            });
+
+            // 3. Focus decision bar (`d`), arm `1` (`answer`), verify answered count in CONFIRM footer, commit!
+            pty.send(b"d");
+            pty.send(b"1");
+            pty.wait_for("CONFIRM footer shows answered count", |scr| {
+                let txt = scr.contents();
+                txt.contains("CONFIRM") && txt.contains("Answered 3 of 3 questions.")
+            });
+            pty.send(b"\r");
+            pty.wait_for("decision resolved and exited Plan Review", |scr| {
+                let txt = scr.contents();
+                txt.contains("Decision recorded") || !txt.contains("Plan review")
+            });
+
+            pty.send(b"q");
+            pty.wait_for("returned to Runs", |scr| scr.contents().contains("Runs"));
+            pty.send(b"q");
+            pty.wait_exit_ok();
+        })
+        .await
+        .unwrap();
+
+        let events = engine.events_for_run(&parsed_run).unwrap();
+        let resolved = events.iter().find_map(|e| match &e.body {
+            yunta_domain::event::EventBody::DecisionResolved { option, text, .. } => {
+                Some((option.as_str(), text.clone()))
+            }
+            _ => None,
+        });
+        let (opt, text_digest) = resolved.expect("expected DecisionResolved event");
+        assert_eq!(opt, "answer");
+        let digest = text_digest.expect("structured answers payload digest");
+        let payload = String::from_utf8(engine.blobs().get(&digest).unwrap()).unwrap();
+        assert!(
+            payload.contains("q-bool") && payload.contains("true"),
+            "expected Bool answer persisted in resolved payload:\n{payload}"
+        );
+        assert!(
+            payload.contains("q-choice") && payload.contains("strict"),
+            "expected Choice answer persisted in resolved payload:\n{payload}"
+        );
+        assert!(
+            payload.contains("q-text") && payload.contains("Ready for canary"),
+            "expected Text answer persisted in resolved payload:\n{payload}"
+        );
+        daemon.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pty_run_map_streams_live_push_and_voice_without_keypress() {
+        let tmp = TempDir::new().unwrap();
+        let proj = tmp.path().join("proj");
+        let person = tmp.path().join("person");
+        let data = tmp.path().join("data");
+        let sock = tmp.path().join("daemon.sock");
+        std::fs::create_dir_all(proj.join(".yunta/workflows")).unwrap();
+        std::fs::write(proj.join(".yunta/config.yaml"), CFG_YAML).unwrap();
+        std::fs::write(proj.join(".yunta/workflows/gated.yaml"), GATED_WF).unwrap();
+        std::fs::write(proj.join("README.md"), "live push gate\n").unwrap();
+
+        for git_args in [
+            &["init", "-b", "main"][..],
+            &["add", "."][..],
+            &["commit", "-m", "init"][..],
+        ] {
+            let st = std::process::Command::new("git")
+                .current_dir(&proj)
+                .env("GIT_AUTHOR_NAME", "Yunta")
+                .env("GIT_AUTHOR_EMAIL", "yunta@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Yunta")
+                .env("GIT_COMMITTER_EMAIL", "yunta@example.invalid")
+                .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+                .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+                .args(git_args)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+
+        let forge = Arc::new(InMemoryForge::new());
+        let engine =
+            Arc::new(Engine::open(proj.clone(), person, data, forge, fixed_clock(), true).unwrap());
+        let trace = yunta_testkit::agent_double::TestProviderTrace::new();
+        engine.set_provider_factory(yunta_testkit::agent_double::ProtocolTestProvider::factory(
+            yunta_testkit::agent_double::ProtocolTestMode::WaitForSteerOrInterrupt,
+            trace,
+        ));
+        let dispatcher =
+            Arc::new(Dispatcher::new(engine.clone(), sock.clone(), "alice".to_string()).unwrap());
+        let daemon = LocalDaemon::bind(sock, dispatcher).await.unwrap();
+
+        // Start the run in a background task because `WaitForSteerOrInterrupt` intentionally
+        // holds turn 1 open while streaming live voice until steered/interrupted.
+        let engine_start = Arc::clone(&engine);
+        let run_task = tokio::spawn(async move {
+            engine_start
+                .start_run(
+                    &RunRequest {
+                        workflow: "gated".into(),
+                        request: Some("Live push run".into()),
+                        gates: Default::default(),
+                        inputs: Default::default(),
+                        ask_always: false,
+                        base: None,
+                        with_changes: false,
+                        runners: Default::default(),
+                        idempotency_key: None,
+                    },
+                    Actor::person("alice", Surface::Cli),
+                )
+                .await
+                .unwrap()
+        });
+
+        // Wait until the running session has been registered in the event log.
+        let parsed_run = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut tick = tokio::time::interval(Duration::from_millis(25));
+            loop {
+                tick.tick().await;
+                if let Ok(runs) = engine.list_runs() {
+                    if let Some(r) = runs.first() {
+                        if !r.sessions.is_empty() {
+                            return r.id.clone();
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("run did not open active session");
+
+        // Channel handshake so the async test triggers daemon mutations ONLY while the PTY
+        // is already sitting idle on RunMap (and then Voice) with zero keypresses!
+        let (stage1_tx, stage1_rx) = tokio::sync::oneshot::channel::<u64>();
+        let (stage2_tx, stage2_rx) = tokio::sync::oneshot::channel::<()>();
+        let engine_mut = Arc::clone(&engine);
+        let run_mut = parsed_run.clone();
+        let driver = tokio::spawn(async move {
+            let initial_rev = stage1_rx.await.expect("stage 1 initial rev");
+            // Mutation 1 (while PTY is idle on RunMap DAG): grant tokens -> increments run rev!
+            let granted = engine_mut
+                .grant_run(
+                    &yunta_protocol::methods::RunGrantParams {
+                        run_id: run_mut.clone(),
+                        cap: "tokens".to_string(),
+                        amount: 10_000,
+                        delegated_actor: None,
+                    },
+                    Actor::person("alice", Surface::Cli),
+                )
+                .unwrap();
+            assert!(
+                granted.revision > initial_rev,
+                "grant_run must advance revision beyond {initial_rev}"
+            );
+            // Wait until PTY switches to Voice tab, then steer + interrupt so turn 2 streams live voice!
+            stage2_rx.await.expect("stage 2 voice tab ready");
+            let _ = engine_mut
+                .steer_session(
+                    &yunta_protocol::methods::SessionMessageParams {
+                        run_id: run_mut.clone(),
+                        session_id: None,
+                        message: Some("Finish plan now".to_string()),
+                        delegated_actor: None,
+                    },
+                    false,
+                    Actor::person("alice", Surface::Cli),
+                )
+                .await;
+            let _ = engine_mut
+                .steer_session(
+                    &yunta_protocol::methods::SessionMessageParams {
+                        run_id: run_mut.clone(),
+                        session_id: None,
+                        message: None,
+                        delegated_actor: None,
+                    },
+                    true,
+                    Actor::person("alice", Surface::Cli),
+                )
+                .await;
+        });
+
+        let sock_c = daemon.socket_path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let mut pty = LivePtyHarness::spawn(&sock_c, &proj, 120, 35, &[], &[]);
+            pty.wait_for("Runs cockpit showing live gated run", |scr| {
+                let txt = scr.contents();
+                scr.alternate_screen() && txt.contains("Runs") && txt.contains("gated")
+            });
+            // Press Enter to open RunMap on the active run.
+            pty.send(b"\r");
+            pty.wait_for("RunMap opened for active run", |scr| {
+                let txt = scr.contents();
+                txt.contains("RunMap") && txt.contains("rev ")
+            });
+
+            // Extract current `rev N` from the RunMap header before triggering daemon mutation.
+            let initial_rev: u64 = pty
+                .screen_text()
+                .split("rev ")
+                .nth(1)
+                .and_then(|s| {
+                    s.chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect::<String>()
+                        .parse()
+                        .ok()
+                })
+                .expect("parse initial rev from RunMap header");
+            let expected_next_rev = initial_rev + 1;
+            let _ = stage1_tx.send(initial_rev);
+
+            // ZERO keypresses: wait for live `run:<id>` push notification to advance header `rev`.
+            pty.wait_for("live RunMap push incremented rev without keypress", |scr| {
+                let txt = scr.contents();
+                (expected_next_rev..=expected_next_rev + 10)
+                    .any(|r| txt.contains(&format!("rev {r}")))
+            });
+
+            // Switch to Voice tab (`2`) and trigger turn 2; ZERO keypresses while waiting for streamed voice!
+            pty.send(b"2");
+            pty.wait_for("Voice tab active", |scr| scr.contents().contains("Voice"));
+            let _ = stage2_tx.send(());
+            pty.wait_for("live voice chunk streamed without keypress", |scr| {
+                scr.contents().contains("executing turn")
+            });
+
+            pty.send(b"\x1b");
+            pty.wait_for("returned to Runs", |scr| scr.contents().contains("Runs"));
+            pty.send(b"q");
+            pty.wait_exit_ok();
+        })
+        .await
+        .unwrap();
+
+        driver.await.unwrap();
+        let _ = run_task.await.unwrap();
+        daemon.stop().await;
+    }
+
+    struct ColdDaemonCleanupGuard {
+        socket: PathBuf,
+        home: PathBuf,
+    }
+
+    impl Drop for ColdDaemonCleanupGuard {
+        fn drop(&mut self) {
+            let bin = env!("CARGO_BIN_EXE_yunta");
+            let _ = std::process::Command::new(bin)
+                .args(["--socket", &self.socket.to_string_lossy(), "daemon", "stop"])
+                .env("HOME", &self.home)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            if let Some(meta) = yunta_server::socket::DaemonLock::read_metadata(&self.socket) {
+                if meta.pid != std::process::id()
+                    && yunta_server::socket::DaemonLock::is_locked(&self.socket)
+                {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-TERM", &meta.pid.to_string()])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pty_installed_pack_cold_daemon_auto_launch_shows_pack_workflow() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let xdg_cfg = tmp.path().join("xdg-config");
+        let xdg_data = tmp.path().join("xdg-data");
+        let proj = tmp.path().join("proj");
+        let sock = tmp.path().join("cold-daemon.sock");
+        let pack_dir = home.join(".yunta/packs/demo");
+        std::fs::create_dir_all(pack_dir.join("workflows")).unwrap();
+        std::fs::create_dir_all(proj.join(".yunta")).unwrap();
+        std::fs::create_dir_all(&xdg_cfg).unwrap();
+        std::fs::create_dir_all(&xdg_data).unwrap();
+
+        std::fs::write(
+            pack_dir.join("pack.yaml"),
+            "name: demo\nversion: 0.1.0\ndescription: Cold-launch test pack\nworkflows:\n  - workflows/pack-check.yaml\n",
+        )
+        .unwrap();
+        std::fs::write(pack_dir.join("workflows/pack-check.yaml"), PACK_CHECK_WF).unwrap();
+        std::fs::write(
+            proj.join(".yunta/config.yaml"),
+            format!("{CFG_YAML}commands:\n  check:\n    cmd: \"true\"\n"),
+        )
+        .unwrap();
+        std::fs::write(proj.join("README.md"), "cold pack launch\n").unwrap();
+
+        for git_args in [
+            &["init", "-b", "main"][..],
+            &["add", "."][..],
+            &["commit", "-m", "init"][..],
+        ] {
+            let st = std::process::Command::new("git")
+                .current_dir(&proj)
+                .env("GIT_AUTHOR_NAME", "Yunta")
+                .env("GIT_AUTHOR_EMAIL", "yunta@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Yunta")
+                .env("GIT_COMMITTER_EMAIL", "yunta@example.invalid")
+                .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+                .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+                .args(git_args)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+
+        let _cleanup = ColdDaemonCleanupGuard {
+            socket: sock.clone(),
+            home: home.clone(),
+        };
+
+        let home_s = home.to_string_lossy().to_string();
+        let xdg_cfg_s = xdg_cfg.to_string_lossy().to_string();
+        let xdg_data_s = xdg_data.to_string_lossy().to_string();
+        tokio::task::spawn_blocking(move || {
+            // NO pre-started LocalDaemon: compiled `yunta` must auto-spawn its local daemon cleanly.
+            let mut pty = LivePtyHarness::spawn(
+                &sock,
+                &proj,
+                120,
+                35,
+                &[],
+                &[
+                    ("HOME", &home_s),
+                    ("XDG_CONFIG_HOME", &xdg_cfg_s),
+                    ("XDG_DATA_HOME", &xdg_data_s),
+                ],
+            );
+            pty.wait_for(
+                "cold auto-launched daemon connected to Runs cockpit",
+                |scr| {
+                    let txt = scr.contents();
+                    scr.alternate_screen() && txt.contains("Runs") && txt.contains("Connected")
+                },
+            );
+
+            // Open StartForm (`s`), verify installed person-pack workflow + its DAG node appear,
+            // and launch it directly (`Enter`) against the cold auto-started daemon!
+            pty.send(b"s");
+            pty.wait_for("installed pack workflow visible in StartForm", |scr| {
+                let txt = scr.contents();
+                txt.contains("Start a run")
+                    && txt.contains("demo/pack-check")
+                    && txt.contains("verify")
+            });
+            pty.send(b"\r");
+            pty.wait_for(
+                "installed pack workflow launched on cold-started daemon",
+                |scr| {
+                    let txt = scr.contents();
+                    txt.contains("RunMap") && txt.contains("demo/pack-check")
+                },
+            );
+
+            // Return to Runs (`Esc`), press `a` to show finished runs, and confirm `demo/pack-check` appears.
+            pty.send(b"\x1b");
+            pty.wait_for("returned to Runs", |scr| scr.contents().contains("Runs"));
+            pty.send(b"a");
+            pty.wait_for("finished pack run listed in Runs", |scr| {
+                let txt = scr.contents();
+                txt.contains("Runs") && txt.contains("demo/pack-check")
+            });
+
+            pty.send(b"q");
+            pty.wait_exit_ok();
+        })
+        .await
+        .unwrap();
     }
 }
