@@ -541,6 +541,7 @@ nodes:
                 given_gates: BTreeMap::new(),
                 work_item_fingerprint: None,
                 effective_level: None,
+                spend_project: None,
             },
         ),
         (
@@ -628,6 +629,7 @@ nodes:
                 given_gates: BTreeMap::new(),
                 work_item_fingerprint: None,
                 effective_level: None,
+                spend_project: None,
             },
         ),
         (
@@ -890,6 +892,7 @@ proptest! {
                 given_gates: BTreeMap::new(),
                 work_item_fingerprint: None,
                 effective_level: None,
+                spend_project: None,
             },
         }];
 
@@ -953,4 +956,319 @@ proptest! {
         prop_assert_eq!(&s1, &s2);
         prop_assert_eq!(next(&s1, &checked), next(&s2, &checked));
     }
+}
+
+#[test]
+fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
+    use yunta_domain::config::{
+        CommandSpec, Config, ForgeConfig, HookStep, HooksConfig, KnownCli, LimitsConfig,
+        McpServerConfig, PermissionsConfig, ProviderConfig, RunnerConfig, WorkspaceConfig,
+    };
+    use yunta_domain::document::{
+        AcceptedDeviation, KnowledgePin, Part, Receipt, ReceiptSession, RejudgmentReceipt,
+        TokenTotals,
+    };
+    use yunta_domain::event::{
+        CriterionJudgment, CriterionPhase, CriterionVerdict, NoteKey, ReadBinding, Surface,
+    };
+    use yunta_domain::id::{
+        CommandName, DurationSpec, McpServerName, ProviderId, RunnerName, SessionId, StepId,
+        WorkflowName,
+    };
+
+    fn inject_extra(val: &mut serde_json::Value) {
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("extra_schema_field".to_string(), serde_json::json!(42));
+        }
+    }
+
+    fn inject_extra_at(root: &mut serde_json::Value, path: &[&str]) {
+        let mut cur = root;
+        for &seg in path {
+            cur = cur
+                .get_mut(seg)
+                .unwrap_or_else(|| panic!("missing JSON path segment `{seg}`"));
+        }
+        inject_extra(cur);
+    }
+
+    let mut cfg = Config::default();
+    cfg.commands.insert(
+        CommandName::parse("test").unwrap(),
+        CommandSpec {
+            cmd: "cargo test".to_string(),
+            network: vec![],
+            secrets: vec![],
+            repeatable: true,
+            flake_sensitive: false,
+            report: yunta_domain::config::CommandReportFormat::None,
+            environment: None,
+        },
+    );
+    cfg.providers.insert(
+        ProviderId::parse("claude").unwrap(),
+        ProviderConfig {
+            cli: Some(KnownCli::Claude),
+            acp: vec![],
+            command: vec![],
+            hosts: vec![],
+            env: BTreeMap::new(),
+            secrets: vec![],
+        },
+    );
+    cfg.runners.insert(
+        RunnerName::parse("builder").unwrap(),
+        RunnerConfig {
+            provider: ProviderId::parse("claude").unwrap(),
+            model: "sonnet".to_string(),
+            effort: Some("medium".to_string()),
+            fallback: vec![],
+        },
+    );
+    cfg.mcp.insert(
+        McpServerName::parse("docs").unwrap(),
+        McpServerConfig {
+            command: vec!["mcp-docs".to_string()],
+            url: None,
+            hosts: vec![],
+            secrets: vec![],
+        },
+    );
+    cfg.hooks = HooksConfig {
+        before: vec![HookStep {
+            run: CommandName::parse("test").unwrap(),
+            if_fails: yunta_domain::config::HookFailPolicy::Stop,
+            timeout: DurationSpec(60),
+        }],
+        ..HooksConfig::default()
+    };
+    cfg.limits = LimitsConfig::default();
+    cfg.permissions = PermissionsConfig::default();
+    cfg.workspace = WorkspaceConfig::default();
+    cfg.forge = ForgeConfig::default();
+
+    let events = [
+        Event {
+            run: RunId::example(),
+            seq: Seq::new(1).unwrap(),
+            at: Timestamp::example(),
+            actor: Actor::person("alice", Surface::Cli),
+            body: EventBody::RunCreated {
+                project: yunta_domain::id::ProjectId::example(),
+                workflow: WorkflowName::example(),
+                workflow_digest: Digest::example(),
+                config: Box::new(cfg),
+                base_sha: "abc".to_string(),
+                inputs: BTreeMap::new(),
+                given_gates: BTreeMap::new(),
+                work_item_fingerprint: None,
+                effective_level: None,
+                spend_project: Some("acme".to_string()),
+            },
+        },
+        Event {
+            run: RunId::example(),
+            seq: Seq::new(2).unwrap(),
+            at: Timestamp::example(),
+            actor: Actor::engine(),
+            body: EventBody::NodeStarted {
+                node: NodePath::parse("plan").unwrap(),
+                visit: 1,
+                base_commit: "abc".to_string(),
+                reads: vec![ReadBinding {
+                    read: "spec".to_string(),
+                    visit: 1,
+                    digest: Digest::example(),
+                }],
+                owed_by_route: None,
+                run_changed_digest: None,
+            },
+        },
+        Event {
+            run: RunId::example(),
+            seq: Seq::new(3).unwrap(),
+            at: Timestamp::example(),
+            actor: Actor::engine(),
+            body: EventBody::CriteriaJudged {
+                step: StepId::example(),
+                node: NodePath::parse("plan").unwrap(),
+                task: None,
+                results: vec![CriterionJudgment {
+                    name: "tests".to_string(),
+                    verdict: CriterionVerdict::Green,
+                    output: None,
+                    duration_ms: 10,
+                    reused: false,
+                    phase: CriterionPhase::Head,
+                    red_on_base: false,
+                }],
+            },
+        },
+        Event {
+            run: RunId::example(),
+            seq: Seq::new(4).unwrap(),
+            at: Timestamp::example(),
+            actor: Actor::engine(),
+            body: EventBody::DecisionOpened {
+                decision: DecisionId::example(),
+                decision_kind: DecisionKind::Gate,
+                node: NodePath::parse("approve").unwrap(),
+                menu: vec![DecisionOption {
+                    id: OptionId::example(),
+                    label: "Approve".to_string(),
+                    offered: true,
+                    withheld_reason: None,
+                    to: None,
+                }],
+                commit: None,
+                expires_at: None,
+                parked_session: None,
+                discarded_auto: None,
+            },
+        },
+        Event {
+            run: RunId::example(),
+            seq: Seq::new(5).unwrap(),
+            at: Timestamp::example(),
+            actor: Actor::engine(),
+            body: EventBody::NoteAnswered {
+                note: NoteKey {
+                    decision: DecisionId::example(),
+                    part: Part::parse("risks").unwrap(),
+                    passage: None,
+                    author: "alice".to_string(),
+                },
+                session: SessionId::example(),
+                task: None,
+                followed: true,
+                text: Digest::example(),
+            },
+        },
+        Event {
+            run: RunId::example(),
+            seq: Seq::new(6).unwrap(),
+            at: Timestamp::example(),
+            actor: Actor::engine(),
+            body: EventBody::TurnFinished {
+                session: SessionId::example(),
+                usage: TokenTotals {
+                    uncached_input: 100,
+                    cache_write: 10,
+                    cache_read: 20,
+                    output: 30,
+                    weighted_tokens: 264,
+                },
+                stop_reason: "end_turn".to_string(),
+            },
+        },
+    ];
+
+    let mut folded = RunState::default();
+    for (idx, ev) in events.iter().enumerate() {
+        let mut val = serde_json::to_value(ev).unwrap();
+        // Inject unknown fields at Event top-level, Actor, EventBody, and nested persisted structs.
+        inject_extra(&mut val);
+        inject_extra_at(&mut val, &["actor"]);
+        inject_extra_at(&mut val, &["body"]);
+        match idx {
+            0 => {
+                // All 11 Config structs inside RunCreated:
+                inject_extra_at(&mut val, &["body", "config"]);
+                inject_extra_at(&mut val, &["body", "config", "commands", "test"]);
+                inject_extra_at(&mut val, &["body", "config", "providers", "claude"]);
+                inject_extra_at(&mut val, &["body", "config", "runners", "builder"]);
+                inject_extra_at(&mut val, &["body", "config", "mcp", "docs"]);
+                inject_extra_at(&mut val, &["body", "config", "hooks"]);
+                inject_extra(
+                    &mut val["body"]["config"]["hooks"]["before"]
+                        .as_array_mut()
+                        .unwrap()[0],
+                );
+                inject_extra_at(&mut val, &["body", "config", "limits"]);
+                inject_extra_at(&mut val, &["body", "config", "permissions"]);
+                inject_extra_at(&mut val, &["body", "config", "workspace"]);
+                inject_extra_at(&mut val, &["body", "config", "forge"]);
+            }
+            1 => inject_extra(&mut val["body"]["reads"].as_array_mut().unwrap()[0]),
+            2 => inject_extra(&mut val["body"]["results"].as_array_mut().unwrap()[0]),
+            3 => inject_extra(&mut val["body"]["menu"].as_array_mut().unwrap()[0]),
+            4 => inject_extra_at(&mut val, &["body", "note"]),
+            5 => inject_extra_at(&mut val, &["body", "usage"]),
+            _ => {}
+        }
+        let decoded: Event = serde_json::from_value(val).expect("event with extra fields");
+        assert!(
+            !matches!(decoded.body, EventBody::Unknown { .. }),
+            "known event must not degrade to Unknown on extra fields"
+        );
+        assert_eq!(decoded, *ev);
+        folded = fold(folded, &decoded);
+    }
+
+    let mut state_val = serde_json::to_value(&folded).unwrap();
+    inject_extra(&mut state_val);
+    inject_extra_at(&mut state_val, &["config"]);
+    inject_extra_at(&mut state_val, &["tokens"]);
+    let decoded_state: RunState =
+        serde_json::from_value(state_val).expect("RunState with extra fields");
+    assert_eq!(decoded_state, folded);
+
+    let receipt = Receipt {
+        run: RunId::example(),
+        through: Seq::new(6).unwrap(),
+        log_digest: Digest::example(),
+        delivered_commit: Some("abc".to_string()),
+        accepted_without_evidence: vec![AcceptedDeviation {
+            node: NodePath::parse("plan").unwrap(),
+            task: None,
+            criterion: "tests".to_string(),
+            reason: "manual check".to_string(),
+            accepted_by: "alice".to_string(),
+        }],
+        sessions: vec![ReceiptSession {
+            provider: ProviderId::parse("claude").unwrap(),
+            model: "sonnet".to_string(),
+            sandbox: "seatbelt".to_string(),
+        }],
+        tokens: TokenTotals {
+            uncached_input: 100,
+            cache_write: 10,
+            cache_read: 20,
+            output: 30,
+            weighted_tokens: 264,
+        },
+        cited_objects: vec![Digest::example()],
+        knowledge_pins: vec![KnowledgePin {
+            source_id: "docs".to_string(),
+            kind: "repo".to_string(),
+            pinned_sha: Some("abc".to_string()),
+            doc_count: 2,
+        }],
+        created_at: Timestamp::example(),
+    };
+    let mut receipt_val = serde_json::to_value(&receipt).unwrap();
+    inject_extra(&mut receipt_val);
+    inject_extra(
+        &mut receipt_val["accepted_without_evidence"]
+            .as_array_mut()
+            .unwrap()[0],
+    );
+    inject_extra(&mut receipt_val["sessions"].as_array_mut().unwrap()[0]);
+    inject_extra_at(&mut receipt_val, &["tokens"]);
+    inject_extra(&mut receipt_val["knowledge_pins"].as_array_mut().unwrap()[0]);
+    let decoded_receipt: Receipt =
+        serde_json::from_value(receipt_val).expect("Receipt with extra fields");
+    assert_eq!(decoded_receipt, receipt);
+
+    let rejudgment = RejudgmentReceipt {
+        parent_receipt: Digest::example(),
+        head_sha: "def".to_string(),
+        passed: true,
+        created_at: Timestamp::example(),
+    };
+    let mut rejudgment_val = serde_json::to_value(&rejudgment).unwrap();
+    inject_extra(&mut rejudgment_val);
+    let decoded_rejudgment: RejudgmentReceipt =
+        serde_json::from_value(rejudgment_val).expect("RejudgmentReceipt with extra fields");
+    assert_eq!(decoded_rejudgment, rejudgment);
 }

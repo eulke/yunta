@@ -344,6 +344,8 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::DaemonRebuild => Some("doctor --rebuild"),
         Method::DaemonBackup => Some("backup"),
         Method::DaemonDiagnose => Some("diagnose"),
+        Method::MigrationPlan => Some("migrate --check"),
+        Method::MigrationApply => Some("migrate --apply"),
         Method::BoxRun => Some("doctor --box"),
         Method::TokenCreate => Some("token create"),
         Method::TokenList => Some("token list"),
@@ -674,6 +676,48 @@ pub async fn execute_parsed(
                 json!({ "destination": destination.to_string_lossy() }),
             )
             .await
+        }
+        Command::Migrate {
+            check,
+            apply,
+            include_advisory,
+            id,
+            offline,
+            postgres_url,
+            postgres_schema,
+        } => {
+            if offline || postgres_url.is_some() || postgres_schema.is_some() {
+                return ctx.render_usage_error(
+                    "migrate_offline_requires_binary",
+                    "yunta migrate: `--offline` and `--postgres-url` cannot be used against a remote server\n",
+                    2,
+                );
+            }
+            if apply {
+                ctx.exec(
+                    Method::MigrationApply,
+                    json!({
+                        "ids": id,
+                        "include_advisory": include_advisory,
+                        "expected_revisions": {},
+                    }),
+                )
+                .await
+            } else {
+                let val = match ctx.invoke(Method::MigrationPlan, json!({})).await {
+                    Ok(v) => v,
+                    Err(err) => return ctx.render_error(&err),
+                };
+                let mut out = ctx.format_output(Method::MigrationPlan, &val, None);
+                let ready = val
+                    .get("ready")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if check && !ready {
+                    out.exit_code = 1;
+                }
+                out
+            }
         }
         Command::Daemon { action } => ops::handle_daemon(&ctx, action).await,
         Command::Token { action } => ops::handle_token(&ctx, action).await,

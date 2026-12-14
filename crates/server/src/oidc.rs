@@ -719,6 +719,12 @@ fn build_oidc_http_client(ca_pem: Option<&[u8]>) -> Result<reqwest::Client, Prot
                 format!("invalid OIDC CA PEM bundle: {err}"),
             )
         })?;
+        if certs.is_empty() {
+            return Err(ProtocolError::invalid(
+                "invalid_oidc_ca_cert",
+                "OIDC CA PEM bundle contains no valid certificates",
+            ));
+        }
         for cert in certs {
             builder = builder.add_root_certificate(cert);
         }

@@ -8,13 +8,15 @@
 //! - `backend`: Unified [`backend::ControlStore`] and [`backend::BlobBackend`] runtime selectors.
 //! - `blobs`: Content-addressed local [`blobs::LocalBlobStore`] under `objects/<aa>/<sha256>`.
 //! - `s3`: Real S3-compatible [`s3::S3BlobStore`] with AWS SigV4 request signing and presigned `PUT`/`GET` URLs.
-//! - `migrations`: Checksummed forward-only SQLite migrations via `rusqlite_migration` with `VACUUM INTO` backups.
+//! - `lock`: Per-database exclusive kernel file lock (`<data_dir>/yunta.db.lock`) preventing cross-socket WAL corruption.
+//! - `migrations`: Checksummed forward-only SQLite migrations via `rusqlite_migration`, physical schema contract verification, additive drift repair, WAL-clean rollback, and `VACUUM INTO` backups.
 //! - `sqlite`: WAL-mode [`sqlite::SqliteStore`] updating derived tables transactionally and rebuilding projections from the log.
 //! - `server_state`: Durable SQLite persistence for tokens, audit, projects, schedules, webhooks/outbox, run starters, policy bundles, spend buckets, and run snapshots.
 //! - `postgres`: Real PostgreSQL Control Store ([`postgres::PostgresStore`], migrations, `pg_try_advisory_lock` leader election, and `LISTEN`/`NOTIFY` pub/sub).
 
 pub mod backend;
 pub mod blobs;
+pub mod lock;
 pub mod migrations;
 pub mod postgres;
 pub mod s3;

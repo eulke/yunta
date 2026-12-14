@@ -2304,6 +2304,7 @@ impl Engine {
                 given_gates: BTreeMap::new(),
                 work_item_fingerprint: Some(env.fingerprint.clone()),
                 effective_level: Some(adoption.effective_level.as_u8()),
+                spend_project: Some(project_id.clone()),
             },
         };
         let initial_state = fold(RunState::default(), &created);
@@ -2719,6 +2720,11 @@ impl Engine {
             inputs.insert("request".to_string(), r.clone());
         }
 
+        let spend_project = project_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+
         let created = Event {
             run: run_id.clone(),
             seq: Seq::FIRST,
@@ -2734,6 +2740,7 @@ impl Engine {
                 given_gates: effective_gates,
                 work_item_fingerprint: None,
                 effective_level: frozen_effective_level,
+                spend_project: Some(spend_project.to_string()),
             },
         };
         if let Some(r) = &req.request {
@@ -2759,22 +2766,6 @@ impl Engine {
             }
             return Err(err);
         }
-        // best-effort: record workflow blob reachability for garbage collection.
-        let _ = self
-            .store
-            .record_object_ref(ObjectRefOwner::Run, run_id.as_str(), &wf_digest);
-        let spend_project = project_key
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("default");
-        self.store
-            .record_run_starter(
-                run_id.as_str(),
-                &actor.id,
-                spend_project,
-                created.at.as_millis(),
-            )
-            .map_err(store_err)?;
 
         if let Some(key) = &req.idempotency_key {
             if let Ok(mut map) = self.idempotency.lock() {
@@ -2791,10 +2782,19 @@ impl Engine {
     /// interval milestones and on terminal status transitions.
     pub fn fold_run_state(&self, run_id: &RunId) -> Result<RunState, ProtocolError> {
         let store = &*self.store;
-        let mut state = store
-            .load_run_snapshot(run_id)
-            .map_err(store_err)?
-            .unwrap_or_default();
+        let mut state = match store.load_run_snapshot(run_id) {
+            Ok(Some(snap)) => snap,
+            Ok(None) => RunState::default(),
+            Err(yunta_store::traits::StoreError::Serde(err)) => {
+                tracing::warn!(
+                    run_id = %run_id,
+                    error = %err,
+                    "ignoring unparseable run snapshot in fold_run_state; replaying full event log"
+                );
+                RunState::default()
+            }
+            Err(err) => return Err(store_err(err)),
+        };
         let tail = store
             .events_for_run_after(run_id, state.last_seq)
             .map_err(store_err)?;
@@ -7894,8 +7894,94 @@ fn io_err(err: std::io::Error) -> ProtocolError {
     ProtocolError::new(ErrorCode::Internal, Some("io"), err.to_string())
 }
 
+/// Converts a [`yunta_store::traits::StoreError`] into an actionable [`ProtocolError`],
+/// logging raw storage details via `tracing::error!` rather than exposing SQLite or
+/// PostgreSQL internals directly on the wire.
+#[must_use]
+pub fn store_error_to_protocol(err: yunta_store::traits::StoreError) -> ProtocolError {
+    use yunta_store::traits::StoreError;
+
+    tracing::error!(error = %err, "storage operation failed");
+    match err {
+        StoreError::SchemaDrift { .. } => ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("store_schema_drift"),
+            "database schema drift detected; run `yunta migrate --apply` or apply it from the Migration view",
+        ),
+        StoreError::ChecksumMismatch { migration, .. } => ProtocolError::new(
+            ErrorCode::Incompatible,
+            Some("store_checksum_mismatch"),
+            format!("migration {migration} checksum mismatch; restore from a verified backup"),
+        ),
+        StoreError::NewerDatabase { found, supported } => ProtocolError::new(
+            ErrorCode::Incompatible,
+            Some("store_newer_database"),
+            format!(
+                "database version {found} is newer than this binary (supports up to {supported}); upgrade yunta"
+            ),
+        ),
+        StoreError::MaintenanceRequired {
+            reason,
+            pending_rebuild_events,
+        } => ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("migration_required"),
+            format!(
+                "pending storage maintenance required ({reason}); run `yunta migrate --apply` or apply it from the Migration view"
+            ),
+        )
+        .with_data(serde_json::json!({
+            "pending_rebuild_events": pending_rebuild_events,
+        })),
+        StoreError::Migration(_) => ProtocolError::new(
+            ErrorCode::Internal,
+            Some("store_migration"),
+            "database migration failed; inspect daemon logs and run `yunta migrate --check`",
+        ),
+        other if other.is_locked() => ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("store_locked"),
+            "database is locked by another process; retry or stop competing yunta daemons",
+        ),
+        StoreError::RunFinalized { run } => ProtocolError::new(
+            ErrorCode::Conflict,
+            Some("run_finalized"),
+            format!("cannot append event to finalized run `{run}`"),
+        ),
+        StoreError::SequenceMismatch { run, expected, got } => ProtocolError::new(
+            ErrorCode::Conflict,
+            Some("sequence_mismatch"),
+            format!("sequence mismatch for run `{run}`: expected {expected}, got {got}"),
+        ),
+        StoreError::ObjectNotFound { digest } => ProtocolError::new(
+            ErrorCode::NotFound,
+            Some("object_not_found"),
+            format!("object `{digest}` not found"),
+        ),
+        StoreError::ObjectTooLarge { size, limit } => ProtocolError::invalid(
+            "object_too_large",
+            format!("object exceeds size limit ({size} bytes > {limit} bytes)"),
+        ),
+        StoreError::DigestMismatch { digest, .. } => ProtocolError::new(
+            ErrorCode::Internal,
+            Some("digest_mismatch"),
+            format!("stored object `{digest}` failed integrity check"),
+        ),
+        StoreError::Sqlite(_)
+        | StoreError::Postgres(_)
+        | StoreError::S3(_)
+        | StoreError::Serde(_)
+        | StoreError::Io(_)
+        | StoreError::Id(_) => ProtocolError::new(
+            ErrorCode::Internal,
+            Some("store"),
+            "storage operation failed; inspect daemon logs or run `yunta doctor`",
+        ),
+    }
+}
+
 fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
-    ProtocolError::new(ErrorCode::Internal, Some("store"), err.to_string())
+    store_error_to_protocol(err)
 }
 
 fn ws_err(err: yunta_workspace::git::WorkspaceError) -> ProtocolError {

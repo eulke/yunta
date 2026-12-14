@@ -62,6 +62,7 @@ walkdir.workspace = true
 [target.'cfg(unix)'.dev-dependencies]
 nix = { workspace = true, features = ["term"] }
 portable-pty.workspace = true
+rusqlite = { workspace = true, features = ["bundled"] }
 vt100.workspace = true
 yunta-testkit.workspace = true
 

@@ -84,6 +84,28 @@ async fn main() -> ExitCode {
         Some(Command::Restore { source }) => {
             return run_restore_cmd(&flags, source.clone());
         }
+        Some(Command::Migrate {
+            check,
+            apply,
+            include_advisory,
+            id,
+            offline,
+            postgres_url,
+            postgres_schema,
+        }) => {
+            return run_migrate_cmd(
+                &flags,
+                stream,
+                *check,
+                *apply,
+                *include_advisory,
+                id.clone(),
+                *offline,
+                postgres_url.clone(),
+                postgres_schema.clone(),
+            )
+            .await;
+        }
         #[cfg(unix)]
         Some(Command::Bridge { target }) => {
             return run_bridge_cmd(&flags, target).await;
@@ -927,12 +949,673 @@ fn run_restore_cmd(flags: &GlobalFlags, source: PathBuf) -> ExitCode {
         }
     };
     let data_dir = default_data_dir();
+    let db_path = data_dir.join("yunta.db");
+    // Acquire exclusive `<data_dir>/yunta.db.lock` alongside `<socket>.lock` so no daemon on
+    // any custom `--socket` can keep `yunta.db` open during restore.
+    let _db_lock = match yunta_store::lock::DatabaseFileLock::try_acquire(&db_path) {
+        Ok(lock) => lock,
+        Err(err) if err.is_locked() => {
+            eprintln!(
+                "yunta restore: refused while database lock `{}` is held by another daemon; stop all daemons using this data directory first",
+                yunta_store::lock::DatabaseFileLock::lock_path_for(&db_path).display()
+            );
+            return ExitCode::from(1);
+        }
+        Err(err) => {
+            eprintln!("yunta restore: cannot acquire database lock: {err}");
+            return ExitCode::from(1);
+        }
+    };
     if let Err(err) = yunta_engine::backup::restore_backup(&source, &data_dir) {
         eprintln!("yunta restore: {err}");
         return ExitCode::from(1);
     }
     println!("restored backup into {}", data_dir.display());
     ExitCode::SUCCESS
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_migrate_cmd(
+    flags: &GlobalFlags,
+    stream: StreamContext,
+    check: bool,
+    apply: bool,
+    include_advisory: bool,
+    ids: Vec<String>,
+    offline: bool,
+    postgres_url: Option<String>,
+    postgres_schema: Option<String>,
+) -> ExitCode {
+    use serde_json::json;
+    use yunta_domain::event::Surface;
+    use yunta_protocol::error::ErrorCode;
+    use yunta_protocol::methods::Method;
+
+    let remote_target = resolve_remote_target(flags);
+    let pg_dsn = postgres_url.filter(|s| !s.trim().is_empty()).or_else(|| {
+        if remote_target.is_none() && !offline {
+            std::env::var("YUNTA_POSTGRES_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        }
+    });
+
+    if let Some((server, token)) = remote_target {
+        if offline {
+            eprintln!("yunta migrate: `--offline` cannot be used with `--server`");
+            return ExitCode::from(2);
+        }
+        if pg_dsn.is_some() {
+            eprintln!("yunta migrate: `--postgres-url` cannot be combined with `--server`");
+            return ExitCode::from(2);
+        }
+        let transport = HttpRpcTransport::new(server, token, Surface::Cli);
+        return invoke_migrate_over_transport(
+            &transport,
+            flags,
+            stream,
+            check,
+            apply,
+            include_advisory,
+            ids,
+        )
+        .await;
+    }
+
+    if let Some(dsn) = pg_dsn {
+        if offline {
+            eprintln!("yunta migrate: `--offline` applies only to local SQLite databases, not `--postgres-url`");
+            return ExitCode::from(2);
+        }
+        #[cfg(unix)]
+        {
+            let schema = postgres_schema
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("YUNTA_POSTGRES_SCHEMA")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or_else(|| "public".to_string());
+            return run_migrate_postgres(flags, stream, check, apply, ids, dsn, schema).await;
+        }
+        #[cfg(not(unix))]
+        {
+            drop((check, apply, include_advisory, ids, dsn, postgres_schema));
+            eprintln!(
+                "yunta migrate: direct PostgreSQL migrations are only supported on Unix hosts"
+            );
+            return ExitCode::from(2);
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        if !offline {
+            let socket = flags
+                .socket
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(default_socket_path);
+            let probe = yunta_client::socket::UnixSocketClient::connect(
+                &socket,
+                "yunta",
+                env!("CARGO_PKG_VERSION"),
+                Surface::Cli,
+            )
+            .await;
+            match probe {
+                Ok(client) => {
+                    let (method, params) = if apply {
+                        (
+                            Method::MigrationApply,
+                            json!({
+                                "ids": ids,
+                                "include_advisory": include_advisory,
+                                "expected_revisions": {},
+                            }),
+                        )
+                    } else {
+                        (Method::MigrationPlan, json!({}))
+                    };
+                    match client.call_raw(method.name(), params).await {
+                        Ok(val) => {
+                            let mut out = yunta::commands::format_method_output(
+                                method, &val, flags, stream, None,
+                            );
+                            if !apply && check {
+                                let ready = val
+                                    .get("ready")
+                                    .and_then(serde_json::Value::as_bool)
+                                    .unwrap_or(true);
+                                if !ready {
+                                    out.exit_code = 1;
+                                }
+                            }
+                            return emit_cli_output(&out);
+                        }
+                        Err(err) if is_pre_migration_daemon_error(&err) => {
+                            let msg = "running daemon predates migration support; run `yunta daemon restart` and retry `yunta migrate`";
+                            let pre_err = yunta_protocol::error::ProtocolError::new(
+                                ErrorCode::Incompatible,
+                                Some("daemon_predates_migration"),
+                                msg,
+                            );
+                            let out = render_error_output(&pre_err, flags, stream);
+                            return emit_cli_output(&out);
+                        }
+                        Err(err) => {
+                            let out = render_error_output(&err, flags, stream);
+                            return emit_cli_output(&out);
+                        }
+                    }
+                }
+                Err(err) if err.code == ErrorCode::Unavailable => {
+                    // No live daemon on this socket: fall through to strictly offline SQLite path
+                    // without auto-spawning a daemon.
+                }
+                Err(err) => {
+                    let out = render_error_output(&err, flags, stream);
+                    return emit_cli_output(&out);
+                }
+            }
+        }
+        run_migrate_sqlite_offline(flags, stream, check, apply, include_advisory, ids).await
+    }
+    #[cfg(not(unix))]
+    {
+        drop((flags, stream, check, apply, include_advisory, ids, offline));
+        eprintln!("yunta migrate: specify `--server <url>` on non-Unix hosts");
+        ExitCode::from(2)
+    }
+}
+
+fn is_pre_migration_daemon_error(err: &yunta_protocol::error::ProtocolError) -> bool {
+    err.rule.as_deref() == Some("unknown_method")
+        || err.rule.as_deref() == Some("method_not_found")
+        || (err.code == yunta_protocol::error::ErrorCode::Invalid
+            && err.fix.contains("not supported"))
+}
+
+async fn invoke_migrate_over_transport<T: yunta::commands::CliTransport>(
+    transport: &T,
+    flags: &GlobalFlags,
+    stream: StreamContext,
+    check: bool,
+    apply: bool,
+    include_advisory: bool,
+    ids: Vec<String>,
+) -> ExitCode {
+    use serde_json::json;
+    use yunta_protocol::error::{ErrorCode, ProtocolError};
+    use yunta_protocol::methods::Method;
+
+    let (method, params) = if apply {
+        (
+            Method::MigrationApply,
+            json!({
+                "ids": ids,
+                "include_advisory": include_advisory,
+                "expected_revisions": {},
+            }),
+        )
+    } else {
+        (Method::MigrationPlan, json!({}))
+    };
+
+    match transport.invoke(method, params).await {
+        Ok(val) => {
+            let mut out = yunta::commands::format_method_output(method, &val, flags, stream, None);
+            if !apply && check {
+                let ready = val
+                    .get("ready")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true);
+                if !ready {
+                    out.exit_code = 1;
+                }
+            }
+            emit_cli_output(&out)
+        }
+        Err(err) if is_pre_migration_daemon_error(&err) => {
+            let pre_err = ProtocolError::new(
+                ErrorCode::Incompatible,
+                Some("daemon_predates_migration"),
+                "running daemon predates migration support; run `yunta daemon restart` and retry `yunta migrate`",
+            );
+            let out = render_error_output(&pre_err, flags, stream);
+            emit_cli_output(&out)
+        }
+        Err(err) => {
+            let out = render_error_output(&err, flags, stream);
+            emit_cli_output(&out)
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn run_migrate_postgres(
+    flags: &GlobalFlags,
+    stream: StreamContext,
+    check: bool,
+    apply: bool,
+    ids: Vec<String>,
+    dsn: String,
+    schema: String,
+) -> ExitCode {
+    use yunta_engine::engine::store_error_to_protocol;
+    use yunta_protocol::error::{ErrorCode, ProtocolError};
+    use yunta_protocol::methods::Method;
+    use yunta_protocol::views::{
+        AppliedMigrationView, MigrationApplyResult, MigrationDomain, MigrationPlanView,
+        MigrationRisk, MigrationSeverity, PendingMigrationView,
+    };
+    use yunta_store::migrations::PROJECTION_VERSION;
+    use yunta_store::postgres::migrations::POSTGRES_SCHEMA_VERSION;
+    use yunta_store::postgres::{PostgresConfig, PostgresStore};
+
+    let pg_cfg = PostgresConfig {
+        dsn,
+        schema: schema.clone(),
+        ..PostgresConfig::default()
+    };
+
+    if !apply {
+        let res = tokio::task::spawn_blocking(move || {
+            PostgresStore::inspect_migrations(pg_cfg).map_err(store_error_to_protocol)
+        })
+        .await;
+        let report = match res {
+            Ok(Ok(r)) => r,
+            Ok(Err(err)) => return emit_cli_output(&render_error_output(&err, flags, stream)),
+            Err(err) => {
+                let pe = ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("migrate_join"),
+                    format!("migration task failed: {err}"),
+                );
+                return emit_cli_output(&render_error_output(&pe, flags, stream));
+            }
+        };
+        let mut items = Vec::new();
+        if report.pending_schema_upgrade {
+            items.push(PendingMigrationView {
+                id: "store.postgres.schema".to_string(),
+                domain: MigrationDomain::StoreSchema,
+                severity: MigrationSeverity::Blocking,
+                risk: MigrationRisk::SchemaRepair,
+                target: format!("postgres:{schema}"),
+                summary: format!(
+                    "Upgrade PostgreSQL schema from version {} to {POSTGRES_SCHEMA_VERSION}",
+                    report.schema_version
+                ),
+                preview: format!(
+                    "Apply forward PostgreSQL migrations in schema `{schema}` under pg_advisory_lock."
+                ),
+                backup_path: None,
+                reversible: false,
+                expected_revision: None,
+            });
+        }
+        if report.pending_projection_rebuild {
+            items.push(PendingMigrationView {
+                id: "store.postgres.projections".to_string(),
+                domain: MigrationDomain::StoreProjections,
+                severity: MigrationSeverity::Blocking,
+                risk: MigrationRisk::DerivedRebuild,
+                target: format!("postgres:{schema}"),
+                summary: format!(
+                    "Rebuild PostgreSQL derived projections from version {} to {PROJECTION_VERSION} ({} events)",
+                    report.projection_version, report.event_count
+                ),
+                preview: format!(
+                    "Replay {} events in schema `{schema}` and stamp projection_version = {PROJECTION_VERSION}.",
+                    report.event_count
+                ),
+                backup_path: None,
+                reversible: true,
+                expected_revision: None,
+            });
+        }
+        let ready = items.is_empty();
+        let plan = MigrationPlanView {
+            ready,
+            maintenance_mode: false,
+            schema_version: report.schema_version,
+            supported_schema_version: POSTGRES_SCHEMA_VERSION,
+            projection_version: report.projection_version,
+            supported_projection_version: PROJECTION_VERSION,
+            items,
+        };
+        let val = serde_json::to_value(&plan).unwrap_or(serde_json::Value::Null);
+        let mut out =
+            yunta::commands::format_method_output(Method::MigrationPlan, &val, flags, stream, None);
+        if check && !ready {
+            out.exit_code = 1;
+        }
+        return emit_cli_output(&out);
+    }
+
+    for req_id in &ids {
+        if !matches!(
+            req_id.as_str(),
+            "store.postgres.schema" | "store.postgres.projections"
+        ) {
+            let pe = ProtocolError::invalid(
+                "unknown_migration_id",
+                format!("unknown PostgreSQL migration id `{req_id}`"),
+            );
+            return emit_cli_output(&render_error_output(&pe, flags, stream));
+        }
+    }
+
+    let select_schema = ids.is_empty() || ids.iter().any(|id| id == "store.postgres.schema");
+    let select_projections =
+        ids.is_empty() || ids.iter().any(|id| id == "store.postgres.projections");
+
+    let res = tokio::task::spawn_blocking(move || {
+        let before =
+            PostgresStore::inspect_migrations(pg_cfg.clone()).map_err(store_error_to_protocol)?;
+        let upgraded_schema = select_schema && before.pending_schema_upgrade;
+        let need_rebuild = select_projections && before.pending_projection_rebuild;
+        let run_schema_or_rebuild = upgraded_schema || need_rebuild;
+        let after = if run_schema_or_rebuild {
+            PostgresStore::apply_admin_migrations(pg_cfg, need_rebuild)
+                .map_err(store_error_to_protocol)?
+        } else {
+            before.clone()
+        };
+        let schema_was_upgraded =
+            before.pending_schema_upgrade && after.schema_version > before.schema_version;
+        Ok::<_, ProtocolError>((before, after, schema_was_upgraded, need_rebuild))
+    })
+    .await;
+
+    let (before, after, upgraded_schema, rebuilt) = match res {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err(err)) => return emit_cli_output(&render_error_output(&err, flags, stream)),
+        Err(err) => {
+            let pe = ProtocolError::new(
+                ErrorCode::Internal,
+                Some("migrate_join"),
+                format!("migration task failed: {err}"),
+            );
+            return emit_cli_output(&render_error_output(&pe, flags, stream));
+        }
+    };
+
+    let mut applied = Vec::new();
+    if upgraded_schema {
+        applied.push(AppliedMigrationView {
+            id: "store.postgres.schema".to_string(),
+            domain: MigrationDomain::StoreSchema,
+            backup_path: None,
+            detail: format!(
+                "Upgraded PostgreSQL schema `{schema}` from version {} to {}",
+                before.schema_version, after.schema_version
+            ),
+        });
+    }
+    if rebuilt {
+        applied.push(AppliedMigrationView {
+            id: "store.postgres.projections".to_string(),
+            domain: MigrationDomain::StoreProjections,
+            backup_path: None,
+            detail: format!(
+                "Rebuilt PostgreSQL projections ({} events) to version {}",
+                after.event_count, after.projection_version
+            ),
+        });
+    }
+    let mut remaining = Vec::new();
+    if after.pending_schema_upgrade {
+        remaining.push(PendingMigrationView {
+            id: "store.postgres.schema".to_string(),
+            domain: MigrationDomain::StoreSchema,
+            severity: MigrationSeverity::Blocking,
+            risk: MigrationRisk::SchemaRepair,
+            target: format!("postgres:{schema}"),
+            summary: format!(
+                "Upgrade PostgreSQL schema from version {} to {POSTGRES_SCHEMA_VERSION}",
+                after.schema_version
+            ),
+            preview: format!(
+                "Apply forward PostgreSQL migrations in schema `{schema}` under pg_advisory_lock."
+            ),
+            backup_path: None,
+            reversible: false,
+            expected_revision: None,
+        });
+    }
+    if after.pending_projection_rebuild {
+        remaining.push(PendingMigrationView {
+            id: "store.postgres.projections".to_string(),
+            domain: MigrationDomain::StoreProjections,
+            severity: MigrationSeverity::Blocking,
+            risk: MigrationRisk::DerivedRebuild,
+            target: format!("postgres:{schema}"),
+            summary: format!(
+                "Rebuild PostgreSQL derived projections from version {} to {PROJECTION_VERSION} ({} events)",
+                after.projection_version, after.event_count
+            ),
+            preview: format!(
+                "Replay {} events in schema `{schema}` and stamp projection_version = {PROJECTION_VERSION}.",
+                after.event_count
+            ),
+            backup_path: None,
+            reversible: true,
+            expected_revision: None,
+        });
+    }
+    let result = MigrationApplyResult {
+        ok: true,
+        applied,
+        remaining,
+        maintenance_cleared: false,
+    };
+    let val = serde_json::to_value(&result).unwrap_or(serde_json::Value::Null);
+    let out =
+        yunta::commands::format_method_output(Method::MigrationApply, &val, flags, stream, None);
+    emit_cli_output(&out)
+}
+
+#[cfg(unix)]
+async fn run_migrate_sqlite_offline(
+    flags: &GlobalFlags,
+    stream: StreamContext,
+    check: bool,
+    apply: bool,
+    include_advisory: bool,
+    ids: Vec<String>,
+) -> ExitCode {
+    use yunta_engine::engine::store_error_to_protocol;
+    use yunta_protocol::error::{ErrorCode, ProtocolError};
+    use yunta_protocol::methods::Method;
+    use yunta_protocol::views::{
+        AppliedMigrationView, MigrationApplyResult, MigrationDomain, MigrationSeverity,
+    };
+    use yunta_server::maintenance::build_sqlite_migration_plan;
+    use yunta_server::policy::PolicyManager;
+    use yunta_store::lock::DatabaseFileLock;
+    use yunta_store::migrations::{
+        apply_sqlite_maintenance_steps, inspect_sqlite_readonly, SqliteMaintenanceRequest,
+        PROJECTION_VERSION, SCHEMA_VERSION,
+    };
+
+    let data_dir = default_data_dir();
+    let db_path = data_dir.join("yunta.db");
+
+    if !apply {
+        let res = tokio::task::spawn_blocking(move || {
+            let insp = inspect_sqlite_readonly(&db_path).map_err(store_error_to_protocol)?;
+            let kp = PolicyManager::load_existing_keypair(&data_dir)?;
+            build_sqlite_migration_plan(&db_path, &data_dir, false, &insp, kp.as_ref())
+        })
+        .await;
+        let plan = match res {
+            Ok(Ok(p)) => p,
+            Ok(Err(err)) => return emit_cli_output(&render_error_output(&err, flags, stream)),
+            Err(err) => {
+                let pe = ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("migrate_join"),
+                    format!("offline inspect task failed: {err}"),
+                );
+                return emit_cli_output(&render_error_output(&pe, flags, stream));
+            }
+        };
+        let ready = plan.ready;
+        let val = serde_json::to_value(&plan).unwrap_or(serde_json::Value::Null);
+        let mut out =
+            yunta::commands::format_method_output(Method::MigrationPlan, &val, flags, stream, None);
+        if check && !ready {
+            out.exit_code = 1;
+        }
+        return emit_cli_output(&out);
+    }
+
+    let res = tokio::task::spawn_blocking(move || -> Result<MigrationApplyResult, ProtocolError> {
+        let _db_lock = DatabaseFileLock::try_acquire(&db_path).map_err(|err| {
+            if err.is_locked() {
+                ProtocolError::new(
+                    ErrorCode::Conflict,
+                    Some("store_locked"),
+                    format!(
+                        "cannot run offline migration while another daemon holds `{}`; stop all daemons using this data directory first",
+                        DatabaseFileLock::lock_path_for(&db_path).display()
+                    ),
+                )
+            } else {
+                store_error_to_protocol(err)
+            }
+        })?;
+
+        let insp = inspect_sqlite_readonly(&db_path).map_err(store_error_to_protocol)?;
+        let kp = PolicyManager::load_existing_keypair(&data_dir)?;
+        let plan = build_sqlite_migration_plan(&db_path, &data_dir, false, &insp, kp.as_ref())?;
+
+        let selected = if ids.is_empty() {
+            plan.items
+                .iter()
+                .filter(|item| {
+                    item.severity == MigrationSeverity::Blocking || include_advisory
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            let mut chosen = Vec::new();
+            for req_id in &ids {
+                let Some(found) = plan.items.iter().find(|item| item.id == *req_id) else {
+                    return Err(ProtocolError::invalid(
+                        "unknown_migration_id",
+                        format!("unknown pending migration id `{req_id}`"),
+                    ));
+                };
+                chosen.push(found.clone());
+            }
+            chosen
+        };
+
+        let mut req = SqliteMaintenanceRequest::default();
+        for item in &selected {
+            match item.domain {
+                MigrationDomain::StoreSchema => req.repair_or_upgrade_schema = true,
+                MigrationDomain::StoreProjections => req.rebuild_projections = true,
+                MigrationDomain::PolicyState => req.clear_policy_state = true,
+                MigrationDomain::ConfigYaml
+                | MigrationDomain::WorkflowYaml
+                | MigrationDomain::PacksLock => {}
+            }
+        }
+
+        let outcome =
+            apply_sqlite_maintenance_steps(&db_path, req.clone()).map_err(store_error_to_protocol)?;
+        if req.clear_policy_state {
+            if let Err(mut err) = PolicyManager::load_or_create(&data_dir) {
+                if let Some(ref backup) = outcome.backup_path {
+                    if let Err(rb_err) =
+                        yunta_store::migrations::rollback_sqlite_from_backup(&db_path, backup)
+                    {
+                        err.fix = format!(
+                            "{}; rollback from `{}` also failed: {rb_err}",
+                            err.fix,
+                            backup.display()
+                        );
+                    }
+                }
+                return Err(err);
+            }
+        }
+
+        let backup_str = outcome
+            .backup_path
+            .as_ref()
+            .map(|p| p.display().to_string());
+        let applied: Vec<AppliedMigrationView> = selected
+            .iter()
+            .map(|item| {
+                let detail = match item.domain {
+                    MigrationDomain::StoreSchema => {
+                        format!("Repaired and verified SQLite schema at version {SCHEMA_VERSION}")
+                    }
+                    MigrationDomain::StoreProjections => format!(
+                        "Rebuilt derived projections ({} events) at version {PROJECTION_VERSION}",
+                        outcome.rebuilt_events.unwrap_or(0)
+                    ),
+                    MigrationDomain::PolicyState => {
+                        "Cleared orphaned policy_state and ensured local signing.key".to_string()
+                    }
+                    MigrationDomain::ConfigYaml
+                    | MigrationDomain::WorkflowYaml
+                    | MigrationDomain::PacksLock => "Applied".to_string(),
+                };
+                AppliedMigrationView {
+                    id: item.id.clone(),
+                    domain: item.domain,
+                    backup_path: backup_str.clone(),
+                    detail,
+                }
+            })
+            .collect();
+
+        let post_insp = inspect_sqlite_readonly(&db_path).map_err(store_error_to_protocol)?;
+        let post_kp = PolicyManager::load_existing_keypair(&data_dir)?;
+        let post_plan =
+            build_sqlite_migration_plan(&db_path, &data_dir, false, &post_insp, post_kp.as_ref())?;
+
+        Ok(MigrationApplyResult {
+            ok: true,
+            applied,
+            remaining: post_plan.items,
+            maintenance_cleared: false,
+        })
+    })
+    .await;
+
+    match res {
+        Ok(Ok(result)) => {
+            let val = serde_json::to_value(&result).unwrap_or(serde_json::Value::Null);
+            let out = yunta::commands::format_method_output(
+                Method::MigrationApply,
+                &val,
+                flags,
+                stream,
+                None,
+            );
+            emit_cli_output(&out)
+        }
+        Ok(Err(err)) => emit_cli_output(&render_error_output(&err, flags, stream)),
+        Err(err) => {
+            let pe = ProtocolError::new(
+                ErrorCode::Internal,
+                Some("migrate_join"),
+                format!("offline apply task failed: {err}"),
+            );
+            emit_cli_output(&render_error_output(&pe, flags, stream))
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1149,16 +1832,23 @@ async fn run_local_daemon_restart(flags: &GlobalFlags, stream: StreamContext) ->
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_lines)]
 async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCode {
     use std::sync::Arc;
     use yunta_domain::id::Timestamp;
-    use yunta_server::gateway::GatewayConfig;
+    use yunta_server::gateway::{GatewayConfig, GatewayState};
     use yunta_server::http::{RemoteServer, TlsServerConfig};
-    use yunta_server::policy::PolicyManager;
+    use yunta_server::maintenance::{
+        build_sqlite_migration_plan, configure_dispatcher, DaemonRuntimeConfig, DaemonService,
+        MaintenanceContext,
+    };
+    use yunta_server::outbox::{validate_webhook_worker_config, WebhookWorkerConfig};
+    use yunta_server::policy::{inspect_persisted_policy_bundle, PolicyAttachError, PolicyManager};
     use yunta_server::socket::{
         DaemonBindError, DaemonLock, DaemonLockMetadata, LocalDaemon, LocalDaemonOptions,
         DEFAULT_WATCHDOG_INTERVAL,
     };
+    use yunta_store::traits::StoreError;
 
     let socket = flags
         .socket
@@ -1181,6 +1871,185 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     } else {
         idle_exit
     };
+
+    // Pre-validate `--listen` address before acquiring locks or opening storage.
+    let listen_addr = if let Some(ref addr_str) = opts.listen {
+        match addr_str.parse::<std::net::SocketAddr>() {
+            Ok(addr) => Some(addr),
+            Err(err) => {
+                eprintln!("yunta daemon start: invalid `--listen` address `{addr_str}`: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        None
+    };
+    let remote_listen = listen_addr.is_some();
+
+    // Pre-parse, read, and validate ALL startup config & CA PEMs into `DaemonRuntimeConfig`
+    // BEFORE opening SQLite so bad flags or bad PEMs always fail fast (never Maintenance Mode).
+    let oidc_cfg = if let Some(issuer) = opts.oidc_issuer.clone() {
+        let audience = opts
+            .oidc_audience
+            .clone()
+            .or_else(|| opts.oidc_client_id.clone())
+            .unwrap_or_else(|| "yunta".to_string());
+        let mut cfg = yunta_server::oidc::OidcConfig::new(issuer, audience);
+        cfg.client_id = opts.oidc_client_id.clone();
+        if let Some(claim) = opts.oidc_groups_claim.clone() {
+            cfg.groups_claim = claim;
+        }
+        if let Some(raw_map) = opts.oidc_role_map.as_deref() {
+            match yunta_server::oidc::parse_role_map(raw_map) {
+                Ok(parsed) => cfg.role_map = parsed,
+                Err(err) => {
+                    eprintln!("yunta daemon start: invalid `--oidc-role-map`: {err}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        if let Ok(raw_default) = std::env::var("YUNTA_OIDC_DEFAULT_ROLE") {
+            let trimmed = raw_default.trim();
+            if !trimmed.is_empty() {
+                match yunta_server::oidc::parse_role_name(trimmed) {
+                    Ok(role) => cfg.default_role = role,
+                    Err(err) => {
+                        eprintln!("yunta daemon start: invalid `YUNTA_OIDC_DEFAULT_ROLE`: {err}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+        }
+        let ca_path = std::env::var("YUNTA_OIDC_CA_CERT")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("YUNTA_CA_CERT")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        if let Some(path) = ca_path {
+            match tokio::fs::read(path.trim()).await {
+                Ok(bytes) => cfg.ca_cert_pem = Some(bytes),
+                Err(err) => {
+                    eprintln!(
+                        "yunta daemon start: cannot read OIDC CA certificate `{}`: {err}",
+                        path.trim()
+                    );
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        Some(cfg)
+    } else {
+        match yunta_server::oidc::OidcConfig::from_env() {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                eprintln!("yunta daemon start: invalid OIDC environment configuration: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    };
+    let oidc_verifier = if let Some(cfg) = oidc_cfg {
+        match yunta_server::oidc::OidcVerifier::new(cfg) {
+            Ok(verifier) => Some(Arc::new(verifier)),
+            Err(err) => {
+                eprintln!("yunta daemon start: failed to initialize OIDC verifier: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
+
+    let gateway_cfg = if let Some(upstream) = opts.gateway_upstream.clone() {
+        let api_key = if let Some(ref env_name) = opts.gateway_api_key_env {
+            match std::env::var(env_name) {
+                Ok(val) if !val.is_empty() => val,
+                _ => {
+                    eprintln!(
+                        "yunta daemon start: `--gateway-api-key-env {env_name}` is unset or empty"
+                    );
+                    return ExitCode::from(2);
+                }
+            }
+        } else {
+            std::env::var("YUNTA_GATEWAY_API_KEY").unwrap_or_default()
+        };
+        Some(GatewayConfig {
+            enabled: true,
+            upstream_endpoint: upstream,
+            upstream_path: opts
+                .gateway_path
+                .clone()
+                .unwrap_or_else(|| "/messages".to_string()),
+            provider_api_key: api_key,
+            provider_header: opts
+                .gateway_header
+                .clone()
+                .unwrap_or_else(|| "x-api-key".to_string()),
+        })
+    } else if remote_listen {
+        GatewayConfig::from_env()
+    } else {
+        None
+    };
+    let gateway_bundle = if let Some(cfg) = gateway_cfg {
+        if let Err(err) = cfg.validate() {
+            eprintln!("yunta daemon start: invalid gateway configuration: {err}");
+            return ExitCode::from(2);
+        }
+        let gateway_ca = match std::env::var("YUNTA_GATEWAY_CA_CERT") {
+            Ok(path) if !path.trim().is_empty() => match tokio::fs::read(path.trim()).await {
+                Ok(bytes) => Some(bytes),
+                Err(err) => {
+                    eprintln!(
+                        "yunta daemon start: cannot read YUNTA_GATEWAY_CA_CERT `{}`: {err}",
+                        path.trim()
+                    );
+                    return ExitCode::from(1);
+                }
+            },
+            _ => None,
+        };
+        // Pre-validate gateway CA PEM synchronously before opening storage.
+        if let Err(err) =
+            GatewayState::new().configure_with_ca_pem(cfg.clone(), gateway_ca.as_deref())
+        {
+            eprintln!("yunta daemon start: failed to configure model gateway: {err}");
+            return ExitCode::from(1);
+        }
+        Some((cfg, gateway_ca))
+    } else {
+        None
+    };
+
+    let webhook_ca = match std::env::var("YUNTA_WEBHOOK_CA_CERT") {
+        Ok(path) if !path.trim().is_empty() => match tokio::fs::read(path.trim()).await {
+            Ok(bytes) => Some(bytes),
+            Err(err) => {
+                eprintln!(
+                    "yunta daemon start: cannot read YUNTA_WEBHOOK_CA_CERT `{}`: {err}",
+                    path.trim()
+                );
+                return ExitCode::from(1);
+            }
+        },
+        _ => None,
+    };
+    let allow_private_webhooks = matches!(
+        std::env::var("YUNTA_WEBHOOK_ALLOW_PRIVATE").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes")
+    );
+    let webhook_cfg = WebhookWorkerConfig {
+        ca_pem: webhook_ca,
+        allow_private_ips: allow_private_webhooks,
+        ..WebhookWorkerConfig::default()
+    };
+    if let Err(err) = validate_webhook_worker_config(&webhook_cfg) {
+        eprintln!("yunta daemon start: invalid webhook configuration: {err}");
+        return ExitCode::from(1);
+    }
 
     let current_exe = std::env::current_exe().ok();
     let exe_path = current_exe.as_deref().map(yunta::canonical_exe_path);
@@ -1236,19 +2105,19 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     }
 
     let _log_guard = yunta_server::logging::init_daemon_logging(&data_dir).ok();
-    let policy_manager = match PolicyManager::load_or_create(&data_dir) {
-        Ok(pm) => Arc::new(pm),
-        Err(err) => {
-            eprintln!("yunta daemon start: failed to load signing key: {err}");
-            return ExitCode::from(1);
-        }
-    };
 
     let forge = build_production_forge(&project_root, &effective_cfg);
     let clock: yunta_engine::engine::Clock =
         Arc::new(|| Timestamp::from_millis(jiff::Timestamp::now().as_millisecond()));
+    let actor_id = std::env::var("USER").unwrap_or_else(|_| "person".to_string());
+    let env_backend_pref = std::env::var("YUNTA_ENV_BACKEND").ok();
+    let receipt_renderer: yunta_engine::engine::ReceiptBodyRenderer =
+        Arc::new(|receipt, digest, wf_name, events| {
+            let doc =
+                yunta_render::views::render_receipt_pr_document(receipt, digest, wf_name, events);
+            surco_markdown::page(&doc)
+        });
 
-    let remote_listen = opts.listen.is_some();
     let postgres_url = opts
         .postgres_url
         .clone()
@@ -1323,130 +2192,376 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
                 .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes")));
 
     let mut storage_secrets: Vec<String> = Vec::new();
-    let engine = if postgres_url.is_some() || s3_bucket.is_some() {
-        let store = if let Some(ref dsn) = postgres_url {
-            let pg_cfg = yunta_store::postgres::PostgresConfig {
-                dsn: dsn.clone(),
-                schema: postgres_schema.clone(),
-                ..yunta_store::postgres::PostgresConfig::default()
-            };
-            if let Some(pw) = pg_cfg.extract_password() {
-                if !pw.is_empty() {
-                    storage_secrets.push(pw);
-                }
-            }
-            match yunta_store::backend::ControlStore::connect_postgres(pg_cfg) {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!(
-                        "yunta daemon start: failed to connect PostgreSQL control store: {err}"
-                    );
-                    return ExitCode::from(1);
-                }
-            }
-        } else {
-            if let Err(err) = tokio::fs::create_dir_all(&data_dir).await {
-                eprintln!("yunta daemon start: cannot create data directory: {err}");
-                return ExitCode::from(1);
-            }
-            match yunta_store::backend::ControlStore::open_sqlite(data_dir.join("yunta.db")) {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("yunta daemon start: failed to open SQLite control store: {err}");
-                    return ExitCode::from(1);
-                }
-            }
-        };
+    let mut db_lock: Option<yunta_store::lock::DatabaseFileLock> = None;
 
-        let blobs = if let Some(bucket) = s3_bucket {
-            let Some(endpoint) = s3_endpoint else {
-                eprintln!("yunta daemon start: `--s3-endpoint` (or `YUNTA_S3_ENDPOINT`) is required when `--s3-bucket` is set");
-                return ExitCode::from(2);
-            };
-            let Some(access_key) = s3_access_key else {
-                eprintln!("yunta daemon start: `--s3-access-key` (or `YUNTA_S3_ACCESS_KEY`) is required when `--s3-bucket` is set");
-                return ExitCode::from(2);
-            };
-            let Some(secret_key) = s3_secret_key else {
-                eprintln!("yunta daemon start: `--s3-secret-key` (or `YUNTA_S3_SECRET_KEY`) is required when `--s3-bucket` is set");
-                return ExitCode::from(2);
-            };
-            storage_secrets.push(secret_key.clone());
-            let s3_cfg = yunta_store::s3::S3Config {
-                endpoint,
-                bucket,
-                region: s3_region,
-                access_key,
-                secret_key,
-                session_token: env_non_empty("YUNTA_S3_SESSION_TOKEN"),
-                force_path_style: s3_path_style,
-            };
-            match yunta_store::s3::S3BlobStore::new(s3_cfg) {
-                Ok(s3) => yunta_store::backend::BlobBackend::S3(s3),
-                Err(err) => {
-                    eprintln!("yunta daemon start: invalid S3 blob store configuration: {err}");
-                    return ExitCode::from(2);
-                }
-            }
-        } else {
-            let objects_dir = data_dir.join("objects");
-            match yunta_store::blobs::LocalBlobStore::open(&objects_dir) {
-                Ok(local) => yunta_store::backend::BlobBackend::Local(local),
-                Err(err) => {
-                    eprintln!("yunta daemon start: cannot open local blob store: {err}");
-                    return ExitCode::from(1);
-                }
-            }
+    // Pre-build S3 configuration (or validate flags) before opening storage.
+    let s3_blob_backend = if let Some(bucket) = s3_bucket {
+        let Some(endpoint) = s3_endpoint else {
+            eprintln!("yunta daemon start: `--s3-endpoint` (or `YUNTA_S3_ENDPOINT`) is required when `--s3-bucket` is set");
+            return ExitCode::from(2);
         };
-
-        match yunta_engine::engine::Engine::open_with_backends(
-            project_root,
-            person_dir,
-            data_dir,
-            store,
-            blobs,
-            forge,
-            clock,
-            external_sandbox,
-        ) {
-            Ok(e) => Arc::new(e),
+        let Some(access_key) = s3_access_key else {
+            eprintln!("yunta daemon start: `--s3-access-key` (or `YUNTA_S3_ACCESS_KEY`) is required when `--s3-bucket` is set");
+            return ExitCode::from(2);
+        };
+        let Some(secret_key) = s3_secret_key else {
+            eprintln!("yunta daemon start: `--s3-secret-key` (or `YUNTA_S3_SECRET_KEY`) is required when `--s3-bucket` is set");
+            return ExitCode::from(2);
+        };
+        storage_secrets.push(secret_key.clone());
+        let s3_cfg = yunta_store::s3::S3Config {
+            endpoint,
+            bucket,
+            region: s3_region,
+            access_key,
+            secret_key,
+            session_token: env_non_empty("YUNTA_S3_SESSION_TOKEN"),
+            force_path_style: s3_path_style,
+        };
+        match yunta_store::s3::S3BlobStore::new(s3_cfg) {
+            Ok(s3) => Some(yunta_store::backend::BlobBackend::S3(s3)),
             Err(err) => {
-                eprintln!("yunta daemon start: failed to open engine: {err}");
-                return ExitCode::from(1);
+                eprintln!("yunta daemon start: invalid S3 blob store configuration: {err}");
+                return ExitCode::from(2);
             }
         }
     } else {
-        match yunta_engine::engine::Engine::open(
+        None
+    };
+
+    let mut maintenance_boot: Option<(String, yunta_protocol::views::MigrationPlanView)> = None;
+    let mut ready_store_and_policy: Option<(
+        yunta_store::backend::ControlStore,
+        Arc<PolicyManager>,
+    )> = None;
+
+    if let Some(ref dsn) = postgres_url {
+        let pg_cfg = yunta_store::postgres::PostgresConfig {
+            dsn: dsn.clone(),
+            schema: postgres_schema.clone(),
+            ..yunta_store::postgres::PostgresConfig::default()
+        };
+        if let Some(pw) = pg_cfg.extract_password() {
+            if !pw.is_empty() {
+                storage_secrets.push(pw);
+            }
+        }
+        let policy_manager = match PolicyManager::load_or_create(&data_dir) {
+            Ok(pm) => Arc::new(pm),
+            Err(err) => {
+                eprintln!("yunta daemon start: failed to load signing key: {err}");
+                return ExitCode::from(1);
+            }
+        };
+        let store = match yunta_store::backend::ControlStore::connect_postgres(pg_cfg) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("yunta daemon start: failed to connect PostgreSQL control store: {err}");
+                return ExitCode::from(1);
+            }
+        };
+        ready_store_and_policy = Some((store, policy_manager));
+    } else {
+        // Unified SQLite startup path (no duplicate `Engine::open` branch):
+        // 1. Acquire exclusive `<data_dir>/yunta.db.lock` BEFORE opening SQLite.
+        let db_path = data_dir.join("yunta.db");
+        let lock_res = {
+            let db_p = db_path.clone();
+            tokio::task::spawn_blocking(move || {
+                yunta_store::lock::DatabaseFileLock::try_acquire(&db_p)
+            })
+            .await
+        };
+        match lock_res {
+            Ok(Ok(held)) => db_lock = Some(held),
+            Ok(Err(err)) if err.is_locked() => {
+                eprintln!(
+                    "yunta daemon start: database lock `{}` is already held by another daemon; stop the other daemon first",
+                    yunta_store::lock::DatabaseFileLock::lock_path_for(&db_path).display()
+                );
+                return ExitCode::from(1);
+            }
+            Ok(Err(err)) => {
+                eprintln!("yunta daemon start: cannot acquire database lock: {err}");
+                return ExitCode::from(1);
+            }
+            Err(err) => {
+                eprintln!("yunta daemon start: database lock task failed: {err}");
+                return ExitCode::from(1);
+            }
+        }
+
+        // 2. Open SQLite directly via `ControlStore::open_sqlite` preserving typed `StoreError`.
+        let open_res = {
+            let db_p = db_path.clone();
+            tokio::task::spawn_blocking(move || {
+                yunta_store::backend::ControlStore::open_sqlite(&db_p)
+            })
+            .await
+        };
+        match open_res {
+            Ok(Ok(store)) => {
+                // 3. Check persisted `policy_state` against read-only `load_existing_keypair`
+                //    BEFORE calling `PolicyManager::load_or_create` so a lost `signing.key` never
+                //    prematurely writes a new key file on disk before entering Maintenance Mode.
+                let existing_kp = match PolicyManager::load_existing_keypair(&data_dir) {
+                    Ok(kp) => kp,
+                    Err(err) => {
+                        eprintln!("yunta daemon start: failed to read signing key: {err}");
+                        return ExitCode::from(1);
+                    }
+                };
+                let persisted_policy = match store.load_policy_bundle_json() {
+                    Ok(raw) => raw,
+                    Err(err) => {
+                        eprintln!("yunta daemon start: failed to read policy state: {err}");
+                        return ExitCode::from(1);
+                    }
+                };
+                match inspect_persisted_policy_bundle(
+                    persisted_policy.as_deref(),
+                    existing_kp.as_ref(),
+                ) {
+                    Ok(_) => {
+                        let policy_manager = match existing_kp {
+                            Some(kp) => Arc::new(PolicyManager::from_keypair(kp)),
+                            None => match PolicyManager::load_or_create(&data_dir) {
+                                Ok(pm) => Arc::new(pm),
+                                Err(err) => {
+                                    eprintln!(
+                                        "yunta daemon start: failed to create signing key: {err}"
+                                    );
+                                    return ExitCode::from(1);
+                                }
+                            },
+                        };
+                        ready_store_and_policy = Some((store, policy_manager));
+                    }
+                    Err(PolicyAttachError::KeyMismatch {
+                        bundle_key_id,
+                        local_key_id,
+                    }) if !remote_listen => {
+                        // Drop temporary SQLite handle completely BEFORE entering Maintenance Mode
+                        // so Maintenance Mode holds ZERO open SQLite connections!
+                        drop(store);
+                        let reason = match local_key_id {
+                            Some(local) => format!(
+                                "persisted policy bundle key `{bundle_key_id}` does not match local signing key `{local}`"
+                            ),
+                            None => format!(
+                                "persisted policy bundle key `{bundle_key_id}` has no matching local signing.key"
+                            ),
+                        };
+                        let plan_res = {
+                            let db_p = db_path.clone();
+                            let data_d = data_dir.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let insp = yunta_store::migrations::inspect_sqlite_readonly(&db_p)
+                                    .map_err(yunta_engine::engine::store_error_to_protocol)?;
+                                let kp = PolicyManager::load_existing_keypair(&data_d)?;
+                                build_sqlite_migration_plan(
+                                    &db_p,
+                                    &data_d,
+                                    true,
+                                    &insp,
+                                    kp.as_ref(),
+                                )
+                            })
+                            .await
+                        };
+                        match plan_res {
+                            Ok(Ok(plan)) => maintenance_boot = Some((reason, plan)),
+                            Ok(Err(err)) => {
+                                eprintln!(
+                                    "yunta daemon start: failed to inspect database for maintenance: {err}"
+                                );
+                                return ExitCode::from(1);
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "yunta daemon start: maintenance inspect task failed: {err}"
+                                );
+                                return ExitCode::from(1);
+                            }
+                        }
+                    }
+                    Err(other) => {
+                        let pe = other.into_protocol_error();
+                        eprintln!("yunta daemon start: {pe}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            Ok(Err(
+                err @ (StoreError::SchemaDrift { .. } | StoreError::MaintenanceRequired { .. }),
+            )) if !remote_listen => {
+                let reason = err.to_string();
+                let plan_res = {
+                    let db_p = db_path.clone();
+                    let data_d = data_dir.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let insp = yunta_store::migrations::inspect_sqlite_readonly(&db_p)
+                            .map_err(yunta_engine::engine::store_error_to_protocol)?;
+                        let kp = PolicyManager::load_existing_keypair(&data_d)?;
+                        build_sqlite_migration_plan(&db_p, &data_d, true, &insp, kp.as_ref())
+                    })
+                    .await
+                };
+                match plan_res {
+                    Ok(Ok(plan)) => maintenance_boot = Some((reason, plan)),
+                    Ok(Err(pe)) => {
+                        eprintln!(
+                            "yunta daemon start: failed to inspect database for maintenance: {pe}"
+                        );
+                        return ExitCode::from(1);
+                    }
+                    Err(join_err) => {
+                        eprintln!(
+                            "yunta daemon start: maintenance inspect task failed: {join_err}"
+                        );
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            Ok(Err(err)) => {
+                eprintln!("yunta daemon start: failed to open SQLite control store: {err}");
+                return ExitCode::from(1);
+            }
+            Err(err) => {
+                eprintln!("yunta daemon start: SQLite open task failed: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    let runtime_cfg = DaemonRuntimeConfig {
+        build_id,
+        exe_path,
+        exe_fingerprint,
+        env_backend_pref,
+        storage_secrets,
+        oidc_verifier,
+        gateway: gateway_bundle,
+        webhook_cfg,
+        schedule_poll: std::time::Duration::from_secs(
+            yunta_server::dispatch::DEFAULT_SCHEDULE_POLL_SECS,
+        ),
+        receipt_renderer: Some(receipt_renderer),
+    };
+
+    if let Some((reason, initial_plan)) = maintenance_boot {
+        // Local-only Maintenance Mode (`opts.listen.is_none() && postgres_url.is_none()`):
+        // holds zero open SQLite connections until explicit `migration.apply`.
+        let service = DaemonService::new_maintenance(MaintenanceContext {
             project_root,
             person_dir,
-            data_dir,
+            data_dir: data_dir.clone(),
+            db_path: data_dir.join("yunta.db"),
+            socket_path: socket.clone(),
+            actor_id,
+            external_sandbox,
             forge,
             clock,
-            external_sandbox,
-        ) {
-            Ok(e) => Arc::new(e),
+            runtime_cfg,
+            reason: reason.clone(),
+            initial_plan,
+        });
+        let mut shutdown_rx = service.subscribe_shutdown();
+        let daemon = match LocalDaemon::bind_with_service_and_locks(
+            socket,
+            lock,
+            db_lock,
+            Arc::clone(&service),
+            LocalDaemonOptions {
+                watchdog_interval: DEFAULT_WATCHDOG_INTERVAL,
+                idle_exit: effective_idle_exit,
+            },
+        )
+        .await
+        {
+            Ok(d) => d,
             Err(err) => {
-                eprintln!("yunta daemon start: failed to open engine: {err}");
+                service.request_shutdown();
+                eprintln!("yunta daemon start: cannot bind socket: {err}");
+                return ExitCode::from(1);
+            }
+        };
+
+        tracing::warn!(
+            socket = %daemon.socket_path().display(),
+            reason = %reason,
+            "yunta daemon started in local maintenance mode"
+        );
+
+        let wait_sigterm = async {
+            match sigterm.as_mut() {
+                Some(stream) => {
+                    // best-effort: wait for POSIX SIGTERM signal for graceful shutdown.
+                    let _ = stream.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let wait_sigint = async {
+            match sigint.as_mut() {
+                Some(stream) => {
+                    // best-effort: wait for POSIX SIGINT signal for graceful shutdown.
+                    let _ = stream.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        tokio::select! {
+            _ = shutdown_rx.recv() => {}
+            () = wait_sigint => {
+                service.request_shutdown();
+            }
+            () = wait_sigterm => {
+                service.request_shutdown();
+            }
+        }
+        daemon.stop().await;
+        return ExitCode::SUCCESS;
+    }
+
+    let Some((store, policy_manager)) = ready_store_and_policy else {
+        eprintln!("yunta daemon start: internal startup state missing control store");
+        return ExitCode::from(1);
+    };
+
+    let blobs = if let Some(s3) = s3_blob_backend {
+        s3
+    } else {
+        let objects_dir = data_dir.join("objects");
+        match yunta_store::blobs::LocalBlobStore::open(&objects_dir) {
+            Ok(local) => yunta_store::backend::BlobBackend::Local(local),
+            Err(err) => {
+                eprintln!("yunta daemon start: cannot open local blob store: {err}");
                 return ExitCode::from(1);
             }
         }
     };
-    engine.set_receipt_renderer(Arc::new(|receipt, digest, wf_name, events| {
-        let doc = yunta_render::views::render_receipt_pr_document(receipt, digest, wf_name, events);
-        surco_markdown::page(&doc)
-    }));
-    let env_backend_pref = std::env::var("YUNTA_ENV_BACKEND").ok();
-    if env_backend_pref.as_deref() != Some("inmemory") {
-        if let Some(endpoint) = yunta_sandbox::compose::ComposeBackend::detect_bollard_endpoint() {
-            // best-effort: activate Docker/Podman socket backend when detected on host.
-            let _ = engine.set_compose_backend(yunta_sandbox::compose::ComposeBackend::Bollard {
-                endpoint: Some(endpoint),
-            });
+
+    let engine = match yunta_engine::engine::Engine::open_with_backends(
+        project_root,
+        person_dir,
+        data_dir,
+        store,
+        blobs,
+        forge,
+        clock,
+        external_sandbox,
+    ) {
+        Ok(e) => Arc::new(e),
+        Err(err) => {
+            eprintln!("yunta daemon start: failed to open engine: {err}");
+            return ExitCode::from(1);
         }
-    }
-    let actor_id = std::env::var("USER").unwrap_or_else(|_| "person".to_string());
+    };
+
     let dispatcher = match yunta_server::dispatch::Dispatcher::with_policy_manager(
-        engine,
+        Arc::clone(&engine),
         socket.clone(),
         actor_id,
         policy_manager,
@@ -1457,169 +2572,18 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
             return ExitCode::from(1);
         }
     };
-    for secret in storage_secrets {
-        dispatcher.register_secret(secret);
-    }
-    dispatcher.set_build_info(build_id, exe_path, exe_fingerprint);
-
-    let oidc_cfg = if let Some(issuer) = opts.oidc_issuer.clone() {
-        let audience = opts
-            .oidc_audience
-            .clone()
-            .or_else(|| opts.oidc_client_id.clone())
-            .unwrap_or_else(|| "yunta".to_string());
-        let mut cfg = yunta_server::oidc::OidcConfig::new(issuer, audience);
-        cfg.client_id = opts.oidc_client_id.clone();
-        if let Some(claim) = opts.oidc_groups_claim.clone() {
-            cfg.groups_claim = claim;
-        }
-        if let Some(raw_map) = opts.oidc_role_map.as_deref() {
-            match yunta_server::oidc::parse_role_map(raw_map) {
-                Ok(parsed) => cfg.role_map = parsed,
-                Err(err) => {
-                    eprintln!("yunta daemon start: invalid `--oidc-role-map`: {err}");
-                    return ExitCode::from(2);
-                }
-            }
-        }
-        if let Ok(raw_default) = std::env::var("YUNTA_OIDC_DEFAULT_ROLE") {
-            let trimmed = raw_default.trim();
-            if !trimmed.is_empty() {
-                match yunta_server::oidc::parse_role_name(trimmed) {
-                    Ok(role) => cfg.default_role = role,
-                    Err(err) => {
-                        eprintln!("yunta daemon start: invalid `YUNTA_OIDC_DEFAULT_ROLE`: {err}");
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-        }
-        let ca_path = std::env::var("YUNTA_OIDC_CA_CERT")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                std::env::var("YUNTA_CA_CERT")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            });
-        if let Some(path) = ca_path {
-            match tokio::fs::read(path.trim()).await {
-                Ok(bytes) => cfg.ca_cert_pem = Some(bytes),
-                Err(err) => {
-                    eprintln!(
-                        "yunta daemon start: cannot read OIDC CA certificate `{}`: {err}",
-                        path.trim()
-                    );
-                    return ExitCode::from(1);
-                }
-            }
-        }
-        Some(cfg)
-    } else {
-        match yunta_server::oidc::OidcConfig::from_env() {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                eprintln!("yunta daemon start: invalid OIDC environment configuration: {err}");
-                return ExitCode::from(2);
-            }
-        }
-    };
-    if let Some(cfg) = oidc_cfg {
-        match yunta_server::oidc::OidcVerifier::new(cfg) {
-            Ok(verifier) => dispatcher.set_oidc_verifier(Arc::new(verifier)),
-            Err(err) => {
-                eprintln!("yunta daemon start: failed to initialize OIDC verifier: {err}");
-                return ExitCode::from(1);
-            }
-        }
+    if let Err(err) = configure_dispatcher(&engine, &dispatcher, &runtime_cfg) {
+        eprintln!("yunta daemon start: failed to configure dispatcher: {err}");
+        return ExitCode::from(1);
     }
 
-    let gateway_cfg = if let Some(upstream) = opts.gateway_upstream {
-        let api_key = if let Some(env_name) = opts.gateway_api_key_env {
-            match std::env::var(&env_name) {
-                Ok(val) if !val.is_empty() => val,
-                _ => {
-                    eprintln!(
-                        "yunta daemon start: `--gateway-api-key-env {env_name}` is unset or empty"
-                    );
-                    return ExitCode::from(2);
-                }
-            }
-        } else {
-            std::env::var("YUNTA_GATEWAY_API_KEY").unwrap_or_default()
-        };
-        Some(GatewayConfig {
-            enabled: true,
-            upstream_endpoint: upstream,
-            upstream_path: opts.gateway_path.unwrap_or_else(|| "/messages".to_string()),
-            provider_api_key: api_key,
-            provider_header: opts
-                .gateway_header
-                .unwrap_or_else(|| "x-api-key".to_string()),
-        })
-    } else if opts.listen.is_some() {
-        GatewayConfig::from_env()
-    } else {
-        None
-    };
-    if let Some(cfg) = gateway_cfg {
-        if let Err(err) = cfg.validate() {
-            eprintln!("yunta daemon start: invalid gateway configuration: {err}");
-            return ExitCode::from(2);
-        }
-        if !cfg.provider_api_key.is_empty() {
-            dispatcher.register_secret(cfg.provider_api_key.clone());
-        }
-        let gateway_ca = match std::env::var("YUNTA_GATEWAY_CA_CERT") {
-            Ok(path) if !path.trim().is_empty() => match tokio::fs::read(path.trim()).await {
-                Ok(bytes) => Some(bytes),
-                Err(err) => {
-                    eprintln!(
-                        "yunta daemon start: cannot read YUNTA_GATEWAY_CA_CERT `{}`: {err}",
-                        path.trim()
-                    );
-                    return ExitCode::from(1);
-                }
-            },
-            _ => None,
-        };
-        if let Err(err) = dispatcher
-            .gateway()
-            .configure_with_ca_pem(cfg, gateway_ca.as_deref())
-        {
-            eprintln!("yunta daemon start: failed to configure model gateway: {err}");
-            return ExitCode::from(1);
-        }
-    }
-
-    let webhook_ca = match std::env::var("YUNTA_WEBHOOK_CA_CERT") {
-        Ok(path) if !path.trim().is_empty() => match tokio::fs::read(path.trim()).await {
-            Ok(bytes) => Some(bytes),
-            Err(err) => {
-                eprintln!(
-                    "yunta daemon start: cannot read YUNTA_WEBHOOK_CA_CERT `{}`: {err}",
-                    path.trim()
-                );
-                return ExitCode::from(1);
-            }
-        },
-        _ => None,
-    };
-    let allow_private_webhooks = matches!(
-        std::env::var("YUNTA_WEBHOOK_ALLOW_PRIVATE").as_deref(),
-        Ok("1" | "true" | "TRUE" | "yes")
-    );
-    let webhook_cfg = yunta_server::outbox::WebhookWorkerConfig {
-        ca_pem: webhook_ca,
-        allow_private_ips: allow_private_webhooks,
-        ..yunta_server::outbox::WebhookWorkerConfig::default()
-    };
-
-    let mut shutdown_rx = dispatcher.subscribe_shutdown();
-    let daemon = match LocalDaemon::bind_with_lock(
+    let service = DaemonService::ready(Arc::clone(&dispatcher));
+    let mut shutdown_rx = service.subscribe_shutdown();
+    let daemon = match LocalDaemon::bind_with_service_and_locks(
         socket,
         lock,
-        dispatcher.clone(),
+        db_lock,
+        Arc::clone(&service),
         LocalDaemonOptions {
             watchdog_interval: DEFAULT_WATCHDOG_INTERVAL,
             idle_exit: effective_idle_exit,
@@ -1629,46 +2593,35 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     {
         Ok(d) => d,
         Err(err) => {
-            dispatcher.request_shutdown();
+            service.request_shutdown();
             eprintln!("yunta daemon start: cannot bind socket: {err}");
             return ExitCode::from(1);
         }
     };
-    let remote = if let Some(addr_str) = opts.listen {
-        match addr_str.parse::<std::net::SocketAddr>() {
-            Ok(addr) => {
-                let bind_res = match (opts.tls_cert, opts.tls_key) {
-                    (Some(cert_pem_path), Some(key_pem_path)) => {
-                        RemoteServer::bind_tls(
-                            addr,
-                            dispatcher.clone(),
-                            TlsServerConfig {
-                                cert_pem_path,
-                                key_pem_path,
-                                client_ca_pem_path: opts.tls_client_ca,
-                            },
-                        )
-                        .await
-                    }
-                    _ => RemoteServer::bind(addr, dispatcher.clone()).await,
-                };
-                match bind_res {
-                    Ok(srv) => Some(srv),
-                    Err(err) => {
-                        eprintln!(
-                            "yunta daemon start: cannot bind remote listener `{addr}`: {err}"
-                        );
-                        dispatcher.request_shutdown();
-                        daemon.stop().await;
-                        return ExitCode::from(1);
-                    }
-                }
+
+    let remote = if let Some(addr) = listen_addr {
+        let bind_res = match (opts.tls_cert, opts.tls_key) {
+            (Some(cert_pem_path), Some(key_pem_path)) => {
+                RemoteServer::bind_tls_service(
+                    addr,
+                    Arc::clone(&service),
+                    TlsServerConfig {
+                        cert_pem_path,
+                        key_pem_path,
+                        client_ca_pem_path: opts.tls_client_ca,
+                    },
+                )
+                .await
             }
+            _ => RemoteServer::bind_service(addr, Arc::clone(&service)).await,
+        };
+        match bind_res {
+            Ok(srv) => Some(srv),
             Err(err) => {
-                eprintln!("yunta daemon start: invalid `--listen` address `{addr_str}`: {err}");
-                dispatcher.request_shutdown();
+                eprintln!("yunta daemon start: cannot bind remote listener `{addr}`: {err}");
+                service.request_shutdown();
                 daemon.stop().await;
-                return ExitCode::from(2);
+                return ExitCode::from(1);
             }
         }
     } else {
@@ -1717,7 +2670,7 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
             Ok(handle) => Some(handle),
             Err(err) => {
                 eprintln!("yunta daemon start: failed to start cluster runtime: {err}");
-                dispatcher.request_shutdown();
+                service.request_shutdown();
                 if let Some(srv) = remote {
                     srv.stop().await;
                 }
@@ -1729,14 +2682,13 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         None
     };
 
-    let bg_workers = match dispatcher.spawn_background_workers(
-        webhook_cfg,
-        std::time::Duration::from_secs(yunta_server::dispatch::DEFAULT_SCHEDULE_POLL_SECS),
-    ) {
+    let bg_workers = match dispatcher
+        .spawn_background_workers(runtime_cfg.webhook_cfg, runtime_cfg.schedule_poll)
+    {
         Ok(handles) => handles,
         Err(err) => {
             eprintln!("yunta daemon start: failed to start background workers: {err}");
-            dispatcher.request_shutdown();
+            service.request_shutdown();
             if let Some(cluster) = cluster_runtime {
                 cluster.shutdown().await;
             }
@@ -1788,10 +2740,10 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     tokio::select! {
         _ = shutdown_rx.recv() => {}
         () = wait_sigint => {
-            dispatcher.request_shutdown();
+            service.request_shutdown();
         }
         () = wait_sigterm => {
-            dispatcher.request_shutdown();
+            service.request_shutdown();
         }
     }
     if let Some(srv) = remote {

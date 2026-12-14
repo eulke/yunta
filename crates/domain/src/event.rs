@@ -98,7 +98,6 @@ pub enum Surface {
 
 /// Actor metadata attached to every event envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct Actor {
     pub kind: ActorKind,
     pub id: String,
@@ -141,7 +140,6 @@ impl Actor {
 
 /// Append-only event envelope stored per run in `(run, seq)` order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct Event {
     pub run: RunId,
     pub seq: Seq,
@@ -295,7 +293,6 @@ pub enum CapKind {
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
-#[serde(deny_unknown_fields)]
 pub struct NoteKey {
     pub decision: DecisionId,
     pub part: Part,
@@ -422,7 +419,6 @@ pub enum CriterionVerdict {
 
 /// Per-criterion judgment entry recorded in `criteria_judged` and `delivery_judged`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct CriterionJudgment {
     pub name: String,
     pub verdict: CriterionVerdict,
@@ -451,7 +447,6 @@ pub enum DecisionKind {
 
 /// One option offered (or withheld with reason) on an opened decision menu.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct DecisionOption {
     pub id: OptionId,
     pub label: String,
@@ -561,7 +556,6 @@ pub enum WorkerReleaseReason {
 
 /// Read binding recorded when a node visit starts (`visit_number`, `digest`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ReadBinding {
     pub read: String,
     pub visit: u32,
@@ -586,6 +580,9 @@ pub enum EventBody {
         work_item_fingerprint: Option<String>,
         #[serde(default)]
         effective_level: Option<u8>,
+        /// Spend-accounting project key active when this run started.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spend_project: Option<String>,
     },
     RunStopped {
         reason: StopReason,

@@ -302,5 +302,5 @@ fn parse_one_schedule_item(
 }
 
 fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
-    ProtocolError::new(ErrorCode::Internal, Some("store"), err.to_string())
+    yunta_engine::engine::store_error_to_protocol(err)
 }

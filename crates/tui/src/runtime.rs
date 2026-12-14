@@ -114,6 +114,11 @@ pub trait TuiTransport: Send + Sync {
     fn transport_events(&self) -> Option<broadcast::Receiver<TransportEvent>> {
         None
     }
+
+    /// Returns the authenticated RBAC role negotiated during `initialize`, when known.
+    fn connected_role(&self) -> Option<yunta_protocol::methods::Role> {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -610,5 +610,5 @@ fn load_item(store: &ControlStore, item_id: &str) -> Result<MergeQueueItem, Prot
 }
 
 fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
-    ProtocolError::new(ErrorCode::Internal, Some("store"), err.to_string())
+    crate::engine::store_error_to_protocol(err)
 }

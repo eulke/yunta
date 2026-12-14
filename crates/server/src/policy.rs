@@ -103,6 +103,95 @@ struct PolicyInner {
     rate_limiter: Option<PolicyRateLimiter>,
 }
 
+/// Typed classification of errors encountered when verifying or attaching a persisted
+/// organization policy bundle against the server's Ed25519 signing key.
+#[derive(Debug)]
+pub enum PolicyAttachError {
+    /// Persisted `policy_state` exists, but the local signing key is missing or has a different `key_id`.
+    KeyMismatch {
+        bundle_key_id: String,
+        local_key_id: Option<String>,
+    },
+    /// Same `key_id` as the local signing key, but the Ed25519 signature or validity window failed verification.
+    SignatureInvalid { detail: String },
+    /// Persisted `policy_state` row is not valid `SignedPolicyBundle` JSON.
+    Corrupt { detail: String },
+    /// Underlying control store failure while reading `policy_state`.
+    Store(ProtocolError),
+}
+
+impl PolicyAttachError {
+    /// Converts this typed attach failure into a fail-closed [`ProtocolError`].
+    #[must_use]
+    pub fn into_protocol_error(self) -> ProtocolError {
+        match self {
+            Self::KeyMismatch {
+                bundle_key_id,
+                local_key_id,
+            } => {
+                let detail = match local_key_id {
+                    Some(local) => format!(
+                        "persisted organization policy bundle was signed by key `{bundle_key_id}`, which does not match local signing key `{local}`"
+                    ),
+                    None => format!(
+                        "persisted organization policy bundle was signed by key `{bundle_key_id}`, but local signing key is missing"
+                    ),
+                };
+                ProtocolError::new(ErrorCode::Refused, Some("policy_bundle_invalid"), detail)
+            }
+            Self::SignatureInvalid { detail } => {
+                ProtocolError::new(ErrorCode::Refused, Some("policy_bundle_invalid"), detail)
+            }
+            Self::Corrupt { detail } => {
+                ProtocolError::new(ErrorCode::Internal, Some("policy_bundle_corrupt"), detail)
+            }
+            Self::Store(err) => err,
+        }
+    }
+}
+
+/// Inspects an optional persisted `policy_state` JSON payload against an optional existing
+/// local [`PolicyKeyPair`], distinguishing key-id mismatch / missing key ([`PolicyAttachError::KeyMismatch`])
+/// from same-key signature tampering ([`PolicyAttachError::SignatureInvalid`]).
+pub fn inspect_persisted_policy_bundle(
+    bundle_json: Option<&str>,
+    existing_keypair: Option<&PolicyKeyPair>,
+) -> Result<Option<SignedPolicyBundle>, PolicyAttachError> {
+    let Some(raw) = bundle_json else {
+        return Ok(None);
+    };
+    let bundle: SignedPolicyBundle =
+        serde_json::from_str(raw).map_err(|err| PolicyAttachError::Corrupt {
+            detail: format!("persisted organization policy bundle is invalid JSON: {err}"),
+        })?;
+    let Some(kp) = existing_keypair else {
+        return Err(PolicyAttachError::KeyMismatch {
+            bundle_key_id: bundle.key_id,
+            local_key_id: None,
+        });
+    };
+    if bundle.key_id != kp.key_id() {
+        return Err(PolicyAttachError::KeyMismatch {
+            bundle_key_id: bundle.key_id,
+            local_key_id: Some(kp.key_id().to_string()),
+        });
+    }
+    match verify_policy_bundle(&bundle, &kp.public_key_bytes(), bundle.issued_at_ms) {
+        Ok(()) | Err(PolicyVerifyError::Expired { .. }) => {
+            if bundle.issued_at_ms >= bundle.expires_at_ms {
+                return Err(PolicyAttachError::SignatureInvalid {
+                    detail: "persisted organization policy bundle has invalid validity window"
+                        .to_string(),
+                });
+            }
+            Ok(Some(bundle))
+        }
+        Err(err) => Err(PolicyAttachError::SignatureInvalid {
+            detail: format!("persisted organization policy signature verification failed: {err}"),
+        }),
+    }
+}
+
 /// Manages the server's Ed25519 signing key, active in-memory policy bundle,
 /// spend ceilings, and per-actor rate limits.
 pub struct PolicyManager {
@@ -116,11 +205,38 @@ impl PolicyManager {
     /// Creates a new inactive policy manager with an explicit 32-byte Ed25519 signing seed.
     #[must_use]
     pub fn new(key_id: impl Into<String>, seed: [u8; 32]) -> Self {
+        Self::from_keypair(PolicyKeyPair::from_seed(key_id, seed))
+    }
+
+    /// Creates a new inactive policy manager from an already-loaded [`PolicyKeyPair`].
+    #[must_use]
+    pub fn from_keypair(keypair: PolicyKeyPair) -> Self {
         Self {
-            keypair: PolicyKeyPair::from_seed(key_id, seed),
+            keypair,
             inner: Mutex::new(PolicyInner::default()),
             step_network_calls: AtomicU64::new(0),
         }
+    }
+
+    /// Reads an existing signing keypair from environment configuration or `<data_dir>/signing.key`
+    /// strictly read-only, returning `Ok(None)` when absent without creating any directory or file.
+    pub fn load_existing_keypair(data_dir: &Path) -> Result<Option<PolicyKeyPair>, ProtocolError> {
+        let seed_opt = if let Ok(raw) = std::env::var("YUNTA_SIGNING_KEY") {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                load_existing_from_file_or_data_dir(data_dir)?
+            } else {
+                Some(parse_signing_seed_text(trimmed).ok_or_else(|| {
+                    ProtocolError::invalid(
+                        "invalid_signing_key",
+                        "YUNTA_SIGNING_KEY must be a 32-byte Ed25519 seed encoded as 64 hex chars or base64",
+                    )
+                })?)
+            }
+        } else {
+            load_existing_from_file_or_data_dir(data_dir)?
+        };
+        Ok(seed_opt.map(derive_keypair_from_seed))
     }
 
     /// Loads the server Ed25519 signing keypair from environment configuration or `<data_dir>/signing.key`,
@@ -146,21 +262,7 @@ impl PolicyManager {
         } else {
             load_from_file_or_data_dir(data_dir)?
         };
-        Ok(Self::from_seed_with_derived_id(seed))
-    }
-
-    fn from_seed_with_derived_id(seed: [u8; SIGNING_SEED_BYTES]) -> Self {
-        let provisional = PolicyKeyPair::from_seed("provisional", seed);
-        let key_id = std::env::var("YUNTA_SIGNING_KEY_ID")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                let fp = sha256_hex(&provisional.public_key_bytes());
-                let short = fp.get(..KEY_ID_FINGERPRINT_HEX_LEN).unwrap_or(&fp);
-                format!("yunta-key-{short}")
-            });
-        Self::new(key_id, seed)
+        Ok(Self::from_keypair(derive_keypair_from_seed(seed)))
     }
 
     /// Returns the server's Ed25519 key pair (shared with the run-token gateway and JWKS).
@@ -176,54 +278,31 @@ impl PolicyManager {
     }
 
     /// Attaches a durable [`ControlStore`] and rehydrates any previously persisted signed
-    /// policy bundle after verifying its Ed25519 signature against this server's public key.
-    pub fn attach_store(&self, store: Arc<ControlStore>) -> Result<(), ProtocolError> {
-        let persisted_json = store.load_policy_bundle_json().map_err(store_err)?;
-        let loaded_bundle = if let Some(raw) = persisted_json {
-            let bundle: SignedPolicyBundle = serde_json::from_str(&raw).map_err(|err| {
-                ProtocolError::new(
-                    ErrorCode::Internal,
-                    Some("policy_bundle_corrupt"),
-                    format!("persisted organization policy bundle is invalid JSON: {err}"),
-                )
-            })?;
-            // Verify Ed25519 signature cryptographically first (allowing expired bundles to reload
-            // so `check_run_start` refuses new runs with `policy_expired` until renewed).
-            match verify_policy_bundle(
-                &bundle,
-                &self.keypair.public_key_bytes(),
-                bundle.issued_at_ms,
-            ) {
-                Ok(()) | Err(PolicyVerifyError::Expired { .. }) => {
-                    if bundle.issued_at_ms >= bundle.expires_at_ms {
-                        return Err(ProtocolError::new(
-                            ErrorCode::Refused,
-                            Some("policy_bundle_invalid"),
-                            "persisted organization policy bundle has invalid validity window",
-                        ));
-                    }
-                    Some(bundle)
-                }
-                Err(err) => {
-                    return Err(ProtocolError::new(
-                        ErrorCode::Refused,
-                        Some("policy_bundle_invalid"),
-                        format!(
-                            "persisted organization policy signature verification failed: {err}"
-                        ),
-                    ));
-                }
-            }
-        } else {
-            None
-        };
+    /// policy bundle, returning a typed [`PolicyAttachError`] distinguishing key mismatch
+    /// from signature tampering.
+    pub fn attach_store_typed(&self, store: Arc<ControlStore>) -> Result<(), PolicyAttachError> {
+        let persisted_json = store
+            .load_policy_bundle_json()
+            .map_err(|err| PolicyAttachError::Store(store_err(err)))?;
+        let loaded_bundle =
+            inspect_persisted_policy_bundle(persisted_json.as_deref(), Some(&self.keypair))?;
 
-        let mut guard = self.inner.lock().map_err(|_| lock_err())?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| PolicyAttachError::Store(lock_err()))?;
         guard.store = Some(store);
         if guard.bundle.is_none() {
             guard.bundle = loaded_bundle;
         }
         Ok(())
+    }
+
+    /// Attaches a durable [`ControlStore`] and rehydrates any previously persisted signed
+    /// policy bundle after verifying its Ed25519 signature against this server's public key.
+    pub fn attach_store(&self, store: Arc<ControlStore>) -> Result<(), ProtocolError> {
+        self.attach_store_typed(store)
+            .map_err(PolicyAttachError::into_protocol_error)
     }
 
     /// Signs, installs, and durably persists a new policy bundle at `now_ms`.
@@ -635,7 +714,58 @@ fn current_epoch_ms() -> i64 {
 }
 
 fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
-    ProtocolError::new(ErrorCode::Internal, Some("store"), err.to_string())
+    yunta_engine::engine::store_error_to_protocol(err)
+}
+
+fn derive_keypair_from_seed(seed: [u8; SIGNING_SEED_BYTES]) -> PolicyKeyPair {
+    let provisional = PolicyKeyPair::from_seed("provisional", seed);
+    let key_id = std::env::var("YUNTA_SIGNING_KEY_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let fp = sha256_hex(&provisional.public_key_bytes());
+            let short = fp.get(..KEY_ID_FINGERPRINT_HEX_LEN).unwrap_or(&fp);
+            format!("yunta-key-{short}")
+        });
+    PolicyKeyPair::from_seed(key_id, seed)
+}
+
+fn load_existing_from_file_or_data_dir(
+    data_dir: &Path,
+) -> Result<Option<[u8; SIGNING_SEED_BYTES]>, ProtocolError> {
+    if let Ok(key_file) = std::env::var("YUNTA_SIGNING_KEY_FILE") {
+        let trimmed = key_file.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            let raw = std::fs::read(&path).map_err(|err| {
+                ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("signing_key_io"),
+                    format!(
+                        "cannot read YUNTA_SIGNING_KEY_FILE `{}`: {err}",
+                        path.display()
+                    ),
+                )
+            })?;
+            let seed = parse_signing_seed_file(&raw).ok_or_else(|| {
+                ProtocolError::invalid(
+                    "invalid_signing_key",
+                    format!(
+                        "YUNTA_SIGNING_KEY_FILE `{}` must contain a 32-byte Ed25519 seed (raw, 64-char hex, or base64)",
+                        path.display()
+                    ),
+                )
+            })?;
+            return Ok(Some(seed));
+        }
+    }
+
+    let key_path = data_dir.join(SIGNING_KEY_FILENAME);
+    if key_path.exists() {
+        return read_persisted_signing_key(&key_path).map(Some);
+    }
+    Ok(None)
 }
 
 fn lock_err() -> ProtocolError {

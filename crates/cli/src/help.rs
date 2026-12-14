@@ -107,6 +107,7 @@ pub(crate) const GROUPS: [(&str, &[&str]); 6] = [
             "backup",
             #[cfg(unix)]
             "restore",
+            "migrate",
             "mcp",
             #[cfg(unix)]
             "bridge",

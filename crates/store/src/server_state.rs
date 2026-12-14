@@ -12,7 +12,10 @@ use yunta_domain::event::{Actor, Event};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{RunId, Seq, Timestamp};
 
-use crate::migrations::SCHEMA_VERSION;
+use crate::migrations::{
+    verify_recorded_checksums, verify_sqlite_schema_contract_for_version, PROJECTION_VERSION,
+    SCHEMA_VERSION,
+};
 use crate::sqlite::{deserialize_event_body, SqliteStore};
 use crate::traits::StoreError;
 
@@ -115,7 +118,7 @@ pub fn verify_sqlite_database_file(path: &Path) -> Result<(), StoreError> {
         .prepare_cached("SELECT value FROM meta WHERE key = 'schema_version'")?
         .query_row([], |r| r.get(0))
         .optional()?;
-    let version: u32 = version_raw
+    let meta_version: u32 = version_raw
         .as_deref()
         .and_then(|s| s.parse::<u32>().ok())
         .ok_or_else(|| {
@@ -124,10 +127,12 @@ pub fn verify_sqlite_database_file(path: &Path) -> Result<(), StoreError> {
                 "database is missing a valid `meta.schema_version` entry",
             ))
         })?;
+    let user_version = crate::migrations::read_user_version(&conn)?;
+    let version = meta_version.max(user_version);
     if version == 0 {
         return Err(StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "database has invalid `meta.schema_version` 0",
+            "database has invalid schema version 0",
         )));
     }
     if version > SCHEMA_VERSION {
@@ -136,6 +141,8 @@ pub fn verify_sqlite_database_file(path: &Path) -> Result<(), StoreError> {
             supported: SCHEMA_VERSION,
         });
     }
+    verify_recorded_checksums(&conn, version)?;
+    verify_sqlite_schema_contract_for_version(&conn, version)?;
     Ok(())
 }
 
@@ -173,32 +180,53 @@ impl SqliteStore {
     pub fn save_run_snapshot(&self, run_id: &RunId, state: &RunState) -> Result<(), StoreError> {
         let conn = self.lock()?;
         let state_json = serde_json::to_string(state)?;
+        let snap_ver = i64::from(PROJECTION_VERSION);
         conn.prepare_cached(
-            "INSERT INTO run_snapshots (run_id, seq, state_json)
-             VALUES (?1, ?2, ?3)
+            "INSERT INTO run_snapshots (run_id, seq, state_json, snapshot_version)
+             VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(run_id) DO UPDATE SET
                seq = excluded.seq,
-               state_json = excluded.state_json
-             WHERE excluded.seq >= run_snapshots.seq",
+               state_json = excluded.state_json,
+               snapshot_version = excluded.snapshot_version
+             WHERE excluded.seq >= run_snapshots.seq
+                OR run_snapshots.snapshot_version != excluded.snapshot_version",
         )?
         .execute(params![
             run_id.as_str(),
             i64::try_from(state.last_seq).unwrap_or(0),
             state_json,
+            snap_ver,
         ])?;
         Ok(())
     }
 
-    /// Loads the latest persisted [`RunState`] snapshot for `run_id`, if present.
+    /// Loads the latest persisted [`RunState`] snapshot for `run_id`, if present and
+    /// matching [`PROJECTION_VERSION`]. Stale or unparseable snapshots return `Ok(None)`
+    /// so callers fall back cleanly to full replay from `events`.
     pub fn load_run_snapshot(&self, run_id: &RunId) -> Result<Option<RunState>, StoreError> {
         let conn = self.lock()?;
-        let raw: Option<String> = conn
-            .prepare_cached("SELECT state_json FROM run_snapshots WHERE run_id = ?1")?
-            .query_row([run_id.as_str()], |row| row.get(0))
+        let row: Option<(String, i64)> = conn
+            .prepare_cached(
+                "SELECT state_json, snapshot_version FROM run_snapshots WHERE run_id = ?1",
+            )?
+            .query_row([run_id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?;
-        match raw {
-            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
-            None => Ok(None),
+        let Some((json, snap_ver)) = row else {
+            return Ok(None);
+        };
+        if snap_ver != i64::from(PROJECTION_VERSION) {
+            return Ok(None);
+        }
+        match serde_json::from_str::<RunState>(&json) {
+            Ok(state) => Ok(Some(state)),
+            Err(err) => {
+                tracing::warn!(
+                    run_id = %run_id,
+                    error = %err,
+                    "ignoring unparseable run_snapshots row; falling back to full event replay"
+                );
+                Ok(None)
+            }
         }
     }
 
@@ -842,6 +870,12 @@ impl SqliteStore {
         Ok(json)
     }
 
+    /// Removes the persisted signed organization policy bundle row from `policy_state`.
+    pub fn clear_policy_bundle_json(&self) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        clear_policy_bundle_on_conn(&conn)
+    }
+
     /// Atomically increments daily and monthly UTC spend buckets for `project_id` and returns `(day_cents, month_cents)`.
     pub fn record_spend_cents(
         &self,
@@ -910,6 +944,13 @@ impl SqliteStore {
             u64::try_from(month).unwrap_or(0),
         ))
     }
+}
+
+/// Removes the persisted signed organization policy bundle row from `policy_state` on `conn`.
+pub fn clear_policy_bundle_on_conn(conn: &Connection) -> Result<(), StoreError> {
+    conn.prepare_cached("DELETE FROM policy_state WHERE id = 1")?
+        .execute([])?;
+    Ok(())
 }
 
 /// Persists the actor and spend-accounting project key into `run_starters` on an open connection

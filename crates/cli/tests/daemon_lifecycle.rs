@@ -941,7 +941,11 @@ async fn handoff_handles_fingerprint_rebuild_pre_build_id_unlinked_exe_and_in_pr
         "same-commit exe_fingerprint mismatch (even with Linux deleted suffix) must trigger idle handoff"
     );
     stop_fp.await.unwrap();
+    let prev_fp_pid = yunta_client::socket::read_local_daemon_lock_pid(&sock_fp);
+    let _ = tx_fp.invoke(Method::DaemonStop, json!({})).await;
     drop(tx_fp);
+    yunta_client::socket::wait_for_local_daemon_stop(&sock_fp, prev_fp_pid, || false).await;
+    drop(_guard_fp);
 
     // 3. Unlinked-package upgrade (`server_exe` ends in `yunta` and no longer exists on disk) -> auto-handoff replaces idle daemon!
     let sock_unlinked = tmp.path().join("unlinked-handoff.sock");
@@ -989,7 +993,12 @@ async fn handoff_handles_fingerprint_rebuild_pre_build_id_unlinked_exe_and_in_pr
     .unwrap();
     assert_eq!(st_unlinked.build_id.as_deref(), Some(CLIENT_BUILD_ID));
     stop_unlinked.await.unwrap();
+    let prev_unlinked_pid = yunta_client::socket::read_local_daemon_lock_pid(&sock_unlinked);
+    let _ = tx_unlinked.invoke(Method::DaemonStop, json!({})).await;
     drop(tx_unlinked);
+    yunta_client::socket::wait_for_local_daemon_stop(&sock_unlinked, prev_unlinked_pid, || false)
+        .await;
+    drop(_guard_unlinked);
 
     // 4. Pre-lock standalone daemon (no `<socket>.lock`, `build_id: None`, `exe_path: None`,
     //    minimal `{ "live_runs": 0 }` `daemon.status`) -> auto-handoff stops it and spawns fresh daemon!

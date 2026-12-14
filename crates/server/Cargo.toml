@@ -59,6 +59,7 @@ yunta-workspace.workspace = true
 [dev-dependencies]
 aws-lc-rs.workspace = true
 rcgen.workspace = true
+rusqlite = { workspace = true, features = ["bundled"] }
 tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
 yunta-client = { workspace = true, features = ["socket", "https"] }

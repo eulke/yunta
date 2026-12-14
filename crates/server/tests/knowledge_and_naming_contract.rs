@@ -506,6 +506,7 @@ async fn workspace_preview_custom_branch_and_manual_rename_rebind_replay_cleanly
                 given_gates: BTreeMap::new(),
                 work_item_fingerprint: None,
                 effective_level: None,
+                spend_project: None,
             },
         })
         .unwrap();

@@ -57,6 +57,7 @@ use crate::cluster_runtime::{
 };
 use crate::dispatch::{ActiveClientGuard, Dispatcher};
 use crate::gateway::MAX_GATEWAY_BUFFERED_BODY_BYTES;
+use crate::maintenance::DaemonService;
 use crate::oidc::{OidcDiscoveryView, OidcVerifier};
 use crate::web_assets::{
     build_web_csp_header, build_web_csp_meta, is_spa_route, load_index_html_from,
@@ -103,7 +104,7 @@ enum ServerMode {
 
 #[derive(Clone)]
 struct HttpAppState {
-    disp: Arc<Dispatcher>,
+    service: Arc<DaemonService>,
     bound_addr: SocketAddr,
     mode: ServerMode,
     tls_enabled: bool,
@@ -165,7 +166,7 @@ impl AsyncWrite for TrackedStream {
 /// against the dispatcher's client counter.
 #[derive(Clone)]
 struct TrackingAcceptor {
-    disp: Arc<Dispatcher>,
+    service: Arc<DaemonService>,
 }
 
 impl<S> Accept<TcpStream, S> for TrackingAcceptor {
@@ -176,7 +177,7 @@ impl<S> Accept<TcpStream, S> for TrackingAcceptor {
     fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
         // best-effort: disable Nagle buffering to avoid Delayed-ACK stalls on keep-alive RPCs.
         let _ = stream.set_nodelay(true);
-        let guard = self.disp.track_client();
+        let guard = self.service.track_client();
         std::future::ready(Ok((
             TrackedStream {
                 inner: stream,
@@ -191,7 +192,7 @@ impl<S> Accept<TcpStream, S> for TrackingAcceptor {
 pub struct RemoteServer {
     addr: SocketAddr,
     tls_enabled: bool,
-    dispatcher: Arc<Dispatcher>,
+    service: Arc<DaemonService>,
     handle: Handle<SocketAddr>,
     shutdown_task: Option<tokio::task::JoinHandle<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -203,7 +204,14 @@ impl RemoteServer {
         bind_addr: SocketAddr,
         dispatcher: Arc<Dispatcher>,
     ) -> Result<Self, std::io::Error> {
-        Self::bind_internal(bind_addr, dispatcher, ServerMode::Remote, None, None).await
+        Self::bind_internal(
+            bind_addr,
+            DaemonService::ready(dispatcher),
+            ServerMode::Remote,
+            None,
+            None,
+        )
+        .await
     }
 
     /// Binds a remote plain-HTTP/WebSocket server serving static web assets from `web_dist_dir`.
@@ -214,7 +222,7 @@ impl RemoteServer {
     ) -> Result<Self, std::io::Error> {
         Self::bind_internal(
             bind_addr,
-            dispatcher,
+            DaemonService::ready(dispatcher),
             ServerMode::Remote,
             None,
             Some(web_dist_dir),
@@ -228,20 +236,7 @@ impl RemoteServer {
         dispatcher: Arc<Dispatcher>,
         tls_config: TlsServerConfig,
     ) -> Result<Self, std::io::Error> {
-        let cert_pem = tokio::fs::read(&tls_config.cert_pem_path).await?;
-        let key_pem = tokio::fs::read(&tls_config.key_pem_path).await?;
-        let client_ca_pem = match tls_config.client_ca_pem_path {
-            Some(ref path) => Some(tokio::fs::read(path).await?),
-            None => None,
-        };
-        Self::bind_tls_pem(
-            bind_addr,
-            dispatcher,
-            &cert_pem,
-            &key_pem,
-            client_ca_pem.as_deref(),
-        )
-        .await
+        Self::bind_tls_service(bind_addr, DaemonService::ready(dispatcher), tls_config).await
     }
 
     /// Binds a remote TLS 1.3 HTTPS/WSS server on `bind_addr` using in-memory PEM buffers.
@@ -255,7 +250,38 @@ impl RemoteServer {
         let rustls_cfg = build_rustls_server_config(cert_pem, key_pem, client_ca_pem)?;
         Self::bind_internal(
             bind_addr,
-            dispatcher,
+            DaemonService::ready(dispatcher),
+            ServerMode::Remote,
+            Some(rustls_cfg),
+            None,
+        )
+        .await
+    }
+
+    /// Binds a remote plain-HTTP/WebSocket server around an outer [`DaemonService`].
+    pub async fn bind_service(
+        bind_addr: SocketAddr,
+        service: Arc<DaemonService>,
+    ) -> Result<Self, std::io::Error> {
+        Self::bind_internal(bind_addr, service, ServerMode::Remote, None, None).await
+    }
+
+    /// Binds a remote TLS 1.3 HTTPS/WSS server around an outer [`DaemonService`].
+    pub async fn bind_tls_service(
+        bind_addr: SocketAddr,
+        service: Arc<DaemonService>,
+        tls_config: TlsServerConfig,
+    ) -> Result<Self, std::io::Error> {
+        let cert_pem = tokio::fs::read(&tls_config.cert_pem_path).await?;
+        let key_pem = tokio::fs::read(&tls_config.key_pem_path).await?;
+        let client_ca_pem = match tls_config.client_ca_pem_path {
+            Some(ref path) => Some(tokio::fs::read(path).await?),
+            None => None,
+        };
+        let rustls_cfg = build_rustls_server_config(&cert_pem, &key_pem, client_ca_pem.as_deref())?;
+        Self::bind_internal(
+            bind_addr,
+            service,
             ServerMode::Remote,
             Some(rustls_cfg),
             None,
@@ -273,9 +299,19 @@ impl RemoteServer {
         dispatcher: Arc<Dispatcher>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self, std::io::Error>> + Send>>
     {
+        Self::bind_local_web_service(bind_addr, DaemonService::ready(dispatcher))
+    }
+
+    /// Binds an on-demand local loopback web server directly against an outer [`DaemonService`]
+    /// so browser sessions and WebSockets survive `Maintenance -> Ready` seamlessly.
+    pub fn bind_local_web_service(
+        bind_addr: SocketAddr,
+        service: Arc<DaemonService>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self, std::io::Error>> + Send>>
+    {
         Box::pin(Self::bind_internal(
             bind_addr,
-            dispatcher,
+            service,
             ServerMode::LocalWeb,
             None,
             None,
@@ -284,60 +320,63 @@ impl RemoteServer {
 
     async fn bind_internal(
         bind_addr: SocketAddr,
-        dispatcher: Arc<Dispatcher>,
+        service: Arc<DaemonService>,
         mode: ServerMode,
         rustls_cfg: Option<Arc<rustls::ServerConfig>>,
         web_dist_dir: Option<PathBuf>,
     ) -> Result<Self, std::io::Error> {
-        dispatcher.attach_self(&dispatcher);
         if mode == ServerMode::Remote {
-            dispatcher.set_remote_mode(true);
+            if let Some(dispatcher) = service.ready_dispatcher() {
+                dispatcher.set_remote_mode(true);
+            }
         }
         let listener = TcpListener::bind(bind_addr).await?;
         let addr = listener.local_addr()?;
         let tls_enabled = rustls_cfg.is_some();
         if mode == ServerMode::Remote {
-            let scheme = if tls_enabled { "https" } else { "http" };
-            let reachable_host = match addr.ip() {
-                std::net::IpAddr::V4(v4) if v4.is_unspecified() => {
-                    if tls_enabled {
-                        "localhost".to_string()
-                    } else {
-                        "127.0.0.1".to_string()
+            if let Some(dispatcher) = service.ready_dispatcher() {
+                let scheme = if tls_enabled { "https" } else { "http" };
+                let reachable_host = match addr.ip() {
+                    std::net::IpAddr::V4(v4) if v4.is_unspecified() => {
+                        if tls_enabled {
+                            "localhost".to_string()
+                        } else {
+                            "127.0.0.1".to_string()
+                        }
                     }
-                }
-                std::net::IpAddr::V6(v6) if v6.is_unspecified() => {
-                    if tls_enabled {
-                        "localhost".to_string()
-                    } else {
-                        "[::1]".to_string()
+                    std::net::IpAddr::V6(v6) if v6.is_unspecified() => {
+                        if tls_enabled {
+                            "localhost".to_string()
+                        } else {
+                            "[::1]".to_string()
+                        }
                     }
-                }
-                std::net::IpAddr::V4(v4) => {
-                    if tls_enabled && v4.is_loopback() {
-                        "localhost".to_string()
-                    } else {
-                        v4.to_string()
+                    std::net::IpAddr::V4(v4) => {
+                        if tls_enabled && v4.is_loopback() {
+                            "localhost".to_string()
+                        } else {
+                            v4.to_string()
+                        }
                     }
-                }
-                std::net::IpAddr::V6(v6) => {
-                    if tls_enabled && v6.is_loopback() {
-                        "localhost".to_string()
-                    } else {
-                        format!("[{v6}]")
+                    std::net::IpAddr::V6(v6) => {
+                        if tls_enabled && v6.is_loopback() {
+                            "localhost".to_string()
+                        } else {
+                            format!("[{v6}]")
+                        }
                     }
+                };
+                let local_base = format!("{scheme}://{reachable_host}:{}", addr.port());
+                if dispatcher.public_base_url().is_none() {
+                    dispatcher.set_public_base_url(local_base.clone());
                 }
-            };
-            let local_base = format!("{scheme}://{reachable_host}:{}", addr.port());
-            if dispatcher.public_base_url().is_none() {
-                dispatcher.set_public_base_url(local_base.clone());
+                let gw_server_base = dispatcher.public_base_url().unwrap_or(local_base);
+                dispatcher.attach_gateway_session_hook(gw_server_base);
             }
-            let gw_server_base = dispatcher.public_base_url().unwrap_or(local_base);
-            dispatcher.attach_gateway_session_hook(gw_server_base);
         }
         let trusted_proxies = Arc::new(trusted_proxies_from_env());
         let state = HttpAppState {
-            disp: Arc::clone(&dispatcher),
+            service: Arc::clone(&service),
             bound_addr: addr,
             mode,
             tls_enabled,
@@ -347,11 +386,11 @@ impl RemoteServer {
         let router = build_router(state);
         let handle = Handle::new();
         let tracking = TrackingAcceptor {
-            disp: Arc::clone(&dispatcher),
+            service: Arc::clone(&service),
         };
 
         let shutdown_handle = handle.clone();
-        let mut shutdown_rx = dispatcher.subscribe_shutdown();
+        let mut shutdown_rx = service.subscribe_shutdown();
         let shutdown_task = tokio::spawn(async move {
             if shutdown_rx.recv().await.is_ok() {
                 shutdown_handle
@@ -400,7 +439,7 @@ impl RemoteServer {
         Ok(Self {
             addr,
             tls_enabled,
-            dispatcher,
+            service,
             handle,
             shutdown_task: Some(shutdown_task),
             task: Some(task),
@@ -419,10 +458,16 @@ impl RemoteServer {
         self.tls_enabled
     }
 
-    /// Returns the underlying dispatcher.
+    /// Returns the outer [`DaemonService`].
     #[must_use]
-    pub fn dispatcher(&self) -> &Arc<Dispatcher> {
-        &self.dispatcher
+    pub fn service(&self) -> &Arc<DaemonService> {
+        &self.service
+    }
+
+    /// Returns the active Ready [`Dispatcher`], or `None` while in Maintenance Mode.
+    #[must_use]
+    pub fn ready_dispatcher(&self) -> Option<Arc<Dispatcher>> {
+        self.service.ready_dispatcher()
     }
 
     /// Stops the HTTP accept loop, gracefully drains active keep-alive connections,
@@ -437,7 +482,9 @@ impl RemoteServer {
             // best-effort: wait for graceful listener drain bounded by GRACEFUL_SHUTDOWN_SECS.
             let _ = h.await;
         }
-        self.dispatcher.audit().flush_async().await;
+        if let Some(disp) = self.service.ready_dispatcher() {
+            disp.audit().flush_async().await;
+        }
     }
 }
 
@@ -617,7 +664,7 @@ async fn handle_ws(
     }
 
     let now_ms = current_epoch_ms();
-    let (auth, ws_guard) = match authenticate_ws(&state.disp, bearer, &jar, now_ms).await {
+    let (auth, ws_guard) = match authenticate_ws(&state.service, bearer, &jar, now_ms).await {
         Ok(pair) => pair,
         Err(err) => {
             let payload = serde_json::to_vec(&err).unwrap_or_default();
@@ -630,12 +677,12 @@ async fn handle_ws(
         Err(rejection) => return rejection.into_response(),
     };
 
-    let disp = Arc::clone(&state.disp);
+    let service = Arc::clone(&state.service);
     ws_upgrade
         .max_message_size(MAX_WS_PAYLOAD_BYTES)
         .max_frame_size(MAX_WS_PAYLOAD_BYTES)
         .on_upgrade(move |socket| async move {
-            crate::ws::serve_axum_ws(socket, disp, auth, ws_guard).await;
+            crate::ws::serve_axum_ws(socket, service, auth, ws_guard).await;
         })
 }
 
@@ -651,6 +698,18 @@ async fn handle_favicon(
     StatusCode::NO_CONTENT.into_response()
 }
 
+fn maintenance_service_unavailable_response(reason: Option<String>) -> Response {
+    let err = ProtocolError::new(
+        ErrorCode::Unavailable,
+        Some("migration_required"),
+        reason.unwrap_or_else(|| "pending storage migration required".to_string()),
+    );
+    json_vec_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        serde_json::to_vec(&err).unwrap_or_default(),
+    )
+}
+
 async fn handle_healthz(
     State(state): State<HttpAppState>,
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
@@ -663,12 +722,22 @@ async fn handle_healthz(
     if state.mode != ServerMode::Remote {
         return not_found_response();
     }
-    let health = json!({
-        "ok": true,
-        "version": env!("CARGO_PKG_VERSION"),
-        "failed_webhooks": state.disp.outbox().total_failed_deliveries(),
-        "cluster": state.disp.cluster_status(),
-    });
+    let health = if let Some(disp) = state.service.ready_dispatcher() {
+        json!({
+            "ok": true,
+            "mode": "ready",
+            "version": env!("CARGO_PKG_VERSION"),
+            "failed_webhooks": disp.outbox().total_failed_deliveries(),
+            "cluster": disp.cluster_status(),
+        })
+    } else {
+        json!({
+            "ok": true,
+            "mode": "maintenance",
+            "version": env!("CARGO_PKG_VERSION"),
+            "maintenance_reason": state.service.maintenance_reason(),
+        })
+    };
     json_vec_response(
         StatusCode::OK,
         serde_json::to_vec(&health).unwrap_or_default(),
@@ -690,6 +759,9 @@ async fn handle_blob_put(
     if state.mode != ServerMode::Remote {
         return not_found_response();
     }
+    let Some(disp) = state.service.ready_dispatcher() else {
+        return maintenance_service_unavailable_response(state.service.maintenance_reason());
+    };
     let Ok(digest) = Digest::parse(&digest_raw) else {
         return json_bytes_response(
             StatusCode::BAD_REQUEST,
@@ -703,7 +775,7 @@ async fn handle_blob_put(
         );
     };
     if let Err(err) = verify_local_blob_signature(
-        state.disp.policy().keypair(),
+        disp.policy().keypair(),
         LocalBlobOp::Put,
         &digest,
         LocalBlobQuery {
@@ -730,7 +802,7 @@ async fn handle_blob_put(
             b"{\"error\":\"blob SHA-256 digest mismatch\"}",
         );
     }
-    match state.disp.engine().blobs().put(&body, q.max) {
+    match disp.engine().blobs().put(&body, q.max) {
         Ok(_) => StatusCode::OK.into_response(),
         Err(err) => {
             let payload =
@@ -754,6 +826,9 @@ async fn handle_blob_get(
     if state.mode != ServerMode::Remote {
         return not_found_response();
     }
+    let Some(disp) = state.service.ready_dispatcher() else {
+        return maintenance_service_unavailable_response(state.service.maintenance_reason());
+    };
     let Ok(digest) = Digest::parse(&digest_raw) else {
         return json_bytes_response(
             StatusCode::BAD_REQUEST,
@@ -767,7 +842,7 @@ async fn handle_blob_get(
         );
     };
     if let Err(err) = verify_local_blob_signature(
-        state.disp.policy().keypair(),
+        disp.policy().keypair(),
         LocalBlobOp::Get,
         &digest,
         LocalBlobQuery {
@@ -781,7 +856,7 @@ async fn handle_blob_get(
         let payload = serde_json::to_vec(&err).unwrap_or_default();
         return json_vec_response(StatusCode::FORBIDDEN, payload);
     }
-    match state.disp.engine().blobs().get(&digest) {
+    match disp.engine().blobs().get(&digest) {
         Ok(bytes) => Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/octet-stream")
@@ -804,6 +879,9 @@ async fn handle_metrics(
     if state.mode != ServerMode::Remote {
         return not_found_response();
     }
+    let Some(disp) = state.service.ready_dispatcher() else {
+        return maintenance_service_unavailable_response(state.service.maintenance_reason());
+    };
     let Some(raw_token) = extract_bearer(header_str(&headers, AUTHORIZATION)) else {
         return json_bytes_response(
             StatusCode::UNAUTHORIZED,
@@ -811,7 +889,7 @@ async fn handle_metrics(
         );
     };
     let now_ms = current_epoch_ms();
-    let auth = match authenticate_remote_bearer(&state.disp, raw_token, now_ms).await {
+    let auth = match authenticate_remote_bearer(&state.service, raw_token, now_ms).await {
         Ok(auth) => auth,
         Err(err) => {
             let payload = serde_json::to_vec(&err).unwrap_or_default();
@@ -827,7 +905,7 @@ async fn handle_metrics(
             b"{\"error\":\"caller role is not authorized to read /metrics\"}",
         );
     }
-    let active_policy = state.disp.policy().active_policy();
+    let active_policy = disp.policy().active_policy();
     if active_policy.as_ref().is_some_and(|p| !p.metrics_allowed) {
         return json_bytes_response(
             StatusCode::FORBIDDEN,
@@ -837,13 +915,13 @@ async fn handle_metrics(
     let allow_opt_out = active_policy
         .as_ref()
         .is_none_or(|p| p.metrics_allow_project_opt_out);
-    if allow_opt_out && !state.disp.engine().load_config().metrics_enabled {
+    if allow_opt_out && !disp.engine().load_config().metrics_enabled {
         return json_bytes_response(
             StatusCode::FORBIDDEN,
             b"{\"error\":\"metrics disabled by project configuration\"}",
         );
     }
-    let text = state.disp.render_openmetrics();
+    let text = disp.render_openmetrics();
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, OPENMETRICS_CONTENT_TYPE)
@@ -863,7 +941,10 @@ async fn handle_jwks(
     if state.mode != ServerMode::Remote {
         return not_found_response();
     }
-    let jwks = crate::gateway::GatewayState::jwks_json(state.disp.policy().keypair());
+    let Some(disp) = state.service.ready_dispatcher() else {
+        return maintenance_service_unavailable_response(state.service.maintenance_reason());
+    };
+    let jwks = crate::gateway::GatewayState::jwks_json(disp.policy().keypair());
     json_vec_response(
         StatusCode::OK,
         serde_json::to_vec(&jwks).unwrap_or_default(),
@@ -882,8 +963,10 @@ async fn handle_oidc_discovery(
     if state.mode != ServerMode::Remote {
         return not_found_response();
     }
-    let view = state
-        .disp
+    let Some(disp) = state.service.ready_dispatcher() else {
+        return maintenance_service_unavailable_response(state.service.maintenance_reason());
+    };
+    let view = disp
         .oidc_verifier()
         .map_or_else(OidcDiscoveryView::disabled, |v| v.config().discovery_view());
     json_vec_response(
@@ -905,6 +988,9 @@ async fn handle_gateway_messages(
     if state.mode != ServerMode::Remote {
         return not_found_response();
     }
+    let Some(disp) = state.service.ready_dispatcher() else {
+        return maintenance_service_unavailable_response(state.service.maintenance_reason());
+    };
     let run_token = extract_bearer(header_str(&headers, AUTHORIZATION)).or_else(|| {
         headers
             .get("x-api-key")
@@ -921,7 +1007,7 @@ async fn handle_gateway_messages(
     let now_ms = current_epoch_ms();
     let claims = match crate::gateway::GatewayState::verify_run_token(
         run_token,
-        &state.disp.policy().keypair().public_key_bytes(),
+        &disp.policy().keypair().public_key_bytes(),
         now_ms,
     ) {
         Ok(c) => c,
@@ -930,7 +1016,7 @@ async fn handle_gateway_messages(
             return json_vec_response(StatusCode::UNAUTHORIZED, payload);
         }
     };
-    if !state.disp.engine().is_run_live(&claims.run_id) {
+    if !disp.engine().is_run_live(&claims.run_id) {
         let err = ProtocolError::new(
             ErrorCode::Unauthenticated,
             Some("gateway_run_not_live"),
@@ -942,15 +1028,12 @@ async fn handle_gateway_messages(
         let payload = serde_json::to_vec(&err).unwrap_or_default();
         return json_vec_response(StatusCode::UNAUTHORIZED, payload);
     }
-    if !state.disp.gateway().has_run_usage_entry(&claims.run_id) {
-        let persisted = state.disp.engine().persisted_run_tokens(&claims.run_id);
-        state
-            .disp
-            .gateway()
+    if !disp.gateway().has_run_usage_entry(&claims.run_id) {
+        let persisted = disp.engine().persisted_run_tokens(&claims.run_id);
+        disp.gateway()
             .seed_run_usage_if_absent(&claims.run_id, persisted);
     }
-    match state
-        .disp
+    match disp
         .gateway()
         .forward_request_stream_for_claims(&claims, &body, &headers)
         .await
@@ -1041,7 +1124,7 @@ async fn handle_rpc(
             .map(Cookie::value)
             .unwrap_or_default();
         match state
-            .disp
+            .service
             .web_sessions()
             .authenticate_session_id(sid, now_ms)
         {
@@ -1070,7 +1153,7 @@ async fn handle_rpc(
                 serde_json::to_vec(&err_resp).unwrap_or_default(),
             );
         };
-        match authenticate_remote_bearer(&state.disp, raw_token, now_ms).await {
+        match authenticate_remote_bearer(&state.service, raw_token, now_ms).await {
             Ok(ctx) => (ctx, surface),
             Err(err) => {
                 let err_resp = RpcResponse::err(RpcId::Null, err);
@@ -1083,7 +1166,7 @@ async fn handle_rpc(
     };
 
     let resp = match parse_frame(&body) {
-        Ok(RpcFrame::Request(req)) => state.disp.handle_with_auth(req, surface, &auth).await,
+        Ok(RpcFrame::Request(req)) => state.service.handle_with_auth(req, surface, &auth).await,
         Ok(_) => RpcResponse::err(
             RpcId::Null,
             ProtocolError::invalid("expected_request", "POST /rpc expects a JSON-RPC request"),
@@ -1110,7 +1193,7 @@ async fn handle_static_asset(
     if state.mode == ServerMode::LocalWeb {
         let authed = jar.get(WEB_SESSION_COOKIE_NAME).is_some_and(|c| {
             state
-                .disp
+                .service
                 .web_sessions()
                 .authenticate_session_id(c.value(), now_ms)
                 .is_ok()
@@ -1177,11 +1260,8 @@ async fn handle_fallback(
 
     if let Some(tok) = q.token {
         let auth_res = match state.mode {
-            ServerMode::LocalWeb => state
-                .disp
-                .tokens()
-                .authenticate_web_login(&tok, now_ms, true),
-            ServerMode::Remote => state.disp.tokens().authenticate_gate_link(&tok, now_ms),
+            ServerMode::LocalWeb => state.service.authenticate_web_login(&tok, now_ms, true),
+            ServerMode::Remote => state.service.authenticate_gate_link(&tok, now_ms),
         };
         let auth = match auth_res {
             Ok(a) => a,
@@ -1198,20 +1278,16 @@ async fn handle_fallback(
         let fallback_next = build_fallback_next_path(clean_path, uri.query());
         let decoded_next = q.next.or(fallback_next);
         let next_loc = sanitize_next_path(decoded_next.as_deref());
-        if let Some((dec_id, place)) = parse_decision_place_visit(clean_path, uri.query())
-            .or_else(|| parse_decision_place_visit_from_href(&next_loc))
-        {
-            if state
-                .disp
-                .check_decision_project_scope(&auth, &dec_id)
-                .is_ok()
+        if let Some(disp) = state.service.ready_dispatcher() {
+            if let Some((dec_id, place)) = parse_decision_place_visit(clean_path, uri.query())
+                .or_else(|| parse_decision_place_visit_from_href(&next_loc))
             {
-                state
-                    .disp
-                    .record_opened_place(&auth.actor_id, &dec_id, &place);
+                if disp.check_decision_project_scope(&auth, &dec_id).is_ok() {
+                    disp.record_opened_place(&auth.actor_id, &dec_id, &place);
+                }
             }
         }
-        let sid = match state.disp.web_sessions().create_session(auth, now_ms) {
+        let sid = match state.service.web_sessions().create_session(auth, now_ms) {
             Ok(s) => s,
             Err(err) => {
                 let payload = serde_json::to_vec(&err).unwrap_or_default();
@@ -1235,7 +1311,7 @@ async fn handle_fallback(
 
     let cookie_auth = jar.get(WEB_SESSION_COOKIE_NAME).and_then(|c| {
         state
-            .disp
+            .service
             .web_sessions()
             .authenticate_session_id(c.value(), now_ms)
             .ok()
@@ -1250,27 +1326,18 @@ async fn handle_fallback(
             expired_html.as_bytes(),
         );
     }
-    if let Some((dec_id, place)) = parse_decision_place_visit(clean_path, uri.query()) {
-        if let Some(ctx) = cookie_auth {
-            if state
-                .disp
-                .check_decision_project_scope(&ctx, &dec_id)
-                .is_ok()
-            {
-                state
-                    .disp
-                    .record_opened_place(&ctx.actor_id, &dec_id, &place);
-            }
-        } else if let Some(raw_token) = extract_bearer(header_str(&headers, AUTHORIZATION)) {
-            if let Ok(ctx) = authenticate_remote_bearer(&state.disp, raw_token, now_ms).await {
-                if state
-                    .disp
-                    .check_decision_project_scope(&ctx, &dec_id)
-                    .is_ok()
+    if let Some(disp) = state.service.ready_dispatcher() {
+        if let Some((dec_id, place)) = parse_decision_place_visit(clean_path, uri.query()) {
+            if let Some(ctx) = cookie_auth {
+                if disp.check_decision_project_scope(&ctx, &dec_id).is_ok() {
+                    disp.record_opened_place(&ctx.actor_id, &dec_id, &place);
+                }
+            } else if let Some(raw_token) = extract_bearer(header_str(&headers, AUTHORIZATION)) {
+                if let Ok(ctx) = authenticate_remote_bearer(&state.service, raw_token, now_ms).await
                 {
-                    state
-                        .disp
-                        .record_opened_place(&ctx.actor_id, &dec_id, &place);
+                    if disp.check_decision_project_scope(&ctx, &dec_id).is_ok() {
+                        disp.record_opened_place(&ctx.actor_id, &dec_id, &place);
+                    }
                 }
             }
         }
@@ -1358,7 +1425,7 @@ async fn authenticate_opened_places_actor(
     let now_ms = current_epoch_ms();
     if state.mode == ServerMode::Remote {
         if let Some(raw_token) = extract_bearer(header_str(headers, AUTHORIZATION)) {
-            return authenticate_remote_bearer(&state.disp, raw_token, now_ms)
+            return authenticate_remote_bearer(&state.service, raw_token, now_ms)
                 .await
                 .map_err(|err| {
                     json_vec_response(
@@ -1370,7 +1437,7 @@ async fn authenticate_opened_places_actor(
     }
     if let Some(c) = jar.get(WEB_SESSION_COOKIE_NAME) {
         if let Ok((_, ctx)) = state
-            .disp
+            .service
             .web_sessions()
             .authenticate_session_id(c.value(), now_ms)
         {
@@ -1464,20 +1531,21 @@ async fn handle_opened_places_get_inner(
             b"{\"error\":\"invalid decision_id\"}",
         );
     };
-    if let Err(err) = state.disp.check_decision_project_scope(&auth, &dec_id) {
+    let Some(disp) = state.service.ready_dispatcher() else {
+        return maintenance_service_unavailable_response(state.service.maintenance_reason());
+    };
+    if let Err(err) = disp.check_decision_project_scope(&auth, &dec_id) {
         return json_vec_response(
             StatusCode::FORBIDDEN,
             serde_json::to_vec(&err).unwrap_or_default(),
         );
     }
     let places: Vec<String> = match target_ext {
-        Some((prov, ext)) => state
-            .disp
+        Some((prov, ext)) => disp
             .opened_places_for_actor("", Some(prov), Some(ext), &dec_id)
             .into_iter()
             .collect(),
-        None => state
-            .disp
+        None => disp
             .opened_places_for_actor(&auth.actor_id, None, None, &dec_id)
             .into_iter()
             .collect(),
@@ -1541,7 +1609,10 @@ async fn handle_opened_places_post_inner(
             b"{\"error\":\"invalid decision_id\"}",
         );
     };
-    if let Err(err) = state.disp.check_decision_project_scope(&auth, &dec_id) {
+    let Some(disp) = state.service.ready_dispatcher() else {
+        return maintenance_service_unavailable_response(state.service.maintenance_reason());
+    };
+    if let Err(err) = disp.check_decision_project_scope(&auth, &dec_id) {
         return json_vec_response(
             StatusCode::FORBIDDEN,
             serde_json::to_vec(&err).unwrap_or_default(),
@@ -1553,22 +1624,14 @@ async fn handle_opened_places_post_inner(
     }
     let places: Vec<String> = match target_ext {
         Some((prov, ext)) => {
-            state
-                .disp
-                .record_opened_place_for_external(prov, ext, &dec_id, place);
-            state
-                .disp
-                .opened_places_for_actor("", Some(prov), Some(ext), &dec_id)
+            disp.record_opened_place_for_external(prov, ext, &dec_id, place);
+            disp.opened_places_for_actor("", Some(prov), Some(ext), &dec_id)
                 .into_iter()
                 .collect()
         }
         None => {
-            state
-                .disp
-                .record_opened_place(&auth.actor_id, &dec_id, place);
-            state
-                .disp
-                .opened_places_for_actor(&auth.actor_id, None, None, &dec_id)
+            disp.record_opened_place(&auth.actor_id, &dec_id, place);
+            disp.opened_places_for_actor(&auth.actor_id, None, None, &dec_id)
                 .into_iter()
                 .collect()
         }
@@ -1723,10 +1786,19 @@ fn is_trusted_proxy(peer_ip: IpAddr, trusted_proxies: &[IpNet]) -> bool {
 }
 
 async fn authenticate_remote_bearer(
-    disp: &Arc<Dispatcher>,
+    service: &Arc<DaemonService>,
     raw_token: &str,
     now_ms: i64,
 ) -> Result<AuthContext, ProtocolError> {
+    let Some(disp) = service.ready_dispatcher() else {
+        return Err(ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("migration_required"),
+            service
+                .maintenance_reason()
+                .unwrap_or_else(|| "pending storage migration required".to_string()),
+        ));
+    };
     if !raw_token.starts_with("ytk_") && OidcVerifier::looks_like_jwt(raw_token) {
         if let Some(oidc) = disp.oidc_verifier() {
             return oidc.verify_bearer(raw_token, now_ms).await;
@@ -1736,20 +1808,20 @@ async fn authenticate_remote_bearer(
 }
 
 async fn authenticate_ws(
-    disp: &Arc<Dispatcher>,
+    service: &Arc<DaemonService>,
     bearer: Option<&str>,
     jar: &CookieJar,
     now_ms: i64,
 ) -> Result<(AuthContext, Option<crate::auth::WebSocketSessionGuard>), ProtocolError> {
     if let Some(raw_token) = bearer {
-        let auth = authenticate_remote_bearer(disp, raw_token, now_ms).await?;
+        let auth = authenticate_remote_bearer(service, raw_token, now_ms).await?;
         return Ok((auth, None));
     }
     if let Some(cookie) = jar.get(WEB_SESSION_COOKIE_NAME) {
-        let (sess_hash, auth) = disp
+        let (sess_hash, auth) = service
             .web_sessions()
             .authenticate_session_id(cookie.value(), now_ms)?;
-        let guard = disp.web_sessions().track_ws(sess_hash);
+        let guard = service.web_sessions().track_ws(sess_hash);
         return Ok((auth, guard));
     }
     Err(ProtocolError::new(

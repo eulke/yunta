@@ -1,7 +1,6 @@
 {
   "$defs": {
     "AcceptedDeviation": {
-      "additionalProperties": false,
       "description": "Criterion accepted by a person without passing evidence, listed first in every [`Receipt`].",
       "properties": {
         "accepted_by": {
@@ -41,7 +40,6 @@
       "type": "string"
     },
     "KnowledgePin": {
-      "additionalProperties": false,
       "description": "Pinned provenance record for one knowledge source consulted during a run.",
       "properties": {
         "doc_count": {
@@ -79,7 +77,6 @@
       "type": "string"
     },
     "ReceiptSession": {
-      "additionalProperties": false,
       "description": "Provider and confinement summary recorded per session in a [`Receipt`].",
       "properties": {
         "model": {
@@ -119,7 +116,6 @@
       "type": "integer"
     },
     "TokenTotals": {
-      "additionalProperties": false,
       "description": "Four-counter raw token usage plus cost-weighted normalized total.",
       "properties": {
         "cache_read": {
@@ -159,7 +155,6 @@
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "additionalProperties": false,
   "description": "Typed evidence receipt covering a run up to sequence `through`.",
   "properties": {
     "accepted_without_evidence": {

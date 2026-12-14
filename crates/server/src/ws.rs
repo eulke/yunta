@@ -14,7 +14,8 @@ use yunta_protocol::methods::{InitializeParams, SubscribeParams};
 use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcId, RpcResponse};
 
 use crate::auth::{AuthContext, WebSocketSessionGuard};
-use crate::dispatch::{build_initial_subscription_frames, notification_matches, Dispatcher};
+use crate::dispatch::notification_matches;
+use crate::maintenance::DaemonService;
 
 /// Maximum accepted WebSocket payload length per message (4 MiB).
 pub const MAX_WS_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
@@ -23,19 +24,19 @@ pub const MAX_WS_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 /// until client close or daemon shutdown.
 pub async fn serve_axum_ws(
     socket: WebSocket,
-    disp: Arc<Dispatcher>,
+    service: Arc<DaemonService>,
     auth: AuthContext,
     _session_guard: Option<WebSocketSessionGuard>,
 ) {
     // Active client accounting is already tracked for the entire connection by `TrackingAcceptor`.
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let mut conn_shutdown = disp.subscribe_shutdown();
-    let mut notif_rx = disp.subscribe_notifications();
+    let mut conn_shutdown = service.subscribe_shutdown();
+    let mut notif_rx = service.subscribe_notifications();
     let mut subscribed: HashSet<String> = HashSet::new();
     let mut surface = Surface::Web;
 
     loop {
-        if disp.is_shutting_down() {
+        if service.is_shutting_down() {
             // best-effort: notify client cleanly on daemon shutdown.
             let _ = ws_tx.send(Message::Close(None)).await;
             break;
@@ -89,7 +90,7 @@ pub async fn serve_axum_ws(
                                     .then(|| serde_json::from_value::<SubscribeParams>(req.params.clone()).ok())
                                     .flatten();
                                 let call_surface = pending_init.as_ref().map_or(surface, |i| i.surface);
-                                let resp = disp.handle_with_auth(req, call_surface, &auth).await;
+                                let resp = service.handle_with_auth(req, call_surface, &auth).await;
                                 if resp.error.is_none() {
                                     if let Some(init) = pending_init {
                                         surface = init.surface;
@@ -112,7 +113,7 @@ pub async fn serve_axum_ws(
                             break;
                         }
                         if let Some(sub) = post_subscribe {
-                            let initial = build_initial_subscription_frames(&disp, &sub);
+                            let initial = service.build_initial_subscription_frames(&sub);
                             for notif in initial {
                                 let raw = serde_json::to_string(&notif).unwrap_or_default();
                                 if ws_tx.send(Message::Text(raw.into())).await.is_err() {

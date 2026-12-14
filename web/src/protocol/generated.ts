@@ -90,6 +90,13 @@ export type AdoptionStatusView = {
 
 export type AnyValue = unknown;
 
+export type AppliedMigrationView = {
+  backup_path?: string | null | undefined;
+  detail: string;
+  domain: MigrationDomain;
+  id: string;
+};
+
 export type AskPolicy = "when_needed" | "always";
 
 export type AuditExportPage = {
@@ -296,6 +303,7 @@ export type DaemonStatusView = {
   failed_deliveries?: number | undefined;
   instance_id?: string | null | undefined;
   live_runs: number;
+  maintenance_reason?: string | null | undefined;
   sandbox_backend: string;
   socket_path: string;
   uptime_secs: number;
@@ -522,6 +530,7 @@ export type EventBody = {
   inputs?: Record<string, string> | undefined;
   kind: "run_created";
   project: ProjectId;
+  spend_project?: string | null | undefined;
   work_item_fingerprint?: string | null | undefined;
   workflow: WorkflowName;
   workflow_digest: Digest;
@@ -1076,6 +1085,7 @@ export type InitializeResult = {
   capabilities: Array<Capability>;
   exe_fingerprint?: string | null | undefined;
   exe_path?: string | null | undefined;
+  maintenance_reason?: string | null | undefined;
   protocol_version: number;
   role: Role;
   server_version: string;
@@ -1446,6 +1456,39 @@ export type MetricsSummaryView = {
   quality_rework?: QualityReworkMetrics | null | undefined;
 };
 
+export type MigrationApplyParams = {
+  expected_revisions?: Record<string, string> | undefined;
+  ids?: Array<string> | undefined;
+  include_advisory?: boolean | undefined;
+};
+
+export type MigrationApplyResult = {
+  applied: Array<AppliedMigrationView>;
+  maintenance_cleared: boolean;
+  ok: boolean;
+  remaining: Array<PendingMigrationView>;
+};
+
+export type MigrationDomain = "store_schema" | "store_projections" | "policy_state" | "config_yaml" | "workflow_yaml" | "packs_lock";
+
+export type MigrationPlanParams = {
+  domain?: MigrationDomain | null | undefined;
+};
+
+export type MigrationPlanView = {
+  items: Array<PendingMigrationView>;
+  maintenance_mode: boolean;
+  projection_version: number;
+  ready: boolean;
+  schema_version: number;
+  supported_projection_version: number;
+  supported_schema_version: number;
+};
+
+export type MigrationRisk = "derived_rebuild" | "schema_repair" | "policy_reset" | "user_file_edit";
+
+export type MigrationSeverity = "blocking" | "advisory";
+
 export type NamingContext = {
   edit_id?: string | null | undefined;
   project_slug: string;
@@ -1632,6 +1675,19 @@ export type PartDiffState = "new" | "stands" | "changed" | "gone" | "settled";
 export type Passage = {
   end: number;
   start: number;
+};
+
+export type PendingMigrationView = {
+  backup_path?: string | null | undefined;
+  domain: MigrationDomain;
+  expected_revision?: string | null | undefined;
+  id: string;
+  preview: string;
+  reversible: boolean;
+  risk: MigrationRisk;
+  severity: MigrationSeverity;
+  summary: string;
+  target: string;
 };
 
 export type PermissionsConfig = {
@@ -2581,6 +2637,8 @@ export const PROTOCOL_METHODS = [
   "daemon.rebuild",
   "daemon.backup",
   "daemon.diagnose",
+  "migration.plan",
+  "migration.apply",
   "box.run",
   "token.create",
   "token.list",
@@ -2983,6 +3041,18 @@ export interface MethodMap {
   "daemon.diagnose": {
     params: DiagnoseParams;
     result: DiagnoseBundle;
+    minRole: "admin";
+    errors: ProtocolErrorCode;
+  };
+  "migration.plan": {
+    params: MigrationPlanParams;
+    result: MigrationPlanView;
+    minRole: "viewer";
+    errors: ProtocolErrorCode;
+  };
+  "migration.apply": {
+    params: MigrationApplyParams;
+    result: MigrationApplyResult;
     minRole: "admin";
     errors: ProtocolErrorCode;
   };

@@ -40,6 +40,7 @@ fn main() -> ExitCode {
             given_gates: BTreeMap::new(),
             work_item_fingerprint: None,
             effective_level: None,
+            spend_project: None,
         },
     };
     if store.append(&init).is_err() {

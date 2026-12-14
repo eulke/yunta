@@ -81,6 +81,14 @@ impl ControlStore {
         matches!(self, Self::Postgres(_))
     }
 
+    /// Reads the live `(schema_version, projection_version)` metadata stored in the control store.
+    pub fn schema_and_projection_versions(&self) -> Result<(u32, u32), StoreError> {
+        match self {
+            Self::Sqlite(s) => s.schema_and_projection_versions(),
+            Self::Postgres(p) => p.schema_and_projection_versions(),
+        }
+    }
+
     /// Returns a reference to the underlying [`PostgresStore`] when active.
     #[must_use]
     pub fn as_postgres(&self) -> Option<&PostgresStore> {
@@ -872,6 +880,10 @@ impl ControlStore {
 
     pub fn load_policy_bundle_json(&self) -> Result<Option<String>, StoreError> {
         dispatch_store!(self, load_policy_bundle_json())
+    }
+
+    pub fn clear_policy_bundle_json(&self) -> Result<(), StoreError> {
+        dispatch_store!(self, clear_policy_bundle_json())
     }
 
     pub fn record_spend_cents(

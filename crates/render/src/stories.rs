@@ -381,6 +381,7 @@ pub fn all_stories() -> Vec<Story> {
                 instance_id: None,
                 active_clients: 1,
                 failed_deliveries: 0,
+                maintenance_reason: None,
             }),
         },
         Story {

@@ -266,6 +266,10 @@ pub enum Method {
     DaemonBackup,
     #[serde(rename = "daemon.diagnose")]
     DaemonDiagnose,
+    #[serde(rename = "migration.plan")]
+    MigrationPlan,
+    #[serde(rename = "migration.apply")]
+    MigrationApply,
     #[serde(rename = "box.run")]
     BoxRun,
 
@@ -463,6 +467,8 @@ impl Method {
         Self::DaemonRebuild,
         Self::DaemonBackup,
         Self::DaemonDiagnose,
+        Self::MigrationPlan,
+        Self::MigrationApply,
         Self::BoxRun,
         Self::TokenCreate,
         Self::TokenList,
@@ -586,6 +592,8 @@ impl Method {
             Self::DaemonRebuild => "daemon.rebuild",
             Self::DaemonBackup => "daemon.backup",
             Self::DaemonDiagnose => "daemon.diagnose",
+            Self::MigrationPlan => "migration.plan",
+            Self::MigrationApply => "migration.apply",
             Self::BoxRun => "box.run",
             Self::TokenCreate => "token.create",
             Self::TokenList => "token.list",
@@ -700,6 +708,7 @@ impl Method {
             | Self::ConfigGet
             | Self::ConfigCheck
             | Self::DaemonStatus
+            | Self::MigrationPlan
             | Self::ScheduleList
             | Self::EventsSince
             | Self::WebhookList
@@ -763,6 +772,7 @@ impl Method {
             | Self::DaemonRebuild
             | Self::DaemonBackup
             | Self::DaemonDiagnose
+            | Self::MigrationApply
             | Self::BoxRun
             | Self::TokenCreate
             | Self::TokenList
@@ -815,6 +825,8 @@ pub struct InitializeResult {
     pub exe_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exe_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance_reason: Option<String>,
 }
 
 /// Parameters for `subscribe` and `unsubscribe`.
@@ -1352,6 +1364,14 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
         Method::DaemonDiagnose => (
             schema_val::<DiagnoseParams>(),
             schema_val::<DiagnoseBundle>(),
+        ),
+        Method::MigrationPlan => (
+            schema_val::<crate::views::MigrationPlanParams>(),
+            schema_val::<crate::views::MigrationPlanView>(),
+        ),
+        Method::MigrationApply => (
+            schema_val::<crate::views::MigrationApplyParams>(),
+            schema_val::<crate::views::MigrationApplyResult>(),
         ),
         Method::BoxRun => (schema_val::<BoxRunParams>(), schema_val::<BoxRunResult>()),
         Method::TokenCreate => (

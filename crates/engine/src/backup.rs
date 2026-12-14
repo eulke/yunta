@@ -370,7 +370,7 @@ fn commit_staged_restore(stage_dir: &Path, data_dir: &Path) -> Result<(), Protoc
         }
     }
 
-    // 3. Install `signing.key` when present in backup.
+    // 3. Install `signing.key` when present in backup, or remove stale `signing.key` when absent.
     if has_staged_key {
         if fs::symlink_metadata(&live_key).is_ok() {
             if let Err(err) = fs::rename(&live_key, &prev_key) {
@@ -381,6 +381,11 @@ fn commit_staged_restore(stage_dir: &Path, data_dir: &Path) -> Result<(), Protoc
         }
         if let Err(err) = fs::rename(&staged_key, &live_key) {
             rollback(moved_objects, true, moved_db, true, moved_key);
+            return Err(io_err(err));
+        }
+    } else if fs::symlink_metadata(&live_key).is_ok() {
+        if let Err(err) = fs::rename(&live_key, &prev_key) {
+            rollback(moved_objects, true, moved_db, true, false);
             return Err(io_err(err));
         }
     }

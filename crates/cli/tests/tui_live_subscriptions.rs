@@ -208,7 +208,8 @@ nodes:
         let sub_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             let sub_count = daemon
-                .dispatcher()
+                .ready_dispatcher()
+                .expect("ready dispatcher")
                 .audit()
                 .export(&yunta_protocol::methods::AuditExportParams::default())
                 .unwrap()
@@ -235,7 +236,10 @@ nodes:
             kind: "voice".into(),
             text: "Checking repository status live".into(),
         };
-        daemon.dispatcher().publish_voice(voice_msg);
+        daemon
+            .ready_dispatcher()
+            .expect("ready dispatcher")
+            .publish_voice(voice_msg);
 
         drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
             a.voice
@@ -342,7 +346,8 @@ nodes:
         let sync_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             let sync_done = daemon
-                .dispatcher()
+                .ready_dispatcher()
+                .expect("ready dispatcher")
                 .audit()
                 .export(&yunta_protocol::methods::AuditExportParams::default())
                 .unwrap()
@@ -600,7 +605,8 @@ nodes:
         srv_task.await.unwrap().unwrap();
 
         let audit = daemon
-            .dispatcher()
+            .ready_dispatcher()
+            .expect("ready dispatcher")
             .audit()
             .export(&yunta_protocol::methods::AuditExportParams::default())
             .unwrap();
