@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import { Popover } from "radix-ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
+import { ErrorBanner, LoadingSkeleton, MaintenanceNotice } from "../../components/StateNotice";
 import { Button, TonePill } from "../../components/ui";
 import {
   type DomainWasmEngine,
@@ -27,7 +27,7 @@ import { extractConflictFoundSha, hasMinimumRole, isConflictError } from "../../
 import type { ExpectedRevision, WorkflowPlace, WorkflowSourceView } from "../../protocol/generated";
 import {
   queryKeys,
-  useInitialize,
+  useMaintenanceState,
   useProjects,
   useRun,
   useRuns,
@@ -90,11 +90,11 @@ export function WorkflowStudioPage({
 }) {
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const initQuery = useInitialize();
-  const sourceQuery = useWorkflowSource(workflowName);
-  const projectsQuery = useProjects();
-  const runsQuery = useRuns(true);
-  const overlayRunQuery = useRun(search.run ?? "");
+  const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
+  const sourceQuery = useWorkflowSource(workflowName, undefined, workspaceReady);
+  const projectsQuery = useProjects(workspaceReady);
+  const runsQuery = useRuns(true, workspaceReady);
+  const overlayRunQuery = useRun(search.run ?? "", workspaceReady);
   const mutations = useWorkflowMutations();
 
   const canEdit = hasMinimumRole(initQuery.data?.role, "runner");
@@ -354,6 +354,14 @@ export function WorkflowStudioPage({
       },
     );
   };
+
+  if (maintenanceReason) {
+    return (
+      <main className="mx-auto w-full max-w-5xl px-4 py-8">
+        <MaintenanceNotice reason={maintenanceReason} />
+      </main>
+    );
+  }
 
   if (sourceQuery.isLoading && !yamlText) {
     return (

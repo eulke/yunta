@@ -1,7 +1,12 @@
 import { Link } from "@tanstack/react-router";
 import { ArrowRight, MessageSquare, Play } from "lucide-react";
 import { useState } from "react";
-import { EmptyState, ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
+import {
+  EmptyState,
+  ErrorBanner,
+  LoadingSkeleton,
+  MaintenanceNotice,
+} from "../../components/StateNotice";
 import { Button, TonePill } from "../../components/ui";
 import {
   decodeUlidTimestampMs,
@@ -11,7 +16,7 @@ import {
 } from "../../lib/format";
 import { hasMinimumRole } from "../../protocol/client";
 import type { DecisionSummaryView, RunView } from "../../protocol/generated";
-import { useInitialize, useRuns } from "../../protocol/queries";
+import { useMaintenanceState, useRuns } from "../../protocol/queries";
 import { StartRunDialog } from "../work/StartRunDialog";
 
 interface WaitingDecisionCard {
@@ -22,11 +27,11 @@ interface WaitingDecisionCard {
 const MAX_TODAY_DECISIONS = 3;
 
 export function TodayPage() {
-  const initQuery = useInitialize();
-  const runsQuery = useRuns(true);
+  const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
+  const runsQuery = useRuns(true, workspaceReady);
   const [startOpen, setStartOpen] = useState(false);
 
-  const canStart = hasMinimumRole(initQuery.data?.role, "runner");
+  const canStart = hasMinimumRole(initQuery.data?.role, "runner") && !maintenanceReason;
   const allRuns = runsQuery.data?.items ?? [];
   const activeRuns = allRuns.filter(
     (r) => r.status === "waiting" || r.status === "running" || r.status === "stopped",
@@ -78,6 +83,12 @@ export function TodayPage() {
         ) : null}
       </div>
 
+      {maintenanceReason ? (
+        <div className="mt-6">
+          <MaintenanceNotice reason={maintenanceReason} />
+        </div>
+      ) : null}
+
       {runsQuery.isError ? (
         <div className="mt-6">
           <ErrorBanner error={runsQuery.error} onRetry={() => void runsQuery.refetch()} />
@@ -85,7 +96,7 @@ export function TodayPage() {
       ) : null}
 
       <section aria-label="Waiting decisions" className="mt-6">
-        {runsQuery.isLoading ? (
+        {maintenanceReason ? null : runsQuery.isLoading ? (
           <LoadingSkeleton rows={2} label="Loading waiting decisions" />
         ) : visibleWaiting.length > 0 ? (
           <>
