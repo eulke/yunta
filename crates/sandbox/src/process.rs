@@ -292,9 +292,15 @@ impl ConfinedChild {
             // best-effort: reap zombie child.
             let _ = self.child.wait().await;
         }
+        // Clear root PID once reaped so `Drop` never signals a recycled PID.
+        self.pid = 0;
 
         for _ in 0..SWEEP_SETTLE_PASSES {
-            if sweep_marked_processes(&self.session_mark) == 0 {
+            let mark = self.session_mark.clone();
+            let killed = tokio::task::spawn_blocking(move || sweep_marked_processes(&mark))
+                .await
+                .unwrap_or(0);
+            if killed == 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(SWEEP_SETTLE_INTERVAL_MS)).await;

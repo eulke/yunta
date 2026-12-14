@@ -233,17 +233,27 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.status = RunStatus::Finished;
             state.outcome = Some(*outcome);
             state.receipt = Some(receipt.clone());
+            for ns in state.nodes.values_mut() {
+                ns.in_flight = false;
+            }
             state.open_decisions.clear();
             state.deadlines.clear();
             state.active_sessions.clear();
+            state.parked_sessions.clear();
+            state.active_environments.clear();
             state.writer_lease_held_by = None;
         }
         EventBody::RunClosed => {
             state.status = RunStatus::Closed;
+            for ns in state.nodes.values_mut() {
+                ns.in_flight = false;
+            }
             state.open_decisions.clear();
             state.deadlines.clear();
             state.active_leases.clear();
             state.active_sessions.clear();
+            state.parked_sessions.clear();
+            state.active_environments.clear();
             state.writer_lease_held_by = None;
         }
         EventBody::GrantRecorded { cap, amount } => {
@@ -508,6 +518,12 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                         let node_state = state.nodes.entry(closed.node.clone()).or_default();
                         node_state.in_flight = false;
                         node_state.last_failed = None;
+                        if closed.kind == DecisionKind::Cap {
+                            node_state.consecutive_failures = 0;
+                            if option.as_str() == "grant" && node_state.last_visit_was_routed {
+                                node_state.owed_by_route = true;
+                            }
+                        }
                         if state.writer_lease_held_by.as_ref() == Some(&closed.node) {
                             state.writer_lease_held_by = None;
                         }
@@ -635,4 +651,76 @@ fn cap_key(cap: CapKind) -> &'static str {
 /// Pure helper computing a deterministic [`StepId`] for a node visit step.
 pub fn step_id_for(node: &NodePath, visit: u32, kind: crate::id::StepKind, ordinal: u32) -> StepId {
     StepId::derive(node, visit, None, kind, ordinal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{Actor, DecisionKind, RunOutcome, Surface};
+    use crate::id::{DecisionId, Digest, RunId, Seq, SessionId, Timestamp};
+
+    #[test]
+    fn run_finished_and_run_closed_clear_in_flight_and_parked_sessions() {
+        let run = RunId::example();
+        let node = NodePath::parse("plan").unwrap();
+        let dec = DecisionId::example();
+        let sess = SessionId::example();
+
+        let mut base = RunState::default();
+        base.nodes.insert(
+            node.clone(),
+            NodeVisitState {
+                in_flight: true,
+                visits: 1,
+                ..NodeVisitState::default()
+            },
+        );
+        base.parked_sessions.insert(sess.clone(), dec.clone());
+        base.open_decisions.insert(
+            dec.clone(),
+            OpenDecision {
+                decision: dec,
+                node: node.clone(),
+                kind: DecisionKind::Questions,
+                menu: Vec::new(),
+                commit: None,
+                opened_at_seq: Seq::FIRST,
+                expires_at: None,
+                expiry_spent: false,
+                parked_session: Some(sess),
+                notes: BTreeMap::new(),
+            },
+        );
+
+        let finished = fold(
+            base.clone(),
+            &Event {
+                run: run.clone(),
+                seq: Seq::new(2).unwrap(),
+                at: Timestamp::from_millis(2),
+                actor: Actor::person("alice", Surface::Cli),
+                body: EventBody::RunFinished {
+                    outcome: RunOutcome::Delivered,
+                    receipt: Digest::example(),
+                },
+            },
+        );
+        assert_eq!(finished.status, RunStatus::Finished);
+        assert!(!finished.nodes[&node].in_flight);
+        assert!(finished.parked_sessions.is_empty());
+
+        let closed = fold(
+            base,
+            &Event {
+                run,
+                seq: Seq::new(2).unwrap(),
+                at: Timestamp::from_millis(2),
+                actor: Actor::person("alice", Surface::Cli),
+                body: EventBody::RunClosed,
+            },
+        );
+        assert_eq!(closed.status, RunStatus::Closed);
+        assert!(!closed.nodes[&node].in_flight);
+        assert!(closed.parked_sessions.is_empty());
+    }
 }

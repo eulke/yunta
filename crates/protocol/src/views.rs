@@ -55,6 +55,8 @@ pub struct RunView {
     pub receipt: Option<Digest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_recovery: Option<WorkerRecoveryView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item_fingerprint: Option<String>,
 }
 
 /// Folded summary of worker failover recovery after `worker_lost`.
@@ -498,12 +500,18 @@ pub struct WorkflowCheckView {
     pub diagnostics: Vec<WorkflowDiagnosticView>,
 }
 
-/// One diagnostic from `workflow.check`.
+/// One diagnostic from `workflow.check` or `config.check`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkflowDiagnosticView {
     pub rule: String,
     pub message: String,
     pub fix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length: Option<usize>,
 }
 
 /// Graph representation of a workflow for CLI/TUI/Web rendering.
@@ -546,6 +554,10 @@ pub struct DaemonStatusView {
     pub build_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exe_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
     #[serde(default)]
     pub active_clients: usize,
     #[serde(default)]

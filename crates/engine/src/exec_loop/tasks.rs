@@ -87,11 +87,12 @@ pub async fn execute_run_tasks(
             .as_ref()
             .or(checked.workflow.defaults.runner.as_ref()),
     );
-    let load_person_config = tasks_node
-        .loads
-        .or(checked.workflow.defaults.loads)
-        .unwrap_or(state.config.default_loads)
-        == LoadsPolicy::Person;
+    let load_person_config = !engine.is_remote_mode()
+        && tasks_node
+            .loads
+            .or(checked.workflow.defaults.loads)
+            .unwrap_or(state.config.default_loads)
+            == LoadsPolicy::Person;
 
     let mcp_hosts: Vec<String> = tasks_node
         .mcp

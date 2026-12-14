@@ -1143,14 +1143,43 @@ pub(crate) fn load_node_skills(
 
     let host_home = host_home_dir();
     let mut search_dirs: Vec<PathBuf> = vec![engine.project_root().join(".yunta").join("skills")];
+    let remote_mode = engine.is_remote_mode();
+    let canon_project_root = if remote_mode {
+        engine.project_root().canonicalize().ok()
+    } else {
+        None
+    };
     for p in &state.config.skills_paths {
-        search_dirs.push(expand_home_path(p, &host_home));
+        if remote_mode {
+            // In remote mode, allow only project-relative skill directories inside the project root.
+            let raw = Path::new(p);
+            if p.starts_with('~') || raw.is_absolute() {
+                continue;
+            }
+            if let (Some(root), Ok(canon_dir)) = (
+                canon_project_root.as_ref(),
+                engine.project_root().join(raw).canonicalize(),
+            ) {
+                if canon_dir.starts_with(root) {
+                    search_dirs.push(canon_dir);
+                }
+            }
+        } else {
+            let expanded = expand_home_path(p, &host_home);
+            if expanded.is_relative() {
+                search_dirs.push(engine.project_root().join(expanded));
+            } else {
+                search_dirs.push(expanded);
+            }
+        }
     }
-    let pack_roots: Vec<PathBuf> = vec![
+    let mut pack_roots: Vec<PathBuf> = vec![
         engine.project_root().join(".yunta").join("packs"),
         engine.project_root().join("packs"),
-        host_home.join(".yunta").join("packs"),
     ];
+    if !remote_mode {
+        pack_roots.push(engine.person_root().join("packs"));
+    }
 
     let mut out = Vec::new();
     for sk in skill_refs {
@@ -1928,6 +1957,115 @@ mod tests {
         assert!(
             !hydrated.posted_findings.contains(&f_node_a),
             "node A's finding must NOT leak into node B's posted_findings"
+        );
+    }
+
+    #[test]
+    fn load_node_skills_skips_person_packs_in_remote_mode() {
+        use std::sync::Arc;
+        use tempfile::TempDir;
+        use yunta_domain::check::{check_workflow, CheckContext};
+        use yunta_domain::config::Config;
+        use yunta_domain::fold::RunState;
+        use yunta_domain::id::SkillName;
+        use yunta_domain::workflow::{parse_workflow, SkillRef};
+        use yunta_domain::yaml::SourceSpan;
+        use yunta_forge::port::InMemoryForge;
+
+        let dir = TempDir::new().expect("tempdir");
+        let project = dir.path().join("project");
+        let person = dir.path().join("person");
+        let data = dir.path().join("data");
+        let outside_skills = dir.path().join("outside-skills");
+        std::fs::create_dir_all(project.join(".yunta/packs/proj-pack/skills/proj-skill")).unwrap();
+        std::fs::create_dir_all(project.join("custom-skills/rel-skill")).unwrap();
+        std::fs::create_dir_all(person.join("packs/person-pack/skills/secret-skill")).unwrap();
+        std::fs::create_dir_all(outside_skills.join("host-skill")).unwrap();
+        std::fs::write(
+            project.join(".yunta/packs/proj-pack/skills/proj-skill/SKILL.md"),
+            "project skill body",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("custom-skills/rel-skill/SKILL.md"),
+            "project relative skill body",
+        )
+        .unwrap();
+        std::fs::write(
+            person.join("packs/person-pack/skills/secret-skill/SKILL.md"),
+            "host person secret skill",
+        )
+        .unwrap();
+        std::fs::write(
+            outside_skills.join("host-skill/SKILL.md"),
+            "outside host skill body",
+        )
+        .unwrap();
+
+        let engine = Engine::open(
+            project,
+            person,
+            data,
+            Arc::new(InMemoryForge::new()),
+            Arc::new(|| yunta_domain::id::Timestamp::from_millis(1_700_000_000_000)),
+            false,
+        )
+        .expect("engine");
+
+        let wf = parse_workflow(
+            "version: 1\ndescription: Skill check\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  a:\n    kind: command\n    script: \"true\"\n",
+        )
+        .expect("workflow");
+        let cfg = Config {
+            skills_paths: vec![
+                "custom-skills".to_string(),
+                "../outside-skills".to_string(),
+                outside_skills.display().to_string(),
+            ],
+            ..Default::default()
+        };
+        let state = RunState {
+            config: cfg,
+            ..Default::default()
+        };
+        let checked = check_workflow(wf, &state.config, &CheckContext::default()).expect("checked");
+        let refs = vec![
+            SkillRef {
+                span: SourceSpan::default(),
+                name: SkillName::parse("proj-pack/proj-skill").expect("proj skill"),
+                when: None,
+            },
+            SkillRef {
+                span: SourceSpan::default(),
+                name: SkillName::parse("person-pack/secret-skill").expect("person skill"),
+                when: None,
+            },
+            SkillRef {
+                span: SourceSpan::default(),
+                name: SkillName::parse("rel-skill").expect("rel skill"),
+                when: None,
+            },
+            SkillRef {
+                span: SourceSpan::default(),
+                name: SkillName::parse("host-skill").expect("host skill"),
+                when: None,
+            },
+        ];
+
+        let local_skills = load_node_skills(&engine, &state, &checked, &refs, None);
+        assert_eq!(local_skills.len(), 4);
+        assert!(local_skills
+            .iter()
+            .any(|s| s.name == "person-pack/secret-skill"));
+        assert!(local_skills.iter().any(|s| s.name == "host-skill"));
+
+        engine.set_remote_mode(true);
+        let remote_skills = load_node_skills(&engine, &state, &checked, &refs, None);
+        let remote_names: Vec<&str> = remote_skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            remote_names,
+            vec!["proj-pack/proj-skill", "rel-skill"],
+            "remote mode must never load skills from host person_root/packs or outside-project skills_paths"
         );
     }
 }

@@ -73,7 +73,11 @@ fn setup_dispatcher(tmp: &Path, sock_name: &str) -> (std::path::PathBuf, Arc<Dis
 async fn exclusive_lock_prevents_second_bind_and_preserves_live_socket() {
     let tmp = TempDir::new().unwrap();
     let (sock, disp1) = setup_dispatcher(tmp.path(), "d.sock");
-    disp1.set_build_info(Some("build-one".into()), Some("/bin/yunta".into()));
+    disp1.set_build_info(
+        Some("build-one".into()),
+        Some("/bin/yunta".into()),
+        Some("fp:10:20:30:40:50".into()),
+    );
 
     let daemon1 = LocalDaemon::bind(sock.clone(), Arc::clone(&disp1))
         .await
@@ -88,10 +92,11 @@ async fn exclusive_lock_prevents_second_bind_and_preserves_live_socket() {
     assert_eq!(meta.pid, std::process::id());
     assert_eq!(meta.build_id.as_deref(), Some("build-one"));
     assert_eq!(meta.exe_path.as_deref(), Some("/bin/yunta"));
+    assert_eq!(meta.exe_fingerprint.as_deref(), Some("fp:10:20:30:40:50"));
     assert!(DaemonLock::is_locked(&sock));
 
     // Second lock attempt fails cleanly with AlreadyRunning WITHOUT truncating metadata or unlinking socket.
-    let second_meta = DaemonLockMetadata::current(Some("build-two".into()), None);
+    let second_meta = DaemonLockMetadata::current(Some("build-two".into()), None, None);
     let lock_err = match DaemonLock::try_acquire(&sock, &second_meta) {
         Ok(_) => panic!("second DaemonLock::try_acquire must fail"),
         Err(err) => err,
@@ -455,6 +460,7 @@ async fn remote_http_omits_build_id_and_exe_path_while_local_unix_exposes_them()
     disp.set_build_info(
         Some("yunta-0.1.0-abc123".into()),
         Some("/usr/local/bin/yunta".into()),
+        Some("fp:100:200:300:1:2".into()),
     );
 
     let daemon = LocalDaemon::bind(sock.clone(), Arc::clone(&disp))
@@ -476,6 +482,10 @@ async fn remote_http_omits_build_id_and_exe_path_while_local_unix_exposes_them()
         local.server_info().exe_path.as_deref(),
         Some("/usr/local/bin/yunta")
     );
+    assert_eq!(
+        local.server_info().exe_fingerprint.as_deref(),
+        Some("fp:100:200:300:1:2")
+    );
     let local_status: DaemonStatusView = serde_json::from_value(
         local
             .call_raw(Method::DaemonStatus.name(), json!({}))
@@ -487,6 +497,10 @@ async fn remote_http_omits_build_id_and_exe_path_while_local_unix_exposes_them()
     assert_eq!(
         local_status.exe_path.as_deref(),
         Some("/usr/local/bin/yunta")
+    );
+    assert_eq!(
+        local_status.exe_fingerprint.as_deref(),
+        Some("fp:100:200:300:1:2")
     );
 
     // Mint admin service token and connect via RemoteServer HTTP: MUST omit `build_id` & `exe_path`.
@@ -519,8 +533,10 @@ async fn remote_http_omits_build_id_and_exe_path_while_local_unix_exposes_them()
         .unwrap();
     let init_obj = raw_init_val.as_object().expect("initialize JSON object");
     assert!(
-        !init_obj.contains_key("build_id") && !init_obj.contains_key("exe_path"),
-        "remote initialize wire JSON must omit build_id and exe_path keys: {init_obj:?}"
+        !init_obj.contains_key("build_id")
+            && !init_obj.contains_key("exe_path")
+            && !init_obj.contains_key("exe_fingerprint"),
+        "remote initialize wire JSON must omit build_id, exe_path, and exe_fingerprint keys: {init_obj:?}"
     );
     let raw_init: InitializeResult = serde_json::from_value(raw_init_val).unwrap();
     assert_eq!(
@@ -531,6 +547,10 @@ async fn remote_http_omits_build_id_and_exe_path_while_local_unix_exposes_them()
         raw_init.exe_path, None,
         "remote initialize must omit exe_path"
     );
+    assert_eq!(
+        raw_init.exe_fingerprint, None,
+        "remote initialize must omit exe_fingerprint"
+    );
 
     let remote_status_val = http_client
         .call_raw(Method::DaemonStatus.name(), json!({}))
@@ -540,8 +560,10 @@ async fn remote_http_omits_build_id_and_exe_path_while_local_unix_exposes_them()
         .as_object()
         .expect("daemon.status JSON object");
     assert!(
-        !status_obj.contains_key("build_id") && !status_obj.contains_key("exe_path"),
-        "remote daemon.status wire JSON must omit build_id and exe_path keys: {status_obj:?}"
+        !status_obj.contains_key("build_id")
+            && !status_obj.contains_key("exe_path")
+            && !status_obj.contains_key("exe_fingerprint"),
+        "remote daemon.status wire JSON must omit build_id, exe_path, and exe_fingerprint keys: {status_obj:?}"
     );
     let remote_status: DaemonStatusView = serde_json::from_value(remote_status_val).unwrap();
     assert_eq!(
@@ -552,8 +574,154 @@ async fn remote_http_omits_build_id_and_exe_path_while_local_unix_exposes_them()
         remote_status.exe_path, None,
         "remote daemon.status must omit exe_path"
     );
+    assert_eq!(
+        remote_status.exe_fingerprint, None,
+        "remote daemon.status must omit exe_fingerprint"
+    );
 
     drop(local);
     remote.stop().await;
     daemon.stop().await;
+}
+
+#[tokio::test]
+async fn daemon_stop_only_if_idle_protects_clients_and_web_sessions_and_single_stream_connects_once(
+) {
+    use yunta_client::socket::{
+        connect_local_daemon_with_handoff, is_local_daemon_lock_held, wait_for_local_daemon_stop,
+        DaemonStopWait, LocalDaemonConnectOptions,
+    };
+    use yunta_protocol::error::ErrorCode;
+
+    let tmp = TempDir::new().unwrap();
+    let (sock, disp) = setup_dispatcher(tmp.path(), "idle-stop.sock");
+    let daemon = LocalDaemon::bind(sock.clone(), Arc::clone(&disp))
+        .await
+        .unwrap();
+
+    // 1. Single-stream connect observes `active_clients == 1` (never inflated by a dropped probe).
+    let opts = LocalDaemonConnectOptions {
+        socket_path: sock.clone(),
+        client_name: "cli".into(),
+        client_version: "0.1.0".into(),
+        surface: Surface::Cli,
+        auto_start: false,
+        auto_spawn_idle_exit: "5m".into(),
+        daemon_exe: None,
+        expected_build_id: None,
+        expected_exe_path: None,
+        expected_exe_fingerprint: None,
+        skip_upgrade_check: true,
+        allow_any_exe: false,
+    };
+    let (client1, _) = connect_local_daemon_with_handoff(&opts, || false)
+        .await
+        .unwrap();
+    let st: DaemonStatusView = serde_json::from_value(
+        client1
+            .call_raw(Method::DaemonStatus.name(), json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        st.active_clients, 1,
+        "single-stream connect must report active_clients == 1"
+    );
+
+    // 2. Second connected client causes `daemon.stop { only_if_idle: true }` to fail with Conflict (`daemon_busy`).
+    let client2 = UnixSocketClient::connect(&sock, "tui", "0.1.0", Surface::Tui)
+        .await
+        .unwrap();
+    let busy_err = client1
+        .call_raw(Method::DaemonStop.name(), json!({ "only_if_idle": true }))
+        .await
+        .expect_err("second active client must block only_if_idle stop");
+    assert_eq!(busy_err.code, ErrorCode::Conflict);
+    assert_eq!(busy_err.rule.as_deref(), Some("daemon_busy"));
+    assert!(!disp.is_shutting_down());
+    drop(client2);
+
+    let mut tick = tokio::time::interval(Duration::from_millis(15));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while disp.active_clients() > 1 {
+            tick.tick().await;
+        }
+    })
+    .await
+    .expect("second client should disconnect");
+
+    // 3. An active local web token/session also blocks `daemon.stop { only_if_idle: true }`.
+    let web_tok = client1
+        .call_raw(
+            Method::TokenCreate.name(),
+            json!({
+                "name": "open-web",
+                "role": "admin",
+                "purpose": "web",
+            }),
+        )
+        .await
+        .unwrap();
+    let tok_id = web_tok["meta"]["id"].as_str().unwrap().to_string();
+    let web_busy_err = client1
+        .call_raw(Method::DaemonStop.name(), json!({ "only_if_idle": true }))
+        .await
+        .expect_err("active local web token must block only_if_idle stop");
+    assert_eq!(web_busy_err.code, ErrorCode::Conflict);
+    assert_eq!(web_busy_err.rule.as_deref(), Some("daemon_busy"));
+    assert!(!disp.is_shutting_down());
+
+    // Revoke the pending web token so the daemon becomes atomically idle again.
+    client1
+        .call_raw(Method::TokenRevoke.name(), json!({ "id": tok_id }))
+        .await
+        .unwrap();
+
+    // 4. Now atomically idle (`live_runs == 0`, `active_clients == 1`, no web session) -> succeeds.
+    client1
+        .call_raw(Method::DaemonStop.name(), json!({ "only_if_idle": true }))
+        .await
+        .expect("idle daemon must honor only_if_idle stop");
+    assert!(disp.is_shutting_down());
+    drop(client1);
+    daemon.stop().await;
+
+    // 5. Supervisor KeepAlive PID replacement detection in `wait_for_local_daemon_stop`
+    //    plus `DaemonLock::try_acquire` surviving concurrent `is_local_daemon_lock_held` probes.
+    let sup_sock = tmp.path().join("supervisor.sock");
+    let sup_meta = DaemonLockMetadata::current(Some("sup-build".into()), None, None);
+    let _sup_lock = DaemonLock::try_acquire(&sup_sock, &sup_meta).unwrap();
+    assert!(is_local_daemon_lock_held(&sup_sock));
+    let outcome =
+        wait_for_local_daemon_stop(&sup_sock, Some(std::process::id() + 9999), || false).await;
+    assert_eq!(
+        outcome,
+        DaemonStopWait::RespawnedBySupervisor {
+            new_pid: std::process::id()
+        }
+    );
+
+    // Concurrent probes must not prevent `DaemonLock::try_acquire` from acquiring a free lock.
+    let probe_sock = tmp.path().join("probe-race.sock");
+    let lock_file = DaemonLock::lock_path_for(&probe_sock);
+    std::fs::write(&lock_file, "{}\n").unwrap();
+    let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop_flag);
+    let sock_bg = probe_sock.clone();
+    let prober = std::thread::spawn(move || {
+        while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = is_local_daemon_lock_held(&sock_bg);
+        }
+    });
+    let acquired = DaemonLock::try_acquire(
+        &probe_sock,
+        &DaemonLockMetadata::current(Some("race-ok".into()), None, None),
+    );
+    stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    prober.join().unwrap();
+    assert!(
+        acquired.is_ok(),
+        "DaemonLock::try_acquire must survive transient client lock probes"
+    );
 }

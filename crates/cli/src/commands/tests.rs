@@ -110,6 +110,7 @@ fn sample_run_view(status: RunStatus) -> RunView {
         pull_request: None,
         receipt: None,
         worker_recovery: None,
+        work_item_fingerprint: None,
     }
 }
 
@@ -183,6 +184,8 @@ fn typed_renderer_matches_real_views_and_rejects_mismatched_payloads() {
         socket_path: "/tmp/d.sock".into(),
         build_id: None,
         exe_path: None,
+        exe_fingerprint: None,
+        instance_id: None,
         active_clients: 1,
         failed_deliveries: 0,
     })
@@ -415,6 +418,8 @@ async fn doctor_checks_daemon_providers_and_config_together() {
         socket_path: "/tmp/yunta.sock".into(),
         build_id: None,
         exe_path: None,
+        exe_fingerprint: None,
+        instance_id: None,
         active_clients: 1,
         failed_deliveries: 0,
     })
@@ -561,23 +566,47 @@ fn draw_doc_emits_ansi_on_tty_and_plain_when_piped() {
 
 #[tokio::test]
 async fn open_prints_token_query_param_matching_server() {
-    let tx = RecordingTransport::new(json!({ "token": "web-tok-42" }));
-    let out = run_cli_with_context(
-        &argv(&["open", "01ARZ3NDEKTSV4RRFFQ69G5FAV"]),
-        &tx,
-        StreamContext::non_tty(),
-    )
-    .await;
-    assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
-    assert_eq!(
-        out.stdout.trim(),
-        "http://127.0.0.1:8443/?t=web-tok-42&next=/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV"
-    );
+    // Missing or empty `web_url` MUST fail closed in both human and `--json` modes (never fall back to 127.0.0.1:8443).
+    for payload in [
+        json!({ "token": "web-tok-42" }),
+        json!({ "token": "web-tok-42", "web_url": "   " }),
+    ] {
+        let tx = RecordingTransport::new(payload);
+        let out_human = run_cli_with_context(
+            &argv(&["open", "01ARZ3NDEKTSV4RRFFQ69G5FAV"]),
+            &tx,
+            StreamContext::non_tty(),
+        )
+        .await;
+        assert_ne!(out_human.exit_code, 0);
+        assert!(out_human.stdout.is_empty());
+        assert!(!out_human.stdout.contains("127.0.0.1:8443"));
+        assert!(!out_human.stderr.contains("127.0.0.1:8443"));
+        assert!(
+            out_human.stderr.contains("yunta daemon restart"),
+            "expected actionable restart guidance, got: {}",
+            out_human.stderr
+        );
 
-    // When the local daemon returns an ephemeral loopback `web_url`, prefer it directly.
+        let out_json = run_cli_with_context(
+            &argv(&["--json", "open", "01ARZ3NDEKTSV4RRFFQ69G5FAV"]),
+            &tx,
+            StreamContext::non_tty(),
+        )
+        .await;
+        assert_ne!(out_json.exit_code, 0);
+        assert!(out_json.stdout.is_empty());
+        assert!(!out_json.stderr.contains("127.0.0.1:8443"));
+        let err_payload: Value =
+            serde_json::from_str(&out_json.stderr).expect("valid JSON error on --json");
+        assert_eq!(err_payload["rule"], "local_web_unavailable");
+    }
+
+    // When the local daemon returns an ephemeral loopback `web_url`, print it cleanly.
     let tx_local = RecordingTransport::new(json!({
         "token": "web-tok-99",
-        "web_url": "http://127.0.0.1:54321/?t=web-tok-99"
+        "web_url": "http://127.0.0.1:54321/?t=web-tok-99",
+        "web_bundle_available": true
     }));
     let out_local = run_cli_with_context(
         &argv(&["open", "01ARZ3NDEKTSV4RRFFQ69G5FAV"]),
@@ -586,10 +615,44 @@ async fn open_prints_token_query_param_matching_server() {
     )
     .await;
     assert_eq!(out_local.exit_code, 0, "stderr: {}", out_local.stderr);
+    assert!(out_local.stderr.is_empty());
     assert_eq!(
         out_local.stdout.trim(),
         "http://127.0.0.1:54321/?t=web-tok-99&next=/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV"
     );
+
+    // When `web_bundle_available` is `false`, warn on stderr in human mode while keeping `--json` clean.
+    let tx_no_bundle = RecordingTransport::new(json!({
+        "token": "web-tok-100",
+        "web_url": "http://127.0.0.1:54321/?t=web-tok-100",
+        "web_bundle_available": false
+    }));
+    let out_warn = run_cli_with_context(
+        &argv(&["open", "01ARZ3NDEKTSV4RRFFQ69G5FAV"]),
+        &tx_no_bundle,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out_warn.exit_code, 0);
+    assert_eq!(
+        out_warn.stdout.trim(),
+        "http://127.0.0.1:54321/?t=web-tok-100&next=/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    );
+    assert!(
+        out_warn.stderr.contains("cargo xtask web") && out_warn.stderr.contains("YUNTA_WEB_DIST"),
+        "expected actionable bundle warning on stderr, got: {}",
+        out_warn.stderr
+    );
+    let out_json_ok = run_cli_with_context(
+        &argv(&["--json", "open", "01ARZ3NDEKTSV4RRFFQ69G5FAV"]),
+        &tx_no_bundle,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out_json_ok.exit_code, 0);
+    assert!(out_json_ok.stderr.is_empty());
+    let ok_payload: Value = serde_json::from_str(&out_json_ok.stdout).unwrap();
+    assert_eq!(ok_payload["web_bundle_available"], false);
 
     // Run IDs with reserved URL characters are percent-encoded inside `&next=`.
     let out_encoded = run_cli_with_context(
@@ -1360,5 +1423,36 @@ async fn delete_prune_and_graph_by_run_invoke_expected_rpc_methods() {
             Method::WorkflowGraph,
             json!({ "workflow": Value::Null, "run_id": run_id.short_id() })
         )]
+    );
+}
+
+#[tokio::test]
+async fn open_revokes_minted_web_token_via_meta_id_when_web_url_absent() {
+    let tx = RecordingTransport::new(json!({
+        "token": "yt_secret_unused",
+        "meta": {
+            "id": "tok-orphan-web",
+            "name": "web-open",
+            "role": "admin",
+            "purpose": "web",
+            "created_at_ms": 1_700_000_000_000i64
+        }
+    }));
+    let out = run_cli_with_context(&argv(&["open"]), &tx, StreamContext::non_tty()).await;
+    assert_ne!(
+        out.exit_code, 0,
+        "yunta open must fail closed without web_url"
+    );
+    assert!(
+        out.stderr.contains("local_web_unavailable") || out.stderr.contains("yunta daemon restart"),
+        "expected local_web_unavailable guidance: {}",
+        out.stderr
+    );
+    let calls = tx.recorded();
+    assert!(
+        calls.iter().any(|(m, p)| {
+            *m == Method::TokenRevoke && p == &json!({ "id": "tok-orphan-web" })
+        }),
+        "yunta open must revoke the newly issued token via meta.id when web_url is absent: {calls:?}"
     );
 }

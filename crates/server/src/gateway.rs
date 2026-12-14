@@ -37,6 +37,15 @@ const GATEWAY_CONNECT_TIMEOUT_SECS: u64 = 15;
 /// Also bounds a single malformed newline-free SSE event fed into the incremental usage parser.
 pub const MAX_GATEWAY_BUFFERED_BODY_BYTES: usize = 16 * 1024 * 1024;
 
+/// JWT issuer claim stamped on every issued gateway run token.
+const GATEWAY_JWT_ISSUER: &str = "yunta-gateway";
+
+/// JWT audience claim required when verifying gateway run tokens.
+const GATEWAY_JWT_AUDIENCE: &str = "yunta-model-gateway";
+
+/// Explicit token-use discriminator preventing confusion with other Ed25519-signed tokens.
+const GATEWAY_JWT_TOKEN_USE: &str = "gateway_run";
+
 /// Claims carried inside a short-lived RFC 7515 EdDSA JWT gateway run token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunTokenClaims {
@@ -53,8 +62,18 @@ pub struct RunTokenClaims {
 struct JwtPayload<'a> {
     #[serde(flatten)]
     claims: &'a RunTokenClaims,
+    iss: &'static str,
+    aud: &'static str,
+    token_use: &'static str,
     exp: i64,
     sub: &'a str,
+}
+
+#[derive(Deserialize)]
+struct VerifiedJwtPayload {
+    #[serde(flatten)]
+    claims: RunTokenClaims,
+    token_use: String,
 }
 
 /// Configuration for the optional included model gateway (`off` by default).
@@ -80,6 +99,25 @@ impl Default for GatewayConfig {
 }
 
 impl GatewayConfig {
+    /// Returns `true` when this gateway's configured `upstream_path` speaks the API
+    /// protocol expected by `provider_kind` (`"claude"` for `/messages` or `/v1/messages`;
+    /// `"codex"` / `"acp"` for `/responses`, `/v1/responses`, `/chat/completions`, or
+    /// `/v1/chat/completions`).
+    #[must_use]
+    pub fn serves_provider_kind(&self, provider_kind: &str) -> bool {
+        let p = self.upstream_path.trim().trim_end_matches('/');
+        let is_anthropic = p.ends_with("/messages") || p == "messages";
+        let is_openai = p.ends_with("/chat/completions")
+            || p == "chat/completions"
+            || p.ends_with("/responses")
+            || p == "responses";
+        match provider_kind {
+            "claude" => is_anthropic,
+            "codex" | "acp" => is_openai,
+            _ => false,
+        }
+    }
+
     /// Builds an enabled [`GatewayConfig`] from `YUNTA_GATEWAY_*` environment variables when
     /// `YUNTA_GATEWAY_UPSTREAM` is set and non-empty.
     #[must_use]
@@ -476,6 +514,26 @@ impl GatewayState {
             .unwrap_or(0)
     }
 
+    /// Returns whether `usage_by_run` already tracks an entry for `run_id`.
+    #[must_use]
+    pub fn has_run_usage_entry(&self, run_id: &str) -> bool {
+        self.usage_by_run
+            .lock()
+            .ok()
+            .is_some_and(|g| g.contains_key(run_id))
+    }
+
+    /// Seeds `usage_by_run` for `run_id` from durable persisted run spend on first access
+    /// after startup so daemon restarts never reset per-run token caps.
+    pub fn seed_run_usage_if_absent(&self, run_id: &str, persisted_used: u64) {
+        if let Ok(mut guard) = self.usage_by_run.lock() {
+            guard.entry(run_id.to_string()).or_insert(RunTokenBudget {
+                used: persisted_used,
+                in_flight: 0,
+            });
+        }
+    }
+
     /// Issues a standard RFC 7515 EdDSA JWT run token via `jsonwebtoken`
     /// (`<base64url(header)>.<base64url(claims)>.<base64url(ed25519_sig)>`).
     #[must_use]
@@ -490,6 +548,9 @@ impl GatewayState {
         header.kid = Some(kid.to_string());
         let payload = JwtPayload {
             claims,
+            iss: GATEWAY_JWT_ISSUER,
+            aud: GATEWAY_JWT_AUDIENCE,
+            token_use: GATEWAY_JWT_TOKEN_USE,
             exp: claims.expires_at_ms.div_euclid(1_000),
             sub: &claims.actor_id,
         };
@@ -548,27 +609,37 @@ impl GatewayState {
         })?;
         let mut validation = Validation::new(Algorithm::EdDSA);
         validation.validate_exp = false;
-        validation.required_spec_claims.clear();
+        validation.set_issuer(&[GATEWAY_JWT_ISSUER]);
+        validation.set_audience(&[GATEWAY_JWT_AUDIENCE]);
+        validation.required_spec_claims =
+            ["iss".to_string(), "aud".to_string()].into_iter().collect();
 
-        let token_data = jsonwebtoken::decode::<RunTokenClaims>(token, &decoding_key, &validation)
-            .map_err(|err| {
-                let rule = match err.kind() {
-                    jsonwebtoken::errors::ErrorKind::InvalidSignature => {
-                        "invalid_run_token_signature"
-                    }
-                    jsonwebtoken::errors::ErrorKind::InvalidAlgorithm
-                    | jsonwebtoken::errors::ErrorKind::InvalidAlgorithmName => {
-                        "invalid_run_token_alg"
-                    }
-                    _ => "invalid_run_token",
-                };
-                ProtocolError::new(
-                    ErrorCode::Unauthenticated,
-                    Some(rule),
-                    format!("gateway run token verification failed: {err}"),
-                )
-            })?;
-        let claims = token_data.claims;
+        let token_data = jsonwebtoken::decode::<VerifiedJwtPayload>(
+            token,
+            &decoding_key,
+            &validation,
+        )
+        .map_err(|err| {
+            let rule = match err.kind() {
+                jsonwebtoken::errors::ErrorKind::InvalidSignature => "invalid_run_token_signature",
+                jsonwebtoken::errors::ErrorKind::InvalidAlgorithm
+                | jsonwebtoken::errors::ErrorKind::InvalidAlgorithmName => "invalid_run_token_alg",
+                _ => "invalid_run_token",
+            };
+            ProtocolError::new(
+                ErrorCode::Unauthenticated,
+                Some(rule),
+                format!("gateway run token verification failed: {err}"),
+            )
+        })?;
+        if token_data.claims.token_use != GATEWAY_JWT_TOKEN_USE {
+            return Err(ProtocolError::new(
+                ErrorCode::Unauthenticated,
+                Some("invalid_run_token"),
+                "unexpected gateway JWT token_use claim",
+            ));
+        }
+        let claims = token_data.claims.claims;
         if let Some(ref header_kid) = header.kid {
             if !claims.key_id.is_empty() && header_kid != &claims.key_id {
                 return Err(ProtocolError::new(
@@ -616,6 +687,19 @@ impl GatewayState {
         passthrough_headers: &HeaderMap,
         now_ms: i64,
     ) -> Result<GatewayUpstreamResponse, ProtocolError> {
+        let claims = Self::verify_run_token(bearer_run_token, &keypair.public_key_bytes(), now_ms)?;
+        self.forward_request_stream_for_claims(&claims, body, passthrough_headers)
+            .await
+    }
+
+    /// Forwards a gateway request for already-verified [`RunTokenClaims`] after the caller
+    /// has confirmed the owning run is still live and seeded any persisted token spend.
+    pub async fn forward_request_stream_for_claims(
+        &self,
+        claims: &RunTokenClaims,
+        body: &[u8],
+        passthrough_headers: &HeaderMap,
+    ) -> Result<GatewayUpstreamResponse, ProtocolError> {
         let cfg = self.snapshot();
         if !cfg.enabled {
             return Err(ProtocolError::new(
@@ -625,8 +709,7 @@ impl GatewayState {
             ));
         }
         cfg.validate()?;
-        let claims = Self::verify_run_token(bearer_run_token, &keypair.public_key_bytes(), now_ms)?;
-        let budget_guard = self.validate_and_reserve_budget(&claims, body)?;
+        let budget_guard = self.validate_and_reserve_budget(claims, body)?;
 
         let url = build_upstream_url(&cfg.upstream_endpoint, &cfg.upstream_path);
         let client = match self.http.lock() {
@@ -752,7 +835,15 @@ impl GatewayState {
 
         let requested_max = extract_requested_max_tokens(obj)?;
 
-        let reserved = if claims.max_tokens > 0 {
+        if claims.max_tokens == 0 {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("gateway_token_cap_required"),
+                "gateway run token must specify a positive max_tokens cap",
+            ));
+        }
+
+        let reserved = {
             let mut guard = self.usage_by_run.lock().map_err(|_| {
                 ProtocolError::new(
                     ErrorCode::Internal,
@@ -788,8 +879,6 @@ impl GatewayState {
             let reserve = requested_max.unwrap_or(remaining);
             entry.in_flight = entry.in_flight.saturating_add(reserve);
             reserve
-        } else {
-            0
         };
 
         Ok(RunTokenBudgetGuard {
@@ -961,6 +1050,70 @@ mod tests {
             GatewayState::verify_run_token(&alg_hs, &kp.public_key_bytes(), 1_700_000_000_000)
                 .unwrap_err();
         assert_eq!(err_hs.rule.as_deref(), Some("invalid_run_token_alg"));
+
+        // Ed25519 JWT signed with the same keypair but wrong `iss`/`aud`/`token_use` MUST fail.
+        let mut hdr = Header::new(Algorithm::EdDSA);
+        hdr.typ = Some("JWT".to_string());
+        hdr.kid = Some("kid-1".to_string());
+        let pkcs8 = Zeroizing::new(kp.ed25519_pkcs8_der());
+        let enc_key = EncodingKey::from_ed_der(pkcs8.as_ref());
+        let wrong_use = jsonwebtoken::encode(
+            &hdr,
+            &json!({
+                "run_id": "run-1",
+                "actor_id": "alice",
+                "project": "default",
+                "allowed_models": ["claude-sonnet-4-6"],
+                "max_tokens": 1_000,
+                "expires_at_ms": 1_700_000_060_000i64,
+                "key_id": "kid-1",
+                "iss": "other-issuer",
+                "aud": "other-audience",
+                "token_use": "policy_bundle",
+                "exp": 1_700_000_060i64,
+                "sub": "alice",
+            }),
+            &enc_key,
+        )
+        .unwrap();
+        let wrong_err =
+            GatewayState::verify_run_token(&wrong_use, &kp.public_key_bytes(), 1_700_000_000_000)
+                .unwrap_err();
+        assert_eq!(wrong_err.code, ErrorCode::Unauthenticated);
+
+        // `max_tokens == 0` is refused fail-closed when reserving budget.
+        let gw = GatewayState::new();
+        let mut uncapped = claims.clone();
+        uncapped.max_tokens = 0;
+        let uncapped_err = gw
+            .validate_and_reserve_budget(&uncapped, br#"{"model":"claude-sonnet-4-6"}"#)
+            .err()
+            .expect("uncapped token must be refused");
+        assert_eq!(
+            uncapped_err.rule.as_deref(),
+            Some("gateway_token_cap_required")
+        );
+
+        // `serves_provider_kind` matches both slash-prefixed and relative upstream paths symmetrically.
+        for path in [
+            "/responses",
+            "responses",
+            "/v1/responses",
+            "/chat/completions",
+            "chat/completions",
+            "/v1/chat/completions",
+        ] {
+            let c = GatewayConfig {
+                upstream_path: path.to_string(),
+                ..GatewayConfig::default()
+            };
+            assert!(c.serves_provider_kind("codex"), "codex must match {path}");
+            assert!(c.serves_provider_kind("acp"), "acp must match {path}");
+            assert!(
+                !c.serves_provider_kind("claude"),
+                "claude must not match {path}"
+            );
+        }
 
         let forged_hdr = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT","kid":"kid-1"}"#);
         let alg_none = format!("{forged_hdr}.{payload_seg}.");

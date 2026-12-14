@@ -7021,6 +7021,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "url",
  "yunta-client",
  "yunta-domain",
  "yunta-engine",
@@ -7028,6 +7029,7 @@ dependencies = [
  "yunta-protocol",
  "yunta-render",
  "yunta-server",
+ "yunta-store",
  "yunta-testkit",
 ]
 
@@ -7189,6 +7191,7 @@ dependencies = [
  "jiff 1.1.1",
  "k8s-openapi",
  "kube",
+ "nix 0.32.0",
  "prometheus-client",
  "reflink-copy",
  "regex",

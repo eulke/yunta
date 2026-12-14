@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -143,6 +143,25 @@ impl DeliveryReplayCache {
                     path.display()
                 ))
             })?;
+            #[cfg(unix)]
+            {
+                let parent_dir = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let dir = std::fs::File::open(parent_dir).map_err(|e| {
+                    ProtocolError::internal(format!(
+                        "failed to open GitHub replay cache dir {}: {e}",
+                        parent_dir.display()
+                    ))
+                })?;
+                dir.sync_all().map_err(|e| {
+                    ProtocolError::internal(format!(
+                        "failed to fsync GitHub replay cache dir {}: {e}",
+                        parent_dir.display()
+                    ))
+                })?;
+            }
         }
         self.set.insert(delivery);
         self.order = next_order;
@@ -154,8 +173,8 @@ impl DeliveryReplayCache {
 struct BridgeState {
     config: GitHubBridgeConfig,
     client: Arc<Mutex<HttpClient>>,
-    /// Bidirectional correlation between GitHub issue/PR numbers and Yunta runs.
-    issue_to_run: Mutex<BTreeMap<u64, RunId>>,
+    /// Bidirectional correlation between `(owner/repo, issue/PR number)` and Yunta runs.
+    issue_to_run: Mutex<BTreeMap<(String, u64), RunId>>,
     run_to_issue: Arc<Mutex<BTreeMap<RunId, u64>>>,
     /// Processed `X-GitHub-Delivery` identifiers preventing duplicate PR sync replays.
     seen_deliveries: Mutex<DeliveryReplayCache>,
@@ -464,8 +483,6 @@ struct GhPullRequestHead {
 #[derive(Debug, Deserialize)]
 struct GhPrRepo {
     #[serde(default)]
-    fork: bool,
-    #[serde(default)]
     full_name: Option<String>,
 }
 
@@ -523,12 +540,43 @@ fn extract_run_marker(text: &str) -> Option<RunId> {
     RunId::parse(rest.get(..end)?.trim()).ok()
 }
 
+fn repo_key(owner: &str, repo: &str) -> String {
+    format!("{owner}/{repo}").to_ascii_lowercase()
+}
+
+fn pr_matches_repo_and_number(
+    pr: &yunta_protocol::views::PullRequestView,
+    expected_repo_key: &str,
+    number: u64,
+) -> bool {
+    if pr.number != number {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(&pr.url) else {
+        return false;
+    };
+    let mut segs = url.path_segments().into_iter().flatten();
+    let (Some(o), Some(r)) = (segs.next(), segs.next()) else {
+        return false;
+    };
+    format!("{o}/{r}").eq_ignore_ascii_case(expected_repo_key)
+}
+
 async fn resolve_run_for_issue_or_pr(
     state: &BridgeState,
+    owner: &str,
+    repo: &str,
     number: u64,
     body_hint: Option<&str>,
 ) -> Result<Option<RunId>, ProtocolError> {
-    if let Some(id) = state.issue_to_run.lock().await.get(&number).cloned() {
+    let rk = repo_key(owner, repo);
+    if let Some(id) = state
+        .issue_to_run
+        .lock()
+        .await
+        .get(&(rk.clone(), number))
+        .cloned()
+    {
         return Ok(Some(id));
     }
     if let Some(hint) = body_hint {
@@ -544,9 +592,13 @@ async fn resolve_run_for_issue_or_pr(
             if verified.is_some_and(|run| {
                 run.pull_request
                     .as_ref()
-                    .is_some_and(|pr| pr.number == number)
+                    .is_some_and(|pr| pr_matches_repo_and_number(pr, &rk, number))
             }) {
-                state.issue_to_run.lock().await.insert(number, id.clone());
+                state
+                    .issue_to_run
+                    .lock()
+                    .await
+                    .insert((rk, number), id.clone());
                 state.run_to_issue.lock().await.insert(id.clone(), number);
                 return Ok(Some(id));
             }
@@ -569,13 +621,13 @@ async fn resolve_run_for_issue_or_pr(
         if run
             .pull_request
             .as_ref()
-            .is_some_and(|pr| pr.number == number)
+            .is_some_and(|pr| pr_matches_repo_and_number(pr, &rk, number))
         {
             state
                 .issue_to_run
                 .lock()
                 .await
-                .insert(number, run.id.clone());
+                .insert((rk, number), run.id.clone());
             state
                 .run_to_issue
                 .lock()
@@ -702,7 +754,7 @@ async fn dispatch_github_webhook(
                         .issue_to_run
                         .lock()
                         .await
-                        .insert(issue.number, run_id.clone());
+                        .insert((repo_key(&owner, &repo), issue.number), run_id.clone());
                 }
                 res
             };
@@ -809,15 +861,21 @@ async fn dispatch_github_webhook(
                             .issue_to_run
                             .lock()
                             .await
-                            .insert(issue.number, run_id.clone());
+                            .insert((repo_key(&owner, &repo), issue.number), run_id.clone());
                     }
                     res
                 };
                 return Ok(json!({ "ok": true, "ingested": res }));
             }
 
-            let Some(run_id) =
-                resolve_run_for_issue_or_pr(state, issue.number, issue.body.as_deref()).await?
+            let Some(run_id) = resolve_run_for_issue_or_pr(
+                state,
+                &owner,
+                &repo,
+                issue.number,
+                issue.body.as_deref(),
+            )
+            .await?
             else {
                 return Err(ProtocolError::not_found(
                     "run",
@@ -867,18 +925,31 @@ async fn dispatch_github_webhook(
                     .commit(delivery.to_string())?;
                 return Ok(json!({ "ok": true, "ignored": "missing_pull_request" }));
             };
-            let is_fork = pr
-                .head
-                .as_ref()
-                .and_then(|h| h.repo.as_ref())
-                .is_some_and(|hr| {
-                    hr.fork
-                        || pr
+            let expected_repo = repo_key(&owner, &repo);
+            let is_fork = match pr.head.as_ref().and_then(|h| h.repo.as_ref()) {
+                // Deleted fork repositories omit `head.repo`; fail closed as a fork PR.
+                None => true,
+                Some(hr) => match hr
+                    .full_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    // Missing head repository name cannot prove same-repo origin; fail closed.
+                    None => true,
+                    Some(hf) => {
+                        let base_name = pr
                             .base
                             .as_ref()
                             .and_then(|b| b.repo.as_ref())
-                            .is_some_and(|br| br.full_name != hr.full_name)
-                });
+                            .and_then(|br| br.full_name.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&expected_repo);
+                        !hf.eq_ignore_ascii_case(base_name)
+                    }
+                },
+            };
             if is_fork {
                 state
                     .seen_deliveries
@@ -887,14 +958,21 @@ async fn dispatch_github_webhook(
                     .commit(delivery.to_string())?;
                 return Ok(json!({ "ok": true, "ignored": "fork_pull_request" }));
             }
-            let resolved =
-                match resolve_run_for_issue_or_pr(state, pr.number, pr.body.as_deref()).await {
-                    Ok(r) => r,
-                    Err(err) => {
-                        state.seen_deliveries.lock().await.abort(delivery);
-                        return Err(err);
-                    }
-                };
+            let resolved = match resolve_run_for_issue_or_pr(
+                state,
+                &owner,
+                &repo,
+                pr.number,
+                pr.body.as_deref(),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    state.seen_deliveries.lock().await.abort(delivery);
+                    return Err(err);
+                }
+            };
             let Some(run_id) = resolved else {
                 state
                     .seen_deliveries

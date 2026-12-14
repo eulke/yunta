@@ -9,7 +9,7 @@ use std::sync::Arc;
 use yunta_domain::cluster::{DeploymentStatusRecord, WorkerLeaseRecord, WorkerNodeRecord};
 use yunta_domain::event::{Actor, Event, EventBody, PublicEvent};
 use yunta_domain::fold::RunState;
-use yunta_domain::id::{Digest, RunId, RunRef, Seq, Timestamp};
+use yunta_domain::id::{DecisionId, Digest, RunId, RunRef, Seq, Timestamp};
 use yunta_domain::initiative::{InitiativeSpec, InitiativeView};
 use yunta_domain::learning::{LearningProposal, LearningSignal};
 use yunta_domain::merge_queue::{
@@ -858,6 +858,10 @@ impl ControlStore {
         dispatch_store!(self, get_run_project(run_id))
     }
 
+    pub fn get_run_status(&self, run_id: &str) -> Result<Option<String>, StoreError> {
+        dispatch_store!(self, get_run_status(run_id))
+    }
+
     pub fn save_policy_bundle_json(
         &self,
         bundle_json: &str,
@@ -916,6 +920,10 @@ impl EventStore for ControlStore {
 
     fn list_open_decisions(&self) -> Result<Vec<OpenDecisionRow>, StoreError> {
         dispatch_store!(self, list_open_decisions())
+    }
+
+    fn decision_run_id(&self, decision: &DecisionId) -> Result<Option<RunId>, StoreError> {
+        dispatch_store!(self, decision_run_id(decision))
     }
 
     fn record_object_ref(

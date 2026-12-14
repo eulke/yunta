@@ -4,7 +4,7 @@ Every run state in Yunta is derived strictly from the append-only SQLite event l
 
 ## Restarting or recovering the local daemon
 
-The local daemon listens on a `0600` Unix domain socket (`~/.yunta/daemon.sock` by default), acquires an exclusive `<socket>.lock` kernel lock before touching the socket or SQLite store, and starts on demand with an idle-exit window (`15m` by default) when a CLI or MCP client connects.
+The local daemon listens on a `0600` Unix domain socket (`~/.yunta/daemon.sock` by default), acquires an exclusive `<socket>.lock` kernel lock before touching the socket or SQLite store, and starts on demand (coordinated through `<socket>.spawn.lock`) with an idle-exit window (`15m` by default) when a CLI or MCP client connects.
 
 Inspect or manage the daemon:
 

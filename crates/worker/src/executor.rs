@@ -72,7 +72,12 @@ pub async fn execute_claimed_run(
     // 1. Materialize repository from the Control Plane's read-only git bundle (or initialize empty repo).
     if let Some(ref bundle_digest) = claim.source_bundle_digest {
         let bundle_bytes = runner
-            .download_blob_presigned(&run_id, lease_epoch, bundle_digest)
+            .download_blob_presigned(
+                &run_id,
+                lease_epoch,
+                bundle_digest,
+                crate::MAX_SOURCE_BUNDLE_BYTES,
+            )
             .await?;
         let bundle_file = temp_root.path().join("source.bundle");
         tokio::fs::write(&bundle_file, &bundle_bytes)
@@ -102,7 +107,12 @@ pub async fn execute_claimed_run(
     // 2. Restore prior portable checkpoint if this run was previously parked or rescheduled.
     if let Some(ref cp_digest) = claim.checkpoint_digest {
         let cp_raw = runner
-            .download_blob_presigned(&run_id, lease_epoch, cp_digest)
+            .download_blob_presigned(
+                &run_id,
+                lease_epoch,
+                cp_digest,
+                yunta_domain::cluster::MAX_CHECKPOINT_BYTES,
+            )
             .await?;
         let artifact: CheckpointArtifact = serde_json::from_slice(&cp_raw).map_err(|e| {
             ProtocolError::invalid(
@@ -118,12 +128,22 @@ pub async fn execute_claimed_run(
             ));
         }
         let bundle_bytes = runner
-            .download_blob_presigned(&run_id, lease_epoch, &artifact.bundle_digest)
+            .download_blob_presigned(
+                &run_id,
+                lease_epoch,
+                &artifact.bundle_digest,
+                yunta_domain::cluster::MAX_CHECKPOINT_BYTES,
+            )
             .await?;
         let patch_bytes = match &artifact.patch_digest {
             Some(pd) => Some(
                 runner
-                    .download_blob_presigned(&run_id, lease_epoch, pd)
+                    .download_blob_presigned(
+                        &run_id,
+                        lease_epoch,
+                        pd,
+                        yunta_domain::cluster::MAX_CHECKPOINT_BYTES,
+                    )
                     .await?,
             ),
             None => None,
@@ -131,7 +151,12 @@ pub async fn execute_claimed_run(
         let untracked_bytes = match &artifact.untracked_digest {
             Some(ud) => Some(
                 runner
-                    .download_blob_presigned(&run_id, lease_epoch, ud)
+                    .download_blob_presigned(
+                        &run_id,
+                        lease_epoch,
+                        ud,
+                        yunta_domain::cluster::MAX_CHECKPOINT_BYTES,
+                    )
                     .await?,
             ),
             None => None,
@@ -216,6 +241,7 @@ pub async fn execute_claimed_run(
 
     if !distilled.is_empty() {
         let preview = WorkerRunner::distill_step_output(&distilled, WORKER_VOICE_INLINE_BYTES);
+        let session_id = derive_worker_session_id(&run_id, lease_epoch);
         // best-effort: stream distilled step output to subscribed clients across pods.
         let _ = runner
             .stream_voice(
@@ -223,7 +249,7 @@ pub async fn execute_claimed_run(
                 lease_epoch,
                 VoiceMessage {
                     run_id: run_id.clone(),
-                    session_id: SessionId::example(),
+                    session_id,
                     seq: lease_epoch,
                     kind: "worker".to_string(),
                     text: preview,
@@ -324,6 +350,24 @@ async fn upload_and_record_checkpoint(
     Ok(built.artifact_digest)
 }
 
+fn derive_worker_session_id(run_id: &RunId, lease_epoch: u64) -> SessionId {
+    let digest =
+        Digest::of_bytes(format!("worker-session:{}:{lease_epoch}", run_id.as_str()).as_bytes());
+    let hex = digest
+        .as_str()
+        .strip_prefix("sha256:")
+        .unwrap_or(digest.as_str());
+    let ts_ms = hex
+        .get(..12)
+        .and_then(|s| u64::from_str_radix(s, 16).ok())
+        .unwrap_or(1_700_000_000_000);
+    let entropy = hex
+        .get(12..32)
+        .and_then(|s| u128::from_str_radix(s, 16).ok())
+        .unwrap_or(u128::from(lease_epoch));
+    SessionId::from_parts(ts_ms, entropy)
+}
+
 fn build_worker_confinement(
     workspace_dir: &Path,
     session_home: &Path,
@@ -335,6 +379,7 @@ fn build_worker_confinement(
 ) -> Confinement {
     let empty = BTreeMap::new();
     let session_mark = format!("yunta-worker-{}-e{lease_epoch}", run_id.as_str());
+    let step_id = format!("worker-e{lease_epoch}");
     let path_var = std::env::var("PATH").unwrap_or_else(|_| DEFAULT_CONFINED_PATH.to_string());
     let env = build_session_env(&SessionEnvSpec {
         home: session_home,
@@ -344,7 +389,7 @@ fn build_worker_confinement(
         user: "yunta-worker",
         shell: "/bin/sh",
         session_mark: &session_mark,
-        step_id: None,
+        step_id: Some(&step_id),
         pass_vars: &empty,
         provider_env: &empty,
         secrets: &empty,

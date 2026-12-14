@@ -1587,6 +1587,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 delegated_actor: None,
+                expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -2262,6 +2263,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 delegated_actor: None,
+                expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -2358,6 +2360,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 delegated_actor: None,
+                expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -2791,6 +2794,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 delegated_actor: None,
+                expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -2823,6 +2827,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 delegated_actor: None,
+                expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -3520,6 +3525,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 delegated_actor: None,
+                expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -3546,6 +3552,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 delegated_actor: None,
+                expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -3818,6 +3825,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 delegated_actor: None,
+                expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -4335,6 +4343,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 delegated_actor: None,
+                expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -4365,6 +4374,7 @@ nodes:
                 text: None,
                 answers: BTreeMap::new(),
                 delegated_actor: None,
+                expected_revision: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -4928,6 +4938,7 @@ nodes:
                     text: None,
                     answers: BTreeMap::new(),
                     delegated_actor: None,
+                    expected_revision: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -4985,6 +4996,7 @@ nodes:
                     text: None,
                     answers: BTreeMap::new(),
                     delegated_actor: None,
+                    expected_revision: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )

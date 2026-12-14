@@ -124,6 +124,12 @@
             },
             "type": "array"
           },
+          "exe_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "exe_path": {
             "type": [
               "string",
@@ -913,10 +919,34 @@
       "result_schema": {
         "$defs": {
           "WorkflowDiagnosticView": {
-            "description": "One diagnostic from `workflow.check`.",
+            "description": "One diagnostic from `workflow.check` or `config.check`.",
             "properties": {
+              "column": {
+                "format": "uint",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "fix": {
                 "type": "string"
+              },
+              "length": {
+                "format": "uint",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "line": {
+                "format": "uint",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "message": {
                 "type": "string"
@@ -2636,6 +2666,12 @@
           "usage": {
             "$ref": "#/$defs/UsageView"
           },
+          "work_item_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "worker_recovery": {
             "anyOf": [
               {
@@ -3814,6 +3850,12 @@
           "usage": {
             "$ref": "#/$defs/UsageView"
           },
+          "work_item_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "worker_recovery": {
             "anyOf": [
               {
@@ -4705,6 +4747,12 @@
               },
               "usage": {
                 "$ref": "#/$defs/UsageView"
+              },
+              "work_item_fingerprint": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "worker_recovery": {
                 "anyOf": [
@@ -6229,6 +6277,12 @@
           "usage": {
             "$ref": "#/$defs/UsageView"
           },
+          "work_item_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "worker_recovery": {
             "anyOf": [
               {
@@ -7461,6 +7515,12 @@
           "usage": {
             "$ref": "#/$defs/UsageView"
           },
+          "work_item_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "worker_recovery": {
             "anyOf": [
               {
@@ -8668,6 +8728,12 @@
           },
           "usage": {
             "$ref": "#/$defs/UsageView"
+          },
+          "work_item_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "worker_recovery": {
             "anyOf": [
@@ -10066,6 +10132,12 @@
           "usage": {
             "$ref": "#/$defs/UsageView"
           },
+          "work_item_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "worker_recovery": {
             "anyOf": [
               {
@@ -11243,6 +11315,12 @@
           },
           "usage": {
             "$ref": "#/$defs/UsageView"
+          },
+          "work_item_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "worker_recovery": {
             "anyOf": [
@@ -19609,6 +19687,14 @@
               }
             ]
           },
+          "expected_revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "option": {
             "$ref": "#/$defs/OptionId"
           },
@@ -20738,6 +20824,12 @@
           },
           "usage": {
             "$ref": "#/$defs/UsageView"
+          },
+          "work_item_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "worker_recovery": {
             "anyOf": [
@@ -22993,10 +23085,34 @@
       "result_schema": {
         "$defs": {
           "WorkflowDiagnosticView": {
-            "description": "One diagnostic from `workflow.check`.",
+            "description": "One diagnostic from `workflow.check` or `config.check`.",
             "properties": {
+              "column": {
+                "format": "uint",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "fix": {
                 "type": "string"
+              },
+              "length": {
+                "format": "uint",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "line": {
+                "format": "uint",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
               },
               "message": {
                 "type": "string"
@@ -23166,6 +23282,12 @@
               "null"
             ]
           },
+          "exe_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "exe_path": {
             "type": [
               "string",
@@ -23177,6 +23299,12 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "instance_id": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "live_runs": {
             "format": "uint",
@@ -23276,8 +23404,15 @@
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Empty parameter object for parameterless methods.",
-        "title": "EmptyParams",
+        "description": "Parameters for `daemon.stop`.",
+        "properties": {
+          "only_if_idle": {
+            "default": false,
+            "description": "When `true`, refuse shutdown with `Conflict` (`daemon_busy`) unless the daemon is\natomically idle (`live_runs == 0`, `active_clients <= 1`, and no active local web sessions).",
+            "type": "boolean"
+          }
+        },
+        "title": "DaemonStopParams",
         "type": "object"
       },
       "result_schema": {
@@ -23736,6 +23871,13 @@
           },
           "token": {
             "type": "string"
+          },
+          "web_bundle_available": {
+            "description": "Populated only on local `purpose == web` tokens to report whether the daemon has a built web bundle.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "web_url": {
             "description": "Optional loopback web URL returned when `purpose == web` starts the local web listener.",
@@ -24736,7 +24878,6 @@
                 "type": "integer"
               },
               "learning_writable_allow": {
-                "default": [],
                 "description": "Allowlist of knowledge source ids that automated learning proposals may write to (empty means any source marked writable).",
                 "items": {
                   "type": "string"
@@ -24924,6 +25065,13 @@
               },
               "signature_hex": {
                 "type": "string"
+              },
+              "signed_payload_json": {
+                "description": "Exact canonical JSON envelope that was signed, preserving signature verification across\nschema-added defaulted fields on `OrgPolicy`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -25123,7 +25271,6 @@
                 "type": "integer"
               },
               "learning_writable_allow": {
-                "default": [],
                 "description": "Allowlist of knowledge source ids that automated learning proposals may write to (empty means any source marked writable).",
                 "items": {
                   "type": "string"
@@ -25434,7 +25581,6 @@
                 "type": "integer"
               },
               "learning_writable_allow": {
-                "default": [],
                 "description": "Allowlist of knowledge source ids that automated learning proposals may write to (empty means any source marked writable).",
                 "items": {
                   "type": "string"
@@ -25622,6 +25768,13 @@
               },
               "signature_hex": {
                 "type": "string"
+              },
+              "signed_payload_json": {
+                "description": "Exact canonical JSON envelope that was signed, preserving signature verification across\nschema-added defaulted fields on `OrgPolicy`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -37262,6 +37415,12 @@
               },
               "usage": {
                 "$ref": "#/$defs/UsageView"
+              },
+              "work_item_fingerprint": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "worker_recovery": {
                 "anyOf": [

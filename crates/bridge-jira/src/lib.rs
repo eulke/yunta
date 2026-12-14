@@ -152,6 +152,12 @@ pub struct JiraWebhookEvent {
     /// Optional issue reporter org groups checked alongside the triggering actor.
     #[serde(default)]
     pub reporter_groups: Vec<String>,
+    /// Optional issue creator account type checked alongside actor and reporter.
+    #[serde(default)]
+    pub creator_account_type: Option<String>,
+    /// Optional issue creator org groups checked alongside actor and reporter.
+    #[serde(default)]
+    pub creator_groups: Vec<String>,
     #[serde(default)]
     pub comment_body: Option<String>,
     #[serde(default)]
@@ -350,14 +356,34 @@ pub fn parse_jira_webhook_payload(raw_body: &[u8]) -> Result<JiraWebhookEvent, P
         .unwrap_or_default();
 
     let reporter_obj = fields.get("reporter");
-    let reporter_account_type = reporter_obj.map(|r| {
-        r.get("accountType")
+    // Fail closed to `customer` when a native Jira issue webhook omits `fields.reporter`.
+    let reporter_account_type = Some(
+        reporter_obj
+            .and_then(|r| r.get("accountType"))
+            .and_then(Value::as_str)
+            .unwrap_or("customer")
+            .to_string(),
+    );
+    let reporter_groups: Vec<String> = reporter_obj
+        .and_then(|r| r.get("groups"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let creator_obj = fields.get("creator");
+    let creator_account_type = creator_obj.map(|c| {
+        c.get("accountType")
             .and_then(Value::as_str)
             .unwrap_or("customer")
             .to_string()
     });
-    let reporter_groups: Vec<String> = reporter_obj
-        .and_then(|r| r.get("groups"))
+    let creator_groups: Vec<String> = creator_obj
+        .and_then(|c| c.get("groups"))
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
@@ -397,6 +423,8 @@ pub fn parse_jira_webhook_payload(raw_body: &[u8]) -> Result<JiraWebhookEvent, P
         actor_groups,
         reporter_account_type,
         reporter_groups,
+        creator_account_type,
+        creator_groups,
         comment_body,
         has_bridge_property,
         run_id: None,
@@ -541,10 +569,20 @@ impl JiraBridge {
             if ev.position <= self.last_handled_position {
                 continue;
             }
-            let issue_key = issue_by_run
+            let mut issue_key = issue_by_run
                 .get(&ev.run_id)
                 .or_else(|| self.run_to_issue.get(&ev.run_id))
                 .cloned();
+            if issue_key.is_none() {
+                recover_jira_issue_mappings(
+                    &mut self.client,
+                    &self.config,
+                    &mut self.issue_to_run,
+                    &mut self.run_to_issue,
+                )
+                .await;
+                issue_key = self.run_to_issue.get(&ev.run_id).cloned();
+            }
             if let Some(key) = issue_key {
                 if let Some(action) =
                     build_jira_outbound_action(&mut self.client, &self.config, ev, &key).await?
@@ -652,7 +690,9 @@ fn bind_verified_jwt_actor(
     Ok(())
 }
 
-fn classify_jira_trust(config: &JiraBridgeConfig, ev: &JiraWebhookEvent) -> ContentTrust {
+/// Classifies whether an inbound Jira issue or comment webhook originates from an
+/// internal staff member or untrusted external reporter/creator/author.
+pub fn classify_jira_trust(config: &JiraBridgeConfig, ev: &JiraWebhookEvent) -> ContentTrust {
     let actor_trust = WorkItemEnvelope::trust_from_jira_account(
         &ev.actor_account_type,
         &ev.actor_groups,
@@ -661,17 +701,98 @@ fn classify_jira_trust(config: &JiraBridgeConfig, ev: &JiraWebhookEvent) -> Cont
     if actor_trust != ContentTrust::Internal {
         return ContentTrust::ExternalUntrusted;
     }
-    if let Some(ref reporter_type) = ev.reporter_account_type {
-        let reporter_trust = WorkItemEnvelope::trust_from_jira_account(
-            reporter_type,
-            &ev.reporter_groups,
+    let Some(ref reporter_type) = ev.reporter_account_type else {
+        return ContentTrust::ExternalUntrusted;
+    };
+    let reporter_trust = WorkItemEnvelope::trust_from_jira_account(
+        reporter_type,
+        &ev.reporter_groups,
+        &config.allowed_org_groups,
+    );
+    if reporter_trust != ContentTrust::Internal {
+        return ContentTrust::ExternalUntrusted;
+    }
+    if let Some(ref creator_type) = ev.creator_account_type {
+        let creator_trust = WorkItemEnvelope::trust_from_jira_account(
+            creator_type,
+            &ev.creator_groups,
             &config.allowed_org_groups,
         );
-        if reporter_trust != ContentTrust::Internal {
+        if creator_trust != ContentTrust::Internal {
             return ContentTrust::ExternalUntrusted;
         }
     }
     ContentTrust::Internal
+}
+
+/// Maximum entries retained in the negative non-Jira run cache to bound memory.
+const MAX_NON_JIRA_RUN_CACHE: usize = 4_096;
+
+/// Maximum pages scanned during one `recover_jira_issue_mappings` pass (`100` runs/page = `2,000` runs).
+const MAX_JIRA_RECOVERY_PAGES: usize = 20;
+
+/// Rebuilds `issue_to_run` / `run_to_issue` correlation maps after a bridge restart by paginating
+/// `run.list` (`all: true`) for runs whose durable `work_item_fingerprint` starts with `jira:<site_id>:`.
+/// Populates `run_to_issue` for all matching runs (including finished/closed runs so terminal outbound
+/// events still post comments and transitions) while preferring active runs for `issue_to_run`.
+async fn recover_jira_issue_mappings(
+    client: &mut HttpClient,
+    config: &JiraBridgeConfig,
+    issue_to_run: &mut BTreeMap<String, RunId>,
+    run_to_issue: &mut BTreeMap<RunId, String>,
+) -> bool {
+    let prefix = format!("jira:{}:", config.site_id);
+    let mut cursor: Option<String> = None;
+    let mut exhausted = false;
+    for _ in 0..MAX_JIRA_RECOVERY_PAGES {
+        let Ok(page) = client
+            .call::<_, yunta_protocol::views::Page<yunta_protocol::views::RunView>>(
+                "run.list",
+                &json!({
+                    "cursor": cursor,
+                    "limit": 100,
+                    "all": true,
+                }),
+            )
+            .await
+        else {
+            return false;
+        };
+        for run in page.items {
+            if let Some(fp) = run.work_item_fingerprint.as_deref() {
+                if let Some(issue_key) = fp.strip_prefix(&prefix) {
+                    if !issue_key.is_empty() {
+                        run_to_issue
+                            .entry(run.id.clone())
+                            .or_insert_with(|| issue_key.to_string());
+                        let is_active = matches!(
+                            run.status,
+                            yunta_domain::event::RunStatus::Running
+                                | yunta_domain::event::RunStatus::Waiting
+                        );
+                        if is_active {
+                            issue_to_run.insert(issue_key.to_string(), run.id);
+                        } else {
+                            issue_to_run.entry(issue_key.to_string()).or_insert(run.id);
+                        }
+                    }
+                }
+            }
+        }
+        if page.next_cursor.is_none() {
+            exhausted = true;
+            break;
+        }
+        cursor = page.next_cursor;
+    }
+    if !exhausted {
+        tracing::warn!(
+            site_id = %config.site_id,
+            max_pages = MAX_JIRA_RECOVERY_PAGES,
+            "Jira issue mapping recovery reached page limit before scanning all runs"
+        );
+    }
+    exhausted
 }
 
 async fn dispatch_jira_event(
@@ -712,16 +833,20 @@ async fn dispatch_jira_event(
                 return Ok(JiraWebhookOutcome::Ingested(res));
             }
             live_cmd => {
-                let run_id = ev
+                let mut resolved_run = ev
                     .run_id
                     .clone()
-                    .or_else(|| issue_to_run.get(&ev.issue_key).cloned())
-                    .ok_or_else(|| {
-                        ProtocolError::invalid(
-                            "missing_run_id",
-                            format!("no Yunta run associated with Jira issue `{}`", ev.issue_key),
-                        )
-                    })?;
+                    .or_else(|| issue_to_run.get(&ev.issue_key).cloned());
+                if resolved_run.is_none() {
+                    recover_jira_issue_mappings(client, config, issue_to_run, run_to_issue).await;
+                    resolved_run = issue_to_run.get(&ev.issue_key).cloned();
+                }
+                let run_id = resolved_run.ok_or_else(|| {
+                    ProtocolError::invalid(
+                        "missing_run_id",
+                        format!("no Yunta run associated with Jira issue `{}`", ev.issue_key),
+                    )
+                })?;
                 let verb = bridge_command_verb(&live_cmd).to_string();
                 let delegated = DelegatedActor {
                     provider: "jira".to_string(),
@@ -976,7 +1101,7 @@ async fn deliver_jira_action(
 struct JiraServerState {
     config: JiraBridgeConfig,
     client: Arc<Mutex<HttpClient>>,
-    issue_to_run: Mutex<BTreeMap<String, RunId>>,
+    issue_to_run: Arc<Mutex<BTreeMap<String, RunId>>>,
     run_to_issue: Arc<Mutex<BTreeMap<RunId, String>>>,
 }
 
@@ -1015,11 +1140,13 @@ impl JiraBridgeServer {
         })?;
 
         let client_arc = Arc::new(Mutex::new(client));
+        let issue_to_run = Arc::new(Mutex::new(BTreeMap::new()));
         let run_to_issue = Arc::new(Mutex::new(BTreeMap::new()));
+        let issue_to_run_poll = Arc::clone(&issue_to_run);
         let state = Arc::new(JiraServerState {
             config: config.clone(),
             client: Arc::clone(&client_arc),
-            issue_to_run: Mutex::new(BTreeMap::new()),
+            issue_to_run,
             run_to_issue: Arc::clone(&run_to_issue),
         });
 
@@ -1048,6 +1175,20 @@ impl JiraBridgeServer {
 
         let poll_client = Arc::clone(&client_arc);
         let poll_cfg = config.clone();
+        // Recover persisted Jira issue <-> run mappings once at startup before polling events.
+        {
+            let mut client_guard = poll_client.lock().await;
+            let mut issue_guard = issue_to_run_poll.lock().await;
+            let mut run_guard = run_to_issue.lock().await;
+            recover_jira_issue_mappings(
+                &mut client_guard,
+                &poll_cfg,
+                &mut issue_guard,
+                &mut run_guard,
+            )
+            .await;
+        }
+        let non_jira_runs = Arc::new(Mutex::new(std::collections::BTreeSet::<RunId>::new()));
         let poll_task = tokio::spawn(async move {
             run_event_poller(
                 Arc::clone(&poll_client),
@@ -1058,9 +1199,31 @@ impl JiraBridgeServer {
                     let c = Arc::clone(&poll_client);
                     let cfg = poll_cfg.clone();
                     let map = Arc::clone(&run_to_issue);
+                    let rev_map = Arc::clone(&issue_to_run_poll);
+                    let neg_cache = Arc::clone(&non_jira_runs);
                     let api_c = api.clone();
                     async move {
-                        let maybe_issue = map.lock().await.get(&ev.run_id).cloned();
+                        let mut maybe_issue = map.lock().await.get(&ev.run_id).cloned();
+                        if maybe_issue.is_none() && !neg_cache.lock().await.contains(&ev.run_id) {
+                            let mut client_guard = c.lock().await;
+                            let mut issue_guard = rev_map.lock().await;
+                            let mut run_guard = map.lock().await;
+                            let recovered_cleanly = recover_jira_issue_mappings(
+                                &mut client_guard,
+                                &cfg,
+                                &mut issue_guard,
+                                &mut run_guard,
+                            )
+                            .await;
+                            maybe_issue = run_guard.get(&ev.run_id).cloned();
+                            if maybe_issue.is_none() && recovered_cleanly {
+                                let mut neg = neg_cache.lock().await;
+                                if neg.len() >= MAX_NON_JIRA_RUN_CACHE {
+                                    neg.clear();
+                                }
+                                neg.insert(ev.run_id.clone());
+                            }
+                        }
                         let Some(issue_key) = maybe_issue else {
                             return Ok(());
                         };

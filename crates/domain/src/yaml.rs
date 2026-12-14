@@ -22,6 +22,28 @@ pub struct SourceSpan {
 }
 
 impl SourceSpan {
+    /// Converts this span against `source` into 1-based `(line, column, length)` caret coordinates.
+    #[must_use]
+    pub fn to_caret(self, source: &str) -> (usize, usize, usize) {
+        let line = self.start_line.max(1);
+        let column = self.start_col.max(1);
+        let line_text = source.lines().nth(line.saturating_sub(1)).unwrap_or("");
+        let line_chars = line_text.chars().count();
+        let length = if self.end_line == self.start_line && self.end_col > self.start_col {
+            self.end_col.saturating_sub(self.start_col).max(1)
+        } else if self.end_byte > self.start_byte {
+            source
+                .get(self.start_byte..self.end_byte)
+                .and_then(|slice| slice.lines().next())
+                .map_or(1, |first| first.chars().count().max(1))
+        } else {
+            line_chars
+                .saturating_sub(column.saturating_sub(1))
+                .clamp(1, 16)
+        };
+        (line, column, length)
+    }
+
     fn from_saphyr(span: SaphyrSpan, char_offsets: &[usize], total_bytes: usize) -> Self {
         let start_byte = char_offsets
             .get(span.start.index())

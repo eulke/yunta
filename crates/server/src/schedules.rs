@@ -4,9 +4,8 @@
 //! Each firing is keyed by `(schedule_name, fire_at_ms)` in `schedule_firings`
 //! so a daemon restart never fires the same scheduled slot twice.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use yunta_domain::yaml::{parse_yaml, YamlNode, YamlValue};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
@@ -16,60 +15,29 @@ use yunta_store::server_state::QueuedScheduleSlot;
 
 use crate::cron::CronSchedule;
 
-#[derive(Default)]
-struct MemorySchedules {
-    entries: BTreeMap<String, ScheduleEntry>,
-    fired_keys: BTreeSet<(String, i64)>,
-    queue_seq: i64,
-    queue: Vec<QueuedScheduleSlot>,
-}
-
-/// Persistent schedule registry backed by a [`ControlStore`] (or in-memory fallback for standalone tests).
+/// Persistent schedule registry backed durably by a [`ControlStore`].
 pub struct ScheduleStore {
-    store: Option<Arc<ControlStore>>,
-    memory: Mutex<MemorySchedules>,
-}
-
-impl Default for ScheduleStore {
-    fn default() -> Self {
-        Self::new_in_memory()
-    }
+    store: Arc<ControlStore>,
 }
 
 impl ScheduleStore {
-    /// Creates an in-memory schedule store (for unit tests without a backing database).
-    #[must_use]
-    pub fn new_in_memory() -> Self {
-        Self {
-            store: None,
-            memory: Mutex::new(MemorySchedules::default()),
-        }
-    }
-
     /// Creates a durable schedule store backed by `store`.
     #[must_use]
     pub fn with_store(store: Arc<ControlStore>) -> Self {
-        Self {
-            store: Some(store),
-            memory: Mutex::new(MemorySchedules::default()),
-        }
+        Self { store }
     }
 
     /// Lists all configured schedules ordered by name.
     pub fn list(&self) -> Result<Vec<ScheduleEntry>, ProtocolError> {
-        if let Some(ref db) = self.store {
-            let rows = db.list_schedules().map_err(store_err)?;
-            let mut entries = Vec::with_capacity(rows.len());
-            for (_, raw_json) in rows {
-                let entry: ScheduleEntry = serde_json::from_str(&raw_json).map_err(|e| {
-                    ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string())
-                })?;
-                entries.push(entry);
-            }
-            return Ok(entries);
+        let rows = self.store.list_schedules().map_err(store_err)?;
+        let mut entries = Vec::with_capacity(rows.len());
+        for (_, raw_json) in rows {
+            let entry: ScheduleEntry = serde_json::from_str(&raw_json).map_err(|e| {
+                ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string())
+            })?;
+            entries.push(entry);
         }
-        let guard = self.memory.lock().map_err(|_| lock_err())?;
-        Ok(guard.entries.values().cloned().collect())
+        Ok(entries)
     }
 
     /// Looks up one configured schedule by name.
@@ -105,33 +73,20 @@ impl ScheduleStore {
             catchup: params.catchup,
             last_fired_ms,
         };
-        if let Some(ref db) = self.store {
-            let spec_json = serde_json::to_string(&entry).map_err(|e| {
-                ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string())
-            })?;
-            db.upsert_schedule(&entry.name, "default", &spec_json)
-                .map_err(store_err)?;
-            return Ok(entry);
-        }
-        let mut guard = self.memory.lock().map_err(|_| lock_err())?;
-        guard.entries.insert(params.name.clone(), entry.clone());
+        let spec_json = serde_json::to_string(&entry)
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
+        self.store
+            .upsert_schedule(&entry.name, "default", &spec_json)
+            .map_err(store_err)?;
         Ok(entry)
     }
 
     /// Removes a schedule and any queued overlap slots for it.
     pub fn remove(&self, name: &str) -> Result<(), ProtocolError> {
-        if let Some(ref db) = self.store {
-            let removed = db.remove_schedule(name).map_err(store_err)?;
-            if !removed {
-                return Err(ProtocolError::not_found("schedule", name));
-            }
-            return Ok(());
-        }
-        let mut guard = self.memory.lock().map_err(|_| lock_err())?;
-        if guard.entries.remove(name).is_none() {
+        let removed = self.store.remove_schedule(name).map_err(store_err)?;
+        if !removed {
             return Err(ProtocolError::not_found("schedule", name));
         }
-        guard.queue.retain(|q| q.schedule_name != name);
         Ok(())
     }
 
@@ -143,50 +98,30 @@ impl ScheduleStore {
         name: &str,
         fire_at_ms: i64,
     ) -> Result<Option<ScheduleEntry>, ProtocolError> {
-        if let Some(ref db) = self.store {
-            let rows = db.list_schedules().map_err(store_err)?;
-            let Some((_, raw_json)) = rows.into_iter().find(|(k, _)| k == name) else {
-                return Err(ProtocolError::not_found("schedule", name));
-            };
-            let mut entry: ScheduleEntry = serde_json::from_str(&raw_json).map_err(|e| {
-                ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string())
-            })?;
-            let newly_claimed = db
-                .claim_schedule_slot(name, fire_at_ms)
-                .map_err(store_err)?;
-            if !newly_claimed {
-                return Ok(None);
-            }
-            entry.last_fired_ms = Some(
-                entry
-                    .last_fired_ms
-                    .map_or(fire_at_ms, |prev| prev.max(fire_at_ms)),
-            );
-            let spec_json = serde_json::to_string(&entry).map_err(|e| {
-                ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string())
-            })?;
-            db.upsert_schedule(&entry.name, "default", &spec_json)
-                .map_err(store_err)?;
-            return Ok(Some(entry));
-        }
-        let mut guard = self.memory.lock().map_err(|_| lock_err())?;
-        if !guard.entries.contains_key(name) {
-            return Err(ProtocolError::not_found("schedule", name));
-        }
-        let key = (name.to_string(), fire_at_ms);
-        if guard.fired_keys.contains(&key) {
-            return Ok(None);
-        }
-        guard.fired_keys.insert(key);
-        let Some(mem_entry) = guard.entries.get_mut(name) else {
+        let rows = self.store.list_schedules().map_err(store_err)?;
+        let Some((_, raw_json)) = rows.into_iter().find(|(k, _)| k == name) else {
             return Err(ProtocolError::not_found("schedule", name));
         };
-        mem_entry.last_fired_ms = Some(
-            mem_entry
+        let mut entry: ScheduleEntry = serde_json::from_str(&raw_json)
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
+        let newly_claimed = self
+            .store
+            .claim_schedule_slot(name, fire_at_ms)
+            .map_err(store_err)?;
+        if !newly_claimed {
+            return Ok(None);
+        }
+        entry.last_fired_ms = Some(
+            entry
                 .last_fired_ms
                 .map_or(fire_at_ms, |prev| prev.max(fire_at_ms)),
         );
-        Ok(Some(mem_entry.clone()))
+        let spec_json = serde_json::to_string(&entry)
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
+        self.store
+            .upsert_schedule(&entry.name, "default", &spec_json)
+            .map_err(store_err)?;
+        Ok(Some(entry))
     }
 
     /// Records the resulting run id and firing status (`started`, `skipped`, `queued`, `failed`)
@@ -198,10 +133,9 @@ impl ScheduleStore {
         run_id: Option<&str>,
         status: &str,
     ) -> Result<(), ProtocolError> {
-        if let Some(ref db) = self.store {
-            db.record_schedule_firing_run(name, fire_at_ms, run_id, status)
-                .map_err(store_err)?;
-        }
+        self.store
+            .record_schedule_firing_run(name, fire_at_ms, run_id, status)
+            .map_err(store_err)?;
         Ok(())
     }
 
@@ -212,47 +146,21 @@ impl ScheduleStore {
         fire_at_ms: i64,
         queued_at_ms: i64,
     ) -> Result<bool, ProtocolError> {
-        if let Some(ref db) = self.store {
-            return db
-                .enqueue_schedule_slot(name, fire_at_ms, queued_at_ms)
-                .map_err(store_err);
-        }
-        let mut guard = self.memory.lock().map_err(|_| lock_err())?;
-        if guard
-            .queue
-            .iter()
-            .any(|q| q.schedule_name == name && q.fire_at_ms == fire_at_ms)
-        {
-            return Ok(false);
-        }
-        guard.queue_seq = guard.queue_seq.saturating_add(1);
-        let id = guard.queue_seq;
-        guard.queue.push(QueuedScheduleSlot {
-            id,
-            schedule_name: name.to_string(),
-            fire_at_ms,
-            queued_at_ms,
-        });
-        Ok(true)
+        self.store
+            .enqueue_schedule_slot(name, fire_at_ms, queued_at_ms)
+            .map_err(store_err)
     }
 
     /// Lists all pending queued overlap slots in FIFO order.
     pub fn list_queued_slots(&self) -> Result<Vec<QueuedScheduleSlot>, ProtocolError> {
-        if let Some(ref db) = self.store {
-            return db.list_queued_schedule_slots().map_err(store_err);
-        }
-        let guard = self.memory.lock().map_err(|_| lock_err())?;
-        Ok(guard.queue.clone())
+        self.store.list_queued_schedule_slots().map_err(store_err)
     }
 
     /// Removes one processed queued overlap slot by id.
     pub fn delete_queued_slot(&self, id: i64) -> Result<(), ProtocolError> {
-        if let Some(ref db) = self.store {
-            return db.delete_queued_schedule_slot(id).map_err(store_err);
-        }
-        let mut guard = self.memory.lock().map_err(|_| lock_err())?;
-        guard.queue.retain(|q| q.id != id);
-        Ok(())
+        self.store
+            .delete_queued_schedule_slot(id)
+            .map_err(store_err)
     }
 
     /// Loads declarative schedules from `<project_root>/.yunta/schedules.yaml` if present,
@@ -391,14 +299,6 @@ fn parse_one_schedule_item(
         overlap,
         catchup,
     })
-}
-
-fn lock_err() -> ProtocolError {
-    ProtocolError::new(
-        ErrorCode::Internal,
-        Some("lock"),
-        "schedule store mutex poisoned",
-    )
 }
 
 fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {

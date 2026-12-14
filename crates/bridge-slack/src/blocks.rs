@@ -48,9 +48,9 @@ pub fn truncate_slack_label(raw: &str, max_chars: usize) -> String {
 }
 
 /// Returns the ordered list of canonical Web Desk review place keys for a
-/// [`DecisionView`] (`overview`, `task:<id>`, `choices`, `out_of_scope`, `risks`,
-/// `file:<path>`, `questions`, `findings`) used to track shared actor `openedPlaces`
-/// progress across Web and Slack.
+/// [`DecisionView`] (`overview`, `task:<id>`, `file:<path>`, `choices`,
+/// `out_of_scope`, `risks`, `findings`, `questions`) matching `buildDecisionPlaces`
+/// in the Web Desk so shared actor `openedPlaces` counts match across Web and Slack.
 #[must_use]
 pub fn decision_review_places(decision: &DecisionView) -> Vec<String> {
     let mut places = vec!["overview".to_string()];
@@ -58,6 +58,11 @@ pub fn decision_review_places(decision: &DecisionView) -> Vec<String> {
         for task in &plan.tasks {
             places.push(format!("task:{}", task.id.as_str()));
         }
+    }
+    for path in decision.diff_files.keys() {
+        places.push(format!("file:{path}"));
+    }
+    if let Some(plan) = &decision.plan {
         if !plan.choices.is_empty() {
             places.push("choices".to_string());
         }
@@ -68,8 +73,8 @@ pub fn decision_review_places(decision: &DecisionView) -> Vec<String> {
             places.push("risks".to_string());
         }
     }
-    for path in decision.diff_files.keys() {
-        places.push(format!("file:{path}"));
+    if !decision.findings.is_empty() {
+        places.push("findings".to_string());
     }
     if decision
         .questions
@@ -77,9 +82,6 @@ pub fn decision_review_places(decision: &DecisionView) -> Vec<String> {
         .is_some_and(|q| !q.questions.is_empty())
     {
         places.push("questions".to_string());
-    }
-    if !decision.findings.is_empty() {
-        places.push("findings".to_string());
     }
     places
 }
@@ -216,30 +218,40 @@ pub fn build_confirmation_modal(
         decision.node,
     );
 
-    // Split mandatory disclosures (routing, accepted major/blocking findings, unopened places)
-    // from verbose note-destination lines into separate bounded blocks so note routing can
-    // never truncate away mandatory risk disclosures.
-    let mut mandatory_lines = Vec::new();
+    // Isolate mandatory risk/coverage disclosures (accepted major/blocking findings
+    // and unopened places) in dedicated block(s) BEFORE verbose per-note routing and
+    // per-note proof warnings so long note/proof lists can never truncate mandatory
+    // disclosures past Slack's 3,000-character section block ceiling.
+    let mut consequence_lines = Vec::new();
+    let mut mandatory_disclosure_lines = Vec::new();
     let mut note_routing_lines = Vec::new();
     for line in &consequences {
         let lower = line.to_ascii_lowercase();
         let trimmed = lower.trim_start();
-        if (trimmed.starts_with("note ") && line.contains("->"))
+        if trimmed.starts_with("accepts ") || trimmed.starts_with("unopened place") {
+            mandatory_disclosure_lines.push(line.as_str());
+        } else if (trimmed.starts_with("note ") && line.contains("->"))
+            || trimmed.starts_with("warning: builder cannot edit proof files")
             || lower.contains("note #")
             || lower.contains("notes go to")
             || lower.contains("note goes to")
         {
             note_routing_lines.push(line.as_str());
         } else {
-            mandatory_lines.push(line.as_str());
+            consequence_lines.push(line.as_str());
         }
     }
-    if mandatory_lines.is_empty() {
-        mandatory_lines.push("Confirming records this decision immediately.");
+    if consequence_lines.is_empty() && mandatory_disclosure_lines.is_empty() {
+        consequence_lines.push("Confirming records this decision immediately.");
     }
 
     let mut mandatory_md = String::from("*Consequences before commit:*\n");
-    for line in mandatory_lines {
+    for line in &consequence_lines {
+        mandatory_md.push_str("• ");
+        mandatory_md.push_str(line);
+        mandatory_md.push('\n');
+    }
+    for line in &mandatory_disclosure_lines {
         mandatory_md.push_str("• ");
         mandatory_md.push_str(line);
         mandatory_md.push('\n');
@@ -471,6 +483,111 @@ mod tests {
         assert!(
             routing_text.contains("Note routing:"),
             "note routing must live in separate block: {routing_text}"
+        );
+    }
+
+    #[test]
+    fn confirmation_modal_thirty_proof_notes_never_truncate_mandatory_disclosures() {
+        let mut notes = Vec::new();
+        let mut note_routing = Vec::new();
+        for idx in 0..30 {
+            let part = Part::ChangedFile {
+                path: format!("tests/proofs/deeply/nested/suite_{idx}/verification_proof_case.rs"),
+            };
+            notes.push(NoteView {
+                index: idx + 1,
+                author: "alice".to_string(),
+                part: part.clone(),
+                passage: None,
+                quoted_lines: Vec::new(),
+                text: "Adjust proof assertion for edge case".to_string(),
+                state: NoteState::Pending,
+                answers: Vec::new(),
+                passage_status: None,
+            });
+            note_routing.push(NoteDestination {
+                part,
+                passage: None,
+                target_kind: "node".to_string(),
+                target_name: Some("build".to_string()),
+                builder_cannot_edit_proof: true,
+            });
+        }
+        let mut diff_files = BTreeMap::new();
+        diff_files.insert(
+            "src/auth.rs".to_string(),
+            vec![(1, "pub fn verify() {}".to_string())],
+        );
+        let mut settles_findings = BTreeMap::new();
+        settles_findings.insert("blocking".to_string(), 1);
+        let decision = DecisionView {
+            id: DecisionId::example(),
+            run: RunId::example(),
+            kind: DecisionKind::Gate,
+            node: NodePath::parse("approve").expect("node"),
+            open: true,
+            question: "Approve?".into(),
+            menu: vec![DecisionMenuEntry {
+                option: OptionId::parse("approve").expect("opt"),
+                offered: true,
+                not_offered_reason: None,
+                to_node: None,
+                next_round: None,
+                max_rounds: None,
+                next_nodes: Vec::new(),
+                next_task_count: None,
+                settles_findings,
+                note_routing,
+                recommended: false,
+            }],
+            recommendation: None,
+            plan: None,
+            questions: None,
+            document_deliverers: BTreeMap::new(),
+            base_criteria: Vec::new(),
+            proof_files: BTreeMap::new(),
+            diff_files,
+            findings: vec![FindingView {
+                id: "F-BLOCK".into(),
+                severity: FindingSeverity::Blocking,
+                summary: "Missing signature replay defense".into(),
+                location: Some("src/auth.rs:1".into()),
+                settled: false,
+                proposed_criterion: None,
+                answer: None,
+            }],
+            notes,
+            previous_round: None,
+            resolved_option: None,
+            resolved_text: None,
+        };
+
+        let modal = build_confirmation_modal(
+            &decision,
+            &OptionId::parse("approve").expect("opt"),
+            9,
+            &BTreeSet::new(),
+            "{}",
+        );
+        let blocks = modal["blocks"].as_array().expect("blocks array");
+        assert_eq!(blocks.len(), 3);
+        let mandatory_text = blocks[1]["text"]["text"].as_str().expect("mandatory text");
+        let routing_text = blocks[2]["text"]["text"].as_str().expect("routing text");
+        assert!(
+            mandatory_text.contains("Accepts blocking: Missing signature replay defense (F-BLOCK)"),
+            "30 proof warnings must never push blocking finding out of mandatory block: {mandatory_text}"
+        );
+        assert!(
+            mandatory_text.contains("Unopened places: overview, file:src/auth.rs, findings."),
+            "30 proof warnings must never push unopened places out of mandatory block: {mandatory_text}"
+        );
+        assert!(
+            !mandatory_text.contains("builder cannot edit proof files"),
+            "proof warnings must be routed out of the mandatory block: {mandatory_text}"
+        );
+        assert!(
+            routing_text.contains("builder cannot edit proof files"),
+            "proof warnings must remain visible in the note-routing block: {routing_text}"
         );
     }
 }

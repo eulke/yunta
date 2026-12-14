@@ -547,4 +547,54 @@ mod tests {
         );
         assert!(active_markers_under(&tree).is_empty());
     }
+
+    #[test]
+    fn wrap_with_bin_fails_closed_when_env_endpoints_present_without_helper_binary() {
+        use crate::confinement::EnvEndpoint;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tree = tmp.path().join("tree");
+        let sock = tmp.path().join("db.sock");
+        std::fs::create_dir_all(&tree).expect("mkdir tree");
+        std::fs::write(&sock, "").expect("touch sock");
+
+        let conf = Confinement {
+            tree: tree.clone(),
+            writable: vec![tree.clone()],
+            protected: Vec::new(),
+            unreadable: Vec::new(),
+            readable: vec![tree.clone()],
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: vec![EnvEndpoint {
+                service: "postgres".to_string(),
+                socket_path: sock,
+                loopback_port: Some(5432),
+            }],
+            env: BTreeMap::new(),
+            limits: ResourceLimits::default(),
+            loopback_ipc: false,
+            external: false,
+            helper_binary: None,
+        };
+
+        let err = wrap_with_bin(
+            &conf,
+            Path::new("/bin/sh"),
+            &[],
+            DevProcMode::FreshDevProc,
+            PathBuf::from("/usr/bin/bwrap"),
+        )
+        .expect_err("env_endpoints without helper_binary must fail closed");
+        assert!(
+            matches!(
+                err,
+                SandboxError::Unavailable {
+                    backend: "bwrap",
+                    ..
+                }
+            ),
+            "expected Unavailable(bwrap), got {err:?}"
+        );
+    }
 }

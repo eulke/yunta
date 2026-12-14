@@ -172,6 +172,8 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
         actor_groups: Vec::new(),
         reporter_account_type: None,
         reporter_groups: Vec::new(),
+        creator_account_type: None,
+        creator_groups: Vec::new(),
         comment_body: None,
         has_bridge_property: false,
         run_id: None,
@@ -267,6 +269,8 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
         actor_groups: Vec::new(),
         reporter_account_type: Some("customer".into()),
         reporter_groups: Vec::new(),
+        creator_account_type: None,
+        creator_groups: Vec::new(),
         comment_body: None,
         has_bridge_property: false,
         run_id: None,
@@ -845,4 +849,153 @@ fn jira_truncation_closes_open_code_fence_so_adf_preserves_clickable_gatelink() 
         adf_json.contains("\"type\":\"link\"") && adf_json.contains(gate_url),
         "ADF output must preserve GateLink as a clickable link node after code-fence truncation: {adf_json}"
     );
+}
+
+#[test]
+fn jira_creator_untrusted_and_missing_reporter_fail_closed() {
+    use yunta_bridge_jira::{classify_jira_trust, parse_jira_webhook_payload, JiraBridgeConfig};
+    use yunta_domain::ingestion::ContentTrust;
+
+    // Missing `reporter` in native Jira Cloud payload defaults to untrusted `customer`,
+    // even when the triggering `user` is an internal Atlassian user in an allowed org group.
+    let native_missing_reporter = serde_json::to_vec(&serde_json::json!({
+        "webhookEvent": "jira:issue_updated",
+        "user": { "accountId": "acct-staff", "accountType": "atlassian", "groups": ["eng"] },
+        "issue": {
+            "key": "SEC-10",
+            "fields": {
+                "summary": "Check",
+                "labels": ["ai-ready"]
+            }
+        }
+    }))
+    .unwrap();
+    let cfg_with_group = JiraBridgeConfig {
+        allowed_org_groups: vec!["eng".to_string()],
+        ..Default::default()
+    };
+    let parsed = parse_jira_webhook_payload(&native_missing_reporter).unwrap();
+    assert_eq!(parsed.reporter_account_type.as_deref(), Some("customer"));
+    assert_eq!(
+        classify_jira_trust(&cfg_with_group, &parsed),
+        ContentTrust::ExternalUntrusted
+    );
+
+    // Normalized webhook omitting `reporter_account_type` also fails closed.
+    let mut normalized_missing_reporter = parsed.clone();
+    normalized_missing_reporter.reporter_account_type = None;
+    assert_eq!(
+        classify_jira_trust(&cfg_with_group, &normalized_missing_reporter),
+        ContentTrust::ExternalUntrusted
+    );
+
+    // Untrusted `creator` fails closed even when `reporter` is an internal Atlassian user.
+    let native_untrusted_creator = serde_json::to_vec(&serde_json::json!({
+        "webhookEvent": "jira:issue_updated",
+        "user": { "accountId": "acct-staff", "accountType": "atlassian" },
+        "issue": {
+            "key": "SEC-11",
+            "fields": {
+                "summary": "Check creator",
+                "reporter": { "accountId": "acct-staff", "accountType": "atlassian" },
+                "creator": { "accountId": "acct-ext", "accountType": "customer" },
+                "labels": ["ai-ready"]
+            }
+        }
+    }))
+    .unwrap();
+    let parsed_creator = parse_jira_webhook_payload(&native_untrusted_creator).unwrap();
+    assert_eq!(
+        parsed_creator.creator_account_type.as_deref(),
+        Some("customer")
+    );
+    assert_eq!(
+        classify_jira_trust(&JiraBridgeConfig::default(), &parsed_creator),
+        ContentTrust::ExternalUntrusted
+    );
+}
+
+#[tokio::test]
+async fn jira_bridge_recovers_issue_mappings_including_finished_runs_across_restart() {
+    let (_tmp, dispatcher, server, endpoint, relay_tok) = setup_jira_server().await;
+    let secret = "jira-restart-secret";
+    let cfg = JiraBridgeConfig {
+        reader_name: "bridge-jira-restart".into(),
+        site_id: "acme".into(),
+        webhook_secret: secret.into(),
+        default_workflow: "ship".into(),
+        ..Default::default()
+    };
+
+    // Bridge instance 1 ingests untrusted PAY-55 and opens a waiting run (`approve-run` gate).
+    let client1 = HttpClient::connect(&endpoint, &relay_tok, "jira-1", "0.1.0", Surface::Bridge)
+        .await
+        .unwrap();
+    let mut bridge1 = JiraBridge::new(client1, cfg.clone());
+    let ingest_body = serde_json::to_vec(&serde_json::json!({
+        "webhookEvent": "jira:issue_updated",
+        "user": { "accountId": "acct-ext", "accountType": "customer" },
+        "issue": {
+            "key": "PAY-55",
+            "fields": {
+                "summary": "Restart recovery test",
+                "reporter": { "accountId": "acct-ext", "accountType": "customer" },
+                "labels": ["ai-ready"]
+            }
+        }
+    }))
+    .unwrap();
+    let ingest_sig = sign_jira_webhook(secret, &ingest_body);
+    let outcome = bridge1
+        .handle_webhook(&ingest_body, Some(&ingest_sig), None)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, JiraWebhookOutcome::Ingested(_)));
+    drop(bridge1);
+
+    // Bridge instance 2 starts with empty in-memory maps and relays `/yunta decide approve-run`
+    // purely by recovering PAY-55 -> run_id from `run.list` (`work_item_fingerprint`).
+    let client2 = HttpClient::connect(&endpoint, &relay_tok, "jira-2", "0.1.0", Surface::Bridge)
+        .await
+        .unwrap();
+    let mut bridge2 = JiraBridge::new(client2, cfg.clone());
+    let approve_body = serde_json::to_vec(&serde_json::json!({
+        "webhookEvent": "comment_created",
+        "issue": { "key": "PAY-55", "fields": { "summary": "Restart recovery test" } },
+        "comment": {
+            "id": "c-55",
+            "body": "/yunta decide approve-run",
+            "author": { "accountId": "acct-bob", "accountType": "atlassian" }
+        }
+    }))
+    .unwrap();
+    let approve_sig = sign_jira_webhook(secret, &approve_body);
+    let relay_outcome = bridge2
+        .handle_webhook(&approve_body, Some(&approve_sig), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        relay_outcome,
+        JiraWebhookOutcome::CommandRelayed {
+            verb: "decide".into()
+        }
+    );
+    drop(bridge2);
+
+    // Bridge instance 3 starts AFTER the run is already `Finished` and STILL recovers `run_to_issue`
+    // via `run.list { all: true }` so `sync_once` emits the terminal `Done` transition for PAY-55!
+    let client3 = HttpClient::connect(&endpoint, &relay_tok, "jira-3", "0.1.0", Surface::Bridge)
+        .await
+        .unwrap();
+    let mut bridge3 = JiraBridge::new(client3, cfg);
+    let actions = bridge3.sync_once(&BTreeMap::new()).await.unwrap();
+    assert!(
+        actions.iter().any(|a| {
+            a.issue_key == "PAY-55" && a.transition_id.as_deref() == Some("41")
+        }),
+        "restarted Jira bridge must recover finished run mapping via all:true and emit Done transition: {actions:?}"
+    );
+
+    let _ = dispatcher;
+    server.stop().await;
 }

@@ -467,6 +467,7 @@ async fn target_transport_streams_live_unix_push_and_epoch_fences_daemon_switche
                                     role: yunta_protocol::methods::Role::Admin,
                                     build_id: None,
                                     exe_path: None,
+                                    exe_fingerprint: None,
                                 })
                                 .unwrap()
                             }
@@ -1186,4 +1187,341 @@ async fn audit_regressions_questions_menu_readonly_guard_live_staleness_and_inpu
         .read_with(&editor_cx, |inp, _| inp.text().to_string())
         .unwrap();
     assert_eq!(yaml_val, "line1\nline2");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_transport_coalesces_concurrent_connects_handoff_and_nonblocking_switch() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+    use tokio::sync::Notify;
+    use yunta_desktop::connection::{DaemonTarget, DesktopTransport, TargetDesktopTransport};
+    use yunta_protocol::methods::Method;
+    use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcResponse};
+
+    let tmp = TempDir::new().unwrap();
+    let fake_bin = tmp.path().join("fake-yunta.sh");
+    let sock_a = tmp.path().join("desktop-handoff.sock");
+    let sock_b = tmp.path().join("desktop-switch.sock");
+    let started_marker = tmp.path().join("respawned.marker");
+
+    // 1. Coalesced concurrent invoke() + subscribe() on startup (`generation == 0`) with
+    //    mismatched `exe_fingerprint`: must connect once (active_clients == 1), stop stale daemon,
+    //    and spawn replacement without self-sabotaging `active_clients`.
+    std::fs::write(
+        &fake_bin,
+        format!(
+            "#!/bin/sh\necho spawned >> \"{}\"\n",
+            started_marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let fake_bin_canon = yunta_client::canonical_exe_path(&fake_bin);
+    let real_fp = yunta_client::socket::compute_exe_fingerprint(&fake_bin).unwrap();
+
+    let active_connections = Arc::new(AtomicUsize::new(0));
+    let peak_connections = Arc::new(AtomicUsize::new(0));
+    let stop_received = Arc::new(Notify::new());
+    let respawn_ready = Arc::new(Notify::new());
+
+    let sock_a_bg = sock_a.clone();
+    let active_bg = Arc::clone(&active_connections);
+    let peak_bg = Arc::clone(&peak_connections);
+    let stop_bg = Arc::clone(&stop_received);
+    let respawn_bg = Arc::clone(&respawn_ready);
+    let exe_bg = fake_bin_canon.clone();
+    let real_fp_bg = real_fp.clone();
+
+    let server_a = tokio::spawn(async move {
+        // Initial stale daemon advertising mismatched `exe_fingerprint`.
+        let listener1 = UnixListener::bind(&sock_a_bg).unwrap();
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut handlers = Vec::new();
+        while !stop_flag.load(Ordering::Acquire) {
+            tokio::select! {
+                _ = stop_bg.notified() => break,
+                accepted = listener1.accept() => {
+                    let Ok((stream, _)) = accepted else { break; };
+                    let cur = active_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak_bg.fetch_max(cur, Ordering::SeqCst);
+                    let active_c = Arc::clone(&active_bg);
+                    let stop_c = Arc::clone(&stop_bg);
+                    let flag_c = Arc::clone(&stop_flag);
+                    let exe_c = exe_bg.clone();
+                    handlers.push(tokio::spawn(async move {
+                        let (r, mut w) = stream.into_split();
+                        let mut lines = BufReader::new(r).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            let Ok(RpcFrame::Request(req)) = parse_frame(line.as_bytes()) else { continue; };
+                            let (res, stop_now) = match req.method.as_str() {
+                                "initialize" => (json!({
+                                    "protocol_version": 1,
+                                    "server_version": "0.1.0",
+                                    "capabilities": [],
+                                    "actor_id": "local",
+                                    "role": "admin",
+                                    "build_id": "same-build",
+                                    "exe_path": exe_c,
+                                    "exe_fingerprint": "fp:0:0:0:0:0"
+                                }), false),
+                                "daemon.status" => (json!({
+                                    "live_runs": 0,
+                                    "active_clients": active_c.load(Ordering::SeqCst),
+                                    "exe_path": exe_c
+                                }), false),
+                                "daemon.stop" => {
+                                    assert_eq!(req.params.get("only_if_idle").and_then(|v| v.as_bool()), Some(true));
+                                    flag_c.store(true, Ordering::Release);
+                                    stop_c.notify_waiters();
+                                    (json!({ "ok": true }), true)
+                                }
+                                _ => (json!({}), false),
+                            };
+                            let mut out = serde_json::to_string(&RpcResponse::ok(req.id, res)).unwrap();
+                            out.push('\n');
+                            let _ = w.write_all(out.as_bytes()).await;
+                            let _ = w.flush().await;
+                            if stop_now { break; }
+                        }
+                        active_c.fetch_sub(1, Ordering::SeqCst);
+                    }));
+                }
+            }
+        }
+        drop(listener1);
+        for h in handlers {
+            h.abort();
+        }
+        let _ = std::fs::remove_file(&sock_a_bg);
+
+        // Wait until the client spawns our fake binary, then bind the fresh replacement daemon.
+        let mut tick = tokio::time::interval(Duration::from_millis(15));
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            while !started_marker.exists() {
+                tick.tick().await;
+            }
+        })
+        .await;
+        let listener2 = UnixListener::bind(&sock_a_bg).unwrap();
+        respawn_bg.notify_waiters();
+        while let Ok((stream, _)) = listener2.accept().await {
+            let exe_c = exe_bg.clone();
+            let fp_c = real_fp_bg.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let Ok(RpcFrame::Request(req)) = parse_frame(line.as_bytes()) else {
+                        continue;
+                    };
+                    let res = match req.method.as_str() {
+                        "initialize" => json!({
+                            "protocol_version": 1,
+                            "server_version": "0.1.0",
+                            "capabilities": [],
+                            "actor_id": "local",
+                            "role": "admin",
+                            "build_id": "same-build",
+                            "exe_path": exe_c,
+                            "exe_fingerprint": fp_c
+                        }),
+                        "subscribe" => json!({
+                            "subscription_id": "sub-1",
+                            "topic": req.params["topic"]
+                        }),
+                        "daemon.status" => json!({
+                            "version": "0.1.0",
+                            "uptime_secs": 1,
+                            "sandbox_backend": "seatbelt",
+                            "live_runs": 0,
+                            "waiting_runs": 0,
+                            "socket_path": "/tmp/fresh.sock",
+                            "build_id": "same-build",
+                            "exe_path": exe_c,
+                            "exe_fingerprint": fp_c,
+                            "active_clients": 1,
+                            "failed_deliveries": 0
+                        }),
+                        _ => json!({ "items": [], "next_cursor": null }),
+                    };
+                    let mut out = serde_json::to_string(&RpcResponse::ok(req.id, res)).unwrap();
+                    out.push('\n');
+                    if w.write_all(out.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = w.flush().await;
+                }
+            });
+        }
+    });
+
+    let mut wait_sock = tokio::time::interval(Duration::from_millis(15));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !sock_a.exists() {
+            wait_sock.tick().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Target B returns busy (`live_runs: 1`) on `daemon.status` so handoff records a SkippedWarning notice.
+    let busy_gate = Arc::new(Notify::new());
+    let sock_b_bg = sock_b.clone();
+    let busy_gate_bg = Arc::clone(&busy_gate);
+    let server_b = tokio::spawn(async move {
+        let listener = UnixListener::bind(&sock_b_bg).unwrap();
+        while let Ok((stream, _)) = listener.accept().await {
+            let gate = Arc::clone(&busy_gate_bg);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let Ok(RpcFrame::Request(req)) = parse_frame(line.as_bytes()) else {
+                        continue;
+                    };
+                    if req.method == "daemon.status" {
+                        gate.notify_waiters();
+                    }
+                    let res = match req.method.as_str() {
+                        "initialize" => json!({
+                            "protocol_version": 1,
+                            "server_version": "0.1.0",
+                            "capabilities": [],
+                            "actor_id": "local",
+                            "role": "admin",
+                            "build_id": "busy-build",
+                            "exe_path": "/different/bin/yunta",
+                            "exe_fingerprint": "fp:9:9:9:9:9"
+                        }),
+                        "daemon.status" => json!({
+                            "version": "0.1.0",
+                            "uptime_secs": 1,
+                            "sandbox_backend": "seatbelt",
+                            "live_runs": 1,
+                            "waiting_runs": 0,
+                            "socket_path": "/tmp/busy.sock",
+                            "build_id": "busy-build",
+                            "exe_path": "/different/bin/yunta",
+                            "exe_fingerprint": "fp:9:9:9:9:9",
+                            "active_clients": 1,
+                            "failed_deliveries": 0
+                        }),
+                        _ => json!({ "items": [], "next_cursor": null }),
+                    };
+                    let mut out = serde_json::to_string(&RpcResponse::ok(req.id, res)).unwrap();
+                    out.push('\n');
+                    if w.write_all(out.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = w.flush().await;
+                }
+            });
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !sock_b.exists() {
+            wait_sock.tick().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let target_a = DaemonTarget::LocalSocket {
+        path: sock_a.clone(),
+        label: "local-a".into(),
+        auto_start: true,
+    };
+    let target_b = DaemonTarget::LocalSocket {
+        path: sock_b.clone(),
+        label: "local-b".into(),
+        auto_start: true,
+    };
+    let target_b_id = target_b.id();
+    let target_a_id = target_a.id();
+    let transport = Arc::new(TargetDesktopTransport::with_targets(
+        target_a.clone(),
+        vec![target_a, target_b],
+        Some(fake_bin.clone()),
+    ));
+
+    // Fire concurrent `invoke()` + `subscribe()` simultaneously on `generation == 0`.
+    let t1 = Arc::clone(&transport);
+    let t2 = Arc::clone(&transport);
+    let (res_status, res_sub) = tokio::join!(
+        t1.invoke(Method::DaemonStatus, json!({})),
+        t2.subscribe("runs", None),
+    );
+    let status_val = res_status.expect("concurrent invoke succeeds after handoff");
+    res_sub.expect("concurrent subscribe coalesces onto fresh connection");
+    assert_eq!(
+        peak_connections.load(Ordering::SeqCst),
+        1,
+        "unix_connect_lock must coalesce concurrent invoke + subscribe so active_clients never hits 2"
+    );
+    assert_eq!(
+        status_val["exe_fingerprint"].as_str(),
+        Some(real_fp.as_str()),
+        "startup generation == 0 handoff must reconnect to the updated binary"
+    );
+    assert!(
+        transport.handoff_notice().is_none(),
+        "successful handoff must not leave a warning notice"
+    );
+
+    // 2. Switch to target B (different binary path + busy run): handoff skips cleanly and records
+    //    generation-tagged `handoff_notice` (preserved across `refresh_all`).
+    let (gen_b, _) = transport.switch_target(&target_b_id).await.unwrap();
+    let _ = transport
+        .invoke(Method::DaemonStatus, json!({}))
+        .await
+        .unwrap();
+    let notice = transport
+        .handoff_notice()
+        .expect("skipped handoff must populate generation-tagged handoff_notice");
+    assert_eq!(notice.0, gen_b);
+    assert!(notice.1.contains("yunta daemon restart"));
+
+    // 3. `switch_target` MUST NOT block while an in-flight handoff/connect is stalled on a hung socket!
+    let sock_hung = tmp.path().join("hung.sock");
+    let hung_listener = UnixListener::bind(&sock_hung).unwrap();
+    let target_hung = DaemonTarget::LocalSocket {
+        path: sock_hung.clone(),
+        label: "hung".into(),
+        auto_start: true,
+    };
+    let target_hung_id = target_hung.id();
+    let switch_tx = Arc::new(TargetDesktopTransport::with_targets(
+        target_hung.clone(),
+        vec![target_hung, DaemonTarget::OfflinePreview],
+        Some(fake_bin),
+    ));
+    let _ = target_a_id;
+    let hung_call = {
+        let tx = Arc::clone(&switch_tx);
+        tokio::spawn(async move { tx.invoke(Method::DaemonStatus, json!({})).await })
+    };
+    // Accept the socket and stall `initialize` indefinitely without replying.
+    let (_accepted_stream, _) =
+        tokio::time::timeout(Duration::from_secs(2), hung_listener.accept())
+            .await
+            .expect("hung connect accepted")
+            .unwrap();
+    // Switching to OfflinePreview must complete promptly without deadlocking on `unix_connect_lock`!
+    let switched = tokio::time::timeout(
+        Duration::from_millis(500),
+        switch_tx.switch_target("preview"),
+    )
+    .await
+    .expect("switch_target must never block on in-flight unix_connect_lock")
+    .expect("switch to preview succeeds");
+    assert_eq!(switched.1.id, "preview");
+    let _ = target_hung_id;
+    hung_call.abort();
+    server_a.abort();
+    server_b.abort();
 }

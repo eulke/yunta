@@ -637,7 +637,17 @@ fn open_failure_decision_step(
     route_target: Option<&NodeId>,
 ) -> Step {
     let mut menu = Vec::new();
-    if let Ok(retry_id) = OptionId::parse("retry") {
+    if matches!(failure, Failure::Cap { .. }) {
+        if let Ok(grant_id) = OptionId::parse("grant") {
+            menu.push(DecisionOption {
+                id: grant_id,
+                label: format!("Grant more budget for `{}`", path.as_str()),
+                offered: true,
+                withheld_reason: None,
+                to: None,
+            });
+        }
+    } else if let Ok(retry_id) = OptionId::parse("retry") {
         menu.push(DecisionOption {
             id: retry_id,
             label: format!("Retry `{}`", path.as_str()),

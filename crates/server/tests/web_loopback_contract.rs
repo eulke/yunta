@@ -1203,13 +1203,90 @@ async fn vite_assets_route_serves_immutable_files_and_blocks_traversal() {
         "token.create: {:?}",
         tok_resp.error
     );
-    let web_tok = tok_resp
-        .result
-        .unwrap()
+    let tok_res = tok_resp.result.unwrap();
+    assert!(
+        tok_res.get("web_bundle_available").is_none(),
+        "gate_link token.create must omit web_bundle_available: {tok_res}"
+    );
+    let web_tok = tok_res
         .get("token")
         .and_then(|v| v.as_str())
         .unwrap()
         .to_string();
+
+    // Local `purpose == web` token.create reports `web_bundle_available == Some(has_web_bundle(None))`.
+    let local_web_resp = disp
+        .handle(
+            RpcRequest::new(
+                RpcId::Number(201),
+                "token.create",
+                json!({
+                    "name": "local-web-check",
+                    "role": "admin",
+                    "purpose": "web",
+                }),
+            ),
+            Surface::Cli,
+        )
+        .await;
+    assert!(local_web_resp.error.is_none());
+    assert_eq!(
+        local_web_resp
+            .result
+            .unwrap()
+            .get("web_bundle_available")
+            .and_then(|v| v.as_bool()),
+        Some(yunta_server::web_assets::has_web_bundle(None)),
+        "local web token.create must report web_bundle_available matching has_web_bundle(None)"
+    );
+
+    // Service and GateLink tokens MUST omit `web_bundle_available` on the wire.
+    for (name, purpose) in [("svc-check", "service"), ("gate-check", "gate_link")] {
+        let other_resp = disp
+            .handle(
+                RpcRequest::new(
+                    RpcId::Number(202),
+                    "token.create",
+                    json!({
+                        "name": name,
+                        "role": "admin",
+                        "purpose": purpose,
+                    }),
+                ),
+                Surface::Cli,
+            )
+            .await;
+        assert!(other_resp.error.is_none());
+        let obj = other_resp.result.unwrap();
+        assert!(
+            obj.get("web_bundle_available").is_none(),
+            "{purpose} token.create must omit web_bundle_available: {obj}"
+        );
+    }
+
+    // Remote Service token.create MUST also omit `web_bundle_available`.
+    let remote_auth = AuthContext::remote_principal("remote-admin".into(), Role::Admin, None);
+    let remote_svc = disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(203),
+                "token.create",
+                json!({
+                    "name": "remote-svc",
+                    "role": "admin",
+                    "purpose": "service",
+                }),
+            ),
+            Surface::Cli,
+            &remote_auth,
+        )
+        .await;
+    assert!(remote_svc.error.is_none());
+    assert!(remote_svc
+        .result
+        .unwrap()
+        .get("web_bundle_available")
+        .is_none());
 
     let (redeem_status, redeem_hdrs, _) = send_req(
         addr,

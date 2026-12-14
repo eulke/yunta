@@ -192,6 +192,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         pull_request: None,
         receipt: None,
         worker_recovery: None,
+        work_item_fingerprint: None,
     };
 
     let running_run = RunView {
@@ -268,6 +269,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
         pull_request: None,
         receipt: None,
         worker_recovery: None,
+        work_item_fingerprint: None,
     };
 
     let choice_id = TaskId::parse("backoff-ceiling").unwrap_or_else(|_| TaskId::example());

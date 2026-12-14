@@ -189,6 +189,21 @@ pub struct LearningGuardVerdict {
 pub fn check_learning_proposal_guard(
     changes: &[ProposedFileChange],
 ) -> Result<LearningGuardVerdict, LearningGuardError> {
+    check_learning_proposal_guard_with_judges(changes, &[])
+}
+
+/// Variant of [`check_learning_proposal_guard`] that also flags modifications matching
+/// project-configured `config.judges` globs as requiring human judge review.
+pub fn check_learning_proposal_guard_with_judges(
+    changes: &[ProposedFileChange],
+    judge_patterns: &[String],
+) -> Result<LearningGuardVerdict, LearningGuardError> {
+    #[cfg(feature = "full")]
+    let judge_globs = if judge_patterns.is_empty() {
+        None
+    } else {
+        crate::config::compile_protected_globs_best_effort(judge_patterns)
+    };
     let mut requires_human_judge_review = false;
     for ch in changes {
         let norm = ch.path.trim_start_matches("./");
@@ -200,15 +215,52 @@ pub fn check_learning_proposal_guard(
         {
             return Err(LearningGuardError::ForbiddenPath(ch.path.clone()));
         }
-        if norm.starts_with("judges/") || norm.contains("/judges/") {
+        #[cfg(feature = "full")]
+        let matches_configured_judge = judge_globs.as_ref().is_some_and(|g| g.is_match(norm));
+        #[cfg(not(feature = "full"))]
+        let matches_configured_judge = judge_patterns.iter().any(|p| {
+            let trimmed = p.trim().trim_start_matches("./").trim_end_matches("/**");
+            let trimmed = trimmed.trim_end_matches('/');
+            if trimmed.is_empty() {
+                return false;
+            }
+            if let Some((pre, suf)) = trimmed.split_once('*') {
+                norm.starts_with(pre)
+                    && norm.ends_with(suf)
+                    && norm.len() >= pre.len().saturating_add(suf.len())
+            } else {
+                norm == trimmed
+                    || norm
+                        .strip_prefix(trimmed)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            }
+        });
+        if norm.starts_with("judges/") || norm.contains("/judges/") || matches_configured_judge {
             requires_human_judge_review = true;
         }
 
-        // Strict rule: never alter `applies_when`, `visibility`, or `allowed_projects`
-        // (or corrupt frontmatter) on any existing required-source doc.
-        if ch.is_required_source_doc && !ch.before.is_empty() {
-            let before_meta = crate::knowledge::parse_frontmatter(&ch.before).0;
-            let Ok((after_meta, _)) = crate::knowledge::parse_frontmatter_checked(&ch.after) else {
+        // Strict rule: never alter `applies_when`, `visibility`, `allowed_projects`, or `mode`
+        // (or corrupt metadata) on any required-source doc or pure YAML `_index.yaml`.
+        let is_index_yaml = matches!(norm.rsplit('/').next(), Some("_index.yaml" | "_index.yml"));
+        if ch.is_required_source_doc && (!ch.before.is_empty() || is_index_yaml) {
+            let (before_meta, after_meta_opt) = if is_index_yaml {
+                let before = if ch.before.is_empty() {
+                    crate::knowledge::KnowledgeMetadata::default()
+                } else {
+                    crate::knowledge::parse_index_yaml(&ch.before)
+                };
+                (
+                    before,
+                    crate::knowledge::parse_index_yaml_checked(&ch.after),
+                )
+            } else {
+                let before = crate::knowledge::parse_frontmatter(&ch.before).0;
+                let after = crate::knowledge::parse_frontmatter_checked(&ch.after)
+                    .ok()
+                    .map(|(m, _)| m);
+                (before, after)
+            };
+            let Some(after_meta) = after_meta_opt else {
                 return Err(LearningGuardError::RequiredSourceSelectorChanged(
                     ch.path.clone(),
                 ));
@@ -217,10 +269,12 @@ pub fn check_learning_proposal_guard(
                 before_meta.visibility,
                 &before_meta.allowed_projects,
                 &before_meta.applies_when,
+                before_meta.mode,
             ) != (
                 after_meta.visibility,
                 &after_meta.allowed_projects,
                 &after_meta.applies_when,
+                after_meta.mode,
             ) {
                 return Err(LearningGuardError::RequiredSourceSelectorChanged(
                     ch.path.clone(),
@@ -579,5 +633,33 @@ mod tests {
                 "security/pay.md".into()
             ))
         );
+
+        // Altering a pure YAML `_index.yaml` selector on a required source must also fail.
+        let index_edit = ProposedFileChange {
+            path: "security/_index.yaml".into(),
+            before: "visibility: allowed_projects\nallowed_projects: [acme/pay]\n".into(),
+            after: "visibility: all_authorized\n".into(),
+            is_required_source_doc: true,
+        };
+        assert_eq!(
+            check_learning_proposal_guard(&[index_edit]),
+            Err(LearningGuardError::RequiredSourceSelectorChanged(
+                "security/_index.yaml".into()
+            ))
+        );
+
+        // Project-configured `config.judges` globs outside `judges/` must flag human judge review.
+        let custom_judge = ProposedFileChange {
+            path: "scripts/custom_verify.sh".into(),
+            before: "#!/bin/sh\nexit 0\n".into(),
+            after: "#!/bin/sh\necho ok\n".into(),
+            is_required_source_doc: false,
+        };
+        let verdict = check_learning_proposal_guard_with_judges(
+            &[custom_judge],
+            &["scripts/custom_*.sh".into()],
+        )
+        .unwrap();
+        assert!(verdict.requires_human_judge_review);
     }
 }

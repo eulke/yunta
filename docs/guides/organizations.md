@@ -30,10 +30,10 @@ The team server signs each policy bundle with Ed25519 and a short expiration win
 
 ## Key-through-gateway and JWKS
 
-When the optional included model gateway is enabled (`--gateway-upstream <url>` + `--gateway-api-key-env <env>`, or `YUNTA_GATEWAY_UPSTREAM` / `YUNTA_GATEWAY_API_KEY`), sessions receive a short-lived RFC 7515 EdDSA JWT run token rather than raw provider API keys:
+When the optional included model gateway is enabled (`--gateway-upstream <url>` + `--gateway-api-key-env <env>`, or `YUNTA_GATEWAY_UPSTREAM` / `YUNTA_GATEWAY_API_KEY`) on a remote listener (`--listen`), every newly opened provider session whose protocol matches the configured `YUNTA_GATEWAY_PATH` automatically receives a short-lived RFC 7515 EdDSA JWT run token (`YUNTA_RUN_TOKEN`, routed via `YUNTA_GATEWAY_URL`, `YUNTA_GATEWAY_HEADER`, and provider base URL/token environment variables, pinned to the exact gateway `(host, port)` endpoint in the session egress proxy, and added to the session redactor) rather than raw provider API keys:
 
 - `GET /.well-known/jwks.json` publishes the server's RFC 8037 Ed25519 (`OKP`) public key so external corporate gateways can verify the exact same JWT run tokens.
-- `POST /gateway/messages` verifies the EdDSA JWT signature, expiration, allowed model list, and `max_tokens` cap (including cumulative per-run usage), injects the server-side provider API key, and streams HTTP/HTTPS and `text/event-stream` SSE responses directly from the upstream provider endpoint without buffering.
+- `POST /gateway/v1/messages` (plus `/gateway/messages`, `/gateway/v1/responses`, and `/gateway/v1/chat/completions`) verifies the EdDSA JWT signature, expiration, allowed model list, and `max_tokens` cap (including cumulative per-run usage), injects the server-side provider API key, and streams HTTP/HTTPS and `text/event-stream` SSE responses directly from the upstream provider endpoint without buffering.
 
 ## Signed `yunta/verified` pull request check
 

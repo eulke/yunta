@@ -1091,32 +1091,43 @@ pub(super) async fn handle_open(ctx: &CommandCtx<'_>, run: Option<&str>) -> CliO
         .await
     {
         Ok(val) => {
+            let Some(base_url) = val
+                .get("web_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                if let Some(tok_id) = val.pointer("/meta/id").and_then(Value::as_str) {
+                    // best-effort: revoke the newly issued web token when the daemon omits `web_url`.
+                    let _ = ctx
+                        .invoke(Method::TokenRevoke, json!({ "id": tok_id }))
+                        .await;
+                }
+                let err = ProtocolError::new(
+                    yunta_protocol::error::ErrorCode::Unavailable,
+                    Some("local_web_unavailable"),
+                    "local daemon did not return a loopback web URL (daemon may be outdated or running without a local web listener); run `yunta daemon restart` and retry `yunta open`",
+                );
+                return ctx.render_error(&err);
+            };
             if ctx.flags.json {
                 return CliOutput::ok(format!(
                     "{}\n",
                     serde_json::to_string_pretty(&val).unwrap_or_default()
                 ));
             }
-            let base_url = if let Some(web_url) = val.get("web_url").and_then(Value::as_str) {
-                web_url.to_string()
-            } else {
-                let tok = val.get("token").and_then(Value::as_str).unwrap_or("");
-                let mut parsed = url::Url::parse("http://127.0.0.1:8443/").ok();
-                if let Some(u) = parsed.as_mut() {
-                    u.query_pairs_mut().append_pair("t", tok);
-                    u.to_string()
-                } else {
-                    format!("http://127.0.0.1:8443/?t={tok}")
-                }
-            };
             let url = match run {
-                Some(id) => append_run_next_param(&base_url, id),
-                None => base_url,
+                Some(id) => append_run_next_param(base_url, id),
+                None => base_url.to_string(),
             };
             if ctx.stream.stdout_tty && std::env::var_os("YUNTA_NO_BROWSER").is_none() {
                 open_in_system_browser(&url);
             }
-            CliOutput::ok(format!("{url}\n"))
+            let mut out = CliOutput::ok(format!("{url}\n"));
+            if val.get("web_bundle_available").and_then(Value::as_bool) == Some(false) {
+                out.stderr = "yunta: warning: local daemon has no built web bundle; run `cargo xtask web` and rebuild `yunta` (or set `YUNTA_WEB_DIST`)\n".to_string();
+            }
+            out
         }
         Err(err) => ctx.render_error(&err),
     }

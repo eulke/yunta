@@ -293,6 +293,27 @@ impl ComposeEnvManager {
             .map_err(|_| ComposeError::LockPoisoned)
             .map(|g| *g)?;
 
+        // RAII guard ensures cancelling/dropping `provision_async` mid-await never leaks a
+        // reserved slot in `self.reserving`.
+        struct ReservingGuard {
+            reserving: Arc<Mutex<BTreeMap<String, ()>>>,
+            stack_id: Option<String>,
+        }
+        impl ReservingGuard {
+            fn defuse(&mut self) {
+                self.stack_id = None;
+            }
+        }
+        impl Drop for ReservingGuard {
+            fn drop(&mut self) {
+                if let Some(id) = self.stack_id.take() {
+                    if let Ok(mut guard) = self.reserving.lock() {
+                        guard.remove(&id);
+                    }
+                }
+            }
+        }
+
         // Reserve slot atomically before doing any I/O or container pulls.
         {
             let active_guard = self.active.lock().map_err(|_| ComposeError::LockPoisoned)?;
@@ -316,13 +337,18 @@ impl ComposeEnvManager {
             }
             reserving_guard.insert(stack_id.clone(), ());
         }
+        let mut reserve_guard = ReservingGuard {
+            reserving: Arc::clone(&self.reserving),
+            stack_id: Some(stack_id.clone()),
+        };
 
         let result = self
             .provision_reserved(&stack_id, run_id, spec, allowed_registries)
             .await;
 
-        if let Ok(mut reserving_guard) = self.reserving.lock() {
-            reserving_guard.remove(&stack_id);
+        if result.is_ok() {
+            // `provision_reserved` already transferred the slot from `reserving` to `active`.
+            reserve_guard.defuse();
         }
         result
     }
@@ -394,7 +420,12 @@ impl ComposeEnvManager {
         };
 
         let mut guard = self.active.lock().map_err(|_| ComposeError::LockPoisoned)?;
+        let mut reserving_guard = self
+            .reserving
+            .lock()
+            .map_err(|_| ComposeError::LockPoisoned)?;
         guard.insert(stack_id.to_string(), stack);
+        reserving_guard.remove(stack_id);
         Ok(provisioned)
     }
 

@@ -18,8 +18,8 @@ use crate::traits::StoreError;
 #[cfg(unix)]
 const PRE_MIGRATE_BACKUP_MODE: u32 = 0o600;
 
-/// Current SQLite schema version supported by this build (six numbered forward migrations).
-pub const SCHEMA_VERSION: u32 = 6;
+/// Current SQLite schema version supported by this build (seven numbered forward migrations).
+pub const SCHEMA_VERSION: u32 = 7;
 
 const MIGRATION_1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -381,6 +381,46 @@ ALTER TABLE audit ADD COLUMN allowed INTEGER NOT NULL DEFAULT 1;
 CREATE INDEX IF NOT EXISTS idx_audit_allowed ON audit(allowed);
 "#;
 
+const MIGRATION_7_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS decision_runs (
+    decision_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_decision_runs_run ON decision_runs(run_id);
+
+CREATE TABLE IF NOT EXISTS run_open_findings (
+    run_id TEXT NOT NULL,
+    finding_id TEXT NOT NULL,
+    PRIMARY KEY (run_id, finding_id)
+);
+
+INSERT OR IGNORE INTO decision_runs (decision_id, run_id)
+SELECT json_extract(body_json, '$.decision'), run_id
+FROM events
+WHERE json_extract(body_json, '$.kind') = 'decision_opened'
+  AND json_extract(body_json, '$.decision') IS NOT NULL;
+
+INSERT OR IGNORE INTO run_open_findings (run_id, finding_id)
+SELECT p.run_id, json_extract(p.body_json, '$.id')
+FROM events p
+WHERE json_extract(p.body_json, '$.kind') = 'finding_posted'
+  AND json_extract(p.body_json, '$.id') IS NOT NULL
+  AND NOT EXISTS (
+      SELECT 1 FROM events c
+      WHERE c.run_id = p.run_id
+        AND c.seq > p.seq
+        AND json_extract(c.body_json, '$.kind') IN ('finding_withdrawn', 'finding_settled')
+        AND json_extract(c.body_json, '$.id') = json_extract(p.body_json, '$.id')
+  );
+
+UPDATE runs
+SET open_findings = (
+    SELECT COUNT(*)
+    FROM run_open_findings rof
+    WHERE rof.run_id = runs.run_id
+);
+"#;
+
 const MIGRATION_SQLS: &[&str] = &[
     MIGRATION_1_SQL,
     MIGRATION_2_SQL,
@@ -388,6 +428,7 @@ const MIGRATION_SQLS: &[&str] = &[
     MIGRATION_4_SQL,
     MIGRATION_5_SQL,
     MIGRATION_6_SQL,
+    MIGRATION_7_SQL,
 ];
 
 /// Returns the ordered forward-only SQLite [`Migrations`] bundle.
@@ -591,5 +632,101 @@ mod tests {
             StoreError::NewerDatabase { found, supported }
                 if found == SCHEMA_VERSION + 2 && supported == SCHEMA_VERSION
         ));
+    }
+
+    #[test]
+    fn migration_7_backfills_decision_runs_and_reconciles_open_findings() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for (idx, sql) in MIGRATION_SQLS.iter().take(6).enumerate() {
+            let ver = i64::try_from(idx + 1).unwrap();
+            conn.execute_batch(sql).unwrap();
+            let digest = migration_checksum(sql);
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                [format!("migration_checksum_{ver}"), digest],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '6')",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 6i64).unwrap();
+
+        // Seed a schema-6 run with stale `open_findings = 99`, one DecisionOpened,
+        // two posted findings, duplicate FindingSettled on F-1, and F-2 still open.
+        conn.execute(
+            "INSERT INTO runs (run_id, workflow, status, last_seq, created_at_ms, updated_at_ms, project_id, open_findings)
+             VALUES ('run-mig7', 'wf', 'waiting', 5, 1000, 1005, 'default', 99)",
+            [],
+        )
+        .unwrap();
+        for (seq, kind, body) in [
+            (
+                1i64,
+                "decision_opened",
+                r#"{"kind":"decision_opened","decision":"dec-mig7","node":"approve"}"#,
+            ),
+            (
+                2,
+                "finding_posted",
+                r#"{"kind":"finding_posted","id":"F-1","severity":"major"}"#,
+            ),
+            (
+                3,
+                "finding_posted",
+                r#"{"kind":"finding_posted","id":"F-2","severity":"major"}"#,
+            ),
+            (
+                4,
+                "finding_settled",
+                r#"{"kind":"finding_settled","id":"F-1"}"#,
+            ),
+            (
+                5,
+                "finding_settled",
+                r#"{"kind":"finding_settled","id":"F-1"}"#,
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO events (run_id, seq, at_ms, kind, actor_json, body_json)
+                 VALUES ('run-mig7', ?1, 1000, ?2, '{}', ?3)",
+                rusqlite::params![seq, kind, body],
+            )
+            .unwrap();
+        }
+
+        migrate(&mut conn, None).expect("upgrade schema 6 -> 7");
+
+        let mapped_run: String = conn
+            .query_row(
+                "SELECT run_id FROM decision_runs WHERE decision_id = 'dec-mig7'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mapped_run, "run-mig7");
+
+        let open_ids: Vec<String> = conn
+            .prepare("SELECT finding_id FROM run_open_findings WHERE run_id = 'run-mig7'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(open_ids, vec!["F-2".to_string()]);
+
+        let reconciled_count: i64 = conn
+            .query_row(
+                "SELECT open_findings FROM runs WHERE run_id = 'run-mig7'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            reconciled_count, 1,
+            "migration 7 must reconcile runs.open_findings from run_open_findings"
+        );
     }
 }

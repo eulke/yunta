@@ -15,7 +15,7 @@ use std::time::Duration;
 #[cfg(unix)]
 use futures_util::StreamExt;
 #[cfg(unix)]
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 #[cfg(unix)]
 use tokio::io::AsyncWriteExt;
 #[cfg(unix)]
@@ -44,13 +44,17 @@ const CLIENT_NOTIFICATION_CAPACITY: usize = 256;
 #[cfg(unix)]
 const LOCAL_DAEMON_POLL_ATTEMPTS: usize = 100;
 
-/// Poll iteration at which auto-start retries spawning once if the first child raced a shutting-down daemon's lock (`400 ms`).
-#[cfg(unix)]
-const LOCAL_DAEMON_RETRY_ATTEMPT: usize = 8;
-
 /// Interval in milliseconds between socket-connect polls during local daemon auto-start.
 #[cfg(unix)]
 const LOCAL_DAEMON_POLL_INTERVAL_MS: u64 = 50;
+
+/// Maximum poll iterations waiting for a stopping local daemon to release `<socket>.lock` (`100 * 50 ms = 5.0 s`).
+#[cfg(unix)]
+const DAEMON_STOP_POLL_ATTEMPTS: usize = 100;
+
+/// Interval in milliseconds between stop-wait polls for a local daemon.
+#[cfg(unix)]
+const DAEMON_STOP_POLL_MS: u64 = 50;
 
 #[cfg(unix)]
 struct SocketClientInner {
@@ -105,6 +109,17 @@ impl UnixSocketClient {
                 ),
             )
         })?;
+        Self::connect_stream(stream, client_name, client_version, surface).await
+    }
+
+    /// Completes the `initialize` handshake directly over an already-connected `UnixStream`
+    /// without opening a second probe connection.
+    pub async fn connect_stream(
+        stream: UnixStream,
+        client_name: &str,
+        client_version: &str,
+        surface: yunta_protocol::views::RunViewSurface,
+    ) -> Result<Self, ProtocolError> {
         let (read_half, mut write_half) = stream.into_split();
         let (write_tx, mut write_rx) = mpsc::unbounded_channel::<String>();
         let (notifications_tx, _) = broadcast::channel(CLIENT_NOTIFICATION_CAPACITY);
@@ -192,6 +207,7 @@ impl UnixSocketClient {
             role: yunta_protocol::methods::Role::Admin,
             build_id: None,
             exe_path: None,
+            exe_fingerprint: None,
         };
         let client = Self {
             inner: Arc::new(SocketClientInner {
@@ -466,28 +482,280 @@ fn reap_child_in_background(mut child: std::process::Child) {
         });
 }
 
+/// Computes a symlink-following filesystem metadata fingerprint (`fp:<len>:<mtime_sec>:<mtime_nsec>:<dev>:<ino>`)
+/// for a binary path after stripping any Linux `" (deleted)"` suffix.
 #[cfg(unix)]
-fn resolve_yunta_binary(explicit: Option<&Path>) -> PathBuf {
+#[must_use]
+pub fn compute_exe_fingerprint(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let stripped = crate::strip_deleted_exe_suffix(path);
+    let meta = std::fs::metadata(stripped).ok()?;
+    Some(format!(
+        "fp:{}:{}:{}:{}:{}",
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.dev(),
+        meta.ino()
+    ))
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+}
+
+#[cfg(unix)]
+fn is_bare_filename(path: &Path) -> bool {
+    let mut comps = path.components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
+#[cfg(unix)]
+fn resolve_bare_in_path(name: &Path) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn probe_standard_yunta_dirs() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME") {
+        if !home.is_empty() {
+            let candidate = PathBuf::from(home).join(".local/bin/yunta");
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    for dir in ["/opt/homebrew/bin/yunta", "/usr/local/bin/yunta"] {
+        let candidate = Path::new(dir);
+        if is_executable_file(candidate) {
+            return Some(candidate.to_path_buf());
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn resolve_explicit_or_env_binary(raw: &Path) -> PathBuf {
+    let stripped = crate::strip_deleted_exe_suffix(raw);
+    if is_bare_filename(&stripped) {
+        if let Some(found) = resolve_bare_in_path(&stripped) {
+            return found;
+        }
+        if stripped == Path::new("yunta") {
+            return probe_standard_yunta_dirs().unwrap_or_else(|| PathBuf::from("yunta"));
+        }
+    }
+    stripped
+}
+
+/// Resolves the `yunta` executable path for local daemon identity comparison and auto-spawning.
+///
+/// Resolution order: explicit path -> `YUNTA_BIN` -> current executable (or sibling `yunta`) ->
+/// `$PATH` -> standard user/package install directories (`$HOME/.local/bin`, `/opt/homebrew/bin`,
+/// `/usr/local/bin`) for bare `"yunta"` -> fallback `"yunta"`.
+#[cfg(unix)]
+#[must_use]
+pub fn resolve_yunta_binary(explicit: Option<&Path>) -> PathBuf {
     if let Some(p) = explicit {
-        return p.to_path_buf();
+        return resolve_explicit_or_env_binary(p);
     }
     if let Ok(env_bin) = std::env::var("YUNTA_BIN") {
-        if !env_bin.is_empty() {
-            return PathBuf::from(env_bin);
+        let trimmed = env_bin.trim();
+        if !trimmed.is_empty() {
+            return resolve_explicit_or_env_binary(Path::new(trimmed));
         }
     }
     if let Ok(cur) = std::env::current_exe() {
-        if cur.file_name().and_then(|n| n.to_str()) == Some("yunta") {
-            return cur;
+        let stripped = crate::strip_deleted_exe_suffix(&cur);
+        if stripped.file_name().and_then(|n| n.to_str()) == Some("yunta") {
+            return stripped;
         }
-        if let Some(dir) = cur.parent() {
+        if let Some(dir) = stripped.parent() {
             let sibling = dir.join("yunta");
-            if sibling.is_file() {
+            if is_executable_file(&sibling) {
                 return sibling;
             }
         }
     }
+    if let Some(found) = resolve_bare_in_path(Path::new("yunta")) {
+        return found;
+    }
+    if let Some(found) = probe_standard_yunta_dirs() {
+        return found;
+    }
     PathBuf::from("yunta")
+}
+
+/// Derives `<socket>.lock` beside `socket_path`.
+#[cfg(unix)]
+#[must_use]
+pub fn daemon_lock_path_for(socket_path: &Path) -> PathBuf {
+    let mut os = socket_path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+/// Derives `<socket>.spawn.lock` beside `socket_path` to serialize concurrent cold auto-starts.
+#[cfg(unix)]
+fn daemon_spawn_lock_path_for(socket_path: &Path) -> PathBuf {
+    let mut os = socket_path.as_os_str().to_os_string();
+    os.push(".spawn.lock");
+    PathBuf::from(os)
+}
+
+#[cfg(unix)]
+struct SpawnLockGuard {
+    file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for SpawnLockGuard {
+    fn drop(&mut self) {
+        // Explicitly unlock the open file description before closing the descriptor so a
+        // concurrently forked child awaiting `exec` cannot keep `<socket>.spawn.lock` held.
+        // best-effort: release kernel advisory lock immediately on drop.
+        let _ = self.file.unlock();
+    }
+}
+
+#[cfg(unix)]
+struct ReapOnDrop(Option<std::process::Child>);
+
+#[cfg(unix)]
+impl Drop for ReapOnDrop {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.take() {
+            reap_child_in_background(child);
+        }
+    }
+}
+
+#[cfg(unix)]
+enum SpawnLockAttempt {
+    Acquired(SpawnLockGuard),
+    Busy,
+    Unavailable,
+}
+
+/// Attempts a non-blocking exclusive kernel lock on `<socket>.spawn.lock` (`0600`) so only one
+/// concurrent cold-start client spawns `yunta daemon start` while peers wait for it to bind.
+#[cfg(unix)]
+fn try_acquire_spawn_lock(socket_path: &Path) -> SpawnLockAttempt {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let lock_path = daemon_spawn_lock_path_for(socket_path);
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if std::fs::create_dir_all(parent).is_err() {
+            return SpawnLockAttempt::Unavailable;
+        }
+    }
+    let Ok(file) = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)
+    else {
+        return SpawnLockAttempt::Unavailable;
+    };
+    match file.try_lock() {
+        Ok(()) => SpawnLockAttempt::Acquired(SpawnLockGuard { file }),
+        Err(std::fs::TryLockError::WouldBlock) => SpawnLockAttempt::Busy,
+        Err(std::fs::TryLockError::Error(_)) => SpawnLockAttempt::Unavailable,
+    }
+}
+
+/// Reads the PID recorded in `<socket>.lock`, if the file exists and holds valid JSON metadata.
+#[cfg(unix)]
+#[must_use]
+pub fn read_local_daemon_lock_pid(socket_path: &Path) -> Option<u32> {
+    #[derive(Deserialize)]
+    struct LockPid {
+        pid: u32,
+    }
+    let raw = std::fs::read_to_string(daemon_lock_path_for(socket_path)).ok()?;
+    serde_json::from_str::<LockPid>(raw.trim())
+        .ok()
+        .map(|m| m.pid)
+}
+
+/// Probes whether another process currently holds the exclusive kernel lock on `<socket>.lock`.
+#[cfg(unix)]
+#[must_use]
+pub fn is_local_daemon_lock_held(socket_path: &Path) -> bool {
+    let lock_path = daemon_lock_path_for(socket_path);
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    else {
+        return false;
+    };
+    matches!(
+        file.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    )
+}
+
+#[cfg(unix)]
+fn sync_path_exists(path: &Path) -> bool {
+    path.exists()
+}
+
+/// Outcome of waiting for a stopping local daemon to exit or be replaced by an OS supervisor.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonStopWait {
+    /// Previous daemon released `<socket>.lock` and closed its socket cleanly.
+    Stopped,
+    /// A supervisor (`launchd` `KeepAlive` / `systemd` `Restart=always`) already replaced
+    /// `<socket>.lock` with a new PID different from `previous_pid`.
+    RespawnedBySupervisor { new_pid: u32 },
+    /// Timed out waiting for stop or supervisor replacement (or aborted by caller).
+    TimedOut,
+}
+
+/// Waits for a local daemon on `socket_path` to release `<socket>.lock` and close its socket,
+/// or for an OS service supervisor to replace `<socket>.lock` with a new PID.
+#[cfg(unix)]
+pub async fn wait_for_local_daemon_stop(
+    socket_path: &Path,
+    previous_pid: Option<u32>,
+    should_abort: impl Fn() -> bool,
+) -> DaemonStopWait {
+    for _ in 0..DAEMON_STOP_POLL_ATTEMPTS {
+        if should_abort() {
+            return DaemonStopWait::TimedOut;
+        }
+        let current_pid = read_local_daemon_lock_pid(socket_path);
+        if let (Some(old_pid), Some(new_pid)) = (previous_pid, current_pid) {
+            if new_pid != old_pid && is_local_daemon_lock_held(socket_path) {
+                return DaemonStopWait::RespawnedBySupervisor { new_pid };
+            }
+        }
+        if !is_local_daemon_lock_held(socket_path)
+            && UnixStream::connect(socket_path).await.is_err()
+        {
+            return DaemonStopWait::Stopped;
+        }
+        tokio::time::sleep(Duration::from_millis(DAEMON_STOP_POLL_MS)).await;
+    }
+    DaemonStopWait::TimedOut
 }
 
 #[cfg(unix)]
@@ -495,7 +763,7 @@ fn spawn_local_daemon_process(
     exe: &Path,
     socket_path: &Path,
     idle_exit: &str,
-) -> std::io::Result<()> {
+) -> std::io::Result<std::process::Child> {
     let mut cmd = std::process::Command::new(exe);
     cmd.args([
         "daemon",
@@ -508,32 +776,32 @@ fn spawn_local_daemon_process(
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::null())
     .stderr(std::process::Stdio::null());
-    let child = cmd.spawn()?;
-    reap_child_in_background(child);
-    Ok(())
+    cmd.spawn()
 }
 
-/// Ensures a local Yunta daemon is listening on `socket_path`, probing with a real
-/// `UnixStream::connect` and auto-spawning `yunta daemon start --idle-exit <idle_exit>`
-/// when unreachable (`NotFound` / `ConnectionRefused`).
-///
-/// Concurrent auto-starts safely converge on one daemon via `<socket>.lock`, and a single
-/// mid-poll retry handles racing a shutting-down daemon that still held the lock briefly.
+/// Connects directly to `socket_path`, returning the connected [`UnixStream`] without opening
+/// any extra probe connection. When unreachable and `auto_start` is enabled, serializes
+/// concurrent cold auto-starts via `<socket>.spawn.lock` and guards against spawning duplicates
+/// while `<socket>.lock` is already held (or `spawn_allowed == false`), polling across the
+/// startup budget or spawning `yunta daemon start --idle-exit <idle_exit>`.
 #[cfg(unix)]
-pub async fn ensure_local_daemon_running(
+pub async fn connect_or_spawn_local_stream(
     socket_path: &Path,
     yunta_bin: Option<&Path>,
     idle_exit: &str,
-) -> Result<(), ProtocolError> {
+    auto_start: bool,
+    spawn_allowed: bool,
+    should_abort: impl Fn() -> bool,
+) -> Result<UnixStream, ProtocolError> {
     use std::io::ErrorKind;
 
     match UnixStream::connect(socket_path).await {
-        Ok(_) => return Ok(()),
+        Ok(stream) => return Ok(stream),
         Err(err)
             if matches!(
                 err.kind(),
                 ErrorKind::NotFound | ErrorKind::ConnectionRefused
-            ) => {}
+            ) && auto_start => {}
         Err(err) => {
             return Err(ProtocolError::new(
                 ErrorCode::Unavailable,
@@ -546,26 +814,129 @@ pub async fn ensure_local_daemon_running(
         }
     }
 
-    let exe = resolve_yunta_binary(yunta_bin);
-    spawn_local_daemon_process(&exe, socket_path, idle_exit).map_err(|err| {
-        ProtocolError::new(
+    if should_abort() {
+        return Err(ProtocolError::new(
             ErrorCode::Unavailable,
-            Some("daemon_spawn_failed"),
-            format!(
-                "failed to auto-start `{}` for `{}`: {err}",
-                exe.display(),
-                socket_path.display()
-            ),
-        )
-    })?;
+            Some("daemon_connect_aborted"),
+            "local daemon connect aborted",
+        ));
+    }
 
-    for attempt in 0..LOCAL_DAEMON_POLL_ATTEMPTS {
-        if UnixStream::connect(socket_path).await.is_ok() {
-            return Ok(());
+    let initial_spawn_attempt = if !spawn_allowed || is_local_daemon_lock_held(socket_path) {
+        SpawnLockAttempt::Busy
+    } else {
+        try_acquire_spawn_lock(socket_path)
+    };
+    let _spawn_guard: Option<SpawnLockGuard> = match initial_spawn_attempt {
+        SpawnLockAttempt::Acquired(guard) => Some(guard),
+        SpawnLockAttempt::Unavailable => None,
+        SpawnLockAttempt::Busy => {
+            let mut acquired = None;
+            let mut ready_to_spawn = false;
+            for _ in 0..LOCAL_DAEMON_POLL_ATTEMPTS {
+                if should_abort() {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Unavailable,
+                        Some("daemon_connect_aborted"),
+                        "local daemon connect aborted",
+                    ));
+                }
+                if let Ok(stream) = UnixStream::connect(socket_path).await {
+                    return Ok(stream);
+                }
+                if spawn_allowed && !is_local_daemon_lock_held(socket_path) {
+                    match try_acquire_spawn_lock(socket_path) {
+                        SpawnLockAttempt::Acquired(guard) => {
+                            acquired = Some(guard);
+                            ready_to_spawn = true;
+                            break;
+                        }
+                        SpawnLockAttempt::Unavailable => {
+                            ready_to_spawn = true;
+                            break;
+                        }
+                        SpawnLockAttempt::Busy => {}
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(LOCAL_DAEMON_POLL_INTERVAL_MS)).await;
+            }
+            if !ready_to_spawn {
+                return Err(ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("daemon_start_timeout"),
+                    "timed out waiting for local daemon socket to bind",
+                ));
+            }
+            acquired
         }
-        if attempt == LOCAL_DAEMON_RETRY_ATTEMPT {
-            // best-effort: retry once if the first spawn raced a shutting-down daemon's lock.
-            let _ = spawn_local_daemon_process(&exe, socket_path, idle_exit);
+    };
+
+    if should_abort() {
+        return Err(ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("daemon_connect_aborted"),
+            "local daemon connect aborted",
+        ));
+    }
+
+    // Re-check socket and daemon lock after acquiring `<socket>.spawn.lock` so a daemon that
+    // finished starting right before the lock transferred is reused without spawning a duplicate.
+    if let Ok(stream) = UnixStream::connect(socket_path).await {
+        return Ok(stream);
+    }
+
+    let exe = resolve_yunta_binary(yunta_bin);
+    let mut spawned_child = ReapOnDrop(if is_local_daemon_lock_held(socket_path) {
+        None
+    } else {
+        Some(
+            spawn_local_daemon_process(&exe, socket_path, idle_exit).map_err(|err| {
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("daemon_spawn_failed"),
+                    format!(
+                        "failed to auto-start `{}` for `{}`: {err}",
+                        exe.display(),
+                        socket_path.display()
+                    ),
+                )
+            })?,
+        )
+    });
+
+    let mut retried_spawn = false;
+    for _ in 0..LOCAL_DAEMON_POLL_ATTEMPTS {
+        if should_abort() {
+            return Err(ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("daemon_connect_aborted"),
+                "local daemon connect aborted",
+            ));
+        }
+        if let Ok(stream) = UnixStream::connect(socket_path).await {
+            return Ok(stream);
+        }
+        if !retried_spawn && !is_local_daemon_lock_held(socket_path) {
+            // Retry at most once only when no child was spawned yet (a stopping daemon held
+            // `<socket>.lock` initially) or `try_wait()` confirms the first child actually exited
+            // (e.g., lost a race with a shutting-down daemon). Never spawn a second daemon while
+            // the first child is still alive and starting up.
+            let should_respawn = match spawned_child.0.as_mut() {
+                None => true,
+                Some(child) => match child.try_wait() {
+                    Ok(Some(_)) => {
+                        spawned_child.0 = None;
+                        true
+                    }
+                    Ok(None) | Err(_) => false,
+                },
+            };
+            if should_respawn {
+                retried_spawn = true;
+                if let Ok(new_child) = spawn_local_daemon_process(&exe, socket_path, idle_exit) {
+                    spawned_child.0 = Some(new_child);
+                }
+            }
         }
         tokio::time::sleep(Duration::from_millis(LOCAL_DAEMON_POLL_INTERVAL_MS)).await;
     }
@@ -573,10 +944,347 @@ pub async fn ensure_local_daemon_running(
     Err(ProtocolError::new(
         ErrorCode::Unavailable,
         Some("daemon_start_timeout"),
-        format!(
-            "timed out waiting for local daemon at `{}`",
-            socket_path.display()
-        ),
+        "timed out waiting for local daemon socket to bind",
+    ))
+}
+
+/// Ensures a local Yunta daemon is listening on `socket_path`, probing with a real
+/// `UnixStream::connect` and auto-spawning `yunta daemon start --idle-exit <idle_exit>`
+/// when unreachable (`NotFound` / `ConnectionRefused`).
+#[cfg(unix)]
+pub async fn ensure_local_daemon_running(
+    socket_path: &Path,
+    yunta_bin: Option<&Path>,
+    idle_exit: &str,
+) -> Result<(), ProtocolError> {
+    connect_or_spawn_local_stream(socket_path, yunta_bin, idle_exit, true, true, || false)
+        .await
+        .map(|_| ())
+}
+
+/// Options governing local Unix daemon connection and single-shot idle stale-daemon handoff.
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+pub struct LocalDaemonConnectOptions {
+    pub socket_path: PathBuf,
+    pub client_name: String,
+    pub client_version: String,
+    pub surface: yunta_protocol::views::RunViewSurface,
+    pub auto_start: bool,
+    pub auto_spawn_idle_exit: String,
+    /// Daemon binary path to compare against and spawn.
+    pub daemon_exe: Option<PathBuf>,
+    /// Compile-time `build_id` when the caller is the `yunta` binary (`None` for `yunta-desktop`).
+    pub expected_build_id: Option<String>,
+    /// Explicit `exe_path` override (tests only; `None` derives from normalized `target_bin`).
+    pub expected_exe_path: Option<String>,
+    /// Explicit `exe_fingerprint` override (tests only; `None` derives from normalized `target_bin`).
+    pub expected_exe_fingerprint: Option<String>,
+    /// Skip stale-daemon detection (for example `yunta daemon stop` or post-restart status probe).
+    pub skip_upgrade_check: bool,
+    /// Allow replacing a stale idle daemon even when `server_exe != expected_exe`
+    /// (also enabled when `YUNTA_HANDOFF_ANY_EXE=1`).
+    pub allow_any_exe: bool,
+}
+
+/// Outcome of the stale-daemon handoff check performed on local connection.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandoffOutcome {
+    UpToDate,
+    Restarted {
+        previous_build: Option<String>,
+        reason: String,
+    },
+    SkippedWarning {
+        server_build: Option<String>,
+        expected_build: Option<String>,
+        reason: String,
+    },
+}
+
+/// Connects to a local daemon over Unix socket, auto-starting if configured, and performs a
+/// single-shot safe idle handoff when the running daemon is outdated and idle.
+#[cfg(unix)]
+pub async fn connect_local_daemon_with_handoff(
+    opts: &LocalDaemonConnectOptions,
+    should_abort: impl Fn() -> bool,
+) -> Result<(UnixSocketClient, HandoffOutcome), ProtocolError> {
+    #[derive(Deserialize)]
+    struct PartialDaemonStatus {
+        live_runs: usize,
+        #[serde(default)]
+        active_clients: usize,
+        #[serde(default)]
+        exe_path: Option<String>,
+    }
+
+    // 1. Connect + single concurrent-handoff retry if another client stopped a stale daemon mid-handshake.
+    let stream = connect_or_spawn_local_stream(
+        &opts.socket_path,
+        opts.daemon_exe.as_deref(),
+        &opts.auto_spawn_idle_exit,
+        opts.auto_start,
+        true,
+        &should_abort,
+    )
+    .await?;
+    let fresh = match UnixSocketClient::connect_stream(
+        stream,
+        &opts.client_name,
+        &opts.client_version,
+        opts.surface,
+    )
+    .await
+    {
+        Ok(client) => client,
+        Err(err) if err.code == ErrorCode::Unavailable && opts.auto_start && !should_abort() => {
+            let retry_stream = connect_or_spawn_local_stream(
+                &opts.socket_path,
+                opts.daemon_exe.as_deref(),
+                &opts.auto_spawn_idle_exit,
+                opts.auto_start,
+                true,
+                &should_abort,
+            )
+            .await?;
+            UnixSocketClient::connect_stream(
+                retry_stream,
+                &opts.client_name,
+                &opts.client_version,
+                opts.surface,
+            )
+            .await?
+        }
+        Err(err) => return Err(err),
+    };
+
+    // 2. Skip guard.
+    if opts.skip_upgrade_check {
+        return Ok((fresh, HandoffOutcome::UpToDate));
+    }
+
+    // 3. Resolve target daemon binary once for consistent identity comparison and respawn.
+    let target_bin = resolve_yunta_binary(opts.daemon_exe.as_deref());
+    let expected_exe_path = opts
+        .expected_exe_path
+        .clone()
+        .or_else(|| Some(crate::canonical_exe_path(&target_bin)));
+    let expected_fp = opts
+        .expected_exe_fingerprint
+        .clone()
+        .or_else(|| compute_exe_fingerprint(&target_bin));
+
+    let allow_any =
+        opts.allow_any_exe || std::env::var("YUNTA_HANDOFF_ANY_EXE").as_deref() == Ok("1");
+
+    // 4. Classify server identity.
+    let info = fresh.server_info().clone();
+    let is_pre_build_id = if info.build_id.is_none() && info.exe_path.is_none() {
+        if is_local_daemon_lock_held(&opts.socket_path) {
+            // Embedded in-process host without explicit `set_build_info`: never treat as stale.
+            return Ok((fresh, HandoffOutcome::UpToDate));
+        }
+        true
+    } else {
+        let build_mismatch = opts
+            .expected_build_id
+            .as_deref()
+            .is_some_and(|eb| info.build_id.as_deref() != Some(eb));
+        let info_exe_stripped = info
+            .exe_path
+            .as_deref()
+            .map(|p| crate::strip_deleted_exe_suffix(Path::new(p)));
+        let info_exe_canon = info
+            .exe_path
+            .as_deref()
+            .map(|p| crate::canonical_exe_path(Path::new(p)));
+        let expected_exe_canon = expected_exe_path
+            .as_deref()
+            .map(|p| crate::canonical_exe_path(Path::new(p)));
+        let unlinked_yunta = info_exe_stripped.as_deref().is_some_and(|p| {
+            !sync_path_exists(p) && p.file_name().and_then(|n| n.to_str()) == Some("yunta")
+        });
+        let same_path_or_unlinked = allow_any
+            || unlinked_yunta
+            || matches!(
+                (info_exe_canon.as_deref(), expected_exe_canon.as_deref()),
+                (Some(a), Some(b)) if a == b
+            );
+        // Only treat an exe-fingerprint difference as stale when the canonical paths match
+        // (same binary rebuilt in place), the daemon binary was unlinked on upgrade, or
+        // `allow_any` is enabled. A same-build copy installed at another path (for example
+        // `~/.cargo/bin/yunta` alongside a launchd `/usr/local/bin/yunta`) is already up to date.
+        let fp_mismatch = same_path_or_unlinked
+            && expected_fp
+                .as_deref()
+                .is_some_and(|efp| info.exe_fingerprint.as_deref() != Some(efp));
+        if !build_mismatch && !fp_mismatch {
+            return Ok((fresh, HandoffOutcome::UpToDate));
+        }
+        false
+    };
+
+    // 5. Query minimal `daemon.status` (fail-closed on errors) and attempt atomic idle handoff.
+    if !opts.auto_start {
+        return Ok((
+            fresh,
+            HandoffOutcome::SkippedWarning {
+                server_build: info.build_id,
+                expected_build: opts.expected_build_id.clone(),
+                reason: "auto-start disabled".to_string(),
+            },
+        ));
+    }
+
+    let status_val = match fresh
+        .call_raw(Method::DaemonStatus.name(), serde_json::json!({}))
+        .await
+    {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok((
+                fresh,
+                HandoffOutcome::SkippedWarning {
+                    server_build: info.build_id,
+                    expected_build: opts.expected_build_id.clone(),
+                    reason: "unable to query daemon status".to_string(),
+                },
+            ));
+        }
+    };
+    let Ok(status) = serde_json::from_value::<PartialDaemonStatus>(status_val) else {
+        return Ok((
+            fresh,
+            HandoffOutcome::SkippedWarning {
+                server_build: info.build_id,
+                expected_build: opts.expected_build_id.clone(),
+                reason: "unable to query daemon status".to_string(),
+            },
+        ));
+    };
+
+    let raw_server_exe = status.exe_path.or(info.exe_path);
+    let server_exe_stripped = raw_server_exe
+        .as_deref()
+        .map(|p| crate::strip_deleted_exe_suffix(Path::new(p)));
+    let server_exe_canon = raw_server_exe
+        .as_deref()
+        .map(|p| crate::canonical_exe_path(Path::new(p)));
+    let expected_exe_canon = expected_exe_path
+        .as_deref()
+        .map(|p| crate::canonical_exe_path(Path::new(p)));
+    let unlinked_yunta_upgrade = server_exe_stripped.as_deref().is_some_and(|p| {
+        !sync_path_exists(p) && p.file_name().and_then(|n| n.to_str()) == Some("yunta")
+    });
+    let same_exe = is_pre_build_id
+        || allow_any
+        || matches!(
+            (server_exe_canon.as_deref(), expected_exe_canon.as_deref()),
+            (Some(a), Some(b)) if a == b
+        )
+        || unlinked_yunta_upgrade;
+
+    if same_exe && status.live_runs == 0 && status.active_clients <= 1 {
+        let previous_build = info.build_id;
+        let previous_pid = read_local_daemon_lock_pid(&opts.socket_path);
+        let stop_res = fresh
+            .call_raw(
+                Method::DaemonStop.name(),
+                serde_json::json!({ "only_if_idle": true }),
+            )
+            .await;
+        match stop_res {
+            Ok(_)
+            | Err(ProtocolError {
+                code: ErrorCode::Unavailable,
+                ..
+            }) => {
+                drop(fresh);
+                let spawn_allowed = match wait_for_local_daemon_stop(
+                    &opts.socket_path,
+                    previous_pid,
+                    &should_abort,
+                )
+                .await
+                {
+                    DaemonStopWait::Stopped => true,
+                    DaemonStopWait::RespawnedBySupervisor { .. } => false,
+                    DaemonStopWait::TimedOut => {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Unavailable,
+                            Some("daemon_stop_timeout"),
+                            "timed out waiting for stale local daemon to stop; run `yunta daemon restart`",
+                        ));
+                    }
+                };
+                let next_stream = connect_or_spawn_local_stream(
+                    &opts.socket_path,
+                    Some(target_bin.as_path()),
+                    &opts.auto_spawn_idle_exit,
+                    true,
+                    spawn_allowed,
+                    &should_abort,
+                )
+                .await?;
+                let reconnected = UnixSocketClient::connect_stream(
+                    next_stream,
+                    &opts.client_name,
+                    &opts.client_version,
+                    opts.surface,
+                )
+                .await?;
+                let reason = if is_pre_build_id {
+                    "older daemon without build identity".to_string()
+                } else {
+                    "updated binary".to_string()
+                };
+                return Ok((
+                    reconnected,
+                    HandoffOutcome::Restarted {
+                        previous_build,
+                        reason,
+                    },
+                ));
+            }
+            Err(err) if err.code == ErrorCode::Conflict => {
+                return Ok((
+                    fresh,
+                    HandoffOutcome::SkippedWarning {
+                        server_build: previous_build,
+                        expected_build: opts.expected_build_id.clone(),
+                        reason: "daemon became busy (active runs, clients, or local web session)"
+                            .to_string(),
+                    },
+                ));
+            }
+            Err(_) => {
+                return Ok((
+                    fresh,
+                    HandoffOutcome::SkippedWarning {
+                        server_build: previous_build,
+                        expected_build: opts.expected_build_id.clone(),
+                        reason: "daemon refused idle restart".to_string(),
+                    },
+                ));
+            }
+        }
+    }
+
+    let reason = if !same_exe {
+        "running daemon uses a different binary path"
+    } else if status.live_runs > 0 {
+        "active runs in progress"
+    } else {
+        "other clients connected"
+    };
+    Ok((
+        fresh,
+        HandoffOutcome::SkippedWarning {
+            server_build: info.build_id,
+            expected_build: opts.expected_build_id.clone(),
+            reason: reason.to_string(),
+        },
     ))
 }
 
@@ -807,5 +1515,85 @@ mod tests {
             Method::WorkflowList,
             &disconnected
         ));
+    }
+
+    #[test]
+    fn strip_deleted_suffix_and_compute_exe_fingerprint_follow_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "yunta-fp-test-{}-{}",
+            std::process::id(),
+            jiff::Timestamp::now().as_nanosecond()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let bin = dir.join("yunta");
+        std::fs::write(&bin, "#!/bin/sh\necho ok\n").expect("write bin");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let link = dir.join("yunta-link");
+        std::os::unix::fs::symlink(&bin, &link).expect("symlink");
+
+        let deleted_path = PathBuf::from(format!("{} (deleted)", bin.display()));
+        assert_eq!(crate::strip_deleted_exe_suffix(&deleted_path), bin);
+        assert_eq!(
+            crate::canonical_exe_path(&deleted_path),
+            crate::canonical_exe_path(&bin)
+        );
+        assert_eq!(
+            crate::canonical_exe_path(&link),
+            crate::canonical_exe_path(&bin)
+        );
+
+        let fp_bin = compute_exe_fingerprint(&bin).expect("fingerprint for real bin");
+        let fp_link = compute_exe_fingerprint(&link).expect("fingerprint for symlink");
+        let fp_deleted =
+            compute_exe_fingerprint(&deleted_path).expect("fingerprint after stripping deleted");
+        assert!(fp_bin.starts_with("fp:"));
+        assert_eq!(fp_bin, fp_link);
+        assert_eq!(fp_bin, fp_deleted);
+
+        // Replacing content with a different length updates the fingerprint immediately.
+        std::fs::write(&bin, "#!/bin/sh\necho updated-binary-payload\n").expect("rewrite bin");
+        let fp_after = compute_exe_fingerprint(&bin).expect("updated fingerprint");
+        assert_ne!(fp_bin, fp_after);
+
+        // Explicit bare custom name is returned verbatim when absent from PATH (never substituted).
+        let custom = resolve_yunta_binary(Some(Path::new("yunta-nonexistent-custom-bin")));
+        assert_eq!(custom, PathBuf::from("yunta-nonexistent-custom-bin"));
+
+        // Explicit path with trailing `" (deleted)"` strips the suffix cleanly.
+        assert_eq!(resolve_yunta_binary(Some(&deleted_path)), bin);
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn spawn_lock_serializes_concurrent_cold_starts() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "yunta-spawn-lock-test-{}-{nanos}",
+            std::process::id(),
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let sock = dir.join("daemon.sock");
+
+        let first = try_acquire_spawn_lock(&sock);
+        let SpawnLockAttempt::Acquired(guard) = first else {
+            panic!("first caller must acquire spawn lock");
+        };
+        assert!(
+            matches!(try_acquire_spawn_lock(&sock), SpawnLockAttempt::Busy),
+            "second caller must observe Busy while first holds spawn lock"
+        );
+        drop(guard);
+        assert!(
+            matches!(try_acquire_spawn_lock(&sock), SpawnLockAttempt::Acquired(_)),
+            "caller must acquire spawn lock after first guard drops"
+        );
+
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

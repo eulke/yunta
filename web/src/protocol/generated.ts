@@ -291,14 +291,20 @@ export type CriterionVerdict = {
 export type DaemonStatusView = {
   active_clients?: number | undefined;
   build_id?: string | null | undefined;
+  exe_fingerprint?: string | null | undefined;
   exe_path?: string | null | undefined;
   failed_deliveries?: number | undefined;
+  instance_id?: string | null | undefined;
   live_runs: number;
   sandbox_backend: string;
   socket_path: string;
   uptime_secs: number;
   version: string;
   waiting_runs: number;
+};
+
+export type DaemonStopParams = {
+  only_if_idle?: boolean | undefined;
 };
 
 export type DeadlineKind = "decision_expiry" | "come_back" | "retry_wait" | "park_affinity" | "preempt_grace";
@@ -354,6 +360,7 @@ export type DecisionResolveParams = {
   answers?: Record<string, unknown> | undefined;
   decision_id: DecisionId;
   delegated_actor?: DelegatedActor | null | undefined;
+  expected_revision?: number | null | undefined;
   option: OptionId;
   run_id: RunId;
   text?: string | null | undefined;
@@ -1067,6 +1074,7 @@ export type InitializeResult = {
   actor_id: string;
   build_id?: string | null | undefined;
   capabilities: Array<Capability>;
+  exe_fingerprint?: string | null | undefined;
   exe_path?: string | null | undefined;
   protocol_version: number;
   role: Role;
@@ -1915,6 +1923,7 @@ export type RunView = {
   tasks: Array<TaskView>;
   trees: Array<TreeView>;
   usage: UsageView;
+  work_item_fingerprint?: string | null | undefined;
   worker_recovery?: WorkerRecoveryView | null | undefined;
   workflow: string;
 };
@@ -2027,6 +2036,7 @@ export type SignedPolicyBundle = {
   key_id: string;
   policy: OrgPolicy;
   signature_hex: string;
+  signed_payload_json?: string | null | undefined;
 };
 
 export type SkillName = string;
@@ -2174,6 +2184,7 @@ export type TokenCreateParams = {
 export type TokenCreatedView = {
   meta: TokenView;
   token: string;
+  web_bundle_available?: boolean | null | undefined;
   web_url?: string | null | undefined;
 };
 
@@ -2415,7 +2426,10 @@ export type WorkflowCheckView = {
 };
 
 export type WorkflowDiagnosticView = {
+  column?: number | null | undefined;
   fix: string;
+  length?: number | null | undefined;
+  line?: number | null | undefined;
   message: string;
   rule: string;
 };
@@ -2943,7 +2957,7 @@ export interface MethodMap {
     errors: ProtocolErrorCode;
   };
   "daemon.stop": {
-    params: EmptyParams;
+    params: DaemonStopParams;
     result: AckResult;
     minRole: "admin";
     errors: ProtocolErrorCode;

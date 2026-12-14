@@ -505,7 +505,9 @@ impl ClusterRuntimeHandle {
                         () = fanout_cancel.cancelled() => break,
                         res = rx.recv() => {
                             match res {
-                                Ok(note) => handle_pg_notification(&fanout_disp, &note.channel, &note.payload),
+                                Ok(note) => {
+                                    handle_pg_notification(&fanout_disp, &note.channel, &note.payload).await;
+                                }
                                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                             }
@@ -552,7 +554,7 @@ impl ClusterRuntimeHandle {
                                             });
                                         }
                                         was_active = true;
-                                        reap_stale_workers(&loop_disp, now_ms, loop_cfg.worker_heartbeat_timeout_ms);
+                                        reap_stale_workers(&loop_disp, now_ms, loop_cfg.worker_heartbeat_timeout_ms).await;
                                     } else {
                                         was_active = false;
                                     }
@@ -593,7 +595,8 @@ impl ClusterRuntimeHandle {
                                 &loop_disp,
                                 current_epoch_ms(),
                                 loop_cfg.worker_heartbeat_timeout_ms,
-                            );
+                            )
+                            .await;
                         }
                     }
                 }
@@ -670,29 +673,49 @@ fn apply_election_result(
     }
 }
 
-fn reap_stale_workers(disp: &Dispatcher, now_ms: i64, timeout_ms: i64) {
-    match disp.engine().worker_reap_stale_leases(now_ms, timeout_ms) {
-        Ok(reaped) => {
-            for (run_id, _worker_id, _epoch) in reaped {
-                if let Ok(run) = disp.engine().get_run(&run_id) {
-                    disp.publish_run_change(&run);
-                }
+async fn reap_stale_workers(disp: &Arc<Dispatcher>, now_ms: i64, timeout_ms: i64) {
+    let disp_blocking = Arc::clone(disp);
+    let res = tokio::task::spawn_blocking(move || {
+        let reaped = disp_blocking
+            .engine()
+            .worker_reap_stale_leases(now_ms, timeout_ms)?;
+        let mut views = Vec::with_capacity(reaped.len());
+        for (run_id, _worker_id, _epoch) in reaped {
+            if let Ok(run) = disp_blocking.engine().get_run(&run_id) {
+                views.push(run);
             }
         }
-        Err(err) => {
+        Ok::<_, ProtocolError>(views)
+    })
+    .await;
+    match res {
+        Ok(Ok(views)) => {
+            for run in views {
+                disp.publish_run_change(&run);
+            }
+        }
+        Ok(Err(err)) => {
             warn!(error = %err, "stale worker lease reaper failed");
+        }
+        Err(err) => {
+            warn!(error = %err, "stale worker lease reaper task panicked");
         }
     }
 }
 
-fn handle_pg_notification(disp: &Dispatcher, channel: &str, payload: &str) {
+async fn handle_pg_notification(disp: &Arc<Dispatcher>, channel: &str, payload: &str) {
     match channel {
         PG_CHANNEL_RUN_EVENTS => {
             if let Ok(note) = serde_json::from_str::<RunEventNotify>(payload) {
                 if disp.is_active_leader() {
                     disp.outbox().notify_deliveries();
                 }
-                if let Ok(run) = disp.engine().get_run(&note.run_id) {
+                let disp_blocking = Arc::clone(disp);
+                let run_id = note.run_id;
+                if let Ok(Ok(run)) =
+                    tokio::task::spawn_blocking(move || disp_blocking.engine().get_run(&run_id))
+                        .await
+                {
                     disp.publish_run_change(&run);
                 }
             }

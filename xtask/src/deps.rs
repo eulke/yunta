@@ -13,7 +13,8 @@
 //!    dependency must be optional and owned by a transport feature (`socket`, `https`).
 //! 5. Process-spawning ownership is enforced by the `command_new_outside_owner` smell.
 //! 6. Browser-capable crates (`domain`, `domain-wasm`, `protocol`, `render`, `client`)
-//!    forbid native-only dependencies (`rusqlite`, `rustix`, `nix`, `libproc`, `sysinfo`).
+//!    forbid unconditional native-only dependencies (`rusqlite`, `rustix`, `nix`, `libproc`,
+//!    `sysinfo`; optional or `cfg(unix)`-gated transport deps remain exempt).
 //! 7. `yunta` (the CLI binary) pulls `yunta-server` only under `cfg(unix)`; its Windows
 //!    dependency graph never includes `exec`, `engine`, `store`, `sandbox`, `providers`,
 //!    or `workspace`.
@@ -312,10 +313,13 @@ pub(crate) fn check_metadata(meta: &Metadata) -> Vec<String> {
                     ));
                 }
                 if pkg_name == "yunta-desktop"
-                    && matches!(dep.name.as_str(), "yunta-tui" | "ratatui" | "surco-tty")
+                    && matches!(
+                        dep.name.as_str(),
+                        "yunta-tui" | "yunta-domain-wasm" | "ratatui" | "surco-tty"
+                    )
                 {
                     violations.push(format!(
-                        "[rule 8] `yunta-desktop` depends on `{}`: desktop stays decoupled from TUI runtime crates",
+                        "[rule 8] `yunta-desktop` depends on `{}`: desktop stays decoupled from TUI and browser bindings",
                         dep.name
                     ));
                 }
@@ -602,6 +606,7 @@ mod tests {
                         dep("unicode-width"),
                         dep("crossterm"),
                         dep("gpui"),
+                        dep("yunta-desktop"),
                         dep("yunta-domain-wasm"),
                     ],
                 ),
@@ -631,22 +636,29 @@ mod tests {
                         dep("tree-sitter"),
                         dep("tree-sitter-rust"),
                         dep("surco-tty"),
+                        dep("yunta-domain-wasm"),
                     ],
                 ),
             ],
             None,
         );
         let v = check_metadata(&m);
-        assert_eq!(v.len(), 13, "{v:?}");
+        assert_eq!(v.len(), 15, "{v:?}");
         assert!(v
             .iter()
             .any(|s| s.contains("[rule 8]") && s.contains("crossterm")));
         assert!(v
             .iter()
             .any(|s| s.contains("[rule 8]") && s.contains("default-features = false")));
-        assert!(v
-            .iter()
-            .any(|s| s.contains("[rule 8]") && s.contains("yunta-domain-wasm")));
+        assert!(v.iter().any(|s| s.contains("[rule 8]")
+            && s.contains("yunta-desktop")
+            && s.contains("yunta-domain-wasm")));
+        assert!(v.iter().any(|s| s.contains("[rule 8]")
+            && s.contains("yunta-tui")
+            && s.contains("yunta-desktop")));
+        assert!(v.iter().any(|s| s.contains("[rule 8]")
+            && s.contains("yunta-tui")
+            && s.contains("yunta-domain-wasm")));
         assert!(v
             .iter()
             .any(|s| s.contains("[rule 8]") && s.contains("surco-tty")));

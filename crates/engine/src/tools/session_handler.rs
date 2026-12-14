@@ -21,7 +21,7 @@ use yunta_store::traits::BlobStore;
 
 use crate::knowledge::KnowledgeRegistry;
 use crate::tools::validate::{
-    apply_submission_patch, is_broad_or_leading_wildcard, is_hard_protected_path,
+    self, apply_submission_patch, is_broad_or_leading_wildcard, is_hard_protected_path,
     is_safe_tree_relative_path, path_matches_pattern_list, validate_adoption_level_0_tasks,
     validate_recommendation, validate_spec_against_plan, validate_tasks_static,
 };
@@ -538,9 +538,10 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 }))
             }
             OutputType::Document(DocumentKind::Questions) => {
-                let _doc: QuestionsDocument = serde_json::from_value(value).map_err(|e| {
+                let doc: QuestionsDocument = serde_json::from_value(value).map_err(|e| {
                     refusal(RuleId::Shape, Some(&format!("invalid `questions`: {e}")))
                 })?;
+                validate::validate_questions(&doc)?;
                 let digest = self.put_blob(&raw_bytes)?;
                 self.emit(EventBody::DocumentAccepted {
                     node: self.rt.node.clone(),
@@ -779,12 +780,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
     fn handle_ask(&self, args: &Value) -> Result<Value, ToolRefusal> {
         let doc: QuestionsDocument = serde_json::from_value(args.clone())
             .map_err(|e| refusal(RuleId::Shape, Some(&format!("invalid `ask` payload: {e}"))))?;
-        if doc.questions.is_empty() {
-            return Err(refusal(
-                RuleId::Shape,
-                Some("`ask` requires at least one question"),
-            ));
-        }
+        validate::validate_questions(&doc)?;
         let raw = serde_json::to_vec(&doc).unwrap_or_default();
         let digest = self.put_blob(&raw)?;
         let dec_id = (self.rt.next_decision_id)();
@@ -1475,4 +1471,104 @@ fn approve_deny_menu() -> Vec<DecisionOption> {
             to: None,
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yunta_domain::config::Config;
+    use yunta_store::blobs::LocalBlobStore;
+
+    #[test]
+    fn knowledge_calls_per_session_zero_refuses_search_and_read_knowledge() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let blobs = Arc::new(LocalBlobStore::open(tmp.path().join("blobs")).unwrap());
+        let mut cfg = Config::default();
+        cfg.limits.knowledge_calls_per_session = 0;
+
+        let rt = SessionToolRuntime {
+            session_id: SessionId::example(),
+            node: NodePath::parse("work").unwrap(),
+            visit: 1,
+            tree: tmp.path().to_path_buf(),
+            config: cfg,
+            max_object_bytes: 1024 * 1024,
+            declared_outputs: BTreeMap::new(),
+            plan_self: false,
+            current_task: None,
+            accepted_plan: None,
+            accepted_spec: None,
+            recommended_gate_menus: BTreeMap::new(),
+            carried_notes: Vec::new(),
+            spec_protected_files: Vec::new(),
+            approved_judge_paths: BTreeSet::new(),
+            effective_level: None,
+            has_tasks_exec_node: false,
+            is_merge_repair: false,
+            blobs,
+            knowledge: None,
+            rag_search: None,
+            append_event: Arc::new(|_| Ok(())),
+            next_decision_id: Arc::new(DecisionId::example),
+            next_finding_id: Arc::new(FindingId::example),
+            eval_command: Arc::new(|_, _| {
+                Ok(CommandEvalOutcome {
+                    passed: true,
+                    exit_code: Some(0),
+                    distilled: String::new(),
+                    output_digest: None,
+                })
+            }),
+            live_check: Arc::new(|_| Ok(json!({ "passed": true }))),
+            list_findings: Arc::new(|_| Vec::new()),
+            expand_scope: Arc::new(|_| Ok(())),
+            state: Arc::new(Mutex::new(SessionToolState::default())),
+        };
+        let handler = SessionRunToolHandler::new(rt);
+        for tool in [RunTool::SearchKnowledge, RunTool::ReadKnowledge] {
+            let err = handler
+                .handle(tool, json!({ "query": "architecture" }))
+                .expect_err("knowledge_calls_per_session: 0 must refuse knowledge calls");
+            assert_eq!(err.rule, RuleId::ToolNotOffered);
+            assert!(err.why.contains("knowledge_calls_per_session"));
+        }
+
+        // Also verify `handle_ask` rejects duplicate IDs, empty Choice values, and bad `assumes`.
+        let dup_err = handler
+            .handle(
+                RunTool::Ask,
+                json!({
+                    "questions": [
+                        { "id": "q1", "text": "First?", "type": "bool" },
+                        { "id": "q1", "text": "Second?", "type": "bool" }
+                    ]
+                }),
+            )
+            .expect_err("duplicate question id must fail");
+        assert_eq!(dup_err.rule, RuleId::Shape);
+
+        let empty_choice_err = handler
+            .handle(
+                RunTool::Ask,
+                json!({
+                    "questions": [
+                        { "id": "q2", "text": "Pick one", "type": "choice", "values": [] }
+                    ]
+                }),
+            )
+            .expect_err("choice question with empty values must fail");
+        assert_eq!(empty_choice_err.rule, RuleId::Shape);
+
+        let bad_assumes_err = handler
+            .handle(
+                RunTool::Ask,
+                json!({
+                    "questions": [
+                        { "id": "q3", "text": "Pick one", "type": "choice", "values": ["a", "b"], "assumes": "z" }
+                    ]
+                }),
+            )
+            .expect_err("invalid choice assumes must fail");
+        assert_eq!(bad_assumes_err.rule, RuleId::Shape);
+    }
 }

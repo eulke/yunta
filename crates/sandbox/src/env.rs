@@ -149,7 +149,6 @@ pub fn write_session_git_config(session_dir: &Path) -> Result<std::path::PathBuf
 #[derive(Debug, Clone, Default)]
 pub struct SecretRedactor {
     matcher: Option<AhoCorasick>,
-    replacement_count: usize,
     pattern_set: Option<RegexSet>,
     patterns: Vec<Regex>,
     pattern_compile_failed: bool,
@@ -170,12 +169,12 @@ impl SecretRedactor {
         values: impl IntoIterator<Item = String>,
         raw_patterns: &[String],
     ) -> Result<Self, String> {
-        let mut secrets: Vec<String> = values
+        let unique: std::collections::BTreeSet<String> = values
             .into_iter()
             .filter(|s| s.len() >= Self::MIN_MASK_LEN)
             .collect();
+        let mut secrets: Vec<String> = unique.into_iter().collect();
         secrets.sort_by_key(|a| std::cmp::Reverse(a.len()));
-        secrets.dedup();
         let matcher = if secrets.is_empty() {
             None
         } else {
@@ -203,7 +202,6 @@ impl SecretRedactor {
 
         Ok(Self {
             matcher,
-            replacement_count: secrets.len(),
             pattern_set,
             patterns,
             pattern_compile_failed: false,
@@ -220,7 +218,6 @@ impl SecretRedactor {
     ) -> Self {
         Self::try_with_patterns(values, raw_patterns).unwrap_or(Self {
             matcher: None,
-            replacement_count: 0,
             pattern_set: None,
             patterns: Vec::new(),
             pattern_compile_failed: true,
@@ -234,8 +231,12 @@ impl SecretRedactor {
         }
         let mut out = match &self.matcher {
             Some(ac) => {
-                let replacements = vec!["[REDACTED]"; self.replacement_count];
-                ac.replace_all(text, &replacements)
+                let mut buf = String::with_capacity(text.len());
+                ac.replace_all_with(text, &mut buf, |_, _, dst| {
+                    dst.push_str("[REDACTED]");
+                    true
+                });
+                buf
             }
             None => text.to_string(),
         };

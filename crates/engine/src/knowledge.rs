@@ -582,10 +582,17 @@ fn walk_knowledge_dir(
             let index_path = path.join("_index.yaml");
             if let Ok(idx_meta) = std::fs::symlink_metadata(&index_path) {
                 if !idx_meta.file_type().is_symlink() && idx_meta.is_file() {
-                    if let Ok(raw) = std::fs::read_to_string(&index_path) {
-                        let parsed = parse_index_yaml(&raw);
-                        folder_meta = merge_metadata(&folder_meta, &parsed);
-                    }
+                    let parsed = match std::fs::read_to_string(&index_path) {
+                        Ok(raw) => parse_index_yaml(&raw),
+                        Err(_) => KnowledgeMetadata {
+                            mode: None,
+                            visibility: KnowledgeVisibility::AllowedProjects,
+                            allowed_projects: Vec::new(),
+                            applies_when: BTreeMap::new(),
+                            area: None,
+                        },
+                    };
+                    folder_meta = merge_metadata(&folder_meta, &parsed);
                 }
             }
             dir_meta.insert(path.to_path_buf(), folder_meta);
@@ -944,5 +951,27 @@ mod tests {
         };
         let merged_subset = merge_metadata(&parent, &subset_child);
         assert_eq!(merged_subset.allowed_projects, vec!["acme/finance"]);
+
+        // Wildcard parent (`acme/*`) narrowed by exact child (`acme/finance`) yields `acme/finance`.
+        let wildcard_parent = KnowledgeMetadata {
+            mode: None,
+            visibility: KnowledgeVisibility::AllowedProjects,
+            allowed_projects: vec!["acme/*".into()],
+            applies_when: BTreeMap::new(),
+            area: None,
+        };
+        let narrowed_exact = merge_metadata(&wildcard_parent, &subset_child);
+        assert_eq!(narrowed_exact.allowed_projects, vec!["acme/finance"]);
+
+        // Exact parent (`acme/finance`) resists wildcard child (`acme/*`) without widening.
+        let wildcard_child = KnowledgeMetadata {
+            mode: None,
+            visibility: KnowledgeVisibility::AllowedProjects,
+            allowed_projects: vec!["acme/*".into()],
+            applies_when: BTreeMap::new(),
+            area: None,
+        };
+        let resisted_wildcard = merge_metadata(&subset_child, &wildcard_child);
+        assert_eq!(resisted_wildcard.allowed_projects, vec!["acme/finance"]);
     }
 }

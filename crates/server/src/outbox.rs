@@ -2,7 +2,7 @@
 //! named reader cursors, and asynchronous HMAC-SHA256 signed HTTP webhook
 //! delivery with exponential backoff and dead-lettering.
 
-use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,8 +11,9 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use tokio::sync::{broadcast, Notify};
-use url::Url;
+use url::{Host, Url};
 use yunta_domain::id::RunId;
+use yunta_domain::rag::{is_cloud_metadata_ip, is_non_global_ip};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     EventsSincePage, EventsSinceParams, PublicEventRecord, WebhookEntry, WebhookSetParams,
@@ -68,6 +69,9 @@ pub struct WebhookWorkerConfig {
     pub max_attempts: u32,
     /// Optional PEM root CA bundle trusted for HTTPS webhook endpoints (e.g., `YUNTA_WEBHOOK_CA_CERT`).
     pub ca_pem: Option<Vec<u8>>,
+    /// Permits outbound webhook delivery to loopback or private RFC 1918/ULA networks.
+    /// Cloud metadata addresses (`169.254.169.254`, `fd00:ec2::254`, etc.) remain blocked unconditionally.
+    pub allow_private_ips: bool,
 }
 
 impl Default for WebhookWorkerConfig {
@@ -78,6 +82,7 @@ impl Default for WebhookWorkerConfig {
             request_timeout: Duration::from_secs(DEFAULT_WEBHOOK_REQUEST_TIMEOUT_SECS),
             max_attempts: MAX_WEBHOOK_ATTEMPTS_U32,
             ca_pem: None,
+            allow_private_ips: false,
         }
     }
 }
@@ -110,56 +115,50 @@ pub fn verify_webhook_signature(
     expected.len() == candidate.len() && bool::from(expected.as_bytes().ct_eq(candidate.as_bytes()))
 }
 
-#[derive(Debug, Clone)]
-struct StoredWebhook {
-    entry: WebhookEntry,
-    secret: String,
+/// Validates a literal IP host (if present) on `url` against SSRF rules.
+///
+/// Cloud metadata IPs are always refused; non-global private/loopback IPs are refused unless
+/// `allow_private_ips` is enabled.
+fn validate_webhook_literal_ip(url: &Url, allow_private_ips: bool) -> Result<(), ProtocolError> {
+    let ip = match url.host() {
+        Some(Host::Ipv4(v4)) => Some(IpAddr::V4(v4)),
+        Some(Host::Ipv6(v6)) => Some(IpAddr::V6(v6)),
+        _ => None,
+    };
+    if let Some(addr) = ip {
+        if is_cloud_metadata_ip(addr) {
+            return Err(ProtocolError::invalid(
+                "blocked_webhook_ip",
+                format!("webhook target IP `{addr}` is a blocked cloud metadata address"),
+            ));
+        }
+        if !allow_private_ips && is_non_global_ip(addr) {
+            return Err(ProtocolError::invalid(
+                "blocked_webhook_ip",
+                format!("webhook target IP `{addr}` is a private or non-global address"),
+            ));
+        }
+    }
+    Ok(())
 }
 
-#[derive(Default)]
-struct OutboxInner {
-    next_position: u64,
-    events: Vec<PublicEventRecord>,
-    cursors: BTreeMap<String, u64>,
-    webhooks: BTreeMap<String, StoredWebhook>,
-}
-
-/// Outward public event log, named reader cursors, and registered webhook receivers.
+/// Outward public event log, named reader cursors, and registered webhook receivers
+/// backed durably by a [`ControlStore`].
 pub struct OutboxHub {
-    store: Option<Arc<ControlStore>>,
-    failed_deliveries: Option<Arc<std::sync::atomic::AtomicU64>>,
-    inner: Mutex<OutboxInner>,
+    store: Arc<ControlStore>,
+    failed_deliveries: Arc<std::sync::atomic::AtomicU64>,
     notify: Arc<Notify>,
     redactor_fn: Mutex<Option<RedactorFn>>,
 }
 
-impl Default for OutboxHub {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl OutboxHub {
-    /// Creates an empty in-memory outward event and webhook hub (for unit tests).
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            store: None,
-            failed_deliveries: None,
-            inner: Mutex::new(OutboxInner::default()),
-            notify: Arc::new(Notify::new()),
-            redactor_fn: Mutex::new(None),
-        }
-    }
-
     /// Creates a durable outward event and webhook hub backed by `store`.
     #[must_use]
     pub fn with_store(store: Arc<ControlStore>) -> Self {
-        let failed_deliveries = Some(store.failed_webhook_deliveries_handle());
+        let failed_deliveries = store.failed_webhook_deliveries_handle();
         Self {
-            store: Some(store),
+            store,
             failed_deliveries,
-            inner: Mutex::new(OutboxInner::default()),
             notify: Arc::new(Notify::new()),
             redactor_fn: Mutex::new(None),
         }
@@ -180,10 +179,10 @@ impl OutboxHub {
             .map_or_else(SecretRedactor::default, |f| f())
     }
 
-    /// Returns `true` when this outbox persists events to a durable [`ControlStore`].
+    /// Returns `true` (all outbox hubs persist durably to a [`ControlStore`]).
     #[must_use]
     pub fn is_persistent(&self) -> bool {
-        self.store.is_some()
+        true
     }
 
     /// Wakes the background HTTP webhook delivery worker immediately.
@@ -206,41 +205,22 @@ impl OutboxHub {
         mut payload: serde_json::Value,
     ) -> Result<u64, ProtocolError> {
         mirror_decision_id_field(&mut payload);
-        if let Some(ref db) = self.store {
-            let payload_json = serde_json::to_string(&payload).map_err(|e| {
-                ProtocolError::new(
-                    ErrorCode::Internal,
-                    Some("outbox_serialize"),
-                    format!("failed to serialize outbox payload: {e}"),
-                )
-            })?;
-            let pos = db
-                .append_public_event_and_enqueue_webhooks(
-                    current_epoch_ms(),
-                    kind,
-                    run_id.as_str(),
-                    &payload_json,
-                )
-                .map_err(store_err)?;
-            self.notify_deliveries();
-            return Ok(pos);
-        }
-        let mut guard = self.inner.lock().map_err(|_| {
+        let payload_json = serde_json::to_string(&payload).map_err(|e| {
             ProtocolError::new(
                 ErrorCode::Internal,
-                Some("outbox_lock"),
-                "outbox mutex poisoned",
+                Some("outbox_serialize"),
+                format!("failed to serialize outbox payload: {e}"),
             )
         })?;
-        guard.next_position = guard.next_position.saturating_add(1);
-        let pos = guard.next_position;
-        guard.events.push(PublicEventRecord {
-            position: pos,
-            kind: kind.to_string(),
-            run_id,
-            payload,
-        });
-        drop(guard);
+        let pos = self
+            .store
+            .append_public_event_and_enqueue_webhooks(
+                current_epoch_ms(),
+                kind,
+                run_id.as_str(),
+                &payload_json,
+            )
+            .map_err(store_err)?;
         self.notify_deliveries();
         Ok(pos)
     }
@@ -248,53 +228,32 @@ impl OutboxHub {
     /// Reads a page of public events after `params.since` or the cursor saved for `params.reader`.
     pub fn since(&self, params: &EventsSinceParams) -> Result<EventsSincePage, ProtocolError> {
         let limit = params.limit.unwrap_or(DEFAULT_EVENTS_PAGE_LIMIT).max(1);
-        if let Some(ref db) = self.store {
-            let start_after = if let Some(c) = params.since {
-                c
-            } else if let Some(reader) = &params.reader {
-                db.get_cursor(PUBLIC_EVENTS_STREAM, reader)
-                    .map_err(store_err)?
-            } else {
-                0
-            };
-            let rows = db
-                .list_public_event_records_since(start_after, limit)
-                .map_err(store_err)?;
-            let mut items = Vec::with_capacity(rows.len());
-            for row in rows {
-                let run_id = RunId::parse(&row.run_id).unwrap_or_else(|_| RunId::example());
-                let mut payload: serde_json::Value =
-                    serde_json::from_str(&row.body_json).unwrap_or_else(|_| serde_json::json!({}));
-                mirror_decision_id_field(&mut payload);
-                items.push(PublicEventRecord {
-                    position: row.position,
-                    kind: row.kind,
-                    run_id,
-                    payload,
-                });
-            }
-            let next_cursor = items.last().map_or(start_after, |e| e.position);
-            return Ok(EventsSincePage {
-                events: items,
-                next_cursor,
-            });
-        }
-
-        let guard = self.inner.lock().map_err(|_| lock_err())?;
         let start_after = if let Some(c) = params.since {
             c
         } else if let Some(reader) = &params.reader {
-            guard.cursors.get(reader).copied().unwrap_or(0)
+            self.store
+                .get_cursor(PUBLIC_EVENTS_STREAM, reader)
+                .map_err(store_err)?
         } else {
             0
         };
-        let items: Vec<PublicEventRecord> = guard
-            .events
-            .iter()
-            .filter(|e| e.position > start_after)
-            .take(limit)
-            .cloned()
-            .collect();
+        let rows = self
+            .store
+            .list_public_event_records_since(start_after, limit)
+            .map_err(store_err)?;
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            let run_id = RunId::parse(&row.run_id).unwrap_or_else(|_| RunId::example());
+            let mut payload: serde_json::Value =
+                serde_json::from_str(&row.body_json).unwrap_or_else(|_| serde_json::json!({}));
+            mirror_decision_id_field(&mut payload);
+            items.push(PublicEventRecord {
+                position: row.position,
+                kind: row.kind,
+                run_id,
+                payload,
+            });
+        }
         let next_cursor = items.last().map_or(start_after, |e| e.position);
         Ok(EventsSincePage {
             events: items,
@@ -304,31 +263,23 @@ impl OutboxHub {
 
     /// Persists the acknowledged cursor for `reader`.
     pub fn ack(&self, reader: &str, cursor: u64) -> Result<(), ProtocolError> {
-        if let Some(ref db) = self.store {
-            db.set_cursor(PUBLIC_EVENTS_STREAM, reader, cursor)
-                .map_err(store_err)?;
-            return Ok(());
-        }
-        let mut guard = self.inner.lock().map_err(|_| lock_err())?;
-        guard.cursors.insert(reader.to_string(), cursor);
+        self.store
+            .set_cursor(PUBLIC_EVENTS_STREAM, reader, cursor)
+            .map_err(store_err)?;
         Ok(())
     }
 
     /// Lists all configured webhooks without revealing signing secrets.
     pub fn list_webhooks(&self) -> Result<Vec<WebhookEntry>, ProtocolError> {
-        if let Some(ref db) = self.store {
-            let rows = db.list_webhooks().map_err(store_err)?;
-            return Ok(rows
-                .into_iter()
-                .map(|r| WebhookEntry {
-                    name: r.name,
-                    url: r.url,
-                    failed_deliveries: r.failed_deliveries,
-                })
-                .collect());
-        }
-        let guard = self.inner.lock().map_err(|_| lock_err())?;
-        Ok(guard.webhooks.values().map(|w| w.entry.clone()).collect())
+        let rows = self.store.list_webhooks().map_err(store_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| WebhookEntry {
+                name: r.name,
+                url: r.url,
+                failed_deliveries: r.failed_deliveries,
+            })
+            .collect())
     }
 
     /// Registers or replaces a webhook endpoint.
@@ -354,131 +305,69 @@ impl OutboxHub {
                 ),
             ));
         }
-        if let Some(ref db) = self.store {
-            db.upsert_webhook(&params.name, trimmed_url, &params.secret)
-                .map_err(store_err)?;
-            let row = db.get_webhook(&params.name).map_err(store_err)?;
-            self.notify_deliveries();
-            return Ok(WebhookEntry {
-                name: params.name.clone(),
-                url: trimmed_url.to_string(),
-                failed_deliveries: row.map_or(0, |r| r.failed_deliveries),
-            });
-        }
-        let mut guard = self.inner.lock().map_err(|_| lock_err())?;
-        let entry = WebhookEntry {
+        // Always reject cloud metadata IP literals immediately at registration time.
+        validate_webhook_literal_ip(&parsed_url, true)?;
+        self.store
+            .upsert_webhook(&params.name, trimmed_url, &params.secret)
+            .map_err(store_err)?;
+        let row = self.store.get_webhook(&params.name).map_err(store_err)?;
+        self.notify_deliveries();
+        Ok(WebhookEntry {
             name: params.name.clone(),
             url: trimmed_url.to_string(),
-            failed_deliveries: 0,
-        };
-        guard.webhooks.insert(
-            params.name.clone(),
-            StoredWebhook {
-                entry: entry.clone(),
-                secret: params.secret.clone(),
-            },
-        );
-        Ok(entry)
+            failed_deliveries: row.map_or(0, |r| r.failed_deliveries),
+        })
     }
 
     /// Removes a configured webhook by name.
     pub fn remove_webhook(&self, name: &str) -> Result<(), ProtocolError> {
-        if let Some(ref db) = self.store {
-            let removed = db.remove_webhook(name).map_err(store_err)?;
-            if !removed {
-                return Err(ProtocolError::not_found("webhook", name));
-            }
-            return Ok(());
-        }
-        let mut guard = self.inner.lock().map_err(|_| lock_err())?;
-        if guard.webhooks.remove(name).is_none() {
+        let removed = self.store.remove_webhook(name).map_err(store_err)?;
+        if !removed {
             return Err(ProtocolError::not_found("webhook", name));
         }
         Ok(())
     }
 
-    /// Attempts at-least-once signed delivery of `event` to webhook `name` using
-    /// caller-supplied transport `deliver(url, timestamp_ms, signature, body)` with
-    /// up to [`MAX_WEBHOOK_ATTEMPTS`] retries, marking `failed_deliveries` if exhausted.
-    pub fn deliver_webhook_with<F>(
-        &self,
-        name: &str,
-        timestamp_ms: i64,
-        event: &PublicEventRecord,
-        mut deliver: F,
-    ) -> Result<bool, ProtocolError>
-    where
-        F: FnMut(&str, i64, &str, &[u8]) -> bool,
-    {
-        let (url, secret) = if let Some(ref db) = self.store {
-            let row = db
-                .get_webhook(name)
-                .map_err(store_err)?
-                .ok_or_else(|| ProtocolError::not_found("webhook", name))?;
-            (row.url, row.secret)
-        } else {
-            let guard = self.inner.lock().map_err(|_| lock_err())?;
-            let Some(wh) = guard.webhooks.get(name) else {
-                return Err(ProtocolError::not_found("webhook", name));
-            };
-            (wh.entry.url.clone(), wh.secret.clone())
-        };
-        let body = serde_json::to_vec(event)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
-        let sig = sign_webhook_payload(&secret, timestamp_ms, &body);
-        for _ in 0..MAX_WEBHOOK_ATTEMPTS {
-            if deliver(&url, timestamp_ms, &sig, &body) {
-                return Ok(true);
-            }
-        }
-        if let Some(ref db) = self.store {
-            db.increment_webhook_failed_deliveries(name)
-                .map_err(store_err)?;
-        } else {
-            let mut guard = self.inner.lock().map_err(|_| lock_err())?;
-            if let Some(wh) = guard.webhooks.get_mut(name) {
-                wh.entry.failed_deliveries = wh.entry.failed_deliveries.saturating_add(1);
-            }
-        }
-        Ok(false)
-    }
-
     /// Total dead-lettered webhook deliveries across all receivers.
     #[must_use]
     pub fn total_failed_deliveries(&self) -> u64 {
-        if let Some(ref counter) = self.failed_deliveries {
-            return counter.load(std::sync::atomic::Ordering::Acquire);
-        }
-        if let Some(ref db) = self.store {
-            return db.total_failed_webhook_deliveries().unwrap_or(0);
-        }
-        let Ok(guard) = self.inner.lock() else {
-            return 0;
-        };
-        guard
-            .webhooks
-            .values()
-            .map(|w| w.entry.failed_deliveries)
-            .sum()
+        self.failed_deliveries
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Processes one batch of due pending outbox rows over HTTP/HTTPS with HMAC-SHA256 signing,
-    /// exponential backoff on transient failures, and dead-lettering after `cfg.max_attempts`.
+    /// SSRF IP/DNS validation, exponential backoff on transient failures, and dead-lettering
+    /// after `cfg.max_attempts`. Uses the fixed caller-supplied `now_ms` clock for deterministic tests.
     pub async fn deliver_due_once(
         &self,
         client: &reqwest::Client,
         cfg: &WebhookWorkerConfig,
         now_ms: i64,
     ) -> Result<usize, ProtocolError> {
-        let Some(ref db) = self.store else {
-            return Ok(0);
-        };
+        self.deliver_due_once_with_clock(client, cfg, || now_ms)
+            .await
+    }
+
+    /// Processes one batch of due pending outbox rows, reading a fresh timestamp from `now_fn`
+    /// for each individual delivery so slow receivers cannot cause stale HMAC timestamps on
+    /// subsequent items in the same batch.
+    pub async fn deliver_due_once_with_clock<F>(
+        &self,
+        client: &reqwest::Client,
+        cfg: &WebhookWorkerConfig,
+        now_fn: F,
+    ) -> Result<usize, ProtocolError>
+    where
+        F: Fn() -> i64,
+    {
+        let db = &self.store;
         let due: Vec<PersistedOutboxDelivery> = db
-            .due_webhook_deliveries(now_ms, WEBHOOK_BATCH_LIMIT)
+            .due_webhook_deliveries(now_fn(), WEBHOOK_BATCH_LIMIT)
             .map_err(store_err)?;
 
         let mut processed = 0usize;
         for row in due {
+            let now_ms = now_fn();
             let webhook = db.get_webhook(&row.webhook_name).map_err(store_err)?;
             let Some(wh) = webhook else {
                 // Webhook was removed after this event was queued; drop stale outbox row.
@@ -487,10 +376,30 @@ impl OutboxHub {
                 continue;
             };
 
+            let parsed_url = match Url::parse(wh.url.trim()) {
+                Ok(u) => u,
+                Err(err) => {
+                    record_failed_attempt(db, &row, cfg, now_ms, &format!("invalid URL: {err}"))?;
+                    processed += 1;
+                    continue;
+                }
+            };
+            if let Err(err) = validate_webhook_literal_ip(&parsed_url, cfg.allow_private_ips) {
+                record_failed_attempt(
+                    db,
+                    &row,
+                    cfg,
+                    now_ms,
+                    &format!("ssrf_blocked: {}", err.fix),
+                )?;
+                processed += 1;
+                continue;
+            }
+
             let redactor = self.active_redactor();
             let clean_payload = redactor.redact(&row.payload);
             let secret = Zeroizing::new(wh.secret);
-            let timestamp_ms = current_epoch_ms();
+            let timestamp_ms = now_ms;
             let body_bytes = clean_payload.as_bytes();
             let sig = sign_webhook_payload(&secret, timestamp_ms, body_bytes);
             let delivery_res = client
@@ -510,13 +419,11 @@ impl OutboxHub {
                 }
                 Ok(resp) => {
                     let err_msg = format!("HTTP {}", resp.status().as_u16());
-                    let after_ms = current_epoch_ms();
-                    record_failed_attempt(db, &row, cfg, after_ms, &err_msg)?;
+                    record_failed_attempt(db, &row, cfg, now_ms, &err_msg)?;
                 }
                 Err(err) => {
                     let err_msg = format!("transport error: {err}");
-                    let after_ms = current_epoch_ms();
-                    record_failed_attempt(db, &row, cfg, after_ms, &err_msg)?;
+                    record_failed_attempt(db, &row, cfg, now_ms, &err_msg)?;
                 }
             }
             processed += 1;
@@ -554,8 +461,10 @@ impl OutboxHub {
                         if !is_active() {
                             break;
                         }
-                        let now_ms = current_epoch_ms();
-                        match hub.deliver_due_once(&client, &cfg, now_ms).await {
+                        match hub
+                            .deliver_due_once_with_clock(&client, &cfg, current_epoch_ms)
+                            .await
+                        {
                             Ok(n) if n >= WEBHOOK_BATCH_LIMIT => continue,
                             _ => break,
                         }
@@ -602,7 +511,57 @@ fn record_failed_attempt(
     Ok(())
 }
 
-/// Builds a pooled HTTP/HTTPS `reqwest::Client` configured for outbound webhook delivery.
+/// DNS resolver enforcing SSRF protections against cloud metadata endpoints and (by default)
+/// private/loopback/link-local IP ranges for outbound webhook deliveries.
+struct SsrfGuardedDnsResolver {
+    allow_private_ips: bool,
+}
+
+impl reqwest::dns::Resolve for SsrfGuardedDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let allow_private = self.allow_private_ips;
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            let mut filtered = Vec::with_capacity(addrs.len());
+            for addr in addrs {
+                let ip = addr.ip();
+                if is_cloud_metadata_ip(ip) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "webhook host `{host}` resolved to blocked cloud metadata IP `{ip}`"
+                        ),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                if !allow_private && is_non_global_ip(ip) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("webhook host `{host}` resolved to blocked private/non-global IP `{ip}`"),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                filtered.push(addr);
+            }
+            if filtered.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    format!("webhook host `{host}` resolved to zero addresses"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: reqwest::dns::Addrs = Box::new(filtered.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+/// Builds a pooled HTTP/HTTPS `reqwest::Client` configured for outbound webhook delivery
+/// with SSRF DNS/IP filtering and disabled redirects.
 pub fn build_webhook_http_client(
     cfg: &WebhookWorkerConfig,
 ) -> Result<reqwest::Client, ProtocolError> {
@@ -610,7 +569,10 @@ pub fn build_webhook_http_client(
         .connect_timeout(cfg.request_timeout)
         .timeout(cfg.request_timeout)
         .redirect(reqwest::redirect::Policy::none())
-        .no_proxy();
+        .no_proxy()
+        .dns_resolver(Arc::new(SsrfGuardedDnsResolver {
+            allow_private_ips: cfg.allow_private_ips,
+        }));
     if let Some(ref pem) = cfg.ca_pem {
         let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|err| {
             ProtocolError::invalid(
@@ -635,10 +597,69 @@ fn current_epoch_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
 
-fn lock_err() -> ProtocolError {
-    ProtocolError::new(ErrorCode::Internal, Some("lock"), "outbox mutex poisoned")
-}
-
 fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
     ProtocolError::new(ErrorCode::Internal, Some("store"), err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn webhook_ssrf_guard_blocks_imds_and_private_ips_and_uses_injected_clock() {
+        let td = tempfile::tempdir().expect("tempdir");
+        let store =
+            Arc::new(ControlStore::open_sqlite(td.path().join("wh-ssrf.db")).expect("open sqlite"));
+        let hub = OutboxHub::with_store(Arc::clone(&store));
+
+        // 1. Cloud metadata IP literal is rejected immediately at webhook.set time.
+        let imds_err = hub
+            .set_webhook(&WebhookSetParams {
+                name: "imds".into(),
+                url: "http://169.254.169.254/latest/meta-data/".into(),
+                secret: "sec".into(),
+            })
+            .expect_err("IMDS IP must be rejected at registration");
+        assert_eq!(imds_err.rule.as_deref(), Some("blocked_webhook_ip"));
+
+        // 2. Private loopback IP is rejected during delivery when allow_private_ips is false,
+        //    and rescheduling uses the injected deterministic `now_ms` clock.
+        hub.set_webhook(&WebhookSetParams {
+            name: "loopback".into(),
+            url: "http://127.0.0.1:1/hook".into(),
+            secret: "sec".into(),
+        })
+        .expect("register loopback");
+        hub.record("run_started", RunId::example(), serde_json::json!({}));
+
+        let cfg = WebhookWorkerConfig {
+            base_backoff: Duration::from_millis(500),
+            max_attempts: 2,
+            allow_private_ips: false,
+            ..WebhookWorkerConfig::default()
+        };
+        let client = build_webhook_http_client(&cfg).expect("client");
+        let t0 = jiff::Timestamp::now().as_millisecond() + 1_000;
+        assert_eq!(
+            hub.deliver_due_once(&client, &cfg, t0)
+                .await
+                .expect("attempt 1"),
+            1
+        );
+        // Must not be due again before t0 + 500 ms (proves injected `now_ms` drove backoff).
+        assert_eq!(
+            hub.deliver_due_once(&client, &cfg, t0 + 100)
+                .await
+                .expect("too early"),
+            0
+        );
+        // At t0 + 600 ms, attempt 2 exhausts max_attempts and marks dead-letter.
+        assert_eq!(
+            hub.deliver_due_once(&client, &cfg, t0 + 600)
+                .await
+                .expect("attempt 2"),
+            1
+        );
+        assert_eq!(hub.total_failed_deliveries(), 1);
+    }
 }

@@ -107,16 +107,27 @@ impl WorkflowStore {
     /// Lists all workflows discovered across project workflows, personal workflows,
     /// and installed packs (project `.yunta/packs`, repository `packs/`, and `~/.yunta/packs`).
     pub fn list(&self) -> Result<Vec<WorkflowSummaryView>, ProtocolError> {
+        self.list_scoped(true)
+    }
+
+    /// Lists workflows across project workflows and packs, skipping `~/.yunta/workflows`
+    /// and `~/.yunta/packs` without reading them when `allow_person` is `false`.
+    pub fn list_scoped(
+        &self,
+        allow_person: bool,
+    ) -> Result<Vec<WorkflowSummaryView>, ProtocolError> {
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
 
-        for (dir, place) in [
-            (
-                self.project_root.join(".yunta/workflows"),
-                WorkflowPlace::Project,
-            ),
-            (self.person_root.join("workflows"), WorkflowPlace::Person),
-        ] {
+        let mut roots = vec![(
+            self.project_root.join(".yunta/workflows"),
+            WorkflowPlace::Project,
+        )];
+        if allow_person {
+            roots.push((self.person_root.join("workflows"), WorkflowPlace::Person));
+        }
+
+        for (dir, place) in roots {
             if !dir.is_dir() {
                 continue;
             }
@@ -149,7 +160,7 @@ impl WorkflowStore {
             }
         }
 
-        for (place, pack_dir, publisher) in self.pack_dirs() {
+        for (place, pack_dir, publisher) in self.pack_dirs(allow_person) {
             let wf_dir = pack_dir.join("workflows");
             if !wf_dir.is_dir() {
                 continue;
@@ -213,7 +224,24 @@ impl WorkflowStore {
         name: &str,
         place: Option<WorkflowPlace>,
     ) -> Result<(WorkflowPlace, PathBuf), ProtocolError> {
+        self.resolve_path_scoped(name, place, true)
+    }
+
+    /// Resolves the `(place, file_path)` on disk for workflow `name`, excluding host
+    /// `WorkflowPlace::Person` workflows and `~/.yunta/packs` when `allow_person` is `false`.
+    pub fn resolve_path_scoped(
+        &self,
+        name: &str,
+        place: Option<WorkflowPlace>,
+        allow_person: bool,
+    ) -> Result<(WorkflowPlace, PathBuf), ProtocolError> {
         if let Some(p) = place {
+            if !allow_person && p == WorkflowPlace::Person {
+                return Err(ProtocolError::refused(
+                    "remote_person_workflow_forbidden",
+                    "remote servers have no personal workflow layer",
+                ));
+            }
             let path = self.path_for(name, &p)?;
             if !path.is_file() {
                 return Err(ProtocolError::not_found("workflow", name));
@@ -221,7 +249,7 @@ impl WorkflowStore {
             Ok((p, path))
         } else if name.contains('/') {
             validate_qualified_workflow_name(name)?;
-            if let Some((pack_place, pack_path)) = self.find_in_packs(name) {
+            if let Some((pack_place, pack_path)) = self.find_in_packs_scoped(name, allow_person) {
                 Ok((pack_place, pack_path))
             } else {
                 Err(ProtocolError::not_found("workflow", name))
@@ -231,10 +259,14 @@ impl WorkflowStore {
             if proj.is_file() {
                 Ok((WorkflowPlace::Project, proj))
             } else {
-                let person = self.path_for(name, &WorkflowPlace::Person)?;
-                if person.is_file() {
-                    Ok((WorkflowPlace::Person, person))
-                } else if let Some((pack_place, pack_path)) = self.find_in_packs(name) {
+                if allow_person {
+                    let person = self.path_for(name, &WorkflowPlace::Person)?;
+                    if person.is_file() {
+                        return Ok((WorkflowPlace::Person, person));
+                    }
+                }
+                if let Some((pack_place, pack_path)) = self.find_in_packs_scoped(name, allow_person)
+                {
                     Ok((pack_place, pack_path))
                 } else {
                     Err(ProtocolError::not_found("workflow", name))
@@ -266,6 +298,18 @@ impl WorkflowStore {
         workflow_path: Option<&Path>,
         profile: yunta_domain::check::CheckProfile,
     ) -> CheckContext {
+        self.build_check_context_scoped(wf, workflow_path, profile, true)
+    }
+
+    /// Variant of [`Self::build_check_context`] that excludes host `WorkflowPlace::Person`
+    /// workflows and `~/.yunta/packs` from `known_workflows` when `allow_person` is `false`.
+    pub fn build_check_context_scoped(
+        &self,
+        wf: &Workflow,
+        workflow_path: Option<&Path>,
+        profile: yunta_domain::check::CheckProfile,
+        allow_person: bool,
+    ) -> CheckContext {
         let mut has_call = false;
         let mut referenced_prompts: Vec<&str> = Vec::new();
         for node in wf.nodes.values() {
@@ -287,10 +331,11 @@ impl WorkflowStore {
 
         let mut known_workflows = BTreeSet::new();
         if has_call {
-            for dir in [
-                self.project_root.join(".yunta/workflows"),
-                self.person_root.join("workflows"),
-            ] {
+            let mut dirs = vec![self.project_root.join(".yunta/workflows")];
+            if allow_person {
+                dirs.push(self.person_root.join("workflows"));
+            }
+            for dir in dirs {
                 if let Ok(entries) = std::fs::read_dir(&dir) {
                     for entry in entries.flatten() {
                         let path = entry.path();
@@ -304,7 +349,7 @@ impl WorkflowStore {
                     }
                 }
             }
-            for (_, pack_dir, publisher) in self.pack_dirs() {
+            for (_, pack_dir, publisher) in self.pack_dirs(allow_person) {
                 let wf_dir = pack_dir.join("workflows");
                 if let Ok(entries) = std::fs::read_dir(&wf_dir) {
                     for entry in entries.flatten() {
@@ -358,7 +403,18 @@ impl WorkflowStore {
         name: &str,
         place: Option<WorkflowPlace>,
     ) -> Result<(WorkflowSourceView, Workflow, PathBuf), ProtocolError> {
-        let (chosen_place, path) = self.resolve_path(name, place)?;
+        self.get_with_path_scoped(name, place, true)
+    }
+
+    /// Reads workflow `name` from `place`, excluding host `WorkflowPlace::Person` workflows and
+    /// person-installed packs when `allow_person` is `false`.
+    pub fn get_with_path_scoped(
+        &self,
+        name: &str,
+        place: Option<WorkflowPlace>,
+        allow_person: bool,
+    ) -> Result<(WorkflowSourceView, Workflow, PathBuf), ProtocolError> {
+        let (chosen_place, path) = self.resolve_path_scoped(name, place, allow_person)?;
 
         let bytes = std::fs::read(&path).map_err(|_| ProtocolError::not_found("workflow", name))?;
         let mut cache_guard = self.parse_cache.lock().ok();
@@ -427,7 +483,18 @@ impl WorkflowStore {
         name: &str,
         place: Option<WorkflowPlace>,
     ) -> Result<(WorkflowSourceView, Workflow), ProtocolError> {
-        let (view, wf, _) = self.get_with_path(name, place)?;
+        self.get_scoped(name, place, true)
+    }
+
+    /// Reads workflow `name` from `place`, excluding host `WorkflowPlace::Person` workflows and
+    /// person-installed packs when `allow_person` is `false`.
+    pub fn get_scoped(
+        &self,
+        name: &str,
+        place: Option<WorkflowPlace>,
+        allow_person: bool,
+    ) -> Result<(WorkflowSourceView, Workflow), ProtocolError> {
+        let (view, wf, _) = self.get_with_path_scoped(name, place, allow_person)?;
         Ok((view, wf))
     }
 
@@ -540,20 +607,37 @@ impl WorkflowStore {
         workflow_path: Option<&Path>,
         profile: yunta_domain::check::CheckProfile,
     ) -> WorkflowCheckView {
+        self.check_source_with_context_scoped(source, config, workflow_path, profile, true)
+    }
+
+    /// Variant of [`Self::check_source_with_context`] that excludes host `WorkflowPlace::Person`
+    /// workflows and `~/.yunta/packs` from `known_workflows` when `allow_person` is `false`.
+    pub fn check_source_with_context_scoped(
+        &self,
+        source: &str,
+        config: &Config,
+        workflow_path: Option<&Path>,
+        profile: yunta_domain::check::CheckProfile,
+        allow_person: bool,
+    ) -> WorkflowCheckView {
         let wf = match parse_workflow(source) {
             Ok(w) => w,
             Err(err) => {
+                let (line, column, length) = err.span.to_caret(source);
                 return WorkflowCheckView {
                     ok: false,
                     diagnostics: vec![WorkflowDiagnosticView {
                         rule: err.rule.to_string(),
                         message: err.message,
                         fix: "fix YAML syntax or schema field".to_string(),
+                        line: Some(line),
+                        column: Some(column),
+                        length: Some(length),
                     }],
                 };
             }
         };
-        let ctx = self.build_check_context(&wf, workflow_path, profile);
+        let ctx = self.build_check_context_scoped(&wf, workflow_path, profile, allow_person);
         match check_workflow(wf, config, &ctx) {
             Ok(_) => WorkflowCheckView {
                 ok: true,
@@ -563,10 +647,16 @@ impl WorkflowStore {
                 ok: false,
                 diagnostics: diags
                     .into_iter()
-                    .map(|d| WorkflowDiagnosticView {
-                        rule: d.rule.as_str().to_string(),
-                        message: d.message,
-                        fix: d.fix,
+                    .map(|d| {
+                        let (line, column, length) = d.span.to_caret(source);
+                        WorkflowDiagnosticView {
+                            rule: d.rule.as_str().to_string(),
+                            message: d.message,
+                            fix: d.fix,
+                            line: Some(line),
+                            column: Some(column),
+                            length: Some(length),
+                        }
                     })
                     .collect(),
             },
@@ -669,17 +759,22 @@ impl WorkflowStore {
     }
 
     /// Discovers installed pack directories across `.yunta/packs`, `packs/`, and
-    /// `~/.yunta/packs`, returning `(place, pack_dir, publisher)` in deterministic order.
-    fn pack_dirs(&self) -> Vec<(WorkflowPlace, PathBuf, String)> {
+    /// (when `allow_person` is `true`) `~/.yunta/packs`, returning
+    /// `(place, pack_dir, publisher)` in deterministic order without touching
+    /// `~/.yunta/packs` when `allow_person` is `false`.
+    fn pack_dirs(&self, allow_person: bool) -> Vec<(WorkflowPlace, PathBuf, String)> {
         let mut out = Vec::new();
-        for (packs_root, place) in [
+        let mut roots = vec![
             (
                 self.project_root.join(".yunta/packs"),
                 WorkflowPlace::Project,
             ),
             (self.project_root.join("packs"), WorkflowPlace::Project),
-            (self.person_root.join("packs"), WorkflowPlace::Person),
-        ] {
+        ];
+        if allow_person {
+            roots.push((self.person_root.join("packs"), WorkflowPlace::Person));
+        }
+        for (packs_root, place) in roots {
             if !packs_root.is_dir() {
                 continue;
             }
@@ -708,8 +803,12 @@ impl WorkflowStore {
         out
     }
 
-    fn find_in_packs(&self, name: &str) -> Option<(WorkflowPlace, PathBuf)> {
-        let packs = self.pack_dirs();
+    fn find_in_packs_scoped(
+        &self,
+        name: &str,
+        allow_person: bool,
+    ) -> Option<(WorkflowPlace, PathBuf)> {
+        let packs = self.pack_dirs(allow_person);
         if let Some((prefix, wf)) = name.split_once('/') {
             let filename = format!("{wf}.yaml");
             // Prefer publisher match first (matching `list()`'s `{publisher}/{stem}`),

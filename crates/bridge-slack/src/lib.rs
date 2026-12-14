@@ -542,8 +542,9 @@ struct PendingSlackConfirm {
     review_rev: u64,
     note_count: usize,
     opened_at_ms: i64,
+    daemon_instance_id: Option<String>,
     daemon_build_id: Option<String>,
-    daemon_uptime_secs: Option<u64>,
+    daemon_uptime_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1523,9 +1524,16 @@ async fn open_slack_confirmation_modal(
                             .get_opened_places(&decision_id, Some("slack"), Some(&user_id))
                             .await
                             .unwrap_or_default();
-                        let daemon_status: Option<yunta_protocol::views::DaemonStatusView> =
-                            client.call("daemon.status", &json!({})).await.ok();
-                        Ok((r, d, shared, daemon_status))
+                        match client
+                            .call::<_, yunta_protocol::views::DaemonStatusView>(
+                                "daemon.status",
+                                &json!({}),
+                            )
+                            .await
+                        {
+                            Ok(daemon_status) => Ok((r, d, shared, daemon_status)),
+                            Err(err) => Err(err),
+                        }
                     }
                     Err(err) => Err(err),
                 }
@@ -1641,8 +1649,9 @@ async fn open_slack_confirmation_modal(
                 review_rev: run.revision,
                 note_count: decision.notes.len(),
                 opened_at_ms: lock_start_ms,
-                daemon_build_id: daemon_status.as_ref().and_then(|s| s.build_id.clone()),
-                daemon_uptime_secs: daemon_status.as_ref().map(|s| s.uptime_secs),
+                daemon_instance_id: daemon_status.instance_id.clone(),
+                daemon_build_id: daemon_status.build_id.clone(),
+                daemon_uptime_secs: daemon_status.uptime_secs,
             },
         );
     }
@@ -1723,7 +1732,7 @@ async fn handle_slack_view_submission(
     let (live_run, live_dec, live_status): (
         RunView,
         DecisionView,
-        Option<yunta_protocol::views::DaemonStatusView>,
+        yunta_protocol::views::DaemonStatusView,
     ) = {
         let mut client = state.client.lock().await;
         let live_run: RunView = match client
@@ -1751,15 +1760,19 @@ async fn handle_slack_view_submission(
             Ok(d) => d,
             Err(err) => return map_err_response(err),
         };
-        let live_status: Option<yunta_protocol::views::DaemonStatusView> =
-            client.call("daemon.status", &json!({})).await.ok();
+        let live_status: yunta_protocol::views::DaemonStatusView =
+            match client.call("daemon.status", &json!({})).await {
+                Ok(status) => status,
+                Err(err) => return map_err_response(err),
+            };
         (live_run, live_dec, live_status)
     };
-    let daemon_restarted = match (pending.daemon_uptime_secs, &live_status) {
-        (Some(prev_up), Some(cur)) => {
-            cur.uptime_secs < prev_up || cur.build_id != pending.daemon_build_id
+    let daemon_restarted = match (&pending.daemon_instance_id, &live_status.instance_id) {
+        (Some(prev_id), Some(cur_id)) if prev_id != cur_id => true,
+        _ => {
+            live_status.uptime_secs < pending.daemon_uptime_secs
+                || live_status.build_id != pending.daemon_build_id
         }
-        _ => false,
     };
 
     if daemon_restarted
@@ -1793,18 +1806,15 @@ async fn handle_slack_view_submission(
         external_account_id: payload.user.id,
         webhook_event_id: format!("slack:confirm:{}", meta.confirm_id),
     };
-    let mut resolve_params = serde_json::to_value(DecisionResolveParams {
+    let resolve_params = DecisionResolveParams {
         run_id: pending.run_id.clone(),
         decision_id: pending.decision_id.clone(),
         option: pending.option.clone(),
         text: pending.text.clone(),
         answers: BTreeMap::new(),
         delegated_actor: Some(delegated),
-    })
-    .unwrap_or_else(|_| json!({}));
-    if let Some(obj) = resolve_params.as_object_mut() {
-        obj.insert("expected_revision".to_string(), json!(pending.review_rev));
-    }
+        expected_revision: Some(pending.review_rev),
+    };
     let mut client = state.client.lock().await;
     let res: Result<RunView, ProtocolError> =
         client.call("decision.resolve", &resolve_params).await;

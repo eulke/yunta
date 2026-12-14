@@ -365,6 +365,10 @@ pub async fn bind_session_proxy(
     .await
 }
 
+fn normalize_proxy_host(raw: &str) -> String {
+    raw.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
 /// Binds a live per-session [`EgressProxy`] clamped by an optional [`yunta_domain::policy::OrgPolicy`].
 #[allow(clippy::too_many_arguments)]
 pub async fn bind_session_proxy_with_policy(
@@ -377,25 +381,70 @@ pub async fn bind_session_proxy_with_policy(
     external_sandbox: bool,
     policy: Option<&yunta_domain::policy::OrgPolicy>,
 ) -> Result<Option<EgressProxy>, String> {
+    bind_session_proxy_with_policy_and_extra_private(
+        session_dir,
+        token,
+        declaration,
+        network_spec,
+        config,
+        mcp_hosts,
+        &[],
+        external_sandbox,
+        policy,
+    )
+    .await
+}
+
+/// Binds a per-session egress proxy with optional exact `(host, port)` private endpoints
+/// (such as an active local gateway listener) permitted without opening other ports on that host.
+#[allow(clippy::too_many_arguments)]
+pub async fn bind_session_proxy_with_policy_and_extra_private(
+    session_dir: &Path,
+    token: String,
+    declaration: Option<&ProviderDeclaration>,
+    network_spec: Option<&NetworkSpec>,
+    config: &Config,
+    mcp_hosts: &[String],
+    extra_private_endpoints: &[(String, u16)],
+    external_sandbox: bool,
+    policy: Option<&yunta_domain::policy::OrgPolicy>,
+) -> Result<Option<EgressProxy>, String> {
     use yunta_domain::policy::NetworkCeiling;
 
     let mut allowed: BTreeSet<String> = BTreeSet::new();
     let mut denied: BTreeSet<String> = BTreeSet::new();
+    let private_hosts: BTreeSet<String> = BTreeSet::new();
+    let mut private_endpoints: BTreeSet<(String, u16)> = BTreeSet::new();
     let mut allow_open_public = false;
 
     if let Some(pol) = policy {
         for h in &pol.network_hosts_deny {
-            denied.insert(h.to_ascii_lowercase());
+            let norm = normalize_proxy_host(h);
+            if !norm.is_empty() {
+                denied.insert(norm);
+            }
         }
     }
 
     if let Some(decl) = declaration {
         for h in &decl.hosts {
-            allowed.insert(h.to_ascii_lowercase());
+            let norm = normalize_proxy_host(h);
+            if !norm.is_empty() {
+                allowed.insert(norm);
+            }
         }
     }
     for h in mcp_hosts {
-        allowed.insert(h.to_ascii_lowercase());
+        let norm = normalize_proxy_host(h);
+        if !norm.is_empty() {
+            allowed.insert(norm);
+        }
+    }
+    for (h, port) in extra_private_endpoints {
+        let norm = normalize_proxy_host(h);
+        if !norm.is_empty() {
+            private_endpoints.insert((norm, *port));
+        }
     }
 
     let ceiling = policy.map_or(NetworkCeiling::Open, |p| p.network_ceiling);
@@ -403,7 +452,7 @@ pub async fn bind_session_proxy_with_policy(
     match network_spec {
         Some(NetworkSpec::None) => {
             // Agent sessions still reach provider + MCP hosts; commands have no provider so no proxy.
-            if declaration.is_none() && mcp_hosts.is_empty() {
+            if declaration.is_none() && mcp_hosts.is_empty() && private_endpoints.is_empty() {
                 return Ok(None);
             }
         }
@@ -411,7 +460,10 @@ pub async fn bind_session_proxy_with_policy(
             allow_open_public = ceiling == NetworkCeiling::Open;
             if declaration.is_some() && ceiling != NetworkCeiling::None {
                 for h in &config.network_hosts {
-                    allowed.insert(h.to_ascii_lowercase());
+                    let norm = normalize_proxy_host(h);
+                    if !norm.is_empty() {
+                        allowed.insert(norm);
+                    }
                 }
             }
         }
@@ -419,13 +471,22 @@ pub async fn bind_session_proxy_with_policy(
             if ceiling != NetworkCeiling::None {
                 if declaration.is_some() {
                     for h in &config.network_hosts {
-                        allowed.insert(h.to_ascii_lowercase());
+                        let norm = normalize_proxy_host(h);
+                        if !norm.is_empty() {
+                            allowed.insert(norm);
+                        }
                     }
                 }
                 for h in extra {
-                    allowed.insert(h.to_ascii_lowercase());
+                    let norm = normalize_proxy_host(h);
+                    if !norm.is_empty() {
+                        allowed.insert(norm);
+                    }
                 }
-            } else if declaration.is_none() && mcp_hosts.is_empty() {
+            } else if declaration.is_none()
+                && mcp_hosts.is_empty()
+                && extra_private_endpoints.is_empty()
+            {
                 return Ok(None);
             }
         }
@@ -433,10 +494,13 @@ pub async fn bind_session_proxy_with_policy(
             if declaration.is_some() {
                 if ceiling != NetworkCeiling::None {
                     for h in &config.network_hosts {
-                        allowed.insert(h.to_ascii_lowercase());
+                        let norm = normalize_proxy_host(h);
+                        if !norm.is_empty() {
+                            allowed.insert(norm);
+                        }
                     }
                 }
-            } else {
+            } else if extra_private_endpoints.is_empty() {
                 // Commands and judgments with no `network:` key receive `Network::None`.
                 return Ok(None);
             }
@@ -450,8 +514,10 @@ pub async fn bind_session_proxy_with_policy(
         allowed_hosts: allowed,
         denied_hosts: denied,
         allow_open_public,
-        private_hosts: BTreeSet::new(),
+        private_hosts,
+        private_endpoints,
         host_overrides: BTreeMap::new(),
+        upstream_proxy: config.upstream_proxy.clone(),
     };
 
     #[cfg(target_os = "linux")]
@@ -762,6 +828,17 @@ fn build_read_boundaries(
             unreadable.push(host_home.to_path_buf());
             if !project_root.starts_with(host_home) {
                 unreadable.push(project_root.to_path_buf());
+            }
+            // In strict `allowlist` mode, mask non-system top-level user/data filesystem roots
+            // outside `permissions.read.allow` (keeping runtime system dirs like `/usr`, `/bin`,
+            // `/lib`, `/System` intact so confined tools and shells can still execute).
+            for root in [
+                "/home", "/Users", "/root", "/var", "/opt", "/srv", "/mnt", "/media", "/tmp",
+            ] {
+                let p = Path::new(root);
+                if p.exists() && !unreadable.iter().any(|existing| existing == p) {
+                    unreadable.push(p.to_path_buf());
+                }
             }
             for allow in &config.permissions.read_allow {
                 if !allow.split(['/', '\\']).any(|seg| seg == "..") {

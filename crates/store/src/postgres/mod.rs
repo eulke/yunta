@@ -7,12 +7,22 @@
 //! - `migrations`: Checksummed forward-only PostgreSQL DDL migrations serialized via `pg_advisory_lock`.
 //! - `leader`: Session-pinned Active-Passive leader election via `pg_try_advisory_lock`.
 //! - `pubsub`: Real PostgreSQL `LISTEN` / `NOTIFY` fan-out across stateless API pods.
-//! - `server_state`: Durable PostgreSQL queries for tokens, audit, projects, schedules, webhooks, workers, queues, merge queue, learning, initiatives, and run snapshots.
+//! - `server_state`: Core PostgreSQL run snapshots, worktree/branch tracking, knowledge indexing, identity/adoption state, projects, policy bundles, and spend totals.
+//! - `tokens_audit`: PostgreSQL bearer token and protocol audit persistence.
+//! - `workers`: PostgreSQL worker nodes, dispatch queues, and fenced execution leases.
+//! - `webhooks_schedules`: PostgreSQL cron schedules, overlap queues, webhooks, and outbox delivery retries.
+//! - `learning_metrics`: PostgreSQL learning signals/proposals, flaky tests, and aggregate metrics summaries.
+//! - `merge_initiatives`: PostgreSQL merge queue, tracked pull requests, and multi-repository initiatives.
 
 pub mod leader;
+pub mod learning_metrics;
+pub mod merge_initiatives;
 pub mod migrations;
 pub mod pubsub;
 pub mod server_state;
+pub mod tokens_audit;
+pub mod webhooks_schedules;
+pub mod workers;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -608,6 +618,9 @@ impl PostgresStore {
                     .await
                     .map_err(pg_err)?;
                 tx.execute("DELETE FROM decisions WHERE run_id = $1", &[&rid])
+                    .await
+                    .map_err(pg_err)?;
+                tx.execute("DELETE FROM decision_runs WHERE run_id = $1", &[&rid])
                     .await
                     .map_err(pg_err)?;
                 tx.execute("DELETE FROM run_starters WHERE run_id = $1", &[&rid])
@@ -1353,6 +1366,26 @@ impl EventStore for PostgresStore {
         })
     }
 
+    fn decision_run_id(&self, decision: &DecisionId) -> Result<Option<RunId>, StoreError> {
+        let pool = self.pool.clone();
+        let dec = decision.as_str().to_string();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached("SELECT run_id FROM decision_runs WHERE decision_id = $1")
+                .await
+                .map_err(pg_err)?;
+            let row = client.query_opt(&stmt, &[&dec]).await.map_err(pg_err)?;
+            match row {
+                Some(r) => {
+                    let rid: String = r.get(0);
+                    Ok(Some(RunId::parse(rid)?))
+                }
+                None => Ok(None),
+            }
+        })
+    }
+
     fn get_cursor(&self, stream: &str, reader: &str) -> Result<u64, StoreError> {
         let pool = self.pool.clone();
         let st = stream.to_string();
@@ -1468,6 +1501,9 @@ impl EventStore for PostgresStore {
                 .await
                 .map_err(pg_err)?;
             tx.execute("DELETE FROM decisions", &[])
+                .await
+                .map_err(pg_err)?;
+            tx.execute("DELETE FROM decision_runs", &[])
                 .await
                 .map_err(pg_err)?;
             tx.execute("DELETE FROM active_branches", &[])
@@ -1784,6 +1820,17 @@ async fn apply_event_projections_in_tx(
             )
             .await
             .map_err(pg_err)?;
+            let dr_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO decision_runs (decision_id, run_id)
+                     VALUES ($1, $2)
+                     ON CONFLICT (decision_id) DO UPDATE SET run_id = EXCLUDED.run_id",
+                )
+                .await
+                .map_err(pg_err)?;
+            tx.execute(&dr_stmt, &[&decision.as_str(), &run_s])
+                .await
+                .map_err(pg_err)?;
             if node.as_str() == yunta_domain::ingestion::UNTRUSTED_ENTRY_NODE_PATH {
                 let gate_stmt = tx
                     .prepare_cached("UPDATE runs SET untrusted_gated = TRUE WHERE run_id = $1")

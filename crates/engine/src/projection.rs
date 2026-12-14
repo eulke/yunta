@@ -263,9 +263,9 @@ pub fn project_run_view(
                 worker_id, cause, ..
             } => {
                 lost_worker = Some(worker_id.to_string());
-                if cause.contains("non_repeatable") || cause.contains("external") {
-                    interrupted_non_repeatable = true;
-                }
+                resumed_worker = None;
+                interrupted_non_repeatable =
+                    cause.contains("non_repeatable") || cause.contains("external");
             }
             EventBody::WorkerLeased { worker_id, .. } => {
                 if lost_worker.is_some() {
@@ -371,6 +371,7 @@ pub fn project_run_view(
             checkpoint_digest: checkpoint_digest.unwrap_or_else(|| "none".to_string()),
             interrupted_non_repeatable,
         }),
+        work_item_fingerprint: state.work_item_fingerprint,
     }
 }
 
@@ -408,10 +409,14 @@ pub fn project_decision_view<B: BlobStore>(
     let mut started_tasks: BTreeSet<TaskId> = BTreeSet::new();
     let mut prev_same_node_decision: Option<(DecisionId, OptionId, Option<String>)> = None;
     let mut findings: Vec<FindingView> = Vec::new();
+    let mut route_rounds_by_node: BTreeMap<NodePath, u32> = BTreeMap::new();
     let mut run_finished = false;
 
     for ev in events {
         match &ev.body {
+            EventBody::NodeRouted { to, round, .. } => {
+                route_rounds_by_node.insert(to.clone(), *round);
+            }
             EventBody::RunFinished { .. } | EventBody::RunClosed => {
                 run_finished = true;
             }
@@ -674,6 +679,53 @@ pub fn project_decision_view<B: BlobStore>(
         .cloned()
         .unwrap_or_default();
 
+    let gate_node_def = workflow
+        .and_then(|w| {
+            yunta_domain::id::NodeId::parse(node.as_str())
+                .ok()
+                .and_then(|nid| w.nodes.get(&nid))
+        })
+        .and_then(|n| match &n.kind {
+            NodeKind::Gate(g) => Some(g),
+            _ => None,
+        });
+    let downstream_next_nodes: Vec<NodePath> = workflow
+        .map(|w| {
+            w.nodes
+                .iter()
+                .filter(|(_, n)| {
+                    n.common
+                        .after
+                        .iter()
+                        .any(|dep| dep.1.as_str() == node.as_str())
+                })
+                .filter_map(|(nid, _)| NodePath::parse(nid.as_str()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let gate_shows_findings = gate_node_def.is_some_and(|g| {
+        g.shows
+            .iter()
+            .any(|r| matches!(r.kind, yunta_domain::workflow::ReadKind::Findings))
+    });
+    let open_finding_counts: BTreeMap<String, usize> = if gate_shows_findings {
+        let mut counts = BTreeMap::new();
+        for f in &findings {
+            if !f.settled {
+                let sev = match f.severity {
+                    yunta_domain::document::FindingSeverity::Blocking => "blocking",
+                    yunta_domain::document::FindingSeverity::Major => "major",
+                    yunta_domain::document::FindingSeverity::Minor => "minor",
+                    yunta_domain::document::FindingSeverity::Note => "note",
+                };
+                *counts.entry(sev.to_string()).or_insert(0) += 1;
+            }
+        }
+        counts
+    } else {
+        BTreeMap::new()
+    };
+
     let mut menu_entries = Vec::new();
     for opt in &raw_menu {
         let routing: Vec<_> = if let Some(wf) = workflow {
@@ -695,16 +747,40 @@ pub fn project_decision_view<B: BlobStore>(
             Vec::new()
         };
 
+        let next_round = opt.to.as_ref().map(|target| {
+            route_rounds_by_node
+                .get(target)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1)
+        });
+        let max_rounds = gate_node_def.and_then(|g| {
+            g.options
+                .iter()
+                .find(|go| go.id == opt.id)
+                .and_then(|go| go.max)
+        });
+        let next_nodes = if opt.to.is_none() {
+            downstream_next_nodes.clone()
+        } else {
+            Vec::new()
+        };
+        let settles_findings = if opt.to.is_none() {
+            open_finding_counts.clone()
+        } else {
+            BTreeMap::new()
+        };
+
         menu_entries.push(DecisionMenuEntry {
             option: opt.id.clone(),
             offered: opt.offered,
             not_offered_reason: opt.withheld_reason.clone(),
             to_node: opt.to.clone(),
-            next_round: None,
-            max_rounds: None,
-            next_nodes: Vec::new(),
+            next_round,
+            max_rounds,
+            next_nodes,
             next_task_count: plan.as_ref().map(|p| p.tasks.len()),
-            settles_findings: BTreeMap::new(),
+            settles_findings,
             note_routing: routing,
             recommended: gate_rec.is_some_and(|r| r.option == opt.id),
         });

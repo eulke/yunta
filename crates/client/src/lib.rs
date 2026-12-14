@@ -25,6 +25,8 @@ pub mod socket;
 #[cfg(feature = "https")]
 pub mod ws;
 
+use std::path::{Path, PathBuf};
+
 /// Default auto-idle timeout passed when CLI, TUI, MCP, or Desktop auto-starts a local daemon (`15m`).
 pub const DEFAULT_AUTO_SPAWN_IDLE_EXIT: &str = "15m";
 
@@ -37,4 +39,24 @@ pub fn default_auto_spawn_idle_exit() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_AUTO_SPAWN_IDLE_EXIT.to_string())
+}
+
+/// Strips a trailing Linux `/proc/self/exe` `" (deleted)"` suffix when a running binary has
+/// been replaced atomically on disk.
+#[must_use]
+pub fn strip_deleted_exe_suffix(path: &Path) -> PathBuf {
+    let lossy = path.to_string_lossy();
+    let stripped = lossy.strip_suffix(" (deleted)").unwrap_or(lossy.as_ref());
+    PathBuf::from(stripped)
+}
+
+/// Normalizes an executable path by stripping any trailing `" (deleted)"` suffix and
+/// canonicalizing symlinks when the path exists on disk.
+#[must_use]
+pub fn canonical_exe_path(path: &Path) -> String {
+    let stripped = strip_deleted_exe_suffix(path);
+    match std::fs::canonicalize(&stripped) {
+        Ok(canon) => canon.to_string_lossy().into_owned(),
+        Err(_) => stripped.to_string_lossy().into_owned(),
+    }
 }

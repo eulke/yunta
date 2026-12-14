@@ -1641,6 +1641,7 @@ mod tests {
             pull_request: None,
             receipt: None,
             worker_recovery: None,
+            work_item_fingerprint: None,
         };
         let val = serde_json::to_value(&run).unwrap();
         let md = render_result_markdown(Method::DecisionResolve, &val);

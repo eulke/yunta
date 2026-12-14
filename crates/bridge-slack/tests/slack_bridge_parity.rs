@@ -1108,6 +1108,12 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         403,
         "project-scoped token must not read opened_places for a resolved decision in another project"
     );
+    let get_body: serde_json::Value = cross_proj_get.json().await.unwrap();
+    assert_eq!(
+        get_body["rule"].as_str(),
+        Some("project_scope_denied"),
+        "403 GET response must surface project_scope_denied rule: {get_body}"
+    );
     let cross_proj_post = http
         .post(format!("http://{remote_endpoint}/internal/opened-places"))
         .header("authorization", format!("Bearer {other_proj_tok}"))
@@ -1123,8 +1129,351 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         403,
         "project-scoped token must not write opened_places for a resolved decision in another project"
     );
+    let post_body: serde_json::Value = cross_proj_post.json().await.unwrap();
+    assert_eq!(
+        post_body["rule"].as_str(),
+        Some("project_scope_denied"),
+        "403 POST response must surface project_scope_denied rule: {post_body}"
+    );
+
+    // 7b. Role::Admin MUST NOT delegate `/internal/opened-places` on behalf of external users
+    //     (delegation is restricted strictly to `Role::BridgeRelay`).
+    let admin_tok = disp
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "admin-user".into(),
+            role: Role::Admin,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+    let admin_delegated_get = http
+        .get(format!(
+            "http://{remote_endpoint}/internal/opened-places?decision_id={dec_id_from_btn}&provider=slack&external_user_id=U_ALICE"
+        ))
+        .header("authorization", format!("Bearer {admin_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        admin_delegated_get.status().as_u16(),
+        403,
+        "Admin must not query delegated external actor opened_places"
+    );
+    let admin_delegated_post = http
+        .post(format!("http://{remote_endpoint}/internal/opened-places"))
+        .header("authorization", format!("Bearer {admin_tok}"))
+        .json(&serde_json::json!({
+            "decision_id": dec_id_from_btn,
+            "place": "findings",
+            "provider": "slack",
+            "external_user_id": "U_ALICE",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        admin_delegated_post.status().as_u16(),
+        403,
+        "Admin must not mutate delegated external actor opened_places"
+    );
+
+    // 7c. Out-of-scope project token visiting decision URL must NOT record opened_places.
+    let other_proj_visit = http
+        .get(format!(
+            "http://{remote_endpoint}/runs/{run_id_str}/decisions/{dec_id_from_btn}?place=findings"
+        ))
+        .header("authorization", format!("Bearer {other_proj_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_proj_visit.status().as_u16(), 200);
+    let parsed_dec_id = yunta_domain::id::DecisionId::parse(dec_id_from_btn).unwrap();
+    assert!(
+        disp.opened_places_for_actor("other-project-viewer", None, None, &parsed_dec_id)
+            .is_empty(),
+        "out-of-scope page visit must never record opened_places"
+    );
+
+    // 7d. Redeeming a GateLink for one principal while presenting an existing session cookie
+    //     for a different principal must NOT dual-record the visit onto the cookie principal.
+    let cookie_user_tok = disp
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "cookie-holder".into(),
+            role: Role::Approver,
+            project: None,
+            purpose: TokenPurpose::GateLink,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+    let first_redeem = http
+        .get(format!("http://{remote_endpoint}/?t={cookie_user_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first_redeem.status().as_u16(), 303);
+    let cookie_header = first_redeem
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .expect("session cookie set")
+        .to_string();
+    let other_gate_tok = disp
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "gatelink-recipient".into(),
+            role: Role::Approver,
+            project: None,
+            purpose: TokenPurpose::GateLink,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+    let second_redeem = http
+        .get(format!(
+            "http://{remote_endpoint}/runs/{run_id_str}/decisions/{dec_id_from_btn}?t={other_gate_tok}&place=findings"
+        ))
+        .header("cookie", cookie_header)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second_redeem.status().as_u16(), 303);
+    assert!(
+        disp.opened_places_for_actor("gatelink-recipient", None, None, &parsed_dec_id)
+            .contains("findings"),
+        "GateLink recipient must record visited place"
+    );
+    assert!(
+        disp.opened_places_for_actor("cookie-holder", None, None, &parsed_dec_id)
+            .is_empty(),
+        "GateLink redemption must never dual-record onto a different pre-existing cookie principal"
+    );
 
     bridge_srv.stop().await;
     slack_task.abort();
     remote.stop().await;
+}
+
+#[tokio::test]
+async fn slack_confirmation_modal_detects_same_build_daemon_restart_via_instance_id_and_fails_closed(
+) {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::time::Duration;
+    use yunta_bridge_slack::{
+        sign_slack_request, SlackBridgeConfig, SlackBridgeServer, SLACK_CONFIRM_LOCK_MS,
+    };
+    use yunta_domain::policy::OrgPolicy;
+
+    let (tmp, disp1) = setup_repo();
+    let project = tmp.path().join("project");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0);
+    disp1
+        .policy()
+        .save_policy(
+            OrgPolicy {
+                trusted_identity_mapping: true,
+                no_self_approval: false,
+                ..Default::default()
+            },
+            now_ms,
+            None,
+            false,
+        )
+        .unwrap();
+    disp1
+        .engine()
+        .set_active_policy(disp1.policy().active_policy());
+    disp1
+        .engine()
+        .set_identity_mapping("slack", "U_BOB", "oidc:bob@acme.test")
+        .unwrap();
+    let relay_tok = disp1
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "slack-restart-relay".into(),
+            role: Role::BridgeRelay,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+
+    // Start a waiting run on daemon 1.
+    let run = disp1
+        .engine()
+        .start_run(
+            &RunRequest {
+                workflow: "review".into(),
+                request: None,
+                inputs: BTreeMap::new(),
+                gates: BTreeMap::new(),
+                ask_always: false,
+                base: None,
+                with_changes: false,
+                runners: BTreeMap::new(),
+                idempotency_key: None,
+            },
+            yunta_domain::event::Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    let dec_id = run.decisions[0].id.clone();
+
+    let remote1 = RemoteServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&disp1))
+        .await
+        .unwrap();
+    let bound_addr = remote1.local_addr();
+    let remote_endpoint = bound_addr.to_string();
+
+    let signing_secret = "slack-restart-secret";
+    let clock_ms = Arc::new(AtomicI64::new(1_700_000_100_000));
+    let clock_c = Arc::clone(&clock_ms);
+    let client = HttpClient::connect(
+        &remote_endpoint,
+        &relay_tok,
+        "bridge-slack-restart",
+        "0.1.0",
+        Surface::Bridge,
+    )
+    .await
+    .unwrap();
+    let bridge_srv = SlackBridgeServer::bind_with_clock(
+        SlackBridgeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            signing_secret: signing_secret.into(),
+            reader_name: "bridge-slack-restart".into(),
+            bot_user_id: "U_BOT".into(),
+            default_channel: "C1".into(),
+            allowed_users: std::collections::BTreeSet::from(["U_BOB".to_string()]),
+            default_project_id: "default".into(),
+            default_workflow: "review".into(),
+            public_url: Some(format!("http://{remote_endpoint}")),
+            poll_interval: Duration::from_secs(60),
+        },
+        client,
+        None,
+        Arc::new(move || clock_c.load(Ordering::SeqCst)),
+    )
+    .await
+    .unwrap();
+    let bridge_url = format!("http://{}", bridge_srv.local_addr());
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Open confirmation modal against daemon 1 (captures daemon 1's `instance_id`).
+    let open_secs = clock_ms.load(Ordering::SeqCst) / 1_000;
+    let open_payload = serde_json::to_string(&serde_json::json!({
+        "type": "block_actions",
+        "user": { "id": "U_BOB" },
+        "trigger_id": "trig-restart-1",
+        "actions": [{
+            "action_id": format!("yunta:decide:{dec_id}:approve"),
+            "value": format!("{}:{dec_id}:approve", run.id),
+            "action_ts": "1700000100.000000"
+        }]
+    }))
+    .unwrap();
+    let open_form = serde_urlencoded::to_string([("payload", open_payload.as_str())]).unwrap();
+    let open_sig = sign_slack_request(signing_secret, open_secs, open_form.as_bytes());
+    let open_resp = http
+        .post(format!("{bridge_url}/slack/interactions"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-slack-request-timestamp", open_secs.to_string())
+        .header("x-slack-signature", open_sig)
+        .body(open_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(open_resp.status().as_u16(), 200);
+    let open_json: serde_json::Value = open_resp.json().await.unwrap();
+    let meta = open_json["modal"]["private_metadata"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Restart daemon on the EXACT SAME address & storage (same build, same uptime second,
+    //    brand-new `instance_id`).
+    remote1.stop().await;
+    drop(disp1);
+
+    let forge2 = Arc::new(InMemoryForge::new());
+    let engine2 =
+        Arc::new(Engine::open(project, person, data.clone(), forge2, fixed_clock(), true).unwrap());
+    let disp2 =
+        Arc::new(Dispatcher::new(engine2, data.join("daemon.sock"), "admin".into()).unwrap());
+    disp2
+        .engine()
+        .set_active_policy(disp2.policy().active_policy());
+    let remote2 = RemoteServer::bind(bound_addr, Arc::clone(&disp2))
+        .await
+        .unwrap();
+
+    // 3. Submit modal after confirm lock window: MUST be rejected 409 `stale_review_revision`
+    //    because daemon `instance_id` changed even though build & uptime match!
+    clock_ms.fetch_add(SLACK_CONFIRM_LOCK_MS + 100, Ordering::SeqCst);
+    let sub_secs = clock_ms.load(Ordering::SeqCst) / 1_000;
+    let sub_payload = serde_json::to_string(&serde_json::json!({
+        "type": "view_submission",
+        "user": { "id": "U_BOB" },
+        "view": {
+            "callback_id": "yunta:confirm",
+            "private_metadata": meta
+        }
+    }))
+    .unwrap();
+    let sub_form = serde_urlencoded::to_string([("payload", sub_payload.as_str())]).unwrap();
+    let sub_sig = sign_slack_request(signing_secret, sub_secs, sub_form.as_bytes());
+    let sub_resp = http
+        .post(format!("{bridge_url}/slack/interactions"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-slack-request-timestamp", sub_secs.to_string())
+        .header("x-slack-signature", sub_sig)
+        .body(sub_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        sub_resp.status().as_u16(),
+        409,
+        "same-build daemon restart with new instance_id must invalidate open Slack confirmation modal"
+    );
+    let sub_json: serde_json::Value = sub_resp.json().await.unwrap();
+    assert_eq!(
+        sub_json["error"]["rule"].as_str(),
+        Some("stale_review_revision"),
+        "expected stale_review_revision after daemon restart: {sub_json}"
+    );
+
+    // 4. Stopping daemon completely causes modal open to fail closed (502/503, never 200).
+    remote2.stop().await;
+    clock_ms.fetch_add(SLACK_CONFIRM_LOCK_MS + 100, Ordering::SeqCst);
+    let down_secs = clock_ms.load(Ordering::SeqCst) / 1_000;
+    let down_form = serde_urlencoded::to_string([("payload", open_payload.as_str())]).unwrap();
+    let down_sig = sign_slack_request(signing_secret, down_secs, down_form.as_bytes());
+    let down_resp = http
+        .post(format!("{bridge_url}/slack/interactions"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-slack-request-timestamp", down_secs.to_string())
+        .header("x-slack-signature", down_sig)
+        .body(down_form)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        down_resp.status().is_server_error(),
+        "modal open must fail closed when daemon is unreachable, got {}",
+        down_resp.status()
+    );
+
+    bridge_srv.stop().await;
 }

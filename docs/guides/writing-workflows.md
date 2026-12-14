@@ -39,6 +39,12 @@ nodes:
     after: [implement]
 ```
 
+## Command-node context and outputs
+
+When a `kind: command` node declares `reads`, the engine materializes the upstream context into a read-only file and sets `YUNTA_CONTEXT` to its path inside the session directory. When a `kind: command` node declares `outputs`, the engine sets `YUNTA_OUTPUTS` to a regular JSON file path in the session directory and validates every declared scalar or document output (`findings`, `questions`, `text`) atomically after the command exits before recording `DocumentAccepted` or `FindingPosted` events in one transaction; `tasks`, `spec`, and `recommendation` documents require `kind: agent` nodes so engine plan, proof, and judge-approval invariants apply.
+
+When a run hits a token or cost cap (`Cap`) under an `ask` failure route, the engine opens a cap decision offering `grant` (extending the run's token budget within any active organization policy ceiling) and `stop`.
+
 ## Static verification rules
 
 Run `yunta check <workflow>` (or pass a file path) to validate all static rules:

@@ -39,9 +39,9 @@ use crate::exec_loop::closing::{
     evaluate_closing_judgment, run_live_check, ClosingVerdict,
 };
 use crate::exec_loop::confinement::{
-    bind_session_proxy_with_policy, build_session_confinement, expand_protected_paths_with_judges,
-    resolve_declared_secrets_with_patterns, unconditional_protected_patterns,
-    SessionConfinementInput,
+    bind_session_proxy_with_policy_and_extra_private, build_session_confinement,
+    expand_protected_paths_with_judges, resolve_declared_secrets_with_patterns,
+    unconditional_protected_patterns, SessionConfinementInput,
 };
 use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased};
 use crate::exec_loop::prompt::{
@@ -192,11 +192,12 @@ pub async fn execute_run_agent(
     )
     .await;
     let skills = load_node_skills(engine, state, checked, &agent_node.skills, None);
-    let load_person_config = agent_node
-        .loads
-        .or(checked.workflow.defaults.loads)
-        .unwrap_or(state.config.default_loads)
-        == LoadsPolicy::Person;
+    let load_person_config = !engine.is_remote_mode()
+        && agent_node
+            .loads
+            .or(checked.workflow.defaults.loads)
+            .unwrap_or(state.config.default_loads)
+            == LoadsPolicy::Person;
     let mcp_hosts: Vec<String> = agent_node
         .mcp
         .iter()
@@ -558,11 +559,24 @@ impl OpenTaskSession {
             self.inv.state.tokens.weighted_tokens,
         );
         let run_used = persisted_run_used.saturating_add(in_flight_turn_weighted);
-        if self.run_token_cap > 0 && run_used > self.run_token_cap {
+        let base_run_cap = engine
+            .fold_run_state(&self.inv.run_id)
+            .map(|s| s.effective_token_cap())
+            .unwrap_or(self.run_token_cap);
+        let effective_run_cap = match engine
+            .active_policy()
+            .and_then(|p| p.max_tokens_per_run)
+            .filter(|&c| c > 0)
+        {
+            Some(org_cap) if base_run_cap > 0 => base_run_cap.min(org_cap),
+            Some(org_cap) => org_cap,
+            None => base_run_cap,
+        };
+        if effective_run_cap > 0 && run_used > effective_run_cap {
             return Some(SessionFailureCause::CapExceeded {
                 cap: "tokens".to_string(),
                 used: run_used,
-                limit: self.run_token_cap,
+                limit: effective_run_cap,
             });
         }
         None
@@ -1684,14 +1698,95 @@ pub(crate) async fn run_confined_session(
             .await
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("tools"), e.to_string()))?;
 
-            // Bind per-session egress proxy.
-            let proxy = bind_session_proxy_with_policy(
+            let effective_gateway_cap = {
+                let base_cap = engine
+                    .fold_run_state(&inv.run_id)
+                    .map(|s| s.effective_token_cap())
+                    .unwrap_or_else(|_| inv.state.effective_token_cap());
+                match active_policy
+                    .as_ref()
+                    .and_then(|p| p.max_tokens_per_run)
+                    .filter(|&c| c > 0)
+                {
+                    Some(org_cap) if base_cap > 0 => base_cap.min(org_cap),
+                    Some(org_cap) => org_cap,
+                    None => base_cap,
+                }
+            };
+            let run_starter_actor = engine
+                .events_for_run(&inv.run_id)
+                .ok()
+                .and_then(|evs| {
+                    evs.into_iter().find_map(|ev| {
+                        matches!(ev.body, EventBody::RunCreated { .. }).then_some(ev.actor.id)
+                    })
+                })
+                .unwrap_or_else(|| "engine".to_string());
+            /// Default gateway session JWT lifetime in milliseconds (`4` hours) scaled up to the run's wall/idle limits.
+            const DEFAULT_GATEWAY_TTL_MS: i64 = 4 * 60 * 60 * 1_000;
+            let limit_secs = inv
+                .state
+                .config
+                .limits
+                .session_wall
+                .map(yunta_domain::id::DurationSpec::as_secs)
+                .unwrap_or_else(|| {
+                    inv.state
+                        .config
+                        .limits
+                        .session_idle
+                        .as_secs()
+                        .saturating_mul(6)
+                });
+            let session_ttl_ms = i64::try_from(limit_secs.saturating_mul(1_000))
+                .unwrap_or(DEFAULT_GATEWAY_TTL_MS)
+                .max(DEFAULT_GATEWAY_TTL_MS);
+            let gateway_cred = engine.mint_gateway_session_token(
+                &inv.run_id,
+                &session_id,
+                &project_id,
+                &run_starter_actor,
+                runner.kind.as_str(),
+                effective_gateway_cap,
+                session_ttl_ms,
+            );
+            let mut extra_private_endpoints: Vec<(String, u16)> = Vec::new();
+            let session_redactor = if let Some((ref gw_url, _, ref jwt)) = gateway_cred {
+                if let Ok(parsed) = url::Url::parse(gw_url) {
+                    if let (Some(host), Some(port)) =
+                        (parsed.host_str(), parsed.port_or_known_default())
+                    {
+                        extra_private_endpoints.push((
+                            host.trim_start_matches('[')
+                                .trim_end_matches(']')
+                                .to_string(),
+                            port,
+                        ));
+                    }
+                }
+                let mut vals: Vec<String> = resolved_secrets.values().cloned().collect();
+                if !jwt.is_empty() {
+                    vals.push(jwt.clone());
+                }
+                yunta_sandbox::env::SecretRedactor::with_patterns(vals, redaction_patterns)
+            } else {
+                redactor.clone()
+            };
+
+            // Bind per-session egress proxy using live host `upstream_proxy` credentials
+            // (redacted in persisted `RunCreated.config` so event logs never hold passwords).
+            let mut proxy_config = inv.state.config.clone();
+            if let Some(live_proxy) = engine.load_config().upstream_proxy {
+                proxy_config.upstream_proxy = Some(live_proxy);
+            }
+            let proxy = bind_session_proxy_with_policy_and_extra_private(
                 &sess_dir,
                 format!("px-{}-{runner_idx}", session_id.as_str()),
                 Some(&runner.declaration),
                 inv.network.as_ref(),
-                &inv.state.config,
+                &proxy_config,
                 &inv.mcp_hosts,
+                &extra_private_endpoints,
                 engine.is_external_sandbox(),
                 active_policy.as_ref(),
             )
@@ -1723,6 +1818,45 @@ pub(crate) async fn run_confined_session(
                 load_person_config: inv.load_person_config,
             })
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
+            if let Some((ref gw_url, ref gw_header, ref jwt)) = gateway_cred {
+                let gw_base = gw_url.trim_end_matches('/');
+                confinement
+                    .env
+                    .insert("YUNTA_GATEWAY_URL".to_string(), gw_base.to_string());
+                confinement
+                    .env
+                    .insert("YUNTA_GATEWAY_HEADER".to_string(), gw_header.clone());
+                confinement
+                    .env
+                    .insert("YUNTA_RUN_TOKEN".to_string(), jwt.clone());
+                match runner.kind {
+                    yunta_providers::declaration::ProviderKind::Claude => {
+                        confinement
+                            .env
+                            .insert("ANTHROPIC_BASE_URL".to_string(), gw_base.to_string());
+                        confinement
+                            .env
+                            .insert("ANTHROPIC_AUTH_TOKEN".to_string(), jwt.clone());
+                        confinement.env.remove("ANTHROPIC_API_KEY");
+                    }
+                    yunta_providers::declaration::ProviderKind::Codex => {
+                        confinement
+                            .env
+                            .insert("OPENAI_BASE_URL".to_string(), format!("{gw_base}/v1"));
+                        confinement
+                            .env
+                            .insert("OPENAI_API_KEY".to_string(), jwt.clone());
+                    }
+                    yunta_providers::declaration::ProviderKind::Acp => {
+                        confinement
+                            .env
+                            .insert("OPENAI_BASE_URL".to_string(), format!("{gw_base}/v1"));
+                        confinement
+                            .env
+                            .insert("OPENAI_API_KEY".to_string(), jwt.clone());
+                    }
+                }
+            }
             let (run_env_eps, run_env_vars) = engine.active_run_env_bindings(&inv.run_id);
             super::confinement::apply_env_endpoints(&mut confinement, &run_env_eps, &run_env_vars);
 
@@ -1744,7 +1878,7 @@ pub(crate) async fn run_confined_session(
                 load_person_config: inv.load_person_config,
                 resume_handle: resume_handle.clone(),
                 policy: Arc::clone(&policy) as Arc<dyn PolicyBroker>,
-                redactor: redactor.clone(),
+                redactor: session_redactor,
             };
 
             let session = match driver.open(session_spec).await {

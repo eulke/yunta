@@ -6,7 +6,7 @@ Yunta separates pure workflow semantics, OS confinement, provider drivers, daemo
 
 | Crate | Owns | Depends on |
 |---|---|---|
-| `yunta-domain` | IDs, docs, YAML edits, expr, policy, naming, knowledge, metrics, learning, RAG, envs, flakiness, queue, cluster, initiatives (`wasm32`) | nothing in workspace |
+| `yunta-domain` | IDs, docs, YAML edits, expr, shell, policy, naming, knowledge, metrics, learning, RAG, envs, flakiness, queue, cluster, initiatives (`wasm32`) | nothing in workspace |
 | `yunta-domain-wasm` | Lazy WebAssembly bindings for pure workflow check, lossless YAML edits, and workspace naming previews (`wasm32`) | `domain` |
 | `yunta-contract` | Session rules, refusals, per-node run tools, contract compiler, and schema publisher | `domain` |
 | `yunta-store` | `EventStore`/`BlobStore`, `ControlStore`/`BlobBackend`, SQLite & Postgres (`LISTEN`), SigV4 S3 blobs, projections, backups | `domain` |

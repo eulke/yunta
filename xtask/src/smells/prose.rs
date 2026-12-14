@@ -89,6 +89,31 @@ const VERSION_WORD_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "k8s_openapi::",
         "external Kubernetes k8s-openapi API version module path",
     ),
+    (
+        "crates/engine/src/exec_loop/session.rs",
+        "{gw_base}/v1",
+        "OpenAI SDK external provider base URL suffix",
+    ),
+    (
+        "crates/sandbox/src/proxy.rs",
+        "/gateway/v1/messages",
+        "Anthropic SDK external HTTP API route path",
+    ),
+    (
+        "crates/server/",
+        "/gateway/v1/",
+        "Anthropic and OpenAI SDK external gateway HTTP API route path",
+    ),
+    (
+        "crates/server/src/gateway.rs",
+        "/v1/",
+        "Anthropic and OpenAI external provider API route path",
+    ),
+    (
+        "docs/guides/",
+        "/gateway/v1/",
+        "Anthropic and OpenAI SDK external gateway HTTP API route path",
+    ),
 ];
 
 /// Counts whole-word occurrences of `v1`, `v2`, `legacy`, and `deprecated` across

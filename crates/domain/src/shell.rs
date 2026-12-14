@@ -911,7 +911,8 @@ impl CompiledCommandPolicy {
 /// Returns `true` if `s` contains glob wildcard metacharacters.
 #[must_use]
 pub fn has_glob_meta(s: &str) -> bool {
-    s.contains('*') || s.contains('?') || s.contains('[') || s.contains('{') || s.contains('}')
+    s.bytes()
+        .any(|b| matches!(b, b'*' | b'?' | b'[' | b']' | b'{' | b'}'))
 }
 
 /// Returns `true` if `candidate` is equal to or strictly narrower than `upper`
@@ -934,6 +935,10 @@ pub fn command_rule_subsumed_by(candidate: &str, upper: &str) -> bool {
     let Some(simple_c) = parsed_c.as_single_safe_simple() else {
         return false;
     };
+
+    if has_glob_meta(c) && globset::Glob::new(c).is_err() {
+        return false;
+    }
 
     if c == u {
         return true;
@@ -1069,5 +1074,10 @@ mod tests {
         ));
         assert!(!command_rule_subsumed_by("cargo test; rm -rf /", "cargo *"));
         assert!(!command_rule_subsumed_by("cargo *", "cargo ?"));
+        assert!(!command_rule_subsumed_by("cargo [unclosed", "cargo *"));
+        assert!(!command_rule_subsumed_by(
+            "cargo [unclosed",
+            "cargo [unclosed"
+        ));
     }
 }

@@ -19,18 +19,6 @@ pub enum RpcId {
     Text(String),
 }
 
-impl From<jsonrpsee_types::Id<'_>> for RpcId {
-    fn from(id: jsonrpsee_types::Id<'_>) -> Self {
-        match id {
-            jsonrpsee_types::Id::Null => Self::Null,
-            jsonrpsee_types::Id::Number(n) => i64::try_from(n)
-                .map(Self::Number)
-                .unwrap_or_else(|_| Self::Text(n.to_string())),
-            jsonrpsee_types::Id::Str(s) => Self::Text(s.into_owned()),
-        }
-    }
-}
-
 /// Outgoing or incoming JSON-RPC 2.0 request frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RpcRequest {

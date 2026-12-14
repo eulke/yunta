@@ -502,6 +502,7 @@ impl HermeticGit {
 
     /// Cherry-picks `commit` onto `tree`. On conflict, aborts cleanly and returns `MergeConflict`.
     pub fn cherry_pick(&self, tree: &Path, commit: &str) -> Result<String, WorkspaceError> {
+        validate_git_rev_arg(commit)?;
         match self.run(tree, &["cherry-pick", commit]) {
             Ok(_) => self.rev_parse(tree, "HEAD"),
             Err(WorkspaceError::GitFailed { stderr, .. }) => {
@@ -520,6 +521,7 @@ impl HermeticGit {
     /// Applies `commit` onto `tree` without committing (`--no-commit`). On conflict, aborts cleanly
     /// and returns `Ok(false)` so the caller can feed the conflict into a repair turn on the clean tree.
     pub fn cherry_pick_no_commit(&self, tree: &Path, commit: &str) -> Result<bool, WorkspaceError> {
+        validate_git_rev_arg(commit)?;
         match self.run(tree, &["cherry-pick", "--no-commit", commit]) {
             Ok(_) => Ok(true),
             Err(WorkspaceError::GitFailed { .. }) => {
@@ -536,6 +538,7 @@ impl HermeticGit {
     /// Resets `tree` hard back to `commit` and removes untracked files created by a rolled-back
     /// integration attempt.
     pub fn reset_hard(&self, tree: &Path, commit: &str) -> Result<(), WorkspaceError> {
+        validate_git_rev_arg(commit)?;
         self.run(tree, &["reset", "--hard", commit])?;
         // best-effort: clear untracked files left behind by a rejected merge/cherry-pick.
         let _ = self.run(tree, &["clean", "-fd"]);
@@ -568,6 +571,7 @@ impl HermeticGit {
         start_point: &str,
     ) -> Result<(), WorkspaceError> {
         validate_branch_name(branch)?;
+        validate_git_rev_arg(start_point)?;
         self.run(repo, &["branch", "--", branch, start_point])?;
         Ok(())
     }
@@ -580,6 +584,7 @@ impl HermeticGit {
         start_point: &str,
     ) -> Result<(), WorkspaceError> {
         validate_branch_name(branch)?;
+        validate_git_rev_arg(start_point)?;
         self.run(worktree, &["checkout", "-B", branch, start_point, "--"])?;
         Ok(())
     }
@@ -681,19 +686,26 @@ impl HermeticGit {
         mirror_dir: &Path,
     ) -> Result<String, WorkspaceError> {
         validate_git_origin(origin)?;
+        let clean_origin = origin.trim();
+        let clean_ref = git_ref.map(str::trim).filter(|r| !r.is_empty());
+        if let Some(reference) = clean_ref {
+            validate_mirror_git_ref(reference)?;
+        }
         if !mirror_dir.join(".git").exists() {
             if let Some(parent) = mirror_dir.parent() {
                 std::fs::create_dir_all(parent)?;
             }
             let parent = mirror_dir.parent().unwrap_or(mirror_dir);
             let target_s = mirror_dir.to_string_lossy().into_owned();
-            self.run(parent, &["clone", "--no-tags", "--", origin, &target_s])?;
+            self.run(
+                parent,
+                &["clone", "--no-tags", "--", clean_origin, &target_s],
+            )?;
         } else {
             self.run(mirror_dir, &["fetch", "--prune", "origin"])?;
         }
 
-        if let Some(reference) = git_ref.filter(|r| !r.trim().is_empty()) {
-            validate_mirror_git_ref(reference)?;
+        if let Some(reference) = clean_ref {
             // Try checking out origin/<ref>, then bare <ref>.
             let remote_ref = format!("origin/{reference}");
             if self

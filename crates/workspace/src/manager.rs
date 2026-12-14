@@ -273,20 +273,45 @@ impl WorkspaceManager {
         let safe = sanitize_tree_label(label);
         let tree_path = self.worktrees_root.join(format!("judge-{safe}"));
         if tree_path.exists() {
+            self.unmount_tree_overlays(&tree_path);
             self.git.remove_worktree(&self.repo_root, &tree_path)?;
         }
         self.git.add_worktree(&self.repo_root, &tree_path, commit)?;
         let cache_origin = source_tree.unwrap_or(&self.repo_root);
+        let canon_origin = std::fs::canonicalize(cache_origin).ok();
+        let canon_tree = std::fs::canonicalize(&tree_path).ok();
         let mut linked = 0usize;
-        for rel in warm_paths {
-            let trimmed = rel.trim().trim_start_matches("./");
-            if trimmed.is_empty() || trimmed.contains("..") {
+        for (idx, rel) in warm_paths.iter().enumerate() {
+            if !yunta_domain::config::is_valid_warm_path(rel) {
                 continue;
             }
+            let trimmed = rel.trim().trim_start_matches("./");
             let src = cache_origin.join(trimmed);
             let dst = tree_path.join(trimmed);
-            if src.exists() {
-                linked = linked.saturating_add(HermeticGit::link_warm_cache(&src, &dst)?);
+            // Require `src` to exist as a real non-symlink file/dir strictly confined within
+            // `cache_origin`, and verify no existing symlink along `dst` escapes `tree_path`.
+            let Ok(src_meta) = std::fs::symlink_metadata(&src) else {
+                continue;
+            };
+            if src_meta.file_type().is_symlink() {
+                continue;
+            }
+            let (Some(ref co), Some(ref ct)) = (&canon_origin, &canon_tree) else {
+                continue;
+            };
+            let Ok(canon_src) = std::fs::canonicalize(&src) else {
+                continue;
+            };
+            if !canon_src.starts_with(co) || !path_ancestors_symlink_free(cache_origin, &src) {
+                continue;
+            }
+            if !existing_ancestors_confined_and_symlink_free(&tree_path, ct, &dst) {
+                continue;
+            }
+            if let Some(count) = self.try_mount_linux_overlay(&tree_path, idx, &canon_src, &dst) {
+                linked = linked.saturating_add(count);
+            } else {
+                linked = linked.saturating_add(HermeticGit::link_warm_cache(&canon_src, &dst)?);
             }
         }
         Ok(JudgmentTree {
@@ -295,6 +320,148 @@ impl WorkspaceManager {
             clone_duration: t0.elapsed(),
             cache_files_linked: linked,
         })
+    }
+
+    fn overlay_manifest_path(&self, tree_path: &Path) -> PathBuf {
+        let name = tree_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("tree");
+        self.worktrees_root
+            .join(format!(".yunta-overlays-{name}.txt"))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_mount_linux_overlay(
+        &self,
+        tree_path: &Path,
+        idx: usize,
+        src: &Path,
+        dst: &Path,
+    ) -> Option<usize> {
+        use std::io::Write;
+        use std::process::Command;
+
+        if !std::fs::symlink_metadata(src)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+        {
+            return None;
+        }
+        let has_unmounter = Command::new("fusermount3")
+            .arg("--version")
+            .output()
+            .is_ok()
+            || Command::new("fusermount").arg("--version").output().is_ok();
+        if !has_unmounter {
+            return None;
+        }
+        let name = tree_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("tree");
+        let scratch = self.worktrees_root.join(format!(".yunta-ov-{name}-{idx}"));
+        let upper = scratch.join("upper");
+        let work = scratch.join("work");
+        // Refuse any path containing mount-option delimiters or control characters so
+        // `fuse-overlayfs -o lowerdir=...,upperdir=...,workdir=...` can never be injected.
+        if [&src, &upper.as_path(), &work.as_path(), &dst]
+            .into_iter()
+            .any(|p| path_has_overlay_option_chars(p))
+        {
+            return None;
+        }
+        if std::fs::create_dir_all(&upper).is_err()
+            || std::fs::create_dir_all(&work).is_err()
+            || std::fs::create_dir_all(dst).is_err()
+        {
+            // best-effort: clean up partial overlay scratch dirs before fallback copy.
+            let _ = std::fs::remove_dir_all(&scratch);
+            return None;
+        }
+        let opts = format!(
+            "lowerdir={},upperdir={},workdir={}",
+            src.display(),
+            upper.display(),
+            work.display()
+        );
+        let ok = Command::new("fuse-overlayfs")
+            .arg("-o")
+            .arg(&opts)
+            .arg(dst)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            // best-effort: clean up unused overlay scratch dirs before fallback copy.
+            let _ = std::fs::remove_dir_all(&scratch);
+            return None;
+        }
+        let manifest = self.overlay_manifest_path(tree_path);
+        let recorded = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&manifest)
+            .and_then(|mut f| writeln!(f, "{}\t{}", dst.display(), scratch.display()));
+        if recorded.is_err() {
+            // If manifest persistence fails, tear down the mount immediately so it cannot leak.
+            // best-effort: unmount FUSE overlay after manifest write error.
+            let _ = Command::new("fusermount3")
+                .args(["-u", "-z"])
+                .arg(dst)
+                .status();
+            // best-effort: fallback fusermount on older Linux hosts.
+            let _ = Command::new("fusermount")
+                .args(["-u", "-z"])
+                .arg(dst)
+                .status();
+            // best-effort: clean up overlay scratch dir after teardown.
+            let _ = std::fs::remove_dir_all(&scratch);
+            return None;
+        }
+        Some(1)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn try_mount_linux_overlay(
+        &self,
+        _tree_path: &Path,
+        _idx: usize,
+        _src: &Path,
+        _dst: &Path,
+    ) -> Option<usize> {
+        None
+    }
+
+    fn unmount_tree_overlays(&self, tree_path: &Path) {
+        let manifest = self.overlay_manifest_path(tree_path);
+        #[cfg(target_os = "linux")]
+        {
+            let Ok(raw) = std::fs::read_to_string(&manifest) else {
+                return;
+            };
+            for line in raw.lines() {
+                let Some((dst, scratch)) = line.split_once('\t') else {
+                    continue;
+                };
+                let unmounted = std::process::Command::new("fusermount3")
+                    .args(["-u", dst])
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !unmounted {
+                    // best-effort: fall back to fusermount when fusermount3 is unavailable.
+                    let _ = std::process::Command::new("fusermount")
+                        .args(["-u", dst])
+                        .status();
+                }
+                // best-effort: clean up overlay upper/work scratch directory after unmount.
+                let _ = std::fs::remove_dir_all(scratch);
+            }
+            // best-effort: remove overlay sidecar manifest once unmounted.
+            let _ = std::fs::remove_file(&manifest);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            drop(manifest);
+        }
     }
 
     /// Prepares a clean proof-phase judgment tree at `base_sha` with ONLY `proof_files`
@@ -358,6 +525,7 @@ impl WorkspaceManager {
 
     /// Removes a temporary task or judgment worktree cleanly.
     pub fn remove_tree(&self, tree_path: &Path) -> Result<(), WorkspaceError> {
+        self.unmount_tree_overlays(tree_path);
         self.git.remove_worktree(&self.repo_root, tree_path)
     }
 
@@ -392,6 +560,7 @@ impl WorkspaceManager {
             return Ok(false);
         };
         let canon_root = std::fs::canonicalize(&self.worktrees_root)?;
+        self.unmount_tree_overlays(&canon_tree);
         self.git.remove_worktree(&self.repo_root, &canon_tree)?;
         prune_empty_ancestors(canon_tree.parent(), &canon_root);
         Ok(true)
@@ -595,6 +764,7 @@ impl WorkspaceManager {
                 continue;
             }
             if !dry_run {
+                self.unmount_tree_overlays(&path);
                 self.git.remove_worktree(&self.repo_root, &path)?;
                 prune_empty_ancestors(path.parent(), &self.worktrees_root);
             }
@@ -801,6 +971,67 @@ fn read_fast_git_head_cached(
 
     let store = gix_ref::file::Store::at(git_dir, Default::default());
     read_fast_git_head_from_store(&store)
+}
+
+fn path_ancestors_symlink_free(root: &Path, target: &Path) -> bool {
+    let Ok(rel) = target.strip_prefix(root) else {
+        return false;
+    };
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        let std::path::Component::Normal(part) = comp else {
+            return false;
+        };
+        cur.push(part);
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+    }
+    true
+}
+
+fn existing_ancestors_confined_and_symlink_free(
+    root: &Path,
+    canon_root: &Path,
+    target: &Path,
+) -> bool {
+    let Ok(rel) = target.strip_prefix(root) else {
+        return false;
+    };
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        let std::path::Component::Normal(part) = comp else {
+            return false;
+        };
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+                let Ok(canon) = std::fs::canonicalize(&cur) else {
+                    return false;
+                };
+                if !canon.starts_with(canon_root) {
+                    return false;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn path_has_overlay_option_chars(path: &Path) -> bool {
+    let Some(s) = path.to_str() else {
+        return true;
+    };
+    s.chars()
+        .any(|c| matches!(c, ',' | ':' | '\\' | '\0' | '\n' | '\r' | '\t') || c.is_control())
 }
 
 #[cfg(test)]
@@ -1247,6 +1478,50 @@ mod tests {
         assert!(
             !wt_root.join("r").exists(),
             "empty parent dir under worktrees_root pruned"
+        );
+    }
+
+    #[test]
+    fn prepare_judgment_tree_with_warm_rejects_injection_traversal_and_symlinks() {
+        let (dir, repo) = init_temp_repo();
+        let wt_root = dir.path().join("wts");
+        let wm = WorkspaceManager::new(repo.clone(), wt_root).unwrap();
+
+        let outside = dir.path().join("outside-secret");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+
+        // Create a real safe cache dir AND a symlink pointing outside.
+        let safe_cache = repo.join("target-cache");
+        std::fs::create_dir_all(&safe_cache).unwrap();
+        std::fs::write(safe_cache.join("cached.bin"), "ok").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, repo.join("sym-cache")).unwrap();
+
+        let head = wm.resolve_base(None).unwrap();
+        let warm = vec![
+            "c:/etc".to_string(),
+            "/etc".to_string(),
+            "a,b".to_string(),
+            "../outside-secret".to_string(),
+            "sym-cache".to_string(),
+            "target-cache".to_string(),
+        ];
+        let jt = wm
+            .prepare_judgment_tree_with_warm("warm-guard", &head, &warm, Some(&repo))
+            .unwrap();
+        assert!(
+            !jt.path.join("sym-cache").exists(),
+            "symlink warm path must never be linked or mounted"
+        );
+        assert!(
+            !jt.path.join("outside-secret").exists(),
+            "traversal warm path must never be linked"
+        );
+        assert!(
+            jt.path.join("target-cache").join("cached.bin").is_file(),
+            "valid relative non-symlink warm path must be linked"
         );
     }
 }

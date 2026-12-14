@@ -142,7 +142,7 @@ pub struct OrgPolicy {
     #[serde(default)]
     pub learning_raw_comments_allowed: bool,
     /// Allowlist of knowledge source ids that automated learning proposals may write to (empty means any source marked writable).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub learning_writable_allow: Vec<String>,
     /// Whether `trust_level: external_untrusted` RAG sources are allowed on edit nodes.
     #[serde(default)]
@@ -331,6 +331,10 @@ pub struct SignedPolicyBundle {
     pub expires_at_ms: i64,
     pub key_id: String,
     pub signature_hex: String,
+    /// Exact canonical JSON envelope that was signed, preserving signature verification across
+    /// schema-added defaulted fields on `OrgPolicy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_payload_json: Option<String>,
 }
 
 /// Failure when verifying a [`SignedPolicyBundle`].
@@ -436,14 +440,16 @@ impl PolicyKeyPair {
         issued_at_ms: i64,
         expires_at_ms: i64,
     ) -> SignedPolicyBundle {
-        let payload = canonical_bundle_payload(&policy, issued_at_ms, expires_at_ms, &self.key_id);
-        let signature_hex = self.sign_hex(&payload);
+        let canonical =
+            canonical_bundle_payload_string(&policy, issued_at_ms, expires_at_ms, &self.key_id);
+        let signature_hex = self.sign_hex(canonical.as_bytes());
         SignedPolicyBundle {
             policy,
             issued_at_ms,
             expires_at_ms,
             key_id: self.key_id.clone(),
             signature_hex,
+            signed_payload_json: Some(canonical),
         }
     }
 }
@@ -457,14 +463,47 @@ pub fn verify_policy_bundle(
     public_key_bytes: &[u8; 32],
     now_ms: i64,
 ) -> Result<(), PolicyVerifyError> {
-    let payload = canonical_bundle_payload(
-        &bundle.policy,
-        bundle.issued_at_ms,
-        bundle.expires_at_ms,
-        &bundle.key_id,
-    );
-    if !verify_ed25519_hex(&payload, &bundle.signature_hex, public_key_bytes)? {
-        return Err(PolicyVerifyError::InvalidSignature);
+    if let Some(raw) = bundle.signed_payload_json.as_deref() {
+        if !verify_ed25519_hex(raw.as_bytes(), &bundle.signature_hex, public_key_bytes)? {
+            return Err(PolicyVerifyError::InvalidSignature);
+        }
+        let parsed: CanonicalPolicyEnvelopeOwned =
+            serde_json::from_str(raw).map_err(|_| PolicyVerifyError::InvalidSignature)?;
+        if parsed.domain != POLICY_BUNDLE_DOMAIN
+            || parsed.key_id != bundle.key_id
+            || parsed.issued_at_ms != bundle.issued_at_ms
+            || parsed.expires_at_ms != bundle.expires_at_ms
+            || parsed.policy != bundle.policy
+        {
+            return Err(PolicyVerifyError::InvalidSignature);
+        }
+    } else {
+        let payload = canonical_bundle_payload(
+            &bundle.policy,
+            bundle.issued_at_ms,
+            bundle.expires_at_ms,
+            &bundle.key_id,
+        );
+        let verified = verify_ed25519_hex(&payload, &bundle.signature_hex, public_key_bytes)?;
+        if !verified {
+            let compat_ok = if bundle.policy.learning_writable_allow.is_empty() {
+                canonical_bundle_payload_with_empty_learning_allow(
+                    &bundle.policy,
+                    bundle.issued_at_ms,
+                    bundle.expires_at_ms,
+                    &bundle.key_id,
+                )
+                .is_some_and(|alt| {
+                    verify_ed25519_hex(&alt, &bundle.signature_hex, public_key_bytes)
+                        .unwrap_or(false)
+                })
+            } else {
+                false
+            };
+            if !compat_ok {
+                return Err(PolicyVerifyError::InvalidSignature);
+            }
+        }
     }
     if bundle.issued_at_ms >= bundle.expires_at_ms {
         return Err(PolicyVerifyError::InvalidWindow {
@@ -504,12 +543,23 @@ pub fn verify_ed25519_hex(
     verify_ed25519_raw(message, &sig_bytes, public_key_bytes)
 }
 
-fn canonical_bundle_payload(
+const POLICY_BUNDLE_DOMAIN: &str = "yunta-policy-bundle";
+
+#[derive(Deserialize)]
+struct CanonicalPolicyEnvelopeOwned {
+    domain: String,
+    key_id: String,
+    issued_at_ms: i64,
+    expires_at_ms: i64,
+    policy: OrgPolicy,
+}
+
+fn canonical_bundle_payload_string(
     policy: &OrgPolicy,
     issued_at_ms: i64,
     expires_at_ms: i64,
     key_id: &str,
-) -> Vec<u8> {
+) -> String {
     #[derive(Serialize)]
     struct CanonicalPolicyEnvelope<'a> {
         domain: &'static str,
@@ -519,13 +569,44 @@ fn canonical_bundle_payload(
         policy: &'a OrgPolicy,
     }
     let env = CanonicalPolicyEnvelope {
-        domain: "yunta-policy-bundle",
+        domain: POLICY_BUNDLE_DOMAIN,
         key_id,
         issued_at_ms,
         expires_at_ms,
         policy,
     };
-    serde_json_canonicalizer::to_vec(&env).unwrap_or_default()
+    serde_json_canonicalizer::to_string(&env).unwrap_or_default()
+}
+
+fn canonical_bundle_payload(
+    policy: &OrgPolicy,
+    issued_at_ms: i64,
+    expires_at_ms: i64,
+    key_id: &str,
+) -> Vec<u8> {
+    canonical_bundle_payload_string(policy, issued_at_ms, expires_at_ms, key_id).into_bytes()
+}
+
+fn canonical_bundle_payload_with_empty_learning_allow(
+    policy: &OrgPolicy,
+    issued_at_ms: i64,
+    expires_at_ms: i64,
+    key_id: &str,
+) -> Option<Vec<u8>> {
+    let mut policy_val = serde_json::to_value(policy).ok()?;
+    let obj = policy_val.as_object_mut()?;
+    obj.insert(
+        "learning_writable_allow".to_string(),
+        serde_json::Value::Array(Vec::new()),
+    );
+    let env = serde_json::json!({
+        "domain": POLICY_BUNDLE_DOMAIN,
+        "key_id": key_id,
+        "issued_at_ms": issued_at_ms,
+        "expires_at_ms": expires_at_ms,
+        "policy": policy_val,
+    });
+    serde_json_canonicalizer::to_vec(&env).ok()
 }
 
 fn intersect_allowlist(upper: &[String], lower: &[String]) -> Vec<String> {
@@ -667,5 +748,110 @@ mod tests {
         // Lower layer cannot weaken `immutable_run_retention: true`.
         let clamped = retained_bundle.policy.clamp_lower(&OrgPolicy::default());
         assert!(clamped.immutable_run_retention);
+    }
+
+    #[test]
+    fn signed_policy_bundle_survives_schema_evolution_and_rejects_raw_tampering() {
+        let kp = PolicyKeyPair::from_seed("org-k1", [9u8; 32]);
+        let pk = kp.public_key_bytes();
+        let policy = OrgPolicy {
+            models_allow: vec!["claude-sonnet-4-6".into()],
+            ..OrgPolicy::default()
+        };
+
+        // 1. Pre-existing persisted bundle omitting `learning_writable_allow` and `signed_payload_json`.
+        let mut policy_without_learning = serde_json::to_value(&policy).unwrap();
+        policy_without_learning
+            .as_object_mut()
+            .unwrap()
+            .remove("learning_writable_allow");
+        let env_without_learning = serde_json::json!({
+            "domain": POLICY_BUNDLE_DOMAIN,
+            "key_id": "org-k1",
+            "issued_at_ms": 1_000,
+            "expires_at_ms": 5_000,
+            "policy": policy_without_learning,
+        });
+        let raw_without = serde_json_canonicalizer::to_vec(&env_without_learning).unwrap();
+        let sig_without = kp.sign_hex(&raw_without);
+        let bundle_without: SignedPolicyBundle = serde_json::from_value(serde_json::json!({
+            "policy": policy_without_learning,
+            "issued_at_ms": 1_000,
+            "expires_at_ms": 5_000,
+            "key_id": "org-k1",
+            "signature_hex": sig_without,
+        }))
+        .unwrap();
+        assert!(bundle_without.signed_payload_json.is_none());
+        assert!(verify_policy_bundle(&bundle_without, &pk, 2_000).is_ok());
+
+        // 2. Persisted bundle explicitly including `"learning_writable_allow":[]` without `signed_payload_json`.
+        let mut policy_with_empty_learning = serde_json::to_value(&policy).unwrap();
+        policy_with_empty_learning
+            .as_object_mut()
+            .unwrap()
+            .insert("learning_writable_allow".into(), serde_json::json!([]));
+        let env_with_empty = serde_json::json!({
+            "domain": POLICY_BUNDLE_DOMAIN,
+            "key_id": "org-k1",
+            "issued_at_ms": 1_000,
+            "expires_at_ms": 5_000,
+            "policy": policy_with_empty_learning,
+        });
+        let raw_with_empty = serde_json_canonicalizer::to_vec(&env_with_empty).unwrap();
+        let sig_with_empty = kp.sign_hex(&raw_with_empty);
+        let bundle_with_empty: SignedPolicyBundle = serde_json::from_value(serde_json::json!({
+            "policy": policy_with_empty_learning,
+            "issued_at_ms": 1_000,
+            "expires_at_ms": 5_000,
+            "key_id": "org-k1",
+            "signature_hex": sig_with_empty,
+        }))
+        .unwrap();
+        assert!(bundle_with_empty.signed_payload_json.is_none());
+        assert!(verify_policy_bundle(&bundle_with_empty, &pk, 2_000).is_ok());
+
+        // 3. Bundle carrying `signed_payload_json` omitting additional #[serde(default)] fields verifies,
+        //    while tampered outer fields or malformed `signed_payload_json` fail with `InvalidSignature`.
+        let mut minimal_policy_obj = serde_json::json!({
+            "models_allow": ["claude-sonnet-4-6"]
+        });
+        let minimal_env = serde_json::json!({
+            "domain": POLICY_BUNDLE_DOMAIN,
+            "key_id": "org-k1",
+            "issued_at_ms": 1_000,
+            "expires_at_ms": 5_000,
+            "policy": minimal_policy_obj,
+        });
+        let raw_minimal = serde_json_canonicalizer::to_string(&minimal_env).unwrap();
+        let sig_minimal = kp.sign_hex(raw_minimal.as_bytes());
+        let bundle_raw = SignedPolicyBundle {
+            policy: serde_json::from_value(minimal_policy_obj.take()).unwrap(),
+            issued_at_ms: 1_000,
+            expires_at_ms: 5_000,
+            key_id: "org-k1".into(),
+            signature_hex: sig_minimal,
+            signed_payload_json: Some(raw_minimal),
+        };
+        assert!(verify_policy_bundle(&bundle_raw, &pk, 2_000).is_ok());
+
+        let mut tampered_outer = bundle_raw.clone();
+        tampered_outer.policy.no_self_approval = true;
+        assert_eq!(
+            verify_policy_bundle(&tampered_outer, &pk, 2_000),
+            Err(PolicyVerifyError::InvalidSignature)
+        );
+
+        let malformed_raw = "{not-valid-json".to_string();
+        let malformed_sig = kp.sign_hex(malformed_raw.as_bytes());
+        let malformed_bundle = SignedPolicyBundle {
+            signature_hex: malformed_sig,
+            signed_payload_json: Some(malformed_raw),
+            ..bundle_raw
+        };
+        assert_eq!(
+            verify_policy_bundle(&malformed_bundle, &pk, 2_000),
+            Err(PolicyVerifyError::InvalidSignature)
+        );
     }
 }

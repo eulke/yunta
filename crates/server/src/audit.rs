@@ -18,13 +18,11 @@ const DEFAULT_AUDIT_PAGE_LIMIT: usize = 200;
 /// before callers automatically apply backpressure by awaiting the durable batch commit.
 const MAX_BUFFERED_AUDIT_ROWS: usize = 4096;
 
-/// Append-only protocol command audit log exportable as JSON Lines.
-#[derive(Default)]
+/// Append-only protocol command audit log backed durably by a [`ControlStore`] and exportable as JSON Lines.
 pub struct AuditLog {
-    store: Option<Arc<ControlStore>>,
+    store: Arc<ControlStore>,
     group_queue: Arc<Mutex<AuditGroupQueue>>,
     flushed_cv: Arc<Condvar>,
-    inner: Mutex<AuditInner>,
 }
 
 #[derive(Default)]
@@ -77,33 +75,20 @@ impl Drop for AuditLog {
     }
 }
 
-#[derive(Default)]
-struct AuditInner {
-    next_seq: u64,
-    records: Vec<AuditRecord>,
-}
-
 impl AuditLog {
-    /// Creates an in-memory audit log (primarily for unit tests).
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Creates a store-backed durable audit log persisting to the `audit` table.
     #[must_use]
     pub fn with_store(store: Arc<ControlStore>) -> Self {
         Self {
-            store: Some(store),
+            store,
             group_queue: Arc::new(Mutex::new(AuditGroupQueue::default())),
             flushed_cv: Arc::new(Condvar::new()),
-            inner: Mutex::new(AuditInner::default()),
         }
     }
 
     /// Prepares a serialized allowed protocol audit row `(at_ms, actor_id, method, detail_json)`
-    /// when backed by a durable control store so callers can fold it into an existing atomic
-    /// database transaction without an extra SQLite/PostgreSQL commit round-trip.
+    /// so callers can fold it into an existing atomic database transaction without an extra
+    /// SQLite/PostgreSQL commit round-trip.
     #[must_use]
     pub fn prepare_allowed_store_row(
         &self,
@@ -113,7 +98,6 @@ impl AuditLog {
         surface: Surface,
         method: &str,
     ) -> Option<(i64, String, String, String)> {
-        self.store.as_ref()?;
         let rec = AuditRecord {
             seq: 0,
             timestamp_ms,
@@ -207,19 +191,7 @@ impl AuditLog {
         rule: Option<String>,
         wait_durable: bool,
     ) {
-        let Some(ref db) = self.store else {
-            self.record(
-                timestamp_ms,
-                actor_id,
-                role,
-                surface,
-                method,
-                allowed,
-                error_code,
-                rule,
-            );
-            return;
-        };
+        let db = &self.store;
         let rec = AuditRecord {
             seq: 0,
             timestamp_ms,
@@ -280,17 +252,13 @@ impl AuditLog {
     /// point-in-time sequence barrier, completing in at most two store commits even under
     /// continuous concurrent traffic.
     pub fn flush(&self) {
-        if let Some(ref db) = self.store {
-            flush_store(db, &self.group_queue, &self.flushed_cv);
-        }
+        flush_store(&self.store, &self.group_queue, &self.flushed_cv);
     }
 
     /// Asynchronously awaits durability for all audit entries queued at the time of the call
     /// without parking a blocking pool thread or starving under continuous concurrent traffic.
     pub async fn flush_async(&self) {
-        let Some(ref db) = self.store else {
-            return;
-        };
+        let db = &self.store;
         let (rx, spawn_flusher) = {
             let Ok(mut q) = self.group_queue.lock() else {
                 return;
@@ -333,37 +301,8 @@ impl AuditLog {
         error_code: Option<ErrorCode>,
         rule: Option<String>,
     ) {
-        if let Some(ref db) = self.store {
-            let rec = AuditRecord {
-                seq: 0,
-                timestamp_ms,
-                actor_id: actor_id.to_string(),
-                role,
-                surface,
-                method: method.to_string(),
-                allowed,
-                error_code,
-                rule,
-            };
-            if let Ok(detail_json) = serde_json::to_string(&rec) {
-                let rows = [(
-                    timestamp_ms,
-                    actor_id.to_string(),
-                    method.to_string(),
-                    detail_json,
-                )];
-                // best-effort: append protocol audit record to durable store.
-                let _ = db.append_audit_batch(&rows);
-            }
-            return;
-        }
-        let Ok(mut guard) = self.inner.lock() else {
-            return;
-        };
-        guard.next_seq = guard.next_seq.saturating_add(1);
-        let seq = guard.next_seq;
-        guard.records.push(AuditRecord {
-            seq,
+        let rec = AuditRecord {
+            seq: 0,
             timestamp_ms,
             actor_id: actor_id.to_string(),
             role,
@@ -372,7 +311,17 @@ impl AuditLog {
             allowed,
             error_code,
             rule,
-        });
+        };
+        if let Ok(detail_json) = serde_json::to_string(&rec) {
+            let rows = [(
+                timestamp_ms,
+                actor_id.to_string(),
+                method.to_string(),
+                detail_json,
+            )];
+            // best-effort: append protocol audit record to durable store.
+            let _ = self.store.append_audit_batch(&rows);
+        }
     }
 
     /// Exports a page of audit records after `since_seq` alongside a JSON Lines string.
@@ -397,28 +346,17 @@ impl AuditLog {
     ) -> Result<AuditExportPage, ProtocolError> {
         let after = params.since_seq.unwrap_or(0);
         let limit = params.limit.unwrap_or(DEFAULT_AUDIT_PAGE_LIMIT).max(1);
-        let records: Vec<AuditRecord> = if let Some(ref db) = self.store {
-            let rows = db.list_audit_since(after, limit).map_err(|e| {
-                ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
-            })?;
-            let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                if let Ok(mut rec) = serde_json::from_str::<AuditRecord>(&row.detail_json) {
-                    rec.seq = row.seq;
-                    out.push(rec);
-                }
+        let rows = self
+            .store
+            .list_audit_since(after, limit)
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string()))?;
+        let mut records = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Ok(mut rec) = serde_json::from_str::<AuditRecord>(&row.detail_json) {
+                rec.seq = row.seq;
+                records.push(rec);
             }
-            out
-        } else {
-            let guard = self.inner.lock().map_err(|_| lock_err())?;
-            guard
-                .records
-                .iter()
-                .filter(|r| r.seq > after)
-                .take(limit)
-                .cloned()
-                .collect()
-        };
+        }
 
         let next_seq = records.last().map_or(after, |r| r.seq);
         let mut lines = Vec::with_capacity(records.len());
@@ -567,14 +505,6 @@ fn flush_store(db: &Arc<ControlStore>, queue: &Arc<Mutex<AuditGroupQueue>>, cv: 
         };
         q = re_q;
     }
-}
-
-fn lock_err() -> ProtocolError {
-    ProtocolError::new(
-        ErrorCode::Internal,
-        Some("lock"),
-        "audit log mutex poisoned",
-    )
 }
 
 #[cfg(test)]

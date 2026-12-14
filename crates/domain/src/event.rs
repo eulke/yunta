@@ -475,6 +475,22 @@ pub enum DecisionResolutionHow {
     Expiry,
 }
 
+impl DecisionResolutionHow {
+    /// Canonical lowercase label for how a decision was resolved.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::Recommendation => "recommendation",
+            Self::Fit => "fit",
+            Self::Start => "start",
+            Self::Forge => "forge",
+            Self::Rule => "rule",
+            Self::Expiry => "expiry",
+        }
+    }
+}
+
 /// Kind of scheduled deadline that fired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

@@ -800,6 +800,16 @@ impl SqliteStore {
         Ok(project)
     }
 
+    /// Looks up the current persisted lifecycle status string for `run_id` in `runs` (`O(1)` PK lookup).
+    pub fn get_run_status(&self, run_id: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.lock()?;
+        let status = conn
+            .prepare_cached("SELECT status FROM runs WHERE run_id = ?1")?
+            .query_row([run_id], |r| r.get(0))
+            .optional()?;
+        Ok(status)
+    }
+
     // -------------------------------------------------------------------------
     // Organization policy state & UTC daily/monthly spend buckets
     // -------------------------------------------------------------------------
