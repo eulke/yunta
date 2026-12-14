@@ -6465,6 +6465,22 @@ impl Engine {
         crate::merge_queue::evict_item(store, self.forge.as_ref(), params, now)
     }
 
+    /// Evicts one merge queue item in the control store without posting a forge comment
+    /// (used when the item's owning project repository is no longer available).
+    pub fn merge_queue_evict_store_only(
+        &self,
+        params: &yunta_protocol::methods::MergeQueueEvictParams,
+    ) -> Result<yunta_domain::merge_queue::MergeQueueItem, ProtocolError> {
+        let now = (self.clock)();
+        let store = &*self.store;
+        crate::merge_queue::evict_item(
+            store,
+            &yunta_forge::port::UnconfiguredForge::default(),
+            params,
+            now,
+        )
+    }
+
     /// Verifies a merge queue item and its persisted `RejudgmentReceipt` (`yunta verify --queue-item <id>`).
     pub fn merge_queue_verify(
         &self,

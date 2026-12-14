@@ -12,10 +12,12 @@
 //! Project-scoped RPCs refuse unsafe roots (`unsafe_project_root`) and unregistered non-git
 //! directories (`unregistered_project_root`), auto-register bound local git repositories under
 //! stable non-`default` slugs in `ControlStore` so runs remain pinned across daemon restarts,
-//! and fall back to `"default"` only when no `project_root` was supplied. Explicit non-default
-//! project lookups fail closed with `not_found`, while store-backed historical run reads and
-//! cleanup (`run.get`, `run.events`, `run.stop`, `run.close`, `run.delete`) remain available
-//! without touching local git branches when a run's repository directory has been removed.
+//! and fall back to `"default"` only when no `project_root` was supplied (while global and
+//! person-scoped RPCs fall back to `"default"` for unregistered or removed local contexts).
+//! Explicit non-default project lookups fail closed with `not_found`, while store-backed
+//! historical run reads and cleanup (`run.get`, `run.events`, `run.stop`, `run.close`,
+//! `run.delete`) remain available without touching local git branches when a run's repository
+//! directory has been removed.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -1021,7 +1023,7 @@ impl Dispatcher {
         let default_canon = std::fs::canonicalize(self.engine.project_root())
             .unwrap_or_else(|_| self.engine.project_root().to_path_buf());
         if canon == default_canon
-            && !yunta_engine::engine::project_yunta_collides_with_person(
+            && !yunta_engine::workflows::is_unsafe_implicit_init_root(
                 self.engine.project_root(),
                 self.engine.person_root(),
             )
@@ -1041,7 +1043,7 @@ impl Dispatcher {
     }
 
     fn evict_all_cached_peer_engines(&self) {
-        if !yunta_engine::engine::project_yunta_collides_with_person(
+        if !yunta_engine::workflows::is_unsafe_implicit_init_root(
             self.engine.project_root(),
             self.engine.person_root(),
         ) {
@@ -2667,13 +2669,13 @@ impl Dispatcher {
                                 }
                             }
                         }
-                        if yunta_engine::engine::project_yunta_collides_with_person(
+                        if yunta_engine::workflows::is_unsafe_implicit_init_root(
                             target_engine.project_root(),
                             target_engine.person_root(),
                         ) {
                             return Err(ProtocolError::refused(
                                 "unsafe_project_root",
-                                "cannot save project configuration into the personal configuration directory",
+                                "cannot save project configuration into `/` or the personal configuration directory",
                             ));
                         }
                         (
@@ -3445,8 +3447,10 @@ impl Dispatcher {
             }
             "learning.trigger" => {
                 let p: LearningTriggerParams = parse_params(params)?;
+                let (_, target_engine) =
+                    self.resolve_request_project_engine(auth, local_ctx, false)?;
                 let active_policy = self.policy.active_policy();
-                let res = self.engine.learning_trigger(&p, active_policy.as_ref())?;
+                let res = target_engine.learning_trigger(&p, active_policy.as_ref())?;
                 self.outbox.notify_deliveries();
                 to_val(res)
             }
@@ -3490,7 +3494,22 @@ impl Dispatcher {
             }
             "merge_queue.evict" => {
                 let p: MergeQueueEvictParams = parse_params(params)?;
-                let item = self.engine.merge_queue_evict(&p)?;
+                let item = if let Some(existing) = self
+                    .engine
+                    .store_arc()
+                    .get_merge_queue_item(&p.item_id)
+                    .map_err(store_err)?
+                {
+                    match self.engine_for_project(&existing.project_id) {
+                        Ok(eng) => eng.merge_queue_evict(&p)?,
+                        Err(err) if err.code == ErrorCode::NotFound => {
+                            self.engine.merge_queue_evict_store_only(&p)?
+                        }
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    self.active_default_engine().merge_queue_evict(&p)?
+                };
                 self.publish_merge_queue_change(Some(&item.project_id));
                 to_val(item)
             }
@@ -5087,6 +5106,15 @@ impl Dispatcher {
             let (candidate, already_registered) =
                 self.resolve_or_predict_local_project_id(canonical_root)?;
             if !already_registered {
+                if !yunta_engine::workflows::is_git_toplevel(canonical_root) {
+                    return Err(ProtocolError::refused(
+                        "unregistered_project_root",
+                        format!(
+                            "directory `{}` is neither a git repository nor a registered project; run `git init` or `yunta project add <name> <path>` first",
+                            canonical_root.display()
+                        ),
+                    ));
+                }
                 self.engine
                     .store_arc()
                     .upsert_project(&candidate, &canonical_root.display().to_string())
@@ -5208,14 +5236,22 @@ impl Dispatcher {
         local_ctx: Option<&LocalProjectContext>,
     ) -> Result<(bool, Arc<yunta_engine::engine::Engine>), ProtocolError> {
         if !auth.remote && auth.project.is_none() {
-            if let Some(LocalProjectContext::Unregistered(canon)) = local_ctx {
-                if yunta_engine::workflows::is_unsafe_implicit_init_root(
-                    canon,
-                    self.engine.person_root(),
-                ) || !self.is_registered_project_path(canon)?
+            match local_ctx {
+                Some(LocalProjectContext::Unregistered(canon))
+                    if yunta_engine::workflows::is_unsafe_implicit_init_root(
+                        canon,
+                        self.engine.person_root(),
+                    ) || !self.is_registered_project_path(canon)? =>
                 {
                     return Ok((false, self.active_default_engine()));
                 }
+                Some(LocalProjectContext::Bound(canon))
+                    if !yunta_engine::workflows::is_git_toplevel(canon)
+                        && !self.is_registered_project_path(canon)? =>
+                {
+                    return Ok((false, self.active_default_engine()));
+                }
+                _ => {}
             }
         }
         let (_, eng) = self.resolve_request_project_or_default_engine(auth, local_ctx)?;

@@ -2366,4 +2366,253 @@ server:
     let routed_run = refresh_eng.get_run(&routed_run_id).unwrap();
     assert_eq!(routed_run.workflow, "wf-b");
     assert_eq!(routed_run.status, RunStatus::Finished);
+
+    // 7. `merge_queue.evict` posts its eviction comment strictly to the item's owning project
+    //    forge (never `repo_a`'s startup forge), and orphaned deleted-repo items evict store-only
+    //    without touching `repo_a`'s forge.
+    let evict_factory = Arc::new(PerProjectMemoryForgeFactory::new());
+    let evict_data = tmp.path().join("evict-data");
+    std::fs::create_dir_all(&evict_data).unwrap();
+    let evict_eng = Arc::new(
+        Engine::open(
+            repo_a.clone(),
+            person.clone(),
+            evict_data,
+            evict_factory.build_for_project(&repo_a),
+            fixed_clock(),
+            true,
+        )
+        .unwrap(),
+    );
+    evict_eng.set_forge_factory(Arc::clone(&evict_factory) as Arc<dyn ForgeFactory>);
+    let evict_disp = Arc::new(
+        Dispatcher::new(
+            Arc::clone(&evict_eng),
+            tmp.path().join("evict.sock"),
+            "alice".into(),
+        )
+        .unwrap(),
+    );
+    evict_disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(40),
+                "project.add",
+                json!({ "name": "proj-b", "path": repo_b.display().to_string() }),
+            ),
+            Surface::Cli,
+            &admin,
+        )
+        .await
+        .result
+        .unwrap();
+
+    let forge_a = evict_factory.forge_for(&repo_a);
+    let forge_b = evict_factory.forge_for(&repo_b);
+    let pr_a = forge_a
+        .open_pull_request(
+            &PullRequestSpec {
+                head_branch: "feat-a".into(),
+                base_branch: "main".into(),
+                title: "PR #1 in repo-a".into(),
+                body: "body".into(),
+                draft: false,
+            },
+            "evict-pr-a",
+        )
+        .unwrap();
+    let pr_b = forge_b
+        .open_pull_request(
+            &PullRequestSpec {
+                head_branch: "feat-b".into(),
+                base_branch: "main".into(),
+                title: "PR #1 in repo-b".into(),
+                body: "body".into(),
+                draft: false,
+            },
+            "evict-pr-b",
+        )
+        .unwrap();
+    assert_eq!(pr_a.number, 1);
+    assert_eq!(pr_b.number, 1);
+
+    let now_evict = 1_760_000_000_500_i64;
+    evict_eng
+        .store_arc()
+        .upsert_merge_queue_item(&yunta_domain::merge_queue::MergeQueueItem {
+            item_id: "mq-evict-b".into(),
+            project_id: "proj-b".into(),
+            pr_number: pr_b.number,
+            run_id: routed_run_id.to_string(),
+            branch_name: "feat-b".into(),
+            target_branch: "main".into(),
+            pr_head_sha: "deadbeef".into(),
+            parent_receipt: yunta_domain::id::Digest::of_bytes(b"receipt-evict-b"),
+            rejudgment_receipt: None,
+            state: yunta_domain::merge_queue::MergeQueueItemState::Queued,
+            repair_count: 0,
+            requires_human_reapproval: false,
+            human_approved_sha: None,
+            merge_sha: None,
+            eviction_reason: None,
+            updated_at_ms: now_evict,
+        })
+        .unwrap();
+    evict_eng
+        .store_arc()
+        .upsert_merge_queue_item(&yunta_domain::merge_queue::MergeQueueItem {
+            item_id: "mq-evict-orphan".into(),
+            project_id: "missing-project".into(),
+            pr_number: pr_a.number,
+            run_id: routed_run_id.to_string(),
+            branch_name: "feat-orphan".into(),
+            target_branch: "main".into(),
+            pr_head_sha: "cafebabe".into(),
+            parent_receipt: yunta_domain::id::Digest::of_bytes(b"receipt-evict-orphan"),
+            rejudgment_receipt: None,
+            state: yunta_domain::merge_queue::MergeQueueItemState::Queued,
+            repair_count: 0,
+            requires_human_reapproval: false,
+            human_approved_sha: None,
+            merge_sha: None,
+            eviction_reason: None,
+            updated_at_ms: now_evict + 1,
+        })
+        .unwrap();
+
+    let evict_b_res = evict_disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(41),
+                "merge_queue.evict",
+                json!({ "item_id": "mq-evict-b", "reason": "stale PR in proj-b" }),
+            ),
+            Surface::Cli,
+            &admin,
+        )
+        .await;
+    assert!(
+        evict_b_res.error.is_none(),
+        "merge_queue.evict for proj-b failed: {:?}",
+        evict_b_res.error
+    );
+    assert_eq!(
+        forge_b.comments_for(pr_b.number).len(),
+        1,
+        "evicting proj-b item must post comment on proj-b forge"
+    );
+    assert!(
+        forge_a.comments_for(pr_a.number).is_empty(),
+        "evicting proj-b item must NEVER post comment on repo-a startup forge"
+    );
+
+    let evict_orphan_res = evict_disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(42),
+                "merge_queue.evict",
+                json!({ "item_id": "mq-evict-orphan", "reason": "repo gone" }),
+            ),
+            Surface::Cli,
+            &admin,
+        )
+        .await;
+    assert!(
+        evict_orphan_res.error.is_none(),
+        "orphaned merge_queue.evict must still succeed store-only: {:?}",
+        evict_orphan_res.error
+    );
+    assert!(
+        forge_a.comments_for(pr_a.number).is_empty(),
+        "orphaned merge_queue.evict must NEVER post comment on repo-a startup forge"
+    );
+
+    // 8. `learning.trigger` refuses unregistered non-git directories with
+    //    `unregistered_project_root` instead of mutating the startup repo, and removing a
+    //    registered non-git project via `project.remove` prevents a long-lived `Bound` context
+    //    from silently re-registering or mutating it.
+    let non_git_proj = tmp.path().join("ephemeral-non-git");
+    std::fs::create_dir_all(non_git_proj.join(".yunta")).unwrap();
+    std::fs::write(non_git_proj.join(".yunta/config.yaml"), cfg_a).unwrap();
+    let unreg_ctx = evict_disp
+        .validate_local_project_root(&non_git_proj.display().to_string())
+        .unwrap();
+    let learn_unreg_err = evict_disp
+        .handle_with_local_context(
+            RpcRequest::new(RpcId::Number(43), "learning.trigger", json!({})),
+            Surface::Cli,
+            &admin,
+            Some(&unreg_ctx),
+            true,
+        )
+        .await
+        .error
+        .expect("learning.trigger from unregistered non-git dir must refuse")
+        .data;
+    assert_eq!(learn_unreg_err.code, ErrorCode::Refused);
+    assert_eq!(
+        learn_unreg_err.rule.as_deref(),
+        Some("unregistered_project_root")
+    );
+
+    // Register `non_git_proj` -> handshake binds `LocalProjectContext::Bound` -> `project.remove`
+    // -> subsequent project-scoped calls on that SAME `Bound` context must refuse and NOT re-register.
+    evict_disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(44),
+                "project.add",
+                json!({ "name": "ephemeral", "path": non_git_proj.display().to_string() }),
+            ),
+            Surface::Cli,
+            &admin,
+        )
+        .await
+        .result
+        .unwrap();
+    let bound_non_git_ctx = evict_disp
+        .validate_local_project_root(&non_git_proj.display().to_string())
+        .unwrap();
+    evict_disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(45),
+                "project.remove",
+                json!({ "name": "ephemeral" }),
+            ),
+            Surface::Cli,
+            &admin,
+        )
+        .await
+        .result
+        .unwrap();
+    let post_remove_err = evict_disp
+        .handle_with_local_context(
+            RpcRequest::new(
+                RpcId::Number(46),
+                "run.start",
+                json!({ "workflow": "wf-a", "inputs": {} }),
+            ),
+            Surface::Cli,
+            &admin,
+            Some(&bound_non_git_ctx),
+            true,
+        )
+        .await
+        .error
+        .expect("removed non-git Bound context must refuse instead of re-registering")
+        .data;
+    assert_eq!(post_remove_err.code, ErrorCode::Refused);
+    assert_eq!(
+        post_remove_err.rule.as_deref(),
+        Some("unregistered_project_root")
+    );
+    assert!(
+        evict_eng
+            .store_arc()
+            .get_project("ephemeral")
+            .unwrap()
+            .is_none(),
+        "removed non-git project must remain absent after refused run.start"
+    );
 }
