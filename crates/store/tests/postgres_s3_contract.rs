@@ -749,7 +749,7 @@ fn postgres_projection_version_and_snapshot_fallback_contract() {
             .expect("append must re-stamp snapshot at PROJECTION_VERSION");
         assert_eq!(
             restored_a.workflow.as_ref().map(|w| w.as_str()),
-            Some("build")
+            Some(WorkflowName::example().as_str())
         );
         assert_eq!(restored_a.last_seq, 2);
 
@@ -788,7 +788,7 @@ fn postgres_projection_version_and_snapshot_fallback_contract() {
             .expect("append_next_batch must re-stamp snapshot after corrupt fallback");
         assert_eq!(
             restored_b.workflow.as_ref().map(|w| w.as_str()),
-            Some("build")
+            Some(WorkflowName::example().as_str())
         );
         assert_eq!(restored_b.last_seq, 2);
     });
