@@ -132,8 +132,8 @@ export function AppShell({ children }: { children: ReactNode }) {
         error={effectiveAuthError}
         onRetry={() => {
           void (async () => {
-            const res = await initQuery.refetch();
-            if (!res.isError) {
+            const res = await initQuery.refetch({ cancelRefetch: false });
+            if (res.isSuccess && !res.isError) {
               clearAuthError();
             }
           })();

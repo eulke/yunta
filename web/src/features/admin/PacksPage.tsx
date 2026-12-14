@@ -1,11 +1,16 @@
 import { Boxes, Plus, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
-import { EmptyState, ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
+import {
+  EmptyState,
+  ErrorBanner,
+  LoadingSkeleton,
+  MaintenanceNotice,
+} from "../../components/StateNotice";
 import { Button, ModalDialog, TonePill } from "../../components/ui";
 import { hasMinimumRole } from "../../protocol/client";
 import type { PackSummary } from "../../protocol/generated";
-import { useAdminMutations, useInitialize, usePacks } from "../../protocol/queries";
+import { useAdminMutations, useMaintenanceState, usePacks } from "../../protocol/queries";
 
 interface ScopedPack {
   pack: PackSummary;
@@ -13,11 +18,11 @@ interface ScopedPack {
 }
 
 export function PacksPage() {
-  const initQuery = useInitialize();
-  const projectPacksQuery = usePacks(false);
-  const globalPacksQuery = usePacks(true);
+  const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
+  const projectPacksQuery = usePacks(false, workspaceReady);
+  const globalPacksQuery = usePacks(true, workspaceReady);
   const mutations = useAdminMutations();
-  const canAdmin = hasMinimumRole(initQuery.data?.role, "admin");
+  const canAdmin = hasMinimumRole(initQuery.data?.role, "admin") && !maintenanceReason;
 
   const [addOpen, setAddOpen] = useState(false);
   const [addSource, setAddSource] = useState("");
@@ -88,7 +93,9 @@ export function PacksPage() {
         </div>
       ) : null}
 
-      {isLoading ? (
+      {maintenanceReason ? (
+        <MaintenanceNotice reason={maintenanceReason} />
+      ) : isLoading ? (
         <LoadingSkeleton rows={3} label="Loading packs" />
       ) : scopedPacks.length === 0 ? (
         <EmptyState

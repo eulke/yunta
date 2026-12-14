@@ -334,6 +334,12 @@ function ConfigYamlEditorCard({
           setShowDiff(false);
           setSavedNotice("Configuration migration applied.");
         },
+        onError: (err) => {
+          if (isConflictError(err)) {
+            void migrationPlanQuery.refetch();
+            void configQuery.refetch();
+          }
+        },
       },
     );
   };
@@ -491,7 +497,14 @@ function ConfigYamlEditorCard({
           {scopeMigrations.length > 0 ? (
             <div className="space-y-2.5">
               {applyMigrationMutation.isError ? (
-                <ErrorBanner error={applyMigrationMutation.error} />
+                <ErrorBanner
+                  error={applyMigrationMutation.error}
+                  onRetry={() => {
+                    applyMigrationMutation.reset();
+                    void migrationPlanQuery.refetch();
+                    void configQuery.refetch();
+                  }}
+                />
               ) : null}
               {scopeMigrations.map((item) => (
                 <section
@@ -537,7 +550,7 @@ function ConfigYamlEditorCard({
                   {!canEdit ? (
                     <p className="text-caption text-tone-info-fg">
                       Ask a project Admin to apply this migration or run{" "}
-                      <code className="font-mono">yunta migrate --apply --advisory</code>.
+                      <code className="font-mono">yunta migrate --apply --include-advisory</code>.
                     </p>
                   ) : null}
                 </section>

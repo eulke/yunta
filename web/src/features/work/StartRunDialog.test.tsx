@@ -272,7 +272,6 @@ describe("StartRunDialog", () => {
           },
           message: "project config `.yunta/config.yaml` is invalid",
           fix: "fix syntax error",
-          remediation: { kind: "edit_config", scope: "project" },
         },
         {
           kind: { code: "maintenance_required" },
@@ -322,5 +321,60 @@ describe("StartRunDialog", () => {
       expect(screen.getByText("Repair .yunta/config.yaml before starting.")).toBeTruthy();
     });
     expect(screen.getByRole("button", { name: "Open Project Settings" })).toBeTruthy();
+  });
+
+  it("offers inline project initialization when a fresh repository has zero workflows and absent project config", async () => {
+    let initialized = false;
+    const adminInit: InitializeResult = {
+      protocol_version: 1,
+      server_version: "0.1.0",
+      capabilities: ["web"],
+      role: "admin",
+      actor_id: "alice",
+    };
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
+    const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "workflow.list") {
+        return { items: initialized ? WORKFLOWS : [] } as never;
+      }
+      if (method === "config.get") {
+        return {
+          scope: "project",
+          source: initialized ? INIT_PREVIEW.config_yaml : "",
+          revision: initialized ? "rev-init-1" : null,
+        } as never;
+      }
+      if (method === "project.init") {
+        const p = params as { dry_run?: boolean };
+        if (p.dry_run) return INIT_PREVIEW as never;
+        initialized = true;
+        return { ...INIT_PREVIEW, dry_run: false, wrote_config: true } as never;
+      }
+      if (method === "run.preflight") {
+        return GREEN_PREFLIGHT as never;
+      }
+      return {} as never;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    renderWithRouter(<StartRunDialog open onOpenChange={vi.fn()} />, queryClient);
+
+    await waitFor(() => {
+      expect(screen.getByText("Project setup required")).toBeTruthy();
+      expect(screen.getByText("claude")).toBeTruthy();
+    });
+    expect(callSpy).not.toHaveBeenCalledWith("run.preflight", expect.anything());
+
+    fireEvent.click(screen.getByRole("button", { name: "Initialize project config" }));
+
+    await waitFor(() => {
+      expect(callSpy).toHaveBeenCalledWith("project.init", { dry_run: false });
+      expect(
+        (screen.getByRole("button", { name: "Start run" }) as HTMLButtonElement).disabled,
+      ).toBe(false);
+    });
   });
 });

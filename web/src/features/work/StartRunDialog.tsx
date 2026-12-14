@@ -4,8 +4,14 @@ import { type ReactNode, useEffect, useState } from "react";
 import { ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
 import { Button, ModalDialog, TonePill } from "../../components/ui";
 import { hasMinimumRole, YuntaRpcError } from "../../protocol/client";
-import type { PreflightIssue, PreflightReport, ProjectInitView } from "../../protocol/generated";
+import type {
+  ConfigSourceView,
+  PreflightIssue,
+  PreflightReport,
+  ProjectInitView,
+} from "../../protocol/generated";
 import {
+  useConfig,
   useMaintenanceState,
   useProjectInitMutation,
   useProjectInitPreview,
@@ -13,6 +19,10 @@ import {
   useRunPreflight,
   useWorkflows,
 } from "../../protocol/queries";
+
+function isConfigSourceView(val: unknown): val is ConfigSourceView {
+  return typeof val === "object" && val !== null && "source" in val && "scope" in val;
+}
 
 function formatConfigInvalidLocation(
   kind: Extract<PreflightIssue["kind"], { code: "config_invalid" }>,
@@ -51,12 +61,25 @@ export function StartRunDialog({
     effectiveWorkflow,
     dialogActive && Boolean(effectiveWorkflow),
   );
+  const projectConfigQuery = useConfig(
+    "project",
+    dialogActive && workflowsQuery.isSuccess && workflows.length === 0,
+  );
+  const projectConfigView = isConfigSourceView(projectConfigQuery.data)
+    ? projectConfigQuery.data
+    : null;
+  const uninitWithoutWorkflows =
+    workflowsQuery.isSuccess &&
+    workflows.length === 0 &&
+    projectConfigView !== null &&
+    (projectConfigView.revision ?? null) === null;
   const preflight = preflightQuery.data;
   const issues = preflight?.issues ?? [];
-  const needsProjectInit = issues.some(
+  const preflightNeedsProjectInit = issues.some(
     (issue) =>
       issue.kind.code === "project_not_initialized" || issue.remediation?.kind === "init_project",
   );
+  const needsProjectInit = preflightNeedsProjectInit || uninitWithoutWorkflows;
   const initPreviewQuery = useProjectInitPreview(dialogActive && isAdmin && needsProjectInit);
 
   const resetStartRun = startRun.reset;
@@ -93,6 +116,11 @@ export function StartRunDialog({
     }
   };
 
+  const closeAndOpenPacks = () => {
+    onOpenChange(false);
+    void navigate({ to: "/packs" });
+  };
+
   const handleInitProject = () => {
     setInitSuccessNotice(null);
     initProjectMutation.mutate(
@@ -113,6 +141,7 @@ export function StartRunDialog({
   const preflightBlocksStart =
     Boolean(maintenanceReason) ||
     preflightQuery.isLoading ||
+    preflightQuery.isFetching ||
     preflightQuery.isError ||
     !preflight ||
     !preflight.ok;
@@ -269,6 +298,54 @@ export function StartRunDialog({
           <ErrorBanner error={workflowsQuery.error} onRetry={() => void workflowsQuery.refetch()} />
         ) : null}
 
+        {!maintenanceReason && !effectiveWorkflow && workflowsQuery.isSuccess ? (
+          uninitWithoutWorkflows ? (
+            <div
+              role="alert"
+              aria-label="Preflight checks"
+              className="space-y-3 rounded-md border border-tone-warning-border bg-tone-warning-bg/50 p-3.5 text-body text-ink-primary"
+            >
+              <div className="flex items-center gap-2 text-label font-medium text-tone-warning-fg">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <span>Initialize this repository before starting a run</span>
+              </div>
+              <ProjectSetupCard
+                message="Repository is not initialized (missing `.yunta/config.yaml` and no starter workflows installed)."
+                secondaryMessages={[]}
+                isAdmin={isAdmin}
+                initPreview={initPreviewQuery.data}
+                initPreviewLoading={initPreviewQuery.isLoading}
+                initPreviewError={initPreviewQuery.isError ? initPreviewQuery.error : null}
+                onRetryInitPreview={() => void initPreviewQuery.refetch()}
+                initPending={initProjectMutation.isPending}
+                onInitProject={handleInitProject}
+                onOpenSettings={closeAndOpenSettings}
+              />
+            </div>
+          ) : projectConfigQuery.isSuccess ? (
+            <div
+              role="status"
+              className="space-y-2 rounded-md border border-border-subtle bg-surface-subtle p-3.5 text-caption text-ink-muted"
+            >
+              <p className="text-body text-ink-primary">
+                No workflows are available in this repository yet.
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => closeAndOpenWorkflow("", false)}
+                >
+                  Open Workflow Studio
+                </Button>
+                <Button variant="secondary" size="sm" onClick={closeAndOpenPacks}>
+                  Open Packs
+                </Button>
+              </div>
+            </div>
+          ) : null
+        ) : null}
+
         {!maintenanceReason && effectiveWorkflow ? (
           preflightQuery.isLoading ? (
             <div role="status" className="text-caption text-ink-muted">
@@ -395,84 +472,18 @@ function PreflightNotice({
       </div>
 
       {primaryInitIssue ? (
-        <div className="space-y-2.5 rounded-sm border border-border-subtle bg-surface-base p-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <Wrench className="h-4 w-4 text-tone-accent-fg shrink-0" />
-            <p className="text-label font-medium text-ink-primary">Project setup required</p>
-            <TonePill tone="warning">project not initialized</TonePill>
-          </div>
-          <p className="text-caption text-ink-body break-words">{primaryInitIssue.message}</p>
-
-          {secondaryInitIssues.length > 0 ? (
-            <ul className="list-disc pl-4 space-y-0.5 text-caption text-ink-muted">
-              {secondaryInitIssues.map((item) => (
-                <li key={`${item.kind.code}:${item.message}`} className="break-words">
-                  {item.message}
-                </li>
-              ))}
-            </ul>
-          ) : null}
-
-          {isAdmin ? (
-            <div className="space-y-2.5 pt-1">
-              {initPreviewLoading ? (
-                <LoadingSkeleton rows={1} label="Loading project initialization preview" />
-              ) : initPreviewError ? (
-                <ErrorBanner error={initPreviewError} onRetry={onRetryInitPreview} />
-              ) : initPreview ? (
-                <div className="space-y-2 rounded-sm border border-border-subtle bg-surface-subtle p-2.5 text-caption">
-                  <dl className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                    <div>
-                      <dt className="text-ink-muted">Detected providers</dt>
-                      <dd className="font-mono text-ink-primary">
-                        {initPreview.detected_providers.length > 0
-                          ? initPreview.detected_providers.join(", ")
-                          : "none detected"}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt className="text-ink-muted">Test command</dt>
-                      <dd className="font-mono text-ink-primary">{initPreview.test_command}</dd>
-                    </div>
-                  </dl>
-                  <details className="group">
-                    <summary className="inline-flex items-center gap-1 cursor-pointer text-label text-tone-accent-fg hover:underline select-none">
-                      <ChevronRight className="h-3.5 w-3.5 transition-transform group-open:rotate-90" />
-                      <span>Preview .yunta/config.yaml</span>
-                    </summary>
-                    <pre className="mt-2 max-h-48 overflow-auto rounded-sm border border-border-subtle bg-surface-base p-2.5 font-mono text-caption text-ink-body whitespace-pre-wrap">
-                      {initPreview.config_yaml}
-                    </pre>
-                  </details>
-                </div>
-              ) : null}
-
-              <div className="flex flex-wrap items-center gap-2">
-                <Button variant="primary" size="sm" disabled={initPending} onClick={onInitProject}>
-                  {initPending ? "Initializing…" : "Initialize project config"}
-                </Button>
-                <Button variant="secondary" size="sm" onClick={() => onOpenSettings("project")}>
-                  Open Project Settings
-                </Button>
-              </div>
-            </div>
-          ) : (
-            <div className="space-y-2 pt-1">
-              <div className="flex items-start gap-2 text-caption text-tone-info-fg">
-                <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                <span>
-                  Ask a project Admin to initialize{" "}
-                  <code className="font-mono">.yunta/config.yaml</code>.
-                </span>
-              </div>
-              <div>
-                <Button variant="secondary" size="sm" onClick={() => onOpenSettings("project")}>
-                  View Project Settings
-                </Button>
-              </div>
-            </div>
-          )}
-        </div>
+        <ProjectSetupCard
+          message={primaryInitIssue.message}
+          secondaryMessages={secondaryInitIssues.map((item) => item.message)}
+          isAdmin={isAdmin}
+          initPreview={initPreview}
+          initPreviewLoading={initPreviewLoading}
+          initPreviewError={initPreviewError}
+          onRetryInitPreview={onRetryInitPreview}
+          initPending={initPending}
+          onInitProject={onInitProject}
+          onOpenSettings={onOpenSettings}
+        />
       ) : null}
 
       {otherIssues.length > 0 ? (
@@ -527,6 +538,113 @@ function PreflightNotice({
   );
 }
 
+function ProjectSetupCard({
+  message,
+  secondaryMessages,
+  isAdmin,
+  initPreview,
+  initPreviewLoading,
+  initPreviewError,
+  onRetryInitPreview,
+  initPending,
+  onInitProject,
+  onOpenSettings,
+}: {
+  message: string;
+  secondaryMessages: string[];
+  isAdmin: boolean;
+  initPreview: ProjectInitView | undefined;
+  initPreviewLoading: boolean;
+  initPreviewError: unknown;
+  onRetryInitPreview: () => void;
+  initPending: boolean;
+  onInitProject: () => void;
+  onOpenSettings: (scope: "project" | "person") => void;
+}) {
+  return (
+    <div className="space-y-2.5 rounded-sm border border-border-subtle bg-surface-base p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <Wrench className="h-4 w-4 text-tone-accent-fg shrink-0" />
+        <p className="text-label font-medium text-ink-primary">Project setup required</p>
+        <TonePill tone="warning">project not initialized</TonePill>
+      </div>
+      <p className="text-caption text-ink-body break-words">{message}</p>
+
+      {secondaryMessages.length > 0 ? (
+        <ul className="list-disc pl-4 space-y-0.5 text-caption text-ink-muted">
+          {secondaryMessages.map((itemMsg) => (
+            <li key={itemMsg} className="break-words">
+              {itemMsg}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+
+      {isAdmin ? (
+        <div className="space-y-2.5 pt-1">
+          {initPreviewLoading ? (
+            <LoadingSkeleton rows={1} label="Loading project initialization preview" />
+          ) : initPreviewError ? (
+            <ErrorBanner error={initPreviewError} onRetry={onRetryInitPreview} />
+          ) : initPreview ? (
+            <div className="space-y-2 rounded-sm border border-border-subtle bg-surface-subtle p-2.5 text-caption">
+              <dl className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                <div className="min-w-0">
+                  <dt className="text-ink-muted">Detected providers</dt>
+                  <dd className="font-mono text-ink-primary break-words">
+                    {initPreview.detected_providers.length > 0
+                      ? initPreview.detected_providers.join(", ")
+                      : "none detected"}
+                  </dd>
+                </div>
+                <div className="min-w-0">
+                  <dt className="text-ink-muted">Test command</dt>
+                  <dd className="font-mono text-ink-primary break-words">
+                    {initPreview.test_command}
+                  </dd>
+                </div>
+              </dl>
+              <details className="group">
+                <summary className="inline-flex items-center gap-1 cursor-pointer text-label text-tone-accent-fg hover:underline select-none">
+                  <ChevronRight className="h-3.5 w-3.5 transition-transform group-open:rotate-90" />
+                  <span>Preview .yunta/config.yaml</span>
+                </summary>
+                <pre className="mt-2 max-h-48 overflow-auto rounded-sm border border-border-subtle bg-surface-base p-2.5 font-mono text-caption text-ink-body whitespace-pre-wrap">
+                  {initPreview.config_yaml}
+                </pre>
+              </details>
+            </div>
+          ) : null}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="primary" size="sm" disabled={initPending} onClick={onInitProject}>
+              {initPending ? "Initializing…" : "Initialize project config"}
+            </Button>
+            <Button variant="secondary" size="sm" onClick={() => onOpenSettings("project")}>
+              Open Project Settings
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-2 pt-1">
+          <div className="flex items-start gap-2 text-caption text-tone-info-fg">
+            <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>
+              Ask a project Admin to initialize{" "}
+              <code className="font-mono">.yunta/config.yaml</code>.
+            </span>
+          </div>
+          <div>
+            <Button variant="secondary" size="sm" onClick={() => onOpenSettings("project")}>
+              View Project Settings
+            </Button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function IssueRemediationButton({
   issue,
   onOpenSettings,
@@ -541,26 +659,29 @@ function IssueRemediationButton({
   onOpenWorkflow: (workflow: string, exists: boolean) => void;
 }) {
   const remediation = issue.remediation;
-  if (remediation?.kind === "edit_config") {
-    if (remediation.scope === "person") {
-      return (
-        <div>
-          <Button variant="secondary" size="sm" onClick={() => onOpenSettings("person")}>
-            Open Person Settings
-          </Button>
-        </div>
-      );
-    }
-    if (remediation.scope === "project") {
-      return (
-        <div>
-          <Button variant="secondary" size="sm" onClick={() => onOpenSettings("project")}>
-            Open Project Settings
-          </Button>
-        </div>
-      );
-    }
-    return null;
+  const editScope =
+    remediation?.kind === "edit_config"
+      ? remediation.scope
+      : issue.kind.code === "config_invalid"
+        ? issue.kind.scope
+        : null;
+  if (editScope === "person") {
+    return (
+      <div>
+        <Button variant="secondary" size="sm" onClick={() => onOpenSettings("person")}>
+          Open Person Settings
+        </Button>
+      </div>
+    );
+  }
+  if (editScope === "project") {
+    return (
+      <div>
+        <Button variant="secondary" size="sm" onClick={() => onOpenSettings("project")}>
+          Open Project Settings
+        </Button>
+      </div>
+    );
   }
 
   if (remediation?.kind === "run_migrate" || issue.kind.code === "maintenance_required") {

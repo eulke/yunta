@@ -45,8 +45,13 @@ const RISK_META: Record<MigrationRisk, { label: string; tone: SemanticTone }> = 
 };
 
 export function DaemonPage() {
-  const { initQuery, daemonStatusQuery: statusQuery, maintenanceReason } = useMaintenanceState();
-  const migrationPlanQuery = useMigrationPlan(undefined, initQuery.isSuccess);
+  const {
+    initQuery,
+    daemonStatusQuery: statusQuery,
+    authenticated,
+    maintenanceReason,
+  } = useMaintenanceState();
+  const migrationPlanQuery = useMigrationPlan(undefined, authenticated);
   const applyMigrations = useMigrationApplyMutation();
   const mutations = useAdminMutations();
   const canAdmin = hasMinimumRole(initQuery.data?.role, "admin");
@@ -232,6 +237,8 @@ export function DaemonPage() {
               {plan ? (
                 plan.maintenance_mode ? (
                   <TonePill tone="warning">Maintenance Mode</TonePill>
+                ) : blockingItems.length > 0 ? (
+                  <TonePill tone="danger">Blocking updates</TonePill>
                 ) : pendingItems.length > 0 ? (
                   <TonePill tone="info">Advisory updates</TonePill>
                 ) : (
@@ -504,7 +511,7 @@ function MetricCell({
   mono?: boolean;
 }) {
   return (
-    <div className="rounded-sm border border-border-subtle bg-surface-subtle p-3">
+    <div className="min-w-0 rounded-sm border border-border-subtle bg-surface-subtle p-3">
       <dt className="text-caption text-ink-muted">{label}</dt>
       <dd
         className={`mt-0.5 text-body text-ink-primary truncate ${mono ? "font-mono text-code" : "font-medium tabular-nums"}`}

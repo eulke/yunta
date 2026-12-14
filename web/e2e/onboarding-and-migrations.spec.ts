@@ -31,11 +31,17 @@ function buildIsolatedEnv(opts: {
   extraPathDir?: string;
   noBrowser?: boolean;
 }): NodeJS.ProcessEnv {
+  const cleanEnv: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!key.startsWith("YUNTA_")) {
+      cleanEnv[key] = value;
+    }
+  }
   const pathVal = opts.extraPathDir
-    ? `${opts.extraPathDir}${path.delimiter}${process.env.PATH ?? ""}`
-    : process.env.PATH;
+    ? `${opts.extraPathDir}${path.delimiter}${cleanEnv.PATH ?? ""}`
+    : cleanEnv.PATH;
   return {
-    ...process.env,
+    ...cleanEnv,
     HOME: opts.homeDir,
     YUNTA_SOCKET: opts.sockPath,
     YUNTA_WEB_DIST: WEB_DIST,
@@ -104,12 +110,16 @@ async function startLocalDaemon(opts: {
     }
     if (fs.existsSync(opts.sockPath)) {
       try {
-        const out = execFileSync(YUNTA_BIN, ["--json", "daemon", "status"], {
-          cwd: opts.repoDir,
-          env: buildIsolatedEnv(opts),
-          stdio: "pipe",
-          encoding: "utf8",
-        });
+        const out = execFileSync(
+          YUNTA_BIN,
+          ["--socket", opts.sockPath, "--json", "daemon", "status"],
+          {
+            cwd: opts.repoDir,
+            env: buildIsolatedEnv(opts),
+            stdio: "pipe",
+            encoding: "utf8",
+          },
+        );
         const status = JSON.parse(out) as Record<string, unknown>;
         return { handle, status };
       } catch {
@@ -145,7 +155,7 @@ async function stopLocalDaemon(handle: DaemonHandle | null): Promise<void> {
   if (!handle) return;
   if (handle.child.exitCode === null && handle.child.signalCode === null) {
     try {
-      execFileSync(YUNTA_BIN, ["daemon", "stop"], {
+      execFileSync(YUNTA_BIN, ["--socket", handle.sockPath, "daemon", "stop"], {
         cwd: handle.repoDir,
         env: buildIsolatedEnv(handle),
         stdio: "pipe",
@@ -167,7 +177,7 @@ async function stopLocalDaemon(handle: DaemonHandle | null): Promise<void> {
 }
 
 function mintLocalOpenUrl(handle: DaemonHandle): string {
-  const out = execFileSync(YUNTA_BIN, ["--json", "open"], {
+  const out = execFileSync(YUNTA_BIN, ["--socket", handle.sockPath, "--json", "open"], {
     cwd: handle.repoDir,
     env: buildIsolatedEnv({
       homeDir: handle.homeDir,
@@ -430,8 +440,10 @@ test.describe("Guided Onboarding & Maintenance Migrations", () => {
         timeout: 10_000,
       });
 
-      const origin = new URL(page.url()).origin;
-      await page.goto(`${origin}/today`, { waitUntil: "networkidle" });
+      // Navigate back to Today via in-app client routing (no full page reload) to prove
+      // workspace invalidation cleared Maintenance Mode and restored live queries cleanly.
+      await page.getByRole("link", { name: "Yunta" }).click();
+      await expect(page).toHaveURL(/\/today/, { timeout: 10_000 });
       await expect(page.getByRole("heading", { level: 1, name: /all caught up/i })).toBeVisible({
         timeout: 10_000,
       });

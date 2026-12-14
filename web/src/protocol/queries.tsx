@@ -255,6 +255,8 @@ export function RealtimeProvider({
           }
         },
         onReconnected: () => {
+          void queryClient.invalidateQueries({ queryKey: queryKeys.initialize });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.daemonStatus });
           void queryClient.invalidateQueries({ queryKey: ["runs"] });
           void queryClient.invalidateQueries({ queryKey: ["run"] });
           void queryClient.invalidateQueries({ queryKey: ["decision"] });
@@ -347,7 +349,8 @@ function useOptionalAuthError(): YuntaRpcError | null {
 export function useMaintenanceState(enabled = true) {
   const authError = useOptionalAuthError();
   const initQuery = useInitialize(enabled);
-  const daemonStatusQuery = useDaemonStatus(enabled && initQuery.isSuccess && !authError);
+  const authenticated = enabled && initQuery.isSuccess && !authError;
+  const daemonStatusQuery = useDaemonStatus(authenticated, false);
   const maintenanceReason =
     daemonStatusQuery.data !== undefined
       ? (daemonStatusQuery.data.maintenance_reason ?? null)
@@ -355,8 +358,9 @@ export function useMaintenanceState(enabled = true) {
   return {
     initQuery,
     daemonStatusQuery,
+    authenticated,
     maintenanceReason,
-    workspaceReady: enabled && initQuery.isSuccess && !authError && !maintenanceReason,
+    workspaceReady: authenticated && !maintenanceReason,
   };
 }
 
@@ -416,11 +420,11 @@ export function useRuns(all = false, enabled = true) {
   });
 }
 
-export function useRun(runId: string) {
+export function useRun(runId: string, enabled = true) {
   return useQuery({
     queryKey: queryKeys.run(runId),
     queryFn: () => yuntaClient.call("run.get", { run_id: runId }),
-    enabled: runId.length > 0,
+    enabled: enabled && runId.length > 0,
     staleTime: 5_000,
   });
 }
@@ -533,10 +537,11 @@ export function useInitiatives() {
   });
 }
 
-export function usePacks(global = false) {
+export function usePacks(global = false, enabled = true) {
   return useQuery({
     queryKey: queryKeys.packs(global),
     queryFn: () => yuntaClient.call("pack.list", { global }),
+    enabled,
     staleTime: 30_000,
   });
 }
@@ -559,13 +564,15 @@ export function useProviderModels(enabled = true) {
   });
 }
 
-export function useDaemonStatus(enabled = true) {
+export function useDaemonStatus(enabled = true, pollMaintenance = true) {
   return useQuery({
     queryKey: queryKeys.daemonStatus,
     queryFn: () => yuntaClient.call("daemon.status", {}),
     enabled,
     staleTime: 10_000,
-    refetchInterval: (query) => (query.state.data?.maintenance_reason ? 5_000 : false),
+    refetchInterval: pollMaintenance
+      ? (query) => (query.state.data?.maintenance_reason ? 5_000 : false)
+      : false,
   });
 }
 
@@ -615,6 +622,7 @@ export function useProjectInitMutation() {
       if (!vars.dry_run) {
         void qc.invalidateQueries({ queryKey: queryKeys.workflows });
         void qc.invalidateQueries({ queryKey: queryKeys.projects });
+        void qc.invalidateQueries({ queryKey: ["packs"] });
         void qc.invalidateQueries({ queryKey: queryKeys.config("project") });
         void qc.invalidateQueries({ queryKey: queryKeys.config(undefined) });
         void qc.invalidateQueries({ queryKey: queryKeys.projectInitPreview });
@@ -654,10 +662,11 @@ export function useMigrationApplyMutation() {
   });
 }
 
-export function useMetricsSummary() {
+export function useMetricsSummary(enabled = true) {
   return useQuery({
     queryKey: queryKeys.metricsSummary,
     queryFn: () => yuntaClient.call("metrics.summary", {}),
+    enabled,
     staleTime: 30_000,
     retry: false,
   });
@@ -673,19 +682,20 @@ export function useMetricsFlaky(enabled = true) {
   });
 }
 
-export function useProjects() {
+export function useProjects(enabled = true) {
   return useQuery({
     queryKey: queryKeys.projects,
     queryFn: () => yuntaClient.call("project.list", {}),
+    enabled,
     staleTime: 30_000,
   });
 }
 
-export function useWorkflowSource(name: string, place?: WorkflowPlace | null) {
+export function useWorkflowSource(name: string, place?: WorkflowPlace | null, enabled = true) {
   return useQuery({
     queryKey: queryKeys.workflowSource(name, place),
     queryFn: () => yuntaClient.call("workflow.get", place ? { name, place } : { name }),
-    enabled: name.length > 0,
+    enabled: enabled && name.length > 0,
     staleTime: 10_000,
   });
 }
@@ -700,10 +710,11 @@ export function useAdoptionStatus(packRef?: string, enabled = true) {
   });
 }
 
-export function useKnowledgeSources() {
+export function useKnowledgeSources(enabled = true) {
   return useQuery({
     queryKey: queryKeys.knowledgeSources,
     queryFn: () => yuntaClient.call("knowledge.sources", {}),
+    enabled,
     staleTime: 30_000,
   });
 }

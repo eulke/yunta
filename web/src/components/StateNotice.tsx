@@ -99,8 +99,8 @@ export function ErrorBanner({
 
 export function MaintenanceNotice({ reason }: { reason: string }) {
   return (
-    <div
-      role="status"
+    <section
+      aria-label="Maintenance Mode notice"
       className="flex flex-wrap items-start justify-between gap-3 rounded-md border border-tone-warning-border bg-tone-warning-bg/60 p-4 text-body text-tone-warning-fg"
     >
       <div className="flex items-start gap-2.5 min-w-0">
@@ -116,7 +116,7 @@ export function MaintenanceNotice({ reason }: { reason: string }) {
       >
         Open Migrations
       </Link>
-    </div>
+    </section>
   );
 }
 

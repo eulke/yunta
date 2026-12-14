@@ -70,10 +70,17 @@ const CATALOGS: ProviderModelCatalogView[] = [
     models: [],
     note: "Binary not found on PATH.",
   },
+  {
+    provider: "custom-acp",
+    supports_auto: true,
+    source: "observed",
+    models: ["custom-model-x"],
+    note: "Catalog without matching provider.status entry.",
+  },
 ];
 
 describe("ProvidersPage", () => {
-  it("renders supports_auto badge, discovery source pills, default_model, chips, and notes truthfully", async () => {
+  it("renders supports_auto badge, discovery source pills, default_model, chips, standalone catalogs, and notes truthfully", async () => {
     vi.spyOn(yuntaClient, "initialize").mockResolvedValue(INIT_OK);
     vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
       if (method === "daemon.status") return READY_STATUS as never;
@@ -95,19 +102,21 @@ describe("ProvidersPage", () => {
       expect(screen.getByText("codex")).toBeTruthy();
     });
 
-    // Auto pill rendered for the 3 providers with supports_auto === true, not for offline.
-    expect(screen.getAllByText("Auto (provider default)")).toHaveLength(3);
+    // Auto pill rendered for the 4 providers with supports_auto === true, not for offline.
+    expect(screen.getAllByText("Auto (provider default)")).toHaveLength(4);
 
     // All 4 discovery source pills rendered truthfully.
     expect(screen.getByText("Live")).toBeTruthy();
-    expect(screen.getByText("Observed")).toBeTruthy();
+    expect(screen.getAllByText("Observed")).toHaveLength(2);
     expect(screen.getByText("Rolling aliases")).toBeTruthy();
     expect(screen.getByText("Unavailable")).toBeTruthy();
 
-    // Default model, chips, and notes rendered.
+    // Default model, chips, standalone catalog, and notes rendered.
     expect(screen.getAllByText("gpt-codex-default").length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText("gpt-codex-mini")).toBeTruthy();
     expect(screen.getByText("gemini-observed")).toBeTruthy();
+    expect(screen.getByText("custom-acp")).toBeTruthy();
+    expect(screen.getByText("custom-model-x")).toBeTruthy();
     expect(screen.getByText("Queried inside read-only sandbox.")).toBeTruthy();
     expect(screen.getByText("Observed from prior confined sessions.")).toBeTruthy();
     expect(screen.getByText("Binary not found on PATH.")).toBeTruthy();

@@ -155,7 +155,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {tab === "runs" && canAdmin ? (
+          {!maintenanceReason && tab === "runs" && canAdmin ? (
             <Button
               variant="secondary"
               size="sm"
@@ -171,7 +171,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
               Clean up
             </Button>
           ) : null}
-          {canRun ? (
+          {!maintenanceReason && canRun ? (
             <Button variant="primary" size="sm" onClick={() => setStartOpen(true)}>
               <Play className="h-3.5 w-3.5" />
               Start run

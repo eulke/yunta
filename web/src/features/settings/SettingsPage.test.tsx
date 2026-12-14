@@ -15,7 +15,7 @@ vi.mock("../../lib/domainWasm", () => ({
   loadDomainWasm: vi.fn().mockRejectedValue(new Error("wasm unavailable in jsdom test")),
 }));
 
-import { yuntaClient } from "../../protocol/client";
+import { YuntaRpcError, yuntaClient } from "../../protocol/client";
 import type {
   ConfigSourceView,
   DaemonStatusView,
@@ -181,7 +181,19 @@ describe("SettingsPage", () => {
           supported_schema_version: 7,
           projection_version: 1,
           supported_projection_version: 1,
-          items: [],
+          items: [
+            {
+              id: "config.project.auto_models",
+              domain: "config_yaml",
+              severity: "advisory",
+              risk: "user_file_edit",
+              target: ".yunta/config.yaml",
+              summary: "Remove prior starter pinned model from 1 runner",
+              preview: "-    model: claude-sonnet-4-6\n",
+              reversible: true,
+              expected_revision: "sha-before-mig",
+            },
+          ],
         } satisfies MigrationPlanView as never;
       }
       if (method === "config.get") {
@@ -201,9 +213,11 @@ describe("SettingsPage", () => {
 
     await waitFor(() => {
       expect(screen.getByText(/ask a project admin to initialize or edit/i)).toBeTruthy();
+      expect(screen.getByText("yunta migrate --apply --include-advisory")).toBeTruthy();
     });
     expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Initialize starter config" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Apply migration" })).toBeNull();
     expect(callSpy).not.toHaveBeenCalledWith("project.init", expect.anything());
   });
 
@@ -332,5 +346,90 @@ describe("SettingsPage", () => {
       ([m, p]) => m === "config.get" && (p as { scope?: string })?.scope === "project",
     ).length;
     expect(projectGetsAfterSave - projectGetsBeforeSave).toBe(1);
+  });
+
+  it("refreshes migration.plan and config.get when migration.apply returns a CAS stale_revision conflict", async () => {
+    let planVersion = 1;
+    const adminInit: InitializeResult = {
+      protocol_version: 1,
+      server_version: "0.1.0",
+      capabilities: ["web"],
+      role: "admin",
+      actor_id: "alice",
+    };
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(adminInit);
+    const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method, params) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "policy.status") {
+        return { active: false, gateway_enabled: false, policy: {} } as never;
+      }
+      if (method === "adoption.status") return null as never;
+      if (method === "migration.plan") {
+        return {
+          ready: true,
+          maintenance_mode: false,
+          schema_version: 7,
+          supported_schema_version: 7,
+          projection_version: 1,
+          supported_projection_version: 1,
+          items: [
+            {
+              id: "config.project.auto_models",
+              domain: "config_yaml",
+              severity: "advisory",
+              risk: "user_file_edit",
+              target: ".yunta/config.yaml",
+              summary: "Remove prior starter pinned model from 1 runner",
+              preview: "-    model: claude-sonnet-4-6\n",
+              reversible: true,
+              expected_revision: planVersion === 1 ? "sha-stale" : "sha-fresh",
+            },
+          ],
+        } satisfies MigrationPlanView as never;
+      }
+      if (method === "migration.apply") {
+        planVersion = 2;
+        throw new YuntaRpcError({
+          code: "conflict",
+          rule: "stale_revision",
+          fix: "Configuration changed on disk; reload migration plan and retry.",
+          data: { found: "sha-fresh" },
+        });
+      }
+      if (method === "config.get") {
+        const p = params as { scope?: string };
+        if (p.scope === "project") {
+          return {
+            scope: "project",
+            source: "runners:\n  builder:\n    provider: claude\n",
+            revision: planVersion === 1 ? "sha-stale" : "sha-fresh",
+          } as never;
+        }
+        return SAMPLE_EFFECTIVE_CONFIG as never;
+      }
+      return {} as never;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    renderSettings("project", queryClient);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Apply migration" })).toBeTruthy();
+    });
+    const planCallsBefore = callSpy.mock.calls.filter(([m]) => m === "migration.plan").length;
+
+    fireEvent.click(screen.getByRole("button", { name: "Apply migration" }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("Configuration changed on disk; reload migration plan and retry."),
+      ).toBeTruthy();
+    });
+    await waitFor(() => {
+      const planCallsAfter = callSpy.mock.calls.filter(([m]) => m === "migration.plan").length;
+      expect(planCallsAfter).toBeGreaterThan(planCallsBefore);
+    });
   });
 });
