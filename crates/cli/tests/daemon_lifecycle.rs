@@ -436,9 +436,12 @@ async fn daemon_restart_parks_and_resumes_running_run() {
     fifo.wait_until_held().await;
     let run_id = engine.list_runs().unwrap()[0].id.clone();
 
-    // When `yunta daemon restart` sends `daemon.stop`, unblock the old hold FIFO and stop the old daemon.
+    // When `yunta daemon restart` sends `daemon.stop`, abort the old in-flight run task
+    // (simulating graceful daemon shutdown leaving the run `Running` in SQLite without
+    // emitting `RunStopped`), unblock the old hold FIFO, and stop the old daemon.
     let stop_task = tokio::spawn(async move {
         if shut_rx.recv().await.is_ok() {
+            run_task.abort();
             fifo.release();
             let _ = tokio::time::timeout(Duration::from_secs(2), run_task).await;
             daemon.stop().await;
@@ -480,24 +483,49 @@ async fn daemon_restart_parks_and_resumes_running_run() {
         "daemon restart must hand over lock to the freshly spawned binary"
     );
 
-    // Query the fresh daemon: the run must have been stopped, resumed, and driven to Waiting at the gate.
+    // Query the fresh daemon: `yunta daemon restart` must NOT have emitted `RunStopped`,
+    // and the restarted daemon's `resume_interrupted_runs()` must auto-resume the run to Waiting.
     let client = UnixSocketClient::connect(&sock, "test", "0.1.0", Surface::Cli)
         .await
         .expect("connect to restarted daemon");
-    let run_view: RunView = serde_json::from_value(
-        client
-            .call_raw(Method::RunGet.name(), json!({ "run_id": run_id }))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        run_view.status,
-        RunStatus::Waiting,
-        "restarted daemon must have resumed the parked run and driven it to the gate (Waiting)"
+    let mut poll = tokio::time::interval(Duration::from_millis(25));
+    let mut final_run: Option<RunView> = None;
+    let reached_waiting = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            poll.tick().await;
+            let rv: RunView = serde_json::from_value(
+                client
+                    .call_raw(Method::RunGet.name(), json!({ "run_id": run_id }))
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            if rv.status == RunStatus::Waiting {
+                final_run = Some(rv);
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        reached_waiting.is_ok(),
+        "restarted daemon must auto-resume the interrupted Running run to Waiting"
     );
-    let status: DaemonStatusView = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(status.waiting_runs, 1);
+    assert_eq!(final_run.unwrap().status, RunStatus::Waiting);
+    let ev_page: serde_json::Value = client
+        .call_raw(Method::RunEvents.name(), json!({ "run_id": run_id }))
+        .await
+        .unwrap();
+    let has_run_stopped = ev_page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|ev| ev["body"]["kind"].as_str() == Some("run_stopped"));
+    assert!(
+        !has_run_stopped,
+        "yunta daemon restart must not eagerly emit RunStopped: {ev_page}"
+    );
+    let _status: DaemonStatusView = serde_json::from_slice(&out.stdout).unwrap();
 }
 
 #[tokio::test]

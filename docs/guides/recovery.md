@@ -17,7 +17,7 @@ yunta daemon install --apply
 yunta daemon install --uninstall
 ```
 
-`yunta daemon restart` parks active running runs cleanly, stops the previous daemon, waits for `<socket>.lock` to clear, starts the current binary, and resumes those runs. `yunta daemon install` prints an XML-escaped launchd plist on macOS or a systemd-escaped user unit on Linux (with idle-exit disabled); pass `--apply` to register it with the native user service manager or `--uninstall` to remove it.
+`yunta daemon restart` stops the previous daemon gracefully without emitting `run_stopped` events, waits for `<socket>.lock` to clear, and starts the current binary, which automatically resumes each interrupted running run on its owning project engine and forge. `yunta daemon install` prints an XML-escaped launchd plist on macOS or a systemd-escaped user unit on Linux (with idle-exit disabled); pass `--apply` to register it with the native user service manager or `--uninstall` to remove it.
 
 ## Storage evolution, local Maintenance Mode, and `yunta migrate`
 

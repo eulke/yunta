@@ -4,7 +4,7 @@ Every Yunta interface (CLI, control MCP, and interactive hosts) talks to the dae
 
 ## Handshake and surfaces
 
-Connections open with `initialize`, supplying `protocol_version`, `client_name`, `client_version`, and `surface` (`cli`, `tui`, `mcp`, `web`, `desktop`, `bridge`). Incompatible protocol versions fail immediately with `incompatible`.
+Connections open with `initialize`, supplying `protocol_version`, `client_name`, `client_version`, `surface` (`cli`, `tui`, `mcp`, `web`, `desktop`, `bridge`), and optional `project_root` on local Unix-socket connections. Incompatible protocol versions fail immediately with `incompatible`. On remote HTTP and WebSocket transports, supplying `project_root` fails closed with `forbidden` (`remote_project_root_forbidden`).
 
 Every event recorded by the daemon carries the originating `surface` in `actor.via`. Running the same workflow sequence through CLI and through MCP yields identical event logs apart from `actor.via`.
 
@@ -36,7 +36,8 @@ Every event recorded by the daemon carries the originating `surface` in `actor.v
 - `run.preflight` returns a `PreflightReport` containing both `errors` strings and structured `issues` (`PreflightIssue` with `PreflightIssueKind` and optional `RemediationAction`) alongside `project_initialized`. Invalid configuration layers and uninitialized repositories fail closed on both `run.preflight` and `run.start`; remote responses redact project paths to `.yunta/config.yaml` and collapse server-side (`machine` / `person`) errors to scope `server` and path `<redacted>`.
 - `config.check` returns `WorkflowCheckView` (`ok: false` with diagnostics including `project_not_initialized` or remote-redacted layer errors) rather than throwing transport errors, and `config.save` requires the `admin` role (rejecting `scope: "person"` on remote servers).
 - `provider.models` returns `Vec<ProviderModelCatalogView>` tagged with `source` (`live`, `observed`, `rolling_aliases`, `unavailable`), `supports_auto`, `default_model`, `models`, and `note`. Claude reports rolling aliases with passively observed defaults, ACP providers report passively observed models from confined sessions without spawning probes, and Codex runs confined `model/list` discovery inside the OS sandbox (cached with binary-fingerprint invalidation; remote non-admin callers receive cached or passive results only).
-- `migration.plan` and `migration.apply` expose advisory lossless configuration upgrades (`config.project.auto_models` and local-only `config.person.auto_models`) under `config_write_lock` with compare-and-swap `expected_revisions`, removing starter pinned model strings while preserving comments, formatting, and deliberate user pins.
+- `migration.plan` and `migration.apply` expose advisory lossless configuration upgrades (`config.project.auto_models` and local-only `config.person.auto_models`) under per-path configuration write locks with compare-and-swap `expected_revisions`, removing starter pinned model strings while preserving comments, formatting, and deliberate user pins.
+- `run.events` accepts `{ run_id, cursor?, limit? }` (`RunEventsParams`). Supplying `limit` returns a paginated slice and `next_cursor` when more events follow; omitting `limit` returns the full event stream with `next_cursor: null`.
 
 ### Decision note batches and revision checks
 

@@ -1,6 +1,8 @@
 //! Workflow and project registry CLI command handlers (`project`, `new`,
 //! `show`, `check`, `graph`).
 
+use std::path::Path;
+
 use serde_json::json;
 use yunta_domain::workflow::workflow_skeleton;
 use yunta_protocol::methods::Method;
@@ -13,8 +15,21 @@ pub(super) async fn handle_project(ctx: &CommandCtx<'_>, action: ProjectAction) 
     match action {
         ProjectAction::List => ctx.exec(Method::ProjectList, json!({})).await,
         ProjectAction::Add { name, path } => {
-            ctx.exec(Method::ProjectAdd, json!({ "name": name, "path": path }))
-                .await
+            let resolved = path.map(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.contains("://") || trimmed.starts_with("git@") {
+                    raw
+                } else {
+                    ctx.absolutize_local_path(Path::new(trimmed))
+                        .to_string_lossy()
+                        .into_owned()
+                }
+            });
+            ctx.exec(
+                Method::ProjectAdd,
+                json!({ "name": name, "path": resolved }),
+            )
+            .await
         }
         ProjectAction::Remove { name } => {
             ctx.exec(Method::ProjectRemove, json!({ "name": name }))
@@ -110,7 +125,8 @@ pub(super) async fn handle_check(ctx: &CommandCtx<'_>, args: CheckArgs) -> CliOu
                         }
                     }
                 } else {
-                    json!({ "path": path.to_string_lossy(), "scope": scope_val })
+                    let resolved = ctx.absolutize_local_path(&path);
+                    json!({ "path": resolved.to_string_lossy(), "scope": scope_val })
                 }
             }
             None => json!({ "path": null, "scope": scope_val }),

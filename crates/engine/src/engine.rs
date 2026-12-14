@@ -38,7 +38,7 @@ use yunta_domain::rag::RagReplayKey;
 use yunta_domain::scheduler::{next, Step};
 use yunta_domain::workflow::{parse_workflow, NodeKind, PromptSource, Workflow};
 use yunta_exec::command::run_confined_command;
-use yunta_forge::port::ForgePort;
+use yunta_forge::port::{ForgeFactory, ForgePort, StaticForgeFactory};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AdoptionPromoteParams, AdoptionStatusParams, AdoptionStatusView, BoxRunResult,
@@ -365,6 +365,47 @@ pub fn load_effective_config(project_root: &Path, person_root: &Path) -> Config 
     )
 }
 
+/// Loads and merges ONLY the trusted machine (`/etc/yunta/config.yaml`) and person
+/// (`<person_root>/config.yaml`) configuration layers, excluding project `.yunta/config.yaml`.
+///
+/// Used when resolving host-trusted credentials such as `forge.token` so an untrusted
+/// repository cannot trigger host secret resolution or steal forge authentication.
+pub fn load_trusted_machine_person_config(machine_path: &Path, person_root: &Path) -> Config {
+    let mut layers = Vec::new();
+    for (path, scope) in [
+        (machine_path.to_path_buf(), ConfigScope::Machine),
+        (person_root.join("config.yaml"), ConfigScope::Person),
+    ] {
+        let raw_read = read_config_layer_raw(&path);
+        let (state, parsed) = parse_config_layer_raw(&raw_read, path, scope);
+        match state {
+            ConfigLayerLoadState::Loaded { .. } => {
+                if let Some(layer) = parsed {
+                    layers.push(layer);
+                }
+            }
+            ConfigLayerLoadState::Invalid {
+                path,
+                rule,
+                message,
+                ..
+            } => {
+                tracing::warn!(
+                    path = %path.display(),
+                    rule = %rule,
+                    "ignoring invalid trusted configuration layer: {message}"
+                );
+            }
+            ConfigLayerLoadState::Absent => {}
+        }
+    }
+    if layers.is_empty() {
+        Config::default()
+    } else {
+        resolve_layers(&layers)
+    }
+}
+
 /// Loads and merges an explicit machine config path with person and project layers,
 /// logging a warning when any layer fails to parse so daemon startup stays tolerant.
 pub fn load_effective_config_with_machine_path(
@@ -536,6 +577,8 @@ struct PreparedIngestion {
     wf_path: PathBuf,
 }
 
+type ActiveLeaseMap = Arc<Mutex<BTreeMap<(RunId, LeaseId), (TreeLease, bool)>>>;
+
 /// Event-sourced Yunta execution engine backing the local daemon and tests.
 pub struct Engine {
     project_root: PathBuf,
@@ -548,10 +591,10 @@ pub struct Engine {
     active_policy: Arc<Mutex<Option<OrgPolicy>>>,
     config_cache: Mutex<(Option<CachedConfig>, Option<CachedConfig>)>,
     checked_wf_cache: Mutex<CheckedWfCache>,
-    adoption_levels: Mutex<BTreeMap<(String, String), u8>>,
+    adoption_levels: Arc<Mutex<BTreeMap<(String, String), u8>>>,
     ingest_permits: Arc<tokio::sync::Semaphore>,
     ingest_queue: Arc<Mutex<IngestGroupQueue>>,
-    spend_hook: Mutex<Option<SpendHook>>,
+    spend_hook: Arc<Mutex<Option<SpendHook>>>,
     workspace: WorkspaceManager,
     workflows: WorkflowStore,
     packs: PackManager,
@@ -561,28 +604,30 @@ pub struct Engine {
     k8s_envs: crate::cluster::K8sEnvManager,
     run_environments:
         Arc<Mutex<BTreeMap<(RunId, yunta_domain::id::EnvName), ProvisionedEnvironment>>>,
-    merge_queue_config: Mutex<Option<yunta_domain::merge_queue::MergeQueueConfig>>,
+    merge_queue_config: Arc<Mutex<Option<yunta_domain::merge_queue::MergeQueueConfig>>>,
     forge: Arc<dyn ForgePort>,
+    forge_factory: Arc<Mutex<Arc<dyn ForgeFactory>>>,
     clock: Clock,
     id_counter: Arc<Mutex<u128>>,
-    idempotency: Mutex<BTreeMap<String, RunId>>,
-    requests: Mutex<BTreeMap<RunId, String>>,
-    run_workflows: Mutex<BTreeMap<RunId, CheckedWorkflow>>,
-    run_workflow_paths: Mutex<BTreeMap<RunId, PathBuf>>,
-    run_worktrees: Mutex<BTreeMap<RunId, (PathBuf, String)>>,
-    active_leases: Mutex<BTreeMap<(RunId, LeaseId), (TreeLease, bool)>>,
+    idempotency: Arc<Mutex<BTreeMap<String, RunId>>>,
+    requests: Arc<Mutex<BTreeMap<RunId, String>>>,
+    run_workflows: Arc<Mutex<BTreeMap<RunId, CheckedWorkflow>>>,
+    run_workflow_paths: Arc<Mutex<BTreeMap<RunId, PathBuf>>>,
+    run_worktrees: Arc<Mutex<BTreeMap<RunId, (PathBuf, String)>>>,
+    active_leases: ActiveLeaseMap,
     live_sessions: Arc<Mutex<BTreeMap<SessionId, LiveSessionHandle>>>,
-    provider_factory: Mutex<ProviderFactory>,
+    provider_factory: Arc<Mutex<ProviderFactory>>,
     custom_provider_factory: Arc<std::sync::atomic::AtomicBool>,
     model_discovery_cache: Arc<ModelDiscoveryCache>,
     codex_discovery_lock: Arc<tokio::sync::Mutex<()>>,
     provider_search_path: Arc<Mutex<Option<String>>>,
-    voice_sink: Mutex<Option<VoiceSink>>,
+    voice_sink: Arc<Mutex<Option<VoiceSink>>>,
     run_event_sink: Arc<Mutex<Option<RunEventSink>>>,
     receipt_renderer: Arc<Mutex<Option<ReceiptBodyRenderer>>>,
     gateway_token_hook: Arc<Mutex<Option<GatewayTokenHook>>>,
-    run_prs: Mutex<BTreeMap<RunId, u64>>,
-    worker_control_signals: Mutex<BTreeMap<RunId, Vec<yunta_domain::cluster::WorkerControlSignal>>>,
+    run_prs: Arc<Mutex<BTreeMap<RunId, u64>>>,
+    worker_control_signals:
+        Arc<Mutex<BTreeMap<RunId, Vec<yunta_domain::cluster::WorkerControlSignal>>>>,
     external_sandbox: bool,
     remote_mode: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -655,6 +700,9 @@ impl Engine {
             .saturating_add(1)
             .saturating_mul(ID_COUNTER_RESTART_STRIDE);
 
+        let default_forge_factory: Arc<dyn ForgeFactory> =
+            Arc::new(StaticForgeFactory::new(Arc::clone(&forge)));
+
         Ok(Self {
             project_root,
             person_root,
@@ -666,10 +714,10 @@ impl Engine {
             active_policy: Arc::new(Mutex::new(None)),
             config_cache: Mutex::new((None, None)),
             checked_wf_cache: Mutex::new(CheckedWfCache::default()),
-            adoption_levels: Mutex::new(BTreeMap::new()),
+            adoption_levels: Arc::new(Mutex::new(BTreeMap::new())),
             ingest_permits: Arc::new(tokio::sync::Semaphore::new(INGEST_BLOCKING_PERMITS)),
             ingest_queue: Arc::new(Mutex::new(IngestGroupQueue::default())),
-            spend_hook: Mutex::new(None),
+            spend_hook: Arc::new(Mutex::new(None)),
             workspace,
             workflows,
             packs,
@@ -678,36 +726,46 @@ impl Engine {
             compose_envs,
             k8s_envs,
             run_environments: Arc::new(Mutex::new(BTreeMap::new())),
-            merge_queue_config: Mutex::new(None),
+            merge_queue_config: Arc::new(Mutex::new(None)),
             forge,
+            forge_factory: Arc::new(Mutex::new(default_forge_factory)),
             clock,
             id_counter: Arc::new(Mutex::new(id_seed)),
-            idempotency: Mutex::new(BTreeMap::new()),
-            requests: Mutex::new(BTreeMap::new()),
-            run_workflows: Mutex::new(BTreeMap::new()),
-            run_workflow_paths: Mutex::new(BTreeMap::new()),
-            run_worktrees: Mutex::new(BTreeMap::new()),
-            active_leases: Mutex::new(BTreeMap::new()),
+            idempotency: Arc::new(Mutex::new(BTreeMap::new())),
+            requests: Arc::new(Mutex::new(BTreeMap::new())),
+            run_workflows: Arc::new(Mutex::new(BTreeMap::new())),
+            run_workflow_paths: Arc::new(Mutex::new(BTreeMap::new())),
+            run_worktrees: Arc::new(Mutex::new(BTreeMap::new())),
+            active_leases: Arc::new(Mutex::new(BTreeMap::new())),
             live_sessions: Arc::new(Mutex::new(BTreeMap::new())),
-            provider_factory: Mutex::new(default_provider_factory()),
+            provider_factory: Arc::new(Mutex::new(default_provider_factory())),
             custom_provider_factory: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             model_discovery_cache: Arc::new(ModelDiscoveryCache::new()),
             codex_discovery_lock: Arc::new(tokio::sync::Mutex::new(())),
             provider_search_path: Arc::new(Mutex::new(None)),
-            voice_sink: Mutex::new(None),
+            voice_sink: Arc::new(Mutex::new(None)),
             run_event_sink: Arc::new(Mutex::new(None)),
             receipt_renderer: Arc::new(Mutex::new(None)),
             gateway_token_hook: Arc::new(Mutex::new(None)),
-            run_prs: Mutex::new(BTreeMap::new()),
-            worker_control_signals: Mutex::new(BTreeMap::new()),
+            run_prs: Arc::new(Mutex::new(BTreeMap::new())),
+            worker_control_signals: Arc::new(Mutex::new(BTreeMap::new())),
             external_sandbox,
             remote_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
-    /// Constructs a peer [`Engine`] bound to another registered project repository while
-    /// sharing this engine's control store, blob store, forge, clock, policy, ID counter,
-    /// provider factory, and event sink (used for multi-repository initiative stages).
+    /// Installs a per-project [`ForgeFactory`] invoked by [`Self::for_project_root`] so each
+    /// repository builds its own [`ForgePort`] from that repository's origin and trusted token scopes.
+    pub fn set_forge_factory(&self, factory: Arc<dyn ForgeFactory>) {
+        if let Ok(mut guard) = self.forge_factory.lock() {
+            *guard = factory;
+        }
+    }
+
+    /// Constructs a peer [`Engine`] bound to another project repository while building a
+    /// project-scoped [`ForgePort`] via the configured [`ForgeFactory`] and sharing this
+    /// engine's control store, blob store, run-indexed runtime state maps, clock, policy,
+    /// ID counter, provider factory, and event sinks.
     pub fn for_project_root(&self, project_root: PathBuf) -> Result<Self, ProtocolError> {
         let workspace =
             WorkspaceManager::new(project_root.clone(), self.data_dir.join("worktrees"))
@@ -718,18 +776,8 @@ impl Engine {
             project_root.clone(),
             self.data_dir.join("knowledge-mirrors"),
         ));
-        let provider_factory = self
-            .provider_factory
-            .lock()
-            .map_err(|_| lock_err())?
-            .clone();
-        let voice_sink = self.voice_sink.lock().map_err(|_| lock_err())?.clone();
-        let spend_hook = self.spend_hook.lock().map_err(|_| lock_err())?.clone();
-        let mq_override = self
-            .merge_queue_config
-            .lock()
-            .map_err(|_| lock_err())?
-            .clone();
+        let forge_factory = self.forge_factory.lock().map_err(|_| lock_err())?.clone();
+        let forge = forge_factory.build_for_project(&project_root);
         Ok(Self {
             project_root,
             person_root: self.person_root.clone(),
@@ -741,10 +789,10 @@ impl Engine {
             active_policy: Arc::clone(&self.active_policy),
             config_cache: Mutex::new((None, None)),
             checked_wf_cache: Mutex::new(CheckedWfCache::default()),
-            adoption_levels: Mutex::new(BTreeMap::new()),
+            adoption_levels: Arc::clone(&self.adoption_levels),
             ingest_permits: Arc::clone(&self.ingest_permits),
             ingest_queue: Arc::clone(&self.ingest_queue),
-            spend_hook: Mutex::new(spend_hook),
+            spend_hook: Arc::clone(&self.spend_hook),
             workspace,
             workflows,
             packs,
@@ -753,28 +801,29 @@ impl Engine {
             compose_envs: self.compose_envs.clone(),
             k8s_envs: self.k8s_envs.clone(),
             run_environments: Arc::clone(&self.run_environments),
-            merge_queue_config: Mutex::new(mq_override),
-            forge: Arc::clone(&self.forge),
+            merge_queue_config: Arc::clone(&self.merge_queue_config),
+            forge,
+            forge_factory: Arc::clone(&self.forge_factory),
             clock: Arc::clone(&self.clock),
             id_counter: Arc::clone(&self.id_counter),
-            idempotency: Mutex::new(BTreeMap::new()),
-            requests: Mutex::new(BTreeMap::new()),
-            run_workflows: Mutex::new(BTreeMap::new()),
-            run_workflow_paths: Mutex::new(BTreeMap::new()),
-            run_worktrees: Mutex::new(BTreeMap::new()),
-            active_leases: Mutex::new(BTreeMap::new()),
+            idempotency: Arc::clone(&self.idempotency),
+            requests: Arc::clone(&self.requests),
+            run_workflows: Arc::clone(&self.run_workflows),
+            run_workflow_paths: Arc::clone(&self.run_workflow_paths),
+            run_worktrees: Arc::clone(&self.run_worktrees),
+            active_leases: Arc::clone(&self.active_leases),
             live_sessions: Arc::clone(&self.live_sessions),
-            provider_factory: Mutex::new(provider_factory),
+            provider_factory: Arc::clone(&self.provider_factory),
             custom_provider_factory: Arc::clone(&self.custom_provider_factory),
             model_discovery_cache: Arc::clone(&self.model_discovery_cache),
             codex_discovery_lock: Arc::clone(&self.codex_discovery_lock),
             provider_search_path: Arc::clone(&self.provider_search_path),
-            voice_sink: Mutex::new(voice_sink),
+            voice_sink: Arc::clone(&self.voice_sink),
             run_event_sink: Arc::clone(&self.run_event_sink),
             receipt_renderer: Arc::clone(&self.receipt_renderer),
             gateway_token_hook: Arc::clone(&self.gateway_token_hook),
-            run_prs: Mutex::new(BTreeMap::new()),
-            worker_control_signals: Mutex::new(BTreeMap::new()),
+            run_prs: Arc::clone(&self.run_prs),
+            worker_control_signals: Arc::clone(&self.worker_control_signals),
             external_sandbox: self.external_sandbox,
             remote_mode: Arc::clone(&self.remote_mode),
         })
@@ -5926,6 +5975,32 @@ impl Engine {
         })
     }
 
+    /// Resumes one interrupted `Running` run after a daemon crash or restart.
+    ///
+    /// If the folded event log still shows any node `in_flight` from the previous process,
+    /// appends `EventBody::RunResumed` first so replay clears stale in-flight flags before
+    /// driving the run forward.
+    pub async fn resume_interrupted_run(
+        &self,
+        run_id: &RunId,
+        actor: Actor,
+    ) -> Result<(), ProtocolError> {
+        let state = self.fold_run_state(run_id)?;
+        if state.status != RunStatus::Running {
+            return Ok(());
+        }
+        if state.nodes.values().any(|ns| ns.in_flight) {
+            self.append_next(
+                run_id,
+                actor.clone(),
+                EventBody::RunResumed {
+                    runner_override: None,
+                },
+            )?;
+        }
+        self.drive_run(run_id, actor).await
+    }
+
     /// Resumes any runs left in [`RunStatus::Running`] from a prior crash or restart,
     /// returning the identifiers of runs successfully driven forward.
     pub async fn resume_interrupted_runs(&self, actor: Actor) -> Vec<RunId> {
@@ -5937,7 +6012,11 @@ impl Engine {
             if run.status != RunStatus::Running {
                 continue;
             }
-            if self.drive_run(&run.id, actor.clone()).await.is_ok() {
+            if self
+                .resume_interrupted_run(&run.id, actor.clone())
+                .await
+                .is_ok()
+            {
                 resumed.push(run.id);
             }
         }

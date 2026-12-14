@@ -23,7 +23,7 @@ use tokio::sync::broadcast;
 use yunta_domain::event::Surface;
 use yunta_domain::policy::PolicyKeyPair;
 use yunta_engine::engine::{store_error_to_protocol, Clock, Engine, ReceiptBodyRenderer};
-use yunta_forge::port::ForgePort;
+use yunta_forge::port::{ForgeFactory, ForgePort};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AckResult, Capability, DaemonStopParams, DiagnoseBundle, DiagnoseParams, InitializeParams,
@@ -47,6 +47,7 @@ use yunta_store::migrations::{
 use crate::auth::{AuthContext, TokenStore, WebSessionStore, WEB_TOKEN_TTL_MS};
 use crate::dispatch::{
     authorize_subscription_topic, build_initial_subscription_frames, ActiveClientGuard, Dispatcher,
+    LocalProjectContext,
 };
 use crate::gateway::GatewayConfig;
 use crate::http::RemoteServer;
@@ -387,6 +388,7 @@ pub struct MaintenanceContext {
     pub actor_id: String,
     pub external_sandbox: bool,
     pub forge: Arc<dyn ForgePort>,
+    pub forge_factory: Option<Arc<dyn ForgeFactory>>,
     pub clock: Clock,
     pub runtime_cfg: DaemonRuntimeConfig,
     pub reason: String,
@@ -843,30 +845,89 @@ impl DaemonService {
         Ok(Some(addr))
     }
 
+    /// Validates and canonicalizes a local Unix-socket `InitializeParams.project_root`
+    /// without opening SQLite while in Maintenance Mode.
+    pub fn validate_local_project_root(
+        &self,
+        raw: &str,
+    ) -> Result<LocalProjectContext, ProtocolError> {
+        match self.runtime() {
+            DaemonRuntime::Ready(disp) => disp.validate_local_project_root(raw),
+            DaemonRuntime::Maintenance(_) => validate_local_project_root_without_store(raw),
+        }
+    }
+
     /// Handles a local Unix-socket JSON-RPC request under local Admin context.
     pub async fn handle(self: &Arc<Self>, req: RpcRequest, surface: Surface) -> RpcResponse {
+        self.handle_local_with_project_root(req, surface, None)
+            .await
+    }
+
+    /// Handles a local Unix-socket JSON-RPC request under local Admin context and an optional
+    /// connection-scoped [`LocalProjectContext`].
+    pub async fn handle_local_with_project_root(
+        self: &Arc<Self>,
+        req: RpcRequest,
+        surface: Surface,
+        local_ctx: Option<&LocalProjectContext>,
+    ) -> RpcResponse {
         let actor_id = match self.runtime() {
-            DaemonRuntime::Ready(disp) => return disp.handle(req, surface).await,
+            DaemonRuntime::Ready(disp) => {
+                return disp
+                    .handle_local_with_project_root(req, surface, local_ctx)
+                    .await;
+            }
             DaemonRuntime::Maintenance(maint) => maint.ctx.actor_id.clone(),
         };
         let auth = AuthContext::local_admin(actor_id);
-        self.handle_with_auth(req, surface, &auth).await
+        self.handle_with_local_context(req, surface, &auth, local_ctx, true)
+            .await
     }
 
-    /// Handles a JSON-RPC request under an explicit authenticated [`AuthContext`].
+    /// Handles a JSON-RPC request under an explicit authenticated [`AuthContext`]
+    /// (non-Unix transport: `InitializeParams.project_root` is forbidden).
     pub async fn handle_with_auth(
         self: &Arc<Self>,
         req: RpcRequest,
         surface: Surface,
         auth: &AuthContext,
     ) -> RpcResponse {
+        self.handle_with_local_context(req, surface, auth, None, false)
+            .await
+    }
+
+    async fn handle_with_local_context(
+        self: &Arc<Self>,
+        req: RpcRequest,
+        surface: Surface,
+        auth: &AuthContext,
+        local_ctx: Option<&LocalProjectContext>,
+        allow_local_project_root: bool,
+    ) -> RpcResponse {
         match self.runtime() {
-            DaemonRuntime::Ready(disp) => disp.handle_with_auth(req, surface, auth).await,
+            DaemonRuntime::Ready(disp) => {
+                disp.handle_with_local_context(
+                    req,
+                    surface,
+                    auth,
+                    local_ctx,
+                    allow_local_project_root,
+                )
+                .await
+            }
             DaemonRuntime::Maintenance(maint) => {
                 self.shared.requests_total.fetch_add(1, Ordering::Relaxed);
                 let id = req.id.clone();
                 let res = self
-                    .dispatch_maintenance(&maint, &req.method, req.params, surface, auth)
+                    .dispatch_maintenance(
+                        &maint,
+                        &req.method,
+                        req.params,
+                        surface,
+                        auth,
+                        local_ctx,
+                        allow_local_project_root,
+                    )
                     .await;
                 match res {
                     Ok(value) => RpcResponse::ok(id, value),
@@ -876,6 +937,7 @@ impl DaemonService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_maintenance(
         self: &Arc<Self>,
         maint: &Arc<MaintenanceRuntime>,
@@ -883,6 +945,8 @@ impl DaemonService {
         params: Value,
         _surface: Surface,
         auth: &AuthContext,
+        local_ctx: Option<&LocalProjectContext>,
+        allow_local_project_root: bool,
     ) -> Result<Value, ProtocolError> {
         let Some(parsed_method) = Method::parse(method) else {
             return Err(ProtocolError::invalid(
@@ -904,6 +968,16 @@ impl DaemonService {
                             p.protocol_version
                         ),
                     ));
+                }
+                if let Some(ref raw_root) = p.project_root {
+                    if auth.remote || !allow_local_project_root {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Forbidden,
+                            Some("remote_project_root_forbidden"),
+                            "initialize `project_root` is accepted strictly on local Unix-socket connections",
+                        ));
+                    }
+                    drop(validate_local_project_root_without_store(raw_root)?);
                 }
                 let (build_id, exe_path, exe_fingerprint) = if auth.remote {
                     (None, None, None)
@@ -979,7 +1053,11 @@ impl DaemonService {
                     .map(|r| r.backend.as_str().to_string())
                     .unwrap_or_else(|_| "unavailable".to_string());
                 let person_cfg_path = maint.ctx.person_dir.join("config.yaml");
-                let project_cfg_path = maint.ctx.project_root.join(".yunta/config.yaml");
+                let effective_project_root = match local_ctx {
+                    Some(LocalProjectContext::Bound(root)) if !auth.remote => root.as_path(),
+                    _ => maint.ctx.project_root.as_path(),
+                };
+                let project_cfg_path = effective_project_root.join(".yunta/config.yaml");
                 let mut raw_cfg_parts = Vec::new();
                 if let Ok(text) = tokio::fs::read_to_string(&person_cfg_path).await {
                     raw_cfg_parts.push(format!("# {}\n{text}", person_cfg_path.display()));
@@ -1316,6 +1394,7 @@ impl DaemonService {
         let actor_id = maint.ctx.actor_id.clone();
         let external_sandbox = maint.ctx.external_sandbox;
         let forge = Arc::clone(&maint.ctx.forge);
+        let forge_factory = maint.ctx.forge_factory.clone();
         let clock = Arc::clone(&maint.ctx.clock);
         let shared = Arc::clone(&self.shared);
 
@@ -1337,6 +1416,9 @@ impl DaemonService {
                     clock,
                     external_sandbox,
                 )?);
+                if let Some(factory) = forge_factory {
+                    engine.set_forge_factory(factory);
+                }
                 let disp = Arc::new(Dispatcher::with_policy_manager_and_shared_state(
                     Arc::clone(&engine),
                     socket_path,
@@ -1423,6 +1505,38 @@ pub fn sanitize_items_for_remote(items: &mut Vec<PendingMigrationView>, redactor
         item.target = redactor.redact(&item.target);
         item.preview = redactor.redact(&item.preview);
         item.summary = redactor.redact(&item.summary);
+    }
+}
+
+fn validate_local_project_root_without_store(
+    raw: &str,
+) -> Result<LocalProjectContext, ProtocolError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ProtocolError::invalid(
+            "invalid_project_root",
+            "initialize `project_root` cannot be empty",
+        ));
+    }
+    let canon = std::fs::canonicalize(Path::new(trimmed)).map_err(|err| {
+        ProtocolError::invalid(
+            "invalid_project_root",
+            format!("cannot resolve local `project_root` `{trimmed}`: {err}"),
+        )
+    })?;
+    if !canon.is_dir() {
+        return Err(ProtocolError::invalid(
+            "invalid_project_root",
+            format!(
+                "local `project_root` `{}` is not a directory",
+                canon.display()
+            ),
+        ));
+    }
+    if yunta_engine::workflows::is_git_toplevel(&canon) {
+        Ok(LocalProjectContext::Bound(canon))
+    } else {
+        Ok(LocalProjectContext::Unregistered(canon))
     }
 }
 

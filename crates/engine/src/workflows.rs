@@ -20,6 +20,56 @@ use yunta_protocol::views::{
 /// Maximum number of parsed workflow files retained in memory per [`WorkflowStore`].
 const MAX_WORKFLOW_CACHE_ENTRIES: usize = 256;
 
+/// Returns `true` when `path` directly contains a `.git` directory or git worktree/submodule file.
+#[must_use]
+pub fn is_git_toplevel(path: &Path) -> bool {
+    std::fs::symlink_metadata(path.join(".git")).is_ok()
+}
+
+/// Resolves the canonical local project root for `cwd` by walking ancestors to the nearest
+/// `.git` directory or worktree file, falling back to canonicalized `cwd` when outside git.
+#[must_use]
+pub fn resolve_local_project_root(cwd: &Path) -> PathBuf {
+    let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    for ancestor in canonical.ancestors() {
+        if is_git_toplevel(ancestor) {
+            return ancestor.to_path_buf();
+        }
+    }
+    canonical
+}
+
+/// Returns `true` when `project_root` is `/` or the user's home directory / person-layer parent
+/// without a `.git` marker, preventing `project.init` from silently writing project config into
+/// filesystem root or `~/.yunta/`.
+#[must_use]
+pub fn is_unsafe_implicit_init_root(project_root: &Path, person_root: &Path) -> bool {
+    let canonical_root =
+        std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    if canonical_root == Path::new("/") {
+        return true;
+    }
+    if is_git_toplevel(&canonical_root) {
+        return false;
+    }
+    let canonical_person =
+        std::fs::canonicalize(person_root).unwrap_or_else(|_| person_root.to_path_buf());
+    if canonical_root.join(".yunta") == canonical_person {
+        return true;
+    }
+    let home_from_env = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+    if home_from_env.as_deref() == Some(canonical_root.as_path()) {
+        return true;
+    }
+    let home_from_dirs = directories::BaseDirs::new()
+        .map(|d| d.home_dir().to_path_buf())
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+    home_from_dirs.as_deref() == Some(canonical_root.as_path())
+}
+
 struct CachedWorkflow {
     raw: Vec<u8>,
     source: String,
@@ -71,6 +121,15 @@ impl WorkflowStore {
         dry_run: bool,
         provider_search_path: Option<&str>,
     ) -> Result<ProjectInitView, ProtocolError> {
+        if is_unsafe_implicit_init_root(&self.project_root, &self.person_root) {
+            return Err(ProtocolError::refused(
+                "unsafe_project_root",
+                format!(
+                    "refusing to initialize a project at `{}`; move into a git repository directory instead of `/` or your home directory",
+                    self.project_root.display()
+                ),
+            ));
+        }
         let detected_providers =
             probe_installed_providers(provider_search_path, &self.project_root);
         let primary_provider = detected_providers

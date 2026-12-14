@@ -13,6 +13,7 @@ mod workflows;
 
 use std::ffi::OsString;
 use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use futures_util::future::BoxFuture;
@@ -154,6 +155,56 @@ pub(crate) struct CommandCtx<'a> {
 }
 
 impl<'a> CommandCtx<'a> {
+    pub(crate) fn is_remote_target(&self) -> bool {
+        self.flags
+            .server
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || std::env::var("YUNTA_SERVER")
+                .ok()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub(crate) fn absolutize_local_path(&self, raw: &Path) -> PathBuf {
+        if self.is_remote_target() || raw.is_absolute() {
+            return raw.to_path_buf();
+        }
+        let joined = std::env::current_dir()
+            .map(|cwd| cwd.join(raw))
+            .unwrap_or_else(|_| raw.to_path_buf());
+        if joined.exists() {
+            std::fs::canonicalize(&joined).unwrap_or(joined)
+        } else {
+            joined
+        }
+    }
+
+    pub(crate) fn absolutize_local_path_or_source(&self, raw: &str) -> String {
+        if self.is_remote_target() {
+            return raw.to_string();
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.contains("://")
+            || trimmed.starts_with("git@")
+            || Path::new(trimmed).is_absolute()
+        {
+            return raw.to_string();
+        }
+        let p = Path::new(trimmed);
+        let looks_local = trimmed == "."
+            || trimmed == ".."
+            || trimmed.starts_with("./")
+            || trimmed.starts_with("../")
+            || trimmed.starts_with(".\\")
+            || trimmed.starts_with("..\\")
+            || p.exists();
+        if !looks_local {
+            return raw.to_string();
+        }
+        self.absolutize_local_path(p).to_string_lossy().into_owned()
+    }
+
     pub(crate) async fn invoke(
         &self,
         method: Method,
@@ -547,6 +598,21 @@ pub async fn execute_parsed(
 
     match command {
         Command::Init { force, dry_run } => {
+            #[cfg(unix)]
+            if !ctx.is_remote_target() {
+                if let Ok(cwd) = std::env::current_dir() {
+                    if yunta_client::socket::is_unsafe_implicit_project_root(&cwd) {
+                        let err = ProtocolError::refused(
+                            "unsafe_project_root",
+                            format!(
+                                "refusing to initialize a project at `{}`; move into a git repository directory instead of `/` or your home directory",
+                                cwd.display()
+                            ),
+                        );
+                        return ctx.render_error(&err);
+                    }
+                }
+            }
             ctx.exec(
                 Method::ProjectInit,
                 json!({ "force": force, "dry_run": dry_run }),
@@ -677,9 +743,10 @@ pub async fn execute_parsed(
         }
         Command::Diagnose { run, output } => ops::handle_diagnose(&ctx, run, output).await,
         Command::Backup { destination } => {
+            let resolved = ctx.absolutize_local_path(&destination);
             ctx.exec(
                 Method::DaemonBackup,
-                json!({ "destination": destination.to_string_lossy() }),
+                json!({ "destination": resolved.to_string_lossy() }),
             )
             .await
         }

@@ -30,9 +30,10 @@ pub(super) async fn handle_pack(ctx: &CommandCtx<'_>, action: PackAction) -> Cli
             global,
             yes,
         } => {
+            let resolved = ctx.absolutize_local_path_or_source(&source);
             ctx.exec(
                 Method::PackAdd,
-                json!({ "source": source, "global": global, "yes": yes }),
+                json!({ "source": resolved, "global": global, "yes": yes }),
             )
             .await
         }
@@ -48,9 +49,10 @@ pub(super) async fn handle_pack(ctx: &CommandCtx<'_>, action: PackAction) -> Cli
                     2,
                 );
             };
+            let resolved = ctx.absolutize_local_path_or_source(&src);
             ctx.exec(
                 Method::PackUpdate,
-                json!({ "source": src, "global": global, "yes": yes }),
+                json!({ "source": resolved, "global": global, "yes": yes }),
             )
             .await
         }
