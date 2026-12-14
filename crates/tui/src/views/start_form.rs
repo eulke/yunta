@@ -1,12 +1,13 @@
-//! Interactive Start Run form renderer with grouped project/pack workflows,
-//! gate selectors, custom inputs, and live canonical workflow DAG preview.
+//! Interactive Start Run form renderer with preflight readiness diagnostics,
+//! inline project initialization preview, clamped vertical scrolling, grouped
+//! project/pack workflows, gate selectors, custom inputs, and live DAG preview.
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use surco_tokens::Tone;
-use yunta_protocol::views::WorkflowPlace;
+use yunta_protocol::views::{PreflightIssueKind, RemediationAction, WorkflowPlace};
 
 use crate::geometry::{hard_wrap_tokens, pad_to_width, truncate_to_width};
 use crate::state::{StartField, TuiApp};
@@ -20,7 +21,12 @@ const START_PREVIEW_MIN_COLS: u16 = 100;
 const START_FORM_PERCENT: u16 = 54;
 
 /// Renders the Start Run form screen.
-pub(crate) fn render_start_form(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
+pub(crate) fn render_start_form(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &mut TuiApp,
+    theme: &TuiTheme,
+) {
     let vertical = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -42,6 +48,11 @@ pub(crate) fn render_start_form(frame: &mut Frame<'_>, area: Rect, app: &TuiApp,
     let w = usize::from(header_area.width);
     let (subtitle, sub_style) = if let Some(err) = &app.last_error {
         (format!("error: {}", err.fix), theme.tone(Tone::Danger))
+    } else if let Some(reason) = app.maintenance_reason() {
+        (
+            format!("Maintenance Mode: {reason} (press M for Migrations)"),
+            theme.tone(Tone::Warning),
+        )
     } else if let Some(notice) = &app.notice {
         (notice.clone(), theme.tone(Tone::Success))
     } else {
@@ -88,26 +99,58 @@ pub(crate) fn render_start_form(frame: &mut Frame<'_>, area: Rect, app: &TuiApp,
     } else {
         "START"
     };
-    let hints = if app.start_form.typing {
-        "Type text | Enter/Esc finish field"
-    } else {
-        "Tab field | j/k cycle | i request | g gate | e $EDITOR | Enter start | Esc back"
-    };
-    render_status_bar(frame, status_area, mode, "Start a run", hints, theme);
+    let hints = build_start_hints(app);
+    render_status_bar(frame, status_area, mode, "Start a run", &hints, theme);
 }
 
-fn render_form_fields(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
-    let block = Block::default()
-        .title(" Configuration ")
-        .borders(Borders::ALL)
-        .border_set(theme.border_set())
-        .border_style(theme.border(true))
-        .style(theme.surface());
-    let inner = block.inner(area);
-    let inner_w = usize::from(inner.width).max(1);
+fn build_start_hints(app: &TuiApp) -> String {
+    if app.start_form.typing {
+        return "Type text | Enter/Esc finish field".to_string();
+    }
+    let rems = app.start_form_remediations();
+    if rems.is_empty() {
+        return "Tab field | j/k cycle | i request | g gate | e $EDITOR | Enter start | Esc back"
+            .to_string();
+    }
+    let mut parts: Vec<&'static str> = Vec::new();
+    for rem in &rems {
+        match rem {
+            RemediationAction::InitProject => {
+                if app.is_admin() {
+                    parts.push("I init project");
+                    if app.init_preview.is_some() {
+                        parts.push("v yaml");
+                    }
+                } else {
+                    parts.push("C view settings");
+                }
+            }
+            RemediationAction::EditConfig { .. } => parts.push("C settings"),
+            RemediationAction::RunMigrate => parts.push("M migrations"),
+            RemediationAction::CheckProviders => parts.push("P providers"),
+            RemediationAction::InspectWorkflow { workflow } if !workflow.is_empty() => {
+                parts.push("e $EDITOR");
+            }
+            RemediationAction::InspectWorkflow { .. } => {}
+        }
+    }
+    parts.push("i request");
+    parts.push("J/K scroll");
+    parts.push("r recheck");
+    parts.push("Esc back");
+    parts.join(" | ")
+}
+
+fn render_form_fields(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, theme: &TuiTheme) {
+    let inner_w = usize::from(area.width.saturating_sub(2)).max(1);
+    let inner_h = usize::from(area.height.saturating_sub(2)).max(1);
     let active = app.start_form.active_field();
 
     let mut lines: Vec<Line<'static>> = Vec::new();
+    append_preflight_lines(&mut lines, app, inner_w, theme);
+    append_start_error_lines(&mut lines, app, inner_w, theme);
+
+    let wf_start = lines.len();
     let wf_focused = active == StartField::Workflow;
     lines.push(Line::from(Span::styled(
         "Workflow",
@@ -118,9 +161,11 @@ fn render_form_fields(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &T
         },
     )));
 
+    let mut focus_range = (wf_start, wf_start);
+
     if app.workflows.is_empty() {
         lines.push(Line::from(Span::styled(
-            "No workflows loaded.",
+            truncate_to_width("No workflows loaded.", inner_w, theme.ellipsis()),
             theme.muted(),
         )));
     } else {
@@ -139,6 +184,9 @@ fn render_form_fields(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &T
                 )));
             }
             let is_sel = idx == app.start_form.selected_workflow;
+            if is_sel && wf_focused {
+                focus_range = (lines.len(), lines.len());
+            }
             let cursor = if is_sel { theme.cursor_glyph() } else { " " };
             let place_tag = match &wf.place {
                 WorkflowPlace::Project => String::new(),
@@ -161,6 +209,7 @@ fn render_form_fields(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &T
     }
 
     lines.push(Line::default());
+    let req_start = lines.len();
     let req_focused = active == StartField::Request;
     lines.push(Line::from(Span::styled(
         "Request",
@@ -188,6 +237,9 @@ fn render_form_fields(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &T
             },
         )));
     }
+    if req_focused {
+        focus_range = (req_start, lines.len().saturating_sub(1));
+    }
 
     let gate_names = app.start_form.gate_names();
     if !gate_names.is_empty() {
@@ -195,6 +247,9 @@ fn render_form_fields(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &T
         lines.push(Line::from(Span::styled("Gates", theme.primary())));
         for (idx, name) in gate_names.iter().enumerate() {
             let focused = active == StartField::Gate(idx);
+            if focused {
+                focus_range = (lines.len(), lines.len());
+            }
             let val = app
                 .start_form
                 .selected_gates
@@ -220,6 +275,9 @@ fn render_form_fields(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &T
         lines.push(Line::from(Span::styled("Inputs", theme.primary())));
         for (idx, name) in input_names.iter().enumerate() {
             let focused = active == StartField::Input(idx);
+            if focused {
+                focus_range = (lines.len(), lines.len());
+            }
             let val = app.start_form.inputs.get(name).map_or("", |b| b.as_str());
             let cursor = if focused { theme.cursor_glyph() } else { " " };
             let shown = if focused && app.start_form.typing {
@@ -246,7 +304,351 @@ fn render_form_fields(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &T
         }
     }
 
-    frame.render_widget(Paragraph::new(lines).block(block), area);
+    let total = lines.len();
+    let max_scroll = total.saturating_sub(inner_h);
+    if app.start_form.follow_focus {
+        let (f_start, f_end) = focus_range;
+        if f_start < app.start_form.scroll {
+            app.start_form.scroll = f_start;
+        } else if f_end >= app.start_form.scroll.saturating_add(inner_h) {
+            app.start_form.scroll = f_end.saturating_add(1).saturating_sub(inner_h);
+        }
+    }
+    app.start_form.scroll = app.start_form.scroll.min(max_scroll);
+
+    let title = if total > inner_h {
+        let first_row = app.start_form.scroll + 1;
+        let last_row = (app.start_form.scroll + inner_h).min(total);
+        format!(" Configuration ({first_row}-{last_row}/{total}) ")
+    } else {
+        " Configuration ".to_string()
+    };
+    let block = Block::default()
+        .title(truncate_to_width(
+            &title,
+            usize::from(area.width.saturating_sub(2)),
+            theme.ellipsis(),
+        ))
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.border(true))
+        .style(theme.surface());
+
+    let visible: Vec<Line<'static>> = lines
+        .into_iter()
+        .skip(app.start_form.scroll)
+        .take(inner_h)
+        .collect();
+    frame.render_widget(Paragraph::new(visible).block(block), area);
+}
+
+fn append_preflight_lines(
+    lines: &mut Vec<Line<'static>>,
+    app: &TuiApp,
+    inner_w: usize,
+    theme: &TuiTheme,
+) {
+    if let Some(reason) = app.maintenance_reason() {
+        for chunk in hard_wrap_tokens(&format!("Maintenance Mode: {reason}"), inner_w) {
+            lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Warning))));
+        }
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(
+                "[M] Open Migrations to apply pending storage changes.",
+                inner_w,
+                theme.ellipsis(),
+            ),
+            theme.tone(Tone::Accent),
+        )));
+        lines.push(Line::default());
+        return;
+    }
+
+    if app.start_form.preflight_loading {
+        lines.push(Line::from(Span::styled(
+            truncate_to_width("Readiness: checking workflow...", inner_w, theme.ellipsis()),
+            theme.muted(),
+        )));
+        lines.push(Line::default());
+        return;
+    }
+
+    if let Some(err) = &app.start_form.preflight_error {
+        for chunk in hard_wrap_tokens(&format!("Preflight error: {}", err.fix), inner_w) {
+            lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Danger))));
+        }
+        let cta = if err.rule.as_deref() == Some("migration_required") {
+            "[M] Open Migrations"
+        } else {
+            "[r] Retry preflight check"
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(cta, inner_w, theme.ellipsis()),
+            theme.tone(Tone::Accent),
+        )));
+        lines.push(Line::default());
+        return;
+    }
+
+    if let Some(report) = &app.start_form.preflight {
+        if report.ok {
+            lines.push(Line::from(Span::styled(
+                truncate_to_width("Readiness: ready", inner_w, theme.ellipsis()),
+                theme.tone(Tone::Success),
+            )));
+            for warn in &report.warnings {
+                for chunk in hard_wrap_tokens(&format!("Warning: {warn}"), inner_w) {
+                    lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Warning))));
+                }
+            }
+            lines.push(Line::default());
+        } else {
+            lines.push(Line::from(Span::styled(
+                truncate_to_width(
+                    "Readiness blocked: resolve issues before starting",
+                    inner_w,
+                    theme.ellipsis(),
+                ),
+                theme.tone(Tone::Danger),
+            )));
+            if report.issues.is_empty() {
+                for err in &report.errors {
+                    for chunk in hard_wrap_tokens(err, inner_w) {
+                        lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Warning))));
+                    }
+                }
+            } else {
+                for issue in &report.issues {
+                    match &issue.kind {
+                        PreflightIssueKind::ProjectNotInitialized => {
+                            for chunk in hard_wrap_tokens(&issue.message, inner_w) {
+                                lines.push(Line::from(Span::styled(
+                                    chunk,
+                                    theme.tone(Tone::Warning),
+                                )));
+                            }
+                            append_init_callout_lines(lines, app, inner_w, theme);
+                        }
+                        PreflightIssueKind::ConfigInvalid {
+                            scope,
+                            path,
+                            line,
+                            column,
+                        } => {
+                            let loc = match (line, column) {
+                                (Some(l), Some(c)) => format!(":{l}:{c}"),
+                                (Some(l), None) => format!(":{l}"),
+                                _ => String::new(),
+                            };
+                            for chunk in hard_wrap_tokens(
+                                &format!("Invalid {scope} config ({path}{loc}): {}", issue.message),
+                                inner_w,
+                            ) {
+                                lines.push(Line::from(Span::styled(
+                                    chunk,
+                                    theme.tone(Tone::Danger),
+                                )));
+                            }
+                            for chunk in hard_wrap_tokens(&issue.fix, inner_w) {
+                                lines.push(Line::from(Span::styled(chunk, theme.muted())));
+                            }
+                            if let Some(RemediationAction::EditConfig { scope: target }) =
+                                &issue.remediation
+                            {
+                                if is_editable_settings_scope(target) {
+                                    lines.push(Line::from(Span::styled(
+                                        truncate_to_width(
+                                            &format!("[C] Open {target} Settings"),
+                                            inner_w,
+                                            theme.ellipsis(),
+                                        ),
+                                        theme.tone(Tone::Accent),
+                                    )));
+                                }
+                            }
+                        }
+                        PreflightIssueKind::MaintenanceRequired => {
+                            for chunk in hard_wrap_tokens(&issue.message, inner_w) {
+                                lines.push(Line::from(Span::styled(
+                                    chunk,
+                                    theme.tone(Tone::Warning),
+                                )));
+                            }
+                            lines.push(Line::from(Span::styled(
+                                truncate_to_width("[M] Open Migrations", inner_w, theme.ellipsis()),
+                                theme.tone(Tone::Accent),
+                            )));
+                        }
+                        PreflightIssueKind::NoProvidersAvailable => {
+                            for chunk in hard_wrap_tokens(&issue.message, inner_w) {
+                                lines.push(Line::from(Span::styled(
+                                    chunk,
+                                    theme.tone(Tone::Warning),
+                                )));
+                            }
+                            lines.push(Line::from(Span::styled(
+                                truncate_to_width("[P] Check Providers", inner_w, theme.ellipsis()),
+                                theme.tone(Tone::Accent),
+                            )));
+                        }
+                        _ => {
+                            for chunk in hard_wrap_tokens(&issue.message, inner_w) {
+                                lines.push(Line::from(Span::styled(
+                                    chunk,
+                                    theme.tone(Tone::Warning),
+                                )));
+                            }
+                            if !issue.fix.is_empty() {
+                                for chunk in hard_wrap_tokens(&issue.fix, inner_w) {
+                                    lines.push(Line::from(Span::styled(chunk, theme.muted())));
+                                }
+                            }
+                            if let Some(rem) = &issue.remediation {
+                                if let Some(label) = remediation_cta_label(rem, app.is_admin()) {
+                                    lines.push(Line::from(Span::styled(
+                                        truncate_to_width(&label, inner_w, theme.ellipsis()),
+                                        theme.tone(Tone::Accent),
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            lines.push(Line::default());
+        }
+    }
+}
+
+fn append_start_error_lines(
+    lines: &mut Vec<Line<'static>>,
+    app: &TuiApp,
+    inner_w: usize,
+    theme: &TuiTheme,
+) {
+    if let Some(err) = &app.start_form.start_error {
+        for chunk in hard_wrap_tokens(&format!("Start failed: {}", err.fix), inner_w) {
+            lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Danger))));
+        }
+        match err.rule.as_deref() {
+            Some("project_not_initialized") => {
+                append_init_callout_lines(lines, app, inner_w, theme);
+            }
+            Some("config_invalid") => {
+                lines.push(Line::from(Span::styled(
+                    truncate_to_width("[C] Open Project Settings", inner_w, theme.ellipsis()),
+                    theme.tone(Tone::Accent),
+                )));
+            }
+            Some("migration_required") => {
+                lines.push(Line::from(Span::styled(
+                    truncate_to_width("[M] Open Migrations", inner_w, theme.ellipsis()),
+                    theme.tone(Tone::Accent),
+                )));
+            }
+            _ => {}
+        }
+        lines.push(Line::default());
+    }
+}
+
+fn append_init_callout_lines(
+    lines: &mut Vec<Line<'static>>,
+    app: &TuiApp,
+    inner_w: usize,
+    theme: &TuiTheme,
+) {
+    if !app.is_admin() {
+        for chunk in hard_wrap_tokens(
+            "Ask a project Admin to initialize .yunta/config.yaml.",
+            inner_w,
+        ) {
+            lines.push(Line::from(Span::styled(chunk, theme.muted())));
+        }
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(
+                "[C] View Project Settings (read-only)",
+                inner_w,
+                theme.ellipsis(),
+            ),
+            theme.tone(Tone::Accent),
+        )));
+        return;
+    }
+
+    if let Some(preview) = &app.init_preview {
+        let providers = if preview.detected_providers.is_empty() {
+            preview.primary_provider.clone()
+        } else {
+            preview.detected_providers.join(", ")
+        };
+        for chunk in hard_wrap_tokens(
+            &format!(
+                "Detected providers: {providers} | Test: {}",
+                preview.test_command
+            ),
+            inner_w,
+        ) {
+            lines.push(Line::from(Span::styled(chunk, theme.body())));
+        }
+        let toggle_hint = if app.start_form.show_init_yaml {
+            "[I] Initialize project config  [v] Hide YAML"
+        } else {
+            "[I] Initialize project config  [v] Preview YAML"
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(toggle_hint, inner_w, theme.ellipsis()),
+            theme.tone(Tone::Accent),
+        )));
+        if app.start_form.show_init_yaml {
+            for yaml_line in preview.config_yaml.lines() {
+                lines.push(Line::from(Span::styled(
+                    truncate_to_width(&format!("  {yaml_line}"), inner_w, theme.ellipsis()),
+                    theme.muted(),
+                )));
+            }
+        }
+    } else if app.init_preview_loading {
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(
+                "Loading starter config preview...",
+                inner_w,
+                theme.ellipsis(),
+            ),
+            theme.muted(),
+        )));
+        lines.push(Line::from(Span::styled(
+            truncate_to_width("[I] Initialize project config", inner_w, theme.ellipsis()),
+            theme.tone(Tone::Accent),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            truncate_to_width("[I] Initialize project config", inner_w, theme.ellipsis()),
+            theme.tone(Tone::Accent),
+        )));
+    }
+}
+
+fn is_editable_settings_scope(scope: &str) -> bool {
+    matches!(scope, "project" | "person" | "organization" | "org")
+}
+
+fn remediation_cta_label(rem: &RemediationAction, is_admin: bool) -> Option<String> {
+    match rem {
+        RemediationAction::InitProject => Some(if is_admin {
+            "[I] Initialize project config".to_string()
+        } else {
+            "[C] View Project Settings (read-only)".to_string()
+        }),
+        RemediationAction::EditConfig { scope } => {
+            is_editable_settings_scope(scope).then(|| format!("[C] Open {scope} Settings"))
+        }
+        RemediationAction::CheckProviders => Some("[P] Check Providers".to_string()),
+        RemediationAction::RunMigrate => Some("[M] Open Migrations".to_string()),
+        RemediationAction::InspectWorkflow { workflow } => {
+            (!workflow.is_empty()).then(|| format!("[e] Edit {workflow}.yaml in $EDITOR"))
+        }
+    }
 }
 
 fn render_workflow_preview(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {

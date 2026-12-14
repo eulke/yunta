@@ -15,10 +15,10 @@
 //! - [`state`]: deterministic [`TuiApp`] state machine testable headlessly against
 //!   `ratatui::backend::TestBackend`.
 //! - [`editor`]: foreground `$VISUAL`/`$EDITOR` controller with span-accurate YAML diagnostics.
-//! - [`secondary_state`]: state models for Health, Knowledge, command palette, and editor recovery.
+//! - [`secondary_state`]: state models for Health, Knowledge, Migrations, command palette, and editor recovery.
 //! - [`views`]: Ratatui screen renderers (`Today`, `Work`, `RunMap`, `LiveSession`,
 //!   `PlanReview`, `StartForm`, `Health`, `Knowledge`, `Packs`, `Providers`, `Daemon`,
-//!   `Settings`, `EditorDiagnostics`, plus `:` palette and `?` keymap overlays).
+//!   `Migrations`, `Settings`, `EditorDiagnostics`, plus `:` palette and `?` keymap overlays).
 //! - [`runtime`]: live terminal host (`run_tui`, `run_tui_with_initial_view`) and
 //!   [`DaemonPerformer`] subscription pump.
 
@@ -43,8 +43,8 @@ pub use runtime::{
     TransportEvent, TuiError, TuiTransport,
 };
 pub use secondary_state::{
-    EditorRecoveryState, HealthMetricRow, HealthState, KnowledgeState, KnowledgeTab, PaletteAction,
-    PaletteItem, PaletteState,
+    EditorRecoveryState, HealthMetricRow, HealthState, KnowledgeState, KnowledgeTab,
+    MigrationConfirmState, MigrationsState, PaletteAction, PaletteItem, PaletteState,
 };
 pub use state::{seeded_app, InitialView, RunDetailTab, ScreenId, TuiApp, TuiExit, WorkTab};
 pub use theme::TuiTheme;
@@ -165,6 +165,7 @@ mod tests {
             ScreenId::Packs,
             ScreenId::Providers,
             ScreenId::Daemon,
+            ScreenId::Migrations,
             ScreenId::Settings,
             ScreenId::EditorDiagnostics,
         ] {
@@ -794,6 +795,7 @@ nodes:
                 ScreenId::Packs,
                 ScreenId::Providers,
                 ScreenId::Daemon,
+                ScreenId::Migrations,
                 ScreenId::Settings,
             ] {
                 app.screen = screen;
@@ -1565,5 +1567,920 @@ nodes:
             None,
             "verified DecisionLoaded must clear stale ReviewUnverifiedPressRefresh hint"
         );
+    }
+
+    #[test]
+    fn start_form_preflight_blocks_submit_preserves_i_edit_and_completes_admin_init_at_all_sizes() {
+        use yunta_protocol::methods::Role;
+        use yunta_protocol::views::{
+            PreflightIssue, PreflightIssueKind, PreflightReport, ProjectInitView, RemediationAction,
+        };
+
+        let uni = TuiTheme::plain_unicode();
+        let asc = TuiTheme::plain_ascii();
+
+        for (cols, rows) in [(60_u16, 24_u16), (80_u16, 24_u16), (120_u16, 35_u16)] {
+            let mut app = seeded_app();
+            app.connected_role = Some(Role::Admin);
+            app.on_focus(true);
+            app.on_resize(cols, rows);
+
+            // Opening StartForm automatically dispatches `RunPreflight`.
+            let open_out = app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
+            assert_eq!(app.screen, ScreenId::StartForm);
+            let open_req_id = open_out
+                .effects
+                .iter()
+                .find_map(|e| match e {
+                    Effect::RunPreflight {
+                        request_id,
+                        workflow,
+                        ..
+                    } if workflow == "fragua" => Some(*request_id),
+                    _ => None,
+                })
+                .expect("opening StartForm must dispatch RunPreflight");
+
+            // Deliver `ProjectNotInitialized` preflight failure -> Admin auto-fetches `PreviewProjectInit`.
+            let pre_follow = app.apply_news(News::PreflightLoaded {
+                request_id: open_req_id,
+                report: PreflightReport {
+                    ok: false,
+                    workflow: "fragua".into(),
+                    base_sha: "abc1234".into(),
+                    errors: vec!["repository is not initialized".into()],
+                    warnings: Vec::new(),
+                    issues: vec![PreflightIssue {
+                        kind: PreflightIssueKind::ProjectNotInitialized,
+                        message: "repository is not initialized (missing .yunta/config.yaml)"
+                            .into(),
+                        fix: "run yunta init".into(),
+                        remediation: Some(RemediationAction::InitProject),
+                    }],
+                    project_initialized: false,
+                },
+            });
+            assert!(pre_follow
+                .iter()
+                .any(|e| matches!(e, Effect::PreviewProjectInit)));
+
+            let init_view = ProjectInitView {
+                ok: true,
+                dry_run: true,
+                wrote_config: false,
+                project_root: "/tmp/demo".into(),
+                primary_provider: "claude".into(),
+                secondary_provider: Some("codex".into()),
+                detected_providers: vec!["claude".into(), "codex".into()],
+                test_command: "cargo test".into(),
+                read_allow: vec![".".into()],
+                config_yaml: "version: 1\nrunners:\n  builder:\n    provider: claude\ncommands:\n  test: cargo test\n".into(),
+                starter_pack: None,
+                detail: None,
+            };
+            let _ = app.apply_news(News::ProjectInitPreviewed(init_view.clone()));
+
+            // Render at exact grid geometry (Unicode + ASCII), verify init preview visible.
+            let blocked_txt = assert_exact_grid_geometry(&mut app, cols, rows, &uni);
+            assert!(
+                blocked_txt.contains("claude") && blocked_txt.contains("cargo test"),
+                "inline project init preview must show detected providers and test command at {cols}x{rows}:\n{blocked_txt}"
+            );
+            let asc_txt = assert_exact_grid_geometry(&mut app, cols, rows, &asc);
+            assert!(
+                asc_txt.is_ascii(),
+                "StartForm ASCII mode leaked non-ASCII at {cols}x{rows}"
+            );
+
+            // Toggle collapsible YAML preview with `v` and scroll cleanly without clipping.
+            app.handle_key(KeyEvent::plain(KeyCode::Char('v')), false);
+            assert!(app.start_form.show_init_yaml);
+            let yaml_txt = assert_exact_grid_geometry(&mut app, cols, rows, &uni);
+            assert!(
+                yaml_txt.contains("version: 1") || yaml_txt.contains("runners:"),
+                "toggling v must reveal config_yaml preview at {cols}x{rows}:\n{yaml_txt}"
+            );
+            app.handle_key(KeyEvent::plain(KeyCode::Char('J')), false);
+            assert_exact_grid_geometry(&mut app, cols, rows, &uni);
+
+            // Pressing `Enter` while preflight.ok == false (even with empty request!) MUST block `StartRun`.
+            assert!(app.start_form.request.is_empty());
+            let blocked_enter = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+            assert!(
+                !blocked_enter
+                    .effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::StartRun { .. })),
+                "Enter must never dispatch StartRun when preflight.ok is false"
+            );
+            assert!(app.notice.as_deref().is_some_and(|n| n.contains("Press I")));
+
+            // Lowercase `i` MUST still edit request, and typing uppercase `I`/`C`/`M` types text instead of chords!
+            app.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
+            assert!(app.start_form.typing);
+            for ch in "ICMP".chars() {
+                let typed = app.handle_key(KeyEvent::plain(KeyCode::Char(ch)), false);
+                assert!(typed.effects.is_empty());
+                assert_eq!(app.screen, ScreenId::StartForm);
+                assert!(app.lifecycle_confirm.is_none());
+            }
+            assert_eq!(app.start_form.request.as_str(), "ICMP");
+            app.handle_key(KeyEvent::plain(KeyCode::Esc), false);
+            assert!(!app.start_form.typing);
+
+            // Uppercase `I` arms 2-step init confirmation; Enter confirms `Effect::InitProject`.
+            app.handle_key(KeyEvent::plain(KeyCode::Char('I')), false);
+            assert!(app.lifecycle_confirm.is_some());
+            let confirm_txt = assert_exact_grid_geometry(&mut app, cols, rows, &uni);
+            assert!(confirm_txt.contains("Initialize project config"));
+            let init_out = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+            assert!(init_out
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::InitProject { force: false })));
+
+            // `ProjectInitialized` stays inside StartForm and immediately reloads config, workflows, migration plan, and preflight.
+            let mut applied_view = init_view;
+            applied_view.dry_run = false;
+            applied_view.wrote_config = true;
+            let after_init = app.apply_news(News::ProjectInitialized(applied_view));
+            assert_eq!(app.screen, ScreenId::StartForm);
+            assert!(after_init
+                .iter()
+                .any(|e| matches!(e, Effect::GetConfig { scope: Some(s) } if s == "project")));
+            assert!(after_init
+                .iter()
+                .any(|e| matches!(e, Effect::ListWorkflows)));
+            let post_init_req_id = after_init
+                .iter()
+                .find_map(|e| match e {
+                    Effect::RunPreflight {
+                        request_id,
+                        workflow,
+                        ..
+                    } if workflow == "fragua" => Some(*request_id),
+                    _ => None,
+                })
+                .expect("ProjectInitialized must dispatch fresh RunPreflight");
+            assert!(post_init_req_id > open_req_id);
+
+            // Stale pre-init reply for the SAME workflow must be fenced out!
+            let _ = app.apply_news(News::PreflightLoaded {
+                request_id: open_req_id,
+                report: PreflightReport {
+                    ok: false,
+                    workflow: "fragua".into(),
+                    base_sha: "abc1234".into(),
+                    errors: vec!["stale pre-init".into()],
+                    warnings: Vec::new(),
+                    issues: Vec::new(),
+                    project_initialized: false,
+                },
+            });
+            assert!(
+                app.start_form.preflight_loading && app.start_form.preflight.is_none(),
+                "stale same-workflow preflight reply must be ignored"
+            );
+
+            // Post-init green preflight allows `Enter` to start the run immediately.
+            let _ = app.apply_news(News::PreflightLoaded {
+                request_id: post_init_req_id,
+                report: PreflightReport {
+                    ok: true,
+                    workflow: "fragua".into(),
+                    base_sha: "abc1234".into(),
+                    errors: Vec::new(),
+                    warnings: Vec::new(),
+                    issues: Vec::new(),
+                    project_initialized: true,
+                },
+            });
+            let ready_txt = assert_exact_grid_geometry(&mut app, cols, rows, &uni);
+            assert!(
+                ready_txt.contains("Readiness: ready"),
+                "post-init green preflight must show ready status at {cols}x{rows}:\n{ready_txt}"
+            );
+            let start_out = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+            assert!(start_out
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::StartRun { workflow, .. } if workflow == "fragua")));
+        }
+    }
+
+    #[test]
+    fn start_form_and_settings_enforce_admin_rbac_and_typed_remediations() {
+        use yunta_protocol::methods::Role;
+        use yunta_protocol::views::{
+            MigrationDomain, MigrationPlanView, MigrationRisk, MigrationSeverity,
+            PendingMigrationView, PreflightIssue, PreflightIssueKind, PreflightReport,
+            RemediationAction,
+        };
+
+        let uni = TuiTheme::plain_unicode();
+
+        // Test unknown (`None`) and every non-Admin role (including `Worker` where derived Ord > Admin!) stay strictly fail-closed.
+        for role_opt in [
+            None,
+            Some(Role::Viewer),
+            Some(Role::Runner),
+            Some(Role::Approver),
+            Some(Role::Worker),
+        ] {
+            let mut app = seeded_app();
+            app.connected_role = role_opt;
+            assert!(
+                !app.is_admin(),
+                "{role_opt:?} must not have Admin privilege"
+            );
+
+            // 1. StartForm with ProjectNotInitialized: NO PreviewProjectInit, NO InitProject on `I`, `C` jumps to Settings.
+            app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
+            let req_id = app.start_form.preflight_seq;
+            let follow = app.apply_news(News::PreflightLoaded {
+                request_id: req_id,
+                report: PreflightReport {
+                    ok: false,
+                    workflow: "fragua".into(),
+                    base_sha: "abc".into(),
+                    errors: Vec::new(),
+                    warnings: Vec::new(),
+                    issues: vec![PreflightIssue {
+                        kind: PreflightIssueKind::ProjectNotInitialized,
+                        message: "repository is not initialized".into(),
+                        fix: "run yunta init".into(),
+                        remediation: Some(RemediationAction::InitProject),
+                    }],
+                    project_initialized: false,
+                },
+            });
+            assert!(
+                !follow
+                    .iter()
+                    .any(|e| matches!(e, Effect::PreviewProjectInit)),
+                "{role_opt:?} must never invoke project.init preview"
+            );
+            let txt = assert_exact_grid_geometry(&mut app, 80, 24, &uni);
+            assert!(txt.contains("Ask a project Admin"));
+            let init_attempt = app.handle_key(KeyEvent::plain(KeyCode::Char('I')), false);
+            assert!(init_attempt.effects.is_empty());
+            assert!(app.lifecycle_confirm.is_none());
+
+            // Pressing `C` opens read-only Project Settings.
+            app.handle_key(KeyEvent::plain(KeyCode::Char('C')), false);
+            assert_eq!(app.screen, ScreenId::Settings);
+            assert_eq!(app.settings_scope, SettingsScope::Project);
+            let _ = app.apply_news(News::ConfigLoaded {
+                scope: Some(SettingsScope::Project),
+                source: String::new(),
+                revision: None,
+            });
+            // Non-Admin `e`, `i`, `w`, `I` all stay strictly read-only.
+            for key in ['e', 'i', 'w', 'I'] {
+                let out = app.handle_key(KeyEvent::plain(KeyCode::Char(key)), false);
+                assert!(
+                    !out.effects.iter().any(|e| matches!(
+                        e,
+                        Effect::SaveConfig { .. } | Effect::InitProject { .. }
+                    )),
+                    "{role_opt:?} pressing {key} on Settings must never emit write effect"
+                );
+                assert!(!app.editing_settings);
+                assert!(app.take_pending_editor_request().is_none());
+                assert!(app.lifecycle_confirm.is_none());
+            }
+            let set_txt = assert_exact_grid_geometry(&mut app, 60, 24, &uni);
+            assert!(set_txt.contains("Read-only"));
+
+            // Non-Admin / None role cannot arm Migrations apply either.
+            app.handle_key(KeyEvent::plain(KeyCode::Char('M')), false);
+            let _ = app.apply_news(News::MigrationPlanLoaded(MigrationPlanView {
+                ready: false,
+                maintenance_mode: false,
+                schema_version: 8,
+                supported_schema_version: 8,
+                projection_version: 1,
+                supported_projection_version: 1,
+                items: vec![PendingMigrationView {
+                    id: "store.sqlite.schema".into(),
+                    domain: MigrationDomain::StoreSchema,
+                    severity: MigrationSeverity::Blocking,
+                    risk: MigrationRisk::SchemaRepair,
+                    target: "yunta.db".into(),
+                    summary: "repair".into(),
+                    preview: "ALTER TABLE".into(),
+                    backup_path: None,
+                    reversible: true,
+                    expected_revision: None,
+                }],
+            }));
+            app.handle_key(KeyEvent::plain(KeyCode::Char('a')), false);
+            assert!(
+                app.migrations.confirm.is_none(),
+                "{role_opt:?} must not arm migration apply"
+            );
+        }
+
+        // 2. Admin Settings with empty Project config + advisory ConfigYaml migration diff + scrolling.
+        let mut admin_app = seeded_app();
+        admin_app.connected_role = Some(Role::Admin);
+        admin_app.on_focus(true);
+        admin_app.handle_key(KeyEvent::plain(KeyCode::Char('S')), false);
+        let cfg_follow = admin_app.apply_news(News::ConfigLoaded {
+            scope: Some(SettingsScope::Project),
+            source: (1..=30)
+                .map(|i| format!("key_{i}: value_{i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            revision: None,
+        });
+        assert!(cfg_follow
+            .iter()
+            .any(|e| matches!(e, Effect::PreviewProjectInit)));
+        let _ = admin_app.apply_news(News::MigrationPlanLoaded(MigrationPlanView {
+            ready: true,
+            maintenance_mode: false,
+            schema_version: 7,
+            supported_schema_version: 7,
+            projection_version: 1,
+            supported_projection_version: 1,
+            items: vec![PendingMigrationView {
+                id: "config.project.auto_models".into(),
+                domain: MigrationDomain::ConfigYaml,
+                severity: MigrationSeverity::Advisory,
+                risk: MigrationRisk::UserFileEdit,
+                target: ".yunta/config.yaml".into(),
+                summary: "Migrate pinned starter models to provider auto default".into(),
+                preview: "--- .yunta/config.yaml\n+++ .yunta/config.yaml\n@@ -2,3 +2,2 @@\n runners:\n-  model: claude-sonnet-4-6\n".into(),
+                backup_path: None,
+                reversible: true,
+                expected_revision: Some("sha256-cfg-1".into()),
+            }],
+        }));
+        let settings_top = assert_exact_grid_geometry(&mut admin_app, 60, 24, &uni);
+        assert!(settings_top.contains("Advisory migration"));
+        // Scrolling down with `G` reaches the bottom of the 30-line config cleanly without clipping!
+        admin_app.handle_key(KeyEvent::plain(KeyCode::Char('G')), false);
+        let settings_bot = assert_exact_grid_geometry(&mut admin_app, 60, 24, &uni);
+        assert!(
+            settings_bot.contains("key_30: value_30"),
+            "Settings clamped scroll must reveal bottom lines at 60x24:\n{settings_bot}"
+        );
+        // Pressing `M` jumps directly to Migrations focused on the advisory item.
+        admin_app.handle_key(KeyEvent::plain(KeyCode::Char('M')), false);
+        assert_eq!(admin_app.screen, ScreenId::Migrations);
+        assert_eq!(
+            admin_app.migrations.selected_item().map(|i| i.id.as_str()),
+            Some("config.project.auto_models")
+        );
+
+        // 3. Raced StartRunFailed surfaces typed CTAs (`config_invalid`, `project_not_initialized`, `migration_required`).
+        admin_app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
+        admin_app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
+        let _ = admin_app.apply_news(News::StartRunFailed(ProtocolError::new(
+            ErrorCode::Invalid,
+            Some("config_invalid"),
+            "broken yaml",
+        )));
+        let raced_txt = assert_exact_grid_geometry(&mut admin_app, 80, 24, &uni);
+        assert!(raced_txt.contains("[C] Open Project Settings"));
+        admin_app.handle_key(KeyEvent::plain(KeyCode::Char('C')), false);
+        assert_eq!(admin_app.screen, ScreenId::Settings);
+
+        // Redacted server/machine `ConfigInvalid` with `remediation: None` MUST NOT fabricate bogus Settings CTA;
+        // empty `InspectWorkflow` MUST NOT render `[e] Edit .yaml in $EDITOR`.
+        admin_app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
+        admin_app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
+        assert_eq!(admin_app.screen, ScreenId::StartForm);
+        let seq_redacted = admin_app.start_form.preflight_seq;
+        let _ = admin_app.apply_news(News::PreflightLoaded {
+            request_id: seq_redacted,
+            report: PreflightReport {
+                ok: false,
+                workflow: "fragua".into(),
+                base_sha: "abc".into(),
+                errors: Vec::new(),
+                warnings: Vec::new(),
+                issues: vec![
+                    PreflightIssue {
+                        kind: PreflightIssueKind::ConfigInvalid {
+                            scope: "server".into(),
+                            path: "<redacted>".into(),
+                            line: None,
+                            column: None,
+                        },
+                        message: "server configuration is invalid".into(),
+                        fix: "contact the server operator".into(),
+                        remediation: None,
+                    },
+                    PreflightIssue {
+                        kind: PreflightIssueKind::WorkflowNotFound {
+                            workflow: String::new(),
+                        },
+                        message: "no workflow selected".into(),
+                        fix: "add a workflow".into(),
+                        remediation: Some(RemediationAction::InspectWorkflow {
+                            workflow: String::new(),
+                        }),
+                    },
+                ],
+                project_initialized: true,
+            },
+        });
+        let redacted_txt = assert_exact_grid_geometry(&mut admin_app, 80, 24, &uni);
+        assert!(
+            !redacted_txt.contains("[C] Open server Settings"),
+            "redacted server ConfigInvalid must not fabricate Settings CTA:\n{redacted_txt}"
+        );
+        assert!(
+            !redacted_txt.contains("Edit .yaml"),
+            "empty InspectWorkflow must not render Edit .yaml:\n{redacted_txt}"
+        );
+        // `C` still works consistently as a Settings shortcut (defaulting to Project) as documented in `?` / docs.
+        admin_app.handle_key(KeyEvent::plain(KeyCode::Char('C')), false);
+        assert_eq!(admin_app.screen, ScreenId::Settings);
+        assert_eq!(admin_app.settings_scope, SettingsScope::Project);
+
+        // `ConfigInvalid { scope: "person" }` with explicit `EditConfig { scope: "person" }` jumps to Person Settings.
+        admin_app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
+        admin_app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
+        assert_eq!(admin_app.screen, ScreenId::StartForm);
+        let seq_person = admin_app.start_form.preflight_seq;
+        let _ = admin_app.apply_news(News::PreflightLoaded {
+            request_id: seq_person,
+            report: PreflightReport {
+                ok: false,
+                workflow: "fragua".into(),
+                base_sha: "abc".into(),
+                errors: Vec::new(),
+                warnings: Vec::new(),
+                issues: vec![PreflightIssue {
+                    kind: PreflightIssueKind::ConfigInvalid {
+                        scope: "person".into(),
+                        path: "~/.yunta/config.yaml".into(),
+                        line: Some(3),
+                        column: Some(5),
+                    },
+                    message: "bad person config".into(),
+                    fix: "fix line 3".into(),
+                    remediation: Some(RemediationAction::EditConfig {
+                        scope: "person".into(),
+                    }),
+                }],
+                project_initialized: true,
+            },
+        });
+        admin_app.handle_key(KeyEvent::plain(KeyCode::Char('C')), false);
+        assert_eq!(admin_app.screen, ScreenId::Settings);
+        assert_eq!(admin_app.settings_scope, SettingsScope::Person);
+
+        // Raced `project_not_initialized` and `migration_required` StartRunFailed trigger preview / migration refresh.
+        admin_app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
+        admin_app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
+        assert_eq!(admin_app.screen, ScreenId::StartForm);
+        admin_app.init_preview = None;
+        admin_app.init_preview_loading = false;
+        let raced_init = admin_app.apply_news(News::StartRunFailed(ProtocolError::new(
+            ErrorCode::Invalid,
+            Some("project_not_initialized"),
+            "missing config",
+        )));
+        assert!(raced_init
+            .iter()
+            .any(|e| matches!(e, Effect::PreviewProjectInit)));
+        let raced_mig = admin_app.apply_news(News::StartRunFailed(ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("migration_required"),
+            "maintenance required",
+        )));
+        assert!(raced_mig
+            .iter()
+            .any(|e| matches!(e, Effect::GetDaemonStatus)));
+        assert!(raced_mig
+            .iter()
+            .any(|e| matches!(e, Effect::LoadMigrationPlan)));
+
+        // Switching workflows (`j`) dispatches a fresh RunPreflight with incremented request_id.
+        let prev_seq = admin_app.start_form.preflight_seq;
+        let step_out = admin_app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
+        assert!(step_out.effects.iter().any(
+            |e| matches!(e, Effect::RunPreflight { request_id, .. } if *request_id > prev_seq)
+        ));
+    }
+
+    #[test]
+    fn migrations_screen_maintenance_mode_reflow_confirm_and_live_status_clear_at_all_sizes() {
+        use yunta_protocol::methods::Role;
+        use yunta_protocol::views::{
+            AppliedMigrationView, DaemonStatusView, MigrationApplyResult, MigrationDomain,
+            MigrationPlanView, MigrationRisk, MigrationSeverity, PendingMigrationView,
+        };
+
+        let uni = TuiTheme::plain_unicode();
+        let asc = TuiTheme::plain_ascii();
+
+        let maint_status = DaemonStatusView {
+            version: "0.0.8".into(),
+            uptime_secs: 12,
+            sandbox_backend: "seatbelt".into(),
+            live_runs: 0,
+            waiting_runs: 0,
+            socket_path: "/tmp/yunta.sock".into(),
+            build_id: Some("b1".into()),
+            exe_path: None,
+            exe_fingerprint: None,
+            instance_id: Some("inst-1".into()),
+            active_clients: 1,
+            failed_deliveries: 0,
+            maintenance_reason: Some(
+                "schema drift detected: missing runs.open_findings column".into(),
+            ),
+        };
+        let plan = MigrationPlanView {
+            ready: false,
+            maintenance_mode: true,
+            schema_version: 7,
+            supported_schema_version: 7,
+            projection_version: 0,
+            supported_projection_version: 1,
+            items: vec![PendingMigrationView {
+                id: "store.schema.repair_runs_open_findings".into(),
+                domain: MigrationDomain::StoreSchema,
+                severity: MigrationSeverity::Blocking,
+                risk: MigrationRisk::SchemaRepair,
+                target: "yunta.db".into(),
+                summary: "Add missing additive column runs.open_findings and verify schema contract".into(),
+                preview: "ALTER TABLE runs ADD COLUMN open_findings INTEGER NOT NULL DEFAULT 0;\n-- Very long diagnostic SQL statement verifying horizontal pan at narrow viewport widths 0123456789ABCDEF".into(),
+                backup_path: Some("/tmp/home/.yunta/data/yunta.db.bak.20261214".into()),
+                reversible: true,
+                expected_revision: Some("schema-rev-7".into()),
+            }],
+        };
+
+        // 1. Bootstrap + Unavailable(migration_required) stays connected & promotes ScreenId::Migrations.
+        let mut app = TuiApp::new();
+        app.connected_role = Some(Role::Admin);
+        app.on_focus(true);
+        let boot = app.bootstrap();
+        assert!(boot.iter().any(|e| matches!(e, Effect::GetDaemonStatus)));
+        assert!(boot.iter().any(|e| matches!(e, Effect::LoadMigrationPlan)));
+
+        let err_follow = app.apply_news(News::Error(ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("migration_required"),
+            "pending storage migration required",
+        )));
+        assert!(
+            err_follow.is_empty(),
+            "bootstrap migration_required must not loop"
+        );
+        assert!(app.connection.connected, "maintenance must stay connected");
+        assert!(app.last_error.is_none());
+
+        let _ = app.apply_news(News::DaemonStatus(maint_status.clone()));
+        assert_eq!(app.screen, ScreenId::Migrations);
+        assert!(app.is_in_maintenance());
+        let _ = app.apply_news(News::MigrationPlanLoaded(plan.clone()));
+
+        // Verify exact grid geometry at 60x24, 80x24, 110x35 (header `[M] Mig` non-clipping), and 120x35.
+        for (cols, rows) in [
+            (60_u16, 24_u16),
+            (80_u16, 24_u16),
+            (110_u16, 35_u16),
+            (120_u16, 35_u16),
+        ] {
+            app.on_resize(cols, rows);
+            let rendered = assert_exact_grid_geometry(&mut app, cols, rows, &uni);
+            assert!(
+                rendered.contains("MAINTENANCE")
+                    && rendered.contains("yunta.db.bak")
+                    && rendered.contains("[M] Mig"),
+                "Migrations view must show Maintenance banner, [M] Mig, and backup_path at {cols}x{rows}:\n{rendered}"
+            );
+            let asc_rendered = assert_exact_grid_geometry(&mut app, cols, rows, &asc);
+            assert!(
+                asc_rendered.is_ascii(),
+                "Migrations ASCII mode leaked non-ASCII at {cols}x{rows}"
+            );
+        }
+
+        // Horizontal pan with `l` and reset with `0`.
+        app.handle_key(KeyEvent::plain(KeyCode::Char('l')), false);
+        assert_eq!(app.migrations.horizontal_pan, 8);
+        let panned = assert_exact_grid_geometry(&mut app, 80, 24, &uni);
+        assert!(panned.contains("pan +8"));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('0')), false);
+        assert_eq!(app.migrations.horizontal_pan, 0);
+
+        // 2. Reflow-safe 2-step CONFIRM (`a` -> reflow at 60x24 -> scroll -> Enter -> ApplyMigrations).
+        app.on_resize(120, 35);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('a')), false);
+        assert!(app.migrations.confirm.is_some());
+        if let Some(c) = &mut app.migrations.confirm {
+            c.consequences.push(
+                "Extra consequence disclosure line 1 verifying overflow scroll requirement at 60x24."
+                    .into(),
+            );
+            c.consequences.push(
+                "Extra consequence disclosure line 2 verifying reflow resets read_all cleanly."
+                    .into(),
+            );
+            c.reflow(120, 35);
+        }
+        app.on_resize(60, 24);
+        assert!(
+            !app.migrations.confirm.as_ref().unwrap().read_all,
+            "narrow reflow must reset read_all to false when consequences overflow"
+        );
+        let blocked = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert!(
+            blocked.effects.is_empty(),
+            "Enter must block until read_all"
+        );
+        let _ = assert_exact_grid_geometry(&mut app, 60, 24, &uni);
+
+        while app.migrations.confirm.as_ref().is_some_and(|c| !c.read_all) {
+            app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
+        }
+        // Widening resize that STILL overflows consequences MUST reset footer_scroll and read_all!
+        if let Some(c) = &mut app.migrations.confirm {
+            c.consequences.push(
+                "Extra consequence disclosure line 3 ensuring 80x24 still overflows after widening."
+                    .into(),
+            );
+            c.consequences.push(
+                "Extra consequence disclosure line 4 ensuring 80x24 still overflows after widening."
+                    .into(),
+            );
+        }
+        app.on_resize(80, 24);
+        assert!(
+            !app.migrations.confirm.as_ref().unwrap().read_all,
+            "widening resize with remaining overflow must reset read_all to false"
+        );
+        assert_eq!(app.migrations.confirm.as_ref().unwrap().footer_scroll, 0);
+        while app.migrations.confirm.as_ref().is_some_and(|c| !c.read_all) {
+            app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
+        }
+        // Unfocused terminal blocks Enter.
+        app.on_focus(false);
+        let unfocused = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert!(unfocused.effects.is_empty());
+        app.on_focus(true);
+        // Undersized viewport (< 60x24) blocks Enter.
+        app.on_resize(59, 24);
+        while app.migrations.confirm.as_ref().is_some_and(|c| !c.read_all) {
+            app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
+        }
+        let small = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert!(small.effects.is_empty());
+        app.on_resize(80, 24);
+        while app.migrations.confirm.as_ref().is_some_and(|c| !c.read_all) {
+            app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
+        }
+        // Repeat Enter is blocked.
+        let rep = app.handle_key(KeyEvent::plain(KeyCode::Enter), true);
+        assert!(rep.effects.is_empty());
+        // Focused non-repeat Enter dispatches ApplyMigrations with expected_revisions.
+        let applied_out = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert!(applied_out.effects.iter().any(|e| matches!(
+            e,
+            Effect::ApplyMigrations { ids, expected_revisions, .. }
+                if ids == &vec!["store.schema.repair_runs_open_findings".to_string()]
+                && expected_revisions.get("store.schema.repair_runs_open_findings").map(String::as_str) == Some("schema-rev-7")
+        )));
+
+        // Applying migrations while still in Maintenance Mode refreshes DaemonStatus + LoadMigrationPlan
+        // (avoiding duplicate 6-RPC workspace refresh until DaemonStatus flips maintenance_reason to None).
+        let apply_follow = app.apply_news(News::MigrationsApplied(MigrationApplyResult {
+            ok: true,
+            applied: vec![AppliedMigrationView {
+                id: "store.schema.repair_runs_open_findings".into(),
+                domain: MigrationDomain::StoreSchema,
+                backup_path: Some("/tmp/home/.yunta/data/yunta.db.bak.20261214".into()),
+                detail: "repaired".into(),
+            }],
+            remaining: Vec::new(),
+            maintenance_cleared: true,
+        }));
+        assert!(apply_follow
+            .iter()
+            .any(|e| matches!(e, Effect::GetDaemonStatus)));
+        assert!(apply_follow
+            .iter()
+            .any(|e| matches!(e, Effect::LoadMigrationPlan)));
+        assert!(
+            !apply_follow
+                .iter()
+                .any(|e| matches!(e, Effect::ListRuns { all: true })),
+            "workspace refresh should happen once on DaemonStatus clear, not twice"
+        );
+
+        // 3. Live `DaemonStatus` refresh with `maintenance_reason: None` clears maintenance automatically!
+        let mut ready_status = maint_status.clone();
+        ready_status.maintenance_reason = None;
+        let clear_follow = app.apply_news(News::DaemonStatus(ready_status));
+        assert!(
+            !app.is_in_maintenance(),
+            "live DaemonStatus without maintenance_reason must clear Maintenance Mode"
+        );
+        assert!(clear_follow
+            .iter()
+            .any(|e| matches!(e, Effect::ListRuns { all: true })));
+        assert!(clear_follow
+            .iter()
+            .any(|e| matches!(e, Effect::ListWorkflows)));
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Applied 1 migration; Maintenance Mode cleared.")),
+            "clear transition must preserve applied-count notice"
+        );
+
+        // 4. Typing-mode safety: entering Maintenance Mode while typing in StartForm MUST NOT switch screens
+        // or let typed 'a' + Enter arm/apply migrations!
+        app.handle_key(KeyEvent::plain(KeyCode::Char('1')), false);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('s')), false);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
+        assert!(app.start_form.typing);
+        let _ = app.apply_news(News::DaemonStatus(maint_status.clone()));
+        assert_eq!(
+            app.screen,
+            ScreenId::StartForm,
+            "entering Maintenance Mode while typing must not hijack active input screen"
+        );
+        let typed_a = app.handle_key(KeyEvent::plain(KeyCode::Char('a')), false);
+        let typed_enter = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert!(typed_a.effects.is_empty());
+        assert!(
+            !typed_enter
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::ApplyMigrations { .. })),
+            "typing 'a' + Enter during Maintenance transition must NEVER apply migrations"
+        );
+        assert!(app.migrations.confirm.is_none());
+
+        // Role downgrade disarms any armed migration confirmation; disconnect/resync disarms it too.
+        app.screen = ScreenId::Migrations;
+        let _ = app.apply_news(News::MigrationPlanLoaded(plan.clone()));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('a')), false);
+        assert!(app.migrations.confirm.is_some());
+        let _ = app.apply_news(News::ConnectedRole(Some(Role::Runner)));
+        assert!(
+            app.migrations.confirm.is_none(),
+            "role downgrade to non-Admin must disarm migration confirm"
+        );
+        let _ = app.apply_news(News::ConnectedRole(Some(Role::Admin)));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('a')), false);
+        assert!(app.migrations.confirm.is_some());
+        let _ = app.apply_news(News::ConnectionChanged {
+            connected: false,
+            resyncing: false,
+            detail: Some("offline".into()),
+        });
+        assert!(
+            app.migrations.confirm.is_none(),
+            "disconnect must disarm migration confirm"
+        );
+        let _ = app.apply_news(News::ConnectionChanged {
+            connected: true,
+            resyncing: false,
+            detail: None,
+        });
+
+        // 5. Command palette `:` opens Migrations cleanly.
+        app.screen = ScreenId::Runs;
+        app.handle_key(KeyEvent::plain(KeyCode::Char(':')), false);
+        for ch in "migrations".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(ch)), false);
+        }
+        app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        assert_eq!(app.screen, ScreenId::Migrations);
+
+        // 6. Non-Admin sees intact `yunta migrate --apply` at 60x24 and 80x24 (Unicode + ASCII) and cannot arm apply.
+        app.connected_role = Some(Role::Runner);
+        let _ = app.apply_news(News::MigrationPlanLoaded(plan));
+        for (cols, rows) in [(60_u16, 24_u16), (80_u16, 24_u16)] {
+            app.on_resize(cols, rows);
+            let non_admin_uni = assert_exact_grid_geometry(&mut app, cols, rows, &uni);
+            assert!(
+                non_admin_uni.contains("yunta migrate --apply"),
+                "non-Admin Migrations Unicode view must show intact command at {cols}x{rows}:\n{non_admin_uni}"
+            );
+            let non_admin_asc = assert_exact_grid_geometry(&mut app, cols, rows, &asc);
+            assert!(
+                non_admin_asc.contains("yunta migrate --apply") && non_admin_asc.is_ascii(),
+                "non-Admin Migrations ASCII view must show intact command at {cols}x{rows}:\n{non_admin_asc}"
+            );
+        }
+        app.handle_key(KeyEvent::plain(KeyCode::Char('a')), false);
+        assert!(app.migrations.confirm.is_none());
+    }
+
+    #[test]
+    fn providers_view_renders_live_observed_rolling_aliases_and_unavailable_catalogs_at_all_sizes()
+    {
+        use yunta_protocol::views::{
+            ModelDiscoverySource, ProviderModelCatalogView, ProviderStatusView,
+        };
+
+        let uni = TuiTheme::plain_unicode();
+        let asc = TuiTheme::plain_ascii();
+
+        let mut app = seeded_app();
+        app.handle_key(KeyEvent::plain(KeyCode::Char('7')), false);
+        assert_eq!(app.screen, ScreenId::Providers);
+
+        let _ = app.apply_news(News::ProvidersLoaded(vec![
+            ProviderStatusView {
+                id: "codex".into(),
+                binary: "codex".into(),
+                available: true,
+                hosts: vec!["api.openai.com".into()],
+                loopback_ipc: false,
+            },
+            ProviderStatusView {
+                id: "acp".into(),
+                binary: "agy".into(),
+                available: true,
+                hosts: Vec::new(),
+                loopback_ipc: true,
+            },
+            ProviderStatusView {
+                id: "claude".into(),
+                binary: "claude".into(),
+                available: true,
+                hosts: vec!["api.anthropic.com".into()],
+                loopback_ipc: false,
+            },
+            ProviderStatusView {
+                id: "custom".into(),
+                binary: "custom-cli".into(),
+                available: false,
+                hosts: Vec::new(),
+                loopback_ipc: false,
+            },
+        ]));
+        let _ = app.apply_news(News::ProviderModelsLoaded(vec![
+            ProviderModelCatalogView {
+                provider: "codex".into(),
+                source: ModelDiscoverySource::Live,
+                supports_auto: true,
+                default_model: Some("codex-default".into()),
+                models: vec!["codex-default".into(), "codex-mini".into()],
+                note: Some("Discovered inside confined read-only probe.".into()),
+            },
+            ProviderModelCatalogView {
+                provider: "acp".into(),
+                source: ModelDiscoverySource::Observed,
+                supports_auto: true,
+                default_model: Some("acp-observed-model".into()),
+                models: vec!["acp-observed-model".into()],
+                note: Some("Passively observed from completed sessions.".into()),
+            },
+            ProviderModelCatalogView {
+                provider: "claude".into(),
+                source: ModelDiscoverySource::RollingAliases,
+                supports_auto: true,
+                default_model: Some("sonnet".into()),
+                models: vec!["sonnet".into(), "opus".into(), "haiku".into()],
+                note: Some("Rolling CLI aliases resolve to current models.".into()),
+            },
+            ProviderModelCatalogView {
+                provider: "custom".into(),
+                source: ModelDiscoverySource::Unavailable,
+                supports_auto: false,
+                default_model: None,
+                models: Vec::new(),
+                note: Some("Binary not found in PATH.".into()),
+            },
+        ]));
+
+        let expected = [
+            ("live", "Auto (provider default)", "codex-default"),
+            ("observed", "Auto (provider default)", "acp-observed-model"),
+            ("rolling_aliases", "Auto (provider default)", "sonnet"),
+            ("unavailable", "Explicit model required", "Binary not found"),
+        ];
+
+        for (cols, rows) in [(60_u16, 24_u16), (80_u16, 24_u16), (120_u16, 35_u16)] {
+            app.selected_provider = 0;
+            for (idx, (src, mode, needle)) in expected.iter().enumerate() {
+                if idx > 0 {
+                    app.handle_key(KeyEvent::plain(KeyCode::Char('j')), false);
+                }
+                let rendered = assert_exact_grid_geometry(&mut app, cols, rows, &uni);
+                assert!(
+                    rendered.contains(src) && rendered.contains(mode) && rendered.contains(needle),
+                    "Providers catalog #{idx} missing ({src}, {mode}, {needle}) at {cols}x{rows}:\n{rendered}"
+                );
+                let asc_rendered = assert_exact_grid_geometry(&mut app, cols, rows, &asc);
+                assert!(
+                    asc_rendered.is_ascii(),
+                    "Providers ASCII mode leaked non-ASCII at {cols}x{rows}"
+                );
+            }
+        }
     }
 }

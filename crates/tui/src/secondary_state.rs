@@ -1,14 +1,20 @@
 //! State models for secondary TUI cockpit screens (`Health`, `Knowledge`,
-//! `Command Palette`, and `$EDITOR` diagnostics / CAS conflict recovery).
+//! `Migrations`, `Command Palette`, and `$EDITOR` diagnostics / CAS conflict recovery).
+
+use std::collections::BTreeMap;
 
 use yunta_domain::event::RunStatus;
 use yunta_domain::knowledge::KnowledgeSourceSpec;
 use yunta_domain::learning::LearningProposal;
 use yunta_domain::metrics::{FlakyTestRecord, MetricsSummaryView};
+use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::KnowledgeSearchHit;
-use yunta_protocol::views::RunView;
+use yunta_protocol::views::{
+    MigrationApplyResult, MigrationPlanView, PendingMigrationView, RunView,
+};
 
 use crate::editor::{EditorSpanDiagnostic, EditorTarget};
+use crate::geometry::hard_wrap_tokens;
 use crate::intent::TextEditBuffer;
 
 /// Fixed number of numeric buckets per Health metric (`24` buckets = `12` Braille cells at 2 samples/cell).
@@ -584,6 +590,18 @@ impl Default for KnowledgeState {
     }
 }
 
+/// Maximum consequence viewport rows inside the pinned Migration `CONFIRM` footer.
+const MIGRATION_CONFIRM_MAX_ROWS: usize = 4;
+
+/// Compact consequence viewport row cap for 24-row terminals so the footer leaves room for the preview pane.
+const MIGRATION_CONFIRM_COMPACT_ROWS: usize = 3;
+
+/// Minimum inner width assumed when wrapping Migration `CONFIRM` consequence disclosures.
+const MIGRATION_CONFIRM_MIN_WIDTH: usize = 20;
+
+/// Horizontal diff pan step in display cells for `h`/`l` panning in Migrations preview.
+const MIGRATION_PAN_STEP: usize = 8;
+
 /// Action executed when selecting a command palette entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteAction {
@@ -596,6 +614,7 @@ pub enum PaletteAction {
     OpenPacks,
     OpenProviders,
     OpenDaemon,
+    OpenMigrations,
     OpenSettings,
     OpenStartForm,
     OpenRun(yunta_domain::id::RunId),
@@ -648,5 +667,172 @@ impl EditorRecoveryState {
     #[must_use]
     pub fn first_error_line(&self) -> Option<usize> {
         self.diagnostics.first().map(|d| d.line).filter(|&l| l > 0)
+    }
+}
+
+/// Reflow-safe 2-step confirmation state pinned at the bottom of `ScreenId::Migrations`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationConfirmState {
+    pub ids: Vec<String>,
+    pub include_advisory: bool,
+    pub expected_revisions: BTreeMap<String, String>,
+    pub consequences: Vec<String>,
+    pub wrapped_lines: Vec<String>,
+    pub footer_scroll: usize,
+    pub visible_rows: usize,
+    pub read_all: bool,
+    pub last_viewport: (u16, u16),
+}
+
+impl MigrationConfirmState {
+    /// Creates an armed migration confirmation and computes initial wrapped disclosures.
+    #[must_use]
+    pub fn new(
+        ids: Vec<String>,
+        include_advisory: bool,
+        expected_revisions: BTreeMap<String, String>,
+        consequences: Vec<String>,
+        viewport: (u16, u16),
+    ) -> Self {
+        let mut state = Self {
+            ids,
+            include_advisory,
+            expected_revisions,
+            consequences,
+            wrapped_lines: Vec::new(),
+            footer_scroll: 0,
+            visible_rows: MIGRATION_CONFIRM_MAX_ROWS,
+            read_all: false,
+            last_viewport: (0, 0),
+        };
+        state.reflow(viewport.0, viewport.1);
+        state
+    }
+
+    /// Recomputes wrapped consequence lines for `(cols, rows)` and resets scroll
+    /// to top with `read_all = false` on resize whenever disclosures overflow so
+    /// widening or shrinking never skips unread lines.
+    pub fn reflow(&mut self, cols: u16, rows: u16) {
+        let inner_w = usize::from(cols.saturating_sub(4)).max(MIGRATION_CONFIRM_MIN_WIDTH);
+        let mut wrapped = Vec::new();
+        for line in &self.consequences {
+            wrapped.extend(hard_wrap_tokens(line, inner_w));
+        }
+        if wrapped.is_empty() {
+            wrapped.push(String::new());
+        }
+        let visible_rows = if rows <= 24 {
+            MIGRATION_CONFIRM_MAX_ROWS.min(MIGRATION_CONFIRM_COMPACT_ROWS)
+        } else {
+            MIGRATION_CONFIRM_MAX_ROWS
+        };
+        let resized = self.last_viewport != (cols, rows);
+        let max_scroll = wrapped.len().saturating_sub(visible_rows);
+        if resized {
+            self.footer_scroll = 0;
+        } else if self.footer_scroll > max_scroll {
+            self.footer_scroll = max_scroll;
+        }
+        self.wrapped_lines = wrapped;
+        self.visible_rows = visible_rows;
+        self.last_viewport = (cols, rows);
+        if max_scroll == 0 {
+            self.read_all = true;
+        } else if resized {
+            self.read_all = false;
+        } else if self.footer_scroll + self.visible_rows >= self.wrapped_lines.len() {
+            self.read_all = true;
+        }
+    }
+
+    /// Scrolls the pinned consequence footer down by one row and marks `read_all`
+    /// once the final consequence line enters the viewport.
+    pub fn scroll_down(&mut self) {
+        let max_scroll = self.wrapped_lines.len().saturating_sub(self.visible_rows);
+        if self.footer_scroll < max_scroll {
+            self.footer_scroll += 1;
+        }
+        if self.footer_scroll + self.visible_rows >= self.wrapped_lines.len() {
+            self.read_all = true;
+        }
+    }
+
+    /// Scrolls the pinned consequence footer up by one row.
+    pub fn scroll_up(&mut self) {
+        self.footer_scroll = self.footer_scroll.saturating_sub(1);
+    }
+
+    /// Number of wrapped consequence lines remaining below the current footer viewport.
+    #[must_use]
+    pub fn remaining_lines(&self) -> usize {
+        self.wrapped_lines
+            .len()
+            .saturating_sub(self.footer_scroll + self.visible_rows)
+    }
+}
+
+/// State of the Storage and Configuration Migrations screen (`ScreenId::Migrations`).
+#[derive(Debug, Clone, Default)]
+pub struct MigrationsState {
+    pub plan: Option<MigrationPlanView>,
+    pub selected: usize,
+    pub preview_scroll: usize,
+    pub horizontal_pan: usize,
+    pub focus_preview: bool,
+    pub loading: bool,
+    pub applying: bool,
+    pub last_result: Option<MigrationApplyResult>,
+    pub error: Option<ProtocolError>,
+    pub confirm: Option<MigrationConfirmState>,
+}
+
+impl MigrationsState {
+    /// Returns the currently highlighted pending migration item, if any.
+    #[must_use]
+    pub fn selected_item(&self) -> Option<&PendingMigrationView> {
+        let plan = self.plan.as_ref()?;
+        if plan.items.is_empty() {
+            return None;
+        }
+        let idx = self.selected.min(plan.items.len() - 1);
+        plan.items.get(idx)
+    }
+
+    /// Selects the item matching `id` and resets preview scroll/pan when found.
+    pub fn select_by_id(&mut self, id: &str) {
+        if let Some(plan) = &self.plan {
+            if let Some(idx) = plan.items.iter().position(|item| item.id == id) {
+                self.selected = idx;
+                self.preview_scroll = 0;
+                self.horizontal_pan = 0;
+            }
+        }
+    }
+
+    /// Pans the diff/SQL preview pane right by one display step.
+    pub fn pan_right(&mut self) {
+        self.horizontal_pan = self.horizontal_pan.saturating_add(MIGRATION_PAN_STEP);
+    }
+
+    /// Pans the diff/SQL preview pane left by one display step.
+    pub fn pan_left(&mut self) {
+        self.horizontal_pan = self.horizontal_pan.saturating_sub(MIGRATION_PAN_STEP);
+    }
+
+    /// Resets horizontal pan offset to column zero.
+    pub fn reset_pan(&mut self) {
+        self.horizontal_pan = 0;
+    }
+
+    /// Reflows any armed migration confirmation footer on terminal resize.
+    pub fn on_resize(&mut self, cols: u16, rows: u16) {
+        if let Some(confirm) = &mut self.confirm {
+            confirm.reflow(cols, rows);
+        }
+    }
+
+    /// Disarms any active migration confirmation.
+    pub fn disarm_confirm(&mut self) {
+        self.confirm = None;
     }
 }

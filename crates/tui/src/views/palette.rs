@@ -166,6 +166,7 @@ fn screen_label(screen: ScreenId) -> &'static str {
         ScreenId::Packs => "Packs",
         ScreenId::Providers => "Providers",
         ScreenId::Daemon => "Daemon",
+        ScreenId::Migrations => "Migrations",
         ScreenId::Settings => "Settings",
         ScreenId::EditorDiagnostics => "Editor Recovery",
     }
@@ -180,7 +181,7 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, &'static st
             "1..8",
             "Runs, Queue, Packs, Health, Knowledge, Init, Providers, Daemon",
         ),
-        ("t / S", "Today overview / Settings"),
+        ("t / S / M", "Today overview / Settings / Migrations"),
         ("Ctrl+Z", "Suspend to parent shell (SIGTSTP)"),
         ("Ctrl+C", "Close overlay or exit (code 130)"),
         ("j/k, gg/G", "Move cursor / jump top or bottom"),
@@ -228,9 +229,12 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, &'static st
             rows.extend([
                 ("Tab / S-Tab", "Cycle workflow, request, gates, inputs"),
                 ("i", "Type request or input value"),
-                ("g", "Cycle gate override"),
+                ("I / v", "Initialize project config (Admin) / Toggle YAML"),
+                ("C / M / P", "Open Settings / Migrations / Providers"),
+                ("J / K / PgUp/Dn", "Scroll preflight and form viewport"),
+                ("g / r", "Cycle gate override / Recheck preflight"),
                 ("e", "Edit selected workflow YAML in $EDITOR"),
-                ("Enter", "Start workflow run"),
+                ("Enter", "Start workflow run (when preflight is ready)"),
             ]);
         }
         ScreenId::Health => {
@@ -252,9 +256,12 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, &'static st
         ScreenId::Settings => {
             rows.extend([
                 ("Tab", "Cycle Person / Project / Organization"),
-                ("e", "Edit config YAML in $EDITOR (CAS save)"),
-                ("i / w", "Append inline YAML line / Save CAS"),
-                ("r", "Reload active scope"),
+                ("j / k / PgUp/Dn", "Scroll configuration and diff preview"),
+                ("I", "Initialize starter project config (Admin)"),
+                ("M", "Open Migrations for advisory config diffs"),
+                ("e", "Edit config YAML in $EDITOR (Admin, CAS save)"),
+                ("i / w", "Append inline YAML line / Save CAS (Admin)"),
+                ("r", "Reload active scope and migration plan"),
             ]);
         }
         ScreenId::EditorDiagnostics => {
@@ -264,9 +271,28 @@ fn contextual_keymap_entries(screen: ScreenId) -> Vec<(&'static str, &'static st
                 ("q", "Prompt to discard unsaved edits"),
             ]);
         }
-        ScreenId::Packs | ScreenId::Providers | ScreenId::Daemon => {
+        ScreenId::Migrations => {
+            rows.extend([
+                ("Tab", "Switch focus between Pending list and Preview"),
+                ("j / k / J / K", "Select pending migration / scroll preview"),
+                ("h / l / 0", "Pan diff or SQL preview left / right / reset"),
+                ("a", "Arm reflow-safe 2-step CONFIRM apply (Admin)"),
+                ("Enter / Esc", "Confirm armed apply / Cancel"),
+                ("r", "Refresh daemon status and migration plan"),
+            ]);
+        }
+        ScreenId::Providers => {
+            rows.extend([
+                ("j / k", "Select provider"),
+                ("J / K / PgUp/Dn", "Scroll discovered model catalog"),
+                ("r", "Refresh provider status and model catalogs"),
+                ("q / Esc", "Back to Runs"),
+            ]);
+        }
+        ScreenId::Packs | ScreenId::Daemon => {
             rows.extend([
                 ("j / k", "Select entry"),
+                ("M", "Open Migrations view"),
                 ("r", "Refresh from daemon"),
                 ("q / Esc", "Back to Runs"),
             ]);
