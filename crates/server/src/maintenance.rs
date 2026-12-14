@@ -853,7 +853,9 @@ impl DaemonService {
     ) -> Result<LocalProjectContext, ProtocolError> {
         match self.runtime() {
             DaemonRuntime::Ready(disp) => disp.validate_local_project_root(raw),
-            DaemonRuntime::Maintenance(_) => validate_local_project_root_without_store(raw),
+            DaemonRuntime::Maintenance(maint) => {
+                validate_local_project_root_without_store(raw, &maint.ctx.person_dir)
+            }
         }
     }
 
@@ -977,7 +979,10 @@ impl DaemonService {
                             "initialize `project_root` is accepted strictly on local Unix-socket connections",
                         ));
                     }
-                    drop(validate_local_project_root_without_store(raw_root)?);
+                    drop(validate_local_project_root_without_store(
+                        raw_root,
+                        &maint.ctx.person_dir,
+                    )?);
                 }
                 let (build_id, exe_path, exe_fingerprint) = if auth.remote {
                     (None, None, None)
@@ -1069,8 +1074,13 @@ impl DaemonService {
                 if let Ok(text) = tokio::fs::read_to_string(&person_cfg_path).await {
                     raw_cfg_parts.push(format!("# {}\n{text}", person_cfg_path.display()));
                 }
-                if let Ok(text) = tokio::fs::read_to_string(&project_cfg_path).await {
-                    raw_cfg_parts.push(format!("# {}\n{text}", project_cfg_path.display()));
+                if !yunta_engine::engine::project_yunta_collides_with_person(
+                    effective_project_root,
+                    &maint.ctx.person_dir,
+                ) {
+                    if let Ok(text) = tokio::fs::read_to_string(&project_cfg_path).await {
+                        raw_cfg_parts.push(format!("# {}\n{text}", project_cfg_path.display()));
+                    }
                 }
                 let config_redacted = redactor.redact(&raw_cfg_parts.join("\n\n"));
 
@@ -1517,8 +1527,14 @@ pub fn sanitize_items_for_remote(items: &mut Vec<PendingMigrationView>, redactor
 
 fn validate_local_project_root_without_store(
     raw: &str,
+    person_dir: &Path,
 ) -> Result<LocalProjectContext, ProtocolError> {
     let canon = validate_local_project_root_path(raw)?;
+    if yunta_engine::engine::project_yunta_collides_with_person(&canon, person_dir)
+        || yunta_engine::workflows::is_unsafe_implicit_init_root(&canon, person_dir)
+    {
+        return Ok(LocalProjectContext::Unregistered(canon));
+    }
     if yunta_engine::workflows::is_git_toplevel(&canon) {
         Ok(LocalProjectContext::Bound(canon))
     } else {

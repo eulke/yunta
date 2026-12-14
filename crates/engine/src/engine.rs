@@ -782,6 +782,16 @@ impl Engine {
     /// engine's control store, blob store, run-indexed runtime state maps, clock, policy,
     /// ID counter, provider factory, and event sinks.
     pub fn for_project_root(&self, project_root: PathBuf) -> Result<Self, ProtocolError> {
+        if project_yunta_collides_with_person(&project_root, &self.person_root) {
+            return Err(ProtocolError::refused(
+                "unsafe_project_root",
+                format!(
+                    "refusing to bind project engine at `{}` because its `.yunta` directory collides with personal config directory `{}`",
+                    project_root.display(),
+                    self.person_root.display()
+                ),
+            ));
+        }
         let workspace =
             WorkspaceManager::new(project_root.clone(), self.data_dir.join("worktrees"))
                 .map_err(ws_err)?;
@@ -1365,8 +1375,12 @@ impl Engine {
         &self.forge
     }
 
-    /// Returns the raw project configuration YAML text (empty when no config file exists).
+    /// Returns the raw project configuration YAML text (empty when no config file exists or
+    /// when `project_root/.yunta` collides with `person_root`).
     pub fn raw_config_text(&self) -> String {
+        if project_yunta_collides_with_person(&self.project_root, &self.person_root) {
+            return String::new();
+        }
         std::fs::read_to_string(self.project_root.join(".yunta/config.yaml")).unwrap_or_default()
     }
 

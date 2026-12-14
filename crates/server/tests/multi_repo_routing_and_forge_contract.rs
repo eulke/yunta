@@ -1494,7 +1494,12 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
             })
             .unwrap();
         eng1.store_arc()
-            .record_run_starter(interrupted_id.as_str(), "alice", "cli", 1_760_000_000_000)
+            .record_run_starter(
+                interrupted_id.as_str(),
+                "alice",
+                "alpha-repo",
+                1_760_000_000_000,
+            )
             .unwrap();
 
         // Drop daemon #1 and respawn daemon #2 with `repo_b` as its default root!
@@ -1571,7 +1576,7 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
             })
             .unwrap();
         eng2.store_arc()
-            .record_run_starter(close_id.as_str(), "alice", "cli", 1_760_000_000_100)
+            .record_run_starter(close_id.as_str(), "alice", "alpha-repo", 1_760_000_000_100)
             .unwrap();
         let close_res = disp2
             .handle_with_auth(
@@ -1858,7 +1863,11 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
         "refused project.init must not auto-register dotfiles home directory: {dot_projects:?}"
     );
 
-    let cfg_get = dot_disp
+    // Project-scoped config, workflow, pack, and project registration operations on the
+    // `$HOME/.git` dotfiles root must ALL refuse with `unsafe_project_root`, while person-scoped
+    // reads continue working cleanly and `raw_config_text` never treats `~/.yunta/config.yaml`
+    // as project config.
+    let cfg_get_err = dot_disp
         .handle_with_local_context(
             RpcRequest::new(
                 RpcId::Number(9),
@@ -1870,20 +1879,283 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
             Some(&dot_ctx),
             true,
         )
+        .await
+        .error
+        .expect("config.get(scope=project) on colliding dotfiles home must refuse")
+        .data;
+    assert_eq!(cfg_get_err.code, ErrorCode::Refused);
+    assert_eq!(cfg_get_err.rule.as_deref(), Some("unsafe_project_root"));
+
+    let wf_save_err = dot_disp
+        .handle_with_local_context(
+            RpcRequest::new(
+                RpcId::Number(10),
+                "workflow.save",
+                json!({
+                    "name": "accidental-personal",
+                    "place": { "kind": "project" },
+                    "source": FAST_WF_A,
+                    "expected": { "kind": "absent" },
+                }),
+            ),
+            Surface::Cli,
+            &admin,
+            Some(&dot_ctx),
+            true,
+        )
+        .await
+        .error
+        .expect("workflow.save(place=project) on dotfiles home must refuse")
+        .data;
+    assert_eq!(wf_save_err.code, ErrorCode::Refused);
+    assert_eq!(wf_save_err.rule.as_deref(), Some("unsafe_project_root"));
+    assert!(
+        !dotfiles_person
+            .join("workflows/accidental-personal.yaml")
+            .exists(),
+        "refused workflow.save must not write into personal workflows directory"
+    );
+
+    let pack_add_err = dot_disp
+        .handle_with_local_context(
+            RpcRequest::new(
+                RpcId::Number(11),
+                "pack.add",
+                json!({ "source": tmp.path().join("dummy-pack").display().to_string(), "global": false }),
+            ),
+            Surface::Cli,
+            &admin,
+            Some(&dot_ctx),
+            true,
+        )
+        .await
+        .error
+        .expect("pack.add(global=false) on dotfiles home must refuse")
+        .data;
+    assert_eq!(pack_add_err.code, ErrorCode::Refused);
+    assert_eq!(pack_add_err.rule.as_deref(), Some("unsafe_project_root"));
+
+    let proj_add_err = dot_disp
+        .handle_with_local_context(
+            RpcRequest::new(
+                RpcId::Number(12),
+                "project.add",
+                json!({ "name": "dotfiles", "path": dotfiles_home.display().to_string() }),
+            ),
+            Surface::Cli,
+            &admin,
+            Some(&dot_ctx),
+            true,
+        )
+        .await
+        .error
+        .expect("project.add on colliding dotfiles home must refuse")
+        .data;
+    assert_eq!(proj_add_err.code, ErrorCode::Refused);
+    assert_eq!(proj_add_err.rule.as_deref(), Some("unsafe_project_root"));
+
+    let person_cfg_get = dot_disp
+        .handle_with_local_context(
+            RpcRequest::new(
+                RpcId::Number(13),
+                "config.get",
+                json!({ "scope": "person" }),
+            ),
+            Surface::Cli,
+            &admin,
+            Some(&dot_ctx),
+            true,
+        )
         .await;
     assert!(
-        cfg_get.error.is_none(),
-        "config.get failed: {:?}",
-        cfg_get.error
+        person_cfg_get.error.is_none(),
+        "person-scoped config.get must still work from dotfiles home: {:?}",
+        person_cfg_get.error
     );
-    let cfg_src = cfg_get
-        .result
-        .as_ref()
-        .and_then(|v| v.get("source"))
-        .and_then(Value::as_str)
-        .unwrap_or("<missing>");
+
+    let colliding_direct_eng = Engine::open(
+        dotfiles_home.clone(),
+        dotfiles_person.clone(),
+        tmp.path().join("dotfiles-direct-data"),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+    )
+    .unwrap();
     assert!(
-        cfg_src.is_empty(),
-        "config.get(scope=project) on colliding dotfiles home must never leak personal config: {cfg_src}"
+        colliding_direct_eng.raw_config_text().is_empty(),
+        "raw_config_text must return empty when project_root/.yunta collides with person_root"
+    );
+
+    // 5. `ingestion.submit` enforces `auth.project` scope (unregistered scoped token fails closed
+    //    with `not_found`, cross-project target fails with `forbidden`/`project_scope_denied`)
+    //    and routes explicit non-default targets cleanly even when the daemon's default workspace
+    //    directory is uninitialized (e.g. `launchd`/`systemd`/Finder fallback).
+    let uninit_default = tmp.path().join("default-workspace");
+    let uninit_data = tmp.path().join("uninit-data");
+    std::fs::create_dir_all(&uninit_default).unwrap();
+    std::fs::create_dir_all(&uninit_data).unwrap();
+    let uninit_eng = Arc::new(
+        Engine::open(
+            uninit_default,
+            person.clone(),
+            uninit_data,
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            true,
+        )
+        .unwrap(),
+    );
+    let uninit_disp = Arc::new(
+        Dispatcher::new(
+            Arc::clone(&uninit_eng),
+            tmp.path().join("uninit.sock"),
+            "alice".into(),
+        )
+        .unwrap(),
+    );
+    for (name, root) in [("proj-a", &repo_a), ("proj-b", &repo_b)] {
+        uninit_disp
+            .handle_with_auth(
+                RpcRequest::new(
+                    RpcId::Number(20),
+                    "project.add",
+                    json!({ "name": name, "path": root.display().to_string() }),
+                ),
+                Surface::Cli,
+                &admin,
+            )
+            .await
+            .result
+            .unwrap();
+    }
+
+    let make_ingest = |target_proj: &str, wf: &str, id: u64| {
+        serde_json::to_value(yunta_protocol::methods::IngestionSubmitParams {
+            envelope: yunta_domain::ingestion::WorkItemEnvelope {
+                source: yunta_domain::ingestion::WorkItemSource::Github,
+                external_id: format!("acme/app#{id}"),
+                fingerprint: yunta_domain::ingestion::WorkItemEnvelope::github_fingerprint(
+                    "acme", "app", id,
+                ),
+                idempotency_key: format!("scope-test-{id}"),
+                target: yunta_domain::ingestion::WorkItemTarget {
+                    project_id: target_proj.into(),
+                    workflow: wf.into(),
+                    priority: yunta_domain::ingestion::WorkItemPriority::Normal,
+                },
+                trigger_actor: yunta_domain::ingestion::WorkItemTriggerActor {
+                    external_account_id: "alice".into(),
+                },
+                content_trust: yunta_domain::ingestion::ContentTrust::Internal,
+                payload: yunta_domain::ingestion::WorkItemPayload {
+                    title: format!("Issue #{id}"),
+                    body_markdown: "Verify ingestion scope and routing".into(),
+                    issue_type: Some("Task".into()),
+                    labels: Vec::new(),
+                    acceptance_criteria: Vec::new(),
+                    artifacts: Vec::new(),
+                },
+                callback: None,
+            },
+            cooldown_ms: None,
+        })
+        .unwrap()
+    };
+
+    // 5a. Token scoped to unregistered project `ghost` fails closed with `NotFound`.
+    let ghost_auth =
+        AuthContext::remote_principal("bot-ghost".into(), Role::Runner, Some("ghost".into()));
+    let ghost_ingest_err = uninit_disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(21),
+                "ingestion.submit",
+                make_ingest("default", "wf-b", 101),
+            ),
+            Surface::Bridge,
+            &ghost_auth,
+        )
+        .await
+        .error
+        .expect("ingestion.submit with unregistered project-scoped token must fail closed")
+        .data;
+    assert_eq!(ghost_ingest_err.code, ErrorCode::NotFound);
+
+    // 5b. Token scoped to `proj-b` targeting `proj-a` fails with `Forbidden` (`project_scope_denied`).
+    let scoped_b_auth =
+        AuthContext::remote_principal("bot-b".into(), Role::Runner, Some("proj-b".into()));
+    let cross_ingest_err = uninit_disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(22),
+                "ingestion.submit",
+                make_ingest("proj-a", "wf-a", 102),
+            ),
+            Surface::Bridge,
+            &scoped_b_auth,
+        )
+        .await
+        .error
+        .expect("project-scoped token targeting another project must be forbidden")
+        .data;
+    assert_eq!(cross_ingest_err.code, ErrorCode::Forbidden);
+    assert_eq!(
+        cross_ingest_err.rule.as_deref(),
+        Some("project_scope_denied")
+    );
+
+    // 5c. Token scoped to `proj-b` with default target routes into `proj-b` even though default
+    //     workspace is uninitialized!
+    let scoped_b_ok = uninit_disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(23),
+                "ingestion.submit",
+                make_ingest("default", "wf-b", 103),
+            ),
+            Surface::Bridge,
+            &scoped_b_auth,
+        )
+        .await;
+    assert!(
+        scoped_b_ok.error.is_none(),
+        "scoped proj-b ingestion must succeed on uninitialized default workspace: {:?}",
+        scoped_b_ok.error
+    );
+
+    // 5d. Unscoped explicit target `ghost` on uninitialized default workspace returns `NotFound`
+    //     (never masked by `project_not_initialized`), and explicit target `proj-b` succeeds.
+    let explicit_ghost_err = uninit_disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(24),
+                "ingestion.submit",
+                make_ingest("ghost", "wf-b", 104),
+            ),
+            Surface::Cli,
+            &admin,
+        )
+        .await
+        .error
+        .expect("explicit unregistered target must fail with NotFound")
+        .data;
+    assert_eq!(explicit_ghost_err.code, ErrorCode::NotFound);
+
+    let explicit_b_ok = uninit_disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(25),
+                "ingestion.submit",
+                make_ingest("proj-b", "wf-b", 105),
+            ),
+            Surface::Cli,
+            &admin,
+        )
+        .await;
+    assert!(
+        explicit_b_ok.error.is_none(),
+        "explicit proj-b ingestion must succeed on uninitialized default workspace: {:?}",
+        explicit_b_ok.error
     );
 }

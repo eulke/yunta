@@ -1,6 +1,21 @@
 //! Protocol method dispatcher wiring every [`yunta_protocol::methods::Method`]
 //! to [`yunta_engine::engine::Engine`], role-based authorization, persistent
 //! schedules, outward public events, and subscription broadcast.
+//!
+//! ## Local multi-repository routing
+//!
+//! Local Unix-socket clients may advertise an absolute `InitializeParams.project_root`
+//! during `initialize` (rejected with `forbidden` on HTTP/WebSocket and remote transports).
+//! Valid git toplevels and registered project paths bind as [`LocalProjectContext::Bound`];
+//! non-git unregistered directories and paths colliding with `/` or `person_root` (including
+//! `$HOME/.git` dotfiles repositories) stay [`LocalProjectContext::Unregistered`].
+//! Project-scoped RPCs refuse unsafe roots (`unsafe_project_root`) and unregistered non-git
+//! directories (`unregistered_project_root`), auto-register bound local git repositories under
+//! stable non-`default` slugs in `ControlStore` so runs remain pinned across daemon restarts,
+//! and fall back to `"default"` only when no `project_root` was supplied. Explicit non-default
+//! project lookups fail closed with `not_found`, while store-backed historical run reads and
+//! cleanup (`run.get`, `run.events`, `run.stop`, `run.close`, `run.delete`) remain available
+//! without touching local git branches when a run's repository directory has been removed.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -140,6 +155,7 @@ pub struct Dispatcher {
     local_root_engines: Mutex<BTreeMap<PathBuf, Arc<yunta_engine::engine::Engine>>>,
     project_register_lock: Mutex<()>,
     has_non_default_projects: AtomicBool,
+    default_engine_stale: AtomicBool,
     draft_prs: Mutex<BTreeMap<(String, String), (String, u64)>>,
     opened_places: Mutex<BTreeMap<(String, DecisionId), BTreeSet<String>>>,
     daemon_log: Mutex<Vec<String>>,
@@ -313,6 +329,7 @@ impl Dispatcher {
             local_root_engines: Mutex::new(BTreeMap::new()),
             project_register_lock: Mutex::new(()),
             has_non_default_projects: AtomicBool::new(has_non_default_projects),
+            default_engine_stale: AtomicBool::new(false),
             draft_prs: Mutex::new(BTreeMap::new()),
             opened_places: Mutex::new(BTreeMap::new()),
             daemon_log: Mutex::new(Vec::new()),
@@ -956,12 +973,24 @@ impl Dispatcher {
     }
 
     /// Validates and canonicalizes a local Unix-socket `InitializeParams.project_root`,
-    /// binding it only when it is a git toplevel or a registered project in `ControlStore`.
+    /// binding it only when it is a safe git toplevel or a registered project in `ControlStore`.
+    /// Filesystem root `/` and directories colliding with `person_root` / `$HOME` (including
+    /// `$HOME/.git` dotfiles repositories) always remain [`LocalProjectContext::Unregistered`]
+    /// so project-scoped writes never touch personal configuration, workflows, or packs.
     pub fn validate_local_project_root(
         &self,
         raw: &str,
     ) -> Result<LocalProjectContext, ProtocolError> {
         let canon = validate_local_project_root_path(raw)?;
+        if yunta_engine::engine::project_yunta_collides_with_person(
+            &canon,
+            self.engine.person_root(),
+        ) || yunta_engine::workflows::is_unsafe_implicit_init_root(
+            &canon,
+            self.engine.person_root(),
+        ) {
+            return Ok(LocalProjectContext::Unregistered(canon));
+        }
         if yunta_engine::workflows::is_git_toplevel(&canon)
             || self.is_registered_project_path(&canon)?
         {
@@ -994,6 +1023,16 @@ impl Dispatcher {
 
     fn evict_cached_engines_for_root(&self, root: &Path) {
         let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let default_canon = std::fs::canonicalize(self.engine.project_root())
+            .unwrap_or_else(|_| self.engine.project_root().to_path_buf());
+        if canon == default_canon
+            && !yunta_engine::engine::project_yunta_collides_with_person(
+                self.engine.project_root(),
+                self.engine.person_root(),
+            )
+        {
+            self.default_engine_stale.store(true, Ordering::Release);
+        }
         if let Ok(mut map) = self.local_root_engines.lock() {
             map.remove(&canon);
         }
@@ -1007,6 +1046,12 @@ impl Dispatcher {
     }
 
     fn evict_all_cached_peer_engines(&self) {
+        if !yunta_engine::engine::project_yunta_collides_with_person(
+            self.engine.project_root(),
+            self.engine.person_root(),
+        ) {
+            self.default_engine_stale.store(true, Ordering::Release);
+        }
         if let Ok(mut map) = self.local_root_engines.lock() {
             map.clear();
         }
@@ -1361,48 +1406,6 @@ impl Dispatcher {
             }
             "project.init" => {
                 let p: ProjectInitParams = parse_params(params)?;
-                if !auth.remote {
-                    match local_ctx {
-                        Some(LocalProjectContext::Bound(path)) => {
-                            if yunta_engine::workflows::is_unsafe_implicit_init_root(
-                                path,
-                                self.engine.person_root(),
-                            ) {
-                                return Err(ProtocolError::refused(
-                                    "unsafe_project_root",
-                                    format!(
-                                        "refusing to initialize a project at `{}`; move into a git repository directory instead of `/` or your home directory",
-                                        path.display()
-                                    ),
-                                ));
-                            }
-                        }
-                        Some(LocalProjectContext::Unregistered(path)) => {
-                            if yunta_engine::workflows::is_unsafe_implicit_init_root(
-                                path,
-                                self.engine.person_root(),
-                            ) {
-                                return Err(ProtocolError::refused(
-                                    "unsafe_project_root",
-                                    format!(
-                                        "refusing to initialize a project at `{}`; move into a git repository directory instead of `/` or your home directory",
-                                        path.display()
-                                    ),
-                                ));
-                            }
-                            if !self.is_registered_project_path(path)? {
-                                return Err(ProtocolError::refused(
-                                    "unregistered_project_root",
-                                    format!(
-                                        "directory `{}` is neither a git repository nor a registered project; run `git init` or `yunta project add <name> <path>` first",
-                                        path.display()
-                                    ),
-                                ));
-                            }
-                        }
-                        None => {}
-                    }
-                }
                 let (project_id, target_engine) =
                     self.resolve_request_project_engine(auth, local_ctx, !p.dry_run)?;
                 let mut view = target_engine.init_project(p.force, p.dry_run)?;
@@ -1435,24 +1438,49 @@ impl Dispatcher {
             "project.add" => {
                 let p: ProjectParams = parse_params(params)?;
                 let name = p.name.unwrap_or_else(|| "default".to_string());
-                let prev_path = self
-                    .engine
-                    .store_arc()
-                    .get_project(&name)
-                    .map_err(store_err)?;
                 let path = p.path.unwrap_or_else(|| match local_ctx {
                     Some(
                         LocalProjectContext::Bound(root) | LocalProjectContext::Unregistered(root),
                     ) if !auth.remote => root.display().to_string(),
                     _ => self.engine.project_root().display().to_string(),
                 });
-                self.engine
-                    .store_arc()
-                    .upsert_project(&name, &path)
-                    .map_err(store_err)?;
-                if name != "default" {
-                    self.has_non_default_projects.store(true, Ordering::Release);
+                let path_ref = Path::new(&path);
+                if yunta_engine::engine::project_yunta_collides_with_person(
+                    path_ref,
+                    self.engine.person_root(),
+                ) || yunta_engine::workflows::is_unsafe_implicit_init_root(
+                    path_ref,
+                    self.engine.person_root(),
+                ) {
+                    return Err(ProtocolError::refused(
+                        "unsafe_project_root",
+                        format!(
+                            "refusing to register `{path}` as a project because it is `/` or collides with your personal configuration directory"
+                        ),
+                    ));
                 }
+                let prev_path = {
+                    let _reg_guard = self.project_register_lock.lock().map_err(|_| {
+                        ProtocolError::new(
+                            ErrorCode::Internal,
+                            Some("lock_poisoned"),
+                            "project registration lock poisoned",
+                        )
+                    })?;
+                    let prev = self
+                        .engine
+                        .store_arc()
+                        .get_project(&name)
+                        .map_err(store_err)?;
+                    self.engine
+                        .store_arc()
+                        .upsert_project(&name, &path)
+                        .map_err(store_err)?;
+                    if name != "default" {
+                        self.has_non_default_projects.store(true, Ordering::Release);
+                    }
+                    prev
+                };
                 if let Ok(mut stores) = self.other_project_stores.lock() {
                     stores.remove(&name);
                 }
@@ -3877,18 +3905,37 @@ impl Dispatcher {
         let active_policy = self.policy.active_policy();
         let ingest_actor = self.resolve_ingestion_actor(auth, actor, &p.envelope)?;
         let target_proj_trimmed = p.envelope.target.project_id.trim();
+        let scoped_project = auth.project.as_deref();
+        if let Some(scoped) = scoped_project {
+            if !target_proj_trimmed.is_empty()
+                && target_proj_trimmed != "default"
+                && target_proj_trimmed != scoped
+            {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("project_scope_denied"),
+                    format!(
+                        "token is scoped to project `{scoped}`; cannot submit ingestion for `{target_proj_trimmed}`"
+                    ),
+                ));
+            }
+            if target_proj_trimmed.is_empty() || target_proj_trimmed == "default" {
+                p.envelope.target.project_id = scoped.to_string();
+            }
+        }
+        let effective_target = p.envelope.target.project_id.trim();
         let local_routed = !auth.remote
-            && auth.project.is_none()
+            && scoped_project.is_none()
             && local_ctx.is_some()
-            && (target_proj_trimmed.is_empty() || target_proj_trimmed == "default");
-        let explicit_non_default =
-            !target_proj_trimmed.is_empty() && target_proj_trimmed != "default";
+            && (effective_target.is_empty() || effective_target == "default");
+        let explicit_non_default = !effective_target.is_empty() && effective_target != "default";
         let needs_routing_or_policy = active_policy.is_some()
             || self.has_non_default_projects.load(Ordering::Acquire)
+            || scoped_project.is_some()
             || explicit_non_default
             || local_routed;
         let (res, audit_committed) = if !needs_routing_or_policy {
-            self.engine
+            self.active_default_engine()
                 .ingest_work_item_with_config_scoped(
                     &p,
                     None,
@@ -3899,10 +3946,12 @@ impl Dispatcher {
                 )
                 .await?
         } else {
-            let (base_project_id, root_engine) = if local_routed {
+            let (base_project_id, root_engine) = if let Some(scoped) = scoped_project {
+                (scoped.to_string(), self.engine_for_project(scoped)?)
+            } else if local_routed {
                 self.resolve_request_project_engine(auth, local_ctx, true)?
             } else {
-                ("default".to_string(), Arc::clone(&self.engine))
+                ("default".to_string(), self.active_default_engine())
             };
             if local_routed && base_project_id != "default" {
                 p.envelope.target.project_id = base_project_id;
@@ -3911,20 +3960,31 @@ impl Dispatcher {
             let allow_person = !auth.remote;
             let is_remote = auth.remote;
             let route_engine = Arc::clone(&root_engine);
-            let (raw_cfg, cfg_rev, resolved_project, resolved_wf, resolved_prio) =
+            let (resolved_project, resolved_wf, resolved_prio) =
                 tokio::task::spawn_blocking(move || {
-                    let report = route_engine.validate_config_for_start(allow_person, is_remote)?;
+                    let report = route_engine.load_config_report_scoped(allow_person);
                     let (proj, wf, prio, _) =
                         yunta_engine::engine::Engine::resolve_envelope_with_config(
                             &report.effective,
                             &env_for_route,
                         );
-                    Ok::<_, ProtocolError>((report.effective, report.revision, proj, wf, prio))
+                    (proj, wf, prio)
                 })
                 .await
                 .map_err(|e| {
                     ProtocolError::new(ErrorCode::Internal, Some("runtime"), e.to_string())
-                })??;
+                })?;
+            if let Some(scoped) = scoped_project {
+                if resolved_project != scoped {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Forbidden,
+                        Some("project_scope_denied"),
+                        format!(
+                            "token is scoped to project `{scoped}`; ingestion route resolved to `{resolved_project}`"
+                        ),
+                    ));
+                }
+            }
             let target_engine = self.engine_for_project(&resolved_project)?;
             let same_engine = target_engine.project_root() == root_engine.project_root();
             if !same_engine {
@@ -3934,19 +3994,15 @@ impl Dispatcher {
                 }
                 p.envelope.target.priority = resolved_prio;
             }
-            let target_validated = if same_engine {
-                (Arc::clone(&raw_cfg), cfg_rev)
-            } else {
-                let target_clone = Arc::clone(&target_engine);
-                tokio::task::spawn_blocking(move || {
-                    let rep = target_clone.validate_config_for_start(allow_person, is_remote)?;
-                    Ok::<_, ProtocolError>((rep.effective, rep.revision))
-                })
-                .await
-                .map_err(|e| {
-                    ProtocolError::new(ErrorCode::Internal, Some("runtime"), e.to_string())
-                })??
-            };
+            let target_clone = Arc::clone(&target_engine);
+            let target_validated = tokio::task::spawn_blocking(move || {
+                let rep = target_clone.validate_config_for_start(allow_person, is_remote)?;
+                Ok::<_, ProtocolError>((rep.effective, rep.revision))
+            })
+            .await
+            .map_err(|e| {
+                ProtocolError::new(ErrorCode::Internal, Some("runtime"), e.to_string())
+            })??;
             if active_policy.is_some() {
                 let cfg = (*target_validated.0).clone();
                 let wf_name = resolved_wf.trim();
@@ -4918,6 +4974,15 @@ impl Dispatcher {
         }
     }
 
+    fn active_default_engine(&self) -> Arc<yunta_engine::engine::Engine> {
+        if self.default_engine_stale.load(Ordering::Acquire) {
+            if let Ok(refreshed) = self.engine_for_local_root(self.engine.project_root()) {
+                return refreshed;
+            }
+        }
+        Arc::clone(&self.engine)
+    }
+
     /// Returns a cached or newly constructed peer [`yunta_engine::engine::Engine`] rooted at
     /// `canonical_root`, sharing this dispatcher's store, blob store, and run-indexed maps.
     pub fn engine_for_local_root(
@@ -4928,7 +4993,7 @@ impl Dispatcher {
             std::fs::canonicalize(canonical_root).unwrap_or_else(|_| canonical_root.to_path_buf());
         let default_canon = std::fs::canonicalize(self.engine.project_root())
             .unwrap_or_else(|_| self.engine.project_root().to_path_buf());
-        if canon == default_canon {
+        if canon == default_canon && !self.default_engine_stale.load(Ordering::Acquire) {
             return Ok(Arc::clone(&self.engine));
         }
         if let Ok(guard) = self.local_root_engines.lock() {
@@ -5056,6 +5121,23 @@ impl Dispatcher {
                 }
             }
             Some(LocalProjectContext::Unregistered(canon))
+                if yunta_engine::engine::project_yunta_collides_with_person(
+                    canon,
+                    self.engine.person_root(),
+                ) || yunta_engine::workflows::is_unsafe_implicit_init_root(
+                    canon,
+                    self.engine.person_root(),
+                ) =>
+            {
+                Err(ProtocolError::refused(
+                    "unsafe_project_root",
+                    format!(
+                        "refusing project-scoped operation at `{}`; move into a git repository directory instead of `/` or your home directory",
+                        canon.display()
+                    ),
+                ))
+            }
+            Some(LocalProjectContext::Unregistered(canon))
                 if self.is_registered_project_path(canon)? =>
             {
                 let (proj, _) = self.resolve_or_predict_local_project_id(canon)?;
@@ -5069,7 +5151,7 @@ impl Dispatcher {
                     canon.display()
                 ),
             )),
-            None => Ok(("default".to_string(), Arc::clone(&self.engine))),
+            None => Ok(("default".to_string(), self.active_default_engine())),
         }
     }
 
@@ -5092,14 +5174,20 @@ impl Dispatcher {
                 Ok((proj, eng))
             }
             Some(LocalProjectContext::Unregistered(canon))
-                if self.is_registered_project_path(canon)? =>
+                if !yunta_engine::engine::project_yunta_collides_with_person(
+                    canon,
+                    self.engine.person_root(),
+                ) && !yunta_engine::workflows::is_unsafe_implicit_init_root(
+                    canon,
+                    self.engine.person_root(),
+                ) && self.is_registered_project_path(canon)? =>
             {
                 let (proj, _) = self.resolve_or_predict_local_project_id(canon)?;
                 let eng = self.engine_for_local_root(canon)?;
                 Ok((proj, eng))
             }
             None | Some(LocalProjectContext::Unregistered(_)) => {
-                Ok(("default".to_string(), Arc::clone(&self.engine)))
+                Ok(("default".to_string(), self.active_default_engine()))
             }
         }
     }
@@ -5111,8 +5199,15 @@ impl Dispatcher {
     ) -> Result<(bool, Arc<yunta_engine::engine::Engine>), ProtocolError> {
         if !auth.remote && auth.project.is_none() {
             if let Some(LocalProjectContext::Unregistered(canon)) = local_ctx {
-                if !self.is_registered_project_path(canon)? {
-                    return Ok((false, Arc::clone(&self.engine)));
+                if yunta_engine::engine::project_yunta_collides_with_person(
+                    canon,
+                    self.engine.person_root(),
+                ) || yunta_engine::workflows::is_unsafe_implicit_init_root(
+                    canon,
+                    self.engine.person_root(),
+                ) || !self.is_registered_project_path(canon)?
+                {
+                    return Ok((false, self.active_default_engine()));
                 }
             }
         }
@@ -5126,7 +5221,7 @@ impl Dispatcher {
     ) -> Result<Arc<yunta_engine::engine::Engine>, ProtocolError> {
         let norm = project_id.trim();
         if norm.is_empty() || norm == "default" {
-            return Ok(Arc::clone(&self.engine));
+            return Ok(self.active_default_engine());
         }
         let Some(root) = self
             .engine
@@ -5146,7 +5241,7 @@ impl Dispatcher {
         let canon_root = std::fs::canonicalize(&root_path).unwrap_or(root_path);
         let default_canon = std::fs::canonicalize(self.engine.project_root())
             .unwrap_or_else(|_| self.engine.project_root().to_path_buf());
-        if canon_root == default_canon {
+        if canon_root == default_canon && !self.default_engine_stale.load(Ordering::Acquire) {
             return Ok(Arc::clone(&self.engine));
         }
         if let Ok(guard) = self.project_engines.lock() {
