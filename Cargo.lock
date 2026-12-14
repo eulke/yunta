@@ -7291,6 +7291,7 @@ version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
  "futures-util",
+ "getrandom 0.4.4",
  "globset",
  "jsonrpsee-types",
  "semver",

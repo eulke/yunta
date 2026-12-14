@@ -86,8 +86,12 @@ fn main() -> ExitCode {
                         continue;
                     }
                     if script.expect_codex_config_readable {
-                        let cfg_path = std::env::var("HOME")
-                            .map(|h| PathBuf::from(h).join(".codex/config.toml"))
+                        let cfg_path = std::env::var("CODEX_HOME")
+                            .map(|h| PathBuf::from(h).join("config.toml"))
+                            .or_else(|_| {
+                                std::env::var("HOME")
+                                    .map(|h| PathBuf::from(h).join(".codex/config.toml"))
+                            })
                             .unwrap_or_else(|_| PathBuf::from(".codex/config.toml"));
                         if std::fs::read_to_string(&cfg_path).is_err() {
                             emit(

@@ -18,10 +18,14 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
+use yunta_domain::config::ConfigScope;
 use yunta_domain::event::{Actor, Surface};
 use yunta_domain::id::Timestamp;
+use yunta_domain::merge_queue::MergeQueueItemState;
 use yunta_domain::policy::OrgPolicy;
-use yunta_engine::engine::{load_effective_config, Clock, Engine};
+use yunta_engine::engine::{
+    load_effective_config, sanitize_config_layer_error, Clock, ConfigLayerLoadState, Engine,
+};
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{Method, Role};
@@ -319,16 +323,20 @@ async fn corrupt_config_keeps_daemon_bootable_blocks_runs_and_redacts_remote_pat
     )
     .unwrap();
     assert!(!local_chk.ok);
-    assert!(
-        local_chk
-            .diagnostics
-            .iter()
-            .any(|d| d.rule == "invalid-effort"),
-        "expected invalid-effort diagnostic, got {:?}",
-        local_chk.diagnostics
-    );
+    let effort_diag = local_chk
+        .diagnostics
+        .iter()
+        .find(|d| d.rule == "invalid-effort")
+        .expect("expected invalid-effort diagnostic");
+    for valid_level in ["low", "medium", "high", "xhigh", "max"] {
+        assert!(
+            effort_diag.fix.contains(valid_level),
+            "invalid-effort fix must preserve valid claude effort `{valid_level}`, got: {:?}",
+            effort_diag.fix
+        );
+    }
 
-    // Local `run.preflight` reports ConfigInvalid; `run.start` fails closed with `config_invalid`.
+    // Local `run.preflight` reports ConfigInvalid with preserved fix; `run.start` fails closed.
     let local_pf: PreflightReport = serde_json::from_value(
         call_rpc(
             &disp,
@@ -341,10 +349,22 @@ async fn corrupt_config_keeps_daemon_bootable_blocks_runs_and_redacts_remote_pat
     )
     .unwrap();
     assert!(!local_pf.ok);
-    assert!(local_pf.issues.iter().any(|i| matches!(
-        i.kind,
-        PreflightIssueKind::ConfigInvalid { ref scope, .. } if scope == "project"
-    )));
+    assert!(!local_pf.errors.is_empty());
+    let proj_issue = local_pf
+        .issues
+        .iter()
+        .find(|i| {
+            matches!(
+                i.kind,
+                PreflightIssueKind::ConfigInvalid { ref scope, .. } if scope == "project"
+            )
+        })
+        .expect("expected project ConfigInvalid issue");
+    assert!(
+        proj_issue.fix.contains("xhigh") && proj_issue.fix.contains("max"),
+        "preflight ConfigInvalid must preserve actionable effort fix, got: {:?}",
+        proj_issue.fix
+    );
 
     let start_err = call_rpc(
         &disp,
@@ -387,6 +407,7 @@ async fn corrupt_config_keeps_daemon_bootable_blocks_runs_and_redacts_remote_pat
     )
     .unwrap();
     assert!(!remote_pf.ok);
+    let mut saw_project_invalid = false;
     for issue in &remote_pf.issues {
         if let PreflightIssueKind::ConfigInvalid {
             scope,
@@ -398,6 +419,7 @@ async fn corrupt_config_keeps_daemon_bootable_blocks_runs_and_redacts_remote_pat
             assert!(!path.contains(&host_abs));
             assert!(!path.contains(&person_abs));
             if scope == "project" {
+                saw_project_invalid = true;
                 assert_eq!(path, ".yunta/config.yaml");
             } else {
                 assert_eq!(scope, "server");
@@ -407,6 +429,10 @@ async fn corrupt_config_keeps_daemon_bootable_blocks_runs_and_redacts_remote_pat
             }
         }
     }
+    assert!(
+        saw_project_invalid,
+        "remote run.preflight must include at least one project ConfigInvalid issue"
+    );
 
     let remote_start_err = call_rpc(
         &disp,
@@ -654,12 +680,32 @@ nodes:
     .await
     .unwrap();
     let runs_before_mq = engine.list_runs().unwrap().len();
-    let mq_res = engine.merge_queue_reconcile_next(Some("default")).await;
+    let mq_evicted = engine
+        .merge_queue_reconcile_next(Some("default"))
+        .await
+        .expect(
+            "permanent policy refusal on merge repair must evict cleanly instead of blocking queue",
+        )
+        .expect("evicted merge queue item");
+    assert_eq!(mq_evicted.state, MergeQueueItemState::Evicted);
     assert!(
-        mq_res.is_err(),
-        "merge-repair child run using unpinned auto runner must be refused by Engine.active_policy"
+        mq_evicted
+            .eviction_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("policy_model_pin_required")),
+        "eviction reason must record exact policy rule, got: {:?}",
+        mq_evicted.eviction_reason
     );
     assert_eq!(engine.list_runs().unwrap().len(), runs_before_mq);
+    // Subsequent reconciliation must advance cleanly rather than looping on the refused item.
+    assert!(
+        engine
+            .merge_queue_reconcile_next(Some("default"))
+            .await
+            .unwrap()
+            .is_none(),
+        "queue must advance past evicted item instead of retrying forever"
+    );
 
     // 6. Direct `exec_loop/session.rs` authoritative guard: start a run with a gate under permissive
     //    policy, then tighten `Engine.active_policy` before resolving the gate -> 0 new sessions open!
@@ -1200,4 +1246,372 @@ commands:
     assert!(updated.contains("effort: high"));
     assert!(updated.contains("fallback: [builder]"));
     assert!(updated.contains("cmd: cargo test"));
+}
+
+#[test]
+fn sanitize_config_layer_error_redacts_server_layers_and_project_abs_paths_remotely() {
+    let project_state = ConfigLayerLoadState::Invalid {
+        path: PathBuf::from("/srv/repos/acme/.yunta/config.yaml"),
+        rule: "invalid-effort".to_string(),
+        message: "error in /srv/repos/acme/.yunta/config.yaml: invalid effort".to_string(),
+        fix: Some("edit /srv/repos/acme/.yunta/config.yaml to use low|medium|high".to_string()),
+        line: Some(4),
+        column: Some(12),
+        length: Some(5),
+    };
+    let local_proj = sanitize_config_layer_error(ConfigScope::Project, &project_state, false)
+        .expect("local project error");
+    assert_eq!(local_proj.scope, "project");
+    assert_eq!(local_proj.path, "/srv/repos/acme/.yunta/config.yaml");
+    assert_eq!(local_proj.line, Some(4));
+
+    let remote_proj = sanitize_config_layer_error(ConfigScope::Project, &project_state, true)
+        .expect("remote project error");
+    assert_eq!(remote_proj.scope, "project");
+    assert_eq!(remote_proj.path, ".yunta/config.yaml");
+    assert!(!remote_proj.message.contains("/srv/repos/acme"));
+    assert!(remote_proj
+        .fix
+        .as_deref()
+        .is_some_and(|f| !f.contains("/srv/repos/acme") && f.contains(".yunta/config.yaml")));
+
+    for server_scope in [
+        ConfigScope::Machine,
+        ConfigScope::Person,
+        ConfigScope::Organization,
+    ] {
+        let state = ConfigLayerLoadState::Invalid {
+            path: PathBuf::from("/etc/yunta/config.yaml"),
+            rule: "io".to_string(),
+            message: "permission denied on /etc/yunta/config.yaml".to_string(),
+            fix: Some("chmod 644 /etc/yunta/config.yaml".to_string()),
+            line: Some(1),
+            column: Some(1),
+            length: Some(3),
+        };
+        let remote_srv = sanitize_config_layer_error(server_scope, &state, true)
+            .expect("remote server layer error");
+        assert_eq!(remote_srv.scope, "server");
+        assert_eq!(remote_srv.path, "<redacted>");
+        assert_eq!(remote_srv.rule, "config_invalid");
+        assert_eq!(remote_srv.line, None);
+        assert_eq!(remote_srv.column, None);
+        assert!(!remote_srv.message.contains("/etc/yunta"));
+        assert!(remote_srv
+            .fix
+            .as_deref()
+            .is_some_and(|f| !f.contains("/etc/yunta")));
+    }
+}
+
+#[tokio::test]
+async fn unreadable_config_ingestion_fail_closed_cross_layer_effort_and_missing_runner_errors() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_empty_git_repo(&tmp, "io-and-ingest");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(repo.join(".yunta/workflows")).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::write(
+        repo.join(".yunta/workflows/demo.yaml"),
+        simple_agent_workflow("builder"),
+    )
+    .unwrap();
+
+    let forge = Arc::new(InMemoryForge::new());
+    let engine = Arc::new(
+        Engine::open(
+            repo.clone(),
+            person.clone(),
+            data,
+            forge,
+            fixed_clock(),
+            true,
+        )
+        .unwrap(),
+    );
+    let disp = Dispatcher::new(
+        Arc::clone(&engine),
+        tmp.path().join("yunta.sock"),
+        "local-admin".into(),
+    )
+    .unwrap();
+
+    // 1. Uninitialized repo refuses `ingestion.submit` fail-closed with `project_not_initialized`.
+    let ingest_uninit = call_rpc(
+        &disp,
+        &local_admin(),
+        "ingestion.submit",
+        json!({
+            "envelope": {
+                "source": "github",
+                "external_id": "acme/repo#1",
+                "fingerprint": "fp-uninit",
+                "idempotency_key": "k-uninit",
+                "target": { "project_id": "default", "workflow": "demo", "priority": "normal" },
+                "trigger_actor": { "external_account_id": "alice" },
+                "content_trust": "internal",
+                "payload": {
+                    "title": "Test",
+                    "body_markdown": "Body",
+                    "labels": [],
+                    "acceptance_criteria": [],
+                    "artifacts": []
+                }
+            }
+        }),
+    )
+    .await
+    .expect_err("ingestion.submit must fail closed on uninitialized repo");
+    assert_eq!(ingest_uninit.code, ErrorCode::Refused);
+    assert_eq!(
+        ingest_uninit.rule.as_deref(),
+        Some("project_not_initialized")
+    );
+
+    // 2. Unreadable `.yunta/config.yaml` (directory -> EISDIR) reports `io` / `config_invalid`,
+    //    never silently downgraded to `project_not_initialized`.
+    std::fs::create_dir_all(repo.join(".yunta/config.yaml")).unwrap();
+    let io_chk: WorkflowCheckView = serde_json::from_value(
+        call_rpc(&disp, &local_admin(), "config.check", json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!io_chk.ok);
+    assert!(
+        io_chk.diagnostics.iter().any(|d| d.rule == "io"),
+        "unreadable config.yaml must report `io`, got: {:?}",
+        io_chk.diagnostics
+    );
+    assert!(
+        !io_chk
+            .diagnostics
+            .iter()
+            .any(|d| d.rule == "project_not_initialized"),
+        "unreadable config.yaml must not be reported as project_not_initialized"
+    );
+    let ingest_io = call_rpc(
+        &disp,
+        &local_admin(),
+        "ingestion.submit",
+        json!({
+            "envelope": {
+                "source": "github",
+                "external_id": "acme/repo#2",
+                "fingerprint": "fp-io",
+                "idempotency_key": "k-io",
+                "target": { "project_id": "default", "workflow": "demo", "priority": "normal" },
+                "trigger_actor": { "external_account_id": "alice" },
+                "content_trust": "internal",
+                "payload": {
+                    "title": "Test",
+                    "body_markdown": "Body",
+                    "labels": [],
+                    "acceptance_criteria": [],
+                    "artifacts": []
+                }
+            }
+        }),
+    )
+    .await
+    .expect_err("ingestion.submit must fail closed on unreadable config");
+    assert_eq!(ingest_io.code, ErrorCode::Refused);
+    assert_eq!(ingest_io.rule.as_deref(), Some("config_invalid"));
+    std::fs::remove_dir_all(repo.join(".yunta/config.yaml")).unwrap();
+
+    // 3. Cross-layer custom provider `cli: antigravity` in person config + invalid effort `max` on
+    //    a fallback-only runner in project config is caught by BOTH `config.check` AND `run.preflight`.
+    std::fs::write(
+        person.join("config.yaml"),
+        "version: 1\nproviders:\n  corp-agy:\n    cli: antigravity\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".yunta/config.yaml"),
+        r#"version: 1
+runners:
+  builder:
+    provider: claude
+    fallback: [backup]
+  backup:
+    provider: corp-agy
+    effort: max
+"#,
+    )
+    .unwrap();
+    let cross_chk: WorkflowCheckView = serde_json::from_value(
+        call_rpc(&disp, &local_admin(), "config.check", json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!cross_chk.ok);
+    assert!(
+        cross_chk
+            .diagnostics
+            .iter()
+            .any(|d| d.rule == "invalid-effort" && d.message.contains("backup")),
+        "config.check must catch cross-layer invalid effort on fallback-only runner: {:?}",
+        cross_chk.diagnostics
+    );
+    let cross_pf: PreflightReport = serde_json::from_value(
+        call_rpc(
+            &disp,
+            &local_admin(),
+            "run.preflight",
+            json!({ "workflow": "demo" }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!cross_pf.ok);
+    assert!(
+        cross_pf.issues.iter().any(|i| matches!(
+            &i.kind,
+            PreflightIssueKind::WorkflowInvalid { rule } if rule == "known-names"
+        ) && i.message.contains("backup")),
+        "run.preflight must not drop cross-layer invalid effort from issues: {:?}",
+        cross_pf.issues
+    );
+
+    // 4. Preflight populates `errors` alongside `MissingRunners` and ignores unused `runners` overrides.
+    std::fs::write(
+        repo.join(".yunta/config.yaml"),
+        "version: 1\nrunners:\n  other:\n    provider: claude\n",
+    )
+    .unwrap();
+    let missing_pf: PreflightReport = serde_json::from_value(
+        call_rpc(
+            &disp,
+            &local_admin(),
+            "run.preflight",
+            json!({ "workflow": "demo" }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!missing_pf.ok);
+    assert!(missing_pf
+        .issues
+        .iter()
+        .any(|i| matches!(&i.kind, PreflightIssueKind::MissingRunners { runners } if runners == &vec!["builder".to_string()])));
+    assert!(
+        !missing_pf.errors.is_empty(),
+        "PreflightReport.errors must stay populated whenever MissingRunners blocks preflight"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_models_restricts_live_probes_to_local_or_admin_and_coalesces_concurrent_calls() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = init_empty_git_repo(&tmp, "disc-rbac");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(repo.join(".yunta")).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::write(repo.join(".yunta/config.yaml"), "version: 1\n").unwrap();
+
+    // Install a real executable `codex` spy that logs every spawn and answers `initialize` + `model/list`.
+    let spy_bin = tmp.path().join("spy-bin");
+    std::fs::create_dir_all(&spy_bin).unwrap();
+    let spawn_log = tmp.path().join("codex-spawns.log");
+    let spy_codex = spy_bin.join("codex");
+    let script = format!(
+        r#"#!/bin/sh
+printf 'spawn\n' >> '{}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"serverInfo":{{"name":"spy"}}}}}}\n'
+      ;;
+    *'"method":"model/list"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"data":[{{"id":"gpt-spy-auto","isDefault":true}}],"defaultModel":"gpt-spy-auto"}}}}\n'
+      exit 0
+      ;;
+  esac
+done
+"#,
+        spawn_log.display()
+    );
+    std::fs::write(&spy_codex, script).unwrap();
+    std::fs::set_permissions(&spy_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let forge = Arc::new(InMemoryForge::new());
+    let engine = Arc::new(Engine::open(repo, person, data, forge, fixed_clock(), true).unwrap());
+    engine.set_provider_search_path(format!("{}:/usr/bin:/bin", spy_bin.display()));
+    let disp = Arc::new(
+        Dispatcher::new(engine, tmp.path().join("yunta.sock"), "local-admin".into()).unwrap(),
+    );
+
+    // 1. Remote Viewer AND Remote Runner NEVER spawn the host codex binary.
+    for (role_label, caller) in [("viewer", remote_viewer()), ("runner", remote_runner())] {
+        let cats: Vec<ProviderModelCatalogView> = serde_json::from_value(
+            call_rpc(&disp, &caller, "provider.models", json!({}))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let codex = cats
+            .iter()
+            .find(|c| c.provider == "codex")
+            .expect("codex catalog");
+        assert_eq!(
+            codex.source,
+            ModelDiscoverySource::Unavailable,
+            "remote {role_label} must not trigger live probe on cold cache"
+        );
+        assert!(
+            !spawn_log.exists(),
+            "remote {role_label} must produce ZERO codex subprocess spawns"
+        );
+    }
+
+    // 2. Four concurrent remote Admin calls coalesce into ONE single live probe!
+    let admin = remote_admin();
+    let (r1, r2, r3, r4) = tokio::join!(
+        call_rpc(&disp, &admin, "provider.models", json!({})),
+        call_rpc(&disp, &admin, "provider.models", json!({})),
+        call_rpc(&disp, &admin, "provider.models", json!({})),
+        call_rpc(&disp, &admin, "provider.models", json!({})),
+    );
+    for res in [r1, r2, r3, r4] {
+        let cats: Vec<ProviderModelCatalogView> = serde_json::from_value(res.unwrap()).unwrap();
+        let codex = cats
+            .iter()
+            .find(|c| c.provider == "codex")
+            .expect("codex catalog");
+        assert_eq!(codex.source, ModelDiscoverySource::Live);
+        assert_eq!(codex.default_model.as_deref(), Some("gpt-spy-auto"));
+    }
+    let spawn_count = std::fs::read_to_string(&spawn_log)
+        .expect("admin probe must have spawned spy codex")
+        .lines()
+        .count();
+    assert_eq!(
+        spawn_count, 1,
+        "concurrent admin provider.models calls must share exactly one probe, got {spawn_count}"
+    );
+
+    // 3. Subsequent remote Viewer call receives the warm cached Live catalog with ZERO extra spawns.
+    let warm_viewer: Vec<ProviderModelCatalogView> = serde_json::from_value(
+        call_rpc(&disp, &remote_viewer(), "provider.models", json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let codex_warm = warm_viewer
+        .iter()
+        .find(|c| c.provider == "codex")
+        .expect("codex catalog");
+    assert_eq!(codex_warm.source, ModelDiscoverySource::Live);
+    assert_eq!(
+        std::fs::read_to_string(&spawn_log).unwrap().lines().count(),
+        1
+    );
 }

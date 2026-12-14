@@ -791,10 +791,12 @@ pub fn format_method_output(
             | Method::PackAudit
     ) && val.get("ok").and_then(Value::as_bool) == Some(false);
     let box_exit_code = if method == Method::BoxRun {
-        val.get("exit_code")
-            .and_then(Value::as_i64)
-            .filter(|&code| code != 0)
-            .map(|code| u8::try_from(code).ok().filter(|&c| c != 0).unwrap_or(1))
+        match val.get("exit_code").and_then(Value::as_i64) {
+            Some(0) => None,
+            Some(code) => Some(u8::try_from(code).ok().filter(|&c| c != 0).unwrap_or(1)),
+            // Signal-terminated or unknown exit status from `box.run` must not exit 0.
+            None => Some(1),
+        }
     } else {
         None
     };

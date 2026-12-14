@@ -2126,13 +2126,19 @@ done
         let fake_home = tmp.path().join("home");
         let toolchain_bin = fake_home.join(".local/bin");
         let codex_dir = fake_home.join(".codex");
+        let dotfiles_dir = fake_home.join(".dotfiles");
         std::fs::create_dir_all(&toolchain_bin).unwrap();
         std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::create_dir_all(&dotfiles_dir).unwrap();
+        // Store config.toml behind a dotfile-manager symlink under masked `$HOME` to verify
+        // confined discovery canonicalizes and grants read access to symlinked config targets.
+        let dotfiles_cfg = dotfiles_dir.join("codex.toml");
         std::fs::write(
-            codex_dir.join("config.toml"),
+            &dotfiles_cfg,
             "[model_providers.custom]\nbase_url = \"https://models.example.com/api\"\n",
         )
         .unwrap();
+        symlink(&dotfiles_cfg, codex_dir.join("config.toml")).unwrap();
 
         let fake_codex = double_binary(ProviderKind::Codex);
         let symlinked_codex = toolchain_bin.join("codex");
@@ -2197,7 +2203,7 @@ done
 
         let fail_catalog = discover_codex_models_confined(CodexDiscoveryInput {
             home: fake_home,
-            path_var,
+            path_var: path_var.clone(),
             program_override: None,
             extra_args: vec![
                 "--script".to_string(),
@@ -2215,10 +2221,38 @@ done
         assert!(fail_catalog.note.is_some());
 
         let cache = ModelDiscoveryCache::new();
-        cache.insert_live("codex", None, fail_catalog.clone());
+        let t0 = std::time::Instant::now();
+        let fp = yunta_providers::discovery::binary_fingerprint(
+            std::path::Path::new("codex"),
+            &path_var,
+        );
+        assert!(fp.is_some());
+        cache.insert_live_at("codex", fp.clone(), fail_catalog.clone(), t0);
         let cached = cache
-            .get_live("codex", None)
-            .expect("failed Codex probe must be negative-cached");
+            .get_live_at(
+                "codex",
+                fp.as_ref(),
+                t0 + std::time::Duration::from_secs(
+                    yunta_providers::discovery::MODEL_DISCOVERY_NEG_CACHE_TTL_SECS - 1,
+                ),
+            )
+            .expect("failed Codex probe must be negative-cached within 30s TTL");
         assert_eq!(cached.source, DiscoverySource::Unavailable);
+        assert!(
+            cache
+                .get_live_at(
+                    "codex",
+                    fp.as_ref(),
+                    t0 + std::time::Duration::from_secs(
+                        yunta_providers::discovery::MODEL_DISCOVERY_NEG_CACHE_TTL_SECS
+                    ),
+                )
+                .is_none(),
+            "negative cache entry must expire after 30s TTL"
+        );
+        assert!(
+            cache.get_live_at("codex", None, t0).is_none(),
+            "binary fingerprint mismatch must invalidate cached entry"
+        );
     }
 }

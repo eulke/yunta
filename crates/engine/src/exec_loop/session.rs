@@ -509,6 +509,7 @@ pub(crate) struct OpenTaskSession {
     session_id: SessionId,
     runner_name: String,
     provider_id: yunta_domain::id::ProviderId,
+    is_auto_model: bool,
     recorded_model: String,
     model_resolved_logged: bool,
     writes_tree: bool,
@@ -757,20 +758,20 @@ impl OpenTaskSession {
                             engine.record_observed_provider_models(
                                 self.provider_id.as_str(),
                                 Some(trimmed),
+                                self.is_auto_model,
                                 &[],
                             );
                             if !self.model_resolved_logged && self.recorded_model != trimmed {
-                                self.recorded_model = trimmed.to_string();
-                                self.model_resolved_logged = true;
-                                // best-effort: record concrete resolved model ID once per session.
-                                let _ = engine.append_next_event(
+                                engine.append_next_event(
                                     &self.inv.run_id,
                                     Actor::engine(),
                                     EventBody::SessionModelResolved {
                                         session: self.session_id.clone(),
                                         model: trimmed.to_string(),
                                     },
-                                );
+                                )?;
+                                self.recorded_model = trimmed.to_string();
+                                self.model_resolved_logged = true;
                             }
                         }
                     }
@@ -1173,6 +1174,21 @@ pub(crate) async fn run_confined_session(
     let mut handover: Option<HandoverDigest> = None;
     let mut last_stop_reason = RunStopReason::QuotaExhausted;
 
+    let active_policy = engine.active_policy();
+    // Enforce organization policy on the primary runner before materializing knowledge to disk.
+    if let (Some(pol), Some(first_runner)) = (active_policy.as_ref(), inv.runners.first()) {
+        if let Err((rule, msg)) = pol.check_provider_and_model(
+            first_runner.provider_id.as_str(),
+            first_runner.model.as_deref(),
+        ) {
+            return Ok(VisitOutcome::Failed(Failure::Session {
+                cause: DomainSessionFailureCause::RefusedFinal {
+                    detail: format!("[{rule}] {msg}"),
+                },
+            }));
+        }
+    }
+
     // Materialize authorized project/org knowledge once into `runs/<run>/ro/knowledge.md`.
     let knowledge_ro_dir = engine
         .data_dir()
@@ -1202,7 +1218,6 @@ pub(crate) async fn run_confined_session(
         .is_ok_and(|sources| !sources.is_empty())
         || (!inv.knowledge_rag.is_empty() && engine.rag().sources().is_ok_and(|s| !s.is_empty()));
 
-    let active_policy = engine.active_policy();
     let redaction_patterns = active_policy
         .as_ref()
         .map_or(&[][..], |p| p.redaction_patterns.as_slice());
@@ -1999,6 +2014,7 @@ pub(crate) async fn run_confined_session(
             engine.record_observed_provider_models(
                 runner.provider_id.as_str(),
                 initial_resolved_model.as_deref(),
+                runner.model.is_none(),
                 &observed_available_models,
             );
             let opened_model = initial_resolved_model
@@ -2070,6 +2086,7 @@ pub(crate) async fn run_confined_session(
                 session_id,
                 runner_name: runner.name.clone(),
                 provider_id: runner.provider_id.clone(),
+                is_auto_model: runner.model.is_none(),
                 recorded_model: opened_model,
                 model_resolved_logged: initial_resolved_model.is_some(),
                 writes_tree,

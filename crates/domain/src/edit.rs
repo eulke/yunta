@@ -1025,15 +1025,35 @@ permissions:
 
         let names: Vec<&str> = detected.iter().map(|(n, _)| n.as_str()).collect();
         let migrated = migrate_config_remove_pinned_models(cfg, &names).expect("migrate");
-        assert!(migrated.contains("# Team header comment"));
-        assert!(migrated.contains("# keep inline comment"));
-        assert!(migrated.contains("# Primary builder runner"));
-        assert!(migrated.contains("effort: high"));
-        assert!(migrated.contains("fallback: [reviewer]"));
-        assert!(migrated.contains("model: claude-opus-custom-pin"));
-        assert!(!migrated.contains("claude-sonnet-4-6"));
-        assert!(!migrated.contains("claude-haiku-4-5"));
-        assert!(!migrated.contains("gpt-5.3-codex"));
+        let expected = r#"# Team header comment
+version: 1
+
+commands:
+  test: "cargo test" # keep inline comment
+
+runners:
+  # Primary builder runner
+  builder:
+    provider: claude
+    effort: high
+    fallback: [reviewer]
+  triage:
+    provider: claude
+    effort: low
+  reviewer:
+    provider: codex
+  custom:
+    provider: claude
+    model: claude-opus-custom-pin
+
+permissions:
+  read:
+    allow: ["~/.cargo"]
+"#;
+        assert_eq!(
+            migrated, expected,
+            "CST migration must remove only starter pinned `model:` lines while preserving every comment, blank line, ordering, and custom pin byte-for-byte"
+        );
         assert!(detect_prior_starter_pinned_models(&migrated).is_empty());
 
         let reparsed = crate::config::parse_config(&migrated, crate::config::ConfigScope::Project)

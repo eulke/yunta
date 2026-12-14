@@ -1566,11 +1566,13 @@ impl Dispatcher {
                     )
                 });
                 if !has_config_blocker {
-                    let cfg = target_engine.load_config();
+                    let cfg = (*target_engine
+                        .load_config_report_scoped(!auth.remote)
+                        .effective)
+                        .clone();
                     let runners = self.referenced_runners_for_workflow(
                         &target_engine,
                         &p.workflow,
-                        &p.runners,
                         &cfg,
                         !auth.remote,
                     );
@@ -1612,7 +1614,6 @@ impl Dispatcher {
                 let runners = self.referenced_runners_for_workflow(
                     &target_engine,
                     &p.workflow,
-                    &p.runners,
                     &cfg,
                     !auth.remote,
                 );
@@ -1680,7 +1681,6 @@ impl Dispatcher {
                         self.referenced_runners_for_workflow(
                             &eng,
                             r.workflow.as_str(),
-                            &BTreeMap::new(),
                             &cfg,
                             !auth.remote,
                         )
@@ -2039,10 +2039,10 @@ impl Dispatcher {
             }
             "provider.list" | "provider.status" => to_val(self.engine.provider_statuses()),
             "provider.models" => {
-                // Remote `Viewer` callers receive cached/passive results only and never trigger
-                // host discovery subprocesses on demand.
+                // Only local callers and remote `Admin` callers may trigger host Codex discovery
+                // probes; all other remote roles receive cached or passively observed results only.
                 let allow_live_probe =
-                    !(auth.remote && auth.role == yunta_protocol::methods::Role::Viewer);
+                    !auth.remote || auth.role == yunta_protocol::methods::Role::Admin;
                 let gw_cfg = self.gateway.snapshot();
                 let gateway_host = if gw_cfg.enabled && gw_cfg.serves_provider_kind("codex") {
                     extract_endpoint_host(&gw_cfg.upstream_endpoint)
@@ -2051,7 +2051,7 @@ impl Dispatcher {
                 };
                 let catalogs = self
                     .engine
-                    .discover_provider_models(allow_live_probe, gateway_host)
+                    .discover_provider_models(allow_live_probe, auth.remote, gateway_host)
                     .await;
                 to_val(catalogs)
             }
@@ -2197,12 +2197,14 @@ impl Dispatcher {
                             state,
                             auth.remote,
                         ) {
-                            let fix = if sanitized.scope == "server" {
-                                "contact a server administrator to repair the server configuration"
-                                    .to_string()
-                            } else {
-                                "fix configuration YAML syntax or key".to_string()
-                            };
+                            let fix = sanitized.fix.unwrap_or_else(|| {
+                                if sanitized.scope == "server" {
+                                    "contact a server administrator to repair the server configuration"
+                                        .to_string()
+                                } else {
+                                    "fix configuration YAML syntax or key".to_string()
+                                }
+                            });
                             diagnostics.push(WorkflowDiagnosticView {
                                 rule: sanitized.rule,
                                 message: format!("{}: {}", sanitized.path, sanitized.message),
@@ -2213,19 +2215,49 @@ impl Dispatcher {
                             });
                         }
                     }
-                    if diagnostics.is_empty()
-                        && (p.scope.is_none()
-                            || scope == yunta_domain::config::ConfigScope::Project)
-                        && !report.is_project_initialized()
-                    {
-                        diagnostics.push(WorkflowDiagnosticView {
-                            rule: "project_not_initialized".to_string(),
-                            message: "repository is not initialized (missing `.yunta/config.yaml` and no configured runners)".to_string(),
-                            fix: "run `yunta init` to configure runners and commands".to_string(),
-                            line: None,
-                            column: None,
-                            length: None,
-                        });
+                    if p.scope.is_none() || scope == yunta_domain::config::ConfigScope::Project {
+                        // Validate merged cross-layer runner efforts (for example a runner in
+                        // project config referencing a custom provider `cli:` declared in another
+                        // layer, including fallback-only runners).
+                        for (runner_name, runner) in &report.effective.runners {
+                            if let Some(ref effort) = runner.effort {
+                                let known_cli = report
+                                    .effective
+                                    .providers
+                                    .get(&runner.provider)
+                                    .and_then(|p| p.cli);
+                                if let Err((message, fix)) =
+                                    yunta_domain::config::validate_runner_effort(
+                                        runner.provider.as_str(),
+                                        known_cli,
+                                        effort,
+                                    )
+                                {
+                                    diagnostics.push(WorkflowDiagnosticView {
+                                        rule: "invalid-effort".to_string(),
+                                        message: format!("runner `{runner_name}`: {message}"),
+                                        fix,
+                                        line: None,
+                                        column: None,
+                                        length: None,
+                                    });
+                                }
+                            }
+                        }
+                        if !matches!(
+                            report.project,
+                            yunta_engine::engine::ConfigLayerLoadState::Invalid { .. }
+                        ) && !report.is_project_initialized()
+                        {
+                            diagnostics.push(WorkflowDiagnosticView {
+                                rule: "project_not_initialized".to_string(),
+                                message: "repository is not initialized (missing `.yunta/config.yaml` and no configured runners)".to_string(),
+                                fix: "run `yunta init` to configure runners and commands".to_string(),
+                                line: None,
+                                column: None,
+                                length: None,
+                            });
+                        }
                     }
                 }
                 to_val(WorkflowCheckView {
@@ -2234,13 +2266,6 @@ impl Dispatcher {
                 })
             }
             "config.save" => {
-                if auth.role != yunta_protocol::methods::Role::Admin {
-                    return Err(ProtocolError::new(
-                        ErrorCode::Forbidden,
-                        Some("config_save_admin_required"),
-                        "saving configuration requires the `admin` role",
-                    ));
-                }
                 let p: ConfigSaveParams = parse_params(params)?;
                 let (scope, path) = match p.scope.as_str() {
                     "person" => {
@@ -2258,13 +2283,6 @@ impl Dispatcher {
                     }
                     "project" => {
                         if auth.remote {
-                            if auth.role != yunta_protocol::methods::Role::Admin {
-                                return Err(ProtocolError::new(
-                                    ErrorCode::Forbidden,
-                                    Some("remote_project_config_admin_required"),
-                                    "remote project configuration updates require the `admin` role",
-                                ));
-                            }
                             if let Some(scoped) = auth.project.as_deref() {
                                 if scoped != "default" {
                                     return Err(ProtocolError::new(
@@ -3456,20 +3474,22 @@ impl Dispatcher {
         } else {
             let root_engine = Arc::clone(&self.engine);
             let env_for_route = p.envelope.clone();
+            let allow_person = !auth.remote;
+            let is_remote = auth.remote;
             let (raw_cfg, cfg_rev, resolved_project, resolved_wf, resolved_prio) =
                 tokio::task::spawn_blocking(move || {
-                    let (raw_cfg, cfg_rev) = root_engine.load_raw_config_with_rev_arc();
+                    let report = root_engine.validate_config_for_start(allow_person, is_remote)?;
                     let (proj, wf, prio, _) =
                         yunta_engine::engine::Engine::resolve_envelope_with_config(
-                            &raw_cfg,
+                            &report.effective,
                             &env_for_route,
                         );
-                    (raw_cfg, cfg_rev, proj, wf, prio)
+                    Ok::<_, ProtocolError>((report.effective, report.revision, proj, wf, prio))
                 })
                 .await
                 .map_err(|e| {
                     ProtocolError::new(ErrorCode::Internal, Some("runtime"), e.to_string())
-                })?;
+                })??;
             let target_engine = self.engine_for_project(&resolved_project)?;
             let same_engine = target_engine.project_root() == self.engine.project_root();
             if !same_engine {
@@ -3479,8 +3499,21 @@ impl Dispatcher {
                 }
                 p.envelope.target.priority = resolved_prio;
             }
+            let target_validated = if same_engine {
+                (Arc::clone(&raw_cfg), cfg_rev)
+            } else {
+                let target_clone = Arc::clone(&target_engine);
+                tokio::task::spawn_blocking(move || {
+                    let rep = target_clone.validate_config_for_start(allow_person, is_remote)?;
+                    Ok::<_, ProtocolError>((rep.effective, rep.revision))
+                })
+                .await
+                .map_err(|e| {
+                    ProtocolError::new(ErrorCode::Internal, Some("runtime"), e.to_string())
+                })??
+            };
             if active_policy.is_some() {
-                let cfg = target_engine.load_config();
+                let cfg = (*target_validated.0).clone();
                 let wf_name = resolved_wf.trim();
                 let runners = if wf_name.is_empty() {
                     None
@@ -3488,7 +3521,6 @@ impl Dispatcher {
                     self.referenced_runners_for_workflow(
                         &target_engine,
                         wf_name,
-                        &BTreeMap::new(),
                         &cfg,
                         !auth.remote,
                     )
@@ -3501,7 +3533,7 @@ impl Dispatcher {
                     now_epoch_ms(),
                 )?;
             }
-            let preloaded = same_engine.then_some((raw_cfg, cfg_rev));
+            let preloaded = Some(target_validated);
             target_engine
                 .ingest_work_item_with_config_scoped(
                     &p,
@@ -3776,7 +3808,6 @@ impl Dispatcher {
         &self,
         engine: &yunta_engine::engine::Engine,
         workflow_name: &str,
-        overrides: &BTreeMap<String, yunta_domain::id::RunnerName>,
         cfg: &yunta_domain::config::Config,
         allow_person: bool,
     ) -> Option<Vec<String>> {
@@ -3792,10 +3823,6 @@ impl Dispatcher {
         let mut visited_wfs: BTreeSet<String> = BTreeSet::from([workflow_name.to_string()]);
         let mut runner_queue: VecDeque<String> = VecDeque::new();
 
-        for ovr in overrides.values() {
-            runner_queue.push_back(ovr.as_str().to_string());
-        }
-
         while let Some(wf) = wf_queue.pop_front() {
             let default_runner = wf
                 .defaults
@@ -3805,29 +3832,22 @@ impl Dispatcher {
                 .or_else(|| cfg.runners.keys().next().map(|r| r.as_str().to_string()))
                 .unwrap_or_else(|| "claude".to_string());
 
-            for (node_id, node) in &wf.nodes {
+            for node in wf.nodes.values() {
                 match &node.kind {
                     NodeKind::Agent(agent) => {
-                        if let Some(ovr) = overrides.get(node_id.as_str()) {
-                            runner_queue.push_back(ovr.as_str().to_string());
-                        } else if !agent.runners.is_empty() {
+                        if !agent.runners.is_empty() {
                             for r in &agent.runners {
-                                let eff = overrides.get(r.as_str()).unwrap_or(r);
-                                runner_queue.push_back(eff.as_str().to_string());
+                                runner_queue.push_back(r.as_str().to_string());
                             }
                         } else if let Some(ref r) = agent.runner {
-                            let eff = overrides.get(r.as_str()).unwrap_or(r);
-                            runner_queue.push_back(eff.as_str().to_string());
+                            runner_queue.push_back(r.as_str().to_string());
                         } else {
                             runner_queue.push_back(default_runner.clone());
                         }
                     }
                     NodeKind::Tasks(tasks) => {
-                        if let Some(ovr) = overrides.get(node_id.as_str()) {
-                            runner_queue.push_back(ovr.as_str().to_string());
-                        } else if let Some(ref r) = tasks.runner {
-                            let eff = overrides.get(r.as_str()).unwrap_or(r);
-                            runner_queue.push_back(eff.as_str().to_string());
+                        if let Some(ref r) = tasks.runner {
+                            runner_queue.push_back(r.as_str().to_string());
                         } else {
                             runner_queue.push_back(default_runner.clone());
                         }
@@ -3923,13 +3943,8 @@ impl Dispatcher {
         remote: bool,
     ) -> Result<ScheduleFireResult, ProtocolError> {
         let cfg = self.engine.load_config();
-        let runners = self.referenced_runners_for_workflow(
-            &self.engine,
-            &entry.workflow,
-            &BTreeMap::new(),
-            &cfg,
-            !remote,
-        );
+        let runners =
+            self.referenced_runners_for_workflow(&self.engine, &entry.workflow, &cfg, !remote);
         self.policy.check_run_start_for_project_with_runners(
             "default",
             &cfg,
@@ -4255,7 +4270,6 @@ impl Dispatcher {
                     let runners = self.referenced_runners_for_workflow(
                         &target_engine,
                         &stage.workflow,
-                        &BTreeMap::new(),
                         &cfg,
                         !auth.remote,
                     );
@@ -4525,7 +4539,6 @@ impl Dispatcher {
             let runners = self.referenced_runners_for_workflow(
                 &target_engine,
                 &stage_spec.workflow,
-                &BTreeMap::new(),
                 &cfg,
                 !remote,
             );

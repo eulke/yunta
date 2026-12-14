@@ -22,7 +22,6 @@ use std::time::{Duration, Instant, SystemTime};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use yunta_domain::policy::{NetworkCeiling, OrgPolicy};
-use yunta_domain::rag::is_non_global_ip;
 use yunta_sandbox::confinement::{
     canonicalize_best_effort, wrap_command, Confinement, Network, ResourceLimits,
 };
@@ -36,13 +35,13 @@ use crate::transport::{
     bounded_line_reader, parse_jsonrpc_line, IncomingJsonRpc, JsonRpcClient, StdioWriter,
 };
 
-/// Maximum wall-clock timeout in milliseconds for one confined Codex `model/list` probe.
+/// 3 s wall-clock cap keeps interactive doctor and model-picker calls responsive while giving local Codex startup enough headroom.
 pub const MODEL_DISCOVERY_TIMEOUT_MS: u64 = 3_000;
 
-/// Positive discovery cache TTL in seconds before re-probing a live provider catalog.
+/// 5-minute positive cache TTL balances fresh provider catalog visibility against avoiding repeated confined CLI spawns.
 pub const MODEL_DISCOVERY_CACHE_TTL_SECS: u64 = 300;
 
-/// Negative discovery cache TTL in seconds after a failed or unavailable probe to avoid spawn storms.
+/// 30 s negative cache TTL dampens spawn storms after a failed probe while recovering promptly once a user installs or logs into Codex.
 pub const MODEL_DISCOVERY_NEG_CACHE_TTL_SECS: u64 = 30;
 
 /// Built-in Codex API and OAuth hostnames permitted when confined discovery needs network egress.
@@ -52,17 +51,24 @@ pub const CODEX_BUILTIN_DISCOVERY_HOSTS: &[&str] =
 /// Built-in rolling model aliases supported by Claude Code without probing the host binary.
 pub const CLAUDE_ROLLING_ALIASES: &[&str] = &["sonnet", "opus", "haiku"];
 
-/// Maximum bytes read from `~/.codex/config.toml` when extracting custom `model_provider` hosts.
+/// 256 KiB read cap bounds host config parsing during discovery while remaining well above real `~/.codex/config.toml` files.
 const MAX_CODEX_CONFIG_BYTES: usize = 256 * 1024;
 
-/// Maximum first-line bytes inspected when detecting a script interpreter shebang (`#!/usr/bin/env ...`).
+/// 256-byte prefix matches typical kernel interpreter line limits so shebang inspection never scans full binaries.
 const MAX_SHEBANG_BYTES: usize = 256;
 
-/// Canonicalized provider binary and any `$HOME`-resident toolchain directories that must be
-/// explicitly marked readable inside OS confinement (never including `$HOME` itself).
+/// 16 random bytes (128 bits of entropy) prevents local processes from guessing the per-probe loopback proxy credential.
+const DISCOVERY_PROXY_TOKEN_BYTES: usize = 16;
+
+/// Resolved provider binary preserving the `PATH` launch path for shim managers alongside
+/// its canonical target and tight `$HOME`-resident toolchain directories (never `$HOME` itself).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedProviderBinary {
-    pub executable: PathBuf,
+    /// Located executable path to invoke so shim managers (such as Volta and mise) observe the expected `argv[0]`.
+    pub launch_path: PathBuf,
+    /// Canonicalized target path after symlink resolution, added to OS confinement read grants.
+    pub canonical_path: PathBuf,
+    /// Tight `$HOME`-resident toolchain directories needed to read the executable and its interpreter.
     pub readable_toolchain_dirs: Vec<PathBuf>,
 }
 
@@ -104,16 +110,18 @@ pub struct CodexDiscoveryInput {
     pub upstream_proxy: Option<String>,
 }
 
-/// Binary location + modification timestamp used to invalidate cached discovery entries when a CLI upgrades.
+/// Binary launch + canonical path and modification timestamps used to invalidate cached discovery entries when a CLI upgrades.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BinaryFingerprint {
-    pub path: PathBuf,
-    pub modified: Option<SystemTime>,
+    pub launch_path: PathBuf,
+    pub launch_modified: Option<SystemTime>,
+    pub canonical_path: PathBuf,
+    pub canonical_modified: Option<SystemTime>,
 }
 
-/// Resolves `program` against `path_var`, canonicalizes symlinks, and collects minimal
-/// `$HOME`-resident toolchain directories (for example `~/.local/bin`, `~/.cargo/bin`,
-/// `~/.nvm/versions/node/<ver>`) so confined providers installed under `$HOME` can execute.
+/// Resolves `program` against `path_var`, preserving the located `launch_path` for shim managers
+/// (Volta, mise, asdf) while collecting its canonical symlink target and tight `$HOME`-resident
+/// toolchain directories (such as `~/.local/bin`, `~/.cargo/bin`, `~/.nvm/versions/node/<ver>`).
 #[must_use]
 pub fn resolve_provider_binary(
     program: &Path,
@@ -139,13 +147,15 @@ pub fn resolve_provider_binary(
     }
 
     Some(ResolvedProviderBinary {
-        executable: canonical,
+        launch_path: located,
+        canonical_path: canonical,
         readable_toolchain_dirs: dirs.into_iter().collect(),
     })
 }
 
-/// Resolves the canonical executable path to pass to `wrap_command` for a provider session,
-/// honoring `program_override` when supplied and falling back to `binary` when not found on `PATH`.
+/// Resolves the executable launch path to pass to `wrap_command` for a provider session,
+/// honoring `program_override` when supplied, preserving shim paths (Volta/mise) so `argv[0]`
+/// stays intact, and falling back to `binary` when not found on `PATH`.
 #[must_use]
 pub fn resolve_session_program(
     program_override: Option<&Path>,
@@ -166,22 +176,27 @@ pub fn resolve_session_program(
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"));
     resolve_provider_binary(Path::new(binary), path_var, &home)
-        .map(|r| r.executable)
+        .map(|r| r.launch_path)
         .unwrap_or_else(|| PathBuf::from(binary))
 }
 
-/// Computes a lightweight [`BinaryFingerprint`] for `binary` against `path_var` so discovery
-/// caches invalidate automatically when a CLI binary is upgraded or moved.
+/// Computes a lightweight [`BinaryFingerprint`] for `binary` against `path_var` covering both
+/// the located shim/launch path and its canonical target so upgrades always invalidate the cache.
 #[must_use]
 pub fn binary_fingerprint(program: &Path, path_var: &str) -> Option<BinaryFingerprint> {
     let located = locate_binary(program, path_var)?;
     let canonical = canonicalize_best_effort(&located);
-    let modified = std::fs::metadata(&canonical)
+    let launch_modified = std::fs::symlink_metadata(&located)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let canonical_modified = std::fs::metadata(&canonical)
         .ok()
         .and_then(|m| m.modified().ok());
     Some(BinaryFingerprint {
-        path: canonical,
-        modified,
+        launch_path: located,
+        launch_modified,
+        canonical_path: canonical,
+        canonical_modified,
     })
 }
 
@@ -271,29 +286,61 @@ fn collect_home_toolchain_dir(
     }
 
     let comp_strs: Vec<&str> = comps.iter().map(String::as_str).collect();
-    let chosen = match comp_strs.as_slice() {
-        // Node/toolchain version managers: allow the specific installed runtime root
-        // (e.g. `~/.nvm/versions/node/n22`) so sibling `lib/node_modules` stay readable.
+    let chosen: Option<PathBuf> = match comp_strs.as_slice() {
+        // Node version manager: grant only the specific installed version tree so sibling
+        // `lib/node_modules` remain readable without exposing other versions or `~/.nvm`.
         [first @ ".nvm", second @ "versions", third, fourth, ..] => {
-            base.join(first).join(second).join(third).join(fourth)
+            Some(base.join(first).join(second).join(third).join(fourth))
         }
-        [first @ (".fnm" | ".volta" | ".asdf" | ".mise" | ".bun" | ".cargo" | ".npm-global"
-        | ".pnpm-global" | ".yarn"), ..] => base.join(first),
-        [first @ ".local", second @ "share", third, ..] => {
-            base.join(first).join(second).join(third)
+        // Cargo: grant strictly `~/.cargo/bin` so `~/.cargo/credentials.toml` stays unreadable.
+        [first @ ".cargo", second @ "bin", ..] => Some(base.join(first).join(second)),
+        [first @ ".local", second @ "bin", ..] => Some(base.join(first).join(second)),
+        [first @ ".local", second @ "share", third @ ("mise" | "fnm" | "volta" | "asdf" | "pnpm" | "npm" | "bun" | "claude"
+        | "codex"), fourth, ..] => Some(base.join(first).join(second).join(third).join(fourth)),
+        // Other toolchain managers: grant only executable/runtime subtrees, never top-level dirs
+        // that may hold credentials or unrelated config files.
+        [first @ ".volta", second @ ("bin" | "tools"), ..]
+        | [first @ ".fnm", second @ ("aliases" | "node-versions" | "current"), ..]
+        | [first @ (".asdf" | ".mise"), second @ ("shims" | "installs"), ..]
+        | [first @ ".bun", second @ ("bin" | "install"), ..]
+        | [first @ (".npm-global" | ".pnpm-global"), second @ ("bin" | "lib"), ..]
+        | [first @ ".yarn", second @ ("bin" | "global"), ..] => Some(base.join(first).join(second)),
+        // Never grant a direct child of `$HOME` (such as `~/.config`) or credential directories.
+        // Only grant a nested `.../bin` parent directory outside sensitive dotfiles; all other
+        // executables rely on their explicit file-path grants (`launch_path` and `canonical_path`).
+        [first, ..]
+            if comps.len() >= 3
+                && !matches!(
+                    *first,
+                    ".config"
+                        | ".ssh"
+                        | ".aws"
+                        | ".gnupg"
+                        | ".kube"
+                        | ".docker"
+                        | ".cargo"
+                        | ".codex"
+                        | ".claude"
+                        | ".gemini"
+                )
+                && comp_strs.get(comp_strs.len().saturating_sub(2)) == Some(&"bin") =>
+        {
+            path.parent()
+                .filter(|p| *p != home && *p != canon_home)
+                .map(Path::to_path_buf)
         }
-        [first @ ".local", second, ..] => base.join(first).join(second),
-        [first, ..] => path
-            .parent()
-            .filter(|p| *p != home && *p != canon_home)
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| base.join(first)),
-        [] => return,
+        _ => None,
     };
 
-    if chosen != home && chosen != canon_home {
-        out.insert(chosen);
+    if let Some(dir) = chosen {
+        if dir != home && dir != canon_home {
+            out.insert(dir);
+        }
     }
+}
+
+fn normalize_hostname(raw: &str) -> String {
+    raw.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// Parses custom `model_provider` hostnames strictly from a user's `~/.codex/config.toml`
@@ -331,7 +378,7 @@ fn extract_safe_public_hostname(raw_url: &str) -> Option<String> {
     if !matches!(parsed.scheme(), "https" | "http") {
         return None;
     }
-    let host = parsed.host_str()?.trim().to_ascii_lowercase();
+    let host = normalize_hostname(parsed.host_str()?);
     if host.is_empty()
         || host == "localhost"
         || host.ends_with(".local")
@@ -339,25 +386,22 @@ fn extract_safe_public_hostname(raw_url: &str) -> Option<String> {
     {
         return None;
     }
-    // Reject all IP literals (private, loopback, link-local, metadata, or raw public IPs).
+    // Reject every IP literal (private, loopback, link-local, metadata, and raw public IPs).
     let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
-        if is_non_global_ip(ip) {
-            return None;
-        }
+    if unbracketed.parse::<std::net::IpAddr>().is_ok() {
         return None;
     }
     Some(host)
 }
 
 fn host_matches_deny(host: &str, deny_pattern: &str) -> bool {
-    let h = host.trim().to_ascii_lowercase();
-    let p = deny_pattern.trim().to_ascii_lowercase();
-    if p.is_empty() {
+    let h = normalize_hostname(host);
+    let p = normalize_hostname(deny_pattern);
+    if h.is_empty() || p.is_empty() {
         return false;
     }
     if let Some(suffix) = p.strip_prefix("*.") {
-        h == suffix || h.ends_with(&format!(".{suffix}"))
+        !suffix.is_empty() && (h == suffix || h.ends_with(&format!(".{suffix}")))
     } else {
         h == p
     }
@@ -378,12 +422,11 @@ pub fn allowed_codex_discovery_hosts(
 ) -> Vec<String> {
     let mut allowed: BTreeSet<String> = CODEX_BUILTIN_DISCOVERY_HOSTS
         .iter()
-        .map(|h| (*h).to_string())
+        .map(|h| normalize_hostname(h))
         .collect();
     if let Some(gw) = gateway_host
-        .map(str::trim)
+        .map(normalize_hostname)
         .filter(|h| !h.is_empty())
-        .map(str::to_ascii_lowercase)
     {
         allowed.insert(gw);
     }
@@ -415,8 +458,17 @@ pub fn allowed_codex_discovery_hosts(
 /// attaching `observed_default` when a live session has reported its concrete resolved model.
 #[must_use]
 pub fn claude_model_catalog(observed_default: Option<String>) -> DiscoveredProviderModels {
+    claude_model_catalog_for("claude", observed_default)
+}
+
+/// Builds the static rolling-alias model catalog for a Claude-backed provider ID (zero subprocess spawns).
+#[must_use]
+pub fn claude_model_catalog_for(
+    provider: &str,
+    observed_default: Option<String>,
+) -> DiscoveredProviderModels {
     DiscoveredProviderModels {
-        provider: "claude".to_string(),
+        provider: provider.to_string(),
         source: DiscoverySource::RollingAliases,
         supports_auto: true,
         default_model: observed_default,
@@ -510,7 +562,10 @@ pub async fn discover_codex_models_confined(
             };
         }
         Ok(_) => {}
-        Err(offline_err) if allowed_hosts.is_empty() => {
+        Err(offline_err)
+            if allowed_hosts.is_empty()
+                || offline_err.starts_with("confined codex discovery unavailable:") =>
+        {
             return DiscoveredProviderModels {
                 provider: "codex".to_string(),
                 source: DiscoverySource::Unavailable,
@@ -537,7 +592,19 @@ pub async fn discover_codex_models_confined(
         };
     }
 
-    let token = format!("codex-disc-{}", std::process::id());
+    let token = match random_discovery_proxy_token() {
+        Ok(tok) => tok,
+        Err(err) => {
+            return DiscoveredProviderModels {
+                provider: "codex".to_string(),
+                source: DiscoverySource::Unavailable,
+                supports_auto: true,
+                default_model: None,
+                models: Vec::new(),
+                note: Some(err),
+            };
+        }
+    };
     let proxy_cfg = ProxyConfig {
         token,
         allowed_hosts: allowed_hosts.into_iter().collect(),
@@ -548,7 +615,8 @@ pub async fn discover_codex_models_confined(
         host_overrides: BTreeMap::new(),
         upstream_proxy: input.upstream_proxy.clone(),
     };
-    let proxy = match bind_discovery_proxy(temp_dir.path(), proxy_cfg).await {
+    let proxy = match bind_discovery_proxy(temp_dir.path(), input.external_sandbox, proxy_cfg).await
+    {
         Ok(p) => p,
         Err(err) => {
             return DiscoveredProviderModels {
@@ -607,6 +675,19 @@ pub async fn discover_codex_models_confined(
     }
 }
 
+fn random_discovery_proxy_token() -> Result<String, String> {
+    let mut bytes = [0u8; DISCOVERY_PROXY_TOKEN_BYTES];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| format!("failed to generate discovery proxy token: {e}"))?;
+    let mut hex = String::with_capacity(DISCOVERY_PROXY_TOKEN_BYTES * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        // best-effort: formatting bytes into an in-memory String is infallible.
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(format!("codex-disc-{hex}"))
+}
+
 #[allow(clippy::type_complexity)]
 fn prepare_codex_discovery(
     input: &CodexDiscoveryInput,
@@ -629,25 +710,61 @@ fn prepare_codex_discovery(
     std::fs::create_dir_all(&codex_home)
         .map_err(|e| format!("cannot create ephemeral codex discovery home: {e}"))?;
 
-    // Symlink read-only user Codex metadata files into the ephemeral writable `CODEX_HOME`
+    let canon_home = canonicalize_best_effort(&input.home);
+    let raw_codex_dir = input.home.join(".codex");
+    let host_codex_dir = canonicalize_best_effort(&raw_codex_dir);
+    let codex_dir_safe = host_codex_dir != input.home
+        && host_codex_dir != canon_home
+        && !canon_home.starts_with(&host_codex_dir)
+        && !input.home.starts_with(&host_codex_dir);
+
+    let mut readable = vec![temp_dir.path().to_path_buf()];
+    if codex_dir_safe {
+        readable.push(raw_codex_dir);
+        readable.push(host_codex_dir.clone());
+    }
+
+    // Expose read-only user Codex metadata files inside the ephemeral writable `CODEX_HOME`
     // so `codex app-server` can initialize its throwaway runtime DB inside `temp_dir` without
     // ever writing to host `~/.codex` or copying credentials onto `/tmp`.
-    let host_codex_dir = canonicalize_best_effort(&input.home.join(".codex"));
-    #[cfg(unix)]
-    for name in ["config.toml", "models_cache.json", "auth.json"] {
-        let src = host_codex_dir.join(name);
-        if src.is_file() {
+    // When individual files (such as `~/.codex/config.toml`) are dotfile-manager symlinks,
+    // canonicalize each file target and grant read access to that exact target file.
+    if codex_dir_safe {
+        let names: &[&str] = if input.external_sandbox {
+            // In external sandbox mode there is no OS read-only mount; copy non-credential files
+            // read-only rather than symlinking into host `~/.codex`, and never copy `auth.json`.
+            &["config.toml", "models_cache.json"]
+        } else {
+            &["config.toml", "models_cache.json", "auth.json"]
+        };
+        for name in names {
+            let src = host_codex_dir.join(name);
+            let target = canonicalize_best_effort(&src);
+            if !target.is_file() || target == input.home || target == canon_home {
+                continue;
+            }
             let dst = codex_home.join(name);
-            // best-effort: link optional read-only user Codex file into ephemeral CODEX_HOME.
-            let _ = std::os::unix::fs::symlink(&src, &dst);
+            if input.external_sandbox {
+                if std::fs::copy(&target, &dst).is_ok() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        // best-effort: keep copied metadata file read-only in external sandbox mode.
+                        let _ =
+                            std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o400));
+                    }
+                }
+            } else {
+                readable.push(target.clone());
+                #[cfg(unix)]
+                {
+                    // best-effort: link optional read-only user Codex file into ephemeral CODEX_HOME.
+                    let _ = std::os::unix::fs::symlink(&target, &dst);
+                }
+            }
         }
     }
 
-    let mut readable = vec![
-        temp_dir.path().to_path_buf(),
-        input.home.join(".codex"),
-        host_codex_dir,
-    ];
     readable.extend(input.extra_readable.iter().cloned());
     if let Some(ref helper) = input.helper_binary {
         readable.push(helper.clone());
@@ -655,19 +772,20 @@ fn prepare_codex_discovery(
 
     let program = if let Some(ref override_prog) = input.program_override {
         let canon = canonicalize_best_effort(override_prog);
+        readable.push(override_prog.clone());
         readable.push(canon.clone());
-        if let Some(parent) = canon.parent() {
-            if parent != input.home && parent != canonicalize_best_effort(&input.home) {
-                readable.push(parent.to_path_buf());
-            }
+        if let Some(resolved) = resolve_provider_binary(override_prog, &input.path_var, &input.home)
+        {
+            readable.extend(resolved.readable_toolchain_dirs);
         }
-        canon
+        override_prog.clone()
     } else {
         let resolved = resolve_provider_binary(Path::new("codex"), &input.path_var, &input.home)
             .ok_or_else(|| "codex CLI binary not found on PATH".to_string())?;
-        readable.push(resolved.executable.clone());
+        readable.push(resolved.launch_path.clone());
+        readable.push(resolved.canonical_path.clone());
         readable.extend(resolved.readable_toolchain_dirs);
-        resolved.executable
+        resolved.launch_path
     };
 
     let allowed_hosts = allowed_codex_discovery_hosts(
@@ -678,7 +796,13 @@ fn prepare_codex_discovery(
     let denied_hosts: BTreeSet<String> = input
         .policy
         .as_ref()
-        .map(|p| p.network_hosts_deny.iter().cloned().collect())
+        .map(|p| {
+            p.network_hosts_deny
+                .iter()
+                .map(|d| normalize_hostname(d))
+                .filter(|d| !d.is_empty())
+                .collect()
+        })
         .unwrap_or_default();
 
     Ok((
@@ -694,14 +818,20 @@ fn prepare_codex_discovery(
 #[cfg(target_os = "linux")]
 async fn bind_discovery_proxy(
     temp_dir: &Path,
+    external_sandbox: bool,
     cfg: ProxyConfig,
 ) -> Result<EgressProxy, yunta_sandbox::confinement::SandboxError> {
-    EgressProxy::bind_unix(&temp_dir.join("discovery-proxy.sock"), cfg).await
+    if external_sandbox {
+        EgressProxy::bind_tcp(cfg).await
+    } else {
+        EgressProxy::bind_unix(&temp_dir.join("discovery-proxy.sock"), cfg).await
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
 async fn bind_discovery_proxy(
     _temp_dir: &Path,
+    _external_sandbox: bool,
     cfg: ProxyConfig,
 ) -> Result<EgressProxy, yunta_sandbox::confinement::SandboxError> {
     EgressProxy::bind_tcp(cfg).await
@@ -796,6 +926,12 @@ async fn probe_codex_model_list_once(
         .stdout
         .take()
         .ok_or_else(|| "codex discovery child missing stdout".to_string())?;
+    let stderr_drain = confined.child.stderr.take().map(|mut stderr| {
+        tokio::spawn(async move {
+            // best-effort: drain stderr so verbose Codex diagnostics never block the pipe.
+            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+        })
+    });
 
     let writer = StdioWriter::new(stdin);
     let rpc = JsonRpcClient::new(writer.clone(), "codex-discovery");
@@ -842,6 +978,9 @@ async fn probe_codex_model_list_once(
 
     rpc.close_stdin().await;
     reader_task.abort();
+    if let Some(task) = stderr_drain {
+        task.abort();
+    }
     confined.terminate_and_sweep().await;
 
     match probe_res {
@@ -921,6 +1060,13 @@ struct ObservedProviderModels {
     models: BTreeSet<String>,
 }
 
+fn canonical_provider_id(provider: &str) -> &str {
+    match provider {
+        "agy" => "antigravity",
+        other => other,
+    }
+}
+
 /// Process-wide in-memory TTL cache for confined discovery and passive live-session model observation.
 #[derive(Debug, Default)]
 pub struct ModelDiscoveryCache {
@@ -936,18 +1082,25 @@ impl ModelDiscoveryCache {
     }
 
     /// Records a concrete resolved model and optional candidate list observed from a real confined session.
+    ///
+    /// Only updates `default_model` when `is_auto` is `true` so sessions with an explicit pinned
+    /// model do not overwrite the provider's observed automatic default.
     pub fn record_observed(
         &self,
         provider: &str,
         resolved_model: Option<&str>,
+        is_auto: bool,
         available_models: &[String],
     ) {
         let Ok(mut guard) = self.observed.lock() else {
             return;
         };
-        let entry = guard.entry(provider.to_string()).or_default();
+        let key = canonical_provider_id(provider).to_string();
+        let entry = guard.entry(key).or_default();
         if let Some(m) = resolved_model.map(str::trim).filter(|s| !s.is_empty()) {
-            entry.default_model = Some(m.to_string());
+            if is_auto {
+                entry.default_model = Some(m.to_string());
+            }
             entry.models.insert(m.to_string());
         }
         for m in available_models {
@@ -961,11 +1114,12 @@ impl ModelDiscoveryCache {
     /// Returns passively observed `(default_model, sorted_models)` for `provider`.
     #[must_use]
     pub fn observed_for(&self, provider: &str) -> (Option<String>, Vec<String>) {
+        let key = canonical_provider_id(provider);
         self.observed
             .lock()
             .ok()
             .and_then(|g| {
-                g.get(provider)
+                g.get(key)
                     .map(|o| (o.default_model.clone(), o.models.iter().cloned().collect()))
             })
             .unwrap_or_else(|| (None, Vec::new()))
@@ -978,8 +1132,21 @@ impl ModelDiscoveryCache {
         provider: &str,
         current_fp: Option<&BinaryFingerprint>,
     ) -> Option<DiscoveredProviderModels> {
+        self.get_live_at(provider, current_fp, Instant::now())
+    }
+
+    /// Looks up a cached live-discovery entry evaluated against an explicit monotonic `now`
+    /// instant (used directly by unit tests to verify TTL boundaries without sleeps).
+    #[must_use]
+    pub fn get_live_at(
+        &self,
+        provider: &str,
+        current_fp: Option<&BinaryFingerprint>,
+        now: Instant,
+    ) -> Option<DiscoveredProviderModels> {
+        let key = canonical_provider_id(provider);
         let guard = self.live_cache.lock().ok()?;
-        let entry = guard.get(provider)?;
+        let entry = guard.get(key)?;
         if entry.fingerprint.as_ref() != current_fp {
             return None;
         }
@@ -988,7 +1155,7 @@ impl ModelDiscoveryCache {
         } else {
             Duration::from_secs(MODEL_DISCOVERY_CACHE_TTL_SECS)
         };
-        if entry.cached_at.elapsed() >= ttl {
+        if now.saturating_duration_since(entry.cached_at) >= ttl {
             return None;
         }
         Some(entry.catalog.clone())
@@ -997,10 +1164,11 @@ impl ModelDiscoveryCache {
     /// Returns any previously cached live-discovery entry (even if expired) without spawning a probe.
     #[must_use]
     pub fn get_cached_any(&self, provider: &str) -> Option<DiscoveredProviderModels> {
+        let key = canonical_provider_id(provider);
         self.live_cache
             .lock()
             .ok()
-            .and_then(|g| g.get(provider).map(|e| e.catalog.clone()))
+            .and_then(|g| g.get(key).map(|e| e.catalog.clone()))
     }
 
     /// Stores a live-discovery result (positive or negative) keyed by `provider` and `fingerprint`.
@@ -1010,12 +1178,24 @@ impl ModelDiscoveryCache {
         fingerprint: Option<BinaryFingerprint>,
         catalog: DiscoveredProviderModels,
     ) {
+        self.insert_live_at(provider, fingerprint, catalog, Instant::now());
+    }
+
+    /// Stores a live-discovery result stamped with an explicit monotonic `now` instant.
+    pub fn insert_live_at(
+        &self,
+        provider: &str,
+        fingerprint: Option<BinaryFingerprint>,
+        catalog: DiscoveredProviderModels,
+        now: Instant,
+    ) {
+        let key = canonical_provider_id(provider).to_string();
         let is_negative = catalog.source == DiscoverySource::Unavailable;
         if let Ok(mut guard) = self.live_cache.lock() {
             guard.insert(
-                provider.to_string(),
+                key,
                 CachedDiscoveryEntry {
-                    cached_at: Instant::now(),
+                    cached_at: now,
                     fingerprint,
                     is_negative,
                     catalog,
@@ -1030,20 +1210,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn codex_custom_model_provider_host_extraction_rejects_private_and_enforces_policy_ceiling() {
+    fn codex_custom_model_provider_host_extraction_rejects_private_trailing_dots_and_enforces_policy_ceiling(
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         std::fs::create_dir_all(home.join(".codex")).unwrap();
         std::fs::write(
             home.join(".codex/config.toml"),
             r#"
-openai_base_url = "https://gateway.corp.example/api"
+openai_base_url = "https://gateway.corp.example./api"
 
 [model_providers.custom_ok]
 base_url = "https://models.partner.example/openai"
 
 [model_providers.blocked_denied]
 base_url = "https://blocked.evil.example/api"
+
+[model_providers.blocked_trailing_dot]
+base_url = "https://sneaky.evil.example./api"
 
 [model_providers.private_ip]
 base_url = "http://127.0.0.1:8080/api"
@@ -1053,6 +1237,15 @@ base_url = "http://169.254.169.254/latest"
 
 [model_providers.localhost_name]
 base_url = "http://localhost:9000/api"
+
+[model_providers.localhost_dot]
+base_url = "http://localhost.:9000/api"
+
+[model_providers.local_dot]
+base_url = "https://printer.local./api"
+
+[model_providers.internal_dot]
+base_url = "https://meta.internal./api"
 "#,
         )
         .unwrap();
@@ -1066,10 +1259,11 @@ base_url = "http://localhost:9000/api"
                 "blocked.evil.example".to_string(),
                 "gateway.corp.example".to_string(),
                 "models.partner.example".to_string(),
+                "sneaky.evil.example".to_string(),
             ]
         );
 
-        // Under NetworkCeiling::None: strictly built-in hosts only!
+        // Under NetworkCeiling::None: strictly built-in hosts only.
         let ceiling_none = OrgPolicy {
             network_ceiling: NetworkCeiling::None,
             ..OrgPolicy::default()
@@ -1085,10 +1279,13 @@ base_url = "http://localhost:9000/api"
         );
 
         // Under NetworkCeiling::Allowlist with network_hosts_deny: includes valid custom hosts
-        // from ~/.codex/config.toml while filtering denied hosts!
+        // from ~/.codex/config.toml while filtering denied hosts including trailing-dot FQDNs.
         let ceiling_allow = OrgPolicy {
             network_ceiling: NetworkCeiling::Allowlist,
-            network_hosts_deny: vec!["*.evil.example".to_string(), "auth.openai.com".to_string()],
+            network_hosts_deny: vec![
+                "*.evil.example.".to_string(),
+                "auth.openai.com.".to_string(),
+            ],
             ..OrgPolicy::default()
         };
         let hosts_allow = allowed_codex_discovery_hosts(home, Some(&ceiling_allow), None);
@@ -1096,20 +1293,30 @@ base_url = "http://localhost:9000/api"
         assert!(hosts_allow.contains(&"gateway.corp.example".to_string()));
         assert!(hosts_allow.contains(&"chatgpt.com".to_string()));
         assert!(!hosts_allow.contains(&"blocked.evil.example".to_string()));
+        assert!(!hosts_allow.contains(&"sneaky.evil.example".to_string()));
         assert!(!hosts_allow.contains(&"auth.openai.com".to_string()));
     }
 
     #[cfg(unix)]
     #[test]
-    fn resolve_provider_binary_canonicalizes_home_toolchain_without_exposing_home_root() {
+    fn resolve_provider_binary_preserves_shim_launch_path_and_restricts_home_grants() {
         use std::os::unix::fs::{symlink, PermissionsExt};
 
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         let bin_dir = home.join(".local/bin");
         let real_dir = home.join(".nvm/versions/node/n22/lib/node_modules/codex/bin");
+        let volta_bin = home.join(".volta/bin");
+        let volta_tools = home.join(".volta/tools/shared");
+        let cargo_bin = home.join(".cargo/bin");
+        let config_dir = home.join(".config");
         std::fs::create_dir_all(&bin_dir).unwrap();
         std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::create_dir_all(&volta_bin).unwrap();
+        std::fs::create_dir_all(&volta_tools).unwrap();
+        std::fs::create_dir_all(&cargo_bin).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+
         let target = real_dir.join("codex.js");
         std::fs::write(&target, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1119,7 +1326,8 @@ base_url = "http://localhost:9000/api"
         let resolved =
             resolve_provider_binary(Path::new("codex"), &bin_dir.to_string_lossy(), &home)
                 .expect("resolved binary");
-        assert_eq!(resolved.executable, canonicalize_best_effort(&target));
+        assert_eq!(resolved.launch_path, link);
+        assert_eq!(resolved.canonical_path, canonicalize_best_effort(&target));
         assert!(resolved
             .readable_toolchain_dirs
             .iter()
@@ -1132,5 +1340,151 @@ base_url = "http://localhost:9000/api"
         assert!(!resolved
             .readable_toolchain_dirs
             .contains(&canonicalize_best_effort(&home)));
+
+        // Volta shim keeps `~/.volta/bin/codex` as `launch_path` so argv[0] selects the tool.
+        let volta_shim = volta_tools.join("volta-shim");
+        std::fs::write(&volta_shim, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&volta_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let volta_codex = volta_bin.join("codex");
+        symlink(&volta_shim, &volta_codex).unwrap();
+        let volta_resolved =
+            resolve_provider_binary(Path::new("codex"), &volta_bin.to_string_lossy(), &home)
+                .expect("volta resolved");
+        assert_eq!(volta_resolved.launch_path, volta_codex);
+        assert_eq!(
+            volta_resolved.canonical_path,
+            canonicalize_best_effort(&volta_shim)
+        );
+        assert!(volta_resolved
+            .readable_toolchain_dirs
+            .iter()
+            .any(|d| d.ends_with(".volta/bin")));
+        assert!(volta_resolved
+            .readable_toolchain_dirs
+            .iter()
+            .any(|d| d.ends_with(".volta/tools")));
+        assert!(!volta_resolved
+            .readable_toolchain_dirs
+            .iter()
+            .any(|d| d.ends_with(".volta")));
+
+        // `~/.cargo/bin/codex` grants `~/.cargo/bin` only, never `~/.cargo` (protecting credentials.toml).
+        let cargo_codex = cargo_bin.join("codex");
+        std::fs::write(&cargo_codex, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&cargo_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cargo_resolved =
+            resolve_provider_binary(Path::new("codex"), &cargo_bin.to_string_lossy(), &home)
+                .expect("cargo resolved");
+        assert!(cargo_resolved
+            .readable_toolchain_dirs
+            .iter()
+            .any(|d| d.ends_with(".cargo/bin")));
+        assert!(!cargo_resolved
+            .readable_toolchain_dirs
+            .iter()
+            .any(|d| d.ends_with(".cargo")));
+
+        // `~/.config/codex` grants zero parent dirs so sibling `~/.config/gh` / `gcloud` stay unreadable.
+        let config_codex = config_dir.join("codex");
+        std::fs::write(&config_codex, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&config_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg_resolved =
+            resolve_provider_binary(Path::new("codex"), &config_dir.to_string_lossy(), &home)
+                .expect("config resolved");
+        assert!(
+            cfg_resolved.readable_toolchain_dirs.is_empty(),
+            "direct ~/.config executable must not grant ~/.config directory: {:?}",
+            cfg_resolved.readable_toolchain_dirs
+        );
+    }
+
+    #[test]
+    fn discovery_cache_honors_positive_and_negative_ttls_fingerprint_and_auto_only_default() {
+        let cache = ModelDiscoveryCache::new();
+        let t0 = Instant::now();
+        let fp1 = BinaryFingerprint {
+            launch_path: PathBuf::from("/bin/codex"),
+            launch_modified: None,
+            canonical_path: PathBuf::from("/opt/codex-1"),
+            canonical_modified: None,
+        };
+        let fp2 = BinaryFingerprint {
+            launch_path: PathBuf::from("/bin/codex"),
+            launch_modified: None,
+            canonical_path: PathBuf::from("/opt/codex-2"),
+            canonical_modified: None,
+        };
+
+        let live = DiscoveredProviderModels {
+            provider: "codex".to_string(),
+            source: DiscoverySource::Live,
+            supports_auto: true,
+            default_model: Some("gpt-5.4-codex".to_string()),
+            models: vec!["gpt-5.4-codex".to_string()],
+            note: None,
+        };
+        cache.insert_live_at("codex", Some(fp1.clone()), live, t0);
+        assert!(cache
+            .get_live_at(
+                "codex",
+                Some(&fp1),
+                t0 + Duration::from_secs(MODEL_DISCOVERY_CACHE_TTL_SECS - 1)
+            )
+            .is_some());
+        assert!(cache
+            .get_live_at(
+                "codex",
+                Some(&fp1),
+                t0 + Duration::from_secs(MODEL_DISCOVERY_CACHE_TTL_SECS)
+            )
+            .is_none());
+        assert!(
+            cache.get_live_at("codex", Some(&fp2), t0).is_none(),
+            "binary fingerprint change must invalidate cache immediately"
+        );
+
+        let neg = DiscoveredProviderModels {
+            provider: "codex".to_string(),
+            source: DiscoverySource::Unavailable,
+            supports_auto: true,
+            default_model: None,
+            models: Vec::new(),
+            note: Some("failed".to_string()),
+        };
+        cache.insert_live_at("codex", Some(fp1.clone()), neg, t0);
+        assert!(cache
+            .get_live_at(
+                "codex",
+                Some(&fp1),
+                t0 + Duration::from_secs(MODEL_DISCOVERY_NEG_CACHE_TTL_SECS - 1)
+            )
+            .is_some());
+        assert!(cache
+            .get_live_at(
+                "codex",
+                Some(&fp1),
+                t0 + Duration::from_secs(MODEL_DISCOVERY_NEG_CACHE_TTL_SECS)
+            )
+            .is_none());
+
+        // Pinned sessions add to observed models without overwriting observed automatic default.
+        cache.record_observed("agy", Some("gemini-pro-auto"), true, &[]);
+        cache.record_observed("antigravity", Some("gemini-pinned-special"), false, &[]);
+        let (def, models) = cache.observed_for("antigravity");
+        assert_eq!(def.as_deref(), Some("gemini-pro-auto"));
+        assert!(models.contains(&"gemini-pro-auto".to_string()));
+        assert!(models.contains(&"gemini-pinned-special".to_string()));
+    }
+
+    #[test]
+    fn discovery_proxy_token_is_random_and_non_empty() {
+        let t1 = random_discovery_proxy_token().expect("token 1");
+        let t2 = random_discovery_proxy_token().expect("token 2");
+        assert!(t1.starts_with("codex-disc-"));
+        assert_eq!(
+            t1.len(),
+            "codex-disc-".len() + DISCOVERY_PROXY_TOKEN_BYTES * 2
+        );
+        assert_ne!(t1, t2);
     }
 }

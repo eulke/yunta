@@ -9,7 +9,9 @@ use std::time::Duration;
 use serde_json::Value;
 
 use yunta_domain::check::{check_workflow, CheckProfile, CheckedWorkflow};
-use yunta_domain::config::{parse_config, resolve_layers, Config, ConfigLayer, ConfigScope};
+use yunta_domain::config::{
+    parse_config, resolve_layers, Config, ConfigLayer, ConfigScope, KnownCli,
+};
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{
     Actor, CapKind, DecisionKind, DecisionOption, DecisionResolutionHow, Event, EventBody,
@@ -54,8 +56,8 @@ use yunta_protocol::views::{
     StatsView, VerifyReport, VoiceMessage,
 };
 use yunta_providers::discovery::{
-    acp_model_catalog, binary_fingerprint, claude_model_catalog, discover_codex_models_confined,
-    CodexDiscoveryInput, DiscoverySource, ModelDiscoveryCache,
+    acp_model_catalog, binary_fingerprint, claude_model_catalog, claude_model_catalog_for,
+    discover_codex_models_confined, CodexDiscoveryInput, DiscoverySource, ModelDiscoveryCache,
 };
 use yunta_sandbox::compose::{
     ComposeBackend, ComposeEnvManager, ProvisionedEnvironment, TeardownReport,
@@ -132,6 +134,7 @@ pub enum ConfigLayerLoadState {
         path: PathBuf,
         rule: String,
         message: String,
+        fix: Option<String>,
         line: Option<usize>,
         column: Option<usize>,
         length: Option<usize>,
@@ -180,6 +183,7 @@ pub struct SanitizedConfigLayerError {
     pub path: String,
     pub rule: String,
     pub message: String,
+    pub fix: Option<String>,
     pub line: Option<usize>,
     pub column: Option<usize>,
     pub length: Option<usize>,
@@ -196,6 +200,7 @@ pub fn sanitize_config_layer_error(
         path,
         rule,
         message,
+        fix,
         line,
         column,
         length,
@@ -216,6 +221,7 @@ pub fn sanitize_config_layer_error(
             path: path.display().to_string(),
             rule: rule.clone(),
             message: message.clone(),
+            fix: fix.clone(),
             line: *line,
             column: *column,
             length: *length,
@@ -229,11 +235,19 @@ pub fn sanitize_config_layer_error(
             } else {
                 message.replace(&abs, ".yunta/config.yaml")
             };
+            let redacted_fix = fix.as_ref().map(|f| {
+                if abs.is_empty() {
+                    f.clone()
+                } else {
+                    f.replace(&abs, ".yunta/config.yaml")
+                }
+            });
             Some(SanitizedConfigLayerError {
                 scope: "project".to_string(),
                 path: ".yunta/config.yaml".to_string(),
                 rule: rule.clone(),
                 message: redacted_msg,
+                fix: redacted_fix,
                 line: *line,
                 column: *column,
                 length: *length,
@@ -248,6 +262,9 @@ pub fn sanitize_config_layer_error(
             rule: "config_invalid".to_string(),
             message: "server configuration layer is invalid; contact a server administrator"
                 .to_string(),
+            fix: Some(
+                "contact a server administrator to repair the server configuration".to_string(),
+            ),
             line: None,
             column: None,
             length: None,
@@ -255,13 +272,46 @@ pub fn sanitize_config_layer_error(
     }
 }
 
-fn parse_config_layer_bytes(
-    bytes_opt: &Option<Vec<u8>>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConfigLayerRawRead {
+    Absent,
+    Bytes(Vec<u8>),
+    IoError(String),
+}
+
+fn read_config_layer_raw(path: &Path) -> ConfigLayerRawRead {
+    match std::fs::read(path) {
+        Ok(bytes) => ConfigLayerRawRead::Bytes(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => ConfigLayerRawRead::Absent,
+        Err(err) => ConfigLayerRawRead::IoError(err.to_string()),
+    }
+}
+
+fn parse_config_layer_raw(
+    raw_read: &ConfigLayerRawRead,
     path: PathBuf,
     scope: ConfigScope,
 ) -> (ConfigLayerLoadState, Option<ConfigLayer>) {
-    let Some(bytes) = bytes_opt else {
-        return (ConfigLayerLoadState::Absent, None);
+    let bytes = match raw_read {
+        ConfigLayerRawRead::Absent => return (ConfigLayerLoadState::Absent, None),
+        ConfigLayerRawRead::IoError(err) => {
+            return (
+                ConfigLayerLoadState::Invalid {
+                    path,
+                    rule: "io".to_string(),
+                    message: format!("cannot read configuration file: {err}"),
+                    fix: Some(
+                        "check file permissions and ensure the path is a readable YAML file"
+                            .to_string(),
+                    ),
+                    line: None,
+                    column: None,
+                    length: None,
+                },
+                None,
+            );
+        }
+        ConfigLayerRawRead::Bytes(bytes) => bytes,
     };
     let revision = sha256_hex(bytes);
     let raw = match std::str::from_utf8(bytes) {
@@ -270,8 +320,9 @@ fn parse_config_layer_bytes(
             return (
                 ConfigLayerLoadState::Invalid {
                     path,
-                    rule: "config-utf8".to_string(),
+                    rule: "config_utf8".to_string(),
                     message: format!("configuration file is not valid UTF-8: {err}"),
+                    fix: Some("save the configuration file as valid UTF-8 YAML".to_string()),
                     line: None,
                     column: None,
                     length: None,
@@ -289,6 +340,7 @@ fn parse_config_layer_bytes(
                     path,
                     rule: err.rule.to_string(),
                     message: err.message,
+                    fix: err.fix,
                     line: (line > 0).then_some(line),
                     column: (column > 0).then_some(column),
                     length: (length > 0).then_some(length),
@@ -329,8 +381,8 @@ pub fn load_effective_config_with_machine_path(
             ConfigScope::Project,
         ),
     ] {
-        let bytes = std::fs::read(&path).ok();
-        let (state, parsed) = parse_config_layer_bytes(&bytes, path, scope);
+        let raw_read = read_config_layer_raw(&path);
+        let (state, parsed) = parse_config_layer_raw(&raw_read, path, scope);
         match state {
             ConfigLayerLoadState::Loaded { .. } => {
                 if let Some(layer) = parsed {
@@ -403,9 +455,9 @@ pub struct GcReport {
 /// Byte-exact content-validated cache entry for the 3 configuration layers.
 struct CachedConfig {
     revision: u64,
-    machine: Option<Vec<u8>>,
-    person: Option<Vec<u8>>,
-    project: Option<Vec<u8>>,
+    machine: ConfigLayerRawRead,
+    person: ConfigLayerRawRead,
+    project: ConfigLayerRawRead,
     machine_state: ConfigLayerLoadState,
     person_state: ConfigLayerLoadState,
     project_state: ConfigLayerLoadState,
@@ -494,7 +546,7 @@ pub struct Engine {
     blobs: Arc<BlobBackend>,
     gc_backup_lock: Arc<Mutex<()>>,
     active_policy: Arc<Mutex<Option<OrgPolicy>>>,
-    config_cache: Mutex<Option<CachedConfig>>,
+    config_cache: Mutex<(Option<CachedConfig>, Option<CachedConfig>)>,
     checked_wf_cache: Mutex<CheckedWfCache>,
     adoption_levels: Mutex<BTreeMap<(String, String), u8>>,
     ingest_permits: Arc<tokio::sync::Semaphore>,
@@ -523,6 +575,8 @@ pub struct Engine {
     provider_factory: Mutex<ProviderFactory>,
     custom_provider_factory: Arc<std::sync::atomic::AtomicBool>,
     model_discovery_cache: Arc<ModelDiscoveryCache>,
+    codex_discovery_lock: Arc<tokio::sync::Mutex<()>>,
+    provider_search_path: Arc<Mutex<Option<String>>>,
     voice_sink: Mutex<Option<VoiceSink>>,
     run_event_sink: Arc<Mutex<Option<RunEventSink>>>,
     receipt_renderer: Arc<Mutex<Option<ReceiptBodyRenderer>>>,
@@ -610,7 +664,7 @@ impl Engine {
             blobs,
             gc_backup_lock: Arc::new(Mutex::new(())),
             active_policy: Arc::new(Mutex::new(None)),
-            config_cache: Mutex::new(None),
+            config_cache: Mutex::new((None, None)),
             checked_wf_cache: Mutex::new(CheckedWfCache::default()),
             adoption_levels: Mutex::new(BTreeMap::new()),
             ingest_permits: Arc::new(tokio::sync::Semaphore::new(INGEST_BLOCKING_PERMITS)),
@@ -638,6 +692,8 @@ impl Engine {
             provider_factory: Mutex::new(default_provider_factory()),
             custom_provider_factory: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             model_discovery_cache: Arc::new(ModelDiscoveryCache::new()),
+            codex_discovery_lock: Arc::new(tokio::sync::Mutex::new(())),
+            provider_search_path: Arc::new(Mutex::new(None)),
             voice_sink: Mutex::new(None),
             run_event_sink: Arc::new(Mutex::new(None)),
             receipt_renderer: Arc::new(Mutex::new(None)),
@@ -683,7 +739,7 @@ impl Engine {
             blobs: Arc::clone(&self.blobs),
             gc_backup_lock: Arc::clone(&self.gc_backup_lock),
             active_policy: Arc::clone(&self.active_policy),
-            config_cache: Mutex::new(None),
+            config_cache: Mutex::new((None, None)),
             checked_wf_cache: Mutex::new(CheckedWfCache::default()),
             adoption_levels: Mutex::new(BTreeMap::new()),
             ingest_permits: Arc::clone(&self.ingest_permits),
@@ -711,6 +767,8 @@ impl Engine {
             provider_factory: Mutex::new(provider_factory),
             custom_provider_factory: Arc::clone(&self.custom_provider_factory),
             model_discovery_cache: Arc::clone(&self.model_discovery_cache),
+            codex_discovery_lock: Arc::clone(&self.codex_discovery_lock),
+            provider_search_path: Arc::clone(&self.provider_search_path),
             voice_sink: Mutex::new(voice_sink),
             run_event_sink: Arc::clone(&self.run_event_sink),
             receipt_renderer: Arc::clone(&self.receipt_renderer),
@@ -744,6 +802,23 @@ impl Engine {
         }
         self.custom_provider_factory
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Overrides the `PATH` searched by [`Self::provider_statuses`] and
+    /// [`Self::discover_provider_models`] without mutating process-global environment variables.
+    pub fn set_provider_search_path(&self, path: impl Into<String>) {
+        if let Ok(mut guard) = self.provider_search_path.lock() {
+            *guard = Some(path.into());
+        }
+    }
+
+    fn effective_provider_search_path(&self) -> String {
+        if let Ok(guard) = self.provider_search_path.lock() {
+            if let Some(ref custom) = *guard {
+                return custom.clone();
+            }
+        }
+        std::env::var("PATH").unwrap_or_default()
     }
 
     /// Registers a live voice sink receiving ephemeral voice and tool-activity frames.
@@ -2326,8 +2401,13 @@ impl Engine {
     ) -> Result<PreparedIngestion, ProtocolError> {
         let env = &params.envelope;
         let effective_policy = policy.cloned().or_else(|| self.active_policy());
-        let (raw_cfg_arc, cfg_rev) =
-            preloaded_config.unwrap_or_else(|| self.load_raw_config_with_rev_arc());
+        let (raw_cfg_arc, cfg_rev) = match preloaded_config {
+            Some(pre) => pre,
+            None => {
+                let report = self.validate_config_for_start(allow_person, !allow_person)?;
+                (report.effective, report.revision)
+            }
+        };
         let (project_id, wf_name_resolved, _priority, input_map) =
             Self::resolve_envelope_with_config(&raw_cfg_arc, env);
         let wf_name_raw = wf_name_resolved.trim();
@@ -2369,7 +2449,6 @@ impl Engine {
             validate_policy_for_run(
                 &wf,
                 &cfg,
-                &BTreeMap::new(),
                 &self.workflows,
                 allow_person,
                 self.external_sandbox,
@@ -2658,20 +2737,26 @@ impl Engine {
 
     /// Loads all configuration layers, skipping host `person` config when `allow_person` is `false`.
     pub fn load_config_report_scoped(&self, allow_person: bool) -> LoadedConfigReport {
+        let include_person = allow_person && !self.is_remote_mode();
         let machine_path = PathBuf::from("/etc/yunta/config.yaml");
         let person_path = self.person_root.join("config.yaml");
         let project_path = self.project_root.join(".yunta/config.yaml");
 
-        let machine = std::fs::read(&machine_path).ok();
-        let person = if allow_person && !self.is_remote_mode() {
-            std::fs::read(&person_path).ok()
+        let machine = read_config_layer_raw(&machine_path);
+        let person = if include_person {
+            read_config_layer_raw(&person_path)
         } else {
-            None
+            ConfigLayerRawRead::Absent
         };
-        let project = std::fs::read(&project_path).ok();
+        let project = read_config_layer_raw(&project_path);
 
         if let Ok(guard) = self.config_cache.lock() {
-            if let Some(cached) = guard.as_ref() {
+            let slot_opt = if include_person {
+                guard.1.as_ref()
+            } else {
+                guard.0.as_ref()
+            };
+            if let Some(cached) = slot_opt {
                 if cached.machine == machine && cached.person == person && cached.project == project
                 {
                     return LoadedConfigReport {
@@ -2687,11 +2772,11 @@ impl Engine {
 
         // Parse and resolve outside `config_cache.lock()` so YAML parsing never holds or poisons the mutex.
         let (machine_state, machine_cfg) =
-            parse_config_layer_bytes(&machine, machine_path, ConfigScope::Machine);
+            parse_config_layer_raw(&machine, machine_path, ConfigScope::Machine);
         let (person_state, person_cfg) =
-            parse_config_layer_bytes(&person, person_path, ConfigScope::Person);
+            parse_config_layer_raw(&person, person_path, ConfigScope::Person);
         let (project_state, project_cfg) =
-            parse_config_layer_bytes(&project, project_path, ConfigScope::Project);
+            parse_config_layer_raw(&project, project_path, ConfigScope::Project);
 
         for state in [&machine_state, &person_state, &project_state] {
             if let ConfigLayerLoadState::Invalid {
@@ -2720,7 +2805,12 @@ impl Engine {
         });
 
         let rev = if let Ok(mut guard) = self.config_cache.lock() {
-            if let Some(cached) = guard.as_ref() {
+            let slot_opt = if include_person {
+                guard.1.as_ref()
+            } else {
+                guard.0.as_ref()
+            };
+            if let Some(cached) = slot_opt {
                 if cached.machine == machine && cached.person == person && cached.project == project
                 {
                     return LoadedConfigReport {
@@ -2732,8 +2822,13 @@ impl Engine {
                     };
                 }
             }
-            let next_rev = guard.as_ref().map_or(1, |c| c.revision.saturating_add(1));
-            *guard = Some(CachedConfig {
+            let max_rev = guard
+                .0
+                .as_ref()
+                .map_or(0, |c| c.revision)
+                .max(guard.1.as_ref().map_or(0, |c| c.revision));
+            let next_rev = max_rev.saturating_add(1);
+            let entry = Some(CachedConfig {
                 revision: next_rev,
                 machine,
                 person,
@@ -2743,6 +2838,11 @@ impl Engine {
                 project_state: project_state.clone(),
                 config: Arc::clone(&resolved),
             });
+            if include_person {
+                guard.1 = entry;
+            } else {
+                guard.0 = entry;
+            }
             Some(next_rev)
         } else {
             None
@@ -2802,23 +2902,30 @@ impl Engine {
         &self,
         provider: &str,
         resolved_model: Option<&str>,
+        is_auto: bool,
         available_models: &[String],
     ) {
-        self.model_discovery_cache
-            .record_observed(provider, resolved_model, available_models);
+        self.model_discovery_cache.record_observed(
+            provider,
+            resolved_model,
+            is_auto,
+            available_models,
+        );
     }
 
     /// Discovers provider model catalogs without exposing `yunta-providers` outside `yunta-engine`.
     ///
-    /// When `allow_live_probe` is `false` (for example remote `Viewer` callers), returns strictly
-    /// cached or passively observed results and never spawns any subprocess.
+    /// When `allow_live_probe` is `false` (for example remote non-`Admin` callers), returns
+    /// strictly cached or passively observed results and never spawns any subprocess.
+    /// When `is_remote` is `true`, raw host-path or sandbox error notes are redacted.
     pub async fn discover_provider_models(
         &self,
         allow_live_probe: bool,
+        is_remote: bool,
         gateway_host: Option<String>,
     ) -> Vec<ProviderModelCatalogView> {
-        let cfg = self.load_config();
-        let path_var = std::env::var("PATH").unwrap_or_default();
+        let cfg = (*self.load_config_report_scoped(!is_remote).effective).clone();
+        let path_var = self.effective_provider_search_path();
         let home = directories::BaseDirs::new()
             .map(|d| d.home_dir().to_path_buf())
             .unwrap_or_else(|| {
@@ -2827,11 +2934,13 @@ impl Engine {
                     .unwrap_or(Path::new("/"))
                     .to_path_buf()
             });
-        let upstream_proxy = std::env::var("HTTPS_PROXY")
-            .or_else(|_| std::env::var("https_proxy"))
-            .or_else(|_| std::env::var("HTTP_PROXY"))
-            .or_else(|_| std::env::var("http_proxy"))
-            .ok();
+        let upstream_proxy = cfg.upstream_proxy.clone().or_else(|| {
+            std::env::var("HTTPS_PROXY")
+                .or_else(|_| std::env::var("https_proxy"))
+                .or_else(|_| std::env::var("HTTP_PROXY"))
+                .or_else(|_| std::env::var("http_proxy"))
+                .ok()
+        });
 
         let mut provider_ids: Vec<String> = yunta_providers::declaration::builtin_declarations()
             .into_iter()
@@ -2885,42 +2994,96 @@ impl Engine {
                                 }
                             }
                         }
-                    } else if fp.is_none() {
-                        let unavailable = yunta_providers::discovery::DiscoveredProviderModels {
-                            provider: "codex".to_string(),
-                            source: DiscoverySource::Unavailable,
-                            supports_auto: true,
-                            default_model: None,
-                            models: Vec::new(),
-                            note: Some("codex CLI binary not found on PATH".to_string()),
-                        };
-                        self.model_discovery_cache
-                            .insert_live("codex", None, unavailable.clone());
-                        unavailable
                     } else {
-                        let res = discover_codex_models_confined(CodexDiscoveryInput {
-                            home: home.clone(),
-                            path_var: path_var.clone(),
-                            program_override: None,
-                            extra_args: Vec::new(),
-                            extra_readable: Vec::new(),
-                            helper_binary: std::env::current_exe().ok(),
-                            external_sandbox: self.external_sandbox,
-                            policy: self.active_policy(),
-                            gateway_host: gateway_host.clone(),
-                            upstream_proxy: upstream_proxy.clone(),
-                        })
-                        .await;
-                        self.model_discovery_cache
-                            .insert_live("codex", fp, res.clone());
-                        res
+                        // Serialize concurrent live Codex probes so cold-cache bursts share one spawn.
+                        let _probe_guard = self.codex_discovery_lock.lock().await;
+                        let fresh_fp = binary_fingerprint(Path::new("codex"), &path_var);
+                        if let Some(cached) = self
+                            .model_discovery_cache
+                            .get_live("codex", fresh_fp.as_ref())
+                        {
+                            cached
+                        } else if fresh_fp.is_none() {
+                            let unavailable =
+                                yunta_providers::discovery::DiscoveredProviderModels {
+                                    provider: "codex".to_string(),
+                                    source: DiscoverySource::Unavailable,
+                                    supports_auto: true,
+                                    default_model: None,
+                                    models: Vec::new(),
+                                    note: Some("codex CLI binary not found on PATH".to_string()),
+                                };
+                            self.model_discovery_cache.insert_live(
+                                "codex",
+                                None,
+                                unavailable.clone(),
+                            );
+                            unavailable
+                        } else {
+                            let res = discover_codex_models_confined(CodexDiscoveryInput {
+                                home: home.clone(),
+                                path_var: path_var.clone(),
+                                program_override: None,
+                                extra_args: Vec::new(),
+                                extra_readable: Vec::new(),
+                                helper_binary: crate::exec_loop::confinement::resolve_helper_binary(
+                                ),
+                                external_sandbox: self.external_sandbox,
+                                policy: self.active_policy(),
+                                gateway_host: gateway_host.clone(),
+                                upstream_proxy: upstream_proxy.clone(),
+                            })
+                            .await;
+                            self.model_discovery_cache
+                                .insert_live("codex", fresh_fp, res.clone());
+                            res
+                        }
                     }
                 }
                 _ => {
+                    let custom_cli = cfg
+                        .providers
+                        .iter()
+                        .find(|(k, _)| k.as_str() == provider_id)
+                        .and_then(|(_, p)| p.cli);
                     let (obs_default, obs_models) =
                         self.model_discovery_cache.observed_for(&provider_id);
-                    acp_model_catalog(&provider_id, obs_default, obs_models)
+                    match custom_cli {
+                        Some(KnownCli::Claude) => {
+                            claude_model_catalog_for(&provider_id, obs_default)
+                        }
+                        Some(KnownCli::Codex) => {
+                            if obs_default.is_some() || !obs_models.is_empty() {
+                                yunta_providers::discovery::DiscoveredProviderModels {
+                                    provider: provider_id.clone(),
+                                    source: DiscoverySource::Observed,
+                                    supports_auto: true,
+                                    default_model: obs_default,
+                                    models: obs_models,
+                                    note: None,
+                                }
+                            } else {
+                                yunta_providers::discovery::DiscoveredProviderModels {
+                                    provider: provider_id.clone(),
+                                    source: DiscoverySource::Unavailable,
+                                    supports_auto: true,
+                                    default_model: None,
+                                    models: Vec::new(),
+                                    note: Some(
+                                        "models are observed automatically when a Codex session opens"
+                                            .to_string(),
+                                    ),
+                                }
+                            }
+                        }
+                        _ => acp_model_catalog(&provider_id, obs_default, obs_models),
+                    }
                 }
+            };
+            let note = if is_remote {
+                sanitize_remote_discovery_note(discovered.note)
+            } else {
+                discovered.note
             };
             out.push(ProviderModelCatalogView {
                 provider: discovered.provider,
@@ -2933,7 +3096,7 @@ impl Engine {
                 supports_auto: discovered.supports_auto,
                 default_model: discovered.default_model,
                 models: discovered.models,
-                note: discovered.note,
+                note,
             });
         }
         out
@@ -2941,10 +3104,20 @@ impl Engine {
 
     /// Lists provider status summaries for all built-in providers.
     pub fn provider_statuses(&self) -> Vec<ProviderStatusView> {
+        let search_override = self
+            .provider_search_path
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
         yunta_providers::declaration::builtin_declarations()
             .into_iter()
             .map(|d| {
-                let available = which::which(&d.binary).is_ok();
+                let available = match search_override.as_deref() {
+                    Some(custom_path) => {
+                        which::which_in(&d.binary, Some(custom_path), &self.project_root).is_ok()
+                    }
+                    None => which::which(&d.binary).is_ok(),
+                };
                 ProviderStatusView {
                     id: d.id,
                     binary: d.binary,
@@ -2992,14 +3165,17 @@ impl Engine {
                     "{} config `{}` is invalid: {}",
                     sanitized.scope, sanitized.path, sanitized.message
                 );
-                let fix = if sanitized.scope == "server" {
-                    "contact a server administrator to repair the server configuration".to_string()
-                } else {
-                    format!(
-                        "fix `{}` (`{}`) or run `yunta config check`",
-                        sanitized.path, sanitized.rule
-                    )
-                };
+                let fix = sanitized.fix.unwrap_or_else(|| {
+                    if sanitized.scope == "server" {
+                        "contact a server administrator to repair the server configuration"
+                            .to_string()
+                    } else {
+                        format!(
+                            "fix `{}` (`{}`) or run `yunta config check`",
+                            sanitized.path, sanitized.rule
+                        )
+                    }
+                });
                 errors.push(format!("[config_invalid] {msg}: {fix}"));
                 let remediation = (!is_remote || sanitized.scope == "project").then(|| {
                     RemediationAction::EditConfig {
@@ -3057,7 +3233,6 @@ impl Engine {
                     if let Err(err) = validate_policy_for_run(
                         &wf,
                         &cfg,
-                        &req.runners,
                         &self.workflows,
                         allow_person,
                         self.external_sandbox,
@@ -3075,29 +3250,24 @@ impl Engine {
                     }
                 }
 
-                // Collect missing runners and commands explicitly for structured remediation.
+                // Collect missing runners and commands from the workflow itself so preflight
+                // matches what `check_workflow` and execution actually require.
                 let mut missing_runners: BTreeSet<String> = BTreeSet::new();
                 let mut missing_commands: BTreeSet<String> = BTreeSet::new();
-                for (node_id, node) in &wf.nodes {
+                for node in wf.nodes.values() {
                     match &node.kind {
                         NodeKind::Agent(a) => {
-                            let effective = req
-                                .runners
-                                .get(node_id.as_str())
-                                .or_else(|| {
-                                    a.runner.as_ref().and_then(|r| req.runners.get(r.as_str()))
-                                })
-                                .or(a.runner.as_ref())
-                                .or(wf.defaults.runner.as_ref());
-                            if let Some(rn) = effective {
+                            if !a.runners.is_empty() {
+                                for r in &a.runners {
+                                    if !cfg.runners.contains_key(r) {
+                                        missing_runners.insert(r.to_string());
+                                    }
+                                }
+                            } else if let Some(rn) =
+                                a.runner.as_ref().or(wf.defaults.runner.as_ref())
+                            {
                                 if !cfg.runners.contains_key(rn) {
                                     missing_runners.insert(rn.to_string());
-                                }
-                            }
-                            for r in &a.runners {
-                                let eff = req.runners.get(r.as_str()).unwrap_or(r);
-                                if !cfg.runners.contains_key(eff) {
-                                    missing_runners.insert(eff.to_string());
                                 }
                             }
                             for crit in &a.criteria {
@@ -3110,15 +3280,7 @@ impl Engine {
                             }
                         }
                         NodeKind::Tasks(t) => {
-                            let effective = req
-                                .runners
-                                .get(node_id.as_str())
-                                .or_else(|| {
-                                    t.runner.as_ref().and_then(|r| req.runners.get(r.as_str()))
-                                })
-                                .or(t.runner.as_ref())
-                                .or(wf.defaults.runner.as_ref());
-                            if let Some(rn) = effective {
+                            if let Some(rn) = t.runner.as_ref().or(wf.defaults.runner.as_ref()) {
                                 if !cfg.runners.contains_key(rn) {
                                     missing_runners.insert(rn.to_string());
                                 }
@@ -3151,6 +3313,7 @@ impl Engine {
                         "run `yunta init` to generate starter runners in `.yunta/config.yaml`"
                             .to_string()
                     };
+                    errors.push(format!("[missing_runners] {msg}: {fix}"));
                     let remediation = Some(if project_initialized {
                         RemediationAction::EditConfig {
                             scope: "project".to_string(),
@@ -3184,6 +3347,7 @@ impl Engine {
                         "run `yunta init` to generate starter commands in `.yunta/config.yaml`"
                             .to_string()
                     };
+                    errors.push(format!("[missing_commands] {msg}: {fix}"));
                     let remediation = Some(if project_initialized {
                         RemediationAction::EditConfig {
                             scope: "project".to_string(),
@@ -3208,11 +3372,13 @@ impl Engine {
                 );
                 if !check.ok {
                     for d in check.diagnostics {
-                        errors.push(format!("[{}] {}: {}", d.rule, d.message, d.fix));
-                        // Avoid duplicating MissingRunners / MissingCommands issues already emitted above.
+                        // Avoid duplicating MissingRunners / MissingCommands issues already emitted
+                        // above while preserving cross-layer runner effort diagnostics.
                         let already_classified = d.rule == "known-names"
-                            && (d.message.contains("runner `") || d.message.contains("command `"));
+                            && (d.message.starts_with("unknown runner `")
+                                || d.message.starts_with("unknown command `"));
                         if !already_classified {
+                            errors.push(format!("[{}] {}: {}", d.rule, d.message, d.fix));
                             issues.push(PreflightIssue {
                                 kind: PreflightIssueKind::WorkflowInvalid {
                                     rule: d.rule.clone(),
@@ -3400,7 +3566,6 @@ impl Engine {
             validate_policy_for_run(
                 &wf,
                 &cfg,
-                &req.runners,
                 &self.workflows,
                 allow_person,
                 self.external_sandbox,
@@ -6545,14 +6710,37 @@ impl Engine {
                     item.repair_count + 1
                 )),
             };
-            let child = self
+            let child = match self
                 .start_run_for_project_scoped(
                     &req,
                     Some(&item.project_id),
                     Actor::engine(),
                     allow_person,
                 )
-                .await?;
+                .await
+            {
+                Ok(child) => child,
+                Err(err)
+                    if (err.code == ErrorCode::Refused
+                        && err.rule.as_deref() != Some("parallel_runs"))
+                        || matches!(
+                            err.code,
+                            ErrorCode::Forbidden | ErrorCode::Invalid | ErrorCode::NotFound
+                        ) =>
+                {
+                    let rule = err.rule.as_deref().unwrap_or("refused");
+                    return crate::merge_queue::evict_item(
+                        store,
+                        self.forge.as_ref(),
+                        &yunta_protocol::methods::MergeQueueEvictParams {
+                            item_id: item.item_id.clone(),
+                            reason: format!("merge-repair workflow refused ({rule}): {}", err.fix),
+                        },
+                        now,
+                    );
+                }
+                Err(err) => return Err(err),
+            };
             // best-effort: bind repair child run to existing PR branch name.
             let _ = self.bind_run_branch(
                 &child.id,
@@ -8323,10 +8511,27 @@ fn apply_policy_to_config(cfg: &mut Config, policy: &OrgPolicy) {
     }
 }
 
+fn sanitize_remote_discovery_note(note: Option<String>) -> Option<String> {
+    let raw = note?;
+    let safe_static = matches!(
+        raw.as_str(),
+        "codex CLI binary not found on PATH"
+            | "live Codex discovery is cached on demand by local or admin callers"
+            | "models are observed automatically when an ACP session opens"
+            | "models are observed automatically when a Codex session opens"
+            | "no permitted Codex discovery hosts under active organization policy"
+            | "codex returned an empty model list"
+    );
+    if safe_static {
+        Some(raw)
+    } else {
+        Some("live model discovery is currently unavailable on this server".to_string())
+    }
+}
+
 fn validate_policy_for_run(
     wf: &Workflow,
     cfg: &Config,
-    req_runners: &BTreeMap<String, RunnerName>,
     workflows: &WorkflowStore,
     allow_person: bool,
     external_sandbox: bool,
@@ -8369,38 +8574,26 @@ fn validate_policy_for_run(
             std::collections::VecDeque::from([wf.clone()]);
         let mut visited_wfs: BTreeSet<String> = BTreeSet::new();
 
-        for ov in req_runners.values() {
-            runner_queue.push_back(ov.to_string());
-        }
-
         while let Some(cur_wf) = wf_queue.pop_front() {
-            for (node_id, node) in &cur_wf.nodes {
+            for node in cur_wf.nodes.values() {
                 match &node.kind {
                     NodeKind::Agent(a) => {
-                        let primary = req_runners
-                            .get(node_id.as_str())
-                            .or_else(|| a.runner.as_ref().and_then(|r| req_runners.get(r.as_str())))
-                            .or(a.runner.as_ref())
-                            .or(cur_wf.defaults.runner.as_ref());
-                        if let Some(rn) = primary {
+                        if !a.runners.is_empty() {
+                            for r in &a.runners {
+                                runner_queue.push_back(r.to_string());
+                            }
+                        } else if let Some(rn) =
+                            a.runner.as_ref().or(cur_wf.defaults.runner.as_ref())
+                        {
                             runner_queue.push_back(rn.to_string());
                         } else if let Some(first) = cfg.runners.keys().next() {
                             runner_queue.push_back(first.to_string());
                         } else {
                             runner_queue.push_back("claude".to_string());
                         }
-                        for r in &a.runners {
-                            let eff = req_runners.get(r.as_str()).unwrap_or(r);
-                            runner_queue.push_back(eff.to_string());
-                        }
                     }
                     NodeKind::Tasks(t) => {
-                        let primary = req_runners
-                            .get(node_id.as_str())
-                            .or_else(|| t.runner.as_ref().and_then(|r| req_runners.get(r.as_str())))
-                            .or(t.runner.as_ref())
-                            .or(cur_wf.defaults.runner.as_ref());
-                        if let Some(rn) = primary {
+                        if let Some(rn) = t.runner.as_ref().or(cur_wf.defaults.runner.as_ref()) {
                             runner_queue.push_back(rn.to_string());
                         } else if let Some(first) = cfg.runners.keys().next() {
                             runner_queue.push_back(first.to_string());
