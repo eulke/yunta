@@ -269,6 +269,60 @@ impl SqliteStore {
         Ok(out)
     }
 
+    /// Reads one paginated slice of events for `run` strictly after `after_seq`, ordered by
+    /// `seq ASC`. When `limit` is `Some(n)`, queries `LIMIT n + 1` in SQL and returns
+    /// `(events, has_more)`; when `limit` is `None`, returns all events after `after_seq`.
+    pub fn events_for_run_page(
+        &self,
+        run: &RunId,
+        after_seq: u64,
+        limit: Option<usize>,
+    ) -> Result<(Vec<Event>, bool), StoreError> {
+        let Some(lim) = limit else {
+            return Ok((self.events_for_run_after(run, after_seq)?, false));
+        };
+        let fetch = i64::try_from(lim.saturating_add(1)).unwrap_or(i64::MAX);
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT seq, at_ms, actor_json, body_json
+             FROM events WHERE run_id = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                run.as_str(),
+                i64::try_from(after_seq).unwrap_or(i64::MAX),
+                fetch,
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )?;
+        let mut out = Vec::with_capacity(lim.min(256));
+        for row in rows {
+            let (seq_i, at_ms, actor_json, body_json) = row?;
+            let seq = Seq::new(u64::try_from(seq_i).unwrap_or(1))?;
+            let actor: Actor = serde_json::from_str(&actor_json)?;
+            let body = deserialize_event_body(&body_json)?;
+            out.push(Event {
+                run: run.clone(),
+                seq,
+                at: Timestamp::from_millis(at_ms),
+                actor,
+                body,
+            });
+        }
+        let has_more = out.len() > lim;
+        if has_more {
+            out.truncate(lim);
+        }
+        Ok((out, has_more))
+    }
+
     // -------------------------------------------------------------------------
     // Tokens
     // -------------------------------------------------------------------------

@@ -109,7 +109,9 @@ pub fn resolve_git_remote_url(project_root: &Path, remote: &str) -> Option<Strin
         next_temp_nonce()
     ));
     let git = yunta_workspace::git::HermeticGit::new(scratch.clone()).ok()?;
-    let res = git.run(project_root, &["remote", "get-url", remote]).ok();
+    let res = git
+        .run(project_root, &["remote", "get-url", "--", remote])
+        .ok();
     // best-effort: clean up temporary hermetic git scratch directory.
     let _ = std::fs::remove_dir_all(&scratch);
     let url = res?;
@@ -365,19 +367,32 @@ pub fn load_effective_config(project_root: &Path, person_root: &Path) -> Config 
     )
 }
 
-/// Loads and merges ONLY the trusted machine (`/etc/yunta/config.yaml`) and person
-/// (`<person_root>/config.yaml`) configuration layers, excluding project `.yunta/config.yaml`.
-///
-/// Used when resolving host-trusted credentials such as `forge.token` so an untrusted
-/// repository cannot trigger host secret resolution or steal forge authentication.
-pub fn load_trusted_machine_person_config(machine_path: &Path, person_root: &Path) -> Config {
+/// Returns `true` when `project_root/.yunta` resolves to the same directory as `person_root`
+/// (for example when `project_root` is `$HOME`), preventing the personal configuration file from
+/// being re-parsed as a project layer or overwritten by project-scope writes.
+#[must_use]
+pub fn project_yunta_collides_with_person(project_root: &Path, person_root: &Path) -> bool {
+    let proj_yunta = project_root.join(".yunta");
+    let canon_proj_yunta = std::fs::canonicalize(&proj_yunta).unwrap_or_else(|_| {
+        std::fs::canonicalize(project_root)
+            .map(|p| p.join(".yunta"))
+            .unwrap_or(proj_yunta)
+    });
+    let canon_person = std::fs::canonicalize(person_root).unwrap_or_else(|_| {
+        person_root
+            .parent()
+            .and_then(|parent| std::fs::canonicalize(parent).ok())
+            .and_then(|parent| person_root.file_name().map(|name| parent.join(name)))
+            .unwrap_or_else(|| person_root.to_path_buf())
+    });
+    canon_proj_yunta == canon_person
+}
+
+fn load_config_layers(spec: &[(PathBuf, ConfigScope)], log_context: &str) -> Config {
     let mut layers = Vec::new();
-    for (path, scope) in [
-        (machine_path.to_path_buf(), ConfigScope::Machine),
-        (person_root.join("config.yaml"), ConfigScope::Person),
-    ] {
-        let raw_read = read_config_layer_raw(&path);
-        let (state, parsed) = parse_config_layer_raw(&raw_read, path, scope);
+    for (path, scope) in spec {
+        let raw_read = read_config_layer_raw(path);
+        let (state, parsed) = parse_config_layer_raw(&raw_read, path.clone(), *scope);
         match state {
             ConfigLayerLoadState::Loaded { .. } => {
                 if let Some(layer) = parsed {
@@ -393,7 +408,7 @@ pub fn load_trusted_machine_person_config(machine_path: &Path, person_root: &Pat
                 tracing::warn!(
                     path = %path.display(),
                     rule = %rule,
-                    "ignoring invalid trusted configuration layer: {message}"
+                    "ignoring invalid configuration layer {log_context}: {message}"
                 );
             }
             ConfigLayerLoadState::Absent => {}
@@ -406,6 +421,21 @@ pub fn load_trusted_machine_person_config(machine_path: &Path, person_root: &Pat
     }
 }
 
+/// Loads and merges ONLY the trusted machine (`/etc/yunta/config.yaml`) and person
+/// (`<person_root>/config.yaml`) configuration layers, excluding project `.yunta/config.yaml`.
+///
+/// Used when resolving host-trusted credentials such as `forge.token` so an untrusted
+/// repository cannot trigger host secret resolution or steal forge authentication.
+pub fn load_trusted_machine_person_config(machine_path: &Path, person_root: &Path) -> Config {
+    load_config_layers(
+        &[
+            (machine_path.to_path_buf(), ConfigScope::Machine),
+            (person_root.join("config.yaml"), ConfigScope::Person),
+        ],
+        "in trusted scope",
+    )
+}
+
 /// Loads and merges an explicit machine config path with person and project layers,
 /// logging a warning when any layer fails to parse so daemon startup stays tolerant.
 pub fn load_effective_config_with_machine_path(
@@ -413,43 +443,17 @@ pub fn load_effective_config_with_machine_path(
     project_root: &Path,
     person_root: &Path,
 ) -> Config {
-    let mut layers = Vec::new();
-    for (path, scope) in [
+    let mut spec = vec![
         (machine_path.to_path_buf(), ConfigScope::Machine),
         (person_root.join("config.yaml"), ConfigScope::Person),
-        (
+    ];
+    if !project_yunta_collides_with_person(project_root, person_root) {
+        spec.push((
             project_root.join(".yunta/config.yaml"),
             ConfigScope::Project,
-        ),
-    ] {
-        let raw_read = read_config_layer_raw(&path);
-        let (state, parsed) = parse_config_layer_raw(&raw_read, path, scope);
-        match state {
-            ConfigLayerLoadState::Loaded { .. } => {
-                if let Some(layer) = parsed {
-                    layers.push(layer);
-                }
-            }
-            ConfigLayerLoadState::Invalid {
-                path,
-                rule,
-                message,
-                ..
-            } => {
-                tracing::warn!(
-                    path = %path.display(),
-                    rule = %rule,
-                    "ignoring invalid configuration layer during daemon startup: {message}"
-                );
-            }
-            ConfigLayerLoadState::Absent => {}
-        }
+        ));
     }
-    if layers.is_empty() {
-        Config::default()
-    } else {
-        resolve_layers(&layers)
-    }
+    load_config_layers(&spec, "during daemon startup")
 }
 
 /// Resolved per-stage input maps produced when an initiative stage unlocks downstream stages.
@@ -577,6 +581,17 @@ struct PreparedIngestion {
     wf_path: PathBuf,
 }
 
+/// Ownership classification returned by a multi-project prune resolver for one run.
+pub enum PruneRunOwner {
+    /// Run belongs to the caller's default engine repository.
+    DefaultRepo,
+    /// Run belongs to a distinct live project engine repository.
+    ProjectRepo(Arc<Engine>),
+    /// Run's owning repository has been removed or unregistered: reclaim DB, blob, and
+    /// residual worktree state without inspecting or deleting local git branches in the default repo.
+    OrphanedStoreOnly,
+}
+
 type ActiveLeaseMap = Arc<Mutex<BTreeMap<(RunId, LeaseId), (TreeLease, bool)>>>;
 
 /// Event-sourced Yunta execution engine backing the local daemon and tests.
@@ -609,7 +624,7 @@ pub struct Engine {
     forge_factory: Arc<Mutex<Arc<dyn ForgeFactory>>>,
     clock: Clock,
     id_counter: Arc<Mutex<u128>>,
-    idempotency: Arc<Mutex<BTreeMap<String, RunId>>>,
+    idempotency: Arc<Mutex<BTreeMap<(String, String), RunId>>>,
     requests: Arc<Mutex<BTreeMap<RunId, String>>>,
     run_workflows: Arc<Mutex<BTreeMap<RunId, CheckedWorkflow>>>,
     run_workflow_paths: Arc<Mutex<BTreeMap<RunId, PathBuf>>>,
@@ -2807,7 +2822,11 @@ impl Engine {
         } else {
             ConfigLayerRawRead::Absent
         };
-        let project = read_config_layer_raw(&project_path);
+        let project = if project_yunta_collides_with_person(&self.project_root, &self.person_root) {
+            ConfigLayerRawRead::Absent
+        } else {
+            read_config_layer_raw(&project_path)
+        };
 
         if let Ok(guard) = self.config_cache.lock() {
             let slot_opt = if include_person {
@@ -3616,11 +3635,24 @@ impl Engine {
         actor: Actor,
         allow_person: bool,
     ) -> Result<RunView, ProtocolError> {
+        let idempotency_scope = format!(
+            "{}\0{}",
+            project_key
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default"),
+            std::fs::canonicalize(&self.project_root)
+                .unwrap_or_else(|_| self.project_root.clone())
+                .display()
+        );
         if let Some(key) = &req.idempotency_key {
-            if let Ok(map) = self.idempotency.lock() {
-                if let Some(existing_id) = map.get(key) {
-                    return self.get_run(existing_id);
-                }
+            let existing_id = self
+                .idempotency
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&(idempotency_scope.clone(), key.clone())).cloned());
+            if let Some(existing_id) = existing_id {
+                return self.get_run(&existing_id);
             }
         }
 
@@ -3793,7 +3825,7 @@ impl Engine {
 
         if let Some(key) = &req.idempotency_key {
             if let Ok(mut map) = self.idempotency.lock() {
-                map.insert(key.clone(), run_id.clone());
+                map.insert((idempotency_scope, key.clone()), run_id.clone());
             }
         }
 
@@ -5234,6 +5266,19 @@ impl Engine {
     /// leases and ephemeral environments, and removing its run worktree and local git branch.
     /// Refuses runs already in a final state.
     pub async fn close_run(&self, run_id: &RunId, actor: Actor) -> Result<RunView, ProtocolError> {
+        self.close_run_with_repo_available(run_id, actor, true)
+            .await
+    }
+
+    /// Variant of [`Self::close_run`] allowing store-backed closure when the owning project
+    /// repository has been removed (`repo_available == false`), skipping local git branch deletion
+    /// so unrelated branches in the default repository are never touched.
+    pub async fn close_run_with_repo_available(
+        &self,
+        run_id: &RunId,
+        actor: Actor,
+        repo_available: bool,
+    ) -> Result<RunView, ProtocolError> {
         let state = self.load_existing_run_state(run_id)?;
         if state.status.is_final() {
             return Err(ProtocolError::refused(
@@ -5268,16 +5313,22 @@ impl Engine {
         }
         for tree in &worktrees {
             // best-effort: remove closed run worktree under worktrees_root.
-            let _ = self.workspace.remove_run_tree(tree);
+            let _ = if repo_available {
+                self.workspace.remove_run_tree(tree)
+            } else {
+                self.workspace.remove_orphaned_run_tree(tree)
+            };
         }
         self.remove_run_runtime_dirs(run_id);
-        if let Some(branch) = bound_branch {
-            let summaries = self.store.list_runs().unwrap_or_default();
-            let excluded = BTreeSet::from([run_id]);
-            let kept_branches = self.kept_branches_excluding(&summaries, &excluded);
-            if !kept_branches.contains(&branch) {
-                // best-effort: remove local branch belonging exclusively to the closed run.
-                let _ = self.workspace.delete_local_branch(&branch);
+        if repo_available {
+            if let Some(branch) = bound_branch {
+                let summaries = self.store.list_runs().unwrap_or_default();
+                let excluded = BTreeSet::from([run_id]);
+                let kept_branches = self.kept_branches_excluding(&summaries, &excluded);
+                if !kept_branches.contains(&branch) {
+                    // best-effort: remove local branch belonging exclusively to the closed run.
+                    let _ = self.workspace.delete_local_branch(&branch);
+                }
             }
         }
         self.get_run(run_id)
@@ -5289,6 +5340,17 @@ impl Engine {
     pub async fn delete_run(
         &self,
         params: &RunDeleteParams,
+    ) -> Result<RunDeleteResult, ProtocolError> {
+        self.delete_run_with_repo_available(params, true).await
+    }
+
+    /// Variant of [`Self::delete_run`] that skips local git branch deletion and repo-scoped
+    /// git worktree commands when `repo_available == false` (deleted/unregistered repository),
+    /// preventing deletion of unrelated same-named branches in the default repository.
+    pub async fn delete_run_with_repo_available(
+        &self,
+        params: &RunDeleteParams,
+        repo_available: bool,
     ) -> Result<RunDeleteResult, ProtocolError> {
         let run_id = &params.run_id;
         // Pre-check status before taking the synchronous GC lock so any lingering
@@ -5333,20 +5395,31 @@ impl Engine {
 
         let mut removed_trees = Vec::new();
         for tree in &candidate_trees {
-            if self.workspace.remove_run_tree(tree).map_err(ws_err)? {
+            let removed = if repo_available {
+                self.workspace.remove_run_tree(tree).map_err(ws_err)?
+            } else {
+                self.workspace
+                    .remove_orphaned_run_tree(tree)
+                    .map_err(ws_err)?
+            };
+            if removed {
                 removed_trees.push(tree.display().to_string());
             }
         }
         self.remove_run_runtime_dirs(run_id);
 
-        let removed_branch = match bound_branch {
-            Some(branch)
-                if !kept_branches.contains(&branch)
-                    && self.workspace.delete_local_branch(&branch).unwrap_or(false) =>
-            {
+        let removed_branch = if repo_available {
+            match bound_branch {
                 Some(branch)
+                    if !kept_branches.contains(&branch)
+                        && self.workspace.delete_local_branch(&branch).unwrap_or(false) =>
+                {
+                    Some(branch)
+                }
+                _ => None,
             }
-            _ => None,
+        } else {
+            None
         };
 
         let still_referenced: BTreeSet<Digest> = self
@@ -5417,22 +5490,23 @@ impl Engine {
     /// one atomic lock-guarded pass. When `params.dry_run` is `true`, returns the exact
     /// preview without mutating state.
     pub fn prune_runs(&self, params: &RunPruneParams) -> Result<RunPruneResult, ProtocolError> {
-        self.prune_runs_inner(params, |_| None, None)
+        self.prune_runs_inner(params, |_| PruneRunOwner::DefaultRepo, None)
     }
 
     /// Multi-project variant of [`Self::prune_runs`] that resolves each run's owning
-    /// [`Engine`] (sharing the same store and GC lock) so worktrees, local git branches,
+    /// [`PruneRunOwner`] (sharing the same store and GC lock) so worktrees, local git branches,
     /// and in-memory caches across registered repositories are pruned atomically under
-    /// one GC lock critical section.
+    /// one GC lock critical section while orphaned runs never touch local git branches in the
+    /// default repository.
     pub fn prune_runs_with_resolver<F>(
         &self,
         params: &RunPruneParams,
         resolve_owner: F,
     ) -> Result<RunPruneResult, ProtocolError>
     where
-        F: Fn(&RunId) -> Arc<Engine>,
+        F: Fn(&RunId) -> PruneRunOwner,
     {
-        self.prune_runs_inner(params, |rid| Some(resolve_owner(rid)), None)
+        self.prune_runs_inner(params, resolve_owner, None)
     }
 
     /// Prunes eligible runs and atomically records `public_event_kind` (`"RunsPruned"`) in the
@@ -5445,13 +5519,9 @@ impl Engine {
         public_event_kind: &str,
     ) -> Result<RunPruneResult, ProtocolError>
     where
-        F: Fn(&RunId) -> Arc<Engine>,
+        F: Fn(&RunId) -> PruneRunOwner,
     {
-        self.prune_runs_inner(
-            params,
-            |rid| Some(resolve_owner(rid)),
-            Some(public_event_kind),
-        )
+        self.prune_runs_inner(params, resolve_owner, Some(public_event_kind))
     }
 
     fn prune_runs_inner<F>(
@@ -5461,7 +5531,7 @@ impl Engine {
         public_event_kind: Option<&str>,
     ) -> Result<RunPruneResult, ProtocolError>
     where
-        F: Fn(&RunId) -> Option<Arc<Engine>>,
+        F: Fn(&RunId) -> PruneRunOwner,
     {
         struct RepoPrunePlan {
             owner: Option<Arc<Engine>>,
@@ -5496,6 +5566,8 @@ impl Engine {
         let self_root_key =
             std::fs::canonicalize(&self.project_root).unwrap_or_else(|_| self.project_root.clone());
         let mut repo_plans: BTreeMap<PathBuf, RepoPrunePlan> = BTreeMap::new();
+        let mut orphaned_candidate_runs: Vec<RunId> = Vec::new();
+        let mut orphaned_target_trees: BTreeSet<PathBuf> = BTreeSet::new();
         repo_plans.insert(
             self_root_key.clone(),
             RepoPrunePlan {
@@ -5508,8 +5580,18 @@ impl Engine {
         );
 
         for s in &summaries {
-            let resolved = resolve_owner(&s.run);
-            let owner_opt = resolved.filter(|arc| !std::ptr::eq(Arc::as_ptr(arc), self));
+            let owner_opt = match resolve_owner(&s.run) {
+                PruneRunOwner::OrphanedStoreOnly => {
+                    if candidate_set.contains(&s.run) {
+                        orphaned_candidate_runs.push(s.run.clone());
+                    }
+                    continue;
+                }
+                PruneRunOwner::DefaultRepo => None,
+                PruneRunOwner::ProjectRepo(arc) => {
+                    (!std::ptr::eq(Arc::as_ptr(&arc), self)).then_some(arc)
+                }
+            };
             let key = {
                 let eng: &Engine = owner_opt.as_deref().unwrap_or(self);
                 std::fs::canonicalize(&eng.project_root)
@@ -5541,6 +5623,14 @@ impl Engine {
                     if claimed_trees.insert(tree.clone()) {
                         plan.target_trees.insert(tree);
                     }
+                }
+            }
+        }
+        orphaned_candidate_runs.sort();
+        for rid in &orphaned_candidate_runs {
+            for tree in self.collect_run_worktrees(rid) {
+                if claimed_trees.insert(tree.clone()) {
+                    orphaned_target_trees.insert(tree);
                 }
             }
         }
@@ -5599,6 +5689,11 @@ impl Engine {
             let mut removed_trees: Vec<String> = repo_plans
                 .values()
                 .flat_map(|p| p.target_trees.iter().map(|t| t.display().to_string()))
+                .chain(
+                    orphaned_target_trees
+                        .iter()
+                        .map(|t| t.display().to_string()),
+                )
                 .collect();
             removed_trees.sort();
             let mut removed_branches: Vec<String> = repo_plans
@@ -5623,6 +5718,11 @@ impl Engine {
             let mut t: Vec<String> = repo_plans
                 .values()
                 .flat_map(|p| p.target_trees.iter().map(|p| p.display().to_string()))
+                .chain(
+                    orphaned_target_trees
+                        .iter()
+                        .map(|t| t.display().to_string()),
+                )
                 .collect();
             t.sort();
             t
@@ -5682,6 +5782,17 @@ impl Engine {
                 eng.remove_run_runtime_dirs(rid);
             }
         }
+        for rid in &orphaned_candidate_runs {
+            if !deleted_set.contains(rid) {
+                continue;
+            }
+            for (_, prov) in self.take_all_run_environments(rid) {
+                // best-effort: ensure no lingering Compose env survives orphaned run prune.
+                let _ = self.compose_envs.release(&prov.stack_id);
+            }
+            self.evict_run_in_memory_state(rid);
+            self.remove_run_runtime_dirs(rid);
+        }
 
         let mut removed_trees = Vec::new();
         let mut removed_branches = Vec::new();
@@ -5699,6 +5810,15 @@ impl Engine {
             }
             if let Ok(mut cache) = eng.checked_wf_cache.lock() {
                 cache.invalidate();
+            }
+        }
+        for tree in &orphaned_target_trees {
+            if self
+                .workspace
+                .remove_orphaned_run_tree(tree)
+                .map_err(ws_err)?
+            {
+                removed_trees.push(tree.display().to_string());
             }
         }
         removed_trees.sort();
@@ -5876,6 +5996,18 @@ impl Engine {
             wf.as_ref(),
             self.blobs.as_ref(),
         )
+    }
+
+    /// Returns one paginated slice of recorded events for `run_id` strictly after `after_seq`.
+    pub fn events_for_run_page(
+        &self,
+        run_id: &RunId,
+        after_seq: u64,
+        limit: Option<usize>,
+    ) -> Result<(Vec<Event>, bool), ProtocolError> {
+        self.store
+            .events_for_run_page(run_id, after_seq, limit)
+            .map_err(store_err)
     }
 
     /// Returns the stored [`Receipt`] for `run_id`.

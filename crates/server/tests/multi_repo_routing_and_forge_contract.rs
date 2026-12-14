@@ -461,7 +461,8 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
         "repo-b forge must receive repo-b check"
     );
 
-    // Register repo-b and seed an interrupted `Running` run belonging to repo-b (with in-flight node).
+    // Register repo-b and seed an interrupted `Running` run belonging to repo-b with an
+    // in-flight `NodeStarted` event to verify mid-node recovery across daemon restart.
     let disp1 =
         Arc::new(Dispatcher::new(Arc::clone(&engine_a), sock.clone(), "alice".into()).unwrap());
     let admin = AuthContext::local_admin("alice".to_string());
@@ -508,12 +509,31 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
                 workflow: WorkflowName::parse("gate-b").unwrap(),
                 workflow_digest: wf_digest_b,
                 config: Box::new(engine_b.load_config()),
-                base_sha: head_b,
+                base_sha: head_b.clone(),
                 inputs: BTreeMap::new(),
                 given_gates: BTreeMap::new(),
                 work_item_fingerprint: None,
                 effective_level: None,
                 spend_project: Some("proj-b".into()),
+            },
+        })
+        .unwrap();
+    engine_a
+        .store_arc()
+        .append(&Event {
+            run: interrupted_b.clone(),
+            seq: Seq::new(2).unwrap(),
+            at: Timestamp::from_millis(1_760_000_000_001),
+            actor: Actor::engine(),
+            body: EventBody::NodeStarted {
+                node: yunta_domain::id::NodePath::from_node(
+                    &yunta_domain::id::NodeId::parse("step-b").unwrap(),
+                ),
+                visit: 1,
+                base_commit: head_b.clone(),
+                reads: Vec::new(),
+                owed_by_route: None,
+                run_changed_digest: None,
             },
         })
         .unwrap();
@@ -715,8 +735,44 @@ async fn fail_closed_project_and_run_routing_preserves_deleted_repo_history_and_
         "paginated run.events must reconstruct exact event sequence with zero gaps or duplicates"
     );
 
-    // 4. Delete repo_b from disk: active workspace operations fail closed (`NotFound`), while
-    //    store-backed historical reads and cleanup (`run.events`, `run.receipt`, `run.delete`) succeed!
+    // Negative edge cases for `run.events`: limit == 0 and non-integer cursor fail cleanly.
+    let bad_limit = disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(50),
+                "run.events",
+                json!({ "run_id": run_b.id, "limit": 0 }),
+            ),
+            Surface::Cli,
+            &admin,
+        )
+        .await
+        .error
+        .expect("limit: 0 must fail")
+        .data;
+    assert_eq!(bad_limit.code, ErrorCode::Invalid);
+    assert_eq!(bad_limit.rule.as_deref(), Some("invalid_limit"));
+
+    let bad_cursor = disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(51),
+                "run.events",
+                json!({ "run_id": run_b.id, "cursor": "not-a-seq", "limit": 2 }),
+            ),
+            Surface::Cli,
+            &admin,
+        )
+        .await
+        .error
+        .expect("non-numeric cursor must fail")
+        .data;
+    assert_eq!(bad_cursor.code, ErrorCode::Invalid);
+    assert_eq!(bad_cursor.rule.as_deref(), Some("invalid_cursor"));
+
+    // 4. Delete repo_b from disk: active repo/workspace operations (`workflow.list`, `run.sync`)
+    //    fail closed (`NotFound`), while store-backed historical reads and cleanup (`run.get`,
+    //    `run.events`, `run.receipt`, `run.verify`, `run.delete`) still succeed!
     std::fs::remove_dir_all(&repo_b).unwrap();
 
     let missing_wf = disp
@@ -731,19 +787,47 @@ async fn fail_closed_project_and_run_routing_preserves_deleted_repo_history_and_
         .data;
     assert_eq!(missing_wf.code, ErrorCode::NotFound);
 
-    let missing_get = disp
+    let missing_sync = disp
         .handle_with_auth(
-            RpcRequest::new(RpcId::Number(7), "run.get", json!({ "run_id": run_b.id })),
+            RpcRequest::new(RpcId::Number(7), "run.sync", json!({ "run_id": run_b.id })),
             Surface::Cli,
             &admin,
         )
         .await
         .error
-        .expect("missing project root must fail closed on run.get")
+        .expect("missing project root must fail closed on active run.sync")
         .data;
-    assert_eq!(missing_get.code, ErrorCode::NotFound);
+    assert_eq!(missing_sync.code, ErrorCode::NotFound);
 
     // Historical store-backed reads still succeed!
+    let get_after_del = disp
+        .handle_with_auth(
+            RpcRequest::new(RpcId::Number(70), "run.get", json!({ "run_id": run_b.id })),
+            Surface::Cli,
+            &admin,
+        )
+        .await;
+    assert!(
+        get_after_del.error.is_none(),
+        "run.get must still succeed after repo directory is removed: {:?}",
+        get_after_del.error
+    );
+    let verify_after_del = disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(71),
+                "run.verify",
+                json!({ "run_id": run_b.id }),
+            ),
+            Surface::Cli,
+            &admin,
+        )
+        .await;
+    assert!(
+        verify_after_del.error.is_none(),
+        "run.verify must still succeed after repo directory is removed: {:?}",
+        verify_after_del.error
+    );
     let ev_after_del = disp
         .handle_with_auth(
             RpcRequest::new(
@@ -792,4 +876,475 @@ async fn fail_closed_project_and_run_routing_preserves_deleted_repo_history_and_
         "run.delete must still succeed after repo directory is removed: {:?}",
         delete_after_del.error
     );
+}
+
+#[tokio::test]
+async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered_dirs_and_merge_queue(
+) {
+    let tmp = TempDir::new().unwrap();
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    let scratch = tmp.path().join("unregistered-scratch");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    let sock = tmp.path().join("daemon.sock");
+    std::fs::create_dir_all(&scratch).unwrap();
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+
+    init_git_repo(
+        &repo_a,
+        "version: 1\ncommands:\n  ok-a: \"true\"\n",
+        &[("wf-a.yaml", FAST_WF_A)],
+    );
+    init_git_repo(
+        &repo_b,
+        "version: 1\ncommands:\n  ok-b: \"true\"\n",
+        &[("wf-b.yaml", FAST_WF_B), ("gate-b.yaml", GATE_WF_B)],
+    );
+
+    // Create a local branch `yunta/shared-branch` in repo-a that MUST survive orphaned cleanup of repo-b!
+    let mk_branch = Command::new("git")
+        .current_dir(&repo_a)
+        .args(["branch", "yunta/shared-branch"])
+        .status()
+        .unwrap();
+    assert!(mk_branch.success(), "create shared branch in repo-a");
+
+    let factory = Arc::new(PerProjectMemoryForgeFactory::new());
+    let engine = Arc::new(
+        Engine::open(
+            repo_a.clone(),
+            person.clone(),
+            data.clone(),
+            factory.build_for_project(&repo_a),
+            fixed_clock(),
+            true,
+        )
+        .unwrap(),
+    );
+    engine.set_forge_factory(Arc::clone(&factory) as Arc<dyn ForgeFactory>);
+    let disp =
+        Arc::new(Dispatcher::new(Arc::clone(&engine), sock.clone(), "alice".into()).unwrap());
+    let admin = AuthContext::local_admin("alice".to_string());
+
+    // Register proj-a and proj-b.
+    for (name, root) in [("proj-a", &repo_a), ("proj-b", &repo_b)] {
+        disp.handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(1),
+                "project.add",
+                json!({ "name": name, "path": root.display().to_string() }),
+            ),
+            Surface::Cli,
+            &admin,
+        )
+        .await
+        .result
+        .unwrap();
+    }
+
+    // 1. Idempotency key isolation across projects: same key in proj-a and proj-b creates TWO runs.
+    let auth_a = AuthContext::remote_principal("bot-a".into(), Role::Admin, Some("proj-a".into()));
+    let auth_b = AuthContext::remote_principal("bot-b".into(), Role::Admin, Some("proj-b".into()));
+    let run_a: RunView = serde_json::from_value(
+        disp.handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(2),
+                "run.start",
+                serde_json::to_value(RunRequest {
+                    workflow: "wf-a".into(),
+                    request: Some("same key A".into()),
+                    inputs: BTreeMap::new(),
+                    gates: BTreeMap::new(),
+                    ask_always: false,
+                    base: None,
+                    with_changes: false,
+                    runners: BTreeMap::new(),
+                    idempotency_key: Some("shared-idem-key".into()),
+                })
+                .unwrap(),
+            ),
+            Surface::Cli,
+            &auth_a,
+        )
+        .await
+        .result
+        .unwrap(),
+    )
+    .unwrap();
+    let run_b: RunView = serde_json::from_value(
+        disp.handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(3),
+                "run.start",
+                serde_json::to_value(RunRequest {
+                    workflow: "wf-b".into(),
+                    request: Some("same key B".into()),
+                    inputs: BTreeMap::new(),
+                    gates: BTreeMap::new(),
+                    ask_always: false,
+                    base: None,
+                    with_changes: false,
+                    runners: BTreeMap::new(),
+                    idempotency_key: Some("shared-idem-key".into()),
+                })
+                .unwrap(),
+            ),
+            Surface::Cli,
+            &auth_b,
+        )
+        .await
+        .result
+        .unwrap(),
+    )
+    .unwrap();
+    assert_ne!(
+        run_a.id, run_b.id,
+        "idempotency keys must be strictly isolated per project"
+    );
+    assert_eq!(run_b.workflow, "wf-b");
+
+    // 2. Remote `workflow.save` (`WorkflowPlace::Project`) opens isolated draft PRs per project.
+    let save_a: Value = disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(4),
+                "workflow.save",
+                json!({
+                    "name": "ship",
+                    "place": { "kind": "project" },
+                    "source": FAST_WF_A,
+                    "expected": { "kind": "absent" },
+                }),
+            ),
+            Surface::Web,
+            &auth_a,
+        )
+        .await
+        .result
+        .unwrap();
+    let save_b: Value = disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(5),
+                "workflow.save",
+                json!({
+                    "name": "ship",
+                    "place": { "kind": "project" },
+                    "source": FAST_WF_B,
+                    "expected": { "kind": "absent" },
+                }),
+            ),
+            Surface::Web,
+            &auth_b,
+        )
+        .await
+        .result
+        .unwrap();
+    assert_eq!(save_a["revision"].as_str(), Some("draft-pr#1"));
+    assert_eq!(save_b["revision"].as_str(), Some("draft-pr#1"));
+
+    // 3. Local Unix socket with unregistered non-git directory refuses project-scoped RPCs
+    //    and rejects relative `project_root` paths!
+    assert_eq!(
+        disp.validate_local_project_root("./relative-dir")
+            .unwrap_err()
+            .rule
+            .as_deref(),
+        Some("invalid_project_root")
+    );
+    let daemon = LocalDaemon::bind(sock.clone(), Arc::clone(&disp))
+        .await
+        .unwrap();
+    let scratch_client = UnixSocketClient::connect_with_project_root(
+        &sock,
+        "cli",
+        "0.1.0",
+        Surface::Cli,
+        Some(&scratch),
+    )
+    .await
+    .unwrap();
+    let wf_err = scratch_client
+        .call_raw(Method::WorkflowList.name(), json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(wf_err.code, ErrorCode::Refused);
+    assert_eq!(wf_err.rule.as_deref(), Some("unregistered_project_root"));
+
+    let save_proj_err = scratch_client
+        .call_raw(
+            Method::ConfigSave.name(),
+            json!({
+                "scope": "project",
+                "source": "version: 1\n",
+                "expected": { "kind": "absent" },
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(save_proj_err.code, ErrorCode::Refused);
+    assert_eq!(
+        save_proj_err.rule.as_deref(),
+        Some("unregistered_project_root")
+    );
+    // Person-scoped config save and daemon status still succeed from an unregistered directory!
+    scratch_client
+        .call_raw(Method::DaemonStatus.name(), json!({}))
+        .await
+        .unwrap();
+    scratch_client
+        .call_raw(
+            Method::ConfigSave.name(),
+            json!({
+                "scope": "person",
+                "source": "version: 1\n",
+                "expected": { "kind": "absent" },
+            }),
+        )
+        .await
+        .unwrap();
+    drop(scratch_client);
+    daemon.stop().await;
+
+    // 4. Orphaned repo-b run close/delete/prune MUST NOT delete `yunta/shared-branch` in repo-a!
+    let head_b = String::from_utf8(
+        Command::new("git")
+            .current_dir(&repo_b)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    let wf_digest_b = engine.blobs().put(FAST_WF_B.as_bytes(), 64 * 1024).unwrap();
+    let orphan_close_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FA1").unwrap();
+    let orphan_prune_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FA2").unwrap();
+    for rid in [&orphan_close_id, &orphan_prune_id] {
+        engine
+            .store_arc()
+            .append(&Event {
+                run: rid.clone(),
+                seq: Seq::FIRST,
+                at: Timestamp::from_millis(1_760_000_000_000),
+                actor: Actor::person("alice", Surface::Cli),
+                body: EventBody::RunCreated {
+                    project: ProjectId::from_origin("proj-b"),
+                    workflow: WorkflowName::parse("wf-b").unwrap(),
+                    workflow_digest: wf_digest_b.clone(),
+                    config: Box::new(engine.load_config()),
+                    base_sha: head_b.clone(),
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    work_item_fingerprint: None,
+                    effective_level: None,
+                    spend_project: Some("proj-b".into()),
+                },
+            })
+            .unwrap();
+        engine
+            .store_arc()
+            .append(&Event {
+                run: rid.clone(),
+                seq: Seq::new(2).unwrap(),
+                at: Timestamp::from_millis(1_760_000_000_001),
+                actor: Actor::engine(),
+                body: EventBody::BranchBound {
+                    branch_name: "yunta/shared-branch".into(),
+                    remote: "origin".into(),
+                },
+            })
+            .unwrap();
+    }
+
+    // Delete repo_b from disk, then close + delete `orphan_close_id` and close + prune `orphan_prune_id`.
+    std::fs::remove_dir_all(&repo_b).unwrap();
+
+    disp.handle_with_auth(
+        RpcRequest::new(
+            RpcId::Number(10),
+            "run.close",
+            json!({ "run_id": orphan_close_id }),
+        ),
+        Surface::Cli,
+        &admin,
+    )
+    .await
+    .result
+    .unwrap();
+    disp.handle_with_auth(
+        RpcRequest::new(
+            RpcId::Number(11),
+            "run.delete",
+            json!({ "run_id": orphan_close_id, "force": true }),
+        ),
+        Surface::Cli,
+        &admin,
+    )
+    .await
+    .result
+    .unwrap();
+    disp.handle_with_auth(
+        RpcRequest::new(
+            RpcId::Number(12),
+            "run.close",
+            json!({ "run_id": orphan_prune_id }),
+        ),
+        Surface::Cli,
+        &admin,
+    )
+    .await
+    .result
+    .unwrap();
+    disp.handle_with_auth(
+        RpcRequest::new(
+            RpcId::Number(13),
+            "run.prune",
+            json!({ "include_finished": false, "dry_run": false }),
+        ),
+        Surface::Cli,
+        &admin,
+    )
+    .await
+    .result
+    .unwrap();
+
+    // `yunta/shared-branch` MUST STILL EXIST in repo-a!
+    let branch_check = Command::new("git")
+        .current_dir(&repo_a)
+        .args(["rev-parse", "--verify", "refs/heads/yunta/shared-branch"])
+        .status()
+        .unwrap();
+    assert!(
+        branch_check.success(),
+        "orphaned repo-b run close/delete/prune must NEVER delete repo-a's local branch"
+    );
+
+    // 5. Merge queue head-of-line: deleted `proj-b` queued ahead of healthy `proj-a` must not stall `proj-a`!
+    let pr_a = factory
+        .forge_for(&repo_a)
+        .open_pull_request(
+            &PullRequestSpec {
+                head_branch: "yunta/shared-branch".into(),
+                base_branch: "main".into(),
+                title: "Healthy A".into(),
+                body: "body".into(),
+                draft: false,
+            },
+            "abc1234",
+        )
+        .unwrap();
+    factory
+        .forge_for(&repo_a)
+        .set_state(pr_a.number, yunta_forge::port::PullRequestState::Approved)
+        .unwrap();
+    let now = 1_760_000_000_000i64;
+    engine
+        .store_arc()
+        .upsert_merge_queue_item(&yunta_domain::merge_queue::MergeQueueItem {
+            item_id: "mq-orphaned-b".into(),
+            project_id: "proj-b".into(),
+            pr_number: 99,
+            run_id: run_b.id.to_string(),
+            branch_name: "feat-b".into(),
+            target_branch: "main".into(),
+            pr_head_sha: "deadbeef".into(),
+            parent_receipt: yunta_domain::id::Digest::of_bytes(b"receipt-b"),
+            rejudgment_receipt: None,
+            state: yunta_domain::merge_queue::MergeQueueItemState::Queued,
+            repair_count: 0,
+            requires_human_reapproval: false,
+            human_approved_sha: None,
+            merge_sha: None,
+            eviction_reason: None,
+            updated_at_ms: now,
+        })
+        .unwrap();
+    engine
+        .store_arc()
+        .upsert_merge_queue_item(&yunta_domain::merge_queue::MergeQueueItem {
+            item_id: "mq-healthy-a".into(),
+            project_id: "proj-a".into(),
+            pr_number: pr_a.number,
+            run_id: run_a.id.to_string(),
+            branch_name: "yunta/shared-branch".into(),
+            target_branch: "main".into(),
+            pr_head_sha: "abc1234".into(),
+            parent_receipt: yunta_domain::id::Digest::of_bytes(b"receipt-a"),
+            rejudgment_receipt: None,
+            state: yunta_domain::merge_queue::MergeQueueItemState::Queued,
+            repair_count: 0,
+            requires_human_reapproval: false,
+            human_approved_sha: None,
+            merge_sha: None,
+            eviction_reason: None,
+            updated_at_ms: now + 1,
+        })
+        .unwrap();
+    let ticked = disp.tick_merge_queue_once().await;
+    assert_eq!(
+        ticked.as_ref().map(|item| item.item_id.as_str()),
+        Some("mq-healthy-a"),
+        "merge queue tick must skip deleted proj-b and reconcile healthy proj-a"
+    );
+
+    // 6. Person/project `.yunta` collision guard: when `project_root/.yunta == person_root`,
+    //    person-only keys (`network.upstream_proxy`) are never re-parsed as invalid project config,
+    //    and `config.save(scope = project)` is refused with `unsafe_project_root`.
+    let home_dir = tmp.path().join("fake-home");
+    let home_person = home_dir.join(".yunta");
+    let home_data = home_person.join("data");
+    std::fs::create_dir_all(&home_data).unwrap();
+    std::fs::write(
+        home_person.join("config.yaml"),
+        "version: 1\nnetwork:\n  upstream_proxy: http://proxy.corp.internal:8080\n",
+    )
+    .unwrap();
+    let home_engine = Arc::new(
+        Engine::open(
+            home_dir.clone(),
+            home_person.clone(),
+            home_data,
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            true,
+        )
+        .unwrap(),
+    );
+    let report = home_engine.load_config_report_scoped(true);
+    assert!(
+        report.invalid_layers().is_empty(),
+        "person config with upstream_proxy must not be re-parsed as invalid project config: {:?}",
+        report.invalid_layers()
+    );
+    assert!(matches!(
+        report.project,
+        yunta_engine::engine::ConfigLayerLoadState::Absent
+    ));
+    let home_disp = Arc::new(
+        Dispatcher::new(home_engine, tmp.path().join("home.sock"), "alice".into()).unwrap(),
+    );
+    let collide_err = home_disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(20),
+                "config.save",
+                json!({
+                    "scope": "project",
+                    "source": "version: 1\n",
+                    "expected": { "kind": "absent" },
+                }),
+            ),
+            Surface::Cli,
+            &admin,
+        )
+        .await
+        .error
+        .expect("project config save colliding with person dir must be refused")
+        .data;
+    assert_eq!(collide_err.code, ErrorCode::Refused);
+    assert_eq!(collide_err.rule.as_deref(), Some("unsafe_project_root"));
 }

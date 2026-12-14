@@ -650,6 +650,15 @@ impl ControlStore {
         dispatch_store!(self, events_for_run_after(run, after_seq))
     }
 
+    pub fn events_for_run_page(
+        &self,
+        run: &RunId,
+        after_seq: u64,
+        limit: Option<usize>,
+    ) -> Result<(Vec<Event>, bool), StoreError> {
+        dispatch_store!(self, events_for_run_page(run, after_seq, limit))
+    }
+
     pub fn insert_token(&self, row: &PersistedTokenRow) -> Result<(), StoreError> {
         dispatch_store!(self, insert_token(row))
     }

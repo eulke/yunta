@@ -163,7 +163,14 @@ fn resolve_remote_target(flags: &GlobalFlags) -> Option<(String, String)> {
     let server = flags
         .server
         .clone()
-        .or_else(|| std::env::var("YUNTA_SERVER").ok().filter(|s| !s.is_empty()))?;
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("YUNTA_SERVER")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })?;
     let token = flags
         .token
         .clone()
@@ -205,7 +212,14 @@ async fn run_login_cmd(
     let Some(server) = flags
         .server
         .clone()
-        .or_else(|| std::env::var("YUNTA_SERVER").ok().filter(|s| !s.is_empty()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("YUNTA_SERVER")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
     else {
         let err = yunta_protocol::error::ProtocolError::invalid(
             "missing_server",
@@ -1716,7 +1730,6 @@ fn run_daemon_install(flags: &GlobalFlags, apply: bool, uninstall: bool) -> Exit
 async fn run_local_daemon_restart(flags: &GlobalFlags, stream: StreamContext) -> ExitCode {
     use yunta_domain::event::Surface;
     use yunta_protocol::methods::Method;
-    use yunta_protocol::views::DaemonStatusView;
 
     let socket = flags
         .socket
@@ -1765,7 +1778,7 @@ async fn run_local_daemon_restart(flags: &GlobalFlags, stream: StreamContext) ->
 
     let transport = yunta::SocketRpcTransport::new(socket.clone(), Surface::Cli, true)
         .with_cwd_project_root()
-        .with_quiet_notices(flags.json)
+        .with_quiet_notices(flags.json || flags.tsv)
         .with_skip_upgrade_check(true);
 
     // Respawn the current binary and verify it answers cleanly.
@@ -1783,18 +1796,14 @@ async fn run_local_daemon_restart(flags: &GlobalFlags, stream: StreamContext) ->
         }
     };
 
-    if flags.json {
-        let pretty = serde_json::to_string_pretty(&status_val).unwrap_or_default();
-        println!("{pretty}");
-        return ExitCode::SUCCESS;
-    }
-
-    if let Ok(status) = serde_json::from_value::<DaemonStatusView>(status_val) {
-        let doc = yunta_render::views::render_daemon_status(&status);
-        let rendered = yunta::commands::draw_doc(&doc, flags, false, stream);
-        print!("{rendered}");
-    }
-    ExitCode::SUCCESS
+    let out = yunta::commands::format_method_output(
+        Method::DaemonStatus,
+        &status_val,
+        flags,
+        stream,
+        None,
+    );
+    emit_cli_output(&out)
 }
 
 #[cfg(unix)]
@@ -2061,16 +2070,20 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     let raw_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let person_dir = default_person_dir();
     let data_dir = default_data_dir();
-    let project_root = if raw_cwd.parent().is_none() {
-        // Service managers (`launchd` / `systemd`) frequently launch with `cwd = /`.
-        // Anchor the fallback default root at `$HOME` instead of `/` while per-client
-        // requests route dynamically via `InitializeParams.project_root`.
-        person_dir
-            .parent()
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or(raw_cwd)
+    let resolved_cwd = yunta_engine::workflows::resolve_local_project_root(&raw_cwd);
+    let project_root = if raw_cwd.parent().is_none()
+        || yunta_engine::engine::project_yunta_collides_with_person(&resolved_cwd, &person_dir)
+    {
+        // Service managers (`launchd` / `systemd`) and Finder launches often start in `/`
+        // or `$HOME`. Anchor the fallback default root at a dedicated workspace directory
+        // under `data_dir` so `project_root/.yunta/config.yaml` never collides with the
+        // personal configuration file at `~/.yunta/config.yaml`.
+        let fallback = data_dir.join("default-workspace");
+        // best-effort: ensure dedicated fallback default workspace directory exists.
+        let _ = tokio::fs::create_dir_all(&fallback).await;
+        fallback
     } else {
-        yunta_engine::workflows::resolve_local_project_root(&raw_cwd)
+        resolved_cwd
     };
     let effective_cfg = yunta_engine::engine::load_effective_config(&project_root, &person_dir);
     let external_sandbox = effective_cfg.sandbox_external;

@@ -525,7 +525,15 @@ async fn daemon_restart_parks_and_resumes_running_run() {
         !has_run_stopped,
         "yunta daemon restart must not eagerly emit RunStopped: {ev_page}"
     );
-    let _status: DaemonStatusView = serde_json::from_slice(&out.stdout).unwrap();
+    let _: DaemonStatusView = serde_json::from_slice(&out.stdout).unwrap();
+    let status_after: DaemonStatusView = serde_json::from_value(
+        client
+            .call_raw(Method::DaemonStatus.name(), json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status_after.waiting_runs, 1);
 }
 
 #[tokio::test]

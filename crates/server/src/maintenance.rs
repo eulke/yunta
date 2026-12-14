@@ -46,8 +46,8 @@ use yunta_store::migrations::{
 
 use crate::auth::{AuthContext, TokenStore, WebSessionStore, WEB_TOKEN_TTL_MS};
 use crate::dispatch::{
-    authorize_subscription_topic, build_initial_subscription_frames, ActiveClientGuard, Dispatcher,
-    LocalProjectContext,
+    authorize_subscription_topic, build_initial_subscription_frames,
+    validate_local_project_root_path, ActiveClientGuard, Dispatcher, LocalProjectContext,
 };
 use crate::gateway::GatewayConfig;
 use crate::http::RemoteServer;
@@ -1045,6 +1045,13 @@ impl DaemonService {
                     detail: Some(method.to_string()),
                 })
             }
+            "daemon.restart" => {
+                self.request_shutdown();
+                to_val(AckResult {
+                    ok: true,
+                    detail: Some(method.to_string()),
+                })
+            }
             "daemon.diagnose" => {
                 // Opens ZERO SQLite connections and never calls `resolve_run_ref`.
                 let _p: DiagnoseParams = parse_params(params)?;
@@ -1511,28 +1518,7 @@ pub fn sanitize_items_for_remote(items: &mut Vec<PendingMigrationView>, redactor
 fn validate_local_project_root_without_store(
     raw: &str,
 ) -> Result<LocalProjectContext, ProtocolError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(ProtocolError::invalid(
-            "invalid_project_root",
-            "initialize `project_root` cannot be empty",
-        ));
-    }
-    let canon = std::fs::canonicalize(Path::new(trimmed)).map_err(|err| {
-        ProtocolError::invalid(
-            "invalid_project_root",
-            format!("cannot resolve local `project_root` `{trimmed}`: {err}"),
-        )
-    })?;
-    if !canon.is_dir() {
-        return Err(ProtocolError::invalid(
-            "invalid_project_root",
-            format!(
-                "local `project_root` `{}` is not a directory",
-                canon.display()
-            ),
-        ));
-    }
+    let canon = validate_local_project_root_path(raw)?;
     if yunta_engine::workflows::is_git_toplevel(&canon) {
         Ok(LocalProjectContext::Bound(canon))
     } else {

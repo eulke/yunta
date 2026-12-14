@@ -566,6 +566,22 @@ impl WorkspaceManager {
         Ok(true)
     }
 
+    /// Removes a confined run worktree directory under `worktrees_root` without invoking git
+    /// against `self.repo_root`, used when reclaiming directories for runs whose owning
+    /// repository has been removed or unregistered.
+    pub fn remove_orphaned_run_tree(&self, tree_path: &Path) -> Result<bool, WorkspaceError> {
+        let Some(canon_tree) = self.confine_existing_run_tree(tree_path) else {
+            return Ok(false);
+        };
+        let canon_root = std::fs::canonicalize(&self.worktrees_root)?;
+        self.unmount_tree_overlays(&canon_tree);
+        if canon_tree.exists() {
+            std::fs::remove_dir_all(&canon_tree)?;
+        }
+        prune_empty_ancestors(canon_tree.parent(), &canon_root);
+        Ok(true)
+    }
+
     /// Returns whether local branch `branch` exists in the managed repository.
     #[must_use]
     pub fn local_branch_exists(&self, branch: &str) -> bool {
