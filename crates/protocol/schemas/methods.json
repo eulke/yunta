@@ -136,6 +136,12 @@
               "null"
             ]
           },
+          "maintenance_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "protocol_version": {
             "format": "uint32",
             "minimum": 0,
@@ -2440,7 +2446,6 @@
             "type": "integer"
           },
           "TokenTotals": {
-            "additionalProperties": false,
             "description": "Four-counter raw token usage plus cost-weighted normalized total.",
             "properties": {
               "cache_read": {
@@ -3624,7 +3629,6 @@
             "type": "integer"
           },
           "TokenTotals": {
-            "additionalProperties": false,
             "description": "Four-counter raw token usage plus cost-weighted normalized total.",
             "properties": {
               "cache_read": {
@@ -4968,7 +4972,6 @@
             "type": "integer"
           },
           "TokenTotals": {
-            "additionalProperties": false,
             "description": "Four-counter raw token usage plus cost-weighted normalized total.",
             "properties": {
               "cache_read": {
@@ -6051,7 +6054,6 @@
             "type": "integer"
           },
           "TokenTotals": {
-            "additionalProperties": false,
             "description": "Four-counter raw token usage plus cost-weighted normalized total.",
             "properties": {
               "cache_read": {
@@ -7289,7 +7291,6 @@
             "type": "integer"
           },
           "TokenTotals": {
-            "additionalProperties": false,
             "description": "Four-counter raw token usage plus cost-weighted normalized total.",
             "properties": {
               "cache_read": {
@@ -8503,7 +8504,6 @@
             "type": "integer"
           },
           "TokenTotals": {
-            "additionalProperties": false,
             "description": "Four-counter raw token usage plus cost-weighted normalized total.",
             "properties": {
               "cache_read": {
@@ -9906,7 +9906,6 @@
             "type": "integer"
           },
           "TokenTotals": {
-            "additionalProperties": false,
             "description": "Four-counter raw token usage plus cost-weighted normalized total.",
             "properties": {
               "cache_read": {
@@ -11090,7 +11089,6 @@
             "type": "integer"
           },
           "TokenTotals": {
-            "additionalProperties": false,
             "description": "Four-counter raw token usage plus cost-weighted normalized total.",
             "properties": {
               "cache_read": {
@@ -11395,7 +11393,6 @@
       "result_schema": {
         "$defs": {
           "Actor": {
-            "additionalProperties": false,
             "description": "Actor metadata attached to every event envelope.",
             "properties": {
               "id": {
@@ -11474,7 +11471,6 @@
             "type": "string"
           },
           "CommandSpec": {
-            "additionalProperties": false,
             "description": "Configured project command specification.",
             "properties": {
               "cmd": {
@@ -11524,7 +11520,6 @@
             "type": "object"
           },
           "Config": {
-            "additionalProperties": false,
             "description": "Resolved frozen configuration attached to a run in `run_created`.",
             "properties": {
               "adoption_level": {
@@ -11706,7 +11701,6 @@
             "type": "object"
           },
           "CriterionJudgment": {
-            "additionalProperties": false,
             "description": "Per-criterion judgment entry recorded in `criteria_judged` and `delivery_judged`.",
             "properties": {
               "duration_ms": {
@@ -11857,7 +11851,6 @@
             "type": "string"
           },
           "DecisionOption": {
-            "additionalProperties": false,
             "description": "One option offered (or withheld with reason) on an opened decision menu.",
             "properties": {
               "id": {
@@ -12061,7 +12054,6 @@
             "type": "object"
           },
           "Event": {
-            "additionalProperties": false,
             "description": "Append-only event envelope stored per run in `(run, seq)` order.",
             "properties": {
               "actor": {
@@ -12130,6 +12122,13 @@
                   },
                   "project": {
                     "$ref": "#/$defs/ProjectId"
+                  },
+                  "spend_project": {
+                    "description": "Spend-accounting project key active when this run started.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   },
                   "work_item_fingerprint": {
                     "default": null,
@@ -14277,7 +14276,6 @@
             "type": "string"
           },
           "ForgeConfig": {
-            "additionalProperties": false,
             "description": "Forge connection settings (token never enters session `secrets`).",
             "properties": {
               "kind": {
@@ -14400,7 +14398,6 @@
             ]
           },
           "HookStep": {
-            "additionalProperties": false,
             "description": "One hook command step.",
             "properties": {
               "if_fails": {
@@ -14421,7 +14418,6 @@
             "type": "object"
           },
           "HooksConfig": {
-            "additionalProperties": false,
             "description": "Configured hooks across the five lifecycle moments.",
             "properties": {
               "after": {
@@ -14569,7 +14565,6 @@
             "type": "string"
           },
           "LimitsConfig": {
-            "additionalProperties": false,
             "description": "Resource and execution ceilings.",
             "properties": {
               "artifact_size": {
@@ -14712,7 +14707,6 @@
             "type": "string"
           },
           "McpServerConfig": {
-            "additionalProperties": false,
             "description": "MCP server definition in `mcp:`.",
             "properties": {
               "command": {
@@ -14791,7 +14785,6 @@
             "type": "string"
           },
           "NoteKey": {
-            "additionalProperties": false,
             "description": "Structured note identity referenced by `notes` failures and `note_answered`.",
             "properties": {
               "author": {
@@ -15093,7 +15086,6 @@
             "type": "object"
           },
           "PermissionsConfig": {
-            "additionalProperties": false,
             "description": "Permissions and read-mode policy.",
             "properties": {
               "commands_allow": {
@@ -15162,7 +15154,6 @@
             "type": "string"
           },
           "ProviderConfig": {
-            "additionalProperties": false,
             "description": "Provider entry in `providers:` (either a known CLI or an arbitrary ACP agent command).",
             "properties": {
               "acp": {
@@ -15219,7 +15210,6 @@
             "type": "string"
           },
           "ReadBinding": {
-            "additionalProperties": false,
             "description": "Read binding recorded when a node visit starts (`visit_number`, `digest`).",
             "properties": {
               "digest": {
@@ -15263,7 +15253,6 @@
             "type": "string"
           },
           "RunnerConfig": {
-            "additionalProperties": false,
             "description": "Named runner mapping to a provider, model, effort, and fallback chain.",
             "properties": {
               "effort": {
@@ -15617,7 +15606,6 @@
             "type": "integer"
           },
           "TokenTotals": {
-            "additionalProperties": false,
             "description": "Four-counter raw token usage plus cost-weighted normalized total.",
             "properties": {
               "cache_read": {
@@ -15696,7 +15684,6 @@
             "type": "string"
           },
           "WorkspaceConfig": {
-            "additionalProperties": false,
             "description": "Workspace naming, warm paths, test paths, and ephemeral environment declarations.",
             "properties": {
               "branch_template": {
@@ -15807,7 +15794,6 @@
       "result_schema": {
         "$defs": {
           "AcceptedDeviation": {
-            "additionalProperties": false,
             "description": "Criterion accepted by a person without passing evidence, listed first in every [`Receipt`].",
             "properties": {
               "accepted_by": {
@@ -15847,7 +15833,6 @@
             "type": "string"
           },
           "KnowledgePin": {
-            "additionalProperties": false,
             "description": "Pinned provenance record for one knowledge source consulted during a run.",
             "properties": {
               "doc_count": {
@@ -15885,7 +15870,6 @@
             "type": "string"
           },
           "ReceiptSession": {
-            "additionalProperties": false,
             "description": "Provider and confinement summary recorded per session in a [`Receipt`].",
             "properties": {
               "model": {
@@ -15925,7 +15909,6 @@
             "type": "integer"
           },
           "TokenTotals": {
-            "additionalProperties": false,
             "description": "Four-counter raw token usage plus cost-weighted normalized total.",
             "properties": {
               "cache_read": {
@@ -15965,7 +15948,6 @@
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "additionalProperties": false,
         "description": "Typed evidence receipt covering a run up to sequence `through`.",
         "properties": {
           "accepted_without_evidence": {
@@ -16081,7 +16063,6 @@
       "result_schema": {
         "$defs": {
           "TokenTotals": {
-            "additionalProperties": false,
             "description": "Four-counter raw token usage plus cost-weighted normalized total.",
             "properties": {
               "cache_read": {
@@ -16202,7 +16183,6 @@
       "result_schema": {
         "$defs": {
           "AcceptedDeviation": {
-            "additionalProperties": false,
             "description": "Criterion accepted by a person without passing evidence, listed first in every [`Receipt`].",
             "properties": {
               "accepted_by": {
@@ -16242,7 +16222,6 @@
             "type": "string"
           },
           "KnowledgePin": {
-            "additionalProperties": false,
             "description": "Pinned provenance record for one knowledge source consulted during a run.",
             "properties": {
               "doc_count": {
@@ -16280,7 +16259,6 @@
             "type": "string"
           },
           "Receipt": {
-            "additionalProperties": false,
             "description": "Typed evidence receipt covering a run up to sequence `through`.",
             "properties": {
               "accepted_without_evidence": {
@@ -16344,7 +16322,6 @@
             "type": "object"
           },
           "ReceiptSession": {
-            "additionalProperties": false,
             "description": "Provider and confinement summary recorded per session in a [`Receipt`].",
             "properties": {
               "model": {
@@ -16384,7 +16361,6 @@
             "type": "integer"
           },
           "TokenTotals": {
-            "additionalProperties": false,
             "description": "Four-counter raw token usage plus cost-weighted normalized total.",
             "properties": {
               "cache_read": {
@@ -20599,7 +20575,6 @@
             "type": "integer"
           },
           "TokenTotals": {
-            "additionalProperties": false,
             "description": "Four-counter raw token usage plus cost-weighted normalized total.",
             "properties": {
               "cache_read": {
@@ -21910,7 +21885,6 @@
             "type": "string"
           },
           "CommandSpec": {
-            "additionalProperties": false,
             "description": "Configured project command specification.",
             "properties": {
               "cmd": {
@@ -21960,7 +21934,6 @@
             "type": "object"
           },
           "Config": {
-            "additionalProperties": false,
             "description": "Resolved frozen configuration attached to a run in `run_created`.",
             "properties": {
               "adoption_level": {
@@ -22300,7 +22273,6 @@
             "type": "object"
           },
           "ForgeConfig": {
-            "additionalProperties": false,
             "description": "Forge connection settings (token never enters session `secrets`).",
             "properties": {
               "kind": {
@@ -22354,7 +22326,6 @@
             "type": "string"
           },
           "HookStep": {
-            "additionalProperties": false,
             "description": "One hook command step.",
             "properties": {
               "if_fails": {
@@ -22375,7 +22346,6 @@
             "type": "object"
           },
           "HooksConfig": {
-            "additionalProperties": false,
             "description": "Configured hooks across the five lifecycle moments.",
             "properties": {
               "after": {
@@ -22495,7 +22465,6 @@
             "type": "string"
           },
           "LimitsConfig": {
-            "additionalProperties": false,
             "description": "Resource and execution ceilings.",
             "properties": {
               "artifact_size": {
@@ -22638,7 +22607,6 @@
             "type": "string"
           },
           "McpServerConfig": {
-            "additionalProperties": false,
             "description": "MCP server definition in `mcp:`.",
             "properties": {
               "command": {
@@ -22713,7 +22681,6 @@
             ]
           },
           "PermissionsConfig": {
-            "additionalProperties": false,
             "description": "Permissions and read-mode policy.",
             "properties": {
               "commands_allow": {
@@ -22778,7 +22745,6 @@
             "type": "object"
           },
           "ProviderConfig": {
-            "additionalProperties": false,
             "description": "Provider entry in `providers:` (either a known CLI or an arbitrary ACP agent command).",
             "properties": {
               "acp": {
@@ -22844,7 +22810,6 @@
             "type": "string"
           },
           "RunnerConfig": {
-            "additionalProperties": false,
             "description": "Named runner mapping to a provider, model, effort, and fallback chain.",
             "properties": {
               "effort": {
@@ -22975,7 +22940,6 @@
             "type": "string"
           },
           "WorkspaceConfig": {
-            "additionalProperties": false,
             "description": "Workspace naming, warm paths, test paths, and ephemeral environment declarations.",
             "properties": {
               "branch_template": {
@@ -23310,6 +23274,12 @@
             "format": "uint",
             "minimum": 0,
             "type": "integer"
+          },
+          "maintenance_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "sandbox_backend": {
             "type": "string"
@@ -23654,6 +23624,376 @@
           "run_event_kinds"
         ],
         "title": "DiagnoseBundle",
+        "type": "object"
+      }
+    },
+    {
+      "method": "migration.plan",
+      "mcp_tool": "migration_plan",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "MigrationDomain": {
+            "description": "Evolution domain owning one pending or applied migration item.",
+            "enum": [
+              "store_schema",
+              "store_projections",
+              "policy_state",
+              "config_yaml",
+              "workflow_yaml",
+              "packs_lock"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `migration.plan`.",
+        "properties": {
+          "domain": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/MigrationDomain"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "title": "MigrationPlanParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "MigrationDomain": {
+            "description": "Evolution domain owning one pending or applied migration item.",
+            "enum": [
+              "store_schema",
+              "store_projections",
+              "policy_state",
+              "config_yaml",
+              "workflow_yaml",
+              "packs_lock"
+            ],
+            "type": "string"
+          },
+          "MigrationRisk": {
+            "description": "Operational risk category describing what applying one migration item mutates.",
+            "enum": [
+              "derived_rebuild",
+              "schema_repair",
+              "policy_reset",
+              "user_file_edit"
+            ],
+            "type": "string"
+          },
+          "MigrationSeverity": {
+            "description": "Blocking vs advisory severity classification for a pending migration item.",
+            "enum": [
+              "blocking",
+              "advisory"
+            ],
+            "type": "string"
+          },
+          "PendingMigrationView": {
+            "description": "One pending storage, policy, or repository configuration migration item.",
+            "properties": {
+              "backup_path": {
+                "description": "Backup path written before applying when a local backup is created (`None` on remote calls).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "domain": {
+                "$ref": "#/$defs/MigrationDomain"
+              },
+              "expected_revision": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "preview": {
+                "type": "string"
+              },
+              "reversible": {
+                "type": "boolean"
+              },
+              "risk": {
+                "$ref": "#/$defs/MigrationRisk"
+              },
+              "severity": {
+                "$ref": "#/$defs/MigrationSeverity"
+              },
+              "summary": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "domain",
+              "severity",
+              "risk",
+              "target",
+              "summary",
+              "preview",
+              "reversible"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Current storage and repository migration plan returned by `migration.plan`.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/$defs/PendingMigrationView"
+            },
+            "type": "array"
+          },
+          "maintenance_mode": {
+            "type": "boolean"
+          },
+          "projection_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "supported_projection_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "supported_schema_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ready",
+          "maintenance_mode",
+          "schema_version",
+          "supported_schema_version",
+          "projection_version",
+          "supported_projection_version",
+          "items"
+        ],
+        "title": "MigrationPlanView",
+        "type": "object"
+      }
+    },
+    {
+      "method": "migration.apply",
+      "mcp_tool": "migration_apply",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `migration.apply`.",
+        "properties": {
+          "expected_revisions": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "type": "object"
+          },
+          "ids": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "include_advisory": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "title": "MigrationApplyParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "AppliedMigrationView": {
+            "description": "One completed migration step reported by `migration.apply`.",
+            "properties": {
+              "backup_path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "detail": {
+                "type": "string"
+              },
+              "domain": {
+                "$ref": "#/$defs/MigrationDomain"
+              },
+              "id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "domain",
+              "detail"
+            ],
+            "type": "object"
+          },
+          "MigrationDomain": {
+            "description": "Evolution domain owning one pending or applied migration item.",
+            "enum": [
+              "store_schema",
+              "store_projections",
+              "policy_state",
+              "config_yaml",
+              "workflow_yaml",
+              "packs_lock"
+            ],
+            "type": "string"
+          },
+          "MigrationRisk": {
+            "description": "Operational risk category describing what applying one migration item mutates.",
+            "enum": [
+              "derived_rebuild",
+              "schema_repair",
+              "policy_reset",
+              "user_file_edit"
+            ],
+            "type": "string"
+          },
+          "MigrationSeverity": {
+            "description": "Blocking vs advisory severity classification for a pending migration item.",
+            "enum": [
+              "blocking",
+              "advisory"
+            ],
+            "type": "string"
+          },
+          "PendingMigrationView": {
+            "description": "One pending storage, policy, or repository configuration migration item.",
+            "properties": {
+              "backup_path": {
+                "description": "Backup path written before applying when a local backup is created (`None` on remote calls).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "domain": {
+                "$ref": "#/$defs/MigrationDomain"
+              },
+              "expected_revision": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "preview": {
+                "type": "string"
+              },
+              "reversible": {
+                "type": "boolean"
+              },
+              "risk": {
+                "$ref": "#/$defs/MigrationRisk"
+              },
+              "severity": {
+                "$ref": "#/$defs/MigrationSeverity"
+              },
+              "summary": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "domain",
+              "severity",
+              "risk",
+              "target",
+              "summary",
+              "preview",
+              "reversible"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result returned by `migration.apply`.",
+        "properties": {
+          "applied": {
+            "items": {
+              "$ref": "#/$defs/AppliedMigrationView"
+            },
+            "type": "array"
+          },
+          "maintenance_cleared": {
+            "type": "boolean"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "remaining": {
+            "items": {
+              "$ref": "#/$defs/PendingMigrationView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "ok",
+          "applied",
+          "remaining",
+          "maintenance_cleared"
+        ],
+        "title": "MigrationApplyResult",
         "type": "object"
       }
     },
@@ -26568,7 +26908,6 @@
             "type": "object"
           },
           "KnowledgePin": {
-            "additionalProperties": false,
             "description": "Pinned provenance record for one knowledge source consulted during a run.",
             "properties": {
               "doc_count": {
@@ -26885,7 +27224,6 @@
       "result_schema": {
         "$defs": {
           "KnowledgePin": {
-            "additionalProperties": false,
             "description": "Pinned provenance record for one knowledge source consulted during a run.",
             "properties": {
               "doc_count": {
@@ -29699,7 +30037,6 @@
             "type": "string"
           },
           "RejudgmentReceipt": {
-            "additionalProperties": false,
             "description": "Post-finish delivery re-judgment receipt recorded by the PR merge queue without mutating the finished run.",
             "properties": {
               "created_at": {
@@ -31627,7 +31964,6 @@
             "type": "string"
           },
           "CommandSpec": {
-            "additionalProperties": false,
             "description": "Configured project command specification.",
             "properties": {
               "cmd": {
@@ -31677,7 +32013,6 @@
             "type": "object"
           },
           "Config": {
-            "additionalProperties": false,
             "description": "Resolved frozen configuration attached to a run in `run_created`.",
             "properties": {
               "adoption_level": {
@@ -31859,7 +32194,6 @@
             "type": "object"
           },
           "CriterionJudgment": {
-            "additionalProperties": false,
             "description": "Per-criterion judgment entry recorded in `criteria_judged` and `delivery_judged`.",
             "properties": {
               "duration_ms": {
@@ -32010,7 +32344,6 @@
             "type": "string"
           },
           "DecisionOption": {
-            "additionalProperties": false,
             "description": "One option offered (or withheld with reason) on an opened decision menu.",
             "properties": {
               "id": {
@@ -32254,6 +32587,13 @@
                   },
                   "project": {
                     "$ref": "#/$defs/ProjectId"
+                  },
+                  "spend_project": {
+                    "description": "Spend-accounting project key active when this run started.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   },
                   "work_item_fingerprint": {
                     "default": null,
@@ -34401,7 +34741,6 @@
             "type": "string"
           },
           "ForgeConfig": {
-            "additionalProperties": false,
             "description": "Forge connection settings (token never enters session `secrets`).",
             "properties": {
               "kind": {
@@ -34524,7 +34863,6 @@
             ]
           },
           "HookStep": {
-            "additionalProperties": false,
             "description": "One hook command step.",
             "properties": {
               "if_fails": {
@@ -34545,7 +34883,6 @@
             "type": "object"
           },
           "HooksConfig": {
-            "additionalProperties": false,
             "description": "Configured hooks across the five lifecycle moments.",
             "properties": {
               "after": {
@@ -34693,7 +35030,6 @@
             "type": "string"
           },
           "LimitsConfig": {
-            "additionalProperties": false,
             "description": "Resource and execution ceilings.",
             "properties": {
               "artifact_size": {
@@ -34836,7 +35172,6 @@
             "type": "string"
           },
           "McpServerConfig": {
-            "additionalProperties": false,
             "description": "MCP server definition in `mcp:`.",
             "properties": {
               "command": {
@@ -34915,7 +35250,6 @@
             "type": "string"
           },
           "NoteKey": {
-            "additionalProperties": false,
             "description": "Structured note identity referenced by `notes` failures and `note_answered`.",
             "properties": {
               "author": {
@@ -35217,7 +35551,6 @@
             "type": "object"
           },
           "PermissionsConfig": {
-            "additionalProperties": false,
             "description": "Permissions and read-mode policy.",
             "properties": {
               "commands_allow": {
@@ -35286,7 +35619,6 @@
             "type": "string"
           },
           "ProviderConfig": {
-            "additionalProperties": false,
             "description": "Provider entry in `providers:` (either a known CLI or an arbitrary ACP agent command).",
             "properties": {
               "acp": {
@@ -35343,7 +35675,6 @@
             "type": "string"
           },
           "ReadBinding": {
-            "additionalProperties": false,
             "description": "Read binding recorded when a node visit starts (`visit_number`, `digest`).",
             "properties": {
               "digest": {
@@ -35387,7 +35718,6 @@
             "type": "string"
           },
           "RunnerConfig": {
-            "additionalProperties": false,
             "description": "Named runner mapping to a provider, model, effort, and fallback chain.",
             "properties": {
               "effort": {
@@ -35728,7 +36058,6 @@
             "type": "integer"
           },
           "TokenTotals": {
-            "additionalProperties": false,
             "description": "Four-counter raw token usage plus cost-weighted normalized total.",
             "properties": {
               "cache_read": {
@@ -35807,7 +36136,6 @@
             "type": "string"
           },
           "WorkspaceConfig": {
-            "additionalProperties": false,
             "description": "Workspace naming, warm paths, test paths, and ephemeral environment declarations.",
             "properties": {
               "branch_template": {
@@ -37636,7 +37964,6 @@
             "type": "integer"
           },
           "TokenTotals": {
-            "additionalProperties": false,
             "description": "Four-counter raw token usage plus cost-weighted normalized total.",
             "properties": {
               "cache_read": {

@@ -580,6 +580,12 @@ pub fn build_webhook_http_client(
                 format!("invalid webhook CA PEM bundle: {err}"),
             )
         })?;
+        if certs.is_empty() {
+            return Err(ProtocolError::invalid(
+                "invalid_webhook_ca_cert",
+                "webhook CA PEM bundle contains no valid certificates",
+            ));
+        }
         for cert in certs {
             builder = builder.add_root_certificate(cert);
         }
@@ -593,12 +599,19 @@ pub fn build_webhook_http_client(
     })
 }
 
+/// Validates webhook worker settings (including any custom CA PEM bundle) synchronously
+/// before starting the daemon so invalid PEM configuration fails fast at boot.
+pub fn validate_webhook_worker_config(cfg: &WebhookWorkerConfig) -> Result<(), ProtocolError> {
+    let _client = build_webhook_http_client(cfg)?;
+    Ok(())
+}
+
 fn current_epoch_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
 
 fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
-    ProtocolError::new(ErrorCode::Internal, Some("store"), err.to_string())
+    yunta_engine::engine::store_error_to_protocol(err)
 }
 
 #[cfg(test)]

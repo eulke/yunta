@@ -23,10 +23,9 @@ use futures_util::future::BoxFuture;
 use serde_json::Value;
 use tokio::sync::broadcast;
 use yunta_domain::event::Surface;
-#[cfg(unix)]
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::Method;
+use yunta_protocol::methods::{Method, Role};
 use yunta_protocol::rpc::RpcNotification;
 
 /// Compile-time fingerprint identifying the exact build of this `yunta` binary.
@@ -123,6 +122,8 @@ pub struct HttpRpcTransport {
     endpoint: String,
     token: String,
     surface: Surface,
+    http: tokio::sync::Mutex<Option<yunta_client::http::HttpClient>>,
+    role: Arc<Mutex<Option<Role>>>,
     wss: tokio::sync::Mutex<Option<yunta_client::ws::WssClient>>,
     subscribed_topics: Mutex<BTreeSet<String>>,
     notifications_tx: broadcast::Sender<RpcNotification>,
@@ -140,12 +141,20 @@ impl HttpRpcTransport {
             endpoint,
             token,
             surface,
+            http: tokio::sync::Mutex::new(None),
+            role: Arc::new(Mutex::new(None)),
             wss: tokio::sync::Mutex::new(None),
             subscribed_topics: Mutex::new(BTreeSet::new()),
             notifications_tx,
             transport_events_tx,
             connection_gen: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Returns the authenticated RBAC role cached during `initialize`, when connected.
+    #[must_use]
+    pub fn connected_role(&self) -> Option<Role> {
+        self.role.lock().ok().and_then(|g| *g)
     }
 
     async fn get_or_connect_wss(&self) -> Result<yunta_client::ws::WssClient, ProtocolError> {
@@ -164,6 +173,10 @@ impl HttpRpcTransport {
             self.surface,
         )
         .await?;
+
+        if let Ok(mut role_guard) = self.role.lock() {
+            *role_guard = Some(fresh.server_info().role);
+        }
 
         let my_gen = self.connection_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let gen_ref = Arc::clone(&self.connection_gen);
@@ -259,15 +272,35 @@ impl HttpRpcTransport {
     }
 
     async fn call_inner(&self, method: Method, params: Value) -> Result<Value, ProtocolError> {
-        let mut client = yunta_client::http::HttpClient::connect(
-            &self.endpoint,
-            &self.token,
-            "yunta",
-            env!("CARGO_PKG_VERSION"),
-            self.surface,
-        )
-        .await?;
-        client.call_raw(method.name(), params).await
+        let mut guard = self.http.lock().await;
+        if guard.is_none() {
+            let connected = yunta_client::http::HttpClient::connect(
+                &self.endpoint,
+                &self.token,
+                "yunta",
+                env!("CARGO_PKG_VERSION"),
+                self.surface,
+            )
+            .await?;
+            if let Ok(mut role_guard) = self.role.lock() {
+                *role_guard = Some(connected.role());
+            }
+            *guard = Some(connected);
+        }
+        let Some(client) = guard.as_mut() else {
+            return Err(ProtocolError::new(
+                ErrorCode::Internal,
+                Some("http_pool"),
+                "pooled HTTP client unavailable",
+            ));
+        };
+        let res = client.call_raw(method.name(), params).await;
+        if let Err(ref err) = res {
+            if err.code == ErrorCode::Unavailable && err.rule.as_deref() == Some("http") {
+                *guard = None;
+            }
+        }
+        res
     }
 
     async fn subscribe_inner(
@@ -362,6 +395,10 @@ impl yunta_tui::TuiTransport for HttpRpcTransport {
     fn transport_events(&self) -> Option<broadcast::Receiver<yunta_tui::TransportEvent>> {
         Some(self.transport_events_tx.subscribe())
     }
+
+    fn connected_role(&self) -> Option<Role> {
+        self.connected_role()
+    }
 }
 
 /// Persistent Unix-socket transport connecting CLI, MCP, or TUI commands to a
@@ -381,6 +418,7 @@ pub struct SocketRpcTransport {
     daemon_exe: Option<PathBuf>,
     auto_spawn_idle_exit: String,
     client: tokio::sync::Mutex<Option<yunta_client::socket::UnixSocketClient>>,
+    role: Arc<Mutex<Option<Role>>>,
     subscribed_topics: Mutex<BTreeSet<String>>,
     notifications_tx: broadcast::Sender<RpcNotification>,
     transport_events_tx: broadcast::Sender<yunta_tui::TransportEvent>,
@@ -407,6 +445,7 @@ impl SocketRpcTransport {
             daemon_exe: None,
             auto_spawn_idle_exit: default_auto_spawn_idle_exit(),
             client: tokio::sync::Mutex::new(None),
+            role: Arc::new(Mutex::new(None)),
             subscribed_topics: Mutex::new(BTreeSet::new()),
             notifications_tx,
             transport_events_tx,
@@ -457,6 +496,12 @@ impl SocketRpcTransport {
         self
     }
 
+    /// Returns the authenticated RBAC role cached during `initialize`, when connected.
+    #[must_use]
+    pub fn connected_role(&self) -> Option<Role> {
+        self.role.lock().ok().and_then(|g| *g)
+    }
+
     /// Waits for a stopping local daemon to release `<socket>.lock` and close its socket,
     /// or be replaced by an OS service supervisor.
     pub async fn wait_for_daemon_stop(socket_path: &Path) -> bool {
@@ -498,6 +543,9 @@ impl SocketRpcTransport {
         };
         let (fresh, outcome) =
             yunta_client::socket::connect_local_daemon_with_handoff(&opts, || false).await?;
+        if let Ok(mut role_guard) = self.role.lock() {
+            *role_guard = Some(fresh.server_info().role);
+        }
         self.upgrade_checked.store(true, Ordering::SeqCst);
         if !self.quiet_notices {
             match outcome {
@@ -531,6 +579,10 @@ impl SocketRpcTransport {
 
         // Advance generation and install replacement client BEFORE spawning/notifying so a
         // superseded connection's teardown can never emit Disconnected after Reconnected.
+        if let Ok(mut role_guard) = self.role.lock() {
+            *role_guard = Some(fresh.server_info().role);
+        }
+
         let my_gen = self.connection_gen.fetch_add(1, Ordering::AcqRel) + 1;
         *guard = Some(fresh.clone());
 
@@ -733,5 +785,9 @@ impl yunta_tui::TuiTransport for SocketRpcTransport {
 
     fn transport_events(&self) -> Option<broadcast::Receiver<yunta_tui::TransportEvent>> {
         Some(self.transport_events_tx.subscribe())
+    }
+
+    fn connected_role(&self) -> Option<Role> {
+        self.connected_role()
     }
 }

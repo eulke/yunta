@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde::{de::DeserializeOwned, Serialize};
 use yunta_domain::id::DecisionId;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
-use yunta_protocol::methods::{Capability, InitializeResult};
+use yunta_protocol::methods::{Capability, InitializeResult, Role, PROTOCOL_VERSION};
 use yunta_protocol::rpc::{parse_frame, RpcFrame};
 use yunta_protocol::views::RunViewSurface;
 
@@ -28,7 +28,7 @@ pub struct HttpClient {
     base_url: String,
     bearer_token: String,
     surface_header: &'static str,
-    capabilities: Vec<Capability>,
+    server_info: InitializeResult,
     http: reqwest::Client,
 }
 
@@ -94,25 +94,48 @@ impl HttpClient {
         let base_url = normalize_base_url(endpoint)?;
         let http = build_http_client(ca_pem, client_identity_pem)?;
         let surface_header = surface_wire_name(surface);
+        let placeholder_info = InitializeResult {
+            protocol_version: PROTOCOL_VERSION,
+            server_version: String::new(),
+            capabilities: Vec::new(),
+            actor_id: String::new(),
+            role: Role::Viewer,
+            build_id: None,
+            exe_path: None,
+            exe_fingerprint: None,
+            maintenance_reason: None,
+        };
         let mut client = Self {
             core: ClientCore::new(client_name, client_version, surface),
             base_url,
             bearer_token: bearer_token.to_string(),
             surface_header,
-            capabilities: Vec::new(),
+            server_info: placeholder_info,
             http,
         };
         let init_req = client.core.build_initialize()?;
         let init_resp = client.send_raw(init_req).await?;
         let parsed: InitializeResult = serde_json::from_value(init_resp)
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string()))?;
-        client.capabilities = parsed.capabilities;
+        client.server_info = parsed;
         Ok(client)
     }
 
     /// Server capabilities negotiated during `initialize`.
     pub fn capabilities(&self) -> &[Capability] {
-        &self.capabilities
+        &self.server_info.capabilities
+    }
+
+    /// Full server metadata returned by the initial `initialize` handshake.
+    #[must_use]
+    pub fn server_info(&self) -> &InitializeResult {
+        &self.server_info
+    }
+
+    /// Authenticated RBAC role negotiated during `initialize`.
+    #[must_use]
+    pub fn role(&self) -> Role {
+        self.server_info.role
     }
 
     /// Returns the normalized base URL (`https://...` or `http://...`).

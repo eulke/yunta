@@ -1,7 +1,6 @@
 {
   "$defs": {
     "Actor": {
-      "additionalProperties": false,
       "description": "Actor metadata attached to every event envelope.",
       "properties": {
         "id": {
@@ -80,7 +79,6 @@
       "type": "string"
     },
     "CommandSpec": {
-      "additionalProperties": false,
       "description": "Configured project command specification.",
       "properties": {
         "cmd": {
@@ -130,7 +128,6 @@
       "type": "object"
     },
     "Config": {
-      "additionalProperties": false,
       "description": "Resolved frozen configuration attached to a run in `run_created`.",
       "properties": {
         "adoption_level": {
@@ -312,7 +309,6 @@
       "type": "object"
     },
     "CriterionJudgment": {
-      "additionalProperties": false,
       "description": "Per-criterion judgment entry recorded in `criteria_judged` and `delivery_judged`.",
       "properties": {
         "duration_ms": {
@@ -463,7 +459,6 @@
       "type": "string"
     },
     "DecisionOption": {
-      "additionalProperties": false,
       "description": "One option offered (or withheld with reason) on an opened decision menu.",
       "properties": {
         "id": {
@@ -707,6 +702,13 @@
             },
             "project": {
               "$ref": "#/$defs/ProjectId"
+            },
+            "spend_project": {
+              "description": "Spend-accounting project key active when this run started.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "work_item_fingerprint": {
               "default": null,
@@ -2854,7 +2856,6 @@
       "type": "string"
     },
     "ForgeConfig": {
-      "additionalProperties": false,
       "description": "Forge connection settings (token never enters session `secrets`).",
       "properties": {
         "kind": {
@@ -2977,7 +2978,6 @@
       ]
     },
     "HookStep": {
-      "additionalProperties": false,
       "description": "One hook command step.",
       "properties": {
         "if_fails": {
@@ -2998,7 +2998,6 @@
       "type": "object"
     },
     "HooksConfig": {
-      "additionalProperties": false,
       "description": "Configured hooks across the five lifecycle moments.",
       "properties": {
         "after": {
@@ -3146,7 +3145,6 @@
       "type": "string"
     },
     "LimitsConfig": {
-      "additionalProperties": false,
       "description": "Resource and execution ceilings.",
       "properties": {
         "artifact_size": {
@@ -3289,7 +3287,6 @@
       "type": "string"
     },
     "McpServerConfig": {
-      "additionalProperties": false,
       "description": "MCP server definition in `mcp:`.",
       "properties": {
         "command": {
@@ -3368,7 +3365,6 @@
       "type": "string"
     },
     "NoteKey": {
-      "additionalProperties": false,
       "description": "Structured note identity referenced by `notes` failures and `note_answered`.",
       "properties": {
         "author": {
@@ -3670,7 +3666,6 @@
       "type": "object"
     },
     "PermissionsConfig": {
-      "additionalProperties": false,
       "description": "Permissions and read-mode policy.",
       "properties": {
         "commands_allow": {
@@ -3739,7 +3734,6 @@
       "type": "string"
     },
     "ProviderConfig": {
-      "additionalProperties": false,
       "description": "Provider entry in `providers:` (either a known CLI or an arbitrary ACP agent command).",
       "properties": {
         "acp": {
@@ -3796,7 +3790,6 @@
       "type": "string"
     },
     "ReadBinding": {
-      "additionalProperties": false,
       "description": "Read binding recorded when a node visit starts (`visit_number`, `digest`).",
       "properties": {
         "digest": {
@@ -3840,7 +3833,6 @@
       "type": "string"
     },
     "RunnerConfig": {
-      "additionalProperties": false,
       "description": "Named runner mapping to a provider, model, effort, and fallback chain.",
       "properties": {
         "effort": {
@@ -4194,7 +4186,6 @@
       "type": "integer"
     },
     "TokenTotals": {
-      "additionalProperties": false,
       "description": "Four-counter raw token usage plus cost-weighted normalized total.",
       "properties": {
         "cache_read": {
@@ -4273,7 +4264,6 @@
       "type": "string"
     },
     "WorkspaceConfig": {
-      "additionalProperties": false,
       "description": "Workspace naming, warm paths, test paths, and ephemeral environment declarations.",
       "properties": {
         "branch_template": {
@@ -4323,7 +4313,6 @@
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "additionalProperties": false,
   "description": "Append-only event envelope stored per run in `(run, seq)` order.",
   "properties": {
     "actor": {

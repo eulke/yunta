@@ -1065,6 +1065,7 @@ pub fn run_pure_driver(
             given_gates,
             work_item_fingerprint: None,
             effective_level: None,
+            spend_project: None,
         },
         &mut state,
         &mut events,
@@ -1372,6 +1373,7 @@ mod tests {
             base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
             work_item_fingerprint: None,
             effective_level: None,
+            spend_project: None,
         }
     }
 

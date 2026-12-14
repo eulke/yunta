@@ -277,6 +277,85 @@ pub(super) async fn handle_doctor(
         Ok(v) => v,
         Err(err) => return ctx.render_error(&err),
     };
+    let parsed_daemon = serde_json::from_value::<DaemonStatusView>(daemon_val.clone()).ok();
+    let migration_val = match ctx.invoke(Method::MigrationPlan, json!({})).await {
+        Ok(v) => Some(v),
+        Err(err)
+            if err.rule.as_deref() == Some("unknown_method")
+                || err.code == yunta_protocol::error::ErrorCode::Invalid =>
+        {
+            None
+        }
+        Err(err) => return ctx.render_error(&err),
+    };
+    let parsed_plan = migration_val.as_ref().and_then(|v| {
+        serde_json::from_value::<yunta_protocol::views::MigrationPlanView>(v.clone()).ok()
+    });
+    let in_maintenance = parsed_daemon
+        .as_ref()
+        .is_some_and(|d| d.maintenance_reason.is_some())
+        || parsed_plan.as_ref().is_some_and(|p| p.maintenance_mode);
+
+    if in_maintenance {
+        if ctx.flags.json {
+            let combined = json!({
+                "daemon": daemon_val,
+                "migrations": migration_val,
+            });
+            let pretty = serde_json::to_string_pretty(&combined).unwrap_or_default();
+            return CliOutput {
+                stdout: format!("{pretty}\n"),
+                stderr: String::new(),
+                exit_code: 1,
+            };
+        }
+        if ctx.flags.tsv {
+            let mut out = String::new();
+            if let Some(daemon) = parsed_daemon {
+                out.push_str(&super::tsv_line(&[
+                    "daemon".to_string(),
+                    daemon.version,
+                    daemon.live_runs.to_string(),
+                    daemon.waiting_runs.to_string(),
+                    daemon.sandbox_backend,
+                    daemon.maintenance_reason.unwrap_or_default(),
+                ]));
+            }
+            if let Some(plan) = parsed_plan {
+                for item in plan.items {
+                    out.push_str(&super::tsv_line(&[
+                        "migration".to_string(),
+                        item.id,
+                        item.summary,
+                    ]));
+                }
+            }
+            return CliOutput {
+                stdout: out,
+                stderr: String::new(),
+                exit_code: 1,
+            };
+        }
+        if let Some(daemon) = parsed_daemon {
+            let plan = parsed_plan.unwrap_or(yunta_protocol::views::MigrationPlanView {
+                ready: false,
+                maintenance_mode: true,
+                schema_version: 0,
+                supported_schema_version: 0,
+                projection_version: 0,
+                supported_projection_version: 0,
+                items: Vec::new(),
+            });
+            let doc = yunta_render::views::render_doctor_maintenance_report(&daemon, &plan);
+            let rendered = ctx.draw(&doc, true);
+            return CliOutput::err(rendered, 1);
+        }
+        return CliOutput::err(
+            "daemon is in maintenance mode; run `yunta migrate --apply`\n".into(),
+            1,
+        );
+    }
+
     let providers_val = match ctx.invoke(Method::ProviderStatus, json!({})).await {
         Ok(v) => v,
         Err(err) => return ctx.render_error(&err),
@@ -293,6 +372,7 @@ pub(super) async fn handle_doctor(
     if ctx.flags.json {
         let combined = json!({
             "daemon": daemon_val,
+            "migrations": migration_val,
             "providers": providers_val,
             "config": config_val,
         });

@@ -193,6 +193,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             given_gates,
             work_item_fingerprint,
             effective_level,
+            spend_project: _,
         } => {
             state.project = Some(project.clone());
             state.workflow = Some(workflow.clone());

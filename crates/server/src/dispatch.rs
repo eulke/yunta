@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -44,7 +44,8 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{
-    ConfigSourceView, DaemonStatusView, ExpectedRevision, Page, RunChange, VoiceMessage,
+    ConfigSourceView, DaemonStatusView, ExpectedRevision, MigrationApplyParams,
+    MigrationApplyResult, MigrationPlanParams, MigrationPlanView, Page, RunChange, VoiceMessage,
     WorkflowCheckView, WorkflowDiagnosticView, WorkflowPlace,
 };
 use yunta_sandbox::env::SecretRedactor;
@@ -61,7 +62,7 @@ use crate::cluster_runtime::{
 };
 use crate::cron::{CronSchedule, MILLIS_PER_MINUTE};
 use crate::gateway::GatewayState;
-use crate::http::RemoteServer;
+use crate::maintenance::{sanitize_plan_for_remote, DaemonService, SharedDaemonState};
 use crate::oidc::OidcVerifier;
 use crate::outbox::{OutboxHub, WebhookWorkerConfig};
 use crate::policy::PolicyManager;
@@ -71,14 +72,8 @@ use crate::voice::VoiceRing;
 /// Default poll interval in seconds for the background cron scheduler worker.
 pub const DEFAULT_SCHEDULE_POLL_SECS: u64 = 15;
 
-/// Capacity of the broadcast channel pushing subscription notifications to connected clients.
-const BROADCAST_CAPACITY: usize = 256;
-
 /// Maximum daemon log lines kept in the in-memory diagnostic ring.
 const MAX_DIAGNOSE_LOG_LINES: usize = 200;
-
-/// Poll interval in milliseconds for closing the on-demand loopback web listener once idle.
-const LOCAL_WEB_REAPER_POLL_MS: u64 = 250;
 
 /// Maximum `(actor_id, decision_id)` keys kept in memory for cross-surface `openedPlaces` tracking.
 const MAX_OPENED_PLACES_ENTRIES: usize = 4_096;
@@ -92,14 +87,15 @@ struct PublishedRunEntry {
 
 type PublishedRunState = BTreeMap<RunId, PublishedRunEntry>;
 
-struct LocalWebSlot {
-    addr: SocketAddr,
-    server: RemoteServer,
-}
-
 /// RAII guard tracking one live connected client session (Unix socket or HTTP/WebSocket).
 pub struct ActiveClientGuard {
     counter: Arc<AtomicUsize>,
+}
+
+impl ActiveClientGuard {
+    pub(crate) const fn new(counter: Arc<AtomicUsize>) -> Self {
+        Self { counter }
+    }
 }
 
 impl Drop for ActiveClientGuard {
@@ -113,10 +109,8 @@ pub struct Dispatcher {
     engine: Arc<yunta_engine::engine::Engine>,
     voice: VoiceRing,
     tokens: Arc<TokenStore>,
-    web_sessions: Arc<WebSessionStore>,
+    shared: Arc<SharedDaemonState>,
     self_weak: Mutex<Option<Weak<Self>>>,
-    local_web: tokio::sync::Mutex<Option<LocalWebSlot>>,
-    local_web_addr: Mutex<Option<SocketAddr>>,
     schedules: Arc<ScheduleStore>,
     outbox: Arc<OutboxHub>,
     policy: Arc<PolicyManager>,
@@ -134,8 +128,6 @@ pub struct Dispatcher {
     daemon_log: Mutex<Vec<String>>,
     secrets: Arc<Mutex<Vec<String>>>,
     config_write_lock: tokio::sync::Mutex<()>,
-    requests_total: AtomicU64,
-    active_clients: Arc<AtomicUsize>,
     is_remote_server: AtomicBool,
     build_id: Mutex<Option<String>>,
     exe_path: Mutex<Option<String>>,
@@ -144,9 +136,6 @@ pub struct Dispatcher {
     socket_path: PathBuf,
     actor_id: String,
     last_published_rev: Arc<Mutex<PublishedRunState>>,
-    events_tx: broadcast::Sender<RpcNotification>,
-    shutdown_tx: broadcast::Sender<()>,
-    shutting_down: AtomicBool,
 }
 
 impl Dispatcher {
@@ -173,6 +162,25 @@ impl Dispatcher {
         actor_id: String,
         policy: Arc<PolicyManager>,
     ) -> Result<Self, ProtocolError> {
+        Self::with_policy_manager_and_shared_state(
+            engine,
+            socket_path,
+            actor_id,
+            policy,
+            Arc::new(SharedDaemonState::new()),
+        )
+    }
+
+    /// Creates a new [`Dispatcher`] sharing cross-transition [`SharedDaemonState`] with an
+    /// outer [`DaemonService`] so active subscribers, browser sessions, and the single loopback
+    /// web listener persist seamlessly across `Maintenance -> Ready`.
+    pub fn with_policy_manager_and_shared_state(
+        engine: Arc<yunta_engine::engine::Engine>,
+        socket_path: PathBuf,
+        actor_id: String,
+        policy: Arc<PolicyManager>,
+        shared: Arc<SharedDaemonState>,
+    ) -> Result<Self, ProtocolError> {
         let store = engine.store_arc();
         store.set_pg_dump_executor(pg_dump_executor());
         policy.attach_store(Arc::clone(&store))?;
@@ -188,22 +196,16 @@ impl Dispatcher {
         let mut initial_secrets = Vec::new();
         let has_non_default_projects;
         {
-            let existing_projects = store.list_projects().map_err(|e| {
-                ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
-            })?;
+            let existing_projects = store.list_projects().map_err(store_err)?;
             let has_default = existing_projects.iter().any(|(id, _)| id == "default");
             has_non_default_projects =
                 store.is_postgres() || existing_projects.iter().any(|(id, _)| id != "default");
             if !has_default {
                 store
                     .upsert_project("default", &engine.project_root().display().to_string())
-                    .map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
-                    })?;
+                    .map_err(store_err)?;
             }
-            for wh in store.list_webhooks().map_err(|e| {
-                ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
-            })? {
+            for wh in store.list_webhooks().map_err(store_err)? {
                 if !wh.secret.is_empty() {
                     initial_secrets.push(wh.secret);
                 }
@@ -240,18 +242,16 @@ impl Dispatcher {
             }));
         }
 
-        let (events_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
-        let (shutdown_tx, _) = broadcast::channel(8);
         let last_published_rev: Arc<Mutex<PublishedRunState>> =
             Arc::new(Mutex::new(BTreeMap::new()));
         let voice = VoiceRing::new();
         let voice_cb = voice.clone();
-        let events_cb = events_tx.clone();
+        let events_cb = shared.events_tx.clone();
         engine.set_voice_sink(Arc::new(move |msg| {
             publish_voice_frame(&voice_cb, &events_cb, msg);
         }));
         let engine_weak = Arc::downgrade(&engine);
-        let run_events_tx = events_tx.clone();
+        let run_events_tx = shared.events_tx.clone();
         let run_rev_tracker = Arc::clone(&last_published_rev);
         let outbox_cb = Arc::clone(&outbox);
         engine.set_run_event_sink(Arc::new(move |run_id| {
@@ -280,10 +280,8 @@ impl Dispatcher {
             engine,
             voice,
             tokens,
-            web_sessions: Arc::new(WebSessionStore::default()),
+            shared,
             self_weak: Mutex::new(None),
-            local_web: tokio::sync::Mutex::new(None),
-            local_web_addr: Mutex::new(None),
             schedules,
             outbox,
             policy,
@@ -301,8 +299,6 @@ impl Dispatcher {
             daemon_log: Mutex::new(Vec::new()),
             secrets,
             config_write_lock: tokio::sync::Mutex::new(()),
-            requests_total: AtomicU64::new(0),
-            active_clients: Arc::new(AtomicUsize::new(0)),
             is_remote_server: AtomicBool::new(false),
             build_id: Mutex::new(None),
             exe_path: Mutex::new(None),
@@ -311,10 +307,13 @@ impl Dispatcher {
             socket_path,
             actor_id,
             last_published_rev,
-            events_tx,
-            shutdown_tx,
-            shutting_down: AtomicBool::new(false),
         })
+    }
+
+    /// Returns the shared cross-transition daemon state owned by this dispatcher.
+    #[must_use]
+    pub fn shared_state(&self) -> &Arc<SharedDaemonState> {
+        &self.shared
     }
 
     /// Configures an external OIDC JWT verifier for remote bearer authentication.
@@ -454,22 +453,19 @@ impl Dispatcher {
     /// Registers one active client connection until the returned guard drops.
     #[must_use]
     pub fn track_client(&self) -> ActiveClientGuard {
-        self.active_clients.fetch_add(1, Ordering::SeqCst);
-        ActiveClientGuard {
-            counter: Arc::clone(&self.active_clients),
-        }
+        self.shared.track_client()
     }
 
     /// Returns the current number of active connected clients across local and HTTP transports.
     #[must_use]
     pub fn active_clients(&self) -> usize {
-        self.active_clients.load(Ordering::SeqCst)
+        self.shared.active_clients()
     }
 
     /// Returns the monotonic count of handled JSON-RPC requests.
     #[must_use]
     pub fn requests_total(&self) -> u64 {
-        self.requests_total.load(Ordering::Relaxed)
+        self.shared.requests_total()
     }
 
     /// Returns the count of currently executing (`RunStatus::Running`) runs,
@@ -492,15 +488,13 @@ impl Dispatcher {
 
     /// Signals graceful shutdown to every listener and background task watching this dispatcher.
     pub fn request_shutdown(&self) {
-        self.shutting_down.store(true, Ordering::Release);
-        // best-effort: broadcast graceful shutdown signal to listeners.
-        let _ = self.shutdown_tx.send(());
+        self.shared.request_shutdown();
     }
 
     /// Returns `true` once graceful shutdown has been initiated on this dispatcher.
     #[must_use]
     pub fn is_shutting_down(&self) -> bool {
-        self.shutting_down.load(Ordering::Acquire)
+        self.shared.is_shutting_down()
     }
 
     /// Registers the owning `Arc<Dispatcher>` weak handle so on-demand subsystems
@@ -514,35 +508,28 @@ impl Dispatcher {
     /// Returns the browser session cookie store used by local and remote web listeners.
     #[must_use]
     pub fn web_sessions(&self) -> &Arc<WebSessionStore> {
-        &self.web_sessions
+        &self.shared.web_sessions
     }
 
     /// Returns the currently bound on-demand loopback web listener address, if active.
     #[must_use]
     pub fn local_web_addr(&self) -> Option<SocketAddr> {
-        self.local_web_addr.lock().ok().and_then(|g| *g)
+        self.shared.local_web_addr()
     }
 
     /// Returns `true` while any browser session or unredeemed single-use `web` token is active.
     #[must_use]
     pub fn has_active_web_sessions(&self) -> bool {
         let now_ms = now_epoch_ms();
-        self.web_sessions.prune_and_count(now_ms) > 0 || self.tokens.has_pending_web_tokens(now_ms)
+        self.shared.web_sessions.prune_and_count(now_ms) > 0
+            || self.tokens.has_pending_web_tokens(now_ms)
     }
 
     /// Starts (or reuses) the on-demand loopback HTTP/WebSocket web listener on `127.0.0.1:0`
-    /// and ensures a background reaper closes it once the last web session expires.
+    /// owned by the outer [`DaemonService`] and reaped via `Weak<DaemonService>`.
     async fn ensure_local_web_listener(&self) -> Result<Option<SocketAddr>, ProtocolError> {
-        let mut slot = self.local_web.lock().await;
-        if self.is_shutting_down() {
-            return Err(ProtocolError::new(
-                ErrorCode::Unavailable,
-                Some("shutting_down"),
-                "daemon is shutting down; restart before opening the local web workspace",
-            ));
-        }
-        if let Some(existing) = slot.as_ref() {
-            return Ok(Some(existing.addr));
+        if let Some(svc) = self.shared.upgrade_service() {
+            return svc.ensure_local_web_listener().await;
         }
         let Some(me) = self
             .self_weak
@@ -552,74 +539,8 @@ impl Dispatcher {
         else {
             return Ok(None);
         };
-        let bind_addr: SocketAddr = "127.0.0.1:0".parse().map_err(|e| {
-            ProtocolError::new(
-                ErrorCode::Internal,
-                Some("web_bind"),
-                format!("invalid loopback bind address: {e}"),
-            )
-        })?;
-        let server = RemoteServer::bind_local_web(bind_addr, Arc::clone(&me))
-            .await
-            .map_err(|e| {
-                ProtocolError::new(
-                    ErrorCode::Internal,
-                    Some("web_bind"),
-                    format!("failed to bind loopback web listener: {e}"),
-                )
-            })?;
-        let addr = server.local_addr();
-        *slot = Some(LocalWebSlot { addr, server });
-        if let Ok(mut g) = self.local_web_addr.lock() {
-            *g = Some(addr);
-        }
-        drop(slot);
-
-        let disp_weak = Arc::downgrade(&me);
-        let mut shutdown_rx = me.subscribe_shutdown();
-        tokio::spawn(async move {
-            let mut interval =
-                tokio::time::interval(Duration::from_millis(LOCAL_WEB_REAPER_POLL_MS));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            interval.tick().await;
-            loop {
-                tokio::select! {
-                    _ = shutdown_rx.recv() => {
-                        if let Some(disp) = disp_weak.upgrade() {
-                            let taken = disp.local_web.lock().await.take();
-                            if let Ok(mut g) = disp.local_web_addr.lock() {
-                                *g = None;
-                            }
-                            if let Some(s) = taken {
-                                s.server.stop().await;
-                            }
-                        }
-                        break;
-                    }
-                    _ = interval.tick() => {
-                        let Some(disp) = disp_weak.upgrade() else {
-                            break;
-                        };
-                        if !disp.has_active_web_sessions() {
-                            let mut guard = disp.local_web.lock().await;
-                            if !disp.has_active_web_sessions() {
-                                let taken = guard.take();
-                                if let Ok(mut g) = disp.local_web_addr.lock() {
-                                    *g = None;
-                                }
-                                drop(guard);
-                                if let Some(s) = taken {
-                                    s.server.stop().await;
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        });
-
-        Ok(Some(addr))
+        let svc = DaemonService::ready(me);
+        svc.ensure_local_web_listener().await
     }
 
     /// Returns the shared engine reference.
@@ -692,7 +613,7 @@ impl Dispatcher {
     /// Stores an ephemeral voice frame locally without emitting a cross-pod `NOTIFY`
     /// (used by the PostgreSQL `LISTEN` fan-out loop to prevent broadcast loops).
     pub fn publish_voice_local(&self, msg: VoiceMessage) {
-        publish_voice_frame(&self.voice, &self.events_tx, msg);
+        publish_voice_frame(&self.voice, &self.shared.events_tx, msg);
     }
 
     /// Records that `actor_id` opened canonical decision review `place` (e.g. `overview`,
@@ -839,7 +760,7 @@ impl Dispatcher {
                 let _ = pg.notify(PG_CHANNEL_VOICE, &payload);
             }
         }
-        publish_voice_frame(&self.voice, &self.events_tx, msg);
+        publish_voice_frame(&self.voice, &self.shared.events_tx, msg);
     }
 
     /// Returns the SHA-256 hashed bearer token store.
@@ -912,7 +833,7 @@ impl Dispatcher {
         use prometheus_client::registry::Registry;
 
         let (live, waiting) = self.engine.run_status_counts();
-        let total_reqs = self.requests_total.load(Ordering::Relaxed);
+        let total_reqs = self.shared.requests_total();
         let failed_wh = self.outbox.total_failed_deliveries();
 
         let mut registry = Registry::default();
@@ -962,12 +883,12 @@ impl Dispatcher {
 
     /// Subscribes to server-wide subscription notifications.
     pub fn subscribe_notifications(&self) -> broadcast::Receiver<RpcNotification> {
-        self.events_tx.subscribe()
+        self.shared.subscribe_notifications()
     }
 
     /// Subscribes to graceful shutdown signals (triggered by `daemon.stop` / `daemon.restart`).
     pub fn subscribe_shutdown(&self) -> broadcast::Receiver<()> {
-        self.shutdown_tx.subscribe()
+        self.shared.subscribe_shutdown()
     }
 
     /// Handles one local [`RpcRequest`] over `surface` using local `Admin` privileges.
@@ -1027,7 +948,7 @@ impl Dispatcher {
         surface: Surface,
         auth: &AuthContext,
     ) -> RpcResponse {
-        self.requests_total.fetch_add(1, Ordering::Relaxed);
+        self.shared.requests_total.fetch_add(1, Ordering::Relaxed);
         let id = req.id.clone();
         let now_ms = now_epoch_ms();
         if let Some(m) = yunta_protocol::methods::Method::parse(&req.method) {
@@ -1264,6 +1185,7 @@ impl Dispatcher {
                     build_id,
                     exe_path,
                     exe_fingerprint,
+                    maintenance_reason: None,
                 })
             }
             "subscribe" => {
@@ -1641,7 +1563,6 @@ impl Dispatcher {
                 let run = target_engine
                     .start_run_for_project_scoped(&p, Some(project_id), actor, !auth.remote)
                     .await?;
-                self.record_run_starter(&run.id, &auth.actor_id, project_id);
                 if auth.remote {
                     self.maybe_publish_verified_check(&run);
                 }
@@ -2383,6 +2304,55 @@ impl Dispatcher {
                     instance_id: Some(self.instance_id.clone()),
                     active_clients: self.active_clients(),
                     failed_deliveries: self.outbox.total_failed_deliveries(),
+                    maintenance_reason: None,
+                })
+            }
+            "migration.plan" => {
+                let p: MigrationPlanParams = parse_params(params)?;
+                let is_pg = self.engine.store_arc().is_postgres();
+                let supported_schema = if is_pg {
+                    yunta_store::postgres::migrations::POSTGRES_SCHEMA_VERSION
+                } else {
+                    yunta_store::migrations::SCHEMA_VERSION
+                };
+                let mut plan = MigrationPlanView {
+                    ready: true,
+                    maintenance_mode: false,
+                    schema_version: supported_schema,
+                    supported_schema_version: supported_schema,
+                    projection_version: yunta_store::migrations::PROJECTION_VERSION,
+                    supported_projection_version: yunta_store::migrations::PROJECTION_VERSION,
+                    items: Vec::new(),
+                };
+                if let Some(domain) = p.domain {
+                    plan.items.retain(|item| item.domain == domain);
+                }
+                if auth.remote {
+                    sanitize_plan_for_remote(&mut plan, &self.redactor());
+                }
+                to_val(plan)
+            }
+            "migration.apply" => {
+                let p: MigrationApplyParams = parse_params(params)?;
+                if auth.remote && p.ids.iter().any(|id| id.starts_with("config.person.")) {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Forbidden,
+                        Some("remote_person_config_forbidden"),
+                        "remote callers cannot apply personal configuration migrations",
+                    ));
+                }
+                if let Some(first) = p.ids.first() {
+                    return Err(ProtocolError::invalid(
+                        "unknown_migration_id",
+                        format!("unknown pending migration id `{first}`"),
+                    ));
+                }
+                let _cfg_guard = self.config_write_lock.lock().await;
+                to_val(MigrationApplyResult {
+                    ok: true,
+                    applied: Vec::new(),
+                    remaining: Vec::new(),
+                    maintenance_cleared: false,
                 })
             }
             "daemon.gc" => {
@@ -3281,17 +3251,6 @@ impl Dispatcher {
         Ok(format!("draft-pr#{}", pr.number))
     }
 
-    /// Persists the actor and spend project that started `run_id` into durable `run_starters`.
-    fn record_run_starter(&self, run_id: &RunId, actor_id: &str, project_id: &str) {
-        // best-effort: persist run starter and spend project across restarts.
-        let _ = self.engine.store_arc().record_run_starter(
-            run_id.as_str(),
-            actor_id,
-            project_id,
-            now_epoch_ms(),
-        );
-    }
-
     /// Handles `ingestion.submit`, folding the allowed audit record into the atomic ingestion
     /// transaction when possible to avoid a second serial SQLite/PostgreSQL commit round-trip.
     async fn dispatch_ingestion_submit(
@@ -3543,7 +3502,7 @@ impl Dispatcher {
     }
 
     /// Resolves the persisted spend-accounting project key for `run_id` from `run_starters`,
-    /// falling back to `RunCreated.project` when non-placeholder.
+    /// falling back to `RunCreated.spend_project` and then `RunCreated.project` when non-placeholder.
     fn resolve_run_spend_project(&self, run_id: &RunId) -> Option<String> {
         if let Ok(Some(proj)) = self.engine.store_arc().get_run_project(run_id.as_str()) {
             if !proj.trim().is_empty() {
@@ -3552,7 +3511,18 @@ impl Dispatcher {
         }
         let events = self.engine.events_for_run(run_id).ok()?;
         events.into_iter().find_map(|ev| match ev.body {
-            EventBody::RunCreated { project, .. } => {
+            EventBody::RunCreated {
+                project,
+                spend_project,
+                ..
+            } => {
+                if let Some(sp) = spend_project
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(sp.to_string());
+                }
                 let s = project.as_str();
                 (s != yunta_domain::id::ProjectId::example().as_str()).then(|| s.to_string())
             }
@@ -3711,14 +3681,12 @@ impl Dispatcher {
             runners: BTreeMap::new(),
             idempotency_key: Some(format!("schedule:{}@{fire_at_ms}", entry.name)),
         };
-        let starter_id = actor.id.clone();
         match self
             .engine
             .start_run_for_project_scoped(&req, Some("default"), actor, !remote)
             .await
         {
             Ok(run) => {
-                self.record_run_starter(&run.id, &starter_id, "default");
                 // best-effort: record started run id against claimed schedule slot.
                 let _ = self.schedules.record_firing_outcome(
                     &entry.name,
@@ -3897,7 +3865,7 @@ impl Dispatcher {
             }
             .into_notification();
             // best-effort: broadcast merge queue state to any active subscribers.
-            let _ = self.events_tx.send(notif);
+            let _ = self.shared.events_tx.send(notif);
         }
     }
 
@@ -3915,7 +3883,7 @@ impl Dispatcher {
         }
         .into_notification();
         // best-effort: broadcast initiative state transition to any active subscribers.
-        let _ = self.events_tx.send(notif);
+        let _ = self.shared.events_tx.send(notif);
     }
 
     /// Runs one leader-gated PR-only merge queue reconciliation tick routed through the next
@@ -4321,7 +4289,6 @@ impl Dispatcher {
                     !remote,
                 )
                 .await?;
-            self.record_run_starter(&child_run.id, &actor.id, &stage_spec.project_id);
             self.publish_run_change(&child_run);
             view = self.engine.initiative_set_stage_run(
                 &spec.id,
@@ -4333,11 +4300,11 @@ impl Dispatcher {
     }
 
     pub(crate) fn publish_run_change(&self, run: &yunta_protocol::views::RunView) {
-        broadcast_run_change(&self.events_tx, &self.last_published_rev, run, false);
+        broadcast_run_change(&self.shared.events_tx, &self.last_published_rev, run, false);
     }
 
     pub(crate) fn publish_decisions_change(&self, run: &yunta_protocol::views::RunView) {
-        broadcast_run_change(&self.events_tx, &self.last_published_rev, run, true);
+        broadcast_run_change(&self.shared.events_tx, &self.last_published_rev, run, true);
     }
 }
 
@@ -4351,7 +4318,7 @@ fn canonical_spend_project(project: &str) -> &str {
 }
 
 fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
-    ProtocolError::new(ErrorCode::Internal, Some("store"), err.to_string())
+    yunta_engine::engine::store_error_to_protocol(err)
 }
 
 fn publish_voice_frame(
@@ -4553,7 +4520,10 @@ fn enforce_token_project_scope(
     Ok(())
 }
 
-fn authorize_subscription_topic(auth: &AuthContext, topic: &str) -> Result<(), ProtocolError> {
+pub(crate) fn authorize_subscription_topic(
+    auth: &AuthContext,
+    topic: &str,
+) -> Result<(), ProtocolError> {
     use yunta_protocol::methods::{Method, Role};
 
     let required = if topic == "runs" || topic.starts_with("run:") {

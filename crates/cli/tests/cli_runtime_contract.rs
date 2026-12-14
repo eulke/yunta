@@ -724,7 +724,8 @@ nodes:
             .await
             .unwrap();
         pol_daemon
-            .dispatcher()
+            .ready_dispatcher()
+            .expect("ready dispatcher")
             .policy()
             .save_policy(
                 yunta_domain::policy::OrgPolicy {

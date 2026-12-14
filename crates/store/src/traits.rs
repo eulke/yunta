@@ -12,6 +12,24 @@ use yunta_domain::id::{DecisionId, Digest, NodePath, ProjectId, RunId, Timestamp
 pub enum StoreError {
     #[error("database schema version {found} is newer than this binary (supports up to {supported}); upgrade yunta")]
     NewerDatabase { found: u32, supported: u32 },
+    #[error("database schema drift detected: {detail}")]
+    SchemaDrift {
+        detail: String,
+        missing_tables: Vec<String>,
+        missing_columns: Vec<String>,
+        missing_indexes: Vec<String>,
+    },
+    #[error("migration {migration} checksum mismatch: expected `{expected}`, found `{found}`")]
+    ChecksumMismatch {
+        migration: usize,
+        expected: String,
+        found: String,
+    },
+    #[error("storage maintenance required: {reason}")]
+    MaintenanceRequired {
+        reason: String,
+        pending_rebuild_events: u64,
+    },
     #[error("cannot append event to finalized run `{run}`")]
     RunFinalized { run: RunId },
     #[error("sequence mismatch for run `{run}`: expected {expected}, got {got}")]
@@ -36,6 +54,21 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error("domain id error: {0}")]
     Id(#[from] yunta_domain::id::IdError),
+}
+
+impl StoreError {
+    /// Returns `true` when this error represents lock contention on the database file or SQLite handle.
+    #[must_use]
+    pub fn is_locked(&self) -> bool {
+        match self {
+            Self::Sqlite(sq) => matches!(
+                sq.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            ),
+            Self::Io(io_err) => io_err.kind() == std::io::ErrorKind::WouldBlock,
+            _ => false,
+        }
+    }
 }
 
 /// Owner category for content-addressed GC roots in `object_refs`.

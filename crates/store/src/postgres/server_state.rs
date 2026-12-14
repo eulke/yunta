@@ -189,21 +189,24 @@ impl PostgresStore {
         let run_s = run_id.as_str().to_string();
         let seq_i = i64::try_from(state.last_seq).unwrap_or(0);
         let state_val = serde_json::to_value(state)?;
+        let snap_ver = i32::try_from(crate::migrations::PROJECTION_VERSION).unwrap_or(1);
         self.block_on(async move {
             let client = get_client(&pool).await?;
             let stmt = client
                 .prepare_cached(
-                    "INSERT INTO run_snapshots (run_id, seq, state_json)
-                     VALUES ($1, $2, $3)
+                    "INSERT INTO run_snapshots (run_id, seq, state_json, snapshot_version)
+                     VALUES ($1, $2, $3, $4)
                      ON CONFLICT (run_id) DO UPDATE SET
                        seq = EXCLUDED.seq,
-                       state_json = EXCLUDED.state_json
-                     WHERE EXCLUDED.seq >= run_snapshots.seq",
+                       state_json = EXCLUDED.state_json,
+                       snapshot_version = EXCLUDED.snapshot_version
+                     WHERE EXCLUDED.seq >= run_snapshots.seq
+                        OR run_snapshots.snapshot_version != EXCLUDED.snapshot_version",
                 )
                 .await
                 .map_err(pg_err)?;
             client
-                .execute(&stmt, &[&run_s, &seq_i, &state_val])
+                .execute(&stmt, &[&run_s, &seq_i, &state_val, &snap_ver])
                 .await
                 .map_err(pg_err)?;
             Ok(())
@@ -739,6 +742,20 @@ impl PostgresStore {
                 .map_err(pg_err)?;
             let row = client.query_opt(&stmt, &[]).await.map_err(pg_err)?;
             Ok(row.map(|r| r.get(0)))
+        })
+    }
+
+    /// Removes the persisted signed organization policy bundle row from `policy_state`.
+    pub fn clear_policy_bundle_json(&self) -> Result<(), StoreError> {
+        let pool = self.pool();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached("DELETE FROM policy_state WHERE id = 1")
+                .await
+                .map_err(pg_err)?;
+            client.execute(&stmt, &[]).await.map_err(pg_err)?;
+            Ok(())
         })
     }
 

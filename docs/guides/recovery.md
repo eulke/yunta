@@ -4,7 +4,7 @@ Every run state in Yunta is derived strictly from the append-only SQLite event l
 
 ## Restarting or recovering the local daemon
 
-The local daemon listens on a `0600` Unix domain socket (`~/.yunta/daemon.sock` by default), acquires an exclusive `<socket>.lock` kernel lock before touching the socket or SQLite store, and starts on demand (coordinated through `<socket>.spawn.lock`) with an idle-exit window (`15m` by default) when a CLI or MCP client connects.
+The local daemon listens on a `0600` Unix domain socket (`~/.yunta/daemon.sock` by default), acquires exclusive `<socket>.lock` and `<data_dir>/yunta.db.lock` (`0600`) kernel locks before touching the socket or SQLite store, and starts on demand (coordinated through `<socket>.spawn.lock`) with an idle-exit window (`15m` by default) when a CLI or MCP client connects. On shutdown, `yunta.db.lock` releases before `<socket>.lock` so handoff restarts never contend on the database lock.
 
 Inspect or manage the daemon:
 
@@ -18,6 +18,26 @@ yunta daemon install --uninstall
 ```
 
 `yunta daemon restart` parks active running runs cleanly, stops the previous daemon, waits for `<socket>.lock` to clear, starts the current binary, and resumes those runs. `yunta daemon install` prints an XML-escaped launchd plist on macOS or a systemd-escaped user unit on Linux (with idle-exit disabled); pass `--apply` to register it with the native user service manager or `--uninstall` to remove it.
+
+## Storage evolution, local Maintenance Mode, and `yunta migrate`
+
+Both `SqliteStore` and `PostgresStore` execute checksummed forward-only migrations and verify physical schema contracts and `meta.projection_version` before sealing checksums or serving runs. Tampered migration checksums and newer database schema or projection versions always fail closed.
+
+Inspect or apply pending migrations with `yunta migrate`:
+
+```sh
+yunta migrate --check
+yunta migrate --apply
+yunta migrate --offline --check
+yunta migrate --offline --apply
+yunta migrate --postgres-url "$YUNTA_POSTGRES_URL" --check
+yunta migrate --postgres-url "$YUNTA_POSTGRES_URL" --apply
+```
+
+- When a local-only daemon encounters repairable SQLite schema drift, a large pending projection rebuild, or an orphaned `policy_state` row after local `signing.key` loss or rotation (never on a same-key tampered signature or on remote `--listen`/PostgreSQL servers), it enters local **Maintenance Mode** holding zero open SQLite connections.
+- During Maintenance Mode, `yunta doctor`, `yunta diagnose`, `yunta open`, `yunta migrate --check`, and `yunta migrate --apply` stay available while run-starting methods return `unavailable` (`migration_required`). Applying pending migrations writes a `0600` `VACUUM INTO` backup, verifies schema contract and `PRAGMA integrity_check` (rolling back cleanly and removing `-wal`/`-shm`/`-journal` sidecars on error), spawns background workers, and transitions atomically to normal operation without disconnecting active clients or browser sessions.
+- Offline `yunta migrate --check` inspects `yunta.db` strictly read-only without starting a daemon or creating files; offline `yunta migrate --apply` acquires `<data_dir>/yunta.db.lock` exclusively before mutating the database.
+- On PostgreSQL, `yunta migrate --apply --postgres-url <DSN>` runs forward migrations and derived projection rebuilds under `pg_advisory_lock` during a planned maintenance window so multi-replica rolling deployments never execute destructive projection resets on connect.
 
 ## Rebuilding projections from the event log
 
@@ -85,7 +105,7 @@ yunta daemon stop
 yunta restore /path/to/backup.tar.gz
 ```
 
-`yunta restore` extracts archives into a private same-filesystem staging directory (rejecting path traversal, symlinks, non-regular entries, and unlisted files), verifies every SHA-256 checksum in `manifest.json` along with `PRAGMA integrity_check` and required schema tables before modifying live files, removes any stale `yunta.db-wal` and `yunta.db-shm` sidecars, atomically renames `yunta.db` and `signing.key` (`0600`) into place (alternatively supply `YUNTA_SIGNING_KEY` or `YUNTA_SIGNING_KEY_FILE` when migrating hosts), and atomically swaps `objects/` so stale blobs are purged cleanly.
+`yunta restore` acquires both `<socket>.lock` and `<data_dir>/yunta.db.lock`, extracts archives into a private same-filesystem staging directory (rejecting path traversal, symlinks, non-regular entries, and unlisted files), verifies every SHA-256 checksum in `manifest.json` along with `PRAGMA integrity_check`, recorded migration checksums, and the version-aware physical schema contract before modifying live files, removes stale `signing.key` when the backup carries none and removes stale `yunta.db-wal` and `yunta.db-shm` sidecars, atomically renames `yunta.db` and `signing.key` (`0600`) into place (alternatively supply `YUNTA_SIGNING_KEY` or `YUNTA_SIGNING_KEY_FILE` when migrating hosts), and atomically swaps `objects/` so stale blobs are purged cleanly.
 
 To export a redacted, checksummed diagnostic archive for bug reports or incident triage:
 

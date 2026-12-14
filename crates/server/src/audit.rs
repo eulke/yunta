@@ -349,7 +349,7 @@ impl AuditLog {
         let rows = self
             .store
             .list_audit_since(after, limit)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string()))?;
+            .map_err(yunta_engine::engine::store_error_to_protocol)?;
         let mut records = Vec::with_capacity(rows.len());
         for row in rows {
             if let Ok(mut rec) = serde_json::from_str::<AuditRecord>(&row.detail_json) {

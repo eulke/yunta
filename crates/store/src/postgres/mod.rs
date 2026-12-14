@@ -45,7 +45,11 @@ use yunta_domain::id::{
     DecisionId, Digest, NodePath, ProjectId, RunId, RunRef, Seq, Timestamp, WorkflowName,
 };
 
-use crate::postgres::migrations::{migrate_postgres, validate_pg_schema};
+use crate::migrations::PROJECTION_VERSION;
+use crate::postgres::migrations::{
+    inspect_postgres_migrations, migrate_postgres, migrate_postgres_admin, validate_pg_schema,
+    PostgresInspectionReport,
+};
 use crate::postgres::pubsub::{MAX_PG_NOTIFY_BYTES, PG_CHANNEL_RUN_EVENTS};
 use crate::sqlite::{
     deserialize_event_body, IncidentCheck, IngestItemOutcome, PreparedIngestItem, RunStatusCounts,
@@ -754,14 +758,19 @@ impl PostgresStore {
             .map_err(|e| StoreError::Postgres(format!("notify task failed: {e}")))?
     }
 
-    /// Returns the cached `(seq, RunState)` snapshot for `run`, if materialized.
+    /// Returns the cached `(seq, RunState)` snapshot for `run`, if materialized and matching
+    /// [`PROJECTION_VERSION`]. Stale or unparseable snapshots return `Ok(None)` so callers fall
+    /// back cleanly to full replay from `events`.
     pub fn run_snapshot(&self, run: &RunId) -> Result<Option<(u64, RunState)>, StoreError> {
         let pool = self.pool.clone();
         let run_s = run.as_str().to_string();
         self.block_on(async move {
             let client = get_client(&pool).await?;
             let stmt = client
-                .prepare_cached("SELECT seq, state_json::text FROM run_snapshots WHERE run_id = $1")
+                .prepare_cached(
+                    "SELECT seq, state_json::text, snapshot_version
+                     FROM run_snapshots WHERE run_id = $1",
+                )
                 .await
                 .map_err(pg_err)?;
             let row = client.query_opt(&stmt, &[&run_s]).await.map_err(pg_err)?;
@@ -769,12 +778,93 @@ impl PostgresStore {
                 Some(r) => {
                     let seq_i: i64 = r.get(0);
                     let raw: String = r.get(1);
-                    let state: RunState = serde_json::from_str(&raw)?;
-                    Ok(Some((u64::try_from(seq_i).unwrap_or(0), state)))
+                    let snap_ver: i32 = r.get(2);
+                    if snap_ver != i32::try_from(PROJECTION_VERSION).unwrap_or(1) {
+                        return Ok(None);
+                    }
+                    match serde_json::from_str::<RunState>(&raw) {
+                        Ok(state) => Ok(Some((u64::try_from(seq_i).unwrap_or(0), state))),
+                        Err(err) => {
+                            warn!(
+                                run_id = %run_s,
+                                error = %err,
+                                "ignoring unparseable postgres run_snapshots row; falling back to replay"
+                            );
+                            Ok(None)
+                        }
+                    }
                 }
                 None => Ok(None),
             }
         })
+    }
+
+    /// Inspects a PostgreSQL control store schema read-only without running DDL or auto-migrations.
+    pub fn inspect_migrations(
+        config: PostgresConfig,
+    ) -> Result<PostgresInspectionReport, StoreError> {
+        let io_rt = Arc::new(OwnedIoRuntime::new()?);
+        io_rt.block_on_io(async move {
+            let pg_cfg = build_pg_config(&config)?;
+            let tls = build_rustls_connector()?;
+            let manager = Manager::from_config(
+                pg_cfg,
+                tls,
+                ManagerConfig {
+                    recycling_method: RecyclingMethod::Fast,
+                },
+            );
+            let pool = Pool::builder(manager)
+                .max_size(2)
+                .build()
+                .map_err(|e| StoreError::Postgres(format!("failed to build postgres pool: {e}")))?;
+            let mut client = get_client(&pool).await?;
+            inspect_postgres_migrations(&mut client, &config.schema).await
+        })
+    }
+
+    /// Operator admin recovery path: runs forward PostgreSQL migrations and optionally rebuilds
+    /// derived projections when `projection_version` lags behind [`PROJECTION_VERSION`].
+    pub fn apply_admin_migrations(
+        config: PostgresConfig,
+        rebuild_projections: bool,
+    ) -> Result<PostgresInspectionReport, StoreError> {
+        let io_rt = Arc::new(OwnedIoRuntime::new()?);
+        let cfg_for_conn = config.clone();
+        let (pool, counts, failed_total) = io_rt.block_on_io(async move {
+            let pg_cfg = build_pg_config(&cfg_for_conn)?;
+            let tls = build_rustls_connector()?;
+            let manager = Manager::from_config(
+                pg_cfg,
+                tls,
+                ManagerConfig {
+                    recycling_method: RecyclingMethod::Fast,
+                },
+            );
+            let pool = Pool::builder(manager)
+                .max_size(cfg_for_conn.max_pool_size.max(2))
+                .build()
+                .map_err(|e| StoreError::Postgres(format!("failed to build postgres pool: {e}")))?;
+            let mut client = get_client(&pool).await?;
+            migrate_postgres_admin(&mut client, &cfg_for_conn.schema).await?;
+            let counts = count_live_and_waiting_on_client(&client).await?;
+            let failed_total = total_failed_webhooks_on_client(&client).await?;
+            Ok::<_, StoreError>((pool, counts, failed_total))
+        })?;
+        let run_counts = Arc::new(RunStatusCounts::default());
+        run_counts.store(counts.0, counts.1);
+        let store = Self {
+            pool,
+            config: config.clone(),
+            io_rt,
+            run_counts,
+            failed_webhook_deliveries: Arc::new(AtomicU64::new(failed_total)),
+            pg_dump_executor: Mutex::new(None),
+        };
+        if rebuild_projections {
+            store.rebuild_projections()?;
+        }
+        Self::inspect_migrations(config)
     }
 
     /// Appends one or more consecutive events for an existing run inside one per-`run_id`
@@ -1039,7 +1129,7 @@ impl EventStore for PostgresStore {
 
             let read_stmt = tx
                 .prepare_cached(
-                    "SELECT r.status, r.last_seq, s.state_json::text
+                    "SELECT r.status, r.last_seq, s.state_json::text, s.snapshot_version
                      FROM runs r
                      LEFT JOIN run_snapshots s ON s.run_id = r.run_id
                      WHERE r.run_id = $1",
@@ -1050,6 +1140,7 @@ impl EventStore for PostgresStore {
                 .query_opt(&read_stmt, &[&ev.run.as_str()])
                 .await
                 .map_err(pg_err)?;
+            let snap_ver_expected = i32::try_from(PROJECTION_VERSION).unwrap_or(1);
             let (prev_status, expected_seq, prev_state) = if let Some(row) = existing {
                 let status_s: String = row.get(0);
                 let last_seq_i: i64 = row.get(1);
@@ -1059,9 +1150,26 @@ impl EventStore for PostgresStore {
                     });
                 }
                 let state_raw: Option<String> = row.get(2);
-                let prev_state = match state_raw {
-                    Some(raw) => serde_json::from_str(&raw)?,
-                    None => RunState::default(),
+                let snap_ver: Option<i32> = row.get(3);
+                let cached = match (state_raw, snap_ver) {
+                    (Some(raw), Some(ver)) if ver == snap_ver_expected => {
+                        match serde_json::from_str::<RunState>(&raw) {
+                            Ok(st) => Some(st),
+                            Err(err) => {
+                                warn!(
+                                    run_id = %ev.run,
+                                    error = %err,
+                                    "ignoring corrupt postgres run_snapshots row during append; replaying events"
+                                );
+                                None
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                let prev_state = match cached {
+                    Some(st) => st,
+                    None => replay_run_state_in_tx(&tx, ev.run.as_str()).await?,
                 };
                 (
                     Some(status_s),
@@ -1114,12 +1222,14 @@ impl EventStore for PostgresStore {
                              VALUES ($1, $2, $3, $4, $5, $6)
                          ),
                          up_snap AS (
-                             INSERT INTO run_snapshots (run_id, seq, state_json)
-                             VALUES ($1, $2, $7)
+                             INSERT INTO run_snapshots (run_id, seq, state_json, snapshot_version)
+                             VALUES ($1, $2, $7, $12)
                              ON CONFLICT (run_id) DO UPDATE SET
                                seq = EXCLUDED.seq,
-                               state_json = EXCLUDED.state_json
+                               state_json = EXCLUDED.state_json,
+                               snapshot_version = EXCLUDED.snapshot_version
                              WHERE EXCLUDED.seq >= run_snapshots.seq
+                                OR run_snapshots.snapshot_version != EXCLUDED.snapshot_version
                          ),
                          up_run AS (
                              UPDATE runs
@@ -1144,6 +1254,7 @@ impl EventStore for PostgresStore {
                         &outcome_s,
                         &PG_CHANNEL_RUN_EVENTS,
                         &notify_payload,
+                        &snap_ver_expected,
                     ],
                 )
                 .await
@@ -1496,6 +1607,21 @@ impl EventStore for PostgresStore {
         self.block_on(async move {
             let mut client = get_client(&pool).await?;
             let tx = client.transaction().await.map_err(pg_err)?;
+            // Preserve prior non-default `run_starters.project_id` entries for historical runs
+            // whose `RunCreated` event did not record `spend_project`.
+            let prior_rows = tx
+                .query(
+                    "SELECT run_id, project_id FROM run_starters
+                     WHERE project_id != '' AND project_id != 'default'",
+                    &[],
+                )
+                .await
+                .map_err(pg_err)?;
+            let mut prior_starter_projects: BTreeMap<String, String> = BTreeMap::new();
+            for row in prior_rows {
+                prior_starter_projects.insert(row.get(0), row.get(1));
+            }
+
             tx.execute("DELETE FROM runs", &[]).await.map_err(pg_err)?;
             tx.execute("DELETE FROM run_snapshots", &[])
                 .await
@@ -1504,6 +1630,9 @@ impl EventStore for PostgresStore {
                 .await
                 .map_err(pg_err)?;
             tx.execute("DELETE FROM decision_runs", &[])
+                .await
+                .map_err(pg_err)?;
+            tx.execute("DELETE FROM run_starters", &[])
                 .await
                 .map_err(pg_err)?;
             tx.execute("DELETE FROM active_branches", &[])
@@ -1543,8 +1672,29 @@ impl EventStore for PostgresStore {
                 let next = fold(prev, &ev);
                 let digests = crate::sqlite::event_digests(&ev.body);
                 apply_event_projections_in_tx(&tx, &ev, &next, &digests).await?;
+                if let EventBody::RunCreated {
+                    spend_project: None,
+                    ..
+                } = &ev.body
+                {
+                    if let Some(prior_proj) = prior_starter_projects.get(ev.run.as_str()) {
+                        tx.execute(
+                            "UPDATE run_starters SET project_id = $2 WHERE run_id = $1",
+                            &[&ev.run.as_str(), prior_proj],
+                        )
+                        .await
+                        .map_err(pg_err)?;
+                    }
+                }
                 states.insert(ev.run, next);
             }
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('projection_version', $1)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&PROJECTION_VERSION.to_string()],
+            )
+            .await
+            .map_err(pg_err)?;
             let counts = count_live_and_waiting_on_tx(&tx).await?;
             tx.commit().await.map_err(pg_err)?;
             run_counts.store(counts.0, counts.1);
@@ -1701,22 +1851,66 @@ async fn insert_event_and_projections_with_state_in_tx(
     Ok(())
 }
 
+async fn replay_run_state_in_tx(
+    tx: &deadpool_postgres::Transaction<'_>,
+    run_id: &str,
+) -> Result<RunState, StoreError> {
+    let stmt = tx
+        .prepare_cached(
+            "SELECT seq, at_ms, actor_json::text, body_json::text
+             FROM events WHERE run_id = $1 ORDER BY seq ASC",
+        )
+        .await
+        .map_err(pg_err)?;
+    let rows = tx.query(&stmt, &[&run_id]).await.map_err(pg_err)?;
+    let run_typed = RunId::parse(run_id)?;
+    let mut state = RunState::default();
+    for row in rows {
+        let seq_i: i64 = row.get(0);
+        let at_ms: i64 = row.get(1);
+        let actor_json: String = row.get(2);
+        let body_json: String = row.get(3);
+        let ev = Event {
+            run: run_typed.clone(),
+            seq: Seq::new(u64::try_from(seq_i).unwrap_or(1))?,
+            at: Timestamp::from_millis(at_ms),
+            actor: serde_json::from_str(&actor_json)?,
+            body: deserialize_event_body(&body_json)?,
+        };
+        state = fold(state, &ev);
+    }
+    Ok(state)
+}
+
 async fn load_snapshot_in_tx(
     tx: &deadpool_postgres::Transaction<'_>,
     run_id: &str,
 ) -> Result<RunState, StoreError> {
     let stmt = tx
-        .prepare_cached("SELECT state_json::text FROM run_snapshots WHERE run_id = $1")
+        .prepare_cached(
+            "SELECT state_json::text, snapshot_version FROM run_snapshots WHERE run_id = $1",
+        )
         .await
         .map_err(pg_err)?;
     let row = tx.query_opt(&stmt, &[&run_id]).await.map_err(pg_err)?;
-    match row {
-        Some(r) => {
-            let raw: String = r.get(0);
-            Ok(serde_json::from_str(&raw)?)
+    let snap_ver_expected = i32::try_from(PROJECTION_VERSION).unwrap_or(1);
+    if let Some(r) = row {
+        let raw: String = r.get(0);
+        let snap_ver: i32 = r.get(1);
+        if snap_ver == snap_ver_expected {
+            match serde_json::from_str::<RunState>(&raw) {
+                Ok(state) => return Ok(state),
+                Err(err) => {
+                    warn!(
+                        run_id = %run_id,
+                        error = %err,
+                        "ignoring corrupt postgres run_snapshots row in tx; replaying events"
+                    );
+                }
+            }
         }
-        None => Ok(RunState::default()),
     }
+    replay_run_state_in_tx(tx, run_id).await
 }
 
 async fn apply_event_projections_in_tx(
@@ -1730,20 +1924,23 @@ async fn apply_event_projections_in_tx(
     let at_ms = ev.at.as_millis();
     let status_s = run_status_str(next_state.status);
     let outcome_s = next_state.outcome.map(run_outcome_str);
+    let snap_ver = i32::try_from(PROJECTION_VERSION).unwrap_or(1);
 
     let state_val = serde_json::to_value(next_state)?;
     let snap_stmt = tx
         .prepare_cached(
-            "INSERT INTO run_snapshots (run_id, seq, state_json)
-             VALUES ($1, $2, $3)
+            "INSERT INTO run_snapshots (run_id, seq, state_json, snapshot_version)
+             VALUES ($1, $2, $3, $4)
              ON CONFLICT (run_id) DO UPDATE SET
                seq = EXCLUDED.seq,
-               state_json = EXCLUDED.state_json
-             WHERE EXCLUDED.seq >= run_snapshots.seq",
+               state_json = EXCLUDED.state_json,
+               snapshot_version = EXCLUDED.snapshot_version
+             WHERE EXCLUDED.seq >= run_snapshots.seq
+                OR run_snapshots.snapshot_version != EXCLUDED.snapshot_version",
         )
         .await
         .map_err(pg_err)?;
-    tx.execute(&snap_stmt, &[&run_s, &seq_i, &state_val])
+    tx.execute(&snap_stmt, &[&run_s, &seq_i, &state_val, &snap_ver])
         .await
         .map_err(pg_err)?;
 
@@ -1751,7 +1948,9 @@ async fn apply_event_projections_in_tx(
         EventBody::RunCreated {
             project,
             workflow,
+            workflow_digest,
             config,
+            spend_project,
             ..
         } => {
             let confined = !config.sandbox_external;
@@ -1785,6 +1984,26 @@ async fn apply_event_projections_in_tx(
             )
             .await
             .map_err(pg_err)?;
+            let starter_project = spend_project
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default");
+            let starter_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO run_starters (run_id, actor_id, project_id, created_at_ms)
+                     VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (run_id) DO NOTHING",
+                )
+                .await
+                .map_err(pg_err)?;
+            tx.execute(
+                &starter_stmt,
+                &[&run_s, &ev.actor.id, &starter_project, &at_ms],
+            )
+            .await
+            .map_err(pg_err)?;
+            insert_run_object_ref_in_tx(tx, run_s, workflow_digest.as_str()).await?;
         }
         EventBody::DecisionOpened {
             decision,
@@ -2147,27 +2366,6 @@ async fn apply_prepared_ingest_pg(
     }
     lock_run_xact(tx, item.created.run.as_str()).await?;
     insert_event_and_projections_in_tx(tx, &item.created).await?;
-    let starter_stmt = tx
-        .prepare_cached(
-            "INSERT INTO run_starters (run_id, actor_id, project_id, created_at_ms)
-             VALUES ($1, $2, $3, $4)
-             ON CONFLICT (run_id) DO UPDATE SET
-               actor_id = EXCLUDED.actor_id,
-               project_id = EXCLUDED.project_id",
-        )
-        .await
-        .map_err(pg_err)?;
-    tx.execute(
-        &starter_stmt,
-        &[
-            &item.created.run.as_str(),
-            &item.created.actor.id,
-            &item.starter_project_id,
-            &item.now_ms,
-        ],
-    )
-    .await
-    .map_err(pg_err)?;
     let mut follow_committed = Vec::with_capacity(item.follow_events.len());
     for follow in item.follow_events {
         insert_event_and_projections_in_tx(tx, &follow).await?;

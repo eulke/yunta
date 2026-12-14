@@ -20,7 +20,10 @@ use yunta_domain::id::{
     DecisionId, Digest, NodePath, ProjectId, RunId, RunRef, Seq, Timestamp, WorkflowName,
 };
 
-use crate::migrations::migrate;
+use crate::migrations::{
+    check_and_advance_sqlite_projection_version, migrate, write_projection_version,
+    PROJECTION_VERSION,
+};
 use crate::traits::{
     EventStore, ObjectRefOwner, OpenDecisionRow, OutboxEntry, PublicEventRow, RunSummary,
     StoreError,
@@ -51,7 +54,6 @@ pub struct PreparedIngestItem {
     pub(crate) created_ser: SerializedEvent,
     pub(crate) follow_events: Vec<Event>,
     pub(crate) follow_ser: Vec<SerializedEvent>,
-    pub(crate) starter_project_id: String,
     pub(crate) audit_row: Option<(i64, String, String, String)>,
 }
 
@@ -62,10 +64,19 @@ impl PreparedIngestItem {
         fingerprint: String,
         now_ms: i64,
         cooldown_ms: i64,
-        created: Event,
+        mut created: Event,
         follow_up: &[(Actor, EventBody)],
         starter_project_id: String,
     ) -> Result<Self, StoreError> {
+        if let EventBody::RunCreated {
+            ref mut spend_project,
+            ..
+        } = created.body
+        {
+            if spend_project.is_none() && !starter_project_id.trim().is_empty() {
+                *spend_project = Some(starter_project_id.trim().to_string());
+            }
+        }
         let created_ser = SerializedEvent::from_event(&created)?;
         let mut next_seq = created.seq.get().saturating_add(1);
         let mut finalized = false;
@@ -99,7 +110,6 @@ impl PreparedIngestItem {
             created_ser,
             follow_events,
             follow_ser,
-            starter_project_id,
             audit_row: None,
         })
     }
@@ -169,6 +179,9 @@ impl SqliteStore {
         }
         configure_connection(&conn)?;
         migrate(&mut conn, Some(path))?;
+        if check_and_advance_sqlite_projection_version(&mut conn)? {
+            rebuild_projections_on_conn(&mut conn)?;
+        }
         let read_conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -201,6 +214,9 @@ impl SqliteStore {
         let mut conn = Connection::open_in_memory()?;
         configure_connection(&conn)?;
         migrate(&mut conn, None)?;
+        if check_and_advance_sqlite_projection_version(&mut conn)? {
+            rebuild_projections_on_conn(&mut conn)?;
+        }
         let (running, waiting) = count_live_and_waiting_on_conn(&conn)?;
         let run_counts = Arc::new(RunStatusCounts::default());
         run_counts.store(running, waiting);
@@ -778,7 +794,7 @@ impl SqliteStore {
     ) -> Result<(), StoreError> {
         let conn = self.lock()?;
         conn.prepare_cached(
-            "INSERT OR REPLACE INTO identity_mappings (provider, external_account_id, oidc_subject)
+            "INSERT OR IGNORE INTO identity_mappings (provider, external_account_id, oidc_subject)
              VALUES (?1, ?2, ?3)",
         )?
         .execute(params![provider, external_account_id, oidc_subject])?;
@@ -2599,64 +2615,7 @@ impl EventStore for SqliteStore {
 
     fn rebuild_projections(&self) -> Result<(), StoreError> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // Empty ONLY run-derived tables, preserving ingestion and merge_queue object_refs.
-        tx.execute("DELETE FROM runs", [])?;
-        tx.execute("DELETE FROM run_snapshots", [])?;
-        tx.execute("DELETE FROM decisions", [])?;
-        tx.execute("DELETE FROM decision_runs", [])?;
-        tx.execute("DELETE FROM run_open_findings", [])?;
-        tx.execute("DELETE FROM active_branches", [])?;
-        tx.execute("DELETE FROM active_worktrees", [])?;
-        tx.execute("DELETE FROM object_refs WHERE owner_kind = 'run'", [])?;
-
-        let mut all_events: Vec<Event> = Vec::new();
-        {
-            let mut stmt = tx.prepare_cached(
-                "SELECT run_id, seq, at_ms, actor_json, body_json
-                 FROM events ORDER BY run_id ASC, seq ASC",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            })?;
-            for row in rows {
-                let (run_s, seq_i, at_ms, actor_json, body_json) = row?;
-                all_events.push(Event {
-                    run: RunId::parse(run_s)?,
-                    seq: Seq::new(u64::try_from(seq_i).unwrap_or(1))?,
-                    at: Timestamp::from_millis(at_ms),
-                    actor: serde_json::from_str(&actor_json)?,
-                    body: deserialize_event_body(&body_json)?,
-                });
-            }
-        }
-
-        let mut folded_by_run: BTreeMap<RunId, RunState> = BTreeMap::new();
-        for ev in &all_events {
-            apply_event_to_projections(&tx, ev)?;
-            let prev = folded_by_run.remove(&ev.run).unwrap_or_default();
-            folded_by_run.insert(ev.run.clone(), fold(prev, ev));
-        }
-        for (run_id, state) in folded_by_run {
-            let state_json = serde_json::to_string(&state)?;
-            tx.execute(
-                "INSERT INTO run_snapshots (run_id, seq, state_json) VALUES (?1, ?2, ?3)",
-                params![
-                    run_id.as_str(),
-                    i64::try_from(state.last_seq).unwrap_or(0),
-                    state_json,
-                ],
-            )?;
-        }
-
-        let counts = count_live_and_waiting_on_conn(&tx)?;
-        tx.commit()?;
+        let counts = rebuild_projections_on_conn(&mut conn)?;
         self.run_counts.store(counts.0, counts.1);
         Ok(())
     }
@@ -2667,8 +2626,114 @@ impl EventStore for SqliteStore {
             std::fs::remove_file(destination)?;
         }
         conn.execute("VACUUM INTO ?1", [destination.to_string_lossy().as_ref()])?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                destination,
+                std::fs::Permissions::from_mode(crate::migrations::PRE_MIGRATE_BACKUP_MODE),
+            )?;
+        }
         Ok(())
     }
+}
+
+/// Rebuilds all run-derived SQLite tables (`runs`, `run_snapshots`, `decisions`,
+/// `decision_runs`, `run_open_findings`, `run_starters`, `active_branches`,
+/// `active_worktrees`, and `run`-owned `object_refs`) transactionally from `events`
+/// while preserving pre-attribution `run_starters.project_id` entries and stamping
+/// `meta.projection_version = PROJECTION_VERSION`.
+pub fn rebuild_projections_on_conn(conn: &mut Connection) -> Result<(usize, usize), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Preserve prior non-default `run_starters.project_id` entries for historical runs
+    // whose `RunCreated` event did not record `spend_project`.
+    let prior_starter_projects: BTreeMap<String, String> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT run_id, project_id FROM run_starters
+             WHERE project_id != '' AND project_id != 'default'",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut map = BTreeMap::new();
+        for row in rows {
+            let (rid, proj) = row?;
+            map.insert(rid, proj);
+        }
+        map
+    };
+
+    // Empty ONLY run-derived tables, preserving ingestion and merge_queue object_refs.
+    tx.execute("DELETE FROM runs", [])?;
+    tx.execute("DELETE FROM run_snapshots", [])?;
+    tx.execute("DELETE FROM decisions", [])?;
+    tx.execute("DELETE FROM decision_runs", [])?;
+    tx.execute("DELETE FROM run_open_findings", [])?;
+    tx.execute("DELETE FROM run_starters", [])?;
+    tx.execute("DELETE FROM active_branches", [])?;
+    tx.execute("DELETE FROM active_worktrees", [])?;
+    tx.execute("DELETE FROM object_refs WHERE owner_kind = 'run'", [])?;
+
+    let mut all_events: Vec<Event> = Vec::new();
+    {
+        let mut stmt = tx.prepare_cached(
+            "SELECT run_id, seq, at_ms, actor_json, body_json
+             FROM events ORDER BY run_id ASC, seq ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (run_s, seq_i, at_ms, actor_json, body_json) = row?;
+            all_events.push(Event {
+                run: RunId::parse(run_s)?,
+                seq: Seq::new(u64::try_from(seq_i).unwrap_or(1))?,
+                at: Timestamp::from_millis(at_ms),
+                actor: serde_json::from_str(&actor_json)?,
+                body: deserialize_event_body(&body_json)?,
+            });
+        }
+    }
+
+    let mut folded_by_run: BTreeMap<RunId, RunState> = BTreeMap::new();
+    for ev in &all_events {
+        apply_event_to_projections(&tx, ev)?;
+        if let EventBody::RunCreated {
+            spend_project: None,
+            ..
+        } = &ev.body
+        {
+            if let Some(prior_proj) = prior_starter_projects.get(ev.run.as_str()) {
+                tx.prepare_cached("UPDATE run_starters SET project_id = ?2 WHERE run_id = ?1")?
+                    .execute(params![ev.run.as_str(), prior_proj])?;
+            }
+        }
+        let prev = folded_by_run.remove(&ev.run).unwrap_or_default();
+        folded_by_run.insert(ev.run.clone(), fold(prev, ev));
+    }
+    let snap_ver = i64::from(PROJECTION_VERSION);
+    for (run_id, state) in folded_by_run {
+        let state_json = serde_json::to_string(&state)?;
+        tx.execute(
+            "INSERT INTO run_snapshots (run_id, seq, state_json, snapshot_version)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                run_id.as_str(),
+                i64::try_from(state.last_seq).unwrap_or(0),
+                state_json,
+                snap_ver,
+            ],
+        )?;
+    }
+
+    write_projection_version(&tx, PROJECTION_VERSION)?;
+    let counts = count_live_and_waiting_on_conn(&tx)?;
+    tx.commit()?;
+    Ok(counts)
 }
 
 pub(crate) fn deserialize_event_body(json: &str) -> Result<EventBody, StoreError> {
@@ -2705,13 +2770,6 @@ fn apply_prepared_ingest_in_tx(
         for (ev, ser) in item.follow_events.iter().zip(item.follow_ser.iter()) {
             append_preserialized_in_tx(tx, ev, ser)?;
         }
-        crate::server_state::record_run_starter_in_conn(
-            tx,
-            item.created.run.as_str(),
-            &item.created.actor.id,
-            &item.starter_project_id,
-            item.created.at.as_millis(),
-        )?;
         if let Some((at_ms, actor_id, method, detail_json)) = item.audit_row {
             tx.prepare_cached(
                 "INSERT INTO audit (at_ms, actor_json, action, detail_json, allowed)
@@ -2902,6 +2960,7 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
             workflow,
             workflow_digest,
             config,
+            spend_project,
             ..
         } => {
             let confined = i64::from(u8::from(!config.sandbox_external));
@@ -2910,6 +2969,18 @@ fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), Stor
                  VALUES (?1, ?2, ?3, 'running', NULL, ?4, ?5, ?5, ?6)",
             )?
             .execute(params![run_id, project.as_str(), workflow.as_str(), seq, at_ms, confined])?;
+            let starter_project = spend_project
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default");
+            crate::server_state::record_run_starter_in_conn(
+                tx,
+                run_id,
+                &event.actor.id,
+                starter_project,
+                at_ms,
+            )?;
             insert_run_object_ref(tx, run_id, workflow_digest)?;
         }
         EventBody::RunStopped { .. } => {
@@ -3298,6 +3369,7 @@ mod tests {
                     given_gates: BTreeMap::new(),
                     work_item_fingerprint: None,
                     effective_level: None,
+                    spend_project: None,
                 },
             },
             Event {
@@ -3461,6 +3533,7 @@ mod tests {
                 given_gates: BTreeMap::new(),
                 work_item_fingerprint: Some("fp-shared".to_string()),
                 effective_level: Some(1),
+                spend_project: None,
             },
         };
 
@@ -3582,6 +3655,7 @@ mod tests {
                     given_gates: BTreeMap::new(),
                     work_item_fingerprint: None,
                     effective_level: None,
+                    spend_project: None,
                 },
             })
             .unwrap();
@@ -3643,6 +3717,7 @@ mod tests {
                     given_gates: BTreeMap::new(),
                     work_item_fingerprint: None,
                     effective_level: None,
+                    spend_project: None,
                 },
             })
             .unwrap();
@@ -3718,5 +3793,157 @@ mod tests {
         assert_eq!(failed_wh.load(Ordering::Acquire), 2);
         assert!(store.remove_webhook("ops").unwrap());
         assert_eq!(failed_wh.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn snapshot_version_mismatch_or_corrupt_json_falls_back_to_replay_and_preserves_run_starters() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("snap.db");
+        let store = SqliteStore::open(&db_path).unwrap();
+        let at = Timestamp::from_millis(1_700_000_000_000);
+
+        // Run A carries spend_project in RunCreated.
+        let run_a = RunId::from_parts(1_700_000_000_001, 1);
+        store
+            .append(&Event {
+                run: run_a.clone(),
+                seq: Seq::FIRST,
+                at,
+                actor: Actor::person("alice", yunta_domain::event::Surface::Cli),
+                body: EventBody::RunCreated {
+                    project: ProjectId::example(),
+                    workflow: WorkflowName::parse("fragua").unwrap(),
+                    workflow_digest: Digest::of_bytes(b"wf"),
+                    config: Box::new(Config::default()),
+                    base_sha: "abc".to_string(),
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    work_item_fingerprint: None,
+                    effective_level: None,
+                    spend_project: Some("alpha-spend".to_string()),
+                },
+            })
+            .unwrap();
+
+        // Run B simulates a pre-attribution historical RunCreated (spend_project: None) with an
+        // existing non-default `run_starters.project_id` row.
+        let run_b = RunId::from_parts(1_700_000_000_002, 2);
+        store
+            .append(&Event {
+                run: run_b.clone(),
+                seq: Seq::FIRST,
+                at,
+                actor: Actor::person("bob", yunta_domain::event::Surface::Cli),
+                body: EventBody::RunCreated {
+                    project: ProjectId::example(),
+                    workflow: WorkflowName::parse("fragua").unwrap(),
+                    workflow_digest: Digest::of_bytes(b"wf"),
+                    config: Box::new(Config::default()),
+                    base_sha: "def".to_string(),
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    work_item_fingerprint: None,
+                    effective_level: None,
+                    spend_project: None,
+                },
+            })
+            .unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE run_starters SET project_id = 'pre-existing-project' WHERE run_id = ?1",
+                [run_b.as_str()],
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            store.get_run_project(run_a.as_str()).unwrap().as_deref(),
+            Some("alpha-spend")
+        );
+        assert_eq!(
+            store.get_run_project(run_b.as_str()).unwrap().as_deref(),
+            Some("pre-existing-project")
+        );
+
+        // Save snapshot and verify current PROJECTION_VERSION loads cleanly.
+        let evs = store.events_for_run(&run_a).unwrap();
+        let state = evs
+            .iter()
+            .fold(RunState::default(), yunta_domain::fold::fold);
+        store.save_run_snapshot(&run_a, &state).unwrap();
+        assert!(store.load_run_snapshot(&run_a).unwrap().is_some());
+
+        // Downgrade snapshot_version to 0 -> load_run_snapshot must return Ok(None) (clean replay fallback).
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE run_snapshots SET snapshot_version = 0 WHERE run_id = ?1",
+                [run_a.as_str()],
+            )
+            .unwrap();
+        }
+        assert!(
+            store.load_run_snapshot(&run_a).unwrap().is_none(),
+            "stale snapshot_version must fall back to full replay"
+        );
+
+        // Corrupt JSON payload at current snapshot_version -> must return Ok(None) instead of hard error.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE run_snapshots SET snapshot_version = ?2, state_json = '{corrupt' WHERE run_id = ?1",
+                rusqlite::params![run_a.as_str(), i64::from(crate::migrations::PROJECTION_VERSION)],
+            )
+            .unwrap();
+        }
+        assert!(
+            store.load_run_snapshot(&run_a).unwrap().is_none(),
+            "corrupt snapshot JSON must fall back to full replay"
+        );
+
+        // Full rebuild_projections reconstructs run_starters from spend_project AND preserves pre-existing non-default project_id.
+        store.rebuild_projections().unwrap();
+        assert_eq!(
+            store.get_run_project(run_a.as_str()).unwrap().as_deref(),
+            Some("alpha-spend")
+        );
+        assert_eq!(
+            store.get_run_project(run_b.as_str()).unwrap().as_deref(),
+            Some("pre-existing-project")
+        );
+        assert!(
+            store.load_run_snapshot(&run_a).unwrap().is_some(),
+            "rebuild_projections stamps snapshot_version = PROJECTION_VERSION"
+        );
+
+        // Identity mapping immutability: second mapping for same external account must NOT overwrite first.
+        store
+            .set_identity_mapping("github", "acct-1", "alice")
+            .unwrap();
+        store
+            .set_identity_mapping("github", "acct-1", "mallory")
+            .unwrap();
+        assert_eq!(
+            store
+                .resolve_identity_mapping("github", "acct-1")
+                .unwrap()
+                .as_deref(),
+            Some("alice")
+        );
+
+        // Backup writes restrictive 0600 permissions on Unix.
+        let backup_dest = dir.path().join("manual-backup.db");
+        store.backup(&backup_dest).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&backup_dest)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "SqliteStore::backup must enforce mode 0600");
+        }
     }
 }

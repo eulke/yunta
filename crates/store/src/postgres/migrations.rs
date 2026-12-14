@@ -4,10 +4,11 @@
 use sha2::{Digest as _, Sha256};
 use tokio_postgres::Client;
 
+use crate::migrations::PROJECTION_VERSION;
 use crate::traits::StoreError;
 
 /// Current PostgreSQL schema version supported by this build.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 3;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 4;
 
 /// Advisory lock key serializing concurrent startup schema migrations across Control Plane pods.
 const POSTGRES_MIGRATION_LOCK_KEY: i64 = 0x5955_4E54_415F_4D47;
@@ -401,10 +402,75 @@ WHERE body_json->>'kind' = 'decision_opened'
 ON CONFLICT (decision_id) DO NOTHING;
 "#;
 
+const POSTGRES_MIGRATION_4_SQL: &str = r#"
+ALTER TABLE run_snapshots ADD COLUMN IF NOT EXISTS snapshot_version INTEGER NOT NULL DEFAULT 0;
+
+UPDATE runs r
+SET
+    reroutes = COALESCE((
+        SELECT COUNT(*) FROM events e
+        WHERE e.run_id = r.run_id AND e.kind = 'node_routed'
+    ), 0),
+    open_findings = COALESCE((
+        SELECT COUNT(DISTINCT p.body_json->>'id')
+        FROM events p
+        WHERE p.run_id = r.run_id
+          AND p.kind = 'finding_posted'
+          AND p.body_json->>'id' IS NOT NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM events c
+              WHERE c.run_id = p.run_id
+                AND c.seq > p.seq
+                AND c.kind IN ('finding_withdrawn', 'finding_settled')
+                AND c.body_json->>'id' = p.body_json->>'id'
+          )
+    ), 0),
+    engine_faults = COALESCE((
+        SELECT COUNT(*) FROM events e
+        WHERE e.run_id = r.run_id AND e.kind = 'engine_fault'
+    ), 0),
+    untrusted_gated = EXISTS (
+        SELECT 1 FROM events e
+        WHERE e.run_id = r.run_id
+          AND e.kind = 'decision_opened'
+          AND e.body_json->>'node' = 'untrusted-entry'
+    ),
+    confined = COALESCE((
+        SELECT NOT (COALESCE(e.body_json->'config'->>'sandbox_external', 'false') = 'true')
+        FROM events e
+        WHERE e.run_id = r.run_id AND e.kind = 'run_created'
+        ORDER BY e.seq ASC LIMIT 1
+    ), TRUE),
+    weighted_tokens = COALESCE((
+        SELECT SUM(
+            CASE
+                WHEN (e.body_json->'usage'->>'weighted_tokens') ~ '^[0-9]+$'
+                THEN (e.body_json->'usage'->>'weighted_tokens')::bigint
+                ELSE 0
+            END
+        )
+        FROM events e
+        WHERE e.run_id = r.run_id AND e.kind = 'turn_finished'
+    ), 0),
+    cache_read_tokens = COALESCE((
+        SELECT SUM(
+            CASE
+                WHEN (e.body_json->'usage'->>'cache_read') ~ '^[0-9]+$'
+                THEN (e.body_json->'usage'->>'cache_read')::bigint
+                ELSE 0
+            END
+        )
+        FROM events e
+        WHERE e.run_id = r.run_id AND e.kind = 'turn_finished'
+    ), 0)
+WHERE EXISTS (SELECT 1 FROM events e WHERE e.run_id = r.run_id);
+"#;
+
 const POSTGRES_MIGRATIONS: &[(u32, &str)] = &[
     (1, POSTGRES_MIGRATION_1_SQL),
     (2, POSTGRES_MIGRATION_2_SQL),
     (3, POSTGRES_MIGRATION_3_SQL),
+    (4, POSTGRES_MIGRATION_4_SQL),
 ];
 
 /// Validates that `schema` is a safe unquoted PostgreSQL identifier (`[a-zA-Z_][a-zA-Z0-9_]*`).
@@ -439,7 +505,103 @@ fn pg_checksum(sql: &str) -> String {
 
 /// Applies all pending forward PostgreSQL migrations inside `schema` under an
 /// advisory lock so concurrent Control Plane replicas converge safely.
+///
+/// Rolling-upgrade projection safety:
+/// - `projection_version 0 -> 1` runs only a non-destructive additive `run_starters` backfill.
+/// - Any `0 < projection_version < PROJECTION_VERSION` ALWAYS returns [`StoreError::MaintenanceRequired`]
+///   regardless of event count so replicas never run destructive `DELETE` during rolling deploys.
 pub async fn migrate_postgres(client: &mut Client, schema: &str) -> Result<(), StoreError> {
+    migrate_postgres_with_options(client, schema, PROJECTION_VERSION, false).await
+}
+
+/// Read-only inspection summary for a PostgreSQL control store schema.
+#[derive(Debug, Clone)]
+pub struct PostgresInspectionReport {
+    pub schema_version: u32,
+    pub projection_version: u32,
+    pub event_count: u64,
+    pub pending_schema_upgrade: bool,
+    pub pending_projection_rebuild: bool,
+}
+
+/// Inspects a PostgreSQL control store schema read-only without running DDL or mutations.
+pub async fn inspect_postgres_migrations(
+    client: &mut Client,
+    schema: &str,
+) -> Result<PostgresInspectionReport, StoreError> {
+    validate_pg_schema(schema)?;
+    let schema_exists: bool = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = $1)",
+            &[&schema],
+        )
+        .await
+        .map_err(|e| StoreError::Postgres(e.to_string()))?
+        .get(0);
+    if !schema_exists {
+        return Ok(PostgresInspectionReport {
+            schema_version: 0,
+            projection_version: 0,
+            event_count: 0,
+            pending_schema_upgrade: true,
+            pending_projection_rebuild: false,
+        });
+    }
+    if schema != "public" {
+        client
+            .batch_execute(&format!("SET search_path TO {schema};"))
+            .await
+            .map_err(|e| StoreError::Postgres(format!("cannot select schema `{schema}`: {e}")))?;
+    }
+
+    let (current_version, projection_version) =
+        read_pg_versions_and_verify_checksums(client, schema).await?;
+    let has_events: bool = client
+        .query_one(
+            "SELECT EXISTS (
+                SELECT 1 FROM information_schema.tables
+                WHERE table_schema = $1 AND table_name = 'events'
+            )",
+            &[&schema],
+        )
+        .await
+        .map_err(|e| StoreError::Postgres(e.to_string()))?
+        .get(0);
+    let event_count: u64 = if has_events {
+        let raw: i64 = client
+            .query_one("SELECT COUNT(*) FROM events", &[])
+            .await
+            .map_err(|e| StoreError::Postgres(e.to_string()))?
+            .get(0);
+        u64::try_from(raw).unwrap_or(0)
+    } else {
+        0
+    };
+
+    Ok(PostgresInspectionReport {
+        schema_version: current_version,
+        projection_version,
+        event_count,
+        pending_schema_upgrade: current_version < POSTGRES_SCHEMA_VERSION,
+        pending_projection_rebuild: projection_version > 0
+            && projection_version < PROJECTION_VERSION,
+    })
+}
+
+/// Applies forward PostgreSQL schema migrations under `pg_advisory_lock`, skipping
+/// the automatic `MaintenanceRequired` guard on projection version bumps so the
+/// operator CLI (`yunta migrate --apply --postgres-url`) can immediately follow up
+/// with a full `rebuild_projections()`.
+pub async fn migrate_postgres_admin(client: &mut Client, schema: &str) -> Result<(), StoreError> {
+    migrate_postgres_with_options(client, schema, PROJECTION_VERSION, true).await
+}
+
+pub(crate) async fn migrate_postgres_with_options(
+    client: &mut Client,
+    schema: &str,
+    target_projection_version: u32,
+    allow_pending_projection_rebuild: bool,
+) -> Result<(), StoreError> {
     validate_pg_schema(schema)?;
     client
         .execute(
@@ -449,7 +611,13 @@ pub async fn migrate_postgres(client: &mut Client, schema: &str) -> Result<(), S
         .await
         .map_err(|e| StoreError::Postgres(format!("failed to acquire migration lock: {e}")))?;
 
-    let result = apply_migrations_locked(client, schema).await;
+    let result = apply_migrations_locked(
+        client,
+        schema,
+        target_projection_version,
+        allow_pending_projection_rebuild,
+    )
+    .await;
 
     // best-effort: always release session migration advisory lock even on error.
     let _ = client
@@ -462,16 +630,10 @@ pub async fn migrate_postgres(client: &mut Client, schema: &str) -> Result<(), S
     result
 }
 
-async fn apply_migrations_locked(client: &mut Client, schema: &str) -> Result<(), StoreError> {
-    if schema != "public" {
-        client
-            .batch_execute(&format!(
-                "CREATE SCHEMA IF NOT EXISTS {schema}; SET search_path TO {schema};"
-            ))
-            .await
-            .map_err(|e| StoreError::Postgres(format!("cannot prepare schema `{schema}`: {e}")))?;
-    }
-
+async fn read_pg_versions_and_verify_checksums(
+    client: &Client,
+    schema: &str,
+) -> Result<(u32, u32), StoreError> {
     let has_meta: bool = client
         .query_one(
             "SELECT EXISTS (
@@ -484,15 +646,27 @@ async fn apply_migrations_locked(client: &mut Client, schema: &str) -> Result<()
         .map_err(|e| StoreError::Postgres(e.to_string()))?
         .get(0);
 
-    let current_version: u32 = if has_meta {
-        let row = client
+    let (current_version, projection_version): (u32, u32) = if has_meta {
+        let sv_row = client
             .query_opt("SELECT value FROM meta WHERE key = 'schema_version'", &[])
             .await
             .map_err(|e| StoreError::Postgres(e.to_string()))?;
-        row.and_then(|r| r.get::<_, String>(0).parse::<u32>().ok())
-            .unwrap_or(0)
+        let sv = sv_row
+            .and_then(|r| r.get::<_, String>(0).parse::<u32>().ok())
+            .unwrap_or(0);
+        let pv_row = client
+            .query_opt(
+                "SELECT value FROM meta WHERE key = 'projection_version'",
+                &[],
+            )
+            .await
+            .map_err(|e| StoreError::Postgres(e.to_string()))?;
+        let pv = pv_row
+            .and_then(|r| r.get::<_, String>(0).parse::<u32>().ok())
+            .unwrap_or(0);
+        (sv, pv)
     } else {
-        0
+        (0, 0)
     };
 
     if current_version > POSTGRES_SCHEMA_VERSION {
@@ -535,13 +709,36 @@ async fn apply_migrations_locked(client: &mut Client, schema: &str) -> Result<()
             if let Some((_, sql)) = POSTGRES_MIGRATIONS.iter().find(|(v, _)| *v == ver) {
                 let expected = pg_checksum(sql);
                 if stored_sum != expected {
-                    return Err(StoreError::Migration(format!(
-                        "postgres migration {ver} checksum mismatch: expected `{expected}`, found `{stored_sum}`"
-                    )));
+                    return Err(StoreError::ChecksumMismatch {
+                        migration: usize::try_from(ver).unwrap_or(0),
+                        expected,
+                        found: stored_sum,
+                    });
                 }
             }
         }
     }
+
+    Ok((current_version, projection_version))
+}
+
+async fn apply_migrations_locked(
+    client: &mut Client,
+    schema: &str,
+    target_projection_version: u32,
+    allow_pending_projection_rebuild: bool,
+) -> Result<(), StoreError> {
+    if schema != "public" {
+        client
+            .batch_execute(&format!(
+                "CREATE SCHEMA IF NOT EXISTS {schema}; SET search_path TO {schema};"
+            ))
+            .await
+            .map_err(|e| StoreError::Postgres(format!("cannot prepare schema `{schema}`: {e}")))?;
+    }
+
+    let (current_version, projection_version) =
+        read_pg_versions_and_verify_checksums(client, schema).await?;
 
     let now_ms = jiff::Timestamp::now().as_millisecond();
     for &(version, sql) in POSTGRES_MIGRATIONS {
@@ -555,6 +752,30 @@ async fn apply_migrations_locked(client: &mut Client, schema: &str) -> Result<()
         tx.batch_execute(sql).await.map_err(|e| {
             StoreError::Migration(format!("postgres migration {version} failed: {e}"))
         })?;
+        if version == 4 {
+            // Malformed-JSON-safe `audit.allowed` backfill parsed via `serde_json` in Rust
+            // rather than casting untrusted TEXT `detail_json` to `jsonb`.
+            let audit_rows = tx
+                .query(
+                    "SELECT id, detail_json FROM audit WHERE allowed = TRUE",
+                    &[],
+                )
+                .await
+                .map_err(|e| StoreError::Postgres(e.to_string()))?;
+            for row in audit_rows {
+                let id: i64 = row.get(0);
+                let detail_json: String = row.get(1);
+                let is_denied = serde_json::from_str::<serde_json::Value>(&detail_json)
+                    .ok()
+                    .and_then(|v| v.get("allowed").and_then(serde_json::Value::as_bool))
+                    == Some(false);
+                if is_denied {
+                    tx.execute("UPDATE audit SET allowed = FALSE WHERE id = $1", &[&id])
+                        .await
+                        .map_err(|e| StoreError::Postgres(e.to_string()))?;
+                }
+            }
+        }
         let checksum = pg_checksum(sql);
         tx.execute(
             "INSERT INTO schema_migrations (version, checksum, applied_at_ms)
@@ -583,5 +804,141 @@ async fn apply_migrations_locked(client: &mut Client, schema: &str) -> Result<()
             .map_err(|e| StoreError::Postgres(e.to_string()))?;
     }
 
+    if projection_version > target_projection_version {
+        return Err(StoreError::NewerDatabase {
+            found: projection_version,
+            supported: target_projection_version,
+        });
+    }
+    if projection_version == 0 {
+        // Non-destructive additive backfill ONLY (zero destructive DELETE on replica connect).
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|e| StoreError::Postgres(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO run_starters (run_id, actor_id, project_id, created_at_ms)
+             SELECT
+                 run_id,
+                 COALESCE(NULLIF(actor_json->>'id', ''), 'engine'),
+                 COALESCE(NULLIF(BTRIM(body_json->>'spend_project'), ''), 'default'),
+                 at_ms
+             FROM events
+             WHERE kind = 'run_created'
+             ON CONFLICT (run_id) DO NOTHING",
+            &[],
+        )
+        .await
+        .map_err(|e| StoreError::Postgres(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('projection_version', $1)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            &[&target_projection_version.to_string()],
+        )
+        .await
+        .map_err(|e| StoreError::Postgres(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| StoreError::Postgres(e.to_string()))?;
+    } else if projection_version < target_projection_version && !allow_pending_projection_rebuild {
+        let raw_events: i64 = client
+            .query_one("SELECT COUNT(*) FROM events", &[])
+            .await
+            .map_err(|e| StoreError::Postgres(e.to_string()))?
+            .get(0);
+        let pending_rebuild_events = u64::try_from(raw_events).unwrap_or(0);
+        return Err(StoreError::MaintenanceRequired {
+            reason: format!(
+                "PostgreSQL projection version {projection_version} requires explicit operator rebuild to version {target_projection_version}; run `yunta migrate --apply --postgres-url <DSN>` during a maintenance window"
+            ),
+            pending_rebuild_events,
+        });
+    }
+
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locked_postgres_migration_checksums_never_mutate() {
+        let expected = [
+            (
+                1u32,
+                "a0c9002757f6a8f3b0aa8f023051f12223bcebc5ce95e63a74bfc75b227d35b5",
+            ),
+            (
+                2u32,
+                "3b797fbb6fc63033349b037c3e9e0c1b8ee2302996b2977cc51b116821e219f0",
+            ),
+            (
+                3u32,
+                "17e46138d2d92b0fe830fcbd9fb3ef619fad0c7f2d86fbf1c1baddb4afb9db5a",
+            ),
+            (
+                4u32,
+                "92b39315565d8f9b4e118f9c834b4c98e9b23c1ef3a87380e9cd0d2183028ac2",
+            ),
+        ];
+        assert_eq!(POSTGRES_MIGRATIONS.len(), expected.len());
+        assert_eq!(
+            expected.len(),
+            usize::try_from(POSTGRES_SCHEMA_VERSION).unwrap()
+        );
+        for (&(ver, sql), &(exp_ver, exp_sum)) in POSTGRES_MIGRATIONS.iter().zip(expected.iter()) {
+            assert_eq!(ver, exp_ver);
+            assert_eq!(
+                pg_checksum(sql),
+                exp_sum,
+                "PostgreSQL migration {ver} checksum changed; shipped migrations are immutable"
+            );
+        }
+    }
+
+    #[test]
+    fn postgres_projection_bump_always_requires_maintenance_even_for_small_event_counts() {
+        let Ok(dsn) = std::env::var("YUNTA_TEST_POSTGRES_URL") else {
+            return;
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let schema = format!(
+            "yunta_test_pg_proj_{}",
+            jiff::Timestamp::now().as_millisecond()
+        );
+        rt.block_on(async move {
+            let (mut client, conn) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                // best-effort: background connection driver for unit test.
+                let _ = conn.await;
+            });
+            // 0 -> 1 additive backfill succeeds without destructive rebuild.
+            migrate_postgres_with_options(&mut client, &schema, 1, false)
+                .await
+                .expect("0 -> 1 additive backfill must succeed");
+            // 1 -> 2 MUST return MaintenanceRequired even with 0 events (rolling-upgrade safety).
+            let err = migrate_postgres_with_options(&mut client, &schema, 2, false)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, StoreError::MaintenanceRequired { .. }),
+                "expected MaintenanceRequired on Postgres projection bump, got {err:?}"
+            );
+            // Admin option bypasses the replica guard cleanly.
+            migrate_postgres_with_options(&mut client, &schema, 2, true)
+                .await
+                .expect("admin migration must succeed");
+            // best-effort: clean up ephemeral test schema.
+            let _ = client
+                .batch_execute(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE;"))
+                .await;
+        });
+    }
 }

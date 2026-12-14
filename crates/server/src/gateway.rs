@@ -904,6 +904,12 @@ fn build_gateway_client(ca_pem: Option<&[u8]>) -> Result<reqwest::Client, Protoc
                 format!("invalid gateway CA PEM bundle: {err}"),
             )
         })?;
+        if certs.is_empty() {
+            return Err(ProtocolError::invalid(
+                "invalid_gateway_ca",
+                "gateway CA PEM bundle contains no valid certificates",
+            ));
+        }
         for cert in certs {
             builder = builder.add_root_certificate(cert);
         }

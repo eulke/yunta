@@ -593,11 +593,26 @@ async fn packs_require_signature_and_adoption_levels_0_to_1_enforce_policy_ceili
             EventBody::RunCreated {
                 work_item_fingerprint,
                 effective_level,
+                spend_project,
                 ..
-            } => Some((work_item_fingerprint.clone(), *effective_level)),
+            } => Some((
+                work_item_fingerprint.clone(),
+                *effective_level,
+                spend_project.clone(),
+            )),
             _ => None,
         })
         .expect("run_created");
     assert_eq!(created.0.as_deref(), Some("github:acme/app#999"));
     assert_eq!(created.1, Some(1));
+    assert_eq!(created.2.as_deref(), Some("default"));
+    assert_eq!(
+        dispatcher
+            .engine()
+            .store_arc()
+            .get_run_project(rid.as_str())
+            .unwrap()
+            .as_deref(),
+        Some("default")
+    );
 }

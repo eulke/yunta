@@ -29,24 +29,25 @@ use yunta_protocol::methods::{
     WorkflowSaveResult,
 };
 use yunta_protocol::views::{
-    DaemonStatusView, DecisionSummaryView, DecisionView, PackSummary, Page, PreflightReport,
-    ProviderStatusView, RunView, StatsView, VerifyReport, WorkflowCheckView, WorkflowGraphView,
-    WorkflowSourceView, WorkflowSummaryView,
+    DaemonStatusView, DecisionSummaryView, DecisionView, MigrationApplyResult, MigrationPlanView,
+    PackSummary, Page, PreflightReport, ProviderStatusView, RunView, StatsView, VerifyReport,
+    WorkflowCheckView, WorkflowGraphView, WorkflowSourceView, WorkflowSummaryView,
 };
 
 use crate::blocks::{headline_doc, kv, kv_block, kv_code, note, prose, titled_doc};
 use crate::plan::render_decision;
 use crate::views::{
-    render_config_check, render_daemon_status, render_pack_list, render_preflight,
-    render_provider_list, render_receipt, render_run_list, render_run_status, render_stats,
-    render_verify, render_workflow_check, render_workflow_graph, render_workflow_list,
-    render_workflow_show,
+    render_config_check, render_daemon_status, render_migration_apply, render_migration_plan,
+    render_pack_list, render_preflight, render_provider_list, render_receipt, render_run_list,
+    render_run_status, render_stats, render_verify, render_workflow_check, render_workflow_graph,
+    render_workflow_list, render_workflow_show,
 };
 
 pub use self::core::{
-    render_config_value, render_decision_list, render_doctor_report, render_document_shape,
-    render_project_list, render_provider_models, render_run_delete, render_run_events,
-    render_run_node_status, render_run_prune, render_workflow_save,
+    render_config_value, render_decision_list, render_doctor_maintenance_report,
+    render_doctor_report, render_document_shape, render_project_list, render_provider_models,
+    render_run_delete, render_run_events, render_run_node_status, render_run_prune,
+    render_workflow_save,
 };
 pub(crate) use self::labels::workflow_place_label;
 pub use self::ops::{
@@ -209,6 +210,12 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
         Method::DaemonDiagnose => serde_json::from_value::<DiagnoseBundle>(val.clone())
             .ok()
             .map(|b| render_diagnose(&b)),
+        Method::MigrationPlan => serde_json::from_value::<MigrationPlanView>(val.clone())
+            .ok()
+            .map(|p| render_migration_plan(&p)),
+        Method::MigrationApply => serde_json::from_value::<MigrationApplyResult>(val.clone())
+            .ok()
+            .map(|r| render_migration_apply(&r)),
         Method::BoxRun => serde_json::from_value::<BoxRunResult>(val.clone())
             .ok()
             .map(|r| render_box_run(&r)),

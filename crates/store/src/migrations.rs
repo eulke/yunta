@@ -1,13 +1,16 @@
 //! Checksummed forward-only SQLite schema migrations driven by
-//! `rusqlite_migration` with `VACUUM INTO` backups.
+//! `rusqlite_migration`, physical schema contract verification, safe additive
+//! drift repair, WAL-clean rollback, and `VACUUM INTO` backups.
 //!
-//! A binary older than the database's stored schema version refuses to start
-//! rather than corrupting newer tables, and tampered migration SQL checksums
-//! are rejected before opening.
+//! A binary older than the database's stored schema or projection version
+//! refuses to start rather than corrupting newer tables, tampered migration
+//! checksums fail closed before opening, and checksums are never sealed onto
+//! structurally drifted databases.
 
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use rusqlite_migration::{Migrations, M};
 use sha2::{Digest as _, Sha256};
 
@@ -16,10 +19,19 @@ use crate::traits::StoreError;
 /// Restrictive Unix permission mode (`0600`) applied to pre-migration SQLite backup files
 /// because the database holds webhook signing secrets and bearer token hashes.
 #[cfg(unix)]
-const PRE_MIGRATE_BACKUP_MODE: u32 = 0o600;
+pub(crate) const PRE_MIGRATE_BACKUP_MODE: u32 = 0o600;
 
-/// Current SQLite schema version supported by this build (seven numbered forward migrations).
-pub const SCHEMA_VERSION: u32 = 7;
+/// Current SQLite schema version supported by this build (eight numbered forward migrations).
+pub const SCHEMA_VERSION: u32 = 8;
+
+/// Current derived-projection format version stored in `meta.projection_version`.
+pub const PROJECTION_VERSION: u32 = 1;
+
+/// Maximum event rows automatically rebuilt on local SQLite startup before deferring to maintenance mode.
+pub const AUTO_REBUILD_EVENT_THRESHOLD: u64 = 50_000;
+
+/// Stable checksum seed for idempotent schema 8 repair and backfill hook.
+const MIGRATION_8_CHECKSUM_INPUT: &str = "migration_8_schema_evolution_and_backfills";
 
 const MIGRATION_1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -429,23 +441,525 @@ const MIGRATION_SQLS: &[&str] = &[
     MIGRATION_5_SQL,
     MIGRATION_6_SQL,
     MIGRATION_7_SQL,
+    MIGRATION_8_CHECKSUM_INPUT,
 ];
 
 /// Returns the ordered forward-only SQLite [`Migrations`] bundle.
 #[must_use]
 pub fn sqlite_migrations() -> Migrations<'static> {
-    Migrations::new(MIGRATION_SQLS.iter().map(|sql| M::up(sql)).collect())
+    Migrations::new(vec![
+        M::up(MIGRATION_1_SQL),
+        M::up(MIGRATION_2_SQL),
+        M::up(MIGRATION_3_SQL),
+        M::up(MIGRATION_4_SQL),
+        M::up(MIGRATION_5_SQL),
+        M::up(MIGRATION_6_SQL),
+        M::up(MIGRATION_7_SQL),
+        M::up_with_hook("", schema_8_repair_and_backfills_hook),
+    ])
 }
 
-fn migration_checksum(sql: &str) -> String {
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, rusqlite::Error> {
+    let pragma = format!("PRAGMA table_info(\"{}\")", table.replace('"', "\"\""));
+    let mut stmt = conn.prepare(&pragma)?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for row in rows {
+        if row? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn schema_8_repair_and_backfills_hook(
+    tx: &rusqlite::Transaction<'_>,
+) -> rusqlite_migration::HookResult {
+    // 1. Repair drifted `run_starters.project_id` column without failing on healthy databases.
+    if !table_has_column(tx, "run_starters", "project_id")? {
+        tx.execute_batch(
+            "ALTER TABLE run_starters ADD COLUMN project_id TEXT NOT NULL DEFAULT 'default';",
+        )?;
+    }
+
+    // 2. Add `run_snapshots.snapshot_version` if absent.
+    if !table_has_column(tx, "run_snapshots", "snapshot_version")? {
+        tx.execute_batch(
+            "ALTER TABLE run_snapshots ADD COLUMN snapshot_version INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+
+    // 3. Repair or remove pre-schema-2 `merge_queue_items` rows carrying empty/invalid `body_json`.
+    repair_empty_merge_queue_items(tx)?;
+
+    // 4. Backfill `audit.allowed = 0` where `allowed = 1` and `detail_json` parses cleanly with `"allowed": false`.
+    backfill_audit_allowed_from_detail_json(tx)?;
+
+    // 5. Non-destructively backfill pre-schema-6 zeroed `runs` metrics from existing `events`.
+    backfill_pre_schema_6_run_metrics(tx)?;
+
+    Ok(())
+}
+
+fn repair_empty_merge_queue_items(tx: &rusqlite::Transaction<'_>) -> Result<(), rusqlite::Error> {
+    use yunta_domain::id::Digest;
+    use yunta_domain::merge_queue::{MergeQueueItem, MergeQueueItemState};
+
+    let rows: Vec<(String, String, i64, String, i64, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT item_id, project_id, pr_number, state, updated_at_ms, body_json
+             FROM merge_queue_items",
+        )?;
+        let iter = stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?;
+        iter.collect::<Result<Vec<_>, _>>()?
+    };
+
+    for (item_id, project_id, pr_number, state_raw, updated_at_ms, body_json) in rows {
+        if serde_json::from_str::<MergeQueueItem>(&body_json).is_ok() {
+            continue;
+        }
+        let parsed_state =
+            serde_json::from_value::<MergeQueueItemState>(serde_json::Value::String(state_raw))
+                .ok();
+        let valid_pr = u64::try_from(pr_number).ok().filter(|&n| n > 0);
+        if let (Some(state), Some(pr_u64)) = (parsed_state, valid_pr) {
+            if !item_id.trim().is_empty() && !project_id.trim().is_empty() {
+                let tracked: Option<(String, String, String, Option<String>)> = tx
+                    .prepare_cached(
+                        "SELECT run_id, branch_name, head_sha, merge_sha
+                         FROM tracked_prs WHERE project_id = ?1 AND pr_number = ?2",
+                    )?
+                    .query_row(params![&project_id, pr_number], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    })
+                    .optional()?;
+                let (run_id, branch_name, pr_head_sha, merge_sha) =
+                    tracked.unwrap_or_else(|| (String::new(), String::new(), String::new(), None));
+                let parent_receipt = if !run_id.is_empty() {
+                    let raw_finish: Option<String> = tx
+                        .prepare_cached(
+                            "SELECT body_json FROM events
+                             WHERE run_id = ?1 AND kind = 'run_finished'
+                             ORDER BY seq DESC LIMIT 1",
+                        )?
+                        .query_row([&run_id], |r| r.get(0))
+                        .optional()?;
+                    raw_finish
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                        .and_then(|v| {
+                            v.get("receipt")
+                                .and_then(serde_json::Value::as_str)
+                                .and_then(|d| Digest::parse(d).ok())
+                        })
+                        .unwrap_or_else(|| Digest::of_bytes(item_id.as_bytes()))
+                } else {
+                    Digest::of_bytes(item_id.as_bytes())
+                };
+                let reconstructed = MergeQueueItem {
+                    item_id: item_id.clone(),
+                    project_id,
+                    pr_number: pr_u64,
+                    run_id,
+                    branch_name,
+                    target_branch: "main".to_string(),
+                    pr_head_sha,
+                    parent_receipt,
+                    rejudgment_receipt: None,
+                    state,
+                    repair_count: 0,
+                    requires_human_reapproval: false,
+                    human_approved_sha: None,
+                    merge_sha,
+                    eviction_reason: None,
+                    updated_at_ms,
+                };
+                if let Ok(repaired_json) = serde_json::to_string(&reconstructed) {
+                    tx.prepare_cached(
+                        "UPDATE merge_queue_items SET body_json = ?2 WHERE item_id = ?1",
+                    )?
+                    .execute(params![&item_id, &repaired_json])?;
+                    continue;
+                }
+            }
+        }
+        // Quarantine unrecoverable empty-stub row so `list_merge_queue_items()` never fails deserialization.
+        tx.prepare_cached("DELETE FROM merge_queue_items WHERE item_id = ?1")?
+            .execute([&item_id])?;
+    }
+    Ok(())
+}
+
+fn backfill_audit_allowed_from_detail_json(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<(), rusqlite::Error> {
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare("SELECT id, detail_json FROM audit WHERE allowed = 1")?;
+        let iter = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        iter.collect::<Result<Vec<_>, _>>()?
+    };
+    let mut update = tx.prepare_cached("UPDATE audit SET allowed = 0 WHERE id = ?1")?;
+    for (id, detail_json) in rows {
+        let is_denied = serde_json::from_str::<serde_json::Value>(&detail_json)
+            .ok()
+            .and_then(|v| v.get("allowed").and_then(serde_json::Value::as_bool))
+            == Some(false);
+        if is_denied {
+            update.execute([id])?;
+        }
+    }
+    Ok(())
+}
+
+fn backfill_pre_schema_6_run_metrics(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<(), rusqlite::Error> {
+    let run_ids: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT DISTINCT r.run_id
+             FROM runs r
+             INNER JOIN events e ON e.run_id = r.run_id",
+        )?;
+        let iter = stmt.query_map([], |r| r.get(0))?;
+        iter.collect::<Result<Vec<_>, _>>()?
+    };
+    let mut ev_stmt =
+        tx.prepare_cached("SELECT kind, body_json FROM events WHERE run_id = ?1 ORDER BY seq ASC")?;
+    let mut upd_stmt = tx.prepare_cached(
+        "UPDATE runs
+         SET reroutes = ?2,
+             open_findings = ?3,
+             confined = ?4,
+             untrusted_gated = ?5,
+             engine_faults = ?6,
+             weighted_tokens = ?7,
+             cache_read_tokens = ?8
+         WHERE run_id = ?1",
+    )?;
+    for run_id in run_ids {
+        let mut reroutes: i64 = 0;
+        let mut open_findings: BTreeSet<String> = BTreeSet::new();
+        let mut confined: i64 = 1;
+        let mut untrusted_gated: i64 = 0;
+        let mut engine_faults: i64 = 0;
+        let mut weighted_tokens: i64 = 0;
+        let mut cache_read_tokens: i64 = 0;
+
+        let ev_rows = ev_stmt.query_map([&run_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in ev_rows {
+            let (kind, body_json) = row?;
+            let val = serde_json::from_str::<serde_json::Value>(&body_json).ok();
+            match kind.as_str() {
+                "run_created" => {
+                    if let Some(ext) = val
+                        .as_ref()
+                        .and_then(|v| v.get("config"))
+                        .and_then(|c| c.get("sandbox_external"))
+                        .and_then(serde_json::Value::as_bool)
+                    {
+                        confined = i64::from(u8::from(!ext));
+                    }
+                }
+                "node_routed" => {
+                    reroutes = reroutes.saturating_add(1);
+                }
+                "finding_posted" => {
+                    if let Some(fid) = val
+                        .as_ref()
+                        .and_then(|v| v.get("id"))
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        open_findings.insert(fid.to_string());
+                    }
+                }
+                "finding_withdrawn" | "finding_settled" => {
+                    if let Some(fid) = val
+                        .as_ref()
+                        .and_then(|v| v.get("id"))
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        open_findings.remove(fid);
+                    }
+                }
+                "decision_opened" => {
+                    if val
+                        .as_ref()
+                        .and_then(|v| v.get("node"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some(yunta_domain::ingestion::UNTRUSTED_ENTRY_NODE_PATH)
+                    {
+                        untrusted_gated = 1;
+                    }
+                }
+                "engine_fault" => {
+                    engine_faults = engine_faults.saturating_add(1);
+                }
+                "turn_finished" => {
+                    if let Some(usage) = val.as_ref().and_then(|v| v.get("usage")) {
+                        let wt = usage
+                            .get("weighted_tokens")
+                            .and_then(serde_json::Value::as_u64)
+                            .and_then(|u| i64::try_from(u).ok())
+                            .unwrap_or(0);
+                        let cr = usage
+                            .get("cache_read")
+                            .and_then(serde_json::Value::as_u64)
+                            .and_then(|u| i64::try_from(u).ok())
+                            .unwrap_or(0);
+                        weighted_tokens = weighted_tokens.saturating_add(wt);
+                        cache_read_tokens = cache_read_tokens.saturating_add(cr);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let open_cnt = i64::try_from(open_findings.len()).unwrap_or(i64::MAX);
+        upd_stmt.execute(params![
+            &run_id,
+            reroutes,
+            open_cnt,
+            confined,
+            untrusted_gated,
+            engine_faults,
+            weighted_tokens,
+            cache_read_tokens,
+        ])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn migration_checksum(sql: &str) -> String {
     let digest = Sha256::digest(sql.as_bytes());
     const_hex::encode(digest)
 }
 
+#[derive(Debug, Clone)]
+struct ColumnSpec {
+    name: String,
+    col_type: String,
+    notnull: bool,
+    dflt_value: Option<String>,
+    pk: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PhysicalSchema {
+    tables: BTreeMap<String, String>,
+    columns: BTreeMap<String, Vec<ColumnSpec>>,
+    indexes: BTreeMap<String, String>,
+}
+
+fn inspect_physical_schema(conn: &Connection) -> Result<PhysicalSchema, StoreError> {
+    let mut tables = BTreeMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT name, sql FROM sqlite_master
+             WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL
+             ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (name, sql) = row?;
+            tables.insert(name, sql);
+        }
+    }
+
+    let mut columns = BTreeMap::new();
+    for table in tables.keys() {
+        let pragma = format!("PRAGMA table_info(\"{}\")", table.replace('"', "\"\""));
+        let mut stmt = conn.prepare(&pragma)?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ColumnSpec {
+                name: r.get(1)?,
+                col_type: r.get(2)?,
+                notnull: r.get::<_, i64>(3)? != 0,
+                dflt_value: r.get(4)?,
+                pk: r.get::<_, i64>(5)? != 0,
+            })
+        })?;
+        let mut cols = Vec::new();
+        for row in rows {
+            cols.push(row?);
+        }
+        columns.insert(table.clone(), cols);
+    }
+
+    let mut indexes = BTreeMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT name, sql FROM sqlite_master
+             WHERE type = 'index' AND name NOT LIKE 'sqlite_autoindex_%' AND sql IS NOT NULL
+             ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (name, sql) = row?;
+            indexes.insert(name, sql);
+        }
+    }
+
+    Ok(PhysicalSchema {
+        tables,
+        columns,
+        indexes,
+    })
+}
+
+fn reference_schema_for_version(target_version: u32) -> Result<PhysicalSchema, StoreError> {
+    if target_version == 0 {
+        return Err(StoreError::Migration(
+            "cannot verify schema contract for target version 0".to_string(),
+        ));
+    }
+    if target_version > SCHEMA_VERSION {
+        return Err(StoreError::NewerDatabase {
+            found: target_version,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    let mut ref_conn = Connection::open_in_memory()?;
+    sqlite_migrations()
+        .to_version(&mut ref_conn, target_version as usize)
+        .map_err(|err| StoreError::Migration(err.to_string()))?;
+    inspect_physical_schema(&ref_conn)
+}
+
+/// Verifies that the live SQLite schema in `conn` contains every table, column,
+/// and non-auto index expected by an ephemeral reference database migrated to `target_version`.
+pub fn verify_sqlite_schema_contract_for_version(
+    conn: &Connection,
+    target_version: u32,
+) -> Result<(), StoreError> {
+    let expected = reference_schema_for_version(target_version)?;
+    let actual = inspect_physical_schema(conn)?;
+
+    let mut missing_tables = Vec::new();
+    let mut missing_columns = Vec::new();
+    let mut missing_indexes = Vec::new();
+
+    for (table, expected_cols) in &expected.columns {
+        if let Some(actual_cols) = actual.columns.get(table) {
+            let actual_names: BTreeSet<&str> =
+                actual_cols.iter().map(|c| c.name.as_str()).collect();
+            for col in expected_cols {
+                if !actual_names.contains(col.name.as_str()) {
+                    missing_columns.push(format!("{table}.{}", col.name));
+                }
+            }
+        } else {
+            missing_tables.push(table.clone());
+        }
+    }
+
+    for idx in expected.indexes.keys() {
+        if !actual.indexes.contains_key(idx) {
+            missing_indexes.push(idx.clone());
+        }
+    }
+
+    if !missing_tables.is_empty() || !missing_columns.is_empty() || !missing_indexes.is_empty() {
+        let mut parts = Vec::new();
+        if !missing_tables.is_empty() {
+            parts.push(format!("missing tables: {}", missing_tables.join(", ")));
+        }
+        if !missing_columns.is_empty() {
+            parts.push(format!("missing columns: {}", missing_columns.join(", ")));
+        }
+        if !missing_indexes.is_empty() {
+            parts.push(format!("missing indexes: {}", missing_indexes.join(", ")));
+        }
+        return Err(StoreError::SchemaDrift {
+            detail: parts.join("; "),
+            missing_tables,
+            missing_columns,
+            missing_indexes,
+        });
+    }
+    Ok(())
+}
+
+/// Verifies that the live SQLite schema in `conn` matches [`SCHEMA_VERSION`].
+pub fn verify_sqlite_schema_contract(conn: &Connection) -> Result<(), StoreError> {
+    verify_sqlite_schema_contract_for_version(conn, SCHEMA_VERSION)
+}
+
+fn write_pre_migrate_backup(conn: &Connection, backup_path: &Path) -> Result<(), StoreError> {
+    if backup_path.exists() {
+        std::fs::remove_file(backup_path)?;
+    }
+    conn.execute("VACUUM INTO ?1", [backup_path.to_string_lossy().as_ref()])?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            backup_path,
+            std::fs::Permissions::from_mode(PRE_MIGRATE_BACKUP_MODE),
+        )?;
+    }
+    Ok(())
+}
+
 /// Applies pending forward migrations via `rusqlite_migration`, verifying
-/// recorded migration checksums and taking a `VACUUM INTO` backup before
+/// recorded migration checksums, verifying the physical schema contract before
+/// sealing any metadata, and taking a `0600` `VACUUM INTO` backup before
 /// upgrading an existing on-disk database.
 pub fn migrate(conn: &mut Connection, db_path: Option<&Path>) -> Result<(), StoreError> {
+    let meta_version = read_schema_version(conn)?;
+    let user_version = read_user_version(conn)?;
+    let start_version = meta_version.max(user_version);
+    if start_version > SCHEMA_VERSION {
+        return Err(StoreError::NewerDatabase {
+            found: start_version,
+            supported: SCHEMA_VERSION,
+        });
+    }
+
+    verify_recorded_checksums(conn, start_version)?;
+
+    if start_version > 0 && user_version < start_version {
+        conn.pragma_update(None, "user_version", start_version)?;
+    }
+
+    if start_version == SCHEMA_VERSION {
+        verify_sqlite_schema_contract(conn)?;
+        record_migration_metadata(conn)?;
+        return Ok(());
+    }
+
+    if start_version > 0 {
+        if let Some(path) = db_path {
+            let backup_path = path.with_extension(format!("pre-migrate-{start_version}.db"));
+            write_pre_migrate_backup(conn, &backup_path)?;
+        }
+    }
+
+    sqlite_migrations()
+        .to_latest(conn)
+        .map_err(|err| StoreError::Migration(err.to_string()))?;
+
+    // Verify physical schema contract BEFORE sealing any migration checksums.
+    verify_sqlite_schema_contract(conn)?;
+    record_migration_metadata(conn)?;
+    Ok(())
+}
+
+/// Safely repairs additive SQLite schema drift (missing tables, missing nullable/defaulted
+/// non-PK columns, and missing non-auto indexes) against [`SCHEMA_VERSION`], writing a `0600`
+/// `VACUUM INTO` backup first when `db_path` is provided and verifying both the physical schema
+/// contract and `PRAGMA integrity_check` before returning.
+pub fn repair_sqlite_schema_drift(
+    conn: &mut Connection,
+    db_path: Option<&Path>,
+) -> Result<Option<PathBuf>, StoreError> {
     let meta_version = read_schema_version(conn)?;
     let user_version = read_user_version(conn)?;
     let current = meta_version.max(user_version);
@@ -455,50 +969,504 @@ pub fn migrate(conn: &mut Connection, db_path: Option<&Path>) -> Result<(), Stor
             supported: SCHEMA_VERSION,
         });
     }
-
     verify_recorded_checksums(conn, current)?;
+
+    let backup_path = if let Some(path) = db_path {
+        let ts_ms = jiff::Timestamp::now().as_millisecond();
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("yunta");
+        let backup = path.with_file_name(format!("{stem}.pre-migrate-repair-{ts_ms}.db"));
+        write_pre_migrate_backup(conn, &backup)?;
+        Some(backup)
+    } else {
+        None
+    };
 
     if current > 0 && user_version < current {
         conn.pragma_update(None, "user_version", current)?;
     }
-
-    if current == SCHEMA_VERSION {
-        record_migration_metadata(conn)?;
-        return Ok(());
+    if current < SCHEMA_VERSION {
+        sqlite_migrations()
+            .to_latest(conn)
+            .map_err(|err| StoreError::Migration(err.to_string()))?;
     }
 
-    if current > 0 {
-        if let Some(path) = db_path {
-            let backup_path = path.with_extension(format!("pre-migrate-{current}.db"));
-            if backup_path.exists() {
-                std::fs::remove_file(&backup_path)?;
-            }
-            conn.execute("VACUUM INTO ?1", [backup_path.to_string_lossy().as_ref()])?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(
-                    &backup_path,
-                    std::fs::Permissions::from_mode(PRE_MIGRATE_BACKUP_MODE),
-                )?;
+    let expected = reference_schema_for_version(SCHEMA_VERSION)?;
+    let actual = inspect_physical_schema(conn)?;
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for (table, create_sql) in &expected.tables {
+        if !actual.tables.contains_key(table) {
+            tx.execute_batch(create_sql)?;
+        }
+    }
+
+    for (table, expected_cols) in &expected.columns {
+        if let Some(actual_cols) = actual.columns.get(table) {
+            let actual_names: BTreeSet<&str> =
+                actual_cols.iter().map(|c| c.name.as_str()).collect();
+            for col in expected_cols {
+                if actual_names.contains(col.name.as_str()) {
+                    continue;
+                }
+                if col.pk || (col.notnull && col.dflt_value.is_none()) {
+                    return Err(StoreError::Migration(format!(
+                        "non-additive schema drift on `{table}.{}` cannot be repaired automatically",
+                        col.name
+                    )));
+                }
+                let mut ddl = format!(
+                    "ALTER TABLE \"{}\" ADD COLUMN \"{}\"",
+                    table.replace('"', "\"\""),
+                    col.name.replace('"', "\"\""),
+                );
+                if !col.col_type.trim().is_empty() {
+                    ddl.push(' ');
+                    ddl.push_str(col.col_type.trim());
+                }
+                if col.notnull {
+                    ddl.push_str(" NOT NULL");
+                }
+                if let Some(ref dflt) = col.dflt_value {
+                    ddl.push_str(" DEFAULT ");
+                    ddl.push_str(dflt);
+                }
+                ddl.push(';');
+                tx.execute_batch(&ddl)?;
             }
         }
     }
 
-    sqlite_migrations()
-        .to_latest(conn)
-        .map_err(|err| StoreError::Migration(err.to_string()))?;
+    for (idx, create_sql) in &expected.indexes {
+        if !actual.indexes.contains_key(idx) {
+            tx.execute_batch(create_sql)?;
+        }
+    }
+    tx.commit()?;
 
+    verify_sqlite_schema_contract(conn)?;
+    verify_integrity_on_conn(conn)?;
     record_migration_metadata(conn)?;
+    Ok(backup_path)
+}
+
+fn verify_integrity_on_conn(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare("PRAGMA integrity_check;")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut problems = Vec::new();
+    for row in rows {
+        let line = row?;
+        if !line.eq_ignore_ascii_case("ok") {
+            problems.push(line);
+        }
+    }
+    if !problems.is_empty() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("sqlite integrity_check failed: {}", problems.join("; ")),
+        )));
+    }
     Ok(())
 }
 
-fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
+/// Restores `db_path` atomically from `backup_path` after removing any sibling
+/// `-wal`, `-shm`, and `-journal` sidecars and enforcing `0600` permissions on Unix.
+///
+/// Callers must close all SQLite connections and hold [`crate::lock::DatabaseFileLock`]
+/// before invoking this function.
+pub fn rollback_sqlite_from_backup(db_path: &Path, backup_path: &Path) -> Result<(), StoreError> {
+    let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut os = db_path.as_os_str().to_os_string();
+        os.push(suffix);
+        let sidecar = PathBuf::from(os);
+        if std::fs::symlink_metadata(&sidecar).is_ok() {
+            std::fs::remove_file(&sidecar)?;
+        }
+    }
+
+    let tmp = tempfile::Builder::new()
+        .prefix(".yunta.db.rollback.")
+        .tempfile_in(parent)?;
+    std::fs::copy(backup_path, tmp.path())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            tmp.path(),
+            std::fs::Permissions::from_mode(PRE_MIGRATE_BACKUP_MODE),
+        )?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(db_path)
+        .map_err(|err| StoreError::Io(err.error))?;
+    Ok(())
+}
+
+/// Reads the stored `meta.projection_version`, returning `0` when absent.
+pub fn read_projection_version(conn: &Connection) -> Result<u32, StoreError> {
+    if !has_meta_table(conn)? {
+        return Ok(0);
+    }
+    let val: Option<String> = conn
+        .prepare_cached("SELECT value FROM meta WHERE key = 'projection_version'")?
+        .query_row([], |row| row.get(0))
+        .optional()?;
+    Ok(val.and_then(|s| s.parse::<u32>().ok()).unwrap_or(0))
+}
+
+/// Stamps `meta.projection_version` inside an open connection or transaction.
+pub fn write_projection_version(conn: &Connection, version: u32) -> Result<(), StoreError> {
+    conn.prepare_cached(
+        "INSERT INTO meta (key, value) VALUES ('projection_version', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )?
+    .execute([version.to_string()])?;
+    Ok(())
+}
+
+/// Non-destructively backfills missing `run_starters` rows from `events WHERE kind = 'run_created'`.
+pub fn backfill_sqlite_run_starters_additive(tx: &Connection) -> Result<usize, StoreError> {
+    let rows: Vec<(String, i64, String, String)> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT run_id, at_ms, actor_json, body_json
+             FROM events WHERE kind = 'run_created'",
+        )?;
+        let iter = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        iter.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let mut inserted = 0usize;
+    let mut ins = tx.prepare_cached(
+        "INSERT OR IGNORE INTO run_starters (run_id, actor_id, project_id, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for (run_id, at_ms, actor_json, body_json) in rows {
+        let actor_id = serde_json::from_str::<serde_json::Value>(&actor_json)
+            .ok()
+            .and_then(|v| {
+                v.get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "engine".to_string());
+        let project = serde_json::from_str::<serde_json::Value>(&body_json)
+            .ok()
+            .and_then(|v| {
+                v.get("spend_project")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "default".to_string());
+        inserted += ins.execute(params![&run_id, &actor_id, &project, at_ms])?;
+    }
+    Ok(inserted)
+}
+
+/// Checks and advances `meta.projection_version` on SQLite:
+/// - `stored == 0`: performs additive `run_starters` backfill and stamps `PROJECTION_VERSION` (returns `Ok(false)`).
+/// - `0 < stored < target`: returns `Ok(true)` when `event_count <= threshold` so the caller rebuilds
+///   projections automatically, or `Err(StoreError::MaintenanceRequired)` above `threshold`.
+/// - `stored > target`: returns `Err(StoreError::NewerDatabase)`.
+pub fn check_and_advance_sqlite_projection_version(
+    conn: &mut Connection,
+) -> Result<bool, StoreError> {
+    check_and_advance_sqlite_projection_version_for(
+        conn,
+        PROJECTION_VERSION,
+        AUTO_REBUILD_EVENT_THRESHOLD,
+    )
+}
+
+pub(crate) fn check_and_advance_sqlite_projection_version_for(
+    conn: &mut Connection,
+    target_version: u32,
+    threshold: u64,
+) -> Result<bool, StoreError> {
+    let stored = read_projection_version(conn)?;
+    if stored > target_version {
+        return Err(StoreError::NewerDatabase {
+            found: stored,
+            supported: target_version,
+        });
+    }
+    if stored == target_version {
+        return Ok(false);
+    }
+    if stored == 0 {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        backfill_sqlite_run_starters_additive(&tx)?;
+        write_projection_version(&tx, target_version)?;
+        tx.commit()?;
+        return Ok(false);
+    }
+    let event_count: u64 = {
+        let raw: i64 = conn
+            .prepare_cached("SELECT COUNT(*) FROM events")?
+            .query_row([], |r| r.get(0))?;
+        u64::try_from(raw).unwrap_or(0)
+    };
+    if event_count <= threshold {
+        Ok(true)
+    } else {
+        Err(StoreError::MaintenanceRequired {
+            reason: format!(
+                "projection version {stored} requires rebuild to version {target_version} ({event_count} events exceed automatic threshold {threshold})"
+            ),
+            pending_rebuild_events: event_count,
+        })
+    }
+}
+
+/// Read-only inspection summary of a local SQLite database file (creating zero files on disk).
+#[derive(Debug, Clone)]
+pub struct SqliteInspectionReport {
+    pub exists: bool,
+    pub schema_version: u32,
+    pub projection_version: u32,
+    pub event_count: u64,
+    pub pending_schema_upgrade: bool,
+    pub schema_drift: Option<String>,
+    pub pending_projection_rebuild: bool,
+    pub policy_bundle_json: Option<String>,
+}
+
+/// Inspects `db_path` strictly read-only without creating or mutating any database or WAL files.
+///
+/// Fails closed immediately on [`StoreError::NewerDatabase`] or [`StoreError::ChecksumMismatch`].
+pub fn inspect_sqlite_readonly(db_path: &Path) -> Result<SqliteInspectionReport, StoreError> {
+    if !db_path.exists() {
+        return Ok(SqliteInspectionReport {
+            exists: false,
+            schema_version: 0,
+            projection_version: 0,
+            event_count: 0,
+            pending_schema_upgrade: false,
+            schema_drift: None,
+            pending_projection_rebuild: false,
+            policy_bundle_json: None,
+        });
+    }
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let meta_version = read_schema_version(&conn)?;
+    let user_version = read_user_version(&conn)?;
+    let current = meta_version.max(user_version);
+    if current > SCHEMA_VERSION {
+        return Err(StoreError::NewerDatabase {
+            found: current,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    verify_recorded_checksums(&conn, current)?;
+
+    let projection_version = read_projection_version(&conn)?;
+    if projection_version > PROJECTION_VERSION {
+        return Err(StoreError::NewerDatabase {
+            found: projection_version,
+            supported: PROJECTION_VERSION,
+        });
+    }
+
+    let has_events = conn
+        .prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'")?
+        .query_row([], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false);
+    let event_count: u64 = if has_events {
+        let raw: i64 = conn
+            .prepare_cached("SELECT COUNT(*) FROM events")?
+            .query_row([], |r| r.get(0))?;
+        u64::try_from(raw).unwrap_or(0)
+    } else {
+        0
+    };
+
+    let pending_schema_upgrade = current < SCHEMA_VERSION;
+    let schema_drift = if current == 0 {
+        None
+    } else {
+        match verify_sqlite_schema_contract_for_version(&conn, current) {
+            Ok(()) => None,
+            Err(StoreError::SchemaDrift { detail, .. }) => Some(detail),
+            Err(err) => return Err(err),
+        }
+    };
+
+    let pending_projection_rebuild =
+        projection_version > 0 && projection_version < PROJECTION_VERSION;
+
+    let has_policy = conn
+        .prepare_cached(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'policy_state'",
+        )?
+        .query_row([], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false);
+    let policy_bundle_json = if has_policy {
+        conn.prepare_cached("SELECT bundle_json FROM policy_state WHERE id = 1")?
+            .query_row([], |r| r.get::<_, String>(0))
+            .optional()?
+    } else {
+        None
+    };
+
+    Ok(SqliteInspectionReport {
+        exists: true,
+        schema_version: current,
+        projection_version,
+        event_count,
+        pending_schema_upgrade,
+        schema_drift,
+        pending_projection_rebuild,
+        policy_bundle_json,
+    })
+}
+
+/// Maintenance steps requested against a local SQLite database file.
+#[derive(Debug, Clone, Default)]
+pub struct SqliteMaintenanceRequest {
+    /// Run forward schema migrations and additive physical schema drift repair.
+    pub repair_or_upgrade_schema: bool,
+    /// Rebuild all derived projection tables and stamp [`PROJECTION_VERSION`].
+    pub rebuild_projections: bool,
+    /// Clear the persisted `policy_state` bundle row (`DELETE FROM policy_state`).
+    pub clear_policy_state: bool,
+}
+
+/// Outcome of applying local SQLite maintenance steps.
+#[derive(Debug, Clone)]
+pub struct SqliteMaintenanceOutcome {
+    /// Path of the `0600` `VACUUM INTO` backup written before mutating the database.
+    pub backup_path: Option<PathBuf>,
+    /// Number of replayed events when `rebuild_projections` ran.
+    pub rebuilt_events: Option<usize>,
+    /// Whether `policy_state` was cleared.
+    pub cleared_policy_state: bool,
+}
+
+/// Applies requested local SQLite maintenance steps (schema upgrade/repair,
+/// projection rebuild, and/or policy state reset) with a `0600` `VACUUM INTO`
+/// pre-mutation backup, schema contract + `PRAGMA integrity_check` verification,
+/// and WAL-clean rollback on failure.
+///
+/// Callers must hold [`crate::lock::DatabaseFileLock`] and ensure zero other
+/// SQLite connections are open to `db_path`.
+pub fn apply_sqlite_maintenance_steps(
+    db_path: &Path,
+    req: SqliteMaintenanceRequest,
+) -> Result<SqliteMaintenanceOutcome, StoreError> {
+    if !req.repair_or_upgrade_schema && !req.rebuild_projections && !req.clear_policy_state {
+        return Ok(SqliteMaintenanceOutcome {
+            backup_path: None,
+            rebuilt_events: None,
+            cleared_policy_state: false,
+        });
+    }
+
+    let mut backup_path: Option<PathBuf> = None;
+    let run_result: Result<SqliteMaintenanceOutcome, StoreError> = (|| {
+        let mut conn = Connection::open(db_path)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+
+        let meta_version = read_schema_version(&conn)?;
+        let user_version = read_user_version(&conn)?;
+        let current = meta_version.max(user_version);
+        if current > SCHEMA_VERSION {
+            return Err(StoreError::NewerDatabase {
+                found: current,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        verify_recorded_checksums(&conn, current)?;
+
+        if current > 0 {
+            let ts_ms = jiff::Timestamp::now().as_millisecond();
+            let stem = db_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("yunta");
+            let backup = db_path.with_file_name(format!("{stem}.pre-migrate-repair-{ts_ms}.db"));
+            write_pre_migrate_backup(&conn, &backup)?;
+            backup_path = Some(backup);
+        }
+
+        if req.repair_or_upgrade_schema {
+            repair_sqlite_schema_drift(&mut conn, None)?;
+            if read_projection_version(&conn)? == 0 {
+                let _needs_rebuild = check_and_advance_sqlite_projection_version(&mut conn)?;
+            }
+        }
+
+        let rebuilt_events = if req.rebuild_projections {
+            let (_runs, events) = crate::sqlite::rebuild_projections_on_conn(&mut conn)?;
+            Some(events)
+        } else {
+            None
+        };
+
+        let cleared_policy_state = if req.clear_policy_state {
+            crate::server_state::clear_policy_bundle_on_conn(&conn)?;
+            true
+        } else {
+            false
+        };
+
+        let post_version = read_schema_version(&conn)?.max(read_user_version(&conn)?);
+        if post_version > 0 {
+            verify_sqlite_schema_contract_for_version(&conn, post_version)?;
+        }
+        verify_integrity_on_conn(&conn)?;
+        // best-effort: flush WAL before closing maintenance handle.
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+
+        Ok(SqliteMaintenanceOutcome {
+            backup_path: backup_path.clone(),
+            rebuilt_events,
+            cleared_policy_state,
+        })
+    })();
+
+    match run_result {
+        Ok(outcome) => Ok(outcome),
+        Err(err) => {
+            // Temporary SQLite connection has already dropped above.
+            if let Some(ref backup) = backup_path {
+                if let Err(rb_err) = rollback_sqlite_from_backup(db_path, backup) {
+                    return Err(StoreError::Migration(format!(
+                        "maintenance failed ({err}); rollback from `{}` also failed: {rb_err}",
+                        backup.display()
+                    )));
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
     let raw: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     Ok(u32::try_from(raw).unwrap_or(0))
 }
 
-fn verify_recorded_checksums(conn: &Connection, applied_version: u32) -> Result<(), StoreError> {
+/// Verifies every recorded `migration_checksum_<n>` entry up to `applied_version`.
+pub fn verify_recorded_checksums(
+    conn: &Connection,
+    applied_version: u32,
+) -> Result<(), StoreError> {
     if applied_version == 0 || !has_meta_table(conn)? {
         return Ok(());
     }
@@ -513,15 +1481,18 @@ fn verify_recorded_checksums(conn: &Connection, applied_version: u32) -> Result<
         if let Some(found) = stored {
             let expected = migration_checksum(sql);
             if found != expected {
-                return Err(StoreError::Migration(format!(
-                    "migration {num} checksum mismatch: expected `{expected}`, found `{found}`"
-                )));
+                return Err(StoreError::ChecksumMismatch {
+                    migration: num,
+                    expected,
+                    found,
+                });
             }
         }
     }
     Ok(())
 }
 
+/// Seals migration metadata and checksums strictly after physical schema contract verification passes.
 fn record_migration_metadata(conn: &mut Connection) -> Result<(), StoreError> {
     let tx = conn.transaction()?;
     tx.prepare_cached(
@@ -539,6 +1510,8 @@ fn record_migration_metadata(conn: &mut Connection) -> Result<(), StoreError> {
             "INSERT INTO meta (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO NOTHING",
         )?;
+        // Physical schema contract has already passed 100%, so sealing executed and missing
+        // pre-checksum entries is truthful.
         for (idx, sql) in MIGRATION_SQLS.iter().enumerate() {
             let key = format!("migration_checksum_{}", idx + 1);
             let sum = migration_checksum(sql);
@@ -617,7 +1590,10 @@ mod tests {
         )
         .unwrap();
         let err = migrate(&mut conn, None).unwrap_err();
-        assert!(matches!(err, StoreError::Migration(msg) if msg.contains("checksum mismatch")));
+        assert!(matches!(
+            err,
+            StoreError::ChecksumMismatch { migration: 1, .. }
+        ));
     }
 
     #[test]
@@ -728,5 +1704,527 @@ mod tests {
             reconciled_count, 1,
             "migration 7 must reconcile runs.open_findings from run_open_findings"
         );
+    }
+
+    #[test]
+    fn locked_sqlite_migration_checksums_never_mutate() {
+        let expected = [
+            "fc914443330e2f0c9336a8222f2cd3646f7145088c0cb05c8d05b1d7c6abf570",
+            "de2655999f8addac98e2f7ad0ad459b0c7a91d0d8a81345a2ce20d1c4eef777b",
+            "a4e31955d4c9b347cd9e767b99d86d143e8feb3a45e8fba125a051dbc53cbf3e",
+            "17b7a1bf8e6bed2c032059aadeb1580084b636d305e745cdc8904dea58da4b62",
+            "d132656469c9583f6fa9c6ed2e405e92b388f9a9155454019f8565b900fc784f",
+            "ef8977ccb03e278bf22c23462d2471ef9738d42f8495005f927a0e3d2d94b520",
+            "b49269899efcf8abdeb045804ae20f77847bcc60f1c9cf252a2059d36472f372",
+            "a682707c13074d9b2790f042c81bad6ad88b85455948a127bc43785217896d0c",
+        ];
+        assert_eq!(MIGRATION_SQLS.len(), expected.len());
+        assert_eq!(expected.len(), usize::try_from(SCHEMA_VERSION).unwrap());
+        for (idx, (sql, exp)) in MIGRATION_SQLS.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(
+                migration_checksum(sql),
+                *exp,
+                "SQLite migration {} checksum changed; shipped migrations are immutable",
+                idx + 1
+            );
+        }
+    }
+
+    #[test]
+    fn drifted_schema_6_database_detected_backed_up_and_repaired_by_migration_8() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("yunta.db");
+        let mut conn = Connection::open(&db_path).unwrap();
+        for (idx, sql) in MIGRATION_SQLS.iter().take(6).enumerate() {
+            conn.execute_batch(sql).unwrap();
+            let num = idx + 1;
+            let sum = migration_checksum(sql);
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                [format!("migration_checksum_{num}"), sum],
+            )
+            .unwrap();
+        }
+        // Recreate drifted 3-column `run_starters` without `project_id` while keeping fabricated checksum 4.
+        conn.execute_batch(
+            "DROP TABLE run_starters;
+             CREATE TABLE run_starters (
+                 run_id TEXT PRIMARY KEY,
+                 actor_id TEXT NOT NULL,
+                 created_at_ms INTEGER NOT NULL
+             );
+             INSERT INTO meta (key, value) VALUES ('schema_version', '6')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 6i64).unwrap();
+
+        let drift_err = verify_sqlite_schema_contract_for_version(&conn, 6).unwrap_err();
+        match drift_err {
+            StoreError::SchemaDrift {
+                missing_columns, ..
+            } => {
+                assert!(
+                    missing_columns
+                        .iter()
+                        .any(|c| c == "run_starters.project_id"),
+                    "expected run_starters.project_id in {missing_columns:?}"
+                );
+            }
+            other => panic!("expected SchemaDrift, got {other:?}"),
+        }
+
+        migrate(&mut conn, Some(&db_path))
+            .expect("migration 8 must repair run_starters.project_id");
+        verify_sqlite_schema_contract(&conn).expect("schema contract must pass after upgrade");
+        let backup = db_path.with_extension("pre-migrate-6.db");
+        assert!(backup.is_file(), "pre-migrate-6.db backup must be created");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "pre-migrate backup must be mode 0600");
+        }
+        drop(conn);
+
+        // Open through SqliteStore and verify run_starters operations succeed.
+        let store = crate::sqlite::SqliteStore::open(&db_path).expect("open repaired store");
+        store
+            .record_run_starter("run-repaired", "alice", "proj-a", 1234)
+            .expect("record_run_starter must succeed");
+        assert_eq!(
+            store.get_run_project("run-repaired").unwrap(),
+            Some("proj-a".to_string())
+        );
+
+        // Healthy schema-7 DB upgrades to 8 idempotently.
+        let healthy_path = dir.path().join("healthy7.db");
+        let mut hconn = Connection::open(&healthy_path).unwrap();
+        for (idx, sql) in MIGRATION_SQLS.iter().take(7).enumerate() {
+            hconn.execute_batch(sql).unwrap();
+            let num = idx + 1;
+            let sum = migration_checksum(sql);
+            hconn
+                .execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                    [format!("migration_checksum_{num}"), sum],
+                )
+                .unwrap();
+        }
+        hconn
+            .execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '7')",
+                [],
+            )
+            .unwrap();
+        hconn.pragma_update(None, "user_version", 7i64).unwrap();
+        migrate(&mut hconn, Some(&healthy_path)).expect("healthy 7 -> 8 upgrade");
+        migrate(&mut hconn, Some(&healthy_path)).expect("idempotent re-run at 8");
+    }
+
+    #[test]
+    fn post_upgrade_additive_drift_repair_non_additive_fail_closed_and_wal_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("drift8.db");
+        let mut conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+        migrate(&mut conn, Some(&db_path)).unwrap();
+
+        // Drop an additive column (`tokens.local_person` has NOT NULL DEFAULT 0).
+        conn.execute_batch("ALTER TABLE tokens DROP COLUMN local_person;")
+            .unwrap();
+        let err = verify_sqlite_schema_contract(&conn).unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::SchemaDrift {
+                ref missing_columns,
+                ..
+            } if missing_columns.iter().any(|c| c == "tokens.local_person")
+        ));
+
+        let backup = repair_sqlite_schema_drift(&mut conn, Some(&db_path))
+            .expect("additive drift repair succeeds")
+            .expect("backup written");
+        assert!(backup.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        verify_sqlite_schema_contract(&conn).unwrap();
+
+        // Simulate a clean backup followed by a write creating live -wal/-shm, then rollback.
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('rollback_marker', 'before')",
+            [],
+        )
+        .unwrap();
+        let good_backup = dir.path().join("good_backup.db");
+        write_pre_migrate_backup(&conn, &good_backup).unwrap();
+        conn.execute(
+            "UPDATE meta SET value = 'after_corrupt_step' WHERE key = 'rollback_marker'",
+            [],
+        )
+        .unwrap();
+        // Ensure WAL sidecar exists while connection is open, then close before rollback.
+        let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+        assert!(wal_path.exists(), "WAL file should exist before close");
+        drop(conn);
+        // Write synthetic -wal and -shm files to ensure rollback clears all sidecars.
+        std::fs::write(&wal_path, b"stale wal bytes").unwrap();
+        let shm_path = PathBuf::from(format!("{}-shm", db_path.display()));
+        std::fs::write(&shm_path, b"stale shm bytes").unwrap();
+
+        rollback_sqlite_from_backup(&db_path, &good_backup).expect("WAL-clean rollback");
+        assert!(!wal_path.exists(), "rollback must remove -wal");
+        assert!(!shm_path.exists(), "rollback must remove -shm");
+
+        let reopened = Connection::open(&db_path).unwrap();
+        let marker: String = reopened
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'rollback_marker'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(marker, "before");
+
+        // Non-additive drift: recreate `runs` without required NOT NULL non-defaulted column `workflow`.
+        let mut non_add = Connection::open_in_memory().unwrap();
+        migrate(&mut non_add, None).unwrap();
+        non_add
+            .execute_batch(
+                "DROP TABLE runs;
+                 CREATE TABLE runs (run_id TEXT PRIMARY KEY);",
+            )
+            .unwrap();
+        let err = repair_sqlite_schema_drift(&mut non_add, None).unwrap_err();
+        assert!(
+            matches!(err, StoreError::Migration(ref msg) if msg.contains("non-additive")),
+            "expected non-additive failure, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn schema_4_with_dropped_column_never_receives_fabricated_checksum() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATION_1_SQL).unwrap();
+        conn.execute_batch(MIGRATION_2_SQL).unwrap();
+        conn.execute_batch(MIGRATION_3_SQL).unwrap();
+        conn.execute_batch(MIGRATION_4_SQL).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE tokens DROP COLUMN local_person;
+             INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '4');",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 4i64).unwrap();
+
+        let err = migrate(&mut conn, None).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::SchemaDrift {
+                    ref missing_columns,
+                    ..
+                } if missing_columns.iter().any(|c| c == "tokens.local_person")
+            ),
+            "expected SchemaDrift on tokens.local_person, got {err:?}"
+        );
+
+        let sum4: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'migration_checksum_4'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert!(
+            sum4.is_none(),
+            "migrate() must never fabricate migration_checksum_4 on a drifted DB"
+        );
+    }
+
+    #[test]
+    fn migration_8_repairs_merge_queue_backfills_audit_and_run_metrics() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for (idx, sql) in MIGRATION_SQLS.iter().take(7).enumerate() {
+            conn.execute_batch(sql).unwrap();
+            let num = idx + 1;
+            let sum = migration_checksum(sql);
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                [format!("migration_checksum_{num}"), sum],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '7')",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 7i64).unwrap();
+
+        // 1. Seed a recoverable pre-schema-2 merge_queue_items row and an unrecoverable stub row.
+        conn.execute(
+            "INSERT INTO merge_queue_items (item_id, project_id, pr_number, state, updated_at_ms, body_json)
+             VALUES ('mq-good', 'proj-1', 42, 'queued', 5000, '{}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO merge_queue_items (item_id, project_id, pr_number, state, updated_at_ms, body_json)
+             VALUES ('mq-stub', '', 0, 'queued', 5000, '{}')",
+            [],
+        )
+        .unwrap();
+        // 2. Seed audit rows: denied JSON, allowed JSON, and malformed JSON (must not abort!).
+        conn.execute(
+            "INSERT INTO audit (at_ms, actor_json, action, allowed, detail_json)
+             VALUES (1000, '{\"id\":\"bob\"}', 'run.start', 1, '{\"allowed\":false,\"reason\":\"policy\"}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO audit (at_ms, actor_json, action, allowed, detail_json)
+             VALUES (1001, '{\"id\":\"bob\"}', 'run.start', 1, '{\"allowed\":true}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO audit (at_ms, actor_json, action, allowed, detail_json)
+             VALUES (1002, '{\"id\":\"bob\"}', 'run.start', 1, '{not valid json')",
+            [],
+        )
+        .unwrap();
+        // 3. Seed a run with zeroed metrics and events to backfill.
+        conn.execute(
+            "INSERT INTO runs (run_id, workflow, status, last_seq, created_at_ms, updated_at_ms, project_id, reroutes, open_findings, confined, untrusted_gated, engine_faults, weighted_tokens, cache_read_tokens)
+             VALUES ('run-m', 'wf', 'running', 4, 1000, 1004, 'default', 0, 0, 1, 0, 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        for (seq, kind, body) in [
+            (
+                1i64,
+                "run_created",
+                r#"{"kind":"run_created","config":{"sandbox_external":true}}"#,
+            ),
+            (2, "node_routed", r#"{"kind":"node_routed"}"#),
+            (
+                3,
+                "decision_opened",
+                r#"{"kind":"decision_opened","decision":"d1","node":"untrusted-entry"}"#,
+            ),
+            (
+                4,
+                "turn_finished",
+                r#"{"kind":"turn_finished","usage":{"weighted_tokens":1500,"cache_read":300}}"#,
+            ),
+            (5, "engine_fault", r#"{"kind":"engine_fault"}"#),
+        ] {
+            conn.execute(
+                "INSERT INTO events (run_id, seq, at_ms, kind, actor_json, body_json)
+                 VALUES ('run-m', ?1, 1000, ?2, '{}', ?3)",
+                params![seq, kind, body],
+            )
+            .unwrap();
+        }
+
+        migrate(&mut conn, None).expect("migration 8 backfills cleanly");
+
+        // Verify merge_queue_items: mq-good reconstructed as valid MergeQueueItem JSON; mq-stub quarantined.
+        let mq_good_json: String = conn
+            .query_row(
+                "SELECT body_json FROM merge_queue_items WHERE item_id = 'mq-good'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let parsed: yunta_domain::merge_queue::MergeQueueItem =
+            serde_json::from_str(&mq_good_json).expect("reconstructed MergeQueueItem must parse");
+        assert_eq!(parsed.pr_number, 42);
+        assert_eq!(parsed.project_id, "proj-1");
+        let stub_exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM merge_queue_items WHERE item_id = 'mq-stub'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert!(stub_exists.is_none());
+
+        // Verify audit.allowed backfill.
+        let denied_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM audit WHERE allowed = 0", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(denied_count, 1);
+
+        // Verify runs metrics backfill.
+        let metrics: (i64, i64, i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT reroutes, confined, untrusted_gated, engine_faults, weighted_tokens, cache_read_tokens
+                 FROM runs WHERE run_id = 'run-m'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .unwrap();
+        assert_eq!(metrics, (1, 0, 1, 1, 1500, 300));
+    }
+
+    #[test]
+    fn projection_version_thresholds_and_newer_database_checks() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, None).unwrap();
+
+        // 0 -> 1 runs additive backfill and stamps version without triggering rebuild.
+        assert!(!check_and_advance_sqlite_projection_version_for(&mut conn, 1, 50_000).unwrap());
+        assert_eq!(read_projection_version(&conn).unwrap(), 1);
+
+        // Insert 3 dummy events.
+        for seq in 1i64..=3 {
+            conn.execute(
+                "INSERT INTO events (run_id, seq, at_ms, kind, actor_json, body_json)
+                 VALUES ('r1', ?1, 1000, 'note', '{}', '{}')",
+                [seq],
+            )
+            .unwrap();
+        }
+
+        // 1 -> 2 with threshold 5 -> returns Ok(true) (auto-rebuild).
+        assert!(check_and_advance_sqlite_projection_version_for(&mut conn, 2, 5).unwrap());
+
+        // 1 -> 2 with threshold 2 -> returns MaintenanceRequired { pending_rebuild_events: 3 }.
+        let err = check_and_advance_sqlite_projection_version_for(&mut conn, 2, 2).unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::MaintenanceRequired {
+                pending_rebuild_events: 3,
+                ..
+            }
+        ));
+
+        // stored > target -> NewerDatabase.
+        write_projection_version(&conn, 5).unwrap();
+        let err =
+            check_and_advance_sqlite_projection_version_for(&mut conn, 2, 50_000).unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::NewerDatabase {
+                found: 5,
+                supported: 2
+            }
+        ));
+    }
+
+    #[test]
+    fn verify_sqlite_database_file_accepts_healthy_pre_upgrade_and_rejects_drifted_or_tampered() {
+        let dir = tempfile::tempdir().unwrap();
+        // Healthy schema-6 backup must pass version-aware verification.
+        let healthy6 = dir.path().join("healthy6.db");
+        {
+            let conn = Connection::open(&healthy6).unwrap();
+            for (idx, sql) in MIGRATION_SQLS.iter().take(6).enumerate() {
+                conn.execute_batch(sql).unwrap();
+                let num = idx + 1;
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                    [format!("migration_checksum_{num}"), migration_checksum(sql)],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '6')",
+                [],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 6i64).unwrap();
+        }
+        crate::server_state::verify_sqlite_database_file(&healthy6)
+            .expect("healthy schema-6 backup must verify cleanly");
+
+        // Structurally drifted schema-6 backup must be rejected with SchemaDrift.
+        let drifted6 = dir.path().join("drifted6.db");
+        std::fs::copy(&healthy6, &drifted6).unwrap();
+        {
+            let conn = Connection::open(&drifted6).unwrap();
+            conn.execute_batch("ALTER TABLE run_starters DROP COLUMN project_id;")
+                .unwrap();
+        }
+        let err = crate::server_state::verify_sqlite_database_file(&drifted6).unwrap_err();
+        assert!(matches!(err, StoreError::SchemaDrift { .. }));
+
+        // Tampered checksum backup must be rejected with ChecksumMismatch.
+        let tampered6 = dir.path().join("tampered6.db");
+        std::fs::copy(&healthy6, &tampered6).unwrap();
+        {
+            let conn = Connection::open(&tampered6).unwrap();
+            conn.execute(
+                "UPDATE meta SET value = 'bad' WHERE key = 'migration_checksum_1'",
+                [],
+            )
+            .unwrap();
+        }
+        let err = crate::server_state::verify_sqlite_database_file(&tampered6).unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::ChecksumMismatch { migration: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn apply_sqlite_maintenance_steps_repairs_clears_policy_and_rolls_back_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("maint.db");
+        {
+            let store = crate::sqlite::SqliteStore::open(&db_path).unwrap();
+            store
+                .save_policy_bundle_json(r#"{"version":1}"#, 1000)
+                .unwrap();
+        }
+        // Introduce additive drift on tokens.local_person.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("ALTER TABLE tokens DROP COLUMN local_person;")
+                .unwrap();
+        }
+
+        let outcome = apply_sqlite_maintenance_steps(
+            &db_path,
+            SqliteMaintenanceRequest {
+                repair_or_upgrade_schema: true,
+                rebuild_projections: true,
+                clear_policy_state: true,
+            },
+        )
+        .expect("maintenance steps succeed");
+        assert!(outcome.backup_path.is_some());
+        assert!(outcome.cleared_policy_state);
+        assert_eq!(outcome.rebuilt_events, Some(0));
+
+        let report = inspect_sqlite_readonly(&db_path).unwrap();
+        assert!(report.schema_drift.is_none());
+        assert!(report.policy_bundle_json.is_none());
+
+        // Non-additive drift must fail and roll back cleanly from backup.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("DROP TABLE runs; CREATE TABLE runs (run_id TEXT PRIMARY KEY);")
+                .unwrap();
+        }
+        let err = apply_sqlite_maintenance_steps(
+            &db_path,
+            SqliteMaintenanceRequest {
+                repair_or_upgrade_schema: true,
+                rebuild_projections: false,
+                clear_policy_state: false,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, StoreError::Migration(_)));
     }
 }

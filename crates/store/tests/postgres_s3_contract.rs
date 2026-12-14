@@ -60,6 +60,7 @@ fn run_created_event(run: &RunId) -> Event {
             given_gates: BTreeMap::new(),
             work_item_fingerprint: None,
             effective_level: None,
+            spend_project: None,
         },
     }
 }
@@ -191,8 +192,8 @@ fn sqlite_rusqlite_migration_upgrades_schema_4_with_backup_and_verifies_checksum
         .err()
         .expect("corrupted migration checksum must fail closed");
     assert!(
-        matches!(err, StoreError::Migration(_)),
-        "expected StoreError::Migration, got {err:?}"
+        matches!(err, StoreError::ChecksumMismatch { migration: 1, .. }),
+        "expected StoreError::ChecksumMismatch, got {err:?}"
     );
 }
 
@@ -648,4 +649,57 @@ async fn s3_real_sigv4_crud_list_and_presigned_put_get_roundtrip() {
     assert_eq!(bad_resp.status(), reqwest::StatusCode::FORBIDDEN);
 
     let _ = s3.delete(&presign_digest);
+}
+
+#[test]
+fn postgres_projection_version_and_snapshot_fallback_contract() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let schema = unique_test_schema("proj_evo");
+    let cfg = PostgresConfig {
+        dsn,
+        schema,
+        ..PostgresConfig::default()
+    };
+
+    let pg = PostgresStore::connect(cfg.clone()).expect("connect postgres");
+    let at = Timestamp::from_millis(1_700_000_000_000);
+    let run_a = RunId::from_parts(1_700_000_000_101, 1);
+    let mut ev_a = run_created_event(&run_a);
+    if let EventBody::RunCreated {
+        ref mut spend_project,
+        ..
+    } = ev_a.body
+    {
+        *spend_project = Some("pg-spend-proj".to_string());
+    }
+    pg.append(&ev_a).unwrap();
+
+    let run_b = RunId::from_parts(1_700_000_000_102, 2);
+    pg.append(&run_created_event(&run_b)).unwrap();
+    pg.record_run_starter(run_b.as_str(), "bob", "pre-existing-pg", at.as_millis())
+        .unwrap();
+
+    pg.rebuild_projections().unwrap();
+    assert_eq!(
+        pg.get_run_project(run_a.as_str()).unwrap().as_deref(),
+        Some("pg-spend-proj")
+    );
+    assert_eq!(
+        pg.get_run_project(run_b.as_str()).unwrap().as_deref(),
+        Some("pre-existing-pg")
+    );
+
+    let report = PostgresStore::inspect_migrations(cfg.clone()).unwrap();
+    assert_eq!(
+        report.projection_version,
+        yunta_store::migrations::PROJECTION_VERSION
+    );
+    assert!(!report.pending_projection_rebuild);
+
+    // Admin apply path runs idempotently.
+    let post = PostgresStore::apply_admin_migrations(cfg, true).unwrap();
+    assert!(post.event_count >= 2);
+    assert!(!post.pending_projection_rebuild);
 }

@@ -386,6 +386,31 @@ pub enum Command {
         source: PathBuf,
     },
 
+    /// Inspect or apply pending storage migrations.
+    Migrate {
+        /// Check for pending migrations and exit non-zero when action is required.
+        #[arg(long, conflicts_with = "apply")]
+        check: bool,
+        /// Apply pending blocking migrations (creating a backup first).
+        #[arg(long, conflicts_with = "check")]
+        apply: bool,
+        /// Include advisory migrations when applying without explicit `--id`.
+        #[arg(long, requires = "apply")]
+        include_advisory: bool,
+        /// Apply only the named migration identifier (repeatable).
+        #[arg(long = "id", value_name = "ID", requires = "apply")]
+        id: Vec<String>,
+        /// Operate directly against local SQLite files without contacting or starting a daemon.
+        #[arg(long)]
+        offline: bool,
+        /// PostgreSQL connection string for direct operator migrations.
+        #[arg(long, value_name = "DSN")]
+        postgres_url: Option<String>,
+        /// PostgreSQL schema name used with `--postgres-url` (defaults to `public`).
+        #[arg(long, value_name = "SCHEMA")]
+        postgres_schema: Option<String>,
+    },
+
     /// Manage the local or remote Yunta daemon.
     Daemon {
         #[command(subcommand)]

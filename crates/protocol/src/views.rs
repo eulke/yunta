@@ -562,6 +562,105 @@ pub struct DaemonStatusView {
     pub active_clients: usize,
     #[serde(default)]
     pub failed_deliveries: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance_reason: Option<String>,
+}
+
+/// Evolution domain owning one pending or applied migration item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationDomain {
+    StoreSchema,
+    StoreProjections,
+    PolicyState,
+    ConfigYaml,
+    WorkflowYaml,
+    PacksLock,
+}
+
+/// Blocking vs advisory severity classification for a pending migration item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationSeverity {
+    Blocking,
+    Advisory,
+}
+
+/// Operational risk category describing what applying one migration item mutates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationRisk {
+    DerivedRebuild,
+    SchemaRepair,
+    PolicyReset,
+    UserFileEdit,
+}
+
+/// One pending storage, policy, or repository configuration migration item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PendingMigrationView {
+    pub id: String,
+    pub domain: MigrationDomain,
+    pub severity: MigrationSeverity,
+    pub risk: MigrationRisk,
+    pub target: String,
+    pub summary: String,
+    pub preview: String,
+    /// Backup path written before applying when a local backup is created (`None` on remote calls).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+    pub reversible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
+}
+
+/// Current storage and repository migration plan returned by `migration.plan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MigrationPlanView {
+    pub ready: bool,
+    pub maintenance_mode: bool,
+    pub schema_version: u32,
+    pub supported_schema_version: u32,
+    pub projection_version: u32,
+    pub supported_projection_version: u32,
+    pub items: Vec<PendingMigrationView>,
+}
+
+/// Parameters for `migration.plan`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MigrationPlanParams {
+    #[serde(default)]
+    pub domain: Option<MigrationDomain>,
+}
+
+/// Parameters for `migration.apply`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MigrationApplyParams {
+    #[serde(default)]
+    pub ids: Vec<String>,
+    #[serde(default)]
+    pub include_advisory: bool,
+    #[serde(default)]
+    pub expected_revisions: BTreeMap<String, String>,
+}
+
+/// One completed migration step reported by `migration.apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AppliedMigrationView {
+    pub id: String,
+    pub domain: MigrationDomain,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+    pub detail: String,
+}
+
+/// Result returned by `migration.apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MigrationApplyResult {
+    pub ok: bool,
+    pub applied: Vec<AppliedMigrationView>,
+    pub remaining: Vec<PendingMigrationView>,
+    pub maintenance_cleared: bool,
 }
 
 /// Installed pack summary returned by `pack.list` / `pack.audit`.

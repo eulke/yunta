@@ -2110,7 +2110,7 @@ fn build_and_store_receipt(
     let digest = engine
         .blobs()
         .put(&raw, MAX_STORED_OUTPUT_BYTES)
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string()))?;
+        .map_err(crate::engine::store_error_to_protocol)?;
     Ok((digest, receipt))
 }
 
@@ -2510,6 +2510,7 @@ mod tests {
                     given_gates: BTreeMap::new(),
                     work_item_fingerprint: None,
                     effective_level: None,
+                    spend_project: None,
                 },
             })
             .expect("seed run created");
@@ -2630,6 +2631,7 @@ mod tests {
                     given_gates: BTreeMap::new(),
                     work_item_fingerprint: None,
                     effective_level: None,
+                    spend_project: None,
                     config: Box::new(yunta_domain::config::Config::default()),
                 },
             })

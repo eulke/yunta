@@ -717,6 +717,7 @@ fn postgres_event_append_p95_under_15ms() {
             given_gates: BTreeMap::new(),
             work_item_fingerprint: None,
             effective_level: None,
+            spend_project: None,
         },
     };
     pg.append(&init).unwrap();

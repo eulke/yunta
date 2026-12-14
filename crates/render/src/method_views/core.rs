@@ -10,8 +10,8 @@ use yunta_domain::config::Config;
 use yunta_domain::event::Event;
 use yunta_protocol::methods::{RunDeleteResult, RunPruneResult, WorkflowSaveResult};
 use yunta_protocol::views::{
-    DaemonStatusView, DecisionSummaryView, NodeRouteView, ProviderStatusView, RunView,
-    WorkflowCheckView,
+    DaemonStatusView, DecisionSummaryView, MigrationPlanView, NodeRouteView, ProviderStatusView,
+    RunView, WorkflowCheckView,
 };
 
 use super::labels::{ask_policy_label, loads_policy_label, read_mode_label, workflow_place_label};
@@ -469,4 +469,44 @@ pub fn render_doctor_report(
             .collect()
     };
     doc.with(section("Configuration", cfg_blocks))
+}
+
+/// Renders the `yunta doctor` report when the local daemon is operating in Maintenance Mode,
+/// showing daemon diagnostics alongside the pending migration plan without querying providers.
+#[must_use]
+pub fn render_doctor_maintenance_report(
+    daemon: &DaemonStatusView,
+    plan: &MigrationPlanView,
+) -> Document {
+    let mut doc = headline_doc(
+        Tone::Danger,
+        Some(IconKind::Danger),
+        "Doctor check",
+        "maintenance",
+    )
+    .with(section(
+        "Daemon",
+        vec![kv_block(daemon_status_rows(daemon))],
+    ));
+
+    let mut mig_blocks = Vec::new();
+    if let Some(reason) = &daemon.maintenance_reason {
+        mig_blocks.push(problem_callout(
+            reason,
+            Some("run `yunta migrate --apply` to repair and resume normal operation"),
+        ));
+    }
+    for item in &plan.items {
+        mig_blocks.push(problem_callout(
+            format!("[{}] {}", item.id, item.summary),
+            Some(&item.preview),
+        ));
+    }
+    if mig_blocks.is_empty() {
+        mig_blocks.push(prose(
+            "Pending storage maintenance requires operator action.",
+        ));
+    }
+    doc = doc.with(section("Pending migrations", mig_blocks));
+    doc
 }

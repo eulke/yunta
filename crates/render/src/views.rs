@@ -20,7 +20,8 @@ use yunta_domain::event::{
 use yunta_domain::id::{Digest, RunId};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::{
-    DaemonStatusView, PackSummary, PreflightReport, ProviderStatusView, RunView, StatsView,
+    DaemonStatusView, MigrationApplyResult, MigrationDomain, MigrationPlanView, MigrationRisk,
+    MigrationSeverity, PackSummary, PreflightReport, ProviderStatusView, RunView, StatsView,
     VerifyReport, WorkflowCheckView, WorkflowGraphView, WorkflowSourceView, WorkflowSummaryView,
 };
 
@@ -30,7 +31,10 @@ use crate::blocks::{
 };
 use crate::method_views::workflow_place_label;
 
-pub use crate::method_views::{render_doctor_report, render_method_result, render_run_node_status};
+pub use crate::method_views::{
+    render_doctor_maintenance_report, render_doctor_report, render_method_result,
+    render_run_node_status,
+};
 
 /// Maximum node columns per horizontal band before wrapping wide workflow graphs.
 const WORKFLOW_GRAPH_MAX_COLUMNS: usize = 5;
@@ -1150,7 +1154,172 @@ pub(crate) fn daemon_status_rows(status: &DaemonStatusView) -> Vec<KeyValueRow> 
             status.failed_deliveries.to_string(),
         ));
     }
+    if let Some(reason) = &status.maintenance_reason {
+        rows.push(kv("maintenance", reason));
+    }
     rows
+}
+
+fn migration_domain_label(domain: MigrationDomain) -> &'static str {
+    match domain {
+        MigrationDomain::StoreSchema => "store_schema",
+        MigrationDomain::StoreProjections => "store_projections",
+        MigrationDomain::PolicyState => "policy_state",
+        MigrationDomain::ConfigYaml => "config_yaml",
+        MigrationDomain::WorkflowYaml => "workflow_yaml",
+        MigrationDomain::PacksLock => "packs_lock",
+    }
+}
+
+fn migration_severity_label(severity: MigrationSeverity) -> &'static str {
+    match severity {
+        MigrationSeverity::Blocking => "blocking",
+        MigrationSeverity::Advisory => "advisory",
+    }
+}
+
+fn migration_risk_label(risk: MigrationRisk) -> &'static str {
+    match risk {
+        MigrationRisk::DerivedRebuild => "derived_rebuild",
+        MigrationRisk::SchemaRepair => "schema_repair",
+        MigrationRisk::PolicyReset => "policy_reset",
+        MigrationRisk::UserFileEdit => "user_file_edit",
+    }
+}
+
+/// Renders a [`MigrationPlanView`] (`yunta migrate --check` / `migration.plan`).
+#[must_use]
+pub fn render_migration_plan(plan: &MigrationPlanView) -> Document {
+    let summary_rows = vec![
+        kv("ready", if plan.ready { "yes" } else { "no" }),
+        kv(
+            "maintenance mode",
+            if plan.maintenance_mode {
+                "active"
+            } else {
+                "no"
+            },
+        ),
+        kv(
+            "schema version",
+            format!(
+                "{} / {}",
+                plan.schema_version, plan.supported_schema_version
+            ),
+        ),
+        kv(
+            "projection version",
+            format!(
+                "{} / {}",
+                plan.projection_version, plan.supported_projection_version
+            ),
+        ),
+        kv("pending items", plan.items.len().to_string()),
+    ];
+    let mut doc = titled_doc("Migration plan").with(kv_block(summary_rows));
+    if plan.items.is_empty() {
+        return doc.with(prose("No pending migrations."));
+    }
+    let rows = plan
+        .items
+        .iter()
+        .map(|item| {
+            let sev_tone = match item.severity {
+                MigrationSeverity::Blocking => Tone::Danger,
+                MigrationSeverity::Advisory => Tone::Warning,
+            };
+            TableRow::new(vec![
+                cell_strong(&item.id),
+                cell_plain(migration_domain_label(item.domain)),
+                cell_toned(sev_tone, migration_severity_label(item.severity)),
+                cell_plain(migration_risk_label(item.risk)),
+                cell_plain(&item.summary),
+            ])
+        })
+        .collect();
+    doc = doc.with(table_block(
+        vec![
+            col_left("ID"),
+            col_left("Domain"),
+            col_left("Severity"),
+            col_left("Risk"),
+            col_left("Summary"),
+        ],
+        rows,
+    ));
+    doc
+}
+
+/// Renders a [`MigrationApplyResult`] (`yunta migrate --apply` / `migration.apply`).
+#[must_use]
+pub fn render_migration_apply(result: &MigrationApplyResult) -> Document {
+    let summary_rows = vec![
+        kv("ok", if result.ok { "yes" } else { "no" }),
+        kv("applied", result.applied.len().to_string()),
+        kv("remaining", result.remaining.len().to_string()),
+        kv(
+            "maintenance cleared",
+            if result.maintenance_cleared {
+                "yes"
+            } else {
+                "no"
+            },
+        ),
+    ];
+    let mut doc = titled_doc("Migration apply").with(kv_block(summary_rows));
+    if !result.applied.is_empty() {
+        let rows = result
+            .applied
+            .iter()
+            .map(|a| {
+                TableRow::new(vec![
+                    cell_strong(&a.id),
+                    cell_plain(migration_domain_label(a.domain)),
+                    cell_plain(&a.detail),
+                    cell_toned(Tone::Muted, a.backup_path.as_deref().unwrap_or("")),
+                ])
+            })
+            .collect();
+        doc = doc.with(section(
+            "Applied",
+            vec![table_block(
+                vec![
+                    col_left("ID"),
+                    col_left("Domain"),
+                    col_left("Detail"),
+                    col_left("Backup"),
+                ],
+                rows,
+            )],
+        ));
+    }
+    if !result.remaining.is_empty() {
+        let rows = result
+            .remaining
+            .iter()
+            .map(|item| {
+                TableRow::new(vec![
+                    cell_strong(&item.id),
+                    cell_plain(migration_domain_label(item.domain)),
+                    cell_plain(migration_severity_label(item.severity)),
+                    cell_plain(&item.summary),
+                ])
+            })
+            .collect();
+        doc = doc.with(section(
+            "Remaining",
+            vec![table_block(
+                vec![
+                    col_left("ID"),
+                    col_left("Domain"),
+                    col_left("Severity"),
+                    col_left("Summary"),
+                ],
+                rows,
+            )],
+        ));
+    }
+    doc
 }
 
 /// Renders installed packs in aligned columns (`yunta pack list`).

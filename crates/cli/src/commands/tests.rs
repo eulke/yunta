@@ -188,6 +188,7 @@ fn typed_renderer_matches_real_views_and_rejects_mismatched_payloads() {
         instance_id: None,
         active_clients: 1,
         failed_deliveries: 0,
+        maintenance_reason: None,
     })
     .unwrap();
     assert!(
@@ -422,6 +423,17 @@ async fn doctor_checks_daemon_providers_and_config_together() {
         instance_id: None,
         active_clients: 1,
         failed_deliveries: 0,
+        maintenance_reason: None,
+    })
+    .unwrap();
+    let plan = serde_json::to_value(yunta_protocol::views::MigrationPlanView {
+        ready: true,
+        maintenance_mode: false,
+        schema_version: 8,
+        supported_schema_version: 8,
+        projection_version: 1,
+        supported_projection_version: 1,
+        items: Vec::new(),
     })
     .unwrap();
     let providers = serde_json::to_value(vec![ProviderStatusView {
@@ -437,7 +449,8 @@ async fn doctor_checks_daemon_providers_and_config_together() {
         diagnostics: Vec::new(),
     })
     .unwrap();
-    let tx = RecordingTransport::with_responses(vec![Ok(daemon), Ok(providers), Ok(config)]);
+    let tx =
+        RecordingTransport::with_responses(vec![Ok(daemon), Ok(plan), Ok(providers), Ok(config)]);
 
     let out = run_cli_with_context(&argv(&["doctor"]), &tx, StreamContext::non_tty()).await;
     assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
@@ -446,10 +459,62 @@ async fn doctor_checks_daemon_providers_and_config_together() {
     assert!(out.stdout.contains("Configuration check passed"));
 
     let calls = tx.recorded();
-    assert_eq!(calls.len(), 3);
+    assert_eq!(calls.len(), 4);
     assert_eq!(calls[0].0, Method::DaemonStatus);
-    assert_eq!(calls[1].0, Method::ProviderStatus);
-    assert_eq!(calls[2].0, Method::ConfigCheck);
+    assert_eq!(calls[1].0, Method::MigrationPlan);
+    assert_eq!(calls[2].0, Method::ProviderStatus);
+    assert_eq!(calls[3].0, Method::ConfigCheck);
+}
+
+#[tokio::test]
+async fn doctor_in_maintenance_mode_renders_plan_skips_providers_and_exits_one() {
+    let daemon = serde_json::to_value(DaemonStatusView {
+        version: "0.1.0".into(),
+        uptime_secs: 10,
+        sandbox_backend: "seatbelt".into(),
+        live_runs: 0,
+        waiting_runs: 0,
+        socket_path: "/tmp/yunta.sock".into(),
+        build_id: None,
+        exe_path: None,
+        exe_fingerprint: None,
+        instance_id: None,
+        active_clients: 1,
+        failed_deliveries: 0,
+        maintenance_reason: Some("schema drift on run_starters.project_id".into()),
+    })
+    .unwrap();
+    let plan = serde_json::to_value(yunta_protocol::views::MigrationPlanView {
+        ready: false,
+        maintenance_mode: true,
+        schema_version: 8,
+        supported_schema_version: 8,
+        projection_version: 1,
+        supported_projection_version: 1,
+        items: vec![yunta_protocol::views::PendingMigrationView {
+            id: "store.sqlite.schema".into(),
+            domain: yunta_protocol::views::MigrationDomain::StoreSchema,
+            severity: yunta_protocol::views::MigrationSeverity::Blocking,
+            risk: yunta_protocol::views::MigrationRisk::SchemaRepair,
+            target: "/tmp/yunta.db".into(),
+            summary: "Repair SQLite schema drift".into(),
+            preview: "backup and repair".into(),
+            backup_path: None,
+            reversible: true,
+            expected_revision: None,
+        }],
+    })
+    .unwrap();
+    let tx = RecordingTransport::with_responses(vec![Ok(daemon), Ok(plan)]);
+
+    let out = run_cli_with_context(&argv(&["doctor"]), &tx, StreamContext::non_tty()).await;
+    assert_eq!(out.exit_code, 1);
+    assert!(out.stderr.contains("store.sqlite.schema"));
+
+    let calls = tx.recorded();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, Method::DaemonStatus);
+    assert_eq!(calls[1].0, Method::MigrationPlan);
 }
 
 #[tokio::test]

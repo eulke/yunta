@@ -874,6 +874,10 @@ impl ControlStore {
         dispatch_store!(self, load_policy_bundle_json())
     }
 
+    pub fn clear_policy_bundle_json(&self) -> Result<(), StoreError> {
+        dispatch_store!(self, clear_policy_bundle_json())
+    }
+
     pub fn record_spend_cents(
         &self,
         project_id: &str,

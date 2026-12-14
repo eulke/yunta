@@ -916,7 +916,6 @@ pub struct AcceptedCapabilities {
 
 /// Typed evidence receipt covering a run up to sequence `through`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct Receipt {
     pub run: RunId,
     pub through: Seq,
@@ -937,7 +936,6 @@ pub struct Receipt {
 
 /// Pinned provenance record for one knowledge source consulted during a run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct KnowledgePin {
     pub source_id: String,
     pub kind: String,
@@ -967,7 +965,6 @@ impl Receipt {
 
 /// Criterion accepted by a person without passing evidence, listed first in every [`Receipt`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct AcceptedDeviation {
     pub node: NodePath,
     #[serde(default)]
@@ -979,7 +976,6 @@ pub struct AcceptedDeviation {
 
 /// Provider and confinement summary recorded per session in a [`Receipt`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ReceiptSession {
     pub provider: ProviderId,
     pub model: String,
@@ -988,7 +984,6 @@ pub struct ReceiptSession {
 
 /// Four-counter raw token usage plus cost-weighted normalized total.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct TokenTotals {
     pub uncached_input: u64,
     pub cache_write: u64,
@@ -1036,7 +1031,6 @@ impl TokenTotals {
 
 /// Post-finish delivery re-judgment receipt recorded by the PR merge queue without mutating the finished run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct RejudgmentReceipt {
     pub parent_receipt: Digest,
     pub head_sha: String,

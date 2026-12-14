@@ -867,6 +867,7 @@ fn seed_live_run(disp: &Arc<Dispatcher>, nonce: u128) -> String {
                 given_gates: std::collections::BTreeMap::new(),
                 work_item_fingerprint: None,
                 effective_level: None,
+                spend_project: None,
             },
         })
         .unwrap();

@@ -156,7 +156,6 @@ pub enum ScopeRequestMode {
 
 /// Configured project command specification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct CommandSpec {
     pub cmd: String,
     #[serde(default)]
@@ -193,7 +192,6 @@ pub enum KnownCli {
 
 /// Provider entry in `providers:` (either a known CLI or an arbitrary ACP agent command).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
     #[serde(default)]
     pub cli: Option<KnownCli>,
@@ -211,7 +209,6 @@ pub struct ProviderConfig {
 
 /// Named runner mapping to a provider, model, effort, and fallback chain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct RunnerConfig {
     pub provider: ProviderId,
     pub model: String,
@@ -223,7 +220,6 @@ pub struct RunnerConfig {
 
 /// MCP server definition in `mcp:`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct McpServerConfig {
     #[serde(default)]
     pub command: Vec<String>,
@@ -255,7 +251,6 @@ pub enum HookFailPolicy {
 
 /// One hook command step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct HookStep {
     pub run: CommandName,
     #[serde(default)]
@@ -270,7 +265,6 @@ fn default_hook_timeout() -> DurationSpec {
 
 /// Configured hooks across the five lifecycle moments.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct HooksConfig {
     #[serde(default)]
     pub before: Vec<HookStep>,
@@ -286,7 +280,6 @@ pub struct HooksConfig {
 
 /// Resource and execution ceilings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct LimitsConfig {
     pub weighted_tokens_per_run: u64,
     pub weighted_tokens_per_session: u64,
@@ -343,7 +336,6 @@ impl Default for LimitsConfig {
 
 /// Permissions and read-mode policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct PermissionsConfig {
     pub read_mode: ReadMode,
     #[serde(default)]
@@ -380,7 +372,6 @@ impl Default for PermissionsConfig {
 
 /// Workspace naming, warm paths, test paths, and ephemeral environment declarations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct WorkspaceConfig {
     #[serde(default)]
     pub warm: Vec<String>,
@@ -441,7 +432,6 @@ impl Default for WorkspaceConfig {
 
 /// Forge connection settings (token never enters session `secrets`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ForgeConfig {
     pub kind: String,
     #[serde(default)]
@@ -469,7 +459,6 @@ impl Default for ForgeConfig {
 
 /// Resolved frozen configuration attached to a run in `run_created`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct Config {
     pub project_base: String,
     #[serde(default)]

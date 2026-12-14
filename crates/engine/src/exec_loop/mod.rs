@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use yunta_domain::event::{Actor, Event, EventBody};
 use yunta_domain::id::{DecisionId, Digest, FindingId, RunId};
-use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::error::ProtocolError;
 use yunta_protocol::views::VoiceMessage;
 use yunta_providers::declaration::ProviderKind;
 use yunta_providers::port::{ProviderRuntime, SessionControl};
@@ -322,7 +322,7 @@ impl EngineRuntimeHandle {
     pub fn events_for_run(&self, run_id: &RunId) -> Result<Vec<Event>, ProtocolError> {
         self.store
             .events_for_run(run_id)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string()))
+            .map_err(crate::engine::store_error_to_protocol)
     }
 
     /// Appends `body` atomically as the next sequential event on `run_id`.
@@ -336,7 +336,7 @@ impl EngineRuntimeHandle {
         let appended = self
             .store
             .append_next_batch(run_id, at, vec![(actor, body)])
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string()))?;
+            .map_err(crate::engine::store_error_to_protocol)?;
         if appended.is_none() {
             return Err(ProtocolError::not_found("run", run_id.as_str()));
         }

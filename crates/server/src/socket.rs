@@ -16,7 +16,8 @@ use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{InitializeParams, SubscribeParams};
 use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcId, RpcResponse, MAX_RPC_FRAME_BYTES};
 
-use crate::dispatch::{build_initial_subscription_frames, notification_matches, Dispatcher};
+use crate::dispatch::{notification_matches, Dispatcher};
+use crate::maintenance::DaemonService;
 
 /// Default interval between socket-inode liveness checks (5 seconds detects deleted temp dirs promptly without overhead).
 pub const DEFAULT_WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -252,8 +253,11 @@ pub struct LocalDaemon {
     socket_path: PathBuf,
     #[cfg(unix)]
     bound_inode: (u64, u64),
-    dispatcher: Arc<Dispatcher>,
+    service: Arc<DaemonService>,
     task: Option<tokio::task::JoinHandle<()>>,
+    /// Database exclusive lock released strictly BEFORE `_lock` (`<socket>.lock`) on shutdown.
+    #[cfg(unix)]
+    _db_lock: Option<yunta_store::lock::DatabaseFileLock>,
     _lock: Option<DaemonLock>,
     stopped: bool,
 }
@@ -275,10 +279,21 @@ impl LocalDaemon {
         dispatcher: Arc<Dispatcher>,
         options: LocalDaemonOptions,
     ) -> Result<Self, std::io::Error> {
+        let service = DaemonService::ready(dispatcher);
+        Self::bind_with_service(socket_path, service, options).await
+    }
+
+    /// Acquires `<socket>.lock` exclusively and binds `socket_path` around an outer [`DaemonService`].
+    #[cfg(unix)]
+    pub async fn bind_with_service(
+        socket_path: PathBuf,
+        service: Arc<DaemonService>,
+        options: LocalDaemonOptions,
+    ) -> Result<Self, std::io::Error> {
         let meta = DaemonLockMetadata::current(
-            dispatcher.build_id(),
-            dispatcher.exe_path(),
-            dispatcher.exe_fingerprint(),
+            service.build_id(),
+            service.exe_path(),
+            service.exe_fingerprint(),
         );
         let lock = DaemonLock::try_acquire(&socket_path, &meta).map_err(|err| match err {
             DaemonBindError::AlreadyRunning(holder) => {
@@ -290,7 +305,7 @@ impl LocalDaemon {
             }
             DaemonBindError::Io(io_err) => io_err,
         })?;
-        Self::bind_with_lock(socket_path, lock, dispatcher, options).await
+        Self::bind_with_service_and_locks(socket_path, lock, None, service, options).await
     }
 
     /// Binds `socket_path` using a pre-acquired exclusive [`DaemonLock`], starts the accept loop,
@@ -300,6 +315,26 @@ impl LocalDaemon {
         socket_path: PathBuf,
         lock: DaemonLock,
         dispatcher: Arc<Dispatcher>,
+        options: LocalDaemonOptions,
+    ) -> Result<Self, std::io::Error> {
+        Self::bind_with_service_and_locks(
+            socket_path,
+            lock,
+            None,
+            DaemonService::ready(dispatcher),
+            options,
+        )
+        .await
+    }
+
+    /// Binds `socket_path` using pre-acquired [`DaemonLock`] and optional [`yunta_store::lock::DatabaseFileLock`]
+    /// around an outer [`DaemonService`] (Ready or Maintenance Mode).
+    #[cfg(unix)]
+    pub async fn bind_with_service_and_locks(
+        socket_path: PathBuf,
+        lock: DaemonLock,
+        db_lock: Option<yunta_store::lock::DatabaseFileLock>,
+        service: Arc<DaemonService>,
         options: LocalDaemonOptions,
     ) -> Result<Self, std::io::Error> {
         use futures_util::StreamExt;
@@ -320,9 +355,8 @@ impl LocalDaemon {
         let bound_meta = tokio::fs::symlink_metadata(&socket_path).await?;
         let bound_inode = (bound_meta.dev(), bound_meta.ino());
 
-        dispatcher.attach_self(&dispatcher);
-        let disp = Arc::clone(&dispatcher);
-        let mut shutdown_rx = disp.subscribe_shutdown();
+        let svc = Arc::clone(&service);
+        let mut shutdown_rx = svc.subscribe_shutdown();
         let sock_clone = socket_path.clone();
         let watchdog_period = if options.watchdog_interval.is_zero() {
             DEFAULT_WATCHDOG_INTERVAL
@@ -350,7 +384,7 @@ impl LocalDaemon {
             idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             idle_tick.tick().await;
             let mut idle_since: Option<Instant> = idle_window.map(|_| Instant::now());
-            let mut last_requests_total = disp.requests_total();
+            let mut last_requests_total = svc.requests_total();
 
             loop {
                 tokio::select! {
@@ -360,27 +394,27 @@ impl LocalDaemon {
                             .await
                             .is_ok_and(|m| (m.dev(), m.ino()) == bound_inode);
                         if !still_owned {
-                            disp.append_log("socket path missing or replaced; initiating graceful shutdown");
-                            disp.request_shutdown();
+                            svc.append_log("socket path missing or replaced; initiating graceful shutdown");
+                            svc.request_shutdown();
                             break;
                         }
                     }
                     _ = idle_tick.tick(), if idle_window.is_some() => {
-                        let reqs_now = disp.requests_total();
+                        let reqs_now = svc.requests_total();
                         let saw_rpc = reqs_now != last_requests_total;
                         last_requests_total = reqs_now;
 
                         let is_idle = !saw_rpc
-                            && disp.active_clients() == 0
-                            && disp.live_running_count() == 0
-                            && !disp.has_active_schedules()
-                            && !disp.has_active_web_sessions();
+                            && svc.active_clients() == 0
+                            && svc.live_running_count() == 0
+                            && !svc.has_active_schedules()
+                            && !svc.has_active_web_sessions();
                         if is_idle {
                             let since = *idle_since.get_or_insert_with(Instant::now);
                             if let Some(window) = idle_window {
                                 if since.elapsed() >= window {
-                                    disp.append_log("idle-exit window elapsed with zero active runs, clients, or schedules; shutting down");
-                                    disp.request_shutdown();
+                                    svc.append_log("idle-exit window elapsed with zero active runs, clients, or schedules; shutting down");
+                                    svc.request_shutdown();
                                     break;
                                 }
                             }
@@ -390,23 +424,23 @@ impl LocalDaemon {
                     }
                     accepted = listener.accept() => {
                         let Ok((stream, _)) = accepted else { break; };
-                        let disp_conn = Arc::clone(&disp);
-                        let client_guard = disp_conn.track_client();
+                        let svc_conn = Arc::clone(&svc);
+                        let client_guard = svc_conn.track_client();
                         idle_since = None;
                         tokio::spawn(async move {
                             let _client_guard = client_guard;
-                            let mut conn_shutdown = disp_conn.subscribe_shutdown();
+                            let mut conn_shutdown = svc_conn.subscribe_shutdown();
                             let (read_half, mut write_half) = stream.into_split();
                             let mut lines = FramedRead::new(
                                 read_half,
                                 LinesCodec::new_with_max_length(MAX_RPC_FRAME_BYTES),
                             );
-                            let mut notif_rx = disp_conn.subscribe_notifications();
+                            let mut notif_rx = svc_conn.subscribe_notifications();
                             let mut subscribed: HashSet<String> = HashSet::new();
                             let mut surface = Surface::Cli;
 
                             loop {
-                                if disp_conn.is_shutting_down() {
+                                if svc_conn.is_shutting_down() {
                                     break;
                                 }
                                 tokio::select! {
@@ -463,7 +497,7 @@ impl LocalDaemon {
                                                 let call_surface = pending_init
                                                     .as_ref()
                                                     .map_or(surface, |init| init.surface);
-                                                let resp = disp_conn.handle(req, call_surface).await;
+                                                let resp = svc_conn.handle(req, call_surface).await;
                                                 if resp.error.is_none() {
                                                     if let Some(init) = pending_init {
                                                         surface = init.surface;
@@ -485,7 +519,7 @@ impl LocalDaemon {
                                             break;
                                         }
                                         if let Some(sub) = post_subscribe {
-                                            let initial_frames = build_initial_subscription_frames(&disp_conn, &sub);
+                                            let initial_frames = svc_conn.build_initial_subscription_frames(&sub);
                                             for notif in initial_frames {
                                                 if write_json_line(&mut write_half, &notif).await.is_err() {
                                                     return;
@@ -517,8 +551,9 @@ impl LocalDaemon {
         Ok(Self {
             socket_path,
             bound_inode,
-            dispatcher,
+            service,
             task: Some(task),
+            _db_lock: db_lock,
             _lock: Some(lock),
             stopped: false,
         })
@@ -529,13 +564,19 @@ impl LocalDaemon {
         &self.socket_path
     }
 
-    /// Returns the underlying method [`Dispatcher`].
-    pub fn dispatcher(&self) -> &Arc<Dispatcher> {
-        &self.dispatcher
+    /// Returns the outer [`DaemonService`] router.
+    pub fn service(&self) -> &Arc<DaemonService> {
+        &self.service
+    }
+
+    /// Returns the active Ready [`Dispatcher`], or `None` while in Maintenance Mode.
+    pub fn ready_dispatcher(&self) -> Option<Arc<Dispatcher>> {
+        self.service.ready_dispatcher()
     }
 
     /// Stops the daemon accept loop, drains brief in-flight replies, safely removes its
-    /// Unix socket if still owned, flushes SQLite WAL, and releases `<socket>.lock`.
+    /// Unix socket if still owned, flushes SQLite WAL, releases `yunta.db.lock`, and
+    /// releases `<socket>.lock` strictly last.
     ///
     /// Cancellation-safe: `self.stopped` flips to `true` only after socket unlink and storage
     /// flush complete, so dropping a cancelled `stop()` task still cleans up via `Drop`.
@@ -543,7 +584,7 @@ impl LocalDaemon {
         if self.stopped {
             return;
         }
-        self.dispatcher.request_shutdown();
+        self.service.request_shutdown();
         if let Some(h) = self.task.take() {
             h.abort();
             // best-effort: wait for accept loop task cancellation before cleaning up.
@@ -551,17 +592,19 @@ impl LocalDaemon {
         }
         // Allow brief in-flight responses (such as the `daemon.stop` ack) to flush cleanly.
         for _ in 0..STOP_DRAIN_ATTEMPTS {
-            if self.dispatcher.active_clients() == 0 {
+            if self.service.active_clients() == 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(STOP_DRAIN_POLL_MS)).await;
         }
         #[cfg(unix)]
         remove_socket_if_owned(&self.socket_path, self.bound_inode);
-        self.dispatcher.audit().flush_async().await;
-        self.dispatcher.engine().flush_storage();
+        self.service.shutdown_and_flush_async().await;
         self.stopped = true;
-        // Release kernel lock LAST after socket unlink, audit flush, and WAL checkpoint complete.
+        // Release database exclusive lock strictly BEFORE `<socket>.lock` so any
+        // immediate handoff respawn waiting on `<socket>.lock` sees `yunta.db.lock` free.
+        #[cfg(unix)]
+        drop(self._db_lock.take());
         drop(self._lock.take());
     }
 }
@@ -572,14 +615,16 @@ impl Drop for LocalDaemon {
             return;
         }
         self.stopped = true;
-        self.dispatcher.request_shutdown();
+        self.service.request_shutdown();
         if let Some(h) = self.task.take() {
             h.abort();
         }
         #[cfg(unix)]
         remove_socket_if_owned(&self.socket_path, self.bound_inode);
-        self.dispatcher.audit().flush();
-        self.dispatcher.engine().flush_storage();
+        self.service.flush_sync();
+        // Release database lock strictly BEFORE `<socket>.lock`.
+        #[cfg(unix)]
+        drop(self._db_lock.take());
         drop(self._lock.take());
     }
 }

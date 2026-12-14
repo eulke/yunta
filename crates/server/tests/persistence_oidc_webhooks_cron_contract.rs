@@ -2286,6 +2286,7 @@ async fn oidc_pkce_scheme_favicon_remote_cron_and_restart_resume_contract() {
                 given_gates: BTreeMap::new(),
                 work_item_fingerprint: None,
                 effective_level: None,
+                spend_project: None,
             },
         })
         .unwrap();

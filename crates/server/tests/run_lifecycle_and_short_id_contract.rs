@@ -815,6 +815,7 @@ async fn run_ref_suffix_resolves_uniquely_and_fails_closed_on_ambiguity() {
             given_gates: BTreeMap::new(),
             work_item_fingerprint: None,
             effective_level: Some(0),
+            spend_project: None,
         },
     };
     engine.store_arc().append(&make_created(&run_a)).unwrap();

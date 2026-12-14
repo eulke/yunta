@@ -539,5 +539,5 @@ fn read_authoritative_before(engine: &Engine, base_branch: &str, rel_path: &str)
 }
 
 fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
-    ProtocolError::new(ErrorCode::Internal, Some("store"), err.to_string())
+    crate::engine::store_error_to_protocol(err)
 }

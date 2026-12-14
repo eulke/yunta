@@ -36,7 +36,6 @@
       "type": "string"
     },
     "NoteKey": {
-      "additionalProperties": false,
       "description": "Structured note identity referenced by `notes` failures and `note_answered`.",
       "properties": {
         "author": {

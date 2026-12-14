@@ -468,6 +468,7 @@ async fn target_transport_streams_live_unix_push_and_epoch_fences_daemon_switche
                                     build_id: None,
                                     exe_path: None,
                                     exe_fingerprint: None,
+                                    maintenance_reason: None,
                                 })
                                 .unwrap()
                             }

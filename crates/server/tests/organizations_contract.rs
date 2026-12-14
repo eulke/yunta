@@ -513,6 +513,7 @@ async fn gateway_injects_provider_key_publishes_jwks_and_adds_under_20ms_median(
                 given_gates: BTreeMap::new(),
                 work_item_fingerprint: None,
                 effective_level: None,
+                spend_project: None,
             },
         })
         .unwrap();

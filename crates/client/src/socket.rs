@@ -208,6 +208,7 @@ impl UnixSocketClient {
             build_id: None,
             exe_path: None,
             exe_fingerprint: None,
+            maintenance_reason: None,
         };
         let client = Self {
             inner: Arc::new(SocketClientInner {
@@ -446,6 +447,7 @@ pub const fn is_read_only_method(method: Method) -> bool {
             | Method::ConfigCheck
             | Method::DaemonStatus
             | Method::DaemonDiagnose
+            | Method::MigrationPlan
             | Method::TokenList
             | Method::ScheduleList
             | Method::EventsSince
