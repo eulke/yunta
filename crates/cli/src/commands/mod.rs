@@ -166,7 +166,7 @@ impl<'a> CommandCtx<'a> {
     }
 
     pub(crate) fn absolutize_local_path(&self, raw: &Path) -> PathBuf {
-        if self.is_remote_target() || raw.is_absolute() {
+        if cfg!(not(unix)) || self.is_remote_target() || raw.is_absolute() {
             return raw.to_path_buf();
         }
         let joined = std::env::current_dir()
@@ -180,7 +180,7 @@ impl<'a> CommandCtx<'a> {
     }
 
     pub(crate) fn absolutize_local_path_or_source(&self, raw: &str) -> String {
-        if self.is_remote_target() {
+        if cfg!(not(unix)) || self.is_remote_target() {
             return raw.to_string();
         }
         let trimmed = raw.trim();
