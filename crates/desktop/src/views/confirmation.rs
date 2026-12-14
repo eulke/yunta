@@ -17,19 +17,25 @@ use gpui::{
     SharedString, Window,
 };
 use surco_tokens::{RadiusStep, Space, TypeRole};
-use yunta_protocol::views::NoteDestination;
+use yunta_protocol::views::{MigrationSeverity, NoteDestination};
 
 use crate::actions::PRIMARY_MOD_LABEL;
 use crate::connection::DaemonConnection;
-use crate::theme::mono_font_family;
+use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::workspace::{
-    ConfirmationBlockReason, DesktopStore, OperationalState, PlanPlace, WindowOrigin,
-    CONFIRMATION_ARM_LOCK_MS,
+    format_migration_domain, format_migration_risk, ArmedMigrationConfirmation,
+    ConfirmationBlockReason, DesktopStore, PlanPlace, WindowOrigin, CONFIRMATION_ARM_LOCK_MS,
 };
 
 /// Confirmation sheet width in logical pixels (`520px`, scaled with active UI zoom).
 const SHEET_WIDTH_PX: f32 = 520.0;
+
+/// Wider confirmation sheet width in logical pixels for migration diff/SQL previews (`600px`).
+const MIGRATION_SHEET_WIDTH_PX: f32 = 600.0;
+
+/// Caps per-item preview lines in the Layer 2 modal so backup paths and action buttons stay visible.
+const MAX_MIGRATION_SHEET_PREVIEW_LINES: usize = 32;
 
 /// Top inset matching the unified titlebar height (`38px`, scaled with active UI zoom).
 const SHEET_TOP_INSET_PX: f32 = 38.0;
@@ -80,22 +86,27 @@ impl ConfirmationSheet {
         })
         .detach();
         cx.observe(&store, |this, store, cx| {
-            let (theme, arm_at) = {
+            let (theme, decision_arm_at, migration_arm_at) = {
                 let s = store.read(cx);
-                let at = s
+                let dec_at = s
                     .armed_confirmation
                     .as_ref()
                     .filter(|a| a.source_window == this.origin)
                     .map(|a| a.armed_at);
-                (s.theme, at)
+                let mig_at = s
+                    .armed_migration_confirmation
+                    .as_ref()
+                    .filter(|a| a.source_window == this.origin)
+                    .map(|a| a.armed_at);
+                (s.theme, dec_at, mig_at)
             };
             this.adjustment_input.update(cx, |inp, cx| {
                 inp.set_theme(theme);
-                if arm_at.is_none() && !inp.text().is_empty() {
+                if decision_arm_at.is_none() && !inp.text().is_empty() {
                     inp.clear(cx);
                 }
             });
-            if arm_at.is_none() {
+            if decision_arm_at.is_none() && migration_arm_at.is_none() {
                 this.lock_timer_armed_at = None;
                 this.last_block_reason = None;
                 this._lock_timer_task = None;
@@ -200,6 +211,50 @@ impl ConfirmationSheet {
         Ok(())
     }
 
+    /// Attempts to submit an armed migration confirmation after enforcing all Layer 2 safety gates.
+    pub fn try_submit_migration(
+        &mut self,
+        dialog_focused: bool,
+        is_repeat: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ConfirmationBlockReason> {
+        let now = Instant::now();
+        let arm = {
+            let store = self.store.read(cx);
+            match store.can_submit_migration_confirmation(
+                self.origin,
+                dialog_focused,
+                is_repeat,
+                now,
+            ) {
+                Ok(a) => a.clone(),
+                Err(reason) => {
+                    self.last_block_reason = Some(reason);
+                    cx.notify();
+                    return Err(reason);
+                }
+            }
+        };
+        self.last_block_reason = None;
+
+        let marked = self.store.update(cx, |s, cx| {
+            let ok = s.begin_submit_migration_confirmation();
+            cx.notify();
+            ok
+        });
+        if !marked {
+            self.last_block_reason = Some(ConfirmationBlockReason::AlreadySubmitting);
+            cx.notify();
+            return Err(ConfirmationBlockReason::AlreadySubmitting);
+        }
+
+        let ids: Vec<String> = arm.items.iter().map(|item| item.id.clone()).collect();
+        self.connection.update(cx, |conn, cx| {
+            conn.apply_migrations(ids, arm.include_advisory, arm.expected_revisions, cx);
+        });
+        Ok(())
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -209,11 +264,22 @@ impl ConfirmationSheet {
         let ks = &event.keystroke;
         if ks.key == "escape" {
             self.store.update(cx, |s, cx| {
+                let mut changed = false;
                 if s.armed_confirmation
                     .as_ref()
                     .is_some_and(|a| a.source_window == self.origin)
                 {
                     s.disarm_confirmation();
+                    changed = true;
+                }
+                if s.armed_migration_confirmation
+                    .as_ref()
+                    .is_some_and(|a| a.source_window == self.origin)
+                {
+                    s.disarm_migration_confirmation();
+                    changed = true;
+                }
+                if changed {
                     cx.notify();
                 }
             });
@@ -229,18 +295,398 @@ impl ConfirmationSheet {
         // Plain Enter NEVER confirms; only Cmd/Ctrl+Enter with dialog focus & non-repeat.
         if primary && ks.key == "enter" {
             let dialog_focused = self.is_dialog_focused(window, cx);
-            // best-effort: blocked submissions remain open with their visual gate indicator.
-            let _ = self.try_submit(dialog_focused, event.is_held, cx);
+            let is_migration_armed = self
+                .store
+                .read(cx)
+                .armed_migration_confirmation
+                .as_ref()
+                .is_some_and(|a| a.source_window == self.origin);
+            if is_migration_armed {
+                // best-effort: blocked submissions remain open with their visual gate indicator.
+                let _ = self.try_submit_migration(dialog_focused, event.is_held, cx);
+            } else {
+                // best-effort: blocked submissions remain open with their visual gate indicator.
+                let _ = self.try_submit(dialog_focused, event.is_held, cx);
+            }
             cx.stop_propagation();
         }
+    }
+
+    fn render_migration_sheet(
+        &mut self,
+        arm: ArmedMigrationConfirmation,
+        theme: DesktopTheme,
+        daemon_label: String,
+        is_admin: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        if !self.was_open {
+            if !self.is_dialog_focused(window, cx) {
+                if let Some(prev) = window.focused(cx) {
+                    self.previous_focus = Some(prev);
+                }
+            }
+            self.was_open = true;
+        }
+
+        let elapsed = Instant::now().saturating_duration_since(arm.armed_at);
+        let lock_remaining =
+            Duration::from_millis(CONFIRMATION_ARM_LOCK_MS).saturating_sub(elapsed);
+        if !lock_remaining.is_zero() && self.lock_timer_armed_at != Some(arm.armed_at) {
+            self.lock_timer_armed_at = Some(arm.armed_at);
+            let wait = lock_remaining;
+            self._lock_timer_task = Some(cx.spawn(async move |entity, cx| {
+                cx.background_executor().timer(wait).await;
+                // best-effort: refresh button enabled state once 400ms arm lock expires.
+                let _ = entity.update(cx, |_, cx| cx.notify());
+            }));
+        }
+
+        let dialog_focused = self.is_dialog_focused(window, cx);
+        let can_confirm = !arm.submitting && is_admin && lock_remaining.is_zero();
+        let has_blocking = arm
+            .items
+            .iter()
+            .any(|item| item.severity == MigrationSeverity::Blocking);
+        let item_count = arm.items.len();
+        let item_noun = if item_count == 1 {
+            "migration"
+        } else {
+            "migrations"
+        };
+        let heading = if has_blocking {
+            format!("Confirm blocking {item_noun} ({item_count})")
+        } else {
+            format!("Confirm config {item_noun} ({item_count})")
+        };
+
+        let store_cancel = self.store.clone();
+        let block_notice = self.last_block_reason.map(|reason| {
+            div()
+                .px(theme.space(Space::Sm))
+                .py(theme.space(Space::Xs))
+                .rounded(theme.radius(RadiusStep::Xs))
+                .bg(theme.tone_danger_bg())
+                .text_size(theme.type_px(TypeRole::Caption))
+                .text_color(theme.tone_danger_fg())
+                .child(reason.message())
+        });
+
+        let mut items_col = div()
+            .id("migration-confirm-items-scroll")
+            .max_h(theme.scaled(360.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(theme.space(Space::Sm));
+
+        for item in &arm.items {
+            let sev_label = match item.severity {
+                MigrationSeverity::Blocking => "blocking",
+                MigrationSeverity::Advisory => "advisory",
+            };
+            let dom_label = format_migration_domain(item.domain);
+            let risk_label = format_migration_risk(item.risk);
+            let backup_row = item.backup_path.as_ref().map(|bp| {
+                div()
+                    .px(theme.space(Space::Sm))
+                    .py(theme.space(Space::Xxs))
+                    .rounded(theme.radius(RadiusStep::Xs))
+                    .bg(theme.tone_info_bg())
+                    .font_family(mono_font_family())
+                    .text_size(theme.type_px(TypeRole::Caption))
+                    .text_color(theme.tone_info_fg())
+                    .child(SharedString::from(format!("Backup path: {bp}")))
+            });
+            let total_preview_lines = item.preview.lines().count();
+            let preview_lines: Vec<String> = item
+                .preview
+                .lines()
+                .take(MAX_MIGRATION_SHEET_PREVIEW_LINES)
+                .map(str::to_string)
+                .collect();
+            let omitted_lines = total_preview_lines.saturating_sub(preview_lines.len());
+            let preview_block = (!preview_lines.is_empty()).then(|| {
+                let mut pre = div()
+                    .p(theme.space(Space::Sm))
+                    .rounded(theme.radius(RadiusStep::Xs))
+                    .bg(theme.surface_base())
+                    .border_1()
+                    .border_color(theme.border_subtle())
+                    .font_family(mono_font_family())
+                    .text_size(theme.type_px(TypeRole::Caption))
+                    .flex()
+                    .flex_col();
+                for line in preview_lines {
+                    let fg = if line.starts_with('+') && !line.starts_with("+++") {
+                        theme.tone_success_fg()
+                    } else if line.starts_with('-') && !line.starts_with("---") {
+                        theme.tone_danger_fg()
+                    } else if line.starts_with("@@") {
+                        theme.tone_info_fg()
+                    } else {
+                        theme.ink_body()
+                    };
+                    pre = pre.child(div().text_color(fg).child(SharedString::from(line)));
+                }
+                if omitted_lines > 0 {
+                    let noun = if omitted_lines == 1 { "line" } else { "lines" };
+                    pre = pre.child(
+                        div()
+                            .pt(theme.space(Space::Xxs))
+                            .text_color(theme.ink_muted())
+                            .child(SharedString::from(format!(
+                                "... {omitted_lines} more {noun} omitted"
+                            ))),
+                    );
+                }
+                pre
+            });
+
+            items_col = items_col.child(
+                div()
+                    .p(theme.space(Space::Sm))
+                    .rounded(theme.radius(RadiusStep::Sm))
+                    .bg(theme.surface_raised())
+                    .border_1()
+                    .border_color(theme.border_subtle())
+                    .flex()
+                    .flex_col()
+                    .gap(theme.space(Space::Xs))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(theme.space(Space::Sm))
+                            .child(
+                                div()
+                                    .font_family(mono_font_family())
+                                    .text_size(theme.type_px(TypeRole::Label))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.ink_primary())
+                                    .child(SharedString::from(item.id.clone())),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono_font_family())
+                                    .text_size(theme.type_px(TypeRole::Caption))
+                                    .text_color(if item.severity == MigrationSeverity::Blocking {
+                                        theme.tone_warning_fg()
+                                    } else {
+                                        theme.tone_info_fg()
+                                    })
+                                    .child(SharedString::from(format!(
+                                        "{sev_label} | {dom_label} | {risk_label}"
+                                    ))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono_font_family())
+                            .text_size(theme.type_px(TypeRole::Caption))
+                            .text_color(theme.ink_muted())
+                            .child(SharedString::from(format!("Target: {}", item.target))),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.type_px(TypeRole::Label))
+                            .text_color(theme.ink_body())
+                            .child(SharedString::from(item.summary.clone())),
+                    )
+                    .children(backup_row)
+                    .children(preview_block),
+            );
+        }
+
+        let signature_line = format!("Admin migration apply | {daemon_label}");
+
+        div()
+            .id("migration-confirmation-scrim")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(theme.surface_scrim())
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(theme.scaled(SHEET_TOP_INSET_PX))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .id("migration-confirmation-dialog")
+                    .track_focus(&self.dialog_focus)
+                    .w(theme.scaled(MIGRATION_SHEET_WIDTH_PX))
+                    .flex()
+                    .flex_col()
+                    .rounded_b(theme.radius(RadiusStep::Lg))
+                    .bg(theme.surface_overlay())
+                    .border_1()
+                    .border_color(if dialog_focused {
+                        theme.border_focus()
+                    } else {
+                        theme.border_default()
+                    })
+                    .shadow(theme.shadow(theme.tokens.shadows.lg))
+                    .p(theme.space(Space::Lg))
+                    .gap(theme.space(Space::Md))
+                    .on_key_down(cx.listener(Self::handle_key_down))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(theme.type_px(TypeRole::Title3))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.ink_primary())
+                                    .child(SharedString::from(heading)),
+                            )
+                            .child(
+                                div()
+                                    .id("migration-confirm-close-x")
+                                    .cursor_pointer()
+                                    .text_size(theme.type_px(TypeRole::Body))
+                                    .text_color(theme.ink_muted())
+                                    .child("×")
+                                    .on_click(move |_, _, cx| {
+                                        store_cancel.update(cx, |s, cx| {
+                                            s.disarm_migration_confirmation();
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .border_t_1()
+                            .border_color(theme.border_subtle())
+                            .pt(theme.space(Space::Sm))
+                            .flex()
+                            .flex_col()
+                            .gap(theme.space(Space::Sm))
+                            .child(items_col)
+                            .children(block_notice)
+                            .child(
+                                div()
+                                    .font_family(mono_font_family())
+                                    .text_size(theme.type_px(TypeRole::Caption))
+                                    .text_color(theme.ink_muted())
+                                    .child(SharedString::from(signature_line)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .border_t_1()
+                            .border_color(theme.border_subtle())
+                            .pt(theme.space(Space::Md))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(theme.type_px(TypeRole::Caption))
+                                    .text_color(theme.ink_muted())
+                                    .child(if !lock_remaining.is_zero() {
+                                        SharedString::from(format!(
+                                            "Safety lock active ({CONFIRMATION_ARM_LOCK_MS}ms)..."
+                                        ))
+                                    } else {
+                                        SharedString::from(format!(
+                                            "Enter never submits; use Confirm or {PRIMARY_MOD_LABEL}+Enter"
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(theme.space(Space::Sm))
+                                    .child(
+                                        div()
+                                            .id("migration-confirm-back-btn")
+                                            .cursor_pointer()
+                                            .px(theme.space(Space::Md))
+                                            .py(theme.space(Space::Xs))
+                                            .rounded(theme.radius(RadiusStep::Sm))
+                                            .border_1()
+                                            .border_color(theme.border_default())
+                                            .bg(theme.surface_base())
+                                            .hover(|s| s.bg(theme.control_highlight()))
+                                            .text_size(theme.type_px(TypeRole::Body))
+                                            .text_color(theme.ink_primary())
+                                            .child("Back (Esc)")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.store.update(cx, |s, cx| {
+                                                    s.disarm_migration_confirmation();
+                                                    cx.notify();
+                                                });
+                                                this.restore_previous_focus(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("migration-confirm-apply-btn")
+                                            .cursor_pointer()
+                                            .px(theme.space(Space::Md))
+                                            .py(theme.space(Space::Xs))
+                                            .rounded(theme.radius(RadiusStep::Sm))
+                                            .bg(if can_confirm {
+                                                theme.control_primary_bg()
+                                            } else {
+                                                theme.surface_subtle()
+                                            })
+                                            .text_size(theme.type_px(TypeRole::Body))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(if can_confirm {
+                                                theme.control_primary_ink()
+                                            } else {
+                                                theme.ink_disabled()
+                                            })
+                                            .child(if arm.submitting {
+                                                SharedString::from("Applying...")
+                                            } else {
+                                                SharedString::from(format!(
+                                                    "Confirm & Apply ({PRIMARY_MOD_LABEL}+Enter)"
+                                                ))
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                window.focus(&this.dialog_focus, cx);
+                                                // best-effort: blocked submissions remain open.
+                                                let _ = this.try_submit_migration(true, false, cx);
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 }
 
 impl Render for ConfirmationSheet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (theme, arm_opt, daemon_label, is_readonly, dec_open, unanswered_req, proof_files) = {
+        let (
+            theme,
+            arm_opt,
+            mig_arm_opt,
+            daemon_label,
+            is_readonly,
+            is_admin,
+            dec_open,
+            unanswered_req,
+            proof_files,
+        ) = {
             let s = self.store.read(cx);
             let arm = s.armed_confirmation.clone();
+            let mig_arm = s.armed_migration_confirmation.clone();
             let (dec_open, unanswered, proofs) = arm
                 .as_ref()
                 .map(|a| {
@@ -260,14 +706,26 @@ impl Render for ConfirmationSheet {
             (
                 s.theme,
                 arm,
+                mig_arm,
                 s.active_daemon.label.clone(),
-                matches!(s.operational_state, OperationalState::ReadOnly(_)),
+                s.is_read_only(),
+                s.is_admin(),
                 dec_open,
                 unanswered,
                 proofs,
             )
         };
         let Some(arm) = arm_opt.filter(|a| a.source_window == self.origin) else {
+            if let Some(mig_arm) = mig_arm_opt.filter(|a| a.source_window == self.origin) {
+                return self.render_migration_sheet(
+                    mig_arm,
+                    theme,
+                    daemon_label,
+                    is_admin,
+                    window,
+                    cx,
+                );
+            }
             if self.was_open {
                 self.was_open = false;
                 self.restore_previous_focus(window, cx);
@@ -704,7 +1162,9 @@ impl Render for ConfirmationSheet {
                                     .text_size(theme.type_px(TypeRole::Caption))
                                     .text_color(theme.ink_muted())
                                     .child(if !lock_remaining.is_zero() {
-                                        SharedString::from("Safety lock active (400ms)...")
+                                        SharedString::from(format!(
+                                            "Safety lock active ({CONFIRMATION_ARM_LOCK_MS}ms)..."
+                                        ))
                                     } else {
                                         SharedString::from(format!(
                                             "Enter never submits; use Confirm or {PRIMARY_MOD_LABEL}+Enter"

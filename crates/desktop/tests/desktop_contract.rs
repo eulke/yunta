@@ -2481,3 +2481,2974 @@ async fn target_desktop_transport_handshakes_desktop_surface_and_sends_exact_wir
 
     server.abort();
 }
+
+#[gpui::test]
+async fn gpui_maintenance_mode_refresh_stays_connected_skips_run_list_and_layer2_apply_recovers(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    use yunta_desktop::workspace::ConnectionState;
+    use yunta_desktop::{ConfigScope, FactorySection};
+    use yunta_protocol::error::ErrorCode;
+    use yunta_protocol::methods::Role;
+    use yunta_protocol::views::{
+        AppliedMigrationView, DaemonStatusView, MigrationApplyResult, MigrationDomain,
+        MigrationPlanView, MigrationRisk, MigrationSeverity, PendingMigrationView,
+    };
+
+    // Maintenance state machine:
+    //   2 = 2 blocking items pending (store.schema.repair + store.policy.recovery)
+    //   1 = 1 blocking item remaining after partial apply (maintenance still active)
+    //   0 = ready (maintenance cleared)
+    struct MaintenanceTransport {
+        stage: Arc<AtomicU8>,
+        fail_next_apply_conflict: Arc<AtomicBool>,
+        calls: Arc<std::sync::Mutex<Vec<(Method, Value)>>>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl DesktopTransport for MaintenanceTransport {
+        fn connected_role(&self) -> Option<Role> {
+            Some(Role::Admin)
+        }
+
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            params: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            let stage = Arc::clone(&self.stage);
+            let fail_conflict = Arc::clone(&self.fail_next_apply_conflict);
+            let calls = Arc::clone(&self.calls);
+            let notify = Arc::clone(&self.notify);
+            Box::pin(async move {
+                calls.lock().unwrap().push((method, params.clone()));
+                notify.notify_waiters();
+                let cur_stage = stage.load(Ordering::Acquire);
+                let is_maint = cur_stage > 0;
+                let item_schema = PendingMigrationView {
+                    id: "store.schema.repair".to_string(),
+                    domain: MigrationDomain::StoreSchema,
+                    severity: MigrationSeverity::Blocking,
+                    risk: MigrationRisk::SchemaRepair,
+                    target: "yunta.db".to_string(),
+                    summary: "Repair missing column runs.open_findings".to_string(),
+                    preview: "ALTER TABLE runs ADD COLUMN open_findings INTEGER;".to_string(),
+                    backup_path: Some("/tmp/yunta-backups/yunta.db.bak".to_string()),
+                    reversible: true,
+                    expected_revision: Some("rev-schema-1".to_string()),
+                };
+                let item_policy = PendingMigrationView {
+                    id: "store.policy.recovery".to_string(),
+                    domain: MigrationDomain::PolicyState,
+                    severity: MigrationSeverity::Blocking,
+                    risk: MigrationRisk::PolicyReset,
+                    target: "policy.db".to_string(),
+                    summary: "Rebuild cached organization policy state".to_string(),
+                    preview: "REBUILD POLICY CACHE;".to_string(),
+                    backup_path: Some("/tmp/yunta-backups/policy.bak".to_string()),
+                    reversible: true,
+                    expected_revision: Some("rev-policy-1".to_string()),
+                };
+                match method {
+                    Method::DaemonStatus => Ok(serde_json::to_value(DaemonStatusView {
+                        version: "0.1.0".to_string(),
+                        uptime_secs: 12,
+                        sandbox_backend: "seatbelt".to_string(),
+                        live_runs: 0,
+                        waiting_runs: 0,
+                        socket_path: "/tmp/maint.sock".to_string(),
+                        build_id: None,
+                        exe_path: None,
+                        exe_fingerprint: None,
+                        instance_id: None,
+                        active_clients: 1,
+                        failed_deliveries: 0,
+                        maintenance_reason: is_maint.then(|| {
+                            "schema drift: table runs missing column open_findings".to_string()
+                        }),
+                    })
+                    .unwrap()),
+                    Method::MigrationPlan => {
+                        let items = match cur_stage {
+                            2 => vec![item_schema, item_policy],
+                            1 => vec![item_policy],
+                            _ => Vec::new(),
+                        };
+                        Ok(serde_json::to_value(MigrationPlanView {
+                            ready: !is_maint,
+                            maintenance_mode: is_maint,
+                            schema_version: 7,
+                            supported_schema_version: 7,
+                            projection_version: 1,
+                            supported_projection_version: 1,
+                            items,
+                        })
+                        .unwrap())
+                    }
+                    Method::MigrationApply => {
+                        if fail_conflict.swap(false, Ordering::AcqRel) {
+                            return Err(ProtocolError::new(
+                                ErrorCode::Conflict,
+                                Some("stale_revision"),
+                                "migration revision changed on disk",
+                            ));
+                        }
+                        let ids: Vec<String> = params["ids"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if cur_stage == 2 && ids == vec!["store.schema.repair".to_string()] {
+                            stage.store(1, Ordering::Release);
+                            Ok(serde_json::to_value(MigrationApplyResult {
+                                ok: true,
+                                applied: vec![AppliedMigrationView {
+                                    id: "store.schema.repair".to_string(),
+                                    domain: MigrationDomain::StoreSchema,
+                                    backup_path: Some(
+                                        "/tmp/yunta-backups/yunta.db.bak".to_string(),
+                                    ),
+                                    detail: "added missing column runs.open_findings".to_string(),
+                                }],
+                                remaining: vec![item_policy],
+                                maintenance_cleared: false,
+                            })
+                            .unwrap())
+                        } else {
+                            stage.store(0, Ordering::Release);
+                            Ok(serde_json::to_value(MigrationApplyResult {
+                                ok: true,
+                                applied: vec![AppliedMigrationView {
+                                    id: "store.policy.recovery".to_string(),
+                                    domain: MigrationDomain::PolicyState,
+                                    backup_path: Some("/tmp/yunta-backups/policy.bak".to_string()),
+                                    detail: "rebuilt organization policy cache".to_string(),
+                                }],
+                                remaining: Vec::new(),
+                                maintenance_cleared: true,
+                            })
+                            .unwrap())
+                        }
+                    }
+                    Method::RunList | Method::WorkflowList | Method::ProjectList => {
+                        assert!(
+                            !is_maint,
+                            "refresh_all must skip {method:?} while daemon is in maintenance mode"
+                        );
+                        Ok(json!({ "items": [], "next_cursor": null }))
+                    }
+                    Method::ConfigGet | Method::PolicyStatus => {
+                        assert!(
+                            !is_maint,
+                            "Settings and partial migration apply must never invoke {method:?} during maintenance mode"
+                        );
+                        Ok(json!({ "ok": true }))
+                    }
+                    _ => Ok(json!({ "ok": true })),
+                }
+            })
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let stage = Arc::new(AtomicU8::new(2));
+    let fail_conflict = Arc::new(AtomicBool::new(false));
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let transport: Arc<dyn DesktopTransport> = Arc::new(MaintenanceTransport {
+        stage: Arc::clone(&stage),
+        fail_next_apply_conflict: Arc::clone(&fail_conflict),
+        calls: Arc::clone(&recorded),
+        notify: Arc::clone(&notify),
+    });
+    let live_opt = DaemonOption {
+        id: "local:/tmp/maint.sock".to_string(),
+        label: "maint-local".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+
+    let (store, connection) = cx.update(|cx| {
+        cx.bind_keys(build_keybindings());
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                live_opt.clone(),
+                vec![live_opt],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            )
+        });
+        let connection =
+            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
+        (store, connection)
+    });
+
+    let main_handle =
+        cx.add_window(|window, cx| MainWindow::new(store.clone(), connection.clone(), window, cx));
+    let mut main_cx = VisualTestContext::from_window(main_handle.into(), cx);
+
+    // Wait for initial Maintenance Mode refresh_all to finish.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        let ready = store.read_with(&main_cx, |s, _| {
+            s.connection_state == ConnectionState::Connected && s.migration_plan.is_some()
+        });
+        if ready {
+            break;
+        }
+        assert!(Instant::now() < deadline, "maintenance refresh timed out");
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+
+    // Verify Maintenance Mode stays Connected, records connected_role, skips RunList, and blocks Settings RPCs.
+    store.read_with(&main_cx, |s, _| {
+        assert_eq!(s.connection_state, ConnectionState::Connected);
+        assert_eq!(s.connected_role, Some(Role::Admin));
+        assert!(s
+            .maintenance_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("open_findings")));
+        let plan = s.migration_plan.as_ref().expect("migration plan loaded");
+        assert!(plan.maintenance_mode);
+        assert_eq!(plan.items.len(), 2);
+    });
+    // Opening Settings during Maintenance Mode (both uncached and with a pre-cached editor)
+    // must pause editing cleanly without firing ConfigGet, PolicyStatus, ConfigSave, or ProjectInit.
+    store.update(&mut main_cx, |s, cx| {
+        s.open_factory_tab(FactorySection::Settings);
+        s.config_editors.insert(
+            ConfigScope::Project,
+            yunta_desktop::workspace::ConfigScopeEditorState::from_source_view(
+                ConfigScope::Project,
+                yunta_protocol::views::ConfigSourceView {
+                    scope: "project".to_string(),
+                    source: "runners: {}\n".to_string(),
+                    revision: Some("rev-cached-before-maint".to_string()),
+                },
+            ),
+        );
+        assert!(
+            !s.can_edit_config(ConfigScope::Project),
+            "cached Project config must be non-editable while daemon is in maintenance mode"
+        );
+        cx.notify();
+    });
+    connection.update(&mut main_cx, |c, cx| {
+        c.load_config_scope(ConfigScope::Project, cx);
+        c.load_config_scope(ConfigScope::Organization, cx);
+        c.save_config_scope(
+            ConfigScope::Project,
+            "runners:\n  builder: {}\n".to_string(),
+            yunta_protocol::views::ExpectedRevision::Absent,
+            cx,
+        );
+        c.init_project(false, cx);
+    });
+    main_cx.run_until_parked();
+    {
+        let calls = recorded.lock().unwrap();
+        assert_eq!(
+            calls.first().map(|(m, _)| *m),
+            Some(Method::DaemonStatus),
+            "refresh_all must invoke DaemonStatus first"
+        );
+        assert!(calls.iter().any(|(m, _)| *m == Method::MigrationPlan));
+        assert!(!calls.iter().any(|(m, _)| *m == Method::RunList));
+        assert!(!calls.iter().any(|(m, _)| *m == Method::WorkflowList));
+        assert!(!calls.iter().any(|(m, _)| *m == Method::ConfigGet));
+        assert!(!calls.iter().any(|(m, _)| *m == Method::PolicyStatus));
+        assert!(!calls.iter().any(|(m, _)| *m == Method::ConfigSave));
+        assert!(!calls.iter().any(|(m, _)| *m == Method::ProjectInit));
+    }
+
+    // Verify `apply_migration_plan` (used by `refresh_all` / `Cmd+R`) disarms stale confirmations
+    // whenever an armed item's preview, backup path, or expected revision changes.
+    let stale_item = store.read_with(&main_cx, |s, _| {
+        let mut item = s.migration_plan.as_ref().unwrap().items[0].clone();
+        item.expected_revision = Some("rev-outdated".to_string());
+        item
+    });
+    store.update(&mut main_cx, |s, cx| {
+        s.arm_migration_confirmation(vec![stale_item], false, WindowOrigin::Main, Instant::now());
+        assert!(s.armed_migration_confirmation.is_some());
+        cx.notify();
+    });
+    let plan_calls_before_refresh = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, _)| *m == Method::MigrationPlan)
+        .count();
+    connection.update(&mut main_cx, |c, cx| c.refresh_all(cx));
+    let deadline_stale = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        let disarmed = store.read_with(&main_cx, |s, _| s.armed_migration_confirmation.is_none())
+            && recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _)| *m == Method::MigrationPlan)
+                .count()
+                > plan_calls_before_refresh;
+        if disarmed {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_stale,
+            "refresh_all failed to disarm stale migration confirmation"
+        );
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+
+    // Arm Layer 2 migration confirmation and verify all safety gates (including DaemonSwitched).
+    let all_items = store.read_with(&main_cx, |s, _| {
+        s.migration_plan.as_ref().unwrap().items.clone()
+    });
+    let t0 = Instant::now();
+    store.update(&mut main_cx, |s, cx| {
+        s.open_factory_tab(FactorySection::Migrations);
+        s.arm_migration_confirmation(all_items.clone(), false, WindowOrigin::Main, t0);
+        cx.notify();
+    });
+    main_cx.run_until_parked();
+
+    let after_lock = t0 + Duration::from_millis(CONFIRMATION_ARM_LOCK_MS + 20);
+    store.read_with(&main_cx, |s, _| {
+        assert_eq!(
+            s.can_submit_migration_confirmation(WindowOrigin::TearOff(1), true, false, after_lock),
+            Err(ConfirmationBlockReason::WrongSourceWindow)
+        );
+        assert_eq!(
+            s.can_submit_migration_confirmation(WindowOrigin::Main, false, false, after_lock),
+            Err(ConfirmationBlockReason::FocusOutsideDialog)
+        );
+        assert_eq!(
+            s.can_submit_migration_confirmation(WindowOrigin::Main, true, true, after_lock),
+            Err(ConfirmationBlockReason::KeyRepeatIgnored)
+        );
+        assert_eq!(
+            s.can_submit_migration_confirmation(WindowOrigin::Main, true, false, t0),
+            Err(ConfirmationBlockReason::ArmLockActive)
+        );
+        assert!(s
+            .can_submit_migration_confirmation(WindowOrigin::Main, true, false, after_lock)
+            .is_ok());
+    });
+    store.update(&mut main_cx, |s, _| {
+        let orig_id = s.active_daemon.id.clone();
+        s.active_daemon.id = "remote:https://other.example".to_string();
+        assert_eq!(
+            s.can_submit_migration_confirmation(WindowOrigin::Main, true, false, after_lock),
+            Err(ConfirmationBlockReason::DaemonSwitched)
+        );
+        s.active_daemon.id = orig_id;
+    });
+
+    // 1. CAS Conflict on migration.apply must disarm the Layer 2 sheet and reload migration.plan.
+    let past = Instant::now() - Duration::from_millis(CONFIRMATION_ARM_LOCK_MS + 50);
+    let first_only = vec![all_items[0].clone()];
+    fail_conflict.store(true, Ordering::Release);
+    store.update(&mut main_cx, |s, cx| {
+        s.arm_migration_confirmation(first_only.clone(), false, WindowOrigin::Main, past);
+        cx.notify();
+    });
+    let sheet = main_handle
+        .read_with(&main_cx, |view, _| view.confirmation.clone())
+        .unwrap();
+    let plan_calls_before_conflict = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, _)| *m == Method::MigrationPlan)
+        .count();
+    sheet.update(&mut main_cx, |sh, cx| {
+        sh.try_submit_migration(true, false, cx)
+            .expect("submit passes gates before server Conflict");
+    });
+    let deadline_conflict = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        let disarmed_and_reloaded = store.read_with(&main_cx, |s, _| {
+            s.armed_migration_confirmation.is_none()
+                && s.status_notice.as_ref().is_some_and(|n| n.is_error)
+        }) && recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| *m == Method::MigrationPlan)
+            .count()
+            > plan_calls_before_conflict;
+        if disarmed_and_reloaded {
+            break;
+        }
+        assert!(Instant::now() < deadline_conflict, "CAS conflict handling timed out");
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+
+    // 2. Partial blocking migration apply (`maintenance_cleared == false`) must NOT invoke ConfigGet
+    //    and must preserve its success status notice while keeping Maintenance Mode active.
+    store.update(&mut main_cx, |s, cx| {
+        s.arm_migration_confirmation(first_only, false, WindowOrigin::Main, past);
+        cx.notify();
+    });
+    sheet.update(&mut main_cx, |sh, cx| {
+        sh.try_submit_migration(true, false, cx)
+            .expect("partial blocking migration passes gates");
+    });
+    let deadline_partial = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        let done_partial = store.read_with(&main_cx, |s, _| {
+            s.migration_plan
+                .as_ref()
+                .is_some_and(|p| p.items.len() == 1 && p.items[0].id == "store.policy.recovery")
+        });
+        if done_partial {
+            break;
+        }
+        assert!(Instant::now() < deadline_partial, "partial blocking apply timed out");
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+    store.read_with(&main_cx, |s, _| {
+        assert!(s.maintenance_reason.is_some());
+        let notice = s.status_notice.as_ref().expect("partial apply success notice");
+        assert!(!notice.is_error, "partial apply notice must not be clobbered by error: {}", notice.message);
+        assert!(notice.message.contains("Applied 1 migration"));
+    });
+    assert!(
+        !recorded.lock().unwrap().iter().any(|(m, _)| *m == Method::ConfigGet),
+        "partial apply in maintenance mode must never fire ConfigGet"
+    );
+
+    // 3. Final blocking migration via REAL keyboard events: plain Enter must NEVER confirm;
+    //    Cmd/Ctrl+Enter with dialog focus after 400ms lock submits and clears maintenance mode!
+    let remaining_items = store.read_with(&main_cx, |s, _| {
+        s.migration_plan.as_ref().unwrap().items.clone()
+    });
+    store.update(&mut main_cx, |s, cx| {
+        s.arm_migration_confirmation(remaining_items, false, WindowOrigin::Main, past);
+        cx.notify();
+    });
+    main_cx.update_window(main_handle.into(), |_, window, cx| {
+        sheet.update(cx, |sh, cx| sh.focus_dialog(window, cx));
+    }).unwrap();
+    main_cx.run_until_parked();
+
+    let apply_count_before_keys = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, _)| *m == Method::MigrationApply)
+        .count();
+    main_cx.simulate_keystrokes("enter");
+    main_cx.run_until_parked();
+    assert_eq!(
+        recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| *m == Method::MigrationApply)
+            .count(),
+        apply_count_before_keys,
+        "plain Enter must NEVER confirm a Layer 2 migration sheet"
+    );
+    assert!(store.read_with(&main_cx, |s, _| s.armed_migration_confirmation.is_some()));
+
+    #[cfg(target_os = "macos")]
+    main_cx.simulate_keystrokes("cmd-enter");
+    #[cfg(not(target_os = "macos"))]
+    main_cx.simulate_keystrokes("ctrl-enter");
+
+    // Wait for `migration.apply` + automatic post-clear `refresh_all` (`RunList`) to complete.
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        let cleared = store.read_with(&main_cx, |s, _| {
+            s.maintenance_reason.is_none()
+                && s.connection_state == ConnectionState::Connected
+                && recorded.lock().unwrap().iter().any(|(m, _)| *m == Method::RunList)
+        });
+        if cleared {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline2,
+            "migration.apply recovery refresh timed out"
+        );
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+
+    store.read_with(&main_cx, |s, _| {
+        assert_eq!(s.connection_state, ConnectionState::Connected);
+        assert!(s.maintenance_reason.is_none());
+        assert!(s.armed_migration_confirmation.is_none());
+        assert!(s
+            .migration_plan
+            .as_ref()
+            .is_some_and(|p| p.ready && !p.maintenance_mode && p.items.is_empty()));
+        assert!(
+            s.status_notice
+                .as_ref()
+                .is_some_and(|n| !n.is_error && n.message.contains("maintenance mode cleared")),
+            "post-clear refresh_all must preserve the maintenance-cleared status notice"
+        );
+    });
+}
+
+#[gpui::test]
+async fn gpui_maintenance_5s_poll_auto_recovers_and_stops_on_auth_failure(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+    use yunta_desktop::workspace::ConnectionState;
+    use yunta_protocol::error::ErrorCode;
+    use yunta_protocol::methods::Role;
+    use yunta_protocol::views::{
+        DaemonStatusView, MigrationDomain, MigrationPlanView, MigrationRisk, MigrationSeverity,
+        PendingMigrationView,
+    };
+
+    // mode: 0 = maintenance, 1 = recovered externally, 2 = 401 unauthenticated
+    struct PollTransport {
+        mode: Arc<AtomicU8>,
+        status_polls: Arc<AtomicUsize>,
+        run_list_called: Arc<AtomicBool>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl DesktopTransport for PollTransport {
+        fn connected_role(&self) -> Option<Role> {
+            Some(Role::Admin)
+        }
+
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            _params: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            let mode = Arc::clone(&self.mode);
+            let status_polls = Arc::clone(&self.status_polls);
+            let run_list_called = Arc::clone(&self.run_list_called);
+            let notify = Arc::clone(&self.notify);
+            Box::pin(async move {
+                let m = mode.load(Ordering::Acquire);
+                let out = match method {
+                    Method::DaemonStatus => {
+                        status_polls.fetch_add(1, Ordering::SeqCst);
+                        if m == 2 {
+                            Err(ProtocolError::new(
+                                ErrorCode::Unauthenticated,
+                                Some("token_expired"),
+                                "bearer token expired",
+                            ))
+                        } else {
+                            Ok(serde_json::to_value(DaemonStatusView {
+                                version: "0.1.0".to_string(),
+                                uptime_secs: 20,
+                                sandbox_backend: "seatbelt".to_string(),
+                                live_runs: 0,
+                                waiting_runs: 0,
+                                socket_path: "/tmp/poll.sock".to_string(),
+                                build_id: None,
+                                exe_path: None,
+                                exe_fingerprint: None,
+                                instance_id: None,
+                                active_clients: 1,
+                                failed_deliveries: 0,
+                                maintenance_reason: (m == 0)
+                                    .then(|| "projection rebuild required".to_string()),
+                            })
+                            .unwrap())
+                        }
+                    }
+                    Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
+                        ready: m == 1,
+                        maintenance_mode: m == 0,
+                        schema_version: 7,
+                        supported_schema_version: 7,
+                        projection_version: 1,
+                        supported_projection_version: 1,
+                        items: if m == 0 {
+                            vec![PendingMigrationView {
+                                id: "store.projections.rebuild".to_string(),
+                                domain: MigrationDomain::StoreProjections,
+                                severity: MigrationSeverity::Blocking,
+                                risk: MigrationRisk::DerivedRebuild,
+                                target: "yunta.db".to_string(),
+                                summary: "Rebuild projections".to_string(),
+                                preview: "REBUILD PROJECTIONS;".to_string(),
+                                backup_path: None,
+                                reversible: true,
+                                expected_revision: None,
+                            }]
+                        } else {
+                            Vec::new()
+                        },
+                    })
+                    .unwrap()),
+                    Method::RunList => {
+                        run_list_called.store(true, Ordering::Release);
+                        Ok(json!({ "items": [], "next_cursor": null }))
+                    }
+                    Method::WorkflowList | Method::ProjectList => {
+                        Ok(json!({ "items": [], "next_cursor": null }))
+                    }
+                    _ => Ok(json!({ "ok": true })),
+                };
+                notify.notify_waiters();
+                out
+            })
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mode = Arc::new(AtomicU8::new(0));
+    let status_polls = Arc::new(AtomicUsize::new(0));
+    let run_list_called = Arc::new(AtomicBool::new(false));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let transport: Arc<dyn DesktopTransport> = Arc::new(PollTransport {
+        mode: Arc::clone(&mode),
+        status_polls: Arc::clone(&status_polls),
+        run_list_called: Arc::clone(&run_list_called),
+        notify: Arc::clone(&notify),
+    });
+    let opt = DaemonOption {
+        id: "local:/tmp/poll.sock".to_string(),
+        label: "poll-local".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+    let (store, connection) = cx.update(|cx| {
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                opt.clone(),
+                vec![opt],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            )
+        });
+        let conn =
+            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
+        (store, conn)
+    });
+
+    // Wait for initial Maintenance Mode refresh.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        if store.read_with(cx, |s, _| {
+            s.maintenance_reason.is_some() && s.migration_plan.is_some()
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "initial poll maintenance refresh timed out");
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+
+    // Arm a migration confirmation, then simulate external CLI recovery and advance GPUI's test clock.
+    let items = store.read_with(cx, |s, _| s.migration_plan.as_ref().unwrap().items.clone());
+    store.update(cx, |s, _| {
+        s.arm_migration_confirmation(items, false, WindowOrigin::Main, Instant::now());
+    });
+    mode.store(1, Ordering::Release);
+    cx.background_executor.advance_clock(Duration::from_secs(6));
+
+    let deadline_rec = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        if run_list_called.load(Ordering::Acquire)
+            && store.read_with(cx, |s, _| s.maintenance_reason.is_none())
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline_rec, "5s maintenance auto-recovery poll timed out");
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+    store.read_with(cx, |s, _| {
+        assert_eq!(s.connection_state, ConnectionState::Connected);
+        assert!(s.maintenance_reason.is_none());
+        assert!(
+            s.armed_migration_confirmation.is_none(),
+            "external maintenance recovery must disarm stale migration confirmation"
+        );
+    });
+
+    // Phase 2: re-enter Maintenance Mode, then fail the next poll with Unauthenticated -> must stop polling.
+    mode.store(0, Ordering::Release);
+    connection.update(cx, |c, cx| c.refresh_all(cx));
+    let deadline_re = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        if store.read_with(cx, |s, _| s.maintenance_reason.is_some()) {
+            break;
+        }
+        assert!(Instant::now() < deadline_re, "re-entering maintenance mode timed out");
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+    mode.store(2, Ordering::Release);
+    cx.background_executor.advance_clock(Duration::from_secs(6));
+    let deadline_auth = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        if store.read_with(cx, |s, _| {
+            matches!(s.connection_state, ConnectionState::Disconnected(_))
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline_auth, "401 maintenance poll disconnect timed out");
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+    let polls_after_401 = status_polls.load(Ordering::SeqCst);
+    cx.background_executor.advance_clock(Duration::from_secs(12));
+    cx.run_until_parked();
+    assert_eq!(
+        status_polls.load(Ordering::SeqCst),
+        polls_after_401,
+        "maintenance poll must stop after Unauthenticated error instead of looping every 5s"
+    );
+}
+
+#[gpui::test]
+async fn gpui_connected_role_gating_admin_vs_runner_vs_non_writer_roles_and_org_policy_status(
+    cx: &mut TestAppContext,
+) {
+    use std::collections::BTreeMap;
+    use yunta_desktop::workspace::is_read_only_role;
+    use yunta_desktop::{ConfigScope, FactorySection};
+    use yunta_protocol::methods::{PolicyStatusView, Role};
+    use yunta_protocol::views::{
+        DaemonStatusView, ExpectedRevision, MigrationDomain, MigrationPlanView, MigrationRisk,
+        MigrationSeverity, PendingMigrationView,
+    };
+
+    // 1. All four non-writer roles map to ReadOnly; Runner/Approver/Admin do not.
+    for ro_role in [
+        Role::Viewer,
+        Role::Worker,
+        Role::BridgeRelay,
+        Role::Deployer,
+    ] {
+        assert!(is_read_only_role(Some(ro_role)));
+    }
+    for writer_role in [Role::Runner, Role::Approver, Role::Admin] {
+        assert!(!is_read_only_role(Some(writer_role)));
+    }
+
+    struct RoleTransport {
+        role: Role,
+        calls: Arc<std::sync::Mutex<Vec<Method>>>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl DesktopTransport for RoleTransport {
+        fn connected_role(&self) -> Option<Role> {
+            Some(self.role)
+        }
+
+        fn subscribe<'a>(
+            &'a self,
+            topic: &'a str,
+            _since_revision: Option<u64>,
+        ) -> futures_util::future::BoxFuture<'a, Result<(), ProtocolError>> {
+            let role = self.role;
+            let topic_s = topic.to_string();
+            Box::pin(async move {
+                let required = match topic_s.as_str() {
+                    "runs" => Method::RunGet,
+                    "decisions" => Method::DecisionList,
+                    "merge_queue" => Method::MergeQueueStatus,
+                    "initiatives" => Method::InitiativeList,
+                    _ => Method::RunGet,
+                };
+                assert!(
+                    role.can_invoke(required),
+                    "role {role:?} must not subscribe to unauthorized topic `{topic_s}` (requires {required:?})"
+                );
+                Ok(())
+            })
+        }
+
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            _params: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            let role = self.role;
+            let calls = Arc::clone(&self.calls);
+            let notify = Arc::clone(&self.notify);
+            Box::pin(async move {
+                calls.lock().unwrap().push(method);
+                notify.notify_waiters();
+                // Enforce the real protocol RBAC matrix so Worker/Deployer/BridgeRelay/Viewer
+                // behave identically to a live remote daemon.
+                if !role.can_invoke(method) {
+                    return Err(ProtocolError::new(
+                        yunta_protocol::error::ErrorCode::Forbidden,
+                        Some("role_denied"),
+                        format!("role {role:?} cannot invoke {}", method.name()),
+                    ));
+                }
+                match method {
+                    Method::DaemonStatus => Ok(serde_json::to_value(DaemonStatusView {
+                        version: "0.1.0".to_string(),
+                        uptime_secs: 5,
+                        sandbox_backend: "seatbelt".to_string(),
+                        live_runs: 0,
+                        waiting_runs: 0,
+                        socket_path: "/tmp/role.sock".to_string(),
+                        build_id: None,
+                        exe_path: None,
+                        exe_fingerprint: None,
+                        instance_id: None,
+                        active_clients: 1,
+                        failed_deliveries: 0,
+                        maintenance_reason: None,
+                    })
+                    .unwrap()),
+                    Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
+                        ready: true,
+                        maintenance_mode: false,
+                        schema_version: 7,
+                        supported_schema_version: 7,
+                        projection_version: 1,
+                        supported_projection_version: 1,
+                        items: Vec::new(),
+                    })
+                    .unwrap()),
+                    Method::PolicyStatus => Ok(serde_json::to_value(PolicyStatusView {
+                        active: true,
+                        policy: yunta_domain::policy::OrgPolicy::default(),
+                        key_id: Some("org-key-1".to_string()),
+                        public_key_hex: None,
+                        expires_at_ms: None,
+                        bundle: None,
+                        gateway_enabled: false,
+                    })
+                    .unwrap()),
+                    Method::RunList | Method::WorkflowList | Method::ProjectList => {
+                        Ok(json!({ "items": [], "next_cursor": null }))
+                    }
+                    _ => Ok(json!({ "ok": true })),
+                }
+            })
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // 2. Runner role: can start runs, is NOT ReadOnly, yet CANNOT invoke Admin-only
+    //    `project.init`, `config.save`, or `migration.apply` (zero transport calls!).
+    let runner_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let runner_notify = Arc::new(tokio::sync::Notify::new());
+    let runner_transport: Arc<dyn DesktopTransport> = Arc::new(RoleTransport {
+        role: Role::Runner,
+        calls: Arc::clone(&runner_calls),
+        notify: Arc::clone(&runner_notify),
+    });
+    let live_opt = DaemonOption {
+        id: "remote:https://team.example".to_string(),
+        label: "team".to_string(),
+        is_remote: true,
+        is_preview: false,
+    };
+    let (runner_store, runner_conn) = cx.update(|cx| {
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                live_opt.clone(),
+                vec![live_opt.clone()],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            )
+        });
+        let conn = cx.new(|cx| {
+            DaemonConnection::new(runner_transport, rt.handle().clone(), store.clone(), cx)
+        });
+        (store, conn)
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        if runner_store.read_with(cx, |s, _| s.connected_role == Some(Role::Runner)) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "runner refresh timed out");
+        let n = Arc::clone(&runner_notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+
+    runner_store.read_with(cx, |s, _| {
+        assert!(!s.is_read_only());
+        assert!(!s.is_admin());
+        assert!(s.can_start_run());
+        assert!(!s.can_edit_config(ConfigScope::Project));
+        assert!(!s.can_edit_config(ConfigScope::Person));
+        assert!(!s.can_edit_config(ConfigScope::Organization));
+    });
+
+    cx.update(|cx| {
+        runner_store.update(cx, |s, _| {
+            s.arm_migration_confirmation(
+                vec![PendingMigrationView {
+                    id: "config.project.auto_models".to_string(),
+                    domain: MigrationDomain::ConfigYaml,
+                    severity: MigrationSeverity::Advisory,
+                    risk: MigrationRisk::UserFileEdit,
+                    target: ".yunta/config.yaml".to_string(),
+                    summary: "Remove pinned starter model".to_string(),
+                    preview: "- model: old".to_string(),
+                    backup_path: None,
+                    reversible: true,
+                    expected_revision: Some("rev-1".to_string()),
+                }],
+                true,
+                WindowOrigin::Main,
+                Instant::now(),
+            );
+            assert!(
+                s.armed_migration_confirmation.is_none(),
+                "Runner must never arm migration confirmation"
+            );
+        });
+        runner_conn.update(cx, |c, cx| {
+            c.preview_project_init(cx);
+            c.init_project(false, cx);
+            c.save_config_scope(
+                ConfigScope::Project,
+                "runners: {}\n".to_string(),
+                ExpectedRevision::Absent,
+                cx,
+            );
+            c.load_config_scope(ConfigScope::Person, cx);
+            c.save_config_scope(
+                ConfigScope::Person,
+                "runners: {}\n".to_string(),
+                ExpectedRevision::Absent,
+                cx,
+            );
+            c.apply_migrations(
+                vec!["config.project.auto_models".to_string()],
+                true,
+                BTreeMap::new(),
+                cx,
+            );
+            c.load_config_scope(ConfigScope::Organization, cx);
+        });
+    });
+
+    let deadline_org = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        if runner_store.read_with(cx, |s, _| {
+            s.config_editors.contains_key(&ConfigScope::Organization)
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline_org, "policy.status load timed out");
+        let n = Arc::clone(&runner_notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+
+    {
+        let calls = runner_calls.lock().unwrap();
+        assert!(!calls.contains(&Method::ProjectInit));
+        assert!(!calls.contains(&Method::ConfigSave));
+        assert!(!calls.contains(&Method::MigrationApply));
+        assert!(
+            calls.contains(&Method::PolicyStatus),
+            "Organization settings scope must fetch Method::PolicyStatus"
+        );
+        assert!(
+            !calls.contains(&Method::ConfigGet),
+            "Organization and remote Person scopes must never invoke config.get"
+        );
+    }
+    runner_store.read_with(cx, |s, _| {
+        let person_ed = s
+            .config_editors
+            .get(&ConfigScope::Person)
+            .expect("remote Person scope renders local explanatory read-only state");
+        assert!(person_ed.read_only);
+    });
+
+    // 3. All four non-writer roles map directly to ReadOnly operational state on refresh, and
+    //    `connected_role: None` fails closed for both Admin and Start Run gates.
+    let unconnected_store = DesktopStore::new(
+        live_opt.clone(),
+        vec![live_opt.clone()],
+        PersistedWorkspaceGeometry::default(),
+        None,
+    );
+    assert!(!unconnected_store.is_admin());
+    assert!(!unconnected_store.can_start_run());
+
+    for ro_role in [
+        Role::Viewer,
+        Role::Worker,
+        Role::BridgeRelay,
+        Role::Deployer,
+    ] {
+        let ro_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ro_notify = Arc::new(tokio::sync::Notify::new());
+        let ro_transport: Arc<dyn DesktopTransport> = Arc::new(RoleTransport {
+            role: ro_role,
+            calls: Arc::clone(&ro_calls),
+            notify: Arc::clone(&ro_notify),
+        });
+        let (ro_store, _ro_conn) = cx.update(|cx| {
+            let store = cx.new(|_| {
+                DesktopStore::new(
+                    live_opt.clone(),
+                    vec![live_opt.clone()],
+                    PersistedWorkspaceGeometry::default(),
+                    None,
+                )
+            });
+            let conn = cx.new(|cx| {
+                DaemonConnection::new(ro_transport, rt.handle().clone(), store.clone(), cx)
+            });
+            (store, conn)
+        });
+        let deadline_ro = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if ro_store.read_with(cx, |s, _| s.connected_role == Some(ro_role)) {
+                break;
+            }
+            assert!(Instant::now() < deadline_ro, "{ro_role:?} refresh timed out");
+            let n = Arc::clone(&ro_notify);
+            let _ = rt.block_on(async move {
+                tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+            });
+        }
+        ro_store.read_with(cx, |s, _| {
+            assert_eq!(
+                s.connection_state,
+                yunta_desktop::workspace::ConnectionState::Connected,
+                "{ro_role:?} must stay Connected under real RBAC rather than failing refresh_all"
+            );
+            assert!(matches!(s.operational_state, OperationalState::ReadOnly(_)));
+            assert!(s.is_read_only());
+            assert!(!s.is_admin());
+            assert!(!s.can_start_run());
+            if !ro_role.can_invoke(Method::MigrationPlan) {
+                assert!(
+                    s.migration_plan_error.is_some(),
+                    "{ro_role:?} must record a calm migration_plan_error instead of spinning forever"
+                );
+            }
+        });
+        {
+            let calls = ro_calls.lock().unwrap();
+            for &m in calls.iter() {
+                assert!(
+                    ro_role.can_invoke(m),
+                    "{ro_role:?} refresh_all must not invoke disallowed method {m:?}"
+                );
+            }
+        }
+        // Lagged RunsSnapshot recovery after a transient Error must restore ReadOnly, never Normal.
+        ro_store.update(cx, |s, _| {
+            s.operational_state = OperationalState::Error("transient disconnect".to_string());
+            s.apply_runs_snapshot(Vec::new());
+            assert!(
+                matches!(s.operational_state, OperationalState::ReadOnly(_)),
+                "apply_runs_snapshot must restore ReadOnly for {ro_role:?} after transient Error"
+            );
+        });
+    }
+
+    // Verify rendering Settings and StartRun as Runner succeeds cleanly and preserves role gates.
+    let main_handle = cx.add_window(|window, cx| {
+        MainWindow::new(runner_store.clone(), runner_conn.clone(), window, cx)
+    });
+    let mut main_cx = VisualTestContext::from_window(main_handle.into(), cx);
+    runner_store.update(&mut main_cx, |s, cx| {
+        s.open_factory_tab(FactorySection::Settings);
+        cx.notify();
+    });
+    main_cx.run_until_parked();
+    runner_store.update(&mut main_cx, |s, cx| {
+        s.open_factory_tab(FactorySection::StartRun);
+        cx.notify();
+    });
+    main_cx.run_until_parked();
+    runner_store.read_with(&main_cx, |s, _| {
+        assert!(!s.is_admin());
+        assert!(s.can_start_run());
+        assert!(matches!(
+            s.active_session()
+                .and_then(|sess| sess.active_tab())
+                .map(|t| &t.kind),
+            Some(yunta_desktop::workspace::TabKind::FactoryView {
+                section: FactorySection::StartRun
+            })
+        ));
+    });
+}
+
+#[gpui::test]
+async fn gpui_project_not_initialized_preflight_init_transition_and_overview_non_hijack(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use yunta_desktop::workspace::TabKind;
+    use yunta_desktop::{ConfigScope, FactorySection};
+    use yunta_protocol::methods::Role;
+    use yunta_protocol::views::{
+        AppliedMigrationView, ConfigSourceView, DaemonStatusView, MigrationApplyResult,
+        MigrationDomain, MigrationPlanView, MigrationRisk, MigrationSeverity,
+        PendingMigrationView, PreflightIssue, PreflightIssueKind, PreflightReport, ProjectInitView,
+        RemediationAction, WorkflowPlace, WorkflowSummaryView,
+    };
+
+    struct OnboardingTransport {
+        initialized: Arc<AtomicBool>,
+        calls: Arc<std::sync::Mutex<Vec<(Method, Value)>>>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl DesktopTransport for OnboardingTransport {
+        fn connected_role(&self) -> Option<Role> {
+            Some(Role::Admin)
+        }
+
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            params: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            let initialized = Arc::clone(&self.initialized);
+            let calls = Arc::clone(&self.calls);
+            let notify = Arc::clone(&self.notify);
+            Box::pin(async move {
+                calls.lock().unwrap().push((method, params.clone()));
+                notify.notify_waiters();
+                let is_init = initialized.load(Ordering::Acquire);
+                match method {
+                    Method::DaemonStatus => Ok(serde_json::to_value(DaemonStatusView {
+                        version: "0.1.0".to_string(),
+                        uptime_secs: 9,
+                        sandbox_backend: "seatbelt".to_string(),
+                        live_runs: 0,
+                        waiting_runs: 0,
+                        socket_path: "/tmp/onboard.sock".to_string(),
+                        build_id: None,
+                        exe_path: None,
+                        exe_fingerprint: None,
+                        instance_id: None,
+                        active_clients: 1,
+                        failed_deliveries: 0,
+                        maintenance_reason: None,
+                    })
+                    .unwrap()),
+                    Method::RunPreflight => {
+                        let wf = params["workflow"].as_str().unwrap_or("").to_string();
+                        if !is_init {
+                            Ok(serde_json::to_value(PreflightReport {
+                                ok: false,
+                                workflow: wf,
+                                base_sha: "abc1234".to_string(),
+                                errors: vec!["repository is not initialized".to_string()],
+                                warnings: Vec::new(),
+                                issues: vec![
+                                    PreflightIssue {
+                                        kind: PreflightIssueKind::ProjectNotInitialized,
+                                        message: "Missing .yunta/config.yaml".to_string(),
+                                        fix: "Initialize project configuration.".to_string(),
+                                        remediation: Some(RemediationAction::InitProject),
+                                    },
+                                    PreflightIssue {
+                                        kind: PreflightIssueKind::WorkflowInvalid {
+                                            rule: "workflow_name".to_string(),
+                                        },
+                                        message: "Workflow name cannot be empty".to_string(),
+                                        fix: "Select a workflow after initialization.".to_string(),
+                                        remediation: Some(RemediationAction::InspectWorkflow {
+                                            workflow: String::new(),
+                                        }),
+                                    },
+                                ],
+                                project_initialized: false,
+                            })
+                            .unwrap())
+                        } else {
+                            Ok(serde_json::to_value(PreflightReport {
+                                ok: !wf.is_empty(),
+                                workflow: wf,
+                                base_sha: "abc1234".to_string(),
+                                errors: Vec::new(),
+                                warnings: Vec::new(),
+                                issues: Vec::new(),
+                                project_initialized: true,
+                            })
+                            .unwrap())
+                        }
+                    }
+                    Method::ProjectInit => {
+                        let dry_run = params["dry_run"].as_bool().unwrap_or(false);
+                        if !dry_run {
+                            initialized.store(true, Ordering::Release);
+                        }
+                        Ok(serde_json::to_value(ProjectInitView {
+                            ok: true,
+                            dry_run,
+                            wrote_config: !dry_run,
+                            project_root: "/tmp/repo".to_string(),
+                            primary_provider: "claude".to_string(),
+                            secondary_provider: None,
+                            detected_providers: vec!["claude".to_string()],
+                            test_command: "cargo test".to_string(),
+                            read_allow: vec![".".to_string()],
+                            config_yaml: "runners:\n  builder:\n    provider: claude\n"
+                                .to_string(),
+                            starter_pack: Some(if dry_run {
+                                "starter".to_string()
+                            } else {
+                                "starter@0.1.0".to_string()
+                            }),
+                            detail: Some("Initialized .yunta/config.yaml".to_string()),
+                        })
+                        .unwrap())
+                    }
+                    Method::WorkflowList => {
+                        let items = if is_init {
+                            vec![WorkflowSummaryView {
+                                name: "yunta/fix".to_string(),
+                                place: WorkflowPlace::Project,
+                                description: "Starter fix workflow".to_string(),
+                                node_count: 4,
+                            }]
+                        } else {
+                            Vec::new()
+                        };
+                        Ok(json!({ "items": items, "next_cursor": null }))
+                    }
+                    Method::ConfigGet => Ok(serde_json::to_value(ConfigSourceView {
+                        scope: "project".to_string(),
+                        source: if is_init {
+                            "runners:\n  builder:\n    provider: claude\n".to_string()
+                        } else {
+                            String::new()
+                        },
+                        revision: is_init.then(|| "rev-init-1".to_string()),
+                    })
+                    .unwrap()),
+                    Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
+                        ready: true,
+                        maintenance_mode: false,
+                        schema_version: 7,
+                        supported_schema_version: 7,
+                        projection_version: 1,
+                        supported_projection_version: 1,
+                        items: vec![PendingMigrationView {
+                            id: "config.project.auto_models".to_string(),
+                            domain: MigrationDomain::ConfigYaml,
+                            severity: MigrationSeverity::Advisory,
+                            risk: MigrationRisk::UserFileEdit,
+                            target: ".yunta/config.yaml".to_string(),
+                            summary: "Remove prior starter pinned model".to_string(),
+                            preview: "--- a/.yunta/config.yaml\n+++ b/.yunta/config.yaml\n@@ -2,1 +2,0 @@\n-    model: pinned".to_string(),
+                            backup_path: None,
+                            reversible: true,
+                            expected_revision: Some("rev-init-1".to_string()),
+                        }],
+                    })
+                    .unwrap()),
+                    Method::MigrationApply => Ok(serde_json::to_value(MigrationApplyResult {
+                        ok: true,
+                        applied: vec![AppliedMigrationView {
+                            id: "config.project.auto_models".to_string(),
+                            domain: MigrationDomain::ConfigYaml,
+                            backup_path: None,
+                            detail: "updated project config".to_string(),
+                        }],
+                        remaining: Vec::new(),
+                        maintenance_cleared: false,
+                    })
+                    .unwrap()),
+                    Method::RunList | Method::ProjectList => {
+                        Ok(json!({ "items": [], "next_cursor": null }))
+                    }
+                    _ => Ok(json!({ "ok": true })),
+                }
+            })
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let initialized = Arc::new(AtomicBool::new(false));
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let transport: Arc<dyn DesktopTransport> = Arc::new(OnboardingTransport {
+        initialized: Arc::clone(&initialized),
+        calls: Arc::clone(&recorded),
+        notify: Arc::clone(&notify),
+    });
+    let live_opt = DaemonOption {
+        id: "local:/tmp/onboard.sock".to_string(),
+        label: "onboard-local".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+
+    let (store, connection) = cx.update(|cx| {
+        cx.bind_keys(build_keybindings());
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                live_opt.clone(),
+                vec![live_opt],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            )
+        });
+        let connection =
+            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
+        (store, connection)
+    });
+
+    let main_handle =
+        cx.add_window(|window, cx| MainWindow::new(store.clone(), connection.clone(), window, cx));
+    let mut main_cx = VisualTestContext::from_window(main_handle.into(), cx);
+
+    // Wait for initial refresh_all to finish so connected_role == Admin.
+    let deadline0 = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        if store.read_with(&main_cx, |s, _| s.connected_role == Some(Role::Admin)) {
+            break;
+        }
+        assert!(Instant::now() < deadline0, "initial refresh timed out");
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+
+    // Open StartRun tab on OVERVIEW_SESSION_ID and trigger preflight.
+    store.update(&mut main_cx, |s, cx| {
+        s.open_factory_tab(FactorySection::StartRun);
+        cx.notify();
+    });
+    connection.update(&mut main_cx, |c, cx| {
+        c.hydrate_factory_section(FactorySection::StartRun, cx);
+    });
+
+    let deadline1 = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        let got_both = store.read_with(&main_cx, |s, _| {
+            s.start_preflight.as_ref().is_some_and(|p| !p.ok)
+                && s.init_preview.as_ref().is_some_and(|p| p.dry_run)
+        });
+        if got_both {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline1,
+            "preflight + auto init preview timed out"
+        );
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+
+    // Verify empty workflows + real `starter_pack: Some("starter")` keeps `effective_start_workflow()`
+    // equal to `""` (matching `start_preflight.workflow == ""`) so preflight blockers & init preview render.
+    store.read_with(&main_cx, |s, _| {
+        assert_eq!(
+            s.effective_start_workflow(),
+            "",
+            "effective_start_workflow must never substitute pack reference `starter` as a workflow name"
+        );
+        assert_eq!(
+            s.start_preflight.as_ref().map(|p| p.workflow.as_str()),
+            Some(""),
+            "preflight workflow matches empty active workflow so ProjectNotInitialized card renders"
+        );
+    });
+    main_cx.run_until_parked();
+
+    // Now invoke `init_project(false)` TWICE back-to-back: `init_submitting` must guard double-click
+    // so only one non-dry-run `project.init` fires, and workflows (`yunta/fix`), config, and preflight transition green!
+    connection.update(&mut main_cx, |c, cx| {
+        c.init_project(false, cx);
+        c.init_project(false, cx);
+    });
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        let ready = store.read_with(&main_cx, |s, _| {
+            s.start_preflight
+                .as_ref()
+                .is_some_and(|p| p.ok && p.workflow == "yunta/fix")
+                && s.workflows.iter().any(|w| w.name == "yunta/fix")
+                && s.config_editors
+                    .get(&ConfigScope::Project)
+                    .and_then(|e| e.revision.as_deref())
+                    == Some("rev-init-1")
+        });
+        if ready {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline2,
+            "post-init reload and preflight transition timed out"
+        );
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+    let write_init_calls = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, p)| *m == Method::ProjectInit && p["dry_run"] == json!(false))
+        .count();
+    assert_eq!(
+        write_init_calls, 1,
+        "double-clicking init_project must send at most one write project.init RPC"
+    );
+
+    // Verify `apply_runs_snapshot` does NOT hijack `active_session_id` away from OVERVIEW_SESSION_ID
+    // while Settings / Migrations / StartRun is active, and Settings stays reachable in Error state!
+    let sample_run = yunta_desktop::preview::build_preview_dataset()
+        .runs
+        .into_iter()
+        .next()
+        .expect("sample run");
+    store.update(&mut main_cx, |s, cx| {
+        s.open_factory_tab(FactorySection::Settings);
+        s.operational_state = OperationalState::Error("transient socket error".to_string());
+        s.apply_runs_snapshot(vec![sample_run]);
+        assert_eq!(
+            s.active_session_id, OVERVIEW_SESSION_ID,
+            "apply_runs_snapshot must not hijack OVERVIEW_SESSION_ID while a Settings tab is open"
+        );
+        assert!(matches!(
+            s.active_session().and_then(|sess| sess.active_tab()).map(|t| &t.kind),
+            Some(TabKind::FactoryView {
+                section: FactorySection::Settings
+            })
+        ));
+        cx.notify();
+    });
+    main_cx.run_until_parked();
+
+    // Verify advisory ConfigYaml migration passes `expected_revisions` through Layer 2 ConfirmationSheet!
+    let adv_items = store.read_with(&main_cx, |s, _| {
+        s.pending_config_migrations_for_scope(ConfigScope::Project)
+    });
+    assert_eq!(adv_items.len(), 1);
+    let past = Instant::now() - Duration::from_millis(CONFIRMATION_ARM_LOCK_MS + 50);
+    store.update(&mut main_cx, |s, cx| {
+        s.arm_migration_confirmation(adv_items, true, WindowOrigin::Main, past);
+        cx.notify();
+    });
+    let sheet = main_handle
+        .read_with(&main_cx, |view, _| view.confirmation.clone())
+        .unwrap();
+    sheet.update(&mut main_cx, |sh, cx| {
+        sh.try_submit_migration(true, false, cx)
+            .expect("advisory migration submit passes");
+    });
+
+    let deadline3 = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        if recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, _)| *m == Method::MigrationApply)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline3, "advisory migration apply timed out");
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+    let apply_params = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(m, _)| *m == Method::MigrationApply)
+        .map(|(_, p)| p.clone())
+        .expect("migration.apply recorded");
+    assert_eq!(apply_params["include_advisory"], json!(true));
+    assert_eq!(
+        apply_params["expected_revisions"]["config.project.auto_models"],
+        json!("rev-init-1")
+    );
+}
+
+#[gpui::test]
+async fn gpui_start_run_live_typing_preflight_invalidation_double_click_guard_and_raced_error(
+    cx: &mut TestAppContext,
+) {
+    use gpui::Focusable as _;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use yunta_desktop::FactorySection;
+    use yunta_protocol::error::ErrorCode;
+    use yunta_protocol::methods::Role;
+    use yunta_protocol::views::{
+        DaemonStatusView, MigrationPlanView, PreflightIssue, PreflightIssueKind, PreflightReport,
+        RemediationAction, WorkflowPlace, WorkflowSummaryView,
+    };
+
+    struct StartRunRaceTransport {
+        slow_preflight_gate: Arc<tokio::sync::Notify>,
+        start_run_gate: Arc<tokio::sync::Notify>,
+        start_run_started: Arc<tokio::sync::Notify>,
+        fail_next_start_not_init: Arc<AtomicBool>,
+        run_start_count: Arc<AtomicUsize>,
+        calls: Arc<std::sync::Mutex<Vec<(Method, Value)>>>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl DesktopTransport for StartRunRaceTransport {
+        fn connected_role(&self) -> Option<Role> {
+            Some(Role::Admin)
+        }
+
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            params: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            let slow_gate = Arc::clone(&self.slow_preflight_gate);
+            let start_gate = Arc::clone(&self.start_run_gate);
+            let start_started = Arc::clone(&self.start_run_started);
+            let fail_not_init = Arc::clone(&self.fail_next_start_not_init);
+            let run_start_count = Arc::clone(&self.run_start_count);
+            let calls = Arc::clone(&self.calls);
+            let notify = Arc::clone(&self.notify);
+            Box::pin(async move {
+                calls.lock().unwrap().push((method, params.clone()));
+                notify.notify_waiters();
+                match method {
+                    Method::DaemonStatus => Ok(serde_json::to_value(DaemonStatusView {
+                        version: "0.1.0".to_string(),
+                        uptime_secs: 4,
+                        sandbox_backend: "seatbelt".to_string(),
+                        live_runs: 0,
+                        waiting_runs: 0,
+                        socket_path: "/tmp/start-race.sock".to_string(),
+                        build_id: None,
+                        exe_path: None,
+                        exe_fingerprint: None,
+                        instance_id: None,
+                        active_clients: 1,
+                        failed_deliveries: 0,
+                        maintenance_reason: None,
+                    })
+                    .unwrap()),
+                    Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
+                        ready: true,
+                        maintenance_mode: false,
+                        schema_version: 7,
+                        supported_schema_version: 7,
+                        projection_version: 1,
+                        supported_projection_version: 1,
+                        items: Vec::new(),
+                    })
+                    .unwrap()),
+                    Method::WorkflowList => Ok(json!({
+                        "items": [WorkflowSummaryView {
+                            name: "fragua".to_string(),
+                            place: WorkflowPlace::Project,
+                            description: "Starter workflow".to_string(),
+                            node_count: 3,
+                        }],
+                        "next_cursor": null
+                    })),
+                    Method::RunPreflight => {
+                        let wf = params["workflow"].as_str().unwrap_or("").to_string();
+                        if wf == "slow-wf" {
+                            slow_gate.notified().await;
+                        }
+                        if fail_not_init.load(Ordering::Acquire) {
+                            return Ok(serde_json::to_value(PreflightReport {
+                                ok: false,
+                                workflow: wf,
+                                base_sha: "abc1234".to_string(),
+                                errors: vec!["not initialized".to_string()],
+                                warnings: Vec::new(),
+                                issues: vec![PreflightIssue {
+                                    kind: PreflightIssueKind::ProjectNotInitialized,
+                                    message: "Missing .yunta/config.yaml".to_string(),
+                                    fix: "Initialize project".to_string(),
+                                    remediation: Some(RemediationAction::InitProject),
+                                }],
+                                project_initialized: false,
+                            })
+                            .unwrap());
+                        }
+                        Ok(serde_json::to_value(PreflightReport {
+                            ok: true,
+                            workflow: wf,
+                            base_sha: "abc1234".to_string(),
+                            errors: Vec::new(),
+                            warnings: Vec::new(),
+                            issues: Vec::new(),
+                            project_initialized: true,
+                        })
+                        .unwrap())
+                    }
+                    Method::RunStart => {
+                        run_start_count.fetch_add(1, Ordering::SeqCst);
+                        start_started.notify_waiters();
+                        if fail_not_init.load(Ordering::Acquire) {
+                            return Err(ProtocolError::new(
+                                ErrorCode::Invalid,
+                                Some("project_not_initialized"),
+                                "repository is not initialized",
+                            ));
+                        }
+                        start_gate.notified().await;
+                        let sample_run = yunta_desktop::preview::build_preview_dataset()
+                            .runs
+                            .into_iter()
+                            .next()
+                            .expect("sample run");
+                        Ok(serde_json::to_value(sample_run).unwrap())
+                    }
+                    Method::RunList | Method::ProjectList => {
+                        Ok(json!({ "items": [], "next_cursor": null }))
+                    }
+                    _ => Ok(json!({ "ok": true })),
+                }
+            })
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let slow_gate = Arc::new(tokio::sync::Notify::new());
+    let start_gate = Arc::new(tokio::sync::Notify::new());
+    let start_started = Arc::new(tokio::sync::Notify::new());
+    let fail_not_init = Arc::new(AtomicBool::new(false));
+    let run_start_count = Arc::new(AtomicUsize::new(0));
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let transport: Arc<dyn DesktopTransport> = Arc::new(StartRunRaceTransport {
+        slow_preflight_gate: Arc::clone(&slow_gate),
+        start_run_gate: Arc::clone(&start_gate),
+        start_run_started: Arc::clone(&start_started),
+        fail_next_start_not_init: Arc::clone(&fail_not_init),
+        run_start_count: Arc::clone(&run_start_count),
+        calls: Arc::clone(&recorded),
+        notify: Arc::clone(&notify),
+    });
+    let live_opt = DaemonOption {
+        id: "local:/tmp/start-race.sock".to_string(),
+        label: "start-race".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+
+    let (store, connection) = cx.update(|cx| {
+        cx.bind_keys(build_keybindings());
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                live_opt.clone(),
+                vec![live_opt],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            )
+        });
+        let conn =
+            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
+        (store, conn)
+    });
+
+    let main_handle =
+        cx.add_window(|window, cx| MainWindow::new(store.clone(), connection.clone(), window, cx));
+    let mut main_cx = VisualTestContext::from_window(main_handle.into(), cx);
+
+    // Wait for initial refresh so workflows & role are loaded.
+    let deadline0 = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        if store.read_with(&main_cx, |s, _| {
+            s.connected_role == Some(Role::Admin) && !s.workflows.is_empty()
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline0, "initial refresh timed out");
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+
+    // Open StartRun and run initial preflight for `fragua`.
+    store.update(&mut main_cx, |s, cx| {
+        s.open_factory_tab(FactorySection::StartRun);
+        cx.notify();
+    });
+    connection.update(&mut main_cx, |c, cx| {
+        c.hydrate_factory_section(FactorySection::StartRun, cx);
+    });
+    let deadline1 = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        if store.read_with(&main_cx, |s, _| {
+            s.start_preflight
+                .as_ref()
+                .is_some_and(|p| p.ok && p.workflow == "fragua")
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline1, "fragua preflight timed out");
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+
+    // 1. Typing into `start_workflow_input` must invalidate the prior `fragua` preflight immediately
+    //    and block Start Run submission until the edited workflow is validated.
+    let (factory_view, wf_input, req_input) = main_handle
+        .read_with(&main_cx, |win, cx| {
+            let fv = win.factory_view.read(cx);
+            (
+                win.factory_view.clone(),
+                fv.start_workflow_input().clone(),
+                fv.start_request_input().clone(),
+            )
+        })
+        .unwrap();
+    main_cx
+        .update_window(main_handle.into(), |_, window, cx| {
+            let fh = wf_input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        })
+        .unwrap();
+    main_cx.simulate_input("-edited");
+    main_cx.run_until_parked();
+    store.read_with(&main_cx, |s, _| {
+        assert_eq!(s.start_run_workflow, "fragua-edited");
+        assert!(
+            s.start_preflight.is_none(),
+            "editing workflow name must clear prior preflight so unvalidated workflows cannot launch"
+        );
+    });
+    factory_view.update(&mut main_cx, |fv, cx| fv.trigger_start_run(cx));
+    main_cx.run_until_parked();
+    assert_eq!(
+        run_start_count.load(Ordering::SeqCst),
+        0,
+        "trigger_start_run must refuse to launch an unvalidated edited workflow"
+    );
+
+    // 2. `preflight_seq` out-of-order race: slow `slow-wf` finishes AFTER fast `fragua` and must be discarded.
+    connection.update(&mut main_cx, |c, cx| {
+        c.run_preflight("slow-wf".to_string(), cx);
+        c.run_preflight("fragua".to_string(), cx);
+    });
+    let deadline_seq = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        if store.read_with(&main_cx, |s, _| {
+            s.start_preflight
+                .as_ref()
+                .is_some_and(|p| p.ok && p.workflow == "fragua")
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline_seq, "fast fragua preflight timed out");
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+    slow_gate.notify_waiters();
+    main_cx.run_until_parked();
+    rt.block_on(async { tokio::task::yield_now().await });
+    main_cx.run_until_parked();
+    store.read_with(&main_cx, |s, _| {
+        assert_eq!(
+            s.start_preflight.as_ref().map(|p| p.workflow.as_str()),
+            Some("fragua"),
+            "older slow preflight response must be discarded by preflight_seq"
+        );
+    });
+
+    // 3. Typing into `start_request_input` updates live store state without needing a view re-render;
+    //    double-clicking Start Run sends ONLY ONE `Method::RunStart` carrying the live typed request text!
+    main_cx
+        .update_window(main_handle.into(), |_, window, cx| {
+            let fh = req_input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        })
+        .unwrap();
+    main_cx.simulate_input("ship typed request payload");
+    main_cx.run_until_parked();
+    assert_eq!(
+        store.read_with(&main_cx, |s, _| s.start_run_request.clone()),
+        "ship typed request payload"
+    );
+
+    factory_view.update(&mut main_cx, |fv, cx| {
+        fv.trigger_start_run(cx);
+        // Immediate second click while in-flight must be ignored by `start_run_submitting`.
+        fv.trigger_start_run(cx);
+    });
+    assert!(store.read_with(&main_cx, |s, _| s.start_run_submitting));
+    let deadline_inflight = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        if run_start_count.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_inflight,
+            "first start_run RPC did not reach transport"
+        );
+        let s = Arc::clone(&start_started);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), s.notified()).await
+        });
+    }
+    assert_eq!(
+        run_start_count.load(Ordering::SeqCst),
+        1,
+        "double-click start_run must send at most one Method::RunStart RPC while submitting"
+    );
+    start_gate.notify_waiters();
+    let deadline_start = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        if store.read_with(&main_cx, |s, _| !s.start_run_submitting && !s.runs.is_empty()) {
+            break;
+        }
+        assert!(Instant::now() < deadline_start, "start_run completion timed out");
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+    let start_params = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(m, _)| *m == Method::RunStart)
+        .map(|(_, p)| p.clone())
+        .expect("run.start recorded");
+    assert_eq!(start_params["workflow"], json!("fragua"));
+    assert_eq!(start_params["request"], json!("ship typed request payload"));
+
+    // 4. Raced `run.start` failing with `project_not_initialized` clears stale green preflight,
+    //    records typed `start_run_error`, and triggers a fresh preflight check!
+    fail_not_init.store(true, Ordering::Release);
+    connection.update(&mut main_cx, |c, cx| {
+        c.start_run("fragua".to_string(), "second request".to_string(), cx);
+    });
+    let deadline_race = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        let rechecked = store.read_with(&main_cx, |s, _| {
+            !s.start_run_submitting
+                && s.start_preflight
+                    .as_ref()
+                    .is_some_and(|p| !p.ok && !p.project_initialized)
+        });
+        if rechecked {
+            break;
+        }
+        assert!(Instant::now() < deadline_race, "raced run.start re-preflight timed out");
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+    store.read_with(&main_cx, |s, _| {
+        assert_eq!(
+            s.start_preflight.as_ref().map(|p| p.ok),
+            Some(false),
+            "raced run.start failure must replace stale green preflight with fresh failed report"
+        );
+        assert_eq!(
+            s.start_run_error.as_ref().and_then(|e| e.rule.as_deref()),
+            Some("project_not_initialized"),
+            "raced run.start must preserve typed ProtocolError.rule for the remediation banner"
+        );
+    });
+}
+
+#[gpui::test]
+async fn gpui_providers_view_decodes_and_renders_truthful_model_catalogs(cx: &mut TestAppContext) {
+    use yunta_desktop::FactorySection;
+    use yunta_protocol::methods::Role;
+    use yunta_protocol::views::{
+        DaemonStatusView, MigrationPlanView, ModelDiscoverySource, ProviderModelCatalogView,
+        ProviderStatusView,
+    };
+
+    struct ProvidersTransport {
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl DesktopTransport for ProvidersTransport {
+        fn connected_role(&self) -> Option<Role> {
+            Some(Role::Admin)
+        }
+
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            _params: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            let notify = Arc::clone(&self.notify);
+            Box::pin(async move {
+                notify.notify_waiters();
+                match method {
+                    Method::DaemonStatus => Ok(serde_json::to_value(DaemonStatusView {
+                        version: "0.1.0".to_string(),
+                        uptime_secs: 3,
+                        sandbox_backend: "seatbelt".to_string(),
+                        live_runs: 0,
+                        waiting_runs: 0,
+                        socket_path: "/tmp/prov.sock".to_string(),
+                        build_id: None,
+                        exe_path: None,
+                        exe_fingerprint: None,
+                        instance_id: None,
+                        active_clients: 1,
+                        failed_deliveries: 0,
+                        maintenance_reason: None,
+                    })
+                    .unwrap()),
+                    Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
+                        ready: true,
+                        maintenance_mode: false,
+                        schema_version: 7,
+                        supported_schema_version: 7,
+                        projection_version: 1,
+                        supported_projection_version: 1,
+                        items: Vec::new(),
+                    })
+                    .unwrap()),
+                    Method::ProviderStatus => Ok(serde_json::to_value(vec![
+                        ProviderStatusView {
+                            id: "claude".to_string(),
+                            binary: "claude".to_string(),
+                            available: true,
+                            hosts: vec!["api.anthropic.com".to_string()],
+                            loopback_ipc: false,
+                        },
+                        ProviderStatusView {
+                            id: "codex".to_string(),
+                            binary: "codex".to_string(),
+                            available: true,
+                            hosts: vec!["api.openai.com".to_string()],
+                            loopback_ipc: true,
+                        },
+                    ])
+                    .unwrap()),
+                    Method::ProviderModels => Ok(serde_json::to_value(vec![
+                        ProviderModelCatalogView {
+                            provider: "claude".to_string(),
+                            source: ModelDiscoverySource::RollingAliases,
+                            supports_auto: true,
+                            default_model: None,
+                            models: vec!["sonnet".to_string(), "opus".to_string()],
+                            note: Some("Rolling CLI aliases".to_string()),
+                        },
+                        ProviderModelCatalogView {
+                            provider: "codex".to_string(),
+                            source: ModelDiscoverySource::Live,
+                            supports_auto: true,
+                            default_model: Some("codex-default".to_string()),
+                            models: vec!["codex-default".to_string()],
+                            note: None,
+                        },
+                        ProviderModelCatalogView {
+                            provider: "acp".to_string(),
+                            source: ModelDiscoverySource::Observed,
+                            supports_auto: true,
+                            default_model: None,
+                            models: vec!["observed-model".to_string()],
+                            note: Some("Passively observed from session handshake".to_string()),
+                        },
+                        ProviderModelCatalogView {
+                            provider: "custom".to_string(),
+                            source: ModelDiscoverySource::Unavailable,
+                            supports_auto: false,
+                            default_model: None,
+                            models: Vec::new(),
+                            note: Some("Binary missing on PATH".to_string()),
+                        },
+                    ])
+                    .unwrap()),
+                    Method::RunList | Method::WorkflowList | Method::ProjectList => {
+                        Ok(json!({ "items": [], "next_cursor": null }))
+                    }
+                    _ => Ok(json!({ "ok": true })),
+                }
+            })
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let transport: Arc<dyn DesktopTransport> = Arc::new(ProvidersTransport {
+        notify: Arc::clone(&notify),
+    });
+    let live_opt = DaemonOption {
+        id: "local:/tmp/prov.sock".to_string(),
+        label: "prov-local".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+
+    let (store, connection) = cx.update(|cx| {
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                live_opt.clone(),
+                vec![live_opt],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            )
+        });
+        let connection =
+            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
+        (store, connection)
+    });
+
+    let main_handle =
+        cx.add_window(|window, cx| MainWindow::new(store.clone(), connection.clone(), window, cx));
+    let mut main_cx = VisualTestContext::from_window(main_handle.into(), cx);
+
+    store.update(&mut main_cx, |s, cx| {
+        s.open_factory_tab(FactorySection::Providers);
+        cx.notify();
+    });
+    connection.update(&mut main_cx, |c, cx| {
+        c.hydrate_factory_section(FactorySection::Providers, cx);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        if store.read_with(&main_cx, |s, _| s.provider_models.len() == 4) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "provider.models load timed out");
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+
+    store.read_with(&main_cx, |s, _| {
+        assert_eq!(s.providers.len(), 2);
+        assert_eq!(s.provider_models.len(), 4);
+        assert_eq!(
+            s.provider_models[0].source,
+            ModelDiscoverySource::RollingAliases
+        );
+        assert!(s.provider_models[0].supports_auto);
+        assert_eq!(s.provider_models[1].source, ModelDiscoverySource::Live);
+        assert_eq!(
+            s.provider_models[1].default_model.as_deref(),
+            Some("codex-default")
+        );
+        assert_eq!(s.provider_models[2].source, ModelDiscoverySource::Observed);
+        assert_eq!(
+            s.provider_models[3].source,
+            ModelDiscoverySource::Unavailable
+        );
+        assert!(!s.provider_models[3].supports_auto);
+        assert!(matches!(
+            s.active_session()
+                .and_then(|sess| sess.active_tab())
+                .map(|t| &t.kind),
+            Some(yunta_desktop::workspace::TabKind::FactoryView {
+                section: FactorySection::Providers
+            })
+        ));
+    });
+    // Force a full GPUI layout/paint cycle with all four ModelDiscoverySource variants populated.
+    main_cx.run_until_parked();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn target_desktop_transport_pools_http_fallback_and_records_connected_role() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use yunta_desktop::{DaemonTarget, TargetDesktopTransport};
+    use yunta_protocol::error::ErrorCode;
+    use yunta_protocol::methods::Role;
+    use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcResponse};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let init_count = Arc::new(AtomicUsize::new(0));
+    let init_count_srv = Arc::clone(&init_count);
+    let fail_next_503 = Arc::new(AtomicBool::new(false));
+    let fail_next_503_srv = Arc::clone(&fail_next_503);
+
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let inits = Arc::clone(&init_count_srv);
+            let fail_503 = Arc::clone(&fail_next_503_srv);
+            tokio::spawn(async move {
+                loop {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len: usize = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let n = match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let first_line = headers.lines().next().unwrap_or("");
+                    if !first_line.starts_with("POST /rpc") {
+                        let resp =
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    let body = &buf[header_end..header_end + content_len];
+                    let Ok(RpcFrame::Request(req)) = parse_frame(body) else {
+                        return;
+                    };
+                    if req.method != "initialize" && fail_503.swap(false, Ordering::AcqRel) {
+                        let resp =
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 11\r\nConnection: close\r\n\r\nunavailable";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    let rpc_resp = match req.method.as_str() {
+                        "initialize" => {
+                            inits.fetch_add(1, Ordering::SeqCst);
+                            RpcResponse::ok(
+                                req.id,
+                                json!({
+                                    "protocol_version": 1,
+                                    "server_version": "0.1.0-http",
+                                    "capabilities": [],
+                                    "actor_id": "runner-1",
+                                    "role": "runner"
+                                }),
+                            )
+                        }
+                        "daemon.status" => RpcResponse::ok(
+                            req.id,
+                            json!({
+                                "version": "0.1.0-http",
+                                "uptime_secs": 10,
+                                "sandbox_backend": "seatbelt",
+                                "live_runs": 0,
+                                "waiting_runs": 0,
+                                "socket_path": ""
+                            }),
+                        ),
+                        "run.list" => RpcResponse::err(
+                            req.id,
+                            ProtocolError::new(
+                                ErrorCode::Unavailable,
+                                Some("migration_required"),
+                                "daemon in maintenance mode",
+                            ),
+                        ),
+                        _ => RpcResponse::ok(req.id, json!({ "ok": true })),
+                    };
+                    let payload = serde_json::to_vec(&rpc_resp).unwrap();
+                    let resp_head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                        payload.len()
+                    );
+                    if stream.write_all(resp_head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if stream.write_all(&payload).await.is_err() {
+                        return;
+                    }
+                    let _ = stream.flush().await;
+                }
+            });
+        }
+    });
+
+    let remote_target = DaemonTarget::RemoteHttp {
+        endpoint: format!("http://{addr}"),
+        token: "test-token".to_string(),
+        label: "remote-http".to_string(),
+    };
+    let remote_id = remote_target.id();
+    let transport = TargetDesktopTransport::with_targets(
+        remote_target.clone(),
+        vec![remote_target, DaemonTarget::OfflinePreview],
+        None,
+    );
+
+    let _ = transport
+        .invoke(Method::DaemonStatus, json!({}))
+        .await
+        .expect("first HTTP fallback RPC succeeds");
+    assert_eq!(
+        transport.connected_role(),
+        Some(Role::Runner),
+        "HTTP fallback must record connected_role from HttpClient::server_info().role"
+    );
+    let _ = transport
+        .invoke(Method::MigrationPlan, json!({}))
+        .await
+        .expect("second HTTP fallback RPC reuses pooled HttpClient");
+    assert_eq!(
+        init_count.load(Ordering::SeqCst),
+        1,
+        "TargetDesktopTransport must pool HttpClient instead of connecting fresh per RPC"
+    );
+
+    // Server-level `migration_required` (Unavailable) must NOT evict the healthy pooled HTTP client.
+    let maint_err = transport
+        .invoke(Method::RunList, json!({}))
+        .await
+        .expect_err("maintenance mode run.list returns migration_required");
+    assert_eq!(maint_err.code, ErrorCode::Unavailable);
+    assert_eq!(maint_err.rule.as_deref(), Some("migration_required"));
+    let _ = transport
+        .invoke(Method::DaemonStatus, json!({}))
+        .await
+        .expect("subsequent RPC reuses pooled HttpClient after migration_required");
+    assert_eq!(
+        init_count.load(Ordering::SeqCst),
+        1,
+        "migration_required must not force unnecessary HTTP re-handshakes"
+    );
+
+    // Transport/HTTP 503 Unavailable MUST evict the pooled HttpClient so the next RPC reconnects.
+    fail_next_503.store(true, Ordering::Release);
+    let unavail = transport
+        .invoke(Method::DaemonStatus, json!({}))
+        .await
+        .expect_err("503 returns Unavailable");
+    assert_eq!(unavail.code, ErrorCode::Unavailable);
+    let _ = transport
+        .invoke(Method::DaemonStatus, json!({}))
+        .await
+        .expect("next RPC reconnects after eviction");
+    assert_eq!(
+        init_count.load(Ordering::SeqCst),
+        2,
+        "transport Unavailable must evict pooled HttpClient and trigger fresh handshake"
+    );
+
+    // Switching targets clears both connected_role and the pooled HTTP slot.
+    let _ = transport.switch_target("preview").await.unwrap();
+    assert_eq!(
+        transport.connected_role(),
+        None,
+        "switching targets must clear cached connected_role"
+    );
+    let _ = transport.switch_target(&remote_id).await.unwrap();
+    let _ = transport
+        .invoke(Method::DaemonStatus, json!({}))
+        .await
+        .expect("switching back to remote target establishes a fresh HTTP client");
+    assert_eq!(
+        init_count.load(Ordering::SeqCst),
+        3,
+        "switch_target must clear pooled HTTP slot so returning target re-handshakes cleanly"
+    );
+
+    server.abort();
+}
+
+#[gpui::test]
+async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam(
+    cx: &mut TestAppContext,
+) {
+    use tokio::sync::broadcast;
+    use yunta_desktop::connection::EpochNotification;
+    use yunta_desktop::{ConfigScope, FactorySection};
+    use yunta_protocol::methods::Role;
+    use yunta_protocol::views::{
+        ConfigSourceView, DaemonStatusView, MigrationPlanView, PreflightReport, SubscriptionEvent,
+        VoiceMessage, WorkflowPlace, WorkflowSummaryView,
+    };
+
+    struct PushTransport {
+        tx: broadcast::Sender<EpochNotification>,
+        calls: Arc<std::sync::Mutex<Vec<Method>>>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl DesktopTransport for PushTransport {
+        fn connected_role(&self) -> Option<Role> {
+            Some(Role::Admin)
+        }
+
+        fn notifications(&self) -> Option<broadcast::Receiver<EpochNotification>> {
+            Some(self.tx.subscribe())
+        }
+
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            params: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            let calls = Arc::clone(&self.calls);
+            let notify = Arc::clone(&self.notify);
+            Box::pin(async move {
+                calls.lock().unwrap().push(method);
+                notify.notify_waiters();
+                match method {
+                    Method::DaemonStatus => Ok(serde_json::to_value(DaemonStatusView {
+                        version: "0.1.0".to_string(),
+                        uptime_secs: 5,
+                        sandbox_backend: "seatbelt".to_string(),
+                        live_runs: 1,
+                        waiting_runs: 0,
+                        socket_path: "/tmp/push.sock".to_string(),
+                        build_id: None,
+                        exe_path: None,
+                        exe_fingerprint: None,
+                        instance_id: None,
+                        active_clients: 1,
+                        failed_deliveries: 0,
+                        maintenance_reason: None,
+                    })
+                    .unwrap()),
+                    Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
+                        ready: true,
+                        maintenance_mode: false,
+                        schema_version: 7,
+                        supported_schema_version: 7,
+                        projection_version: 1,
+                        supported_projection_version: 1,
+                        items: Vec::new(),
+                    })
+                    .unwrap()),
+                    Method::WorkflowList => Ok(json!({
+                        "items": [WorkflowSummaryView {
+                            name: "yunta/fix".to_string(),
+                            place: WorkflowPlace::Project,
+                            description: "Fix workflow".to_string(),
+                            node_count: 3,
+                        }],
+                        "next_cursor": null
+                    })),
+                    Method::ConfigGet => Ok(serde_json::to_value(ConfigSourceView {
+                        scope: "project".to_string(),
+                        source: "runners:\n  builder:\n    provider: claude\n".to_string(),
+                        revision: Some("rev-server-1".to_string()),
+                    })
+                    .unwrap()),
+                    Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        ok: true,
+                        workflow: params["workflow"].as_str().unwrap_or("yunta/fix").to_string(),
+                        base_sha: "abc1234".to_string(),
+                        errors: Vec::new(),
+                        warnings: Vec::new(),
+                        issues: Vec::new(),
+                        project_initialized: true,
+                    })
+                    .unwrap()),
+                    Method::RunList | Method::ProjectList => {
+                        Ok(json!({ "items": [], "next_cursor": null }))
+                    }
+                    _ => Ok(json!({ "ok": true })),
+                }
+            })
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (tx, _rx) = broadcast::channel::<EpochNotification>(32);
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let transport: Arc<dyn DesktopTransport> = Arc::new(PushTransport {
+        tx: tx.clone(),
+        calls: Arc::clone(&recorded),
+        notify: Arc::clone(&notify),
+    });
+    let live_opt = DaemonOption {
+        id: "local:/tmp/push.sock".to_string(),
+        label: "push-local".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+
+    let (store, connection) = cx.update(|cx| {
+        cx.bind_keys(build_keybindings());
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                live_opt.clone(),
+                vec![live_opt],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            )
+        });
+        let conn =
+            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
+        (store, conn)
+    });
+    let main_handle =
+        cx.add_window(|window, cx| MainWindow::new(store.clone(), connection.clone(), window, cx));
+    let mut main_cx = VisualTestContext::from_window(main_handle.into(), cx);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        if store.read_with(&main_cx, |s, _| s.connected_role == Some(Role::Admin)) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "push test initial refresh timed out");
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+
+    // 1. Open Settings, load Project config, make local dirty edits + conflict notice, then deliver
+    //    live RunVoice push frames. The dirty draft and conflict banner must survive untouched,
+    //    and zero extra ConfigGet RPCs may fire!
+    store.update(&mut main_cx, |s, cx| {
+        s.open_factory_tab(FactorySection::Settings);
+        cx.notify();
+    });
+    connection.update(&mut main_cx, |c, cx| {
+        c.hydrate_factory_section(FactorySection::Settings, cx);
+    });
+    let deadline_cfg = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        if store.read_with(&main_cx, |s, _| {
+            s.config_editors.contains_key(&ConfigScope::Project)
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline_cfg, "project config load timed out");
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+
+    store.update(&mut main_cx, |s, cx| {
+        let ed = s.config_editors.get_mut(&ConfigScope::Project).unwrap();
+        ed.draft_source = "runners:\n  builder:\n    provider: codex\n".to_string();
+        ed.conflict_notice = Some("Revision mismatch on disk".to_string());
+        cx.notify();
+    });
+    let config_gets_before = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|m| **m == Method::ConfigGet)
+        .count();
+
+    let sample_run_id = yunta_desktop::preview::build_preview_dataset()
+        .runs
+        .into_iter()
+        .next()
+        .unwrap()
+        .id;
+    let voice_event = SubscriptionEvent::RunVoice {
+        topic: format!("run:{}/voice", sample_run_id.as_str()),
+        run_id: sample_run_id.clone(),
+        message: VoiceMessage {
+            run_id: sample_run_id.clone(),
+            session_id: yunta_domain::id::SessionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FC3").unwrap(),
+            seq: 1,
+            kind: "voice".to_string(),
+            text: "Running test suite...".to_string(),
+        },
+    };
+    let _ = tx.send(EpochNotification {
+        generation: 0,
+        notification: voice_event.into_notification(),
+    });
+    // Also verify explicit hydrate_factory_section(Settings) preserves dirty draft.
+    connection.update(&mut main_cx, |c, cx| {
+        c.hydrate_factory_section(FactorySection::Settings, cx);
+    });
+    let deadline_voice = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        if store.read_with(&main_cx, |s, _| {
+            s.voice_streams
+                .get(&sample_run_id)
+                .is_some_and(|v| !v.is_empty())
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline_voice, "voice push delivery timed out");
+        rt.block_on(async { tokio::task::yield_now().await });
+    }
+    main_cx.run_until_parked();
+    store.read_with(&main_cx, |s, _| {
+        let ed = s.config_editors.get(&ConfigScope::Project).unwrap();
+        assert_eq!(
+            ed.draft_source,
+            "runners:\n  builder:\n    provider: codex\n",
+            "live push frames must never overwrite a dirty Settings YAML draft"
+        );
+        assert_eq!(
+            ed.conflict_notice.as_deref(),
+            Some("Revision mismatch on disk"),
+            "live push frames must preserve active Settings conflict banners"
+        );
+    });
+    assert_eq!(
+        recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| **m == Method::ConfigGet)
+            .count(),
+        config_gets_before,
+        "live push frames and dirty Settings hydration must not re-fire ConfigGet"
+    );
+
+    // 2. Open Start Run, complete preflight, then send more RunVoice push frames -> must NOT
+    //    spam `run.preflight` or flip `start_run_preflight_loading` back to true!
+    store.update(&mut main_cx, |s, cx| {
+        s.open_factory_tab(FactorySection::StartRun);
+        cx.notify();
+    });
+    connection.update(&mut main_cx, |c, cx| {
+        c.hydrate_factory_section(FactorySection::StartRun, cx);
+    });
+    let deadline_pf = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        if store.read_with(&main_cx, |s, _| {
+            s.start_preflight.as_ref().is_some_and(|p| p.ok) && !s.start_run_preflight_loading
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline_pf, "Start Run preflight timed out");
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+    let preflights_before = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|m| **m == Method::RunPreflight)
+        .count();
+    let voice_event_2 = SubscriptionEvent::RunVoice {
+        topic: format!("run:{}/voice", sample_run_id.as_str()),
+        run_id: sample_run_id.clone(),
+        message: VoiceMessage {
+            run_id: sample_run_id.clone(),
+            session_id: yunta_domain::id::SessionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FC3").unwrap(),
+            seq: 2,
+            kind: "voice".to_string(),
+            text: "Still streaming...".to_string(),
+        },
+    };
+    let _ = tx.send(EpochNotification {
+        generation: 0,
+        notification: voice_event_2.into_notification(),
+    });
+    let deadline_voice2 = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        if store.read_with(&main_cx, |s, _| {
+            s.voice_streams
+                .get(&sample_run_id)
+                .is_some_and(|v| v.len() >= 2)
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline_voice2, "second voice push timed out");
+        rt.block_on(async { tokio::task::yield_now().await });
+    }
+    main_cx.run_until_parked();
+    assert_eq!(
+        recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| **m == Method::RunPreflight)
+            .count(),
+        preflights_before,
+        "live push events must not spam run.preflight while Start Run is open"
+    );
+    assert!(
+        store.read_with(&main_cx, |s, _| !s.start_run_preflight_loading
+            && s.start_preflight.as_ref().is_some_and(|p| p.ok))
+    );
+}
+
+#[gpui::test]
+async fn gpui_maintenance_recovery_clears_synthetic_start_run_and_hydrates_background_settings(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use yunta_desktop::{ConfigScope, FactorySection};
+    use yunta_protocol::methods::Role;
+    use yunta_protocol::views::{
+        AppliedMigrationView, ConfigSourceView, DaemonStatusView, MigrationApplyResult,
+        MigrationDomain, MigrationPlanView, MigrationRisk, MigrationSeverity, PendingMigrationView,
+        PreflightReport, WorkflowPlace, WorkflowSummaryView,
+    };
+
+    struct RecoveryTransport {
+        in_maintenance: Arc<AtomicBool>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl DesktopTransport for RecoveryTransport {
+        fn connected_role(&self) -> Option<Role> {
+            Some(Role::Admin)
+        }
+
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            params: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            let maint = Arc::clone(&self.in_maintenance);
+            let notify = Arc::clone(&self.notify);
+            Box::pin(async move {
+                notify.notify_waiters();
+                let is_maint = maint.load(Ordering::Acquire);
+                match method {
+                    Method::DaemonStatus => Ok(serde_json::to_value(DaemonStatusView {
+                        version: "0.1.0".to_string(),
+                        uptime_secs: 6,
+                        sandbox_backend: "seatbelt".to_string(),
+                        live_runs: 0,
+                        waiting_runs: 0,
+                        socket_path: "/tmp/rec.sock".to_string(),
+                        build_id: None,
+                        exe_path: None,
+                        exe_fingerprint: None,
+                        instance_id: None,
+                        active_clients: 1,
+                        failed_deliveries: 0,
+                        maintenance_reason: is_maint.then(|| "schema upgrade pending".to_string()),
+                    })
+                    .unwrap()),
+                    Method::MigrationPlan => Ok(serde_json::to_value(MigrationPlanView {
+                        ready: !is_maint,
+                        maintenance_mode: is_maint,
+                        schema_version: 7,
+                        supported_schema_version: 7,
+                        projection_version: 1,
+                        supported_projection_version: 1,
+                        items: if is_maint {
+                            vec![PendingMigrationView {
+                                id: "store.schema.upgrade".to_string(),
+                                domain: MigrationDomain::StoreSchema,
+                                severity: MigrationSeverity::Blocking,
+                                risk: MigrationRisk::SchemaRepair,
+                                target: "yunta.db".to_string(),
+                                summary: "Upgrade sqlite schema".to_string(),
+                                preview: "ALTER TABLE runs ADD COLUMN meta TEXT;".to_string(),
+                                backup_path: Some("/tmp/yunta.db.bak".to_string()),
+                                reversible: true,
+                                expected_revision: None,
+                            }]
+                        } else {
+                            Vec::new()
+                        },
+                    })
+                    .unwrap()),
+                    Method::MigrationApply => {
+                        maint.store(false, Ordering::Release);
+                        Ok(serde_json::to_value(MigrationApplyResult {
+                            ok: true,
+                            applied: vec![AppliedMigrationView {
+                                id: "store.schema.upgrade".to_string(),
+                                domain: MigrationDomain::StoreSchema,
+                                backup_path: Some("/tmp/yunta.db.bak".to_string()),
+                                detail: "upgraded schema".to_string(),
+                            }],
+                            remaining: Vec::new(),
+                            maintenance_cleared: true,
+                        })
+                        .unwrap())
+                    }
+                    Method::WorkflowList => Ok(json!({
+                        "items": [WorkflowSummaryView {
+                            name: "yunta/fix".to_string(),
+                            place: WorkflowPlace::Project,
+                            description: "Fix workflow".to_string(),
+                            node_count: 3,
+                        }],
+                        "next_cursor": null
+                    })),
+                    Method::RunPreflight => Ok(serde_json::to_value(PreflightReport {
+                        ok: true,
+                        workflow: params["workflow"].as_str().unwrap_or("yunta/fix").to_string(),
+                        base_sha: "abc1234".to_string(),
+                        errors: Vec::new(),
+                        warnings: Vec::new(),
+                        issues: Vec::new(),
+                        project_initialized: true,
+                    })
+                    .unwrap()),
+                    Method::ConfigGet => Ok(serde_json::to_value(ConfigSourceView {
+                        scope: "project".to_string(),
+                        source: "runners:\n  builder:\n    provider: claude\n".to_string(),
+                        revision: Some("rev-live-1".to_string()),
+                    })
+                    .unwrap()),
+                    Method::RunList | Method::ProjectList => {
+                        Ok(json!({ "items": [], "next_cursor": null }))
+                    }
+                    _ => Ok(json!({ "ok": true })),
+                }
+            })
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let in_maint = Arc::new(AtomicBool::new(true));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let transport: Arc<dyn DesktopTransport> = Arc::new(RecoveryTransport {
+        in_maintenance: Arc::clone(&in_maint),
+        notify: Arc::clone(&notify),
+    });
+    let live_opt = DaemonOption {
+        id: "local:/tmp/rec.sock".to_string(),
+        label: "rec-local".to_string(),
+        is_remote: false,
+        is_preview: false,
+    };
+
+    let (store, connection) = cx.update(|cx| {
+        cx.bind_keys(build_keybindings());
+        let store = cx.new(|_| {
+            DesktopStore::new(
+                live_opt.clone(),
+                vec![live_opt],
+                PersistedWorkspaceGeometry::default(),
+                None,
+            )
+        });
+        let conn =
+            cx.new(|cx| DaemonConnection::new(transport, rt.handle().clone(), store.clone(), cx));
+        (store, conn)
+    });
+    let main_handle =
+        cx.add_window(|window, cx| MainWindow::new(store.clone(), connection.clone(), window, cx));
+    let mut main_cx = VisualTestContext::from_window(main_handle.into(), cx);
+
+    // 1. Wait for Maintenance Mode refresh.
+    let deadline0 = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        if store.read_with(&main_cx, |s, _| {
+            s.maintenance_reason.is_some() && s.migration_plan.is_some()
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline0, "initial maintenance refresh timed out");
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+
+    // 2. Open Start Run (produces synthetic MaintenanceRequired preflight) and Settings (paused, empty),
+    //    then switch to Migrations and apply blocking migrations.
+    store.update(&mut main_cx, |s, cx| {
+        s.open_factory_tab(FactorySection::StartRun);
+        cx.notify();
+    });
+    connection.update(&mut main_cx, |c, cx| {
+        c.hydrate_factory_section(FactorySection::StartRun, cx);
+    });
+    assert!(store.read_with(&main_cx, |s, _| {
+        s.start_preflight.as_ref().is_some_and(|p| !p.ok)
+    }));
+    store.update(&mut main_cx, |s, cx| {
+        s.open_factory_tab(FactorySection::Settings);
+        s.open_factory_tab(FactorySection::Migrations);
+        cx.notify();
+    });
+    let items = store.read_with(&main_cx, |s, _| {
+        s.migration_plan.as_ref().unwrap().items.clone()
+    });
+    let past = Instant::now() - Duration::from_millis(CONFIRMATION_ARM_LOCK_MS + 50);
+    store.update(&mut main_cx, |s, cx| {
+        s.arm_migration_confirmation(items, false, WindowOrigin::Main, past);
+        // Verify `migration_applying` blocks `can_submit_migration_confirmation` with AlreadySubmitting.
+        s.migration_applying = true;
+        assert_eq!(
+            s.can_submit_migration_confirmation(WindowOrigin::Main, true, false, Instant::now()),
+            Err(ConfirmationBlockReason::AlreadySubmitting)
+        );
+        s.migration_applying = false;
+        cx.notify();
+    });
+    let sheet = main_handle
+        .read_with(&main_cx, |view, _| view.confirmation.clone())
+        .unwrap();
+    sheet.update(&mut main_cx, |sh, cx| {
+        sh.try_submit_migration(true, false, cx)
+            .expect("submit blocking migration");
+    });
+
+    // Wait for maintenance clear + post-clear Ready refresh (`yunta/fix` discovered).
+    let deadline_clear = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        if store.read_with(&main_cx, |s, _| {
+            s.maintenance_reason.is_none() && s.workflows.iter().any(|w| w.name == "yunta/fix")
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline_clear, "maintenance clear refresh timed out");
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+
+    // Synthetic MaintenanceRequired preflight must already be cleared!
+    assert!(
+        store.read_with(&main_cx, |s, _| s.start_preflight.is_none()),
+        "maintenance clear must discard synthetic MaintenanceRequired preflight from background Start Run tab"
+    );
+
+    // 3. Switch back to background Start Run tab via tab strip reveal (`hydrate_active_tab_if_missing`):
+    //    must immediately run live `run.preflight` and become green for `yunta/fix`!
+    let start_run_tab_id = yunta_desktop::workspace::EditorTab::factory_view(FactorySection::StartRun).id;
+    store.update(&mut main_cx, |s, cx| {
+        assert!(s.active_session_mut().select_tab_by_id(&start_run_tab_id));
+        cx.notify();
+    });
+    connection.update(&mut main_cx, |c, cx| c.hydrate_active_tab_if_missing(cx));
+    let deadline_sr = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        if store.read_with(&main_cx, |s, _| {
+            s.start_preflight
+                .as_ref()
+                .is_some_and(|p| p.ok && p.workflow == "yunta/fix")
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline_sr, "background Start Run live preflight timed out");
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+
+    // 4. Switch to background Settings tab via tab strip reveal (`hydrate_active_tab_if_missing`):
+    //    must immediately load live Project YAML instead of staying stuck on Loading!
+    let settings_tab_id = yunta_desktop::workspace::EditorTab::factory_view(FactorySection::Settings).id;
+    store.update(&mut main_cx, |s, cx| {
+        assert!(s.active_session_mut().select_tab_by_id(&settings_tab_id));
+        cx.notify();
+    });
+    connection.update(&mut main_cx, |c, cx| c.hydrate_active_tab_if_missing(cx));
+    let deadline_set = Instant::now() + Duration::from_secs(5);
+    loop {
+        main_cx.run_until_parked();
+        if store.read_with(&main_cx, |s, _| {
+            s.config_editors
+                .get(&ConfigScope::Project)
+                .and_then(|e| e.revision.as_deref())
+                == Some("rev-live-1")
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline_set, "background Settings live reload timed out");
+        let n = Arc::clone(&notify);
+        let _ = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(25), n.notified()).await
+        });
+    }
+}

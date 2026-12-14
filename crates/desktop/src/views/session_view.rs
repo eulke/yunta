@@ -14,7 +14,7 @@ use yunta_protocol::methods::Method;
 use crate::connection::DaemonConnection;
 use crate::theme::{mono_font_family, DesktopTheme};
 use crate::views::text_input::{TextInput, TextInputEvent};
-use crate::workspace::{DesktopStore, FocusedPane, OperationalState, VoiceEntryKind};
+use crate::workspace::{DesktopStore, FocusedPane, VoiceEntryKind};
 
 /// Agent dock header height in logical pixels (`32px`).
 const AGENT_HEADER_PX: f32 = 32.0;
@@ -77,7 +77,7 @@ impl AgentDockView {
                 let (run_id, can_steer) = {
                     let s = store_for_input.read(cx);
                     let run = s.active_run();
-                    let writable = !matches!(s.operational_state, OperationalState::ReadOnly(_))
+                    let writable = !s.is_read_only()
                         && run.is_some_and(|r| {
                             !matches!(r.status, RunStatus::Finished | RunStatus::Closed)
                         });
@@ -100,7 +100,7 @@ impl AgentDockView {
         cx.observe(&store, |this, store, cx| {
             let (theme, session_id, draft, disabled, placeholder) = {
                 let s = store.read(cx);
-                let is_readonly = matches!(s.operational_state, OperationalState::ReadOnly(_));
+                let is_readonly = s.is_read_only();
                 let run = s.active_run();
                 let finished = run
                     .is_some_and(|r| matches!(r.status, RunStatus::Finished | RunStatus::Closed));
@@ -187,7 +187,7 @@ impl Render for AgentDockView {
                 count,
                 sig,
                 s.focused_pane == FocusedPane::Agent,
-                matches!(s.operational_state, OperationalState::ReadOnly(_)),
+                s.is_read_only(),
             )
         };
         let can_control = !is_readonly
