@@ -16,7 +16,12 @@ import {
 import { ContextMenu, DropdownMenu } from "radix-ui";
 import { useMemo, useRef, useState } from "react";
 import { ConfirmModal } from "../../components/ConfirmModal";
-import { EmptyState, ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
+import {
+  EmptyState,
+  ErrorBanner,
+  LoadingSkeleton,
+  MaintenanceNotice,
+} from "../../components/StateNotice";
 import { Button, ModalDialog, TonePill } from "../../components/ui";
 import {
   formatBytes,
@@ -31,7 +36,7 @@ import { runStatusTone } from "../../lib/ui-helpers";
 import { hasMinimumRole } from "../../protocol/client";
 import type { RunPruneResult, RunView } from "../../protocol/generated";
 import {
-  useInitialize,
+  useMaintenanceState,
   usePolicyStatus,
   useProviders,
   useRunMutations,
@@ -58,10 +63,10 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
   const queryText = search.q ?? "";
   const workflowFilter = search.workflow ?? "";
 
-  const initQuery = useInitialize();
-  const policyQuery = usePolicyStatus();
-  const providersQuery = useProviders();
-  const runsQuery = useRuns(statusFilter === "all");
+  const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
+  const policyQuery = usePolicyStatus(workspaceReady);
+  const providersQuery = useProviders(workspaceReady);
+  const runsQuery = useRuns(statusFilter === "all", workspaceReady);
   const mutations = useRunMutations();
 
   const canRun = hasMinimumRole(initQuery.data?.role, "runner");
@@ -150,7 +155,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {tab === "runs" && canAdmin ? (
+          {!maintenanceReason && tab === "runs" && canAdmin ? (
             <Button
               variant="secondary"
               size="sm"
@@ -166,7 +171,7 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
               Clean up
             </Button>
           ) : null}
-          {canRun ? (
+          {!maintenanceReason && canRun ? (
             <Button variant="primary" size="sm" onClick={() => setStartOpen(true)}>
               <Play className="h-3.5 w-3.5" />
               Start run
@@ -206,7 +211,9 @@ export function WorkPage({ search }: { search: WorkSearchParams }) {
       </div>
 
       <div className="mt-5">
-        {tab === "queue" ? (
+        {maintenanceReason ? (
+          <MaintenanceNotice reason={maintenanceReason} />
+        ) : tab === "queue" ? (
           <MergeQueueTab />
         ) : tab === "initiatives" ? (
           <InitiativesTab />

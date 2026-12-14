@@ -5,6 +5,7 @@ import {
   EmptyState,
   ErrorBanner,
   LoadingSkeleton,
+  MaintenanceNotice,
   PolicyDisabledNotice,
 } from "../../components/StateNotice";
 import { Button } from "../../components/ui";
@@ -12,6 +13,7 @@ import { formatTokens } from "../../lib/format";
 import { useTheme } from "../../lib/theme";
 import { isFeatureDisabledError } from "../../protocol/client";
 import {
+  useMaintenanceState,
   useMetricsFlaky,
   useMetricsSummary,
   usePolicyStatus,
@@ -40,15 +42,16 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
   const range: HealthRange = search.range ?? "30d";
   const selectedRepo = search.repo ?? null;
 
-  const policyQuery = usePolicyStatus();
-  const metricsQuery = useMetricsSummary();
-  const runsQuery = useRuns(true);
+  const { maintenanceReason, workspaceReady } = useMaintenanceState();
+  const policyQuery = usePolicyStatus(workspaceReady);
+  const metricsQuery = useMetricsSummary(workspaceReady);
+  const runsQuery = useRuns(true, workspaceReady);
 
   const metricsDisabled =
     policyQuery.data?.policy.metrics_allowed === false ||
     isFeatureDisabledError(metricsQuery.error);
 
-  const flakyQuery = useMetricsFlaky(!metricsDisabled);
+  const flakyQuery = useMetricsFlaky(workspaceReady && !metricsDisabled);
 
   const data = useMemo(
     () =>
@@ -494,7 +497,9 @@ export function HealthPage({ search }: { search: HealthSearchParams }) {
         ) : null}
       </div>
 
-      {metricsDisabled ? (
+      {maintenanceReason ? (
+        <MaintenanceNotice reason={maintenanceReason} />
+      ) : metricsDisabled ? (
         <div className="max-w-[72ch]">
           <PolicyDisabledNotice
             title="Metrics are disabled"

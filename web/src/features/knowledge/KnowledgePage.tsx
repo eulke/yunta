@@ -14,6 +14,7 @@ import {
   EmptyState,
   ErrorBanner,
   LoadingSkeleton,
+  MaintenanceNotice,
   PolicyDisabledNotice,
 } from "../../components/StateNotice";
 import { Button, EvidenceDrawer, TonePill } from "../../components/ui";
@@ -21,13 +22,13 @@ import { formatRelativeAge } from "../../lib/format";
 import { hasMinimumRole, isFeatureDisabledError } from "../../protocol/client";
 import type { KnowledgeSearchHit, LearningProposal } from "../../protocol/generated";
 import {
-  useInitialize,
   useKnowledgeDoc,
   useKnowledgeMutations,
   useKnowledgeSearch,
   useKnowledgeSources,
   useLearningProposals,
   useLearningSignals,
+  useMaintenanceState,
   usePolicyStatus,
 } from "../../protocol/queries";
 
@@ -70,12 +71,12 @@ export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
   const navigate = useNavigate();
   const activeTab: KnowledgeTab = search.tab ?? "sources";
 
-  const initQuery = useInitialize();
-  const policyQuery = usePolicyStatus();
-  const sourcesQuery = useKnowledgeSources();
+  const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
+  const policyQuery = usePolicyStatus(workspaceReady);
+  const sourcesQuery = useKnowledgeSources(workspaceReady);
   const learningPolicyOff = policyQuery.data?.policy.learning_allowed === false;
-  const proposalsQuery = useLearningProposals(!learningPolicyOff);
-  const signalsQuery = useLearningSignals(!learningPolicyOff);
+  const proposalsQuery = useLearningProposals(workspaceReady && !learningPolicyOff);
+  const signalsQuery = useLearningSignals(workspaceReady && !learningPolicyOff);
   const mutations = useKnowledgeMutations();
 
   const isAdmin = hasMinimumRole(initQuery.data?.role, "admin");
@@ -143,7 +144,7 @@ export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
           <h1 className="mt-1 text-title1 text-ink-primary">Knowledge</h1>
         </div>
 
-        {activeTab === "sources" && isAdmin ? (
+        {!maintenanceReason && activeTab === "sources" && isAdmin ? (
           <Button
             variant="secondary"
             size="sm"
@@ -155,7 +156,7 @@ export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
             />
             <span>{mutations.sync.isPending ? "Syncing…" : "Sync all"}</span>
           </Button>
-        ) : activeTab === "proposals" && isAdmin && !learningDisabled ? (
+        ) : !maintenanceReason && activeTab === "proposals" && isAdmin && !learningDisabled ? (
           <Button
             variant="primary"
             size="sm"
@@ -217,7 +218,9 @@ export function KnowledgePage({ search }: { search: KnowledgeSearchParams }) {
         <ErrorBanner error={mutations.dismissProposal.error} />
       ) : null}
 
-      {activeTab === "sources" ? (
+      {maintenanceReason ? (
+        <MaintenanceNotice reason={maintenanceReason} />
+      ) : activeTab === "sources" ? (
         sourcesQuery.isError ? (
           <ErrorBanner error={sourcesQuery.error} onRetry={() => void sourcesQuery.refetch()} />
         ) : sourcesQuery.isLoading ? (

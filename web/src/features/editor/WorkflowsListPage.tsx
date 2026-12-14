@@ -1,11 +1,16 @@
 import { Link, useNavigate } from "@tanstack/react-router";
 import { ArrowRight, FileCode2, Plus } from "lucide-react";
 import { useState } from "react";
-import { EmptyState, ErrorBanner, LoadingSkeleton } from "../../components/StateNotice";
+import {
+  EmptyState,
+  ErrorBanner,
+  LoadingSkeleton,
+  MaintenanceNotice,
+} from "../../components/StateNotice";
 import { Button, ModalDialog, TonePill } from "../../components/ui";
 import { hasMinimumRole } from "../../protocol/client";
 import type { WorkflowPlace } from "../../protocol/generated";
-import { useInitialize, useWorkflows } from "../../protocol/queries";
+import { useMaintenanceState, useWorkflows } from "../../protocol/queries";
 
 function formatPlace(place: WorkflowPlace): string {
   if (place.kind === "other_project") return `project:${place.project}`;
@@ -14,10 +19,10 @@ function formatPlace(place: WorkflowPlace): string {
 
 export function WorkflowsListPage() {
   const navigate = useNavigate();
-  const initQuery = useInitialize();
-  const workflowsQuery = useWorkflows();
+  const { initQuery, maintenanceReason, workspaceReady } = useMaintenanceState();
+  const workflowsQuery = useWorkflows(workspaceReady);
   const workflows = workflowsQuery.data?.items ?? [];
-  const canCreate = hasMinimumRole(initQuery.data?.role, "runner");
+  const canCreate = hasMinimumRole(initQuery.data?.role, "runner") && !maintenanceReason;
 
   const [createOpen, setCreateOpen] = useState(false);
   const [newName, setNewName] = useState("");
@@ -40,7 +45,9 @@ export function WorkflowsListPage() {
         ) : null}
       </div>
 
-      {workflowsQuery.isError ? (
+      {maintenanceReason ? (
+        <MaintenanceNotice reason={maintenanceReason} />
+      ) : workflowsQuery.isError ? (
         <ErrorBanner error={workflowsQuery.error} onRetry={() => void workflowsQuery.refetch()} />
       ) : workflowsQuery.isLoading ? (
         <LoadingSkeleton rows={3} label="Loading workflows" />

@@ -1,0 +1,249 @@
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Outlet,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ThemeProvider } from "../lib/theme";
+import { YuntaRpcError, yuntaClient } from "../protocol/client";
+import type { DaemonStatusView, InitializeResult } from "../protocol/generated";
+import { RealtimeProvider } from "../protocol/queries";
+import { AppShell } from "./AppShell";
+
+class IdleMockWebSocket {
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSING = 2;
+  static readonly CLOSED = 3;
+  readyState = IdleMockWebSocket.OPEN;
+  onopen: (() => void) | null = null;
+  onmessage: ((ev: { data: string }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  onclose: ((ev: { code: number }) => void) | null = null;
+  send(): void {}
+  close(): void {
+    this.readyState = IdleMockWebSocket.CLOSED;
+  }
+}
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+function renderAppShell(queryClient: QueryClient, initialPath = "/today") {
+  (globalThis as unknown as { WebSocket: typeof IdleMockWebSocket }).WebSocket = IdleMockWebSocket;
+
+  const rootRoute = createRootRoute({
+    component: () => (
+      <AppShell>
+        <Outlet />
+      </AppShell>
+    ),
+  });
+  const todayRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/today",
+    component: () => <div>Today workspace body</div>,
+  });
+  const daemonRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/daemon",
+    component: () => <div>Daemon view</div>,
+  });
+  const router = createRouter({
+    routeTree: rootRoute.addChildren([todayRoute, daemonRoute]),
+    history: createMemoryHistory({ initialEntries: [initialPath] }),
+  });
+
+  return render(
+    <ThemeProvider>
+      <QueryClientProvider client={queryClient}>
+        <RealtimeProvider wsFactory={() => new IdleMockWebSocket() as unknown as WebSocket}>
+          <RouterProvider router={router} />
+        </RealtimeProvider>
+      </QueryClientProvider>
+    </ThemeProvider>,
+  );
+}
+
+const ADMIN_INIT: InitializeResult = {
+  protocol_version: 1,
+  server_version: "0.1.0",
+  capabilities: ["web"],
+  role: "admin",
+  actor_id: "alice",
+};
+
+const MAINT_INIT: InitializeResult = {
+  ...ADMIN_INIT,
+  maintenance_reason: "store schema drift detected on runs.open_findings",
+};
+
+const READY_STATUS: DaemonStatusView = {
+  version: "0.1.0",
+  uptime_secs: 42,
+  sandbox_backend: "seatbelt",
+  live_runs: 0,
+  waiting_runs: 0,
+  socket_path: "/tmp/yunta.sock",
+};
+
+const MAINT_STATUS: DaemonStatusView = {
+  ...READY_STATUS,
+  maintenance_reason: "store schema drift detected on runs.open_findings",
+};
+
+describe("AppShell maintenance gating and auth retry", () => {
+  it("never polls daemon.status or run.list while unauthenticated, and awaits initialize refetch before clearing auth error", async () => {
+    const authErr = new YuntaRpcError(
+      { code: "unauthenticated", fix: "Sign in with yunta open." },
+      401,
+    );
+    let allowAuth = false;
+    const initSpy = vi.spyOn(yuntaClient, "initialize").mockImplementation(async () => {
+      if (!allowAuth) {
+        throw authErr;
+      }
+      return ADMIN_INIT;
+    });
+    const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") return READY_STATUS as never;
+      if (method === "run.list") return { items: [] } as never;
+      return {} as never;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    renderAppShell(queryClient);
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "Sign in to continue" })).toBeTruthy();
+    });
+
+    expect(callSpy).not.toHaveBeenCalledWith("daemon.status", expect.anything());
+    expect(callSpy).not.toHaveBeenCalledWith("run.list", expect.anything());
+
+    // Clicking Retry while still unauthenticated keeps SessionRequiredScreen up without polling.
+    const callsBeforeRetry = initSpy.mock.calls.length;
+    fireEvent.click(screen.getByRole("button", { name: /retry session/i }));
+    await waitFor(() => {
+      expect(initSpy.mock.calls.length).toBeGreaterThan(callsBeforeRetry);
+    });
+    expect(screen.getByRole("heading", { name: "Sign in to continue" })).toBeTruthy();
+    expect(callSpy).not.toHaveBeenCalledWith("daemon.status", expect.anything());
+
+    // Once session becomes valid, clicking Retry resolves initialize first and restores workspace.
+    allowAuth = true;
+    fireEvent.click(screen.getByRole("button", { name: /retry session/i }));
+    await waitFor(() => {
+      expect(screen.getByText("Today workspace body")).toBeTruthy();
+    });
+    expect(callSpy).toHaveBeenCalledWith("daemon.status", {});
+  });
+
+  it("suppresses run.list in Maintenance Mode, polls every 5s, and auto-clears banner + invalidates workspace on CLI recovery", async () => {
+    let inMaintenance = true;
+    vi.spyOn(yuntaClient, "initialize").mockImplementation(async () =>
+      inMaintenance ? MAINT_INIT : ADMIN_INIT,
+    );
+    const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") {
+        return (inMaintenance ? MAINT_STATUS : READY_STATUS) as never;
+      }
+      if (method === "run.list") {
+        return { items: [] } as never;
+      }
+      return {} as never;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+    renderAppShell(queryClient);
+
+    await waitFor(() => {
+      expect(screen.getByText("Daemon is in Maintenance Mode")).toBeTruthy();
+    });
+    expect(screen.getByRole("link", { name: "Open Migrations" }).getAttribute("href")).toBe(
+      "/daemon",
+    );
+    expect(callSpy).not.toHaveBeenCalledWith("run.list", expect.anything());
+
+    // Simulate external CLI recovery (`yunta migrate --apply`): daemon.status omits maintenance_reason
+    // while stale initQuery cache still has maintenance_reason until invalidated.
+    inMaintenance = false;
+    await act(async () => {
+      await queryClient.refetchQueries({ queryKey: ["daemonStatus"] });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByText("Daemon is in Maintenance Mode")).toBeNull();
+    });
+
+    // Verify recovery invalidated initialize, migrationPlan, runs, workflows, and config.
+    const invalidatedKeys = invalidateSpy.mock.calls.map((args) =>
+      JSON.stringify(args[0]?.queryKey),
+    );
+    expect(invalidatedKeys).toContain(JSON.stringify(["initialize"]));
+    expect(invalidatedKeys).toContain(JSON.stringify(["migrationPlan"]));
+    expect(invalidatedKeys).toContain(JSON.stringify(["runs", { all: false }]));
+    expect(invalidatedKeys).toContain(JSON.stringify(["runs", { all: true }]));
+    expect(invalidatedKeys).toContain(JSON.stringify(["workflows"]));
+    expect(invalidatedKeys).toContain(JSON.stringify(["config", "effective"]));
+
+    await waitFor(() => {
+      expect(callSpy).toHaveBeenCalledWith("run.list", { all: false });
+    });
+  });
+
+  it("polls daemon.status every 5s during Maintenance Mode and stops polling after recovery", async () => {
+    vi.useFakeTimers();
+    let inMaintenance = true;
+    vi.spyOn(yuntaClient, "initialize").mockResolvedValue(MAINT_INIT);
+    const callSpy = vi.spyOn(yuntaClient, "call").mockImplementation(async (method) => {
+      if (method === "daemon.status") {
+        return (inMaintenance ? MAINT_STATUS : READY_STATUS) as never;
+      }
+      return { items: [] } as never;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    renderAppShell(queryClient);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    const statusCallsInitial = callSpy.mock.calls.filter(([m]) => m === "daemon.status").length;
+    expect(statusCallsInitial).toBeGreaterThanOrEqual(1);
+
+    // After 5s, poll triggers while still in maintenance mode; this response clears maintenance.
+    inMaintenance = false;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_100);
+    });
+    const statusCallsAfterRecovery = callSpy.mock.calls.filter(
+      ([m]) => m === "daemon.status",
+    ).length;
+    expect(statusCallsAfterRecovery).toBeGreaterThan(statusCallsInitial);
+
+    // After another 12s, polling must have stopped completely.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(12_000);
+    });
+    const statusCallsLater = callSpy.mock.calls.filter(([m]) => m === "daemon.status").length;
+    expect(statusCallsLater).toBe(statusCallsAfterRecovery);
+  });
+});
