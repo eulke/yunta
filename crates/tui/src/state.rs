@@ -11,10 +11,12 @@ use yunta_domain::document::Receipt;
 use yunta_domain::event::{Event, RunStatus};
 use yunta_domain::id::{DecisionId, RunId, RunnerName};
 use yunta_domain::initiative::InitiativeView;
-use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::{MergeQueueStatusView, RunPruneResult};
+use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::methods::{MergeQueueStatusView, Method, Role, RunPruneResult};
 use yunta_protocol::views::{
-    DaemonStatusView, PackSummary, ProviderStatusView, RunView, VoiceMessage, WorkflowGraphView,
+    DaemonStatusView, MigrationDomain, MigrationSeverity, PackSummary, PendingMigrationView,
+    PreflightIssueKind, PreflightReport, ProjectInitView, ProviderModelCatalogView,
+    ProviderStatusView, RemediationAction, RunView, VoiceMessage, WorkflowGraphView,
     WorkflowSourceView, WorkflowSummaryView,
 };
 use yunta_render::plan::{format_plan_review_message, PlanReviewMessage};
@@ -31,8 +33,8 @@ use crate::editor::{
 use crate::intent::{fuzzy_rank, Effect, News, SettingsScope, TextEditBuffer};
 use crate::plan_review_state::{PlanPlaceKind, PlanReviewState, MIN_FULL_COLS, MIN_FULL_ROWS};
 pub use crate::secondary_state::{
-    EditorRecoveryState, HealthMetricRow, HealthState, KnowledgeState, KnowledgeTab, PaletteAction,
-    PaletteItem, PaletteState,
+    EditorRecoveryState, HealthMetricRow, HealthState, KnowledgeState, KnowledgeTab,
+    MigrationConfirmState, MigrationsState, PaletteAction, PaletteItem, PaletteState,
 };
 
 /// Maximum live voice messages retained in memory per run (`200` lines).
@@ -81,6 +83,7 @@ pub enum ScreenId {
     Packs,
     Providers,
     Daemon,
+    Migrations,
     Settings,
     EditorDiagnostics,
 }
@@ -164,6 +167,15 @@ pub struct StartFormState {
     pub request: TextEditBuffer,
     pub selected_gates: BTreeMap<String, Option<String>>,
     pub inputs: BTreeMap<String, TextEditBuffer>,
+    pub scroll: usize,
+    pub follow_focus: bool,
+    pub preflight: Option<PreflightReport>,
+    pub preflight_seq: u64,
+    pub preflight_workflow: Option<String>,
+    pub preflight_loading: bool,
+    pub preflight_error: Option<ProtocolError>,
+    pub start_error: Option<ProtocolError>,
+    pub show_init_yaml: bool,
 }
 
 impl StartFormState {
@@ -324,8 +336,17 @@ pub struct TuiApp {
     /// Decision currently tracking `decision_rev_retry_count` so opening a different decision resets retries.
     decision_rev_retry_target: Option<DecisionId>,
     pub daemon_status: Option<DaemonStatusView>,
+    pub connected_role: Option<Role>,
+    pub init_preview: Option<ProjectInitView>,
+    pub init_preview_loading: bool,
+    pub init_applying: bool,
     pub providers: Vec<ProviderStatusView>,
+    pub provider_models: Vec<ProviderModelCatalogView>,
+    pub provider_models_loaded: bool,
+    pub provider_models_error: Option<String>,
     pub selected_provider: usize,
+    pub providers_detail_scroll: usize,
+    pub migrations: MigrationsState,
     pub packs: Vec<PackSummary>,
     pub selected_pack: usize,
     pub health: HealthState,
@@ -351,6 +372,7 @@ pub struct TuiApp {
     pub org_config: ScopeConfigState,
     pub settings_edit_line: TextEditBuffer,
     pub editing_settings: bool,
+    pub settings_scroll: usize,
 
     pub lifecycle_confirm: Option<LifecycleConfirm>,
     pub last_prune_preview: Option<RunPruneResult>,
@@ -422,8 +444,17 @@ impl TuiApp {
             decision_rev_retry_count: 0,
             decision_rev_retry_target: None,
             daemon_status: None,
+            connected_role: None,
+            init_preview: None,
+            init_preview_loading: false,
+            init_applying: false,
             providers: Vec::new(),
+            provider_models: Vec::new(),
+            provider_models_loaded: false,
+            provider_models_error: None,
             selected_provider: 0,
+            providers_detail_scroll: 0,
+            migrations: MigrationsState::default(),
             packs: Vec::new(),
             selected_pack: 0,
             health: HealthState::default(),
@@ -446,6 +477,7 @@ impl TuiApp {
             org_config: ScopeConfigState::default(),
             settings_edit_line: TextEditBuffer::new(),
             editing_settings: false,
+            settings_scroll: 0,
             lifecycle_confirm: None,
             last_prune_preview: None,
             notice: None,
@@ -459,11 +491,14 @@ impl TuiApp {
             return Vec::new();
         }
         self.bootstrapped = true;
+        self.migrations.loading = true;
         let mut effects = vec![
+            Effect::GetDaemonStatus,
+            Effect::LoadMigrationPlan,
             Effect::ListRuns { all: true },
             Effect::ListWorkflows,
-            Effect::GetDaemonStatus,
             Effect::GetProviderStatus,
+            Effect::GetProviderModels,
             Effect::GetMergeQueueStatus,
             Effect::ListInitiatives,
         ];
@@ -474,6 +509,147 @@ impl TuiApp {
             }
         }
         effects
+    }
+
+    /// Returns the live maintenance reason strictly from the latest `DaemonStatusView`,
+    /// never from a stale connect-time cache.
+    #[must_use]
+    pub fn maintenance_reason(&self) -> Option<&str> {
+        self.daemon_status
+            .as_ref()
+            .and_then(|status| status.maintenance_reason.as_deref())
+    }
+
+    /// Returns `true` while the latest `DaemonStatusView` reports Maintenance Mode.
+    #[must_use]
+    pub fn is_in_maintenance(&self) -> bool {
+        self.maintenance_reason().is_some()
+    }
+
+    /// Returns `true` only when the authenticated transport role authorizes Admin-only
+    /// configuration, project initialization, and migration apply mutations.
+    #[must_use]
+    pub fn is_admin(&self) -> bool {
+        self.connected_role.is_some_and(|role| {
+            role.can_invoke(Method::ConfigSave)
+                && role.can_invoke(Method::ProjectInit)
+                && role.can_invoke(Method::MigrationApply)
+        })
+    }
+
+    /// Returns the ordered unique list of provider IDs across status and model catalog views.
+    #[must_use]
+    pub fn provider_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        for p in &self.providers {
+            if !ids.contains(&p.id) {
+                ids.push(p.id.clone());
+            }
+        }
+        for c in &self.provider_models {
+            if !ids.contains(&c.provider) {
+                ids.push(c.provider.clone());
+            }
+        }
+        ids
+    }
+
+    /// Maps a protocol config scope string onto an editable TUI Settings scope.
+    fn editable_settings_scope(scope: &str) -> Option<SettingsScope> {
+        match scope {
+            "project" => Some(SettingsScope::Project),
+            "person" => Some(SettingsScope::Person),
+            "organization" | "org" => Some(SettingsScope::Organization),
+            _ => None,
+        }
+    }
+
+    /// Returns deduplicated typed remediations active on `StartForm`, derived strictly
+    /// from structured `PreflightIssue` entries and raced `run.start` error rules.
+    #[must_use]
+    pub fn start_form_remediations(&self) -> Vec<RemediationAction> {
+        let mut actions: Vec<RemediationAction> = Vec::new();
+        let mut push_unique = |action: RemediationAction| {
+            if !actions.contains(&action) {
+                actions.push(action);
+            }
+        };
+        if !self.start_form.preflight_loading && !self.is_in_maintenance() {
+            if let Some(report) = &self.start_form.preflight {
+                if !report.ok {
+                    for issue in &report.issues {
+                        if let Some(rem) = &issue.remediation {
+                            match rem {
+                                RemediationAction::InspectWorkflow { workflow }
+                                    if workflow.is_empty() => {}
+                                RemediationAction::EditConfig { scope }
+                                    if Self::editable_settings_scope(scope).is_none() => {}
+                                _ => push_unique(rem.clone()),
+                            }
+                        } else {
+                            match &issue.kind {
+                                PreflightIssueKind::ProjectNotInitialized => {
+                                    push_unique(RemediationAction::InitProject);
+                                }
+                                PreflightIssueKind::MaintenanceRequired => {
+                                    push_unique(RemediationAction::RunMigrate);
+                                }
+                                PreflightIssueKind::NoProvidersAvailable => {
+                                    push_unique(RemediationAction::CheckProviders);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for err in [
+            self.start_form.preflight_error.as_ref(),
+            self.start_form.start_error.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            match err.rule.as_deref() {
+                Some("project_not_initialized") => push_unique(RemediationAction::InitProject),
+                Some("config_invalid") => push_unique(RemediationAction::EditConfig {
+                    scope: "project".to_string(),
+                }),
+                Some("migration_required") => push_unique(RemediationAction::RunMigrate),
+                _ => {}
+            }
+        }
+        if self.is_in_maintenance() {
+            push_unique(RemediationAction::RunMigrate);
+        }
+        actions
+    }
+
+    /// Returns advisory `ConfigYaml` migration items matching the given Settings scope.
+    #[must_use]
+    pub fn advisory_config_migrations_for(
+        &self,
+        scope: SettingsScope,
+    ) -> Vec<&PendingMigrationView> {
+        if scope == SettingsScope::Organization {
+            return Vec::new();
+        }
+        let Some(plan) = &self.migrations.plan else {
+            return Vec::new();
+        };
+        plan.items
+            .iter()
+            .filter(|item| {
+                item.domain == MigrationDomain::ConfigYaml
+                    && item.severity == MigrationSeverity::Advisory
+                    && match scope {
+                        SettingsScope::Person => item.id.starts_with("config.person."),
+                        SettingsScope::Project => !item.id.starts_with("config.person."),
+                        SettingsScope::Organization => false,
+                    }
+            })
+            .collect()
     }
 
     /// Returns visible runs filtered by Active/All and the live fuzzy filter in
@@ -541,6 +717,7 @@ impl TuiApp {
         if let Some(pr) = &mut self.plan_review {
             pr.on_resize(cols, rows);
         }
+        self.migrations.on_resize(cols, rows);
     }
 
     /// Updates terminal focus state (used to guard `PlanReview` confirmation commits).
@@ -555,6 +732,7 @@ impl TuiApp {
         self.space_chord = false;
         self.pending_g_prefix = false;
         self.lifecycle_confirm = None;
+        self.migrations.disarm_confirm();
         if let Some(pr) = &mut self.plan_review {
             pr.disarm_confirm(Some(format_plan_review_message(
                 PlanReviewMessage::SuspendedDisarmed,
@@ -690,8 +868,18 @@ impl TuiApp {
                         );
                         return UpdateOutcome::handled(Vec::new());
                     }
+                    if matches!(pending.effect, Effect::InitProject { .. }) && !self.is_admin() {
+                        self.lifecycle_confirm = None;
+                        self.notice = Some(
+                            "Ask a project Admin to initialize .yunta/config.yaml.".to_string(),
+                        );
+                        return UpdateOutcome::handled(Vec::new());
+                    }
                     self.last_error = None;
                     self.lifecycle_confirm = None;
+                    if matches!(pending.effect, Effect::InitProject { .. }) {
+                        self.init_applying = true;
+                    }
                     UpdateOutcome::handled(vec![pending.effect])
                 }
                 KeyCode::Esc | KeyCode::Char('n') => {
@@ -743,6 +931,7 @@ impl TuiApp {
             ScreenId::Packs => self.handle_packs_key(key),
             ScreenId::Providers => self.handle_providers_key(key),
             ScreenId::Daemon => self.handle_daemon_key(key),
+            ScreenId::Migrations => self.handle_migrations_key(key, is_repeat),
             ScreenId::Settings => self.handle_settings_key(key),
             ScreenId::EditorDiagnostics => self.handle_editor_diagnostics_key(key, is_repeat),
             ScreenId::Today => self.handle_today_key(key),
@@ -762,6 +951,7 @@ impl TuiApp {
             || self.editing_settings
             || self.knowledge.searching
             || (self.screen == ScreenId::StartForm && self.start_form.typing)
+            || (self.screen == ScreenId::Migrations && self.migrations.confirm.is_some())
             || (self.screen == ScreenId::EditorDiagnostics
                 && self
                     .editor_recovery
@@ -785,6 +975,9 @@ impl TuiApp {
             return true;
         }
         if self.lifecycle_confirm.take().is_some() {
+            return true;
+        }
+        if self.migrations.confirm.take().is_some() {
             return true;
         }
         if self.space_chord {
@@ -838,7 +1031,7 @@ impl TuiApp {
                 suspend: false,
             },
             KeyCode::Char('1') | KeyCode::Esc => self.jump_cockpit_screen('1'),
-            KeyCode::Char(c @ ('2' | '3' | '4' | '5' | '6' | '7' | '8' | 'S')) => {
+            KeyCode::Char(c @ ('2' | '3' | '4' | '5' | '6' | '7' | '8' | 'S' | 'M')) => {
                 self.jump_cockpit_screen(c)
             }
             KeyCode::Char('d') | KeyCode::Enter => {
@@ -854,12 +1047,20 @@ impl TuiApp {
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('s') => self.open_start_form(),
-            KeyCode::Char('r') => UpdateOutcome::handled(vec![
-                Effect::ListRuns { all: true },
-                Effect::GetMergeQueueStatus,
-                Effect::ListInitiatives,
-                Effect::GetDaemonStatus,
-            ]),
+            KeyCode::Char('r') => {
+                if self.is_in_maintenance() {
+                    return UpdateOutcome::handled(vec![
+                        Effect::GetDaemonStatus,
+                        Effect::LoadMigrationPlan,
+                    ]);
+                }
+                UpdateOutcome::handled(vec![
+                    Effect::ListRuns { all: true },
+                    Effect::GetMergeQueueStatus,
+                    Effect::ListInitiatives,
+                    Effect::GetDaemonStatus,
+                ])
+            }
             _ => UpdateOutcome::ignored(),
         }
     }
@@ -979,7 +1180,7 @@ impl TuiApp {
                 self.screen = ScreenId::Today;
                 UpdateOutcome::handled(Vec::new())
             }
-            KeyCode::Char(c @ ('1'..='8' | 'S')) => self.jump_cockpit_screen(c),
+            KeyCode::Char(c @ ('1'..='8' | 'S' | 'M')) => self.jump_cockpit_screen(c),
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 let half = isize::try_from((self.viewport.1 / 2).max(4)).unwrap_or(4);
                 self.move_work_cursor(half);
@@ -1172,12 +1373,20 @@ impl TuiApp {
                 }
                 UpdateOutcome::handled(Vec::new())
             }
-            KeyCode::Char('r') => UpdateOutcome::handled(vec![
-                Effect::ListRuns { all: true },
-                Effect::GetMergeQueueStatus,
-                Effect::ListInitiatives,
-                Effect::GetDaemonStatus,
-            ]),
+            KeyCode::Char('r') => {
+                if self.is_in_maintenance() {
+                    return UpdateOutcome::handled(vec![
+                        Effect::GetDaemonStatus,
+                        Effect::LoadMigrationPlan,
+                    ]);
+                }
+                UpdateOutcome::handled(vec![
+                    Effect::ListRuns { all: true },
+                    Effect::GetMergeQueueStatus,
+                    Effect::ListInitiatives,
+                    Effect::GetDaemonStatus,
+                ])
+            }
             _ => UpdateOutcome::ignored(),
         }
     }
@@ -1199,6 +1408,38 @@ impl TuiApp {
                                     .entry(name.clone())
                                     .or_default()
                                     .backspace();
+                            }
+                        }
+                        _ => {}
+                    }
+                    UpdateOutcome::handled(Vec::new())
+                }
+                KeyCode::Left => {
+                    match self.start_form.active_field() {
+                        StartField::Request => self.start_form.request.move_left(),
+                        StartField::Input(i) => {
+                            if let Some(name) = self.start_form.custom_input_names().get(i) {
+                                self.start_form
+                                    .inputs
+                                    .entry(name.clone())
+                                    .or_default()
+                                    .move_left();
+                            }
+                        }
+                        _ => {}
+                    }
+                    UpdateOutcome::handled(Vec::new())
+                }
+                KeyCode::Right => {
+                    match self.start_form.active_field() {
+                        StartField::Request => self.start_form.request.move_right(),
+                        StartField::Input(i) => {
+                            if let Some(name) = self.start_form.custom_input_names().get(i) {
+                                self.start_form
+                                    .inputs
+                                    .entry(name.clone())
+                                    .or_default()
+                                    .move_right();
                             }
                         }
                         _ => {}
@@ -1230,6 +1471,7 @@ impl TuiApp {
             .iter()
             .position(|f| *f == self.start_form.active_field())
             .unwrap_or(0);
+        let half_page = usize::from((self.viewport.1 / 2).max(4));
 
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
@@ -1242,6 +1484,7 @@ impl TuiApp {
                 if !fields.is_empty() {
                     let next = (cur_idx + 1) % fields.len();
                     self.start_form.focus = fields.get(next).copied();
+                    self.start_form.follow_focus = true;
                 }
                 UpdateOutcome::handled(Vec::new())
             }
@@ -1253,7 +1496,38 @@ impl TuiApp {
                         cur_idx - 1
                     };
                     self.start_form.focus = fields.get(prev).copied();
+                    self.start_form.follow_focus = true;
                 }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.start_form.follow_focus = false;
+                self.start_form.scroll = self.start_form.scroll.saturating_add(half_page);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.start_form.follow_focus = false;
+                self.start_form.scroll = self.start_form.scroll.saturating_sub(half_page);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::PageDown => {
+                self.start_form.follow_focus = false;
+                self.start_form.scroll = self.start_form.scroll.saturating_add(half_page);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::PageUp => {
+                self.start_form.follow_focus = false;
+                self.start_form.scroll = self.start_form.scroll.saturating_sub(half_page);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('J') => {
+                self.start_form.follow_focus = false;
+                self.start_form.scroll = self.start_form.scroll.saturating_add(1);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('K') => {
+                self.start_form.follow_focus = false;
+                self.start_form.scroll = self.start_form.scroll.saturating_sub(1);
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('i') => {
@@ -1262,7 +1536,60 @@ impl TuiApp {
                     _ => self.start_form.focus = Some(StartField::Request),
                 }
                 self.start_form.typing = true;
+                self.start_form.follow_focus = true;
                 UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('I') => {
+                let has_init = self
+                    .start_form_remediations()
+                    .iter()
+                    .any(|r| matches!(r, RemediationAction::InitProject));
+                if !has_init {
+                    return UpdateOutcome::ignored();
+                }
+                self.arm_project_init_confirm()
+            }
+            KeyCode::Char('v') => {
+                let has_init = self
+                    .start_form_remediations()
+                    .iter()
+                    .any(|r| matches!(r, RemediationAction::InitProject));
+                if has_init && self.is_admin() && self.init_preview.is_some() {
+                    self.start_form.show_init_yaml = !self.start_form.show_init_yaml;
+                    self.start_form.follow_focus = false;
+                    return UpdateOutcome::handled(Vec::new());
+                }
+                UpdateOutcome::ignored()
+            }
+            KeyCode::Char('C') => {
+                let rem = self.start_form_remediations();
+                let target_scope = rem
+                    .iter()
+                    .find_map(|action| match action {
+                        RemediationAction::EditConfig { scope } => {
+                            Self::editable_settings_scope(scope)
+                        }
+                        RemediationAction::InitProject if !self.is_admin() => {
+                            Some(SettingsScope::Project)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(SettingsScope::Project);
+                self.open_settings_scope(target_scope)
+            }
+            KeyCode::Char('M') => self.jump_cockpit_screen('M'),
+            KeyCode::Char('P') => self.jump_cockpit_screen('7'),
+            KeyCode::Char('r') => {
+                let mut effects = vec![Effect::GetDaemonStatus];
+                if !self.is_in_maintenance() {
+                    if self.workflows.is_empty() {
+                        effects.push(Effect::ListWorkflows);
+                    }
+                    effects.push(self.trigger_start_preflight());
+                } else {
+                    effects.push(Effect::LoadMigrationPlan);
+                }
+                UpdateOutcome::handled(effects)
             }
             KeyCode::Char('g') => {
                 let gate_idx = match self.start_form.active_field() {
@@ -1270,6 +1597,7 @@ impl TuiApp {
                     _ => 0,
                 };
                 self.start_form.cycle_gate(gate_idx, true);
+                self.start_form.follow_focus = true;
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('e') => self.request_edit_active_workflow(),
@@ -1278,12 +1606,14 @@ impl TuiApp {
                     StartField::Workflow => self.step_start_workflow(1),
                     StartField::Gate(i) => {
                         self.start_form.cycle_gate(i, true);
+                        self.start_form.follow_focus = true;
                         UpdateOutcome::handled(Vec::new())
                     }
                     _ => {
                         if !fields.is_empty() {
                             let next = (cur_idx + 1) % fields.len();
                             self.start_form.focus = fields.get(next).copied();
+                            self.start_form.follow_focus = true;
                         }
                         UpdateOutcome::handled(Vec::new())
                     }
@@ -1294,6 +1624,7 @@ impl TuiApp {
                     StartField::Workflow => self.step_start_workflow(-1),
                     StartField::Gate(i) => {
                         self.start_form.cycle_gate(i, false);
+                        self.start_form.follow_focus = true;
                         UpdateOutcome::handled(Vec::new())
                     }
                     _ => {
@@ -1304,12 +1635,44 @@ impl TuiApp {
                                 cur_idx - 1
                             };
                             self.start_form.focus = fields.get(prev).copied();
+                            self.start_form.follow_focus = true;
                         }
                         UpdateOutcome::handled(Vec::new())
                     }
                 }
             }
             KeyCode::Enter => {
+                if self.is_in_maintenance() {
+                    self.notice = Some(
+                        "Daemon is in Maintenance Mode. Press M to open Migrations.".to_string(),
+                    );
+                    return UpdateOutcome::handled(Vec::new());
+                }
+                if self.start_form.preflight_loading {
+                    self.notice = Some(
+                        "Checking workflow readiness; wait for preflight to finish.".to_string(),
+                    );
+                    return UpdateOutcome::handled(Vec::new());
+                }
+                if let Some(err) = &self.start_form.preflight_error {
+                    let hint = if err.rule.as_deref() == Some("migration_required") {
+                        "Migration required. Press M to open Migrations.".to_string()
+                    } else {
+                        format!("Preflight failed: {}. Press r to retry.", err.fix)
+                    };
+                    self.notice = Some(hint);
+                    return UpdateOutcome::handled(Vec::new());
+                }
+                let Some(report) = &self.start_form.preflight else {
+                    self.notice = Some("Running preflight readiness check...".to_string());
+                    return UpdateOutcome::handled(vec![self.trigger_start_preflight()]);
+                };
+                if !report.ok {
+                    self.start_form.scroll = 0;
+                    self.start_form.follow_focus = false;
+                    self.notice = Some(self.start_form_blocked_hint(report));
+                    return UpdateOutcome::handled(Vec::new());
+                }
                 let Some(wf) = self.workflows.get(self.start_form.selected_workflow) else {
                     self.notice = Some("No workflow available to start.".to_string());
                     return UpdateOutcome::handled(Vec::new());
@@ -1329,6 +1692,7 @@ impl TuiApp {
                         inputs.insert(k.clone(), v.to_string());
                     }
                 }
+                self.start_form.start_error = None;
                 UpdateOutcome::handled(vec![Effect::StartRun {
                     workflow: wf.name.clone(),
                     request,
@@ -1966,6 +2330,7 @@ impl TuiApp {
             };
         }
 
+        let half_page = usize::from((self.viewport.1 / 2).max(4));
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.pending_workflow_edit = None;
@@ -1973,15 +2338,67 @@ impl TuiApp {
                 self.screen = ScreenId::Runs;
                 UpdateOutcome::handled(Vec::new())
             }
+            KeyCode::Char(c @ ('1'..='8')) => self.jump_cockpit_screen(c),
+            KeyCode::Char('t') => {
+                self.screen = ScreenId::Today;
+                UpdateOutcome::handled(Vec::new())
+            }
             KeyCode::Tab => {
                 self.settings_scope = self.settings_scope.next();
+                self.settings_scroll = 0;
                 let scope = self.settings_scope;
-                let effects = if self.config_state(scope).loaded {
-                    Vec::new()
-                } else {
-                    vec![self.fetch_effect_for_settings_scope(scope)]
-                };
+                let mut effects = Vec::new();
+                if !self.config_state(scope).loaded {
+                    effects.push(self.fetch_effect_for_settings_scope(scope));
+                } else if scope == SettingsScope::Project
+                    && self.project_config.revision.is_none()
+                    && self.is_admin()
+                    && self.init_preview.is_none()
+                    && !self.init_preview_loading
+                {
+                    self.init_preview_loading = true;
+                    effects.push(Effect::PreviewProjectInit);
+                }
+                if scope != SettingsScope::Organization
+                    && self.migrations.plan.is_none()
+                    && !self.migrations.loading
+                {
+                    self.migrations.loading = true;
+                    effects.push(Effect::LoadMigrationPlan);
+                }
                 UpdateOutcome::handled(effects)
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.settings_scroll = self.settings_scroll.saturating_add(1);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.settings_scroll = self.settings_scroll.saturating_sub(1);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.settings_scroll = self.settings_scroll.saturating_add(half_page);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.settings_scroll = self.settings_scroll.saturating_sub(half_page);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::PageDown => {
+                self.settings_scroll = self.settings_scroll.saturating_add(half_page);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::PageUp => {
+                self.settings_scroll = self.settings_scroll.saturating_sub(half_page);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                self.settings_scroll = 0;
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                self.settings_scroll = usize::MAX;
+                UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('e') => self.request_edit_settings(),
             KeyCode::Char('i') => {
@@ -1990,10 +2407,22 @@ impl TuiApp {
                     self.notice = Some("Organization policy is read-only in Settings.".to_string());
                     return UpdateOutcome::handled(Vec::new());
                 }
+                if self.connected_role.is_some() && !self.is_admin() {
+                    self.notice = Some(
+                        "Admin role is required to edit configuration in Settings.".to_string(),
+                    );
+                    return UpdateOutcome::handled(Vec::new());
+                }
                 if !self.config_state(scope).loaded {
                     return UpdateOutcome::handled(vec![
                         self.fetch_effect_for_settings_scope(scope)
                     ]);
+                }
+                if !self.is_admin() {
+                    self.notice = Some(
+                        "Admin role is required to edit configuration in Settings.".to_string(),
+                    );
+                    return UpdateOutcome::handled(Vec::new());
                 }
                 self.editing_settings = true;
                 UpdateOutcome::handled(Vec::new())
@@ -2004,11 +2433,23 @@ impl TuiApp {
                     self.notice = Some("Organization policy is read-only in Settings.".to_string());
                     return UpdateOutcome::handled(Vec::new());
                 }
+                if self.connected_role.is_some() && !self.is_admin() {
+                    self.notice = Some(
+                        "Admin role is required to save configuration in Settings.".to_string(),
+                    );
+                    return UpdateOutcome::handled(Vec::new());
+                }
                 let cfg = self.config_state(scope);
                 if !cfg.loaded {
                     return UpdateOutcome::handled(vec![
                         self.fetch_effect_for_settings_scope(scope)
                     ]);
+                }
+                if !self.is_admin() {
+                    self.notice = Some(
+                        "Admin role is required to save configuration in Settings.".to_string(),
+                    );
+                    return UpdateOutcome::handled(Vec::new());
                 }
                 let source = if cfg.source.trim().is_empty() {
                     "version: 1\n".to_string()
@@ -2022,9 +2463,41 @@ impl TuiApp {
                     expected_revision,
                 }])
             }
+            KeyCode::Char('I') => {
+                if self.settings_scope != SettingsScope::Project {
+                    return UpdateOutcome::ignored();
+                }
+                if !self.project_config.loaded {
+                    return UpdateOutcome::handled(vec![
+                        self.fetch_effect_for_settings_scope(SettingsScope::Project)
+                    ]);
+                }
+                if self.project_config.revision.is_some() {
+                    self.notice =
+                        Some("Project config already exists; use e or i to edit it.".to_string());
+                    return UpdateOutcome::handled(Vec::new());
+                }
+                self.arm_project_init_confirm()
+            }
+            KeyCode::Char('M') => {
+                let first_id = self
+                    .advisory_config_migrations_for(self.settings_scope)
+                    .first()
+                    .map(|item| item.id.clone());
+                let out = self.jump_cockpit_screen('M');
+                if let Some(id) = first_id {
+                    self.migrations.select_by_id(&id);
+                }
+                out
+            }
             KeyCode::Char('r') => {
-                let mut effects = vec![self.fetch_effect_for_settings_scope(self.settings_scope)];
-                if self.connection.resyncing || !self.connection.connected {
+                let mut effects = vec![
+                    self.fetch_effect_for_settings_scope(self.settings_scope),
+                    Effect::LoadMigrationPlan,
+                ];
+                if !self.is_in_maintenance()
+                    && (self.connection.resyncing || !self.connection.connected)
+                {
                     effects.push(Effect::ListRuns { all: true });
                 }
                 UpdateOutcome::handled(effects)
@@ -2037,6 +2510,234 @@ impl TuiApp {
     pub fn apply_news(&mut self, news: News) -> Vec<Effect> {
         let mut effects = Vec::new();
         match news {
+            News::ConnectedRole(role) => {
+                let was_admin = self.is_admin();
+                self.connected_role = role;
+                if !self.is_admin() {
+                    self.migrations.disarm_confirm();
+                    if self
+                        .lifecycle_confirm
+                        .as_ref()
+                        .is_some_and(|c| matches!(c.effect, Effect::InitProject { .. }))
+                    {
+                        self.lifecycle_confirm = None;
+                    }
+                }
+                if !was_admin
+                    && self.is_admin()
+                    && self.init_preview.is_none()
+                    && !self.init_preview_loading
+                {
+                    let needs_start_preview = self.screen == ScreenId::StartForm
+                        && self
+                            .start_form_remediations()
+                            .iter()
+                            .any(|r| matches!(r, RemediationAction::InitProject));
+                    let needs_settings_preview = self.screen == ScreenId::Settings
+                        && self.settings_scope == SettingsScope::Project
+                        && self.project_config.loaded
+                        && self.project_config.revision.is_none();
+                    if needs_start_preview || needs_settings_preview {
+                        self.init_preview_loading = true;
+                        effects.push(Effect::PreviewProjectInit);
+                    }
+                }
+            }
+            News::PreflightLoaded { request_id, report } => {
+                if request_id != self.start_form.preflight_seq {
+                    return effects;
+                }
+                self.start_form.preflight_loading = false;
+                self.start_form.preflight_error = None;
+                let needs_init = !report.ok
+                    && report.issues.iter().any(|i| {
+                        matches!(i.kind, PreflightIssueKind::ProjectNotInitialized)
+                            || matches!(i.remediation, Some(RemediationAction::InitProject))
+                    });
+                if !report.ok {
+                    self.start_form.scroll = 0;
+                    self.start_form.follow_focus = false;
+                }
+                self.start_form.preflight = Some(report);
+                if needs_init
+                    && self.is_admin()
+                    && self.init_preview.is_none()
+                    && !self.init_preview_loading
+                {
+                    self.init_preview_loading = true;
+                    effects.push(Effect::PreviewProjectInit);
+                }
+            }
+            News::PreflightFailed {
+                request_id,
+                workflow: _,
+                error,
+            } => {
+                if request_id != self.start_form.preflight_seq {
+                    return effects;
+                }
+                self.start_form.preflight_loading = false;
+                let is_maint = error.code == ErrorCode::Unavailable
+                    && error.rule.as_deref() == Some("migration_required");
+                self.start_form.preflight_error = Some(error);
+                if is_maint && !self.is_in_maintenance() {
+                    effects.push(Effect::GetDaemonStatus);
+                    effects.push(Effect::LoadMigrationPlan);
+                }
+            }
+            News::StartRunFailed(err) => {
+                let rule = err.rule.clone();
+                self.start_form.start_error = Some(err.clone());
+                self.start_form.scroll = 0;
+                self.start_form.follow_focus = false;
+                self.last_error = Some(err);
+                if rule.as_deref() == Some("project_not_initialized")
+                    && self.is_admin()
+                    && self.init_preview.is_none()
+                    && !self.init_preview_loading
+                {
+                    self.init_preview_loading = true;
+                    effects.push(Effect::PreviewProjectInit);
+                } else if rule.as_deref() == Some("migration_required") && !self.is_in_maintenance()
+                {
+                    effects.push(Effect::GetDaemonStatus);
+                    effects.push(Effect::LoadMigrationPlan);
+                }
+            }
+            News::ProjectInitPreviewed(view) => {
+                self.init_preview_loading = false;
+                self.init_preview = Some(view);
+            }
+            News::ProjectInitialized(view) => {
+                self.init_applying = false;
+                self.init_preview = Some(view.clone());
+                self.project_config.dirty = false;
+                self.start_form.preflight = None;
+                self.start_form.start_error = None;
+                self.start_form.preflight_error = None;
+                self.last_error = None;
+                self.notice = Some(format!(
+                    "Initialized project config ({}; test: {}).",
+                    view.primary_provider, view.test_command
+                ));
+                effects.push(Effect::GetConfig {
+                    scope: Some("project".to_string()),
+                });
+                effects.push(Effect::ListWorkflows);
+                effects.push(Effect::LoadMigrationPlan);
+                if self.screen == ScreenId::StartForm {
+                    effects.push(self.trigger_start_preflight());
+                }
+            }
+            News::ProjectInitFailed { dry_run, error } => {
+                if dry_run {
+                    self.init_preview_loading = false;
+                } else {
+                    self.init_applying = false;
+                    self.last_error = Some(error);
+                }
+            }
+            News::MigrationPlanLoaded(plan) => {
+                self.migrations.loading = false;
+                self.migrations.error = None;
+                let items_changed = self
+                    .migrations
+                    .plan
+                    .as_ref()
+                    .is_some_and(|prev| prev.items != plan.items);
+                if items_changed {
+                    self.migrations.disarm_confirm();
+                }
+                if plan.items.is_empty() {
+                    self.migrations.selected = 0;
+                    self.migrations.preview_scroll = 0;
+                    self.migrations.horizontal_pan = 0;
+                } else {
+                    self.migrations.selected = self.migrations.selected.min(plan.items.len() - 1);
+                }
+                self.migrations.plan = Some(plan);
+            }
+            News::MigrationsApplied(result) => {
+                self.migrations.applying = false;
+                self.migrations.disarm_confirm();
+                self.migrations.error = None;
+                let count = result.applied.len();
+                let noun = if count == 1 {
+                    "migration"
+                } else {
+                    "migrations"
+                };
+                let touched_config = result
+                    .applied
+                    .iter()
+                    .any(|item| item.domain == MigrationDomain::ConfigYaml);
+                let cleared = result.maintenance_cleared;
+                let remaining = result.remaining.len();
+                let apply_ok = result.ok;
+                let still_in_maint = self.is_in_maintenance();
+                self.notice = Some(if cleared {
+                    format!("Applied {count} {noun}; Maintenance Mode cleared.")
+                } else if remaining > 0 {
+                    let rem_noun = if remaining == 1 { "item" } else { "items" };
+                    format!("Applied {count} {noun}; {remaining} {rem_noun} remaining.")
+                } else if !apply_ok {
+                    format!("Applied {count} {noun}; remaining migration checks need review.")
+                } else {
+                    format!("Applied {count} {noun}.")
+                });
+                self.migrations.last_result = Some(result);
+                self.migrations.loading = true;
+                effects.push(Effect::GetDaemonStatus);
+                effects.push(Effect::LoadMigrationPlan);
+                if cleared && !still_in_maint {
+                    effects.extend(self.workspace_refresh_effects());
+                }
+                if touched_config {
+                    self.project_config.dirty = false;
+                    effects.push(Effect::GetConfig {
+                        scope: Some("project".to_string()),
+                    });
+                    if self.person_config.loaded {
+                        self.person_config.dirty = false;
+                        effects.push(Effect::GetConfig {
+                            scope: Some("person".to_string()),
+                        });
+                    }
+                    if !cleared {
+                        effects.push(Effect::ListWorkflows);
+                    }
+                    if self.screen == ScreenId::StartForm {
+                        effects.push(self.trigger_start_preflight());
+                    }
+                }
+            }
+            News::MigrationFailed(err) => {
+                self.migrations.loading = false;
+                self.migrations.applying = false;
+                self.migrations.disarm_confirm();
+                self.migrations.error = Some(err.clone());
+                self.last_error = Some(err);
+            }
+            News::ProviderModelsLoaded(catalogs) => {
+                self.provider_models_loaded = true;
+                self.provider_models_error = None;
+                self.provider_models = catalogs;
+                let total = self.provider_ids().len();
+                if total == 0 {
+                    self.selected_provider = 0;
+                } else {
+                    self.selected_provider = self.selected_provider.min(total - 1);
+                }
+            }
+            News::ProviderModelsFailed(err) => {
+                if !(err.code == ErrorCode::Unavailable
+                    && err.rule.as_deref() == Some("migration_required"))
+                {
+                    self.provider_models_loaded = true;
+                    self.provider_models_error = Some(err.fix.clone());
+                    self.last_error = Some(err);
+                }
+            }
             News::RunsLoaded(runs) => {
                 self.connection.connected = true;
                 self.last_error = None;
@@ -2057,13 +2758,25 @@ impl TuiApp {
             }
             News::WorkflowsLoaded(wfs) => {
                 self.workflows = wfs;
-                if let Some(first) = self.workflows.first() {
-                    let name = first.name.clone();
-                    effects.push(Effect::GetWorkflow { name: name.clone() });
-                    effects.push(Effect::GetWorkflowGraph {
-                        workflow: name,
-                        run_id: None,
-                    });
+                if self.workflows.is_empty() {
+                    self.start_form.selected_workflow = 0;
+                    self.start_form.workflow_detail = None;
+                } else {
+                    self.start_form.selected_workflow = self
+                        .start_form
+                        .selected_workflow
+                        .min(self.workflows.len() - 1);
+                    if let Some(selected) = self.workflows.get(self.start_form.selected_workflow) {
+                        let name = selected.name.clone();
+                        effects.push(Effect::GetWorkflow { name: name.clone() });
+                        effects.push(Effect::GetWorkflowGraph {
+                            workflow: name,
+                            run_id: None,
+                        });
+                    }
+                }
+                if self.screen == ScreenId::StartForm {
+                    effects.push(self.trigger_start_preflight());
                 }
             }
             News::WorkflowLoaded(wf) => {
@@ -2557,10 +3270,68 @@ impl TuiApp {
                 self.notice = Some("Interrupt sent to live session.".to_string());
             }
             News::DaemonStatus(status) => {
+                let was_in_maintenance = self.is_in_maintenance();
                 self.daemon_status = Some(status);
+                let now_in_maintenance = self.is_in_maintenance();
+                if !was_in_maintenance && now_in_maintenance {
+                    if self
+                        .last_error
+                        .as_ref()
+                        .is_some_and(|e| e.rule.as_deref() == Some("migration_required"))
+                    {
+                        self.last_error = None;
+                    }
+                    let busy_input = self.is_typing_mode()
+                        || self.start_form.typing
+                        || self.lifecycle_confirm.is_some()
+                        || self.screen == ScreenId::EditorDiagnostics;
+                    if busy_input {
+                        self.notice = Some(
+                            "Daemon entered Maintenance Mode; finish editing and press M to open Migrations."
+                                .to_string(),
+                        );
+                    } else {
+                        self.screen = ScreenId::Migrations;
+                        self.notice = Some(
+                            "Daemon is in Maintenance Mode; review pending migrations.".to_string(),
+                        );
+                    }
+                    if self.migrations.plan.is_none() && !self.migrations.loading {
+                        self.migrations.loading = true;
+                        effects.push(Effect::LoadMigrationPlan);
+                    }
+                } else if was_in_maintenance && !now_in_maintenance {
+                    if self
+                        .last_error
+                        .as_ref()
+                        .is_some_and(|e| e.rule.as_deref() == Some("migration_required"))
+                    {
+                        self.last_error = None;
+                    }
+                    self.migrations.disarm_confirm();
+                    if !self
+                        .notice
+                        .as_deref()
+                        .is_some_and(|n| n.ends_with("Maintenance Mode cleared."))
+                    {
+                        self.notice =
+                            Some("Maintenance Mode cleared; workspace refreshed.".to_string());
+                    }
+                    effects.extend(self.workspace_refresh_effects());
+                    effects.push(Effect::LoadMigrationPlan);
+                    if self.screen == ScreenId::Settings {
+                        effects.push(self.fetch_effect_for_settings_scope(self.settings_scope));
+                    }
+                }
             }
             News::ProvidersLoaded(providers) => {
                 self.providers = providers;
+                let total = self.provider_ids().len();
+                if total == 0 {
+                    self.selected_provider = 0;
+                } else {
+                    self.selected_provider = self.selected_provider.min(total - 1);
+                }
             }
             News::MergeQueueLoaded(mq) => {
                 self.merge_queue = Some(mq);
@@ -2622,23 +3393,38 @@ impl TuiApp {
                         ));
                     }
                 }
+                if target_scope == SettingsScope::Project
+                    && revision.is_none()
+                    && self.is_admin()
+                    && self.init_preview.is_none()
+                    && !self.init_preview_loading
+                {
+                    self.init_preview_loading = true;
+                    effects.push(Effect::PreviewProjectInit);
+                }
                 if self.pending_config_edit == Some(target_scope) {
                     self.pending_config_edit = None;
-                    self.previous_screen_before_editor = ScreenId::Settings;
-                    self.pending_editor = Some(EditorRequest {
-                        target: EditorTarget::Config {
-                            scope: target_scope,
-                        },
-                        label: format!("{}.config.yaml", target_scope.as_str()),
-                        initial_source: if source.is_empty() {
-                            "version: 1\n".to_string()
-                        } else {
-                            source
-                        },
-                        expected_revision: revision,
-                        jump_line: None,
-                        save_unchanged: false,
-                    });
+                    if self.is_admin() {
+                        self.previous_screen_before_editor = ScreenId::Settings;
+                        self.pending_editor = Some(EditorRequest {
+                            target: EditorTarget::Config {
+                                scope: target_scope,
+                            },
+                            label: format!("{}.config.yaml", target_scope.as_str()),
+                            initial_source: if source.is_empty() {
+                                "version: 1\n".to_string()
+                            } else {
+                                source
+                            },
+                            expected_revision: revision,
+                            jump_line: None,
+                            save_unchanged: false,
+                        });
+                    } else {
+                        self.notice = Some(
+                            "Admin role is required to edit configuration in Settings.".to_string(),
+                        );
+                    }
                 }
             }
             News::PolicyStatusLoaded(policy_status) => {
@@ -2661,6 +3447,7 @@ impl TuiApp {
                 effects.push(Effect::GetConfig {
                     scope: Some(scope.as_str().to_string()),
                 });
+                effects.push(Effect::LoadMigrationPlan);
             }
             News::ConfigChecked {
                 scope,
@@ -2892,6 +3679,7 @@ impl TuiApp {
                 self.connection.detail = detail;
                 if !connected || resyncing {
                     self.lifecycle_confirm = None;
+                    self.migrations.disarm_confirm();
                     self.in_flight_run_graphs.clear();
                     if let Some(pr) = &mut self.plan_review {
                         let reason = if !connected {
@@ -2929,7 +3717,26 @@ impl TuiApp {
                 self.pending_workflow_edit = None;
                 self.pending_config_edit = None;
                 self.in_flight_run_graphs.clear();
-                self.last_error = Some(err);
+                if err.code == ErrorCode::Unavailable
+                    && err.rule.as_deref() == Some("migration_required")
+                {
+                    if self.daemon_status.is_none() {
+                        self.notice = Some(
+                            "Daemon requires migrations; press M to inspect Migrations."
+                                .to_string(),
+                        );
+                        if !self.migrations.loading {
+                            self.migrations.loading = true;
+                            effects.push(Effect::GetDaemonStatus);
+                            effects.push(Effect::LoadMigrationPlan);
+                        }
+                    } else if !self.is_in_maintenance() {
+                        effects.push(Effect::GetDaemonStatus);
+                        effects.push(Effect::LoadMigrationPlan);
+                    }
+                } else {
+                    self.last_error = Some(err);
+                }
             }
         }
         effects
@@ -3127,11 +3934,160 @@ impl TuiApp {
         }])
     }
 
+    fn workspace_refresh_effects(&self) -> Vec<Effect> {
+        vec![
+            Effect::ListRuns { all: true },
+            Effect::ListWorkflows,
+            Effect::GetProviderStatus,
+            Effect::GetProviderModels,
+            Effect::GetMergeQueueStatus,
+            Effect::ListInitiatives,
+        ]
+    }
+
+    fn trigger_start_preflight(&mut self) -> Effect {
+        let workflow = self
+            .workflows
+            .get(self.start_form.selected_workflow)
+            .map(|wf| wf.name.clone())
+            .unwrap_or_default();
+        let req_text = self.start_form.request.as_str().trim().to_string();
+        let request = (!req_text.is_empty()).then_some(req_text);
+        let mut gates = BTreeMap::new();
+        for (k, v) in &self.start_form.selected_gates {
+            if let Some(opt) = v {
+                gates.insert(k.clone(), opt.clone());
+            }
+        }
+        let mut inputs = BTreeMap::new();
+        for (k, buf) in &self.start_form.inputs {
+            let trimmed = buf.as_str().trim();
+            if !trimmed.is_empty() {
+                inputs.insert(k.clone(), trimmed.to_string());
+            }
+        }
+        self.start_form.preflight_seq = self.start_form.preflight_seq.wrapping_add(1);
+        let request_id = self.start_form.preflight_seq;
+        self.start_form.preflight_loading = true;
+        self.start_form.preflight_error = None;
+        self.start_form.preflight_workflow = Some(workflow.clone());
+        Effect::RunPreflight {
+            request_id,
+            workflow,
+            request,
+            gates,
+            inputs,
+        }
+    }
+
+    fn start_form_blocked_hint(&self, report: &PreflightReport) -> String {
+        let rems = self.start_form_remediations();
+        if rems
+            .iter()
+            .any(|r| matches!(r, RemediationAction::InitProject))
+        {
+            return if self.is_admin() {
+                "Project not initialized. Press I to initialize project config.".to_string()
+            } else {
+                "Project not initialized. Ask a project Admin to initialize .yunta/config.yaml (C view settings)."
+                    .to_string()
+            };
+        }
+        if rems
+            .iter()
+            .any(|r| matches!(r, RemediationAction::RunMigrate))
+        {
+            return "Storage migration required. Press M to open Migrations.".to_string();
+        }
+        if rems
+            .iter()
+            .any(|r| matches!(r, RemediationAction::EditConfig { .. }))
+        {
+            return "Configuration is invalid. Press C to open Settings.".to_string();
+        }
+        if rems
+            .iter()
+            .any(|r| matches!(r, RemediationAction::CheckProviders))
+        {
+            return "No agent providers available. Press P to inspect Providers.".to_string();
+        }
+        if let Some(first) = report.issues.first() {
+            return format!("{}: {}", first.message, first.fix);
+        }
+        if let Some(err) = report.errors.first() {
+            return err.clone();
+        }
+        "Preflight checks failed; resolve issues before starting.".to_string()
+    }
+
+    fn arm_project_init_confirm(&mut self) -> UpdateOutcome {
+        if !self.is_admin() {
+            self.notice = Some("Ask a project Admin to initialize .yunta/config.yaml.".to_string());
+            return UpdateOutcome::handled(Vec::new());
+        }
+        if self.init_applying {
+            self.notice = Some("Project initialization is already in progress.".to_string());
+            return UpdateOutcome::handled(Vec::new());
+        }
+        let consequence = if let Some(preview) = &self.init_preview {
+            let providers = if preview.detected_providers.is_empty() {
+                preview.primary_provider.clone()
+            } else {
+                preview.detected_providers.join(", ")
+            };
+            format!(
+                "Writes starter .yunta/config.yaml (providers: {providers}; test: {}). Enter confirms, Esc cancels.",
+                preview.test_command
+            )
+        } else {
+            "Writes starter .yunta/config.yaml using detected local providers and test command. Enter confirms, Esc cancels."
+                .to_string()
+        };
+        self.lifecycle_confirm = Some(LifecycleConfirm {
+            title: "Initialize project config".to_string(),
+            consequence,
+            effect: Effect::InitProject { force: false },
+        });
+        UpdateOutcome::handled(Vec::new())
+    }
+
+    fn open_settings_scope(&mut self, scope: SettingsScope) -> UpdateOutcome {
+        self.settings_scope = scope;
+        self.settings_scroll = 0;
+        self.navigate_to_settings();
+        let mut effects = vec![
+            self.fetch_effect_for_settings_scope(scope),
+            Effect::LoadMigrationPlan,
+        ];
+        if scope == SettingsScope::Project
+            && self.project_config.loaded
+            && self.project_config.revision.is_none()
+            && self.is_admin()
+            && self.init_preview.is_none()
+            && !self.init_preview_loading
+        {
+            self.init_preview_loading = true;
+            effects.push(Effect::PreviewProjectInit);
+        }
+        UpdateOutcome::handled(effects)
+    }
+
     fn open_start_form(&mut self) -> UpdateOutcome {
         self.screen = ScreenId::StartForm;
         self.start_form.focus = Some(StartField::Workflow);
         self.start_form.typing = false;
+        self.start_form.scroll = 0;
+        self.start_form.follow_focus = false;
+        self.start_form.preflight = None;
+        self.start_form.start_error = None;
+        self.start_form.preflight_error = None;
+        self.start_form.show_init_yaml = false;
         let mut effects = Vec::new();
+        if self.is_in_maintenance() {
+            effects.push(Effect::GetDaemonStatus);
+            effects.push(Effect::LoadMigrationPlan);
+            return UpdateOutcome::handled(effects);
+        }
         if let Some(wf) = self.workflows.get(self.start_form.selected_workflow) {
             let name = wf.name.clone();
             if self
@@ -3148,7 +4104,10 @@ impl TuiApp {
                     run_id: None,
                 });
             }
+        } else {
+            effects.push(Effect::ListWorkflows);
         }
+        effects.push(self.trigger_start_preflight());
         UpdateOutcome::handled(effects)
     }
 
@@ -3168,6 +4127,10 @@ impl TuiApp {
         self.start_form.selected_gates.clear();
         self.start_form.inputs.clear();
         self.start_form.focus = Some(StartField::Workflow);
+        self.start_form.follow_focus = true;
+        self.start_form.preflight = None;
+        self.start_form.preflight_error = None;
+        self.start_form.start_error = None;
         let mut effects = Vec::new();
         if let Some(wf) = self.workflows.get(next) {
             effects.push(Effect::GetWorkflow {
@@ -3178,6 +4141,7 @@ impl TuiApp {
                 run_id: None,
             });
         }
+        effects.push(self.trigger_start_preflight());
         UpdateOutcome::handled(effects)
     }
 
@@ -3430,6 +4394,12 @@ impl TuiApp {
             },
             PaletteItem {
                 category: "view",
+                label: "Migrations".to_string(),
+                hint: "M".to_string(),
+                action: PaletteAction::OpenMigrations,
+            },
+            PaletteItem {
+                category: "view",
                 label: "Settings".to_string(),
                 hint: "S".to_string(),
                 action: PaletteAction::OpenSettings,
@@ -3552,18 +4522,25 @@ impl TuiApp {
             }
             '7' => {
                 self.screen = ScreenId::Providers;
-                UpdateOutcome::handled(vec![Effect::GetProviderStatus])
+                self.providers_detail_scroll = 0;
+                if self.is_in_maintenance() {
+                    return UpdateOutcome::handled(vec![
+                        Effect::GetDaemonStatus,
+                        Effect::LoadMigrationPlan,
+                    ]);
+                }
+                UpdateOutcome::handled(vec![Effect::GetProviderStatus, Effect::GetProviderModels])
             }
             '8' => {
                 self.screen = ScreenId::Daemon;
-                UpdateOutcome::handled(vec![Effect::GetDaemonStatus])
+                UpdateOutcome::handled(vec![Effect::GetDaemonStatus, Effect::LoadMigrationPlan])
             }
-            'S' => {
-                self.navigate_to_settings();
-                UpdateOutcome::handled(vec![
-                    self.fetch_effect_for_settings_scope(self.settings_scope)
-                ])
+            'M' => {
+                self.screen = ScreenId::Migrations;
+                self.migrations.loading = true;
+                UpdateOutcome::handled(vec![Effect::GetDaemonStatus, Effect::LoadMigrationPlan])
             }
+            'S' => self.open_settings_scope(self.settings_scope),
             _ => UpdateOutcome::ignored(),
         }
     }
@@ -3628,10 +4605,20 @@ impl TuiApp {
             self.notice = Some("Organization policy is read-only in Settings.".to_string());
             return UpdateOutcome::handled(Vec::new());
         }
+        if self.connected_role.is_some() && !self.is_admin() {
+            self.notice =
+                Some("Admin role is required to edit configuration in Settings.".to_string());
+            return UpdateOutcome::handled(Vec::new());
+        }
         let cfg = self.config_state(scope).clone();
         if !cfg.loaded {
             self.pending_config_edit = Some(scope);
             return UpdateOutcome::handled(vec![self.fetch_effect_for_settings_scope(scope)]);
+        }
+        if !self.is_admin() {
+            self.notice =
+                Some("Admin role is required to edit configuration in Settings.".to_string());
+            return UpdateOutcome::handled(Vec::new());
         }
         self.previous_screen_before_editor = ScreenId::Settings;
         self.pending_editor = Some(EditorRequest {
@@ -3722,6 +4709,7 @@ impl TuiApp {
             PaletteAction::OpenInitiatives => self.jump_cockpit_screen('6'),
             PaletteAction::OpenProviders => self.jump_cockpit_screen('7'),
             PaletteAction::OpenDaemon => self.jump_cockpit_screen('8'),
+            PaletteAction::OpenMigrations => self.jump_cockpit_screen('M'),
             PaletteAction::OpenSettings => self.jump_cockpit_screen('S'),
             PaletteAction::OpenToday => {
                 self.screen = ScreenId::Today;
@@ -3754,14 +4742,18 @@ impl TuiApp {
             }
             PaletteAction::EditActiveWorkflow => self.request_edit_active_workflow(),
             PaletteAction::EditActiveConfig => self.request_edit_settings(),
-            PaletteAction::RefreshAll => UpdateOutcome::handled(vec![
-                Effect::ListRuns { all: true },
-                Effect::ListWorkflows,
-                Effect::GetDaemonStatus,
-                Effect::GetProviderStatus,
-                Effect::GetMergeQueueStatus,
-                Effect::ListInitiatives,
-            ]),
+            PaletteAction::RefreshAll => {
+                if self.is_in_maintenance() {
+                    return UpdateOutcome::handled(vec![
+                        Effect::GetDaemonStatus,
+                        Effect::LoadMigrationPlan,
+                    ]);
+                }
+                let mut effects = self.workspace_refresh_effects();
+                effects.push(Effect::GetDaemonStatus);
+                effects.push(Effect::LoadMigrationPlan);
+                UpdateOutcome::handled(effects)
+            }
         }
     }
 
@@ -3791,7 +4783,7 @@ impl TuiApp {
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Esc | KeyCode::Char('q') => self.jump_cockpit_screen('1'),
-            KeyCode::Char(c @ ('1'..='8' | 'S')) => self.jump_cockpit_screen(c),
+            KeyCode::Char(c @ ('1'..='8' | 'S' | 'M')) => self.jump_cockpit_screen(c),
             KeyCode::Char('t') => {
                 self.screen = ScreenId::Today;
                 UpdateOutcome::handled(Vec::new())
@@ -3868,7 +4860,7 @@ impl TuiApp {
 
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.jump_cockpit_screen('1'),
-            KeyCode::Char(c @ ('1'..='8' | 'S')) => self.jump_cockpit_screen(c),
+            KeyCode::Char(c @ ('1'..='8' | 'S' | 'M')) => self.jump_cockpit_screen(c),
             KeyCode::Char('t') => {
                 self.screen = ScreenId::Today;
                 UpdateOutcome::handled(Vec::new())
@@ -3950,7 +4942,7 @@ impl TuiApp {
     fn handle_packs_key(&mut self, key: KeyEvent) -> UpdateOutcome {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.jump_cockpit_screen('1'),
-            KeyCode::Char(c @ ('1'..='8' | 'S')) => self.jump_cockpit_screen(c),
+            KeyCode::Char(c @ ('1'..='8' | 'S' | 'M')) => self.jump_cockpit_screen(c),
             KeyCode::Char('t') => {
                 self.screen = ScreenId::Today;
                 UpdateOutcome::handled(Vec::new())
@@ -3977,26 +4969,53 @@ impl TuiApp {
     }
 
     fn handle_providers_key(&mut self, key: KeyEvent) -> UpdateOutcome {
+        let total = self.provider_ids().len();
+        let half_page = usize::from((self.viewport.1 / 2).max(4));
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.jump_cockpit_screen('1'),
-            KeyCode::Char(c @ ('1'..='8' | 'S')) => self.jump_cockpit_screen(c),
+            KeyCode::Char(c @ ('1'..='8' | 'S' | 'M')) => self.jump_cockpit_screen(c),
             KeyCode::Char('t') => {
                 self.screen = ScreenId::Today;
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('j') | KeyCode::Down => {
-                if !self.providers.is_empty() {
-                    self.selected_provider =
-                        (self.selected_provider + 1).min(self.providers.len() - 1);
+                if total > 0 {
+                    self.selected_provider = (self.selected_provider + 1).min(total - 1);
+                    self.providers_detail_scroll = 0;
                 }
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 self.selected_provider = self.selected_provider.saturating_sub(1);
+                self.providers_detail_scroll = 0;
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('J') => {
+                self.providers_detail_scroll = self.providers_detail_scroll.saturating_add(1);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('K') => {
+                self.providers_detail_scroll = self.providers_detail_scroll.saturating_sub(1);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::PageDown => {
+                self.providers_detail_scroll =
+                    self.providers_detail_scroll.saturating_add(half_page);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::PageUp => {
+                self.providers_detail_scroll =
+                    self.providers_detail_scroll.saturating_sub(half_page);
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('r') => {
-                let mut effs = vec![Effect::GetProviderStatus];
+                if self.is_in_maintenance() {
+                    return UpdateOutcome::handled(vec![
+                        Effect::GetDaemonStatus,
+                        Effect::LoadMigrationPlan,
+                    ]);
+                }
+                let mut effs = vec![Effect::GetProviderStatus, Effect::GetProviderModels];
                 if self.connection.resyncing || !self.connection.connected {
                     effs.push(Effect::ListRuns { all: true });
                 }
@@ -4009,20 +5028,279 @@ impl TuiApp {
     fn handle_daemon_key(&mut self, key: KeyEvent) -> UpdateOutcome {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.jump_cockpit_screen('1'),
-            KeyCode::Char(c @ ('1'..='8' | 'S')) => self.jump_cockpit_screen(c),
+            KeyCode::Char(c @ ('1'..='8' | 'S' | 'M')) => self.jump_cockpit_screen(c),
             KeyCode::Char('t') => {
                 self.screen = ScreenId::Today;
                 UpdateOutcome::handled(Vec::new())
             }
             KeyCode::Char('r') => {
-                let mut effs = vec![Effect::GetDaemonStatus];
-                if self.connection.resyncing || !self.connection.connected {
+                let mut effs = vec![Effect::GetDaemonStatus, Effect::LoadMigrationPlan];
+                if !self.is_in_maintenance()
+                    && (self.connection.resyncing || !self.connection.connected)
+                {
                     effs.push(Effect::ListRuns { all: true });
                 }
                 UpdateOutcome::handled(effs)
             }
             _ => UpdateOutcome::ignored(),
         }
+    }
+
+    fn handle_migrations_key(&mut self, key: KeyEvent, is_repeat: bool) -> UpdateOutcome {
+        if self.migrations.confirm.is_some() {
+            return match key.code {
+                KeyCode::Esc | KeyCode::Char('n') => {
+                    self.migrations.disarm_confirm();
+                    self.notice = Some("Migration apply cancelled.".to_string());
+                    UpdateOutcome::handled(Vec::new())
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if let Some(confirm) = &mut self.migrations.confirm {
+                        confirm.scroll_down();
+                    }
+                    UpdateOutcome::handled(Vec::new())
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if let Some(confirm) = &mut self.migrations.confirm {
+                        confirm.scroll_up();
+                    }
+                    UpdateOutcome::handled(Vec::new())
+                }
+                KeyCode::Enter => {
+                    if is_repeat {
+                        return UpdateOutcome::handled(Vec::new());
+                    }
+                    if !self.is_admin() {
+                        self.migrations.disarm_confirm();
+                        self.notice = Some(
+                            "Read-only access: ask an administrator to run `yunta migrate --apply`."
+                                .to_string(),
+                        );
+                        return UpdateOutcome::handled(Vec::new());
+                    }
+                    if !self.terminal_focused {
+                        self.notice = Some(
+                            "Terminal unfocused; focus the window before confirming.".to_string(),
+                        );
+                        return UpdateOutcome::handled(Vec::new());
+                    }
+                    if self.viewport.0 < MIN_FULL_COLS || self.viewport.1 < MIN_FULL_ROWS {
+                        self.notice = Some(
+                            "Terminal too small; resize to at least 60x24 before confirming."
+                                .to_string(),
+                        );
+                        return UpdateOutcome::handled(Vec::new());
+                    }
+                    if !self.connection.connected || self.connection.resyncing {
+                        self.migrations.disarm_confirm();
+                        self.notice = Some(
+                            "Daemon offline or resyncing; confirmation disarmed until live state recovers."
+                                .to_string(),
+                        );
+                        return UpdateOutcome::handled(Vec::new());
+                    }
+                    let ready = self.migrations.confirm.as_ref().is_some_and(|c| c.read_all);
+                    if !ready {
+                        self.notice = Some(
+                            "Scroll remaining consequences (j/Down) before confirming.".to_string(),
+                        );
+                        return UpdateOutcome::handled(Vec::new());
+                    }
+                    let Some(confirm) = self.migrations.confirm.take() else {
+                        return UpdateOutcome::handled(Vec::new());
+                    };
+                    self.migrations.applying = true;
+                    self.migrations.error = None;
+                    self.last_error = None;
+                    UpdateOutcome::handled(vec![Effect::ApplyMigrations {
+                        ids: confirm.ids,
+                        include_advisory: confirm.include_advisory,
+                        expected_revisions: confirm.expected_revisions,
+                    }])
+                }
+                _ => UpdateOutcome::handled(Vec::new()),
+            };
+        }
+
+        let item_count = self
+            .migrations
+            .plan
+            .as_ref()
+            .map_or(0, |plan| plan.items.len());
+        let half_page = usize::from((self.viewport.1 / 2).max(4));
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.jump_cockpit_screen('1'),
+            KeyCode::Char(c @ ('1'..='8' | 'S' | 'M')) => self.jump_cockpit_screen(c),
+            KeyCode::Char('t') => {
+                self.screen = ScreenId::Today;
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Tab => {
+                self.migrations.focus_preview = !self.migrations.focus_preview;
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if self.migrations.focus_preview || item_count <= 1 {
+                    self.migrations.preview_scroll =
+                        self.migrations.preview_scroll.saturating_add(1);
+                } else {
+                    self.migrations.selected =
+                        (self.migrations.selected + 1).min(item_count.saturating_sub(1));
+                    self.migrations.preview_scroll = 0;
+                    self.migrations.horizontal_pan = 0;
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if self.migrations.focus_preview || item_count <= 1 {
+                    self.migrations.preview_scroll =
+                        self.migrations.preview_scroll.saturating_sub(1);
+                } else {
+                    self.migrations.selected = self.migrations.selected.saturating_sub(1);
+                    self.migrations.preview_scroll = 0;
+                    self.migrations.horizontal_pan = 0;
+                }
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('J') => {
+                self.migrations.preview_scroll = self.migrations.preview_scroll.saturating_add(1);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('K') => {
+                self.migrations.preview_scroll = self.migrations.preview_scroll.saturating_sub(1);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.migrations.preview_scroll =
+                    self.migrations.preview_scroll.saturating_add(half_page);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.migrations.preview_scroll =
+                    self.migrations.preview_scroll.saturating_sub(half_page);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::PageDown => {
+                self.migrations.preview_scroll =
+                    self.migrations.preview_scroll.saturating_add(half_page);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::PageUp => {
+                self.migrations.preview_scroll =
+                    self.migrations.preview_scroll.saturating_sub(half_page);
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                self.migrations.pan_left();
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                self.migrations.pan_right();
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('0') => {
+                self.migrations.reset_pan();
+                UpdateOutcome::handled(Vec::new())
+            }
+            KeyCode::Char('a') => self.arm_migration_apply_confirm(),
+            KeyCode::Char('r') => {
+                self.migrations.loading = true;
+                UpdateOutcome::handled(vec![Effect::GetDaemonStatus, Effect::LoadMigrationPlan])
+            }
+            _ => UpdateOutcome::ignored(),
+        }
+    }
+
+    fn arm_migration_apply_confirm(&mut self) -> UpdateOutcome {
+        if !self.is_admin() {
+            self.notice = Some(
+                "Admin role is required to apply migrations. Run: yunta migrate --apply"
+                    .to_string(),
+            );
+            return UpdateOutcome::handled(Vec::new());
+        }
+        if self.migrations.applying {
+            self.notice = Some("Migration apply is already in progress.".to_string());
+            return UpdateOutcome::handled(Vec::new());
+        }
+        let Some(plan) = &self.migrations.plan else {
+            self.notice = Some("Migration plan is still loading.".to_string());
+            return UpdateOutcome::handled(Vec::new());
+        };
+        if plan.items.is_empty() {
+            self.notice = Some("No pending migrations to apply.".to_string());
+            return UpdateOutcome::handled(Vec::new());
+        }
+        let selected = self.migrations.selected_item();
+        let target_blocking = self.is_in_maintenance()
+            || selected.is_none_or(|item| item.severity == MigrationSeverity::Blocking);
+        let chosen: Vec<&PendingMigrationView> = if target_blocking {
+            plan.items
+                .iter()
+                .filter(|item| item.severity == MigrationSeverity::Blocking)
+                .collect()
+        } else {
+            selected.into_iter().collect()
+        };
+        if chosen.is_empty() {
+            self.notice = Some("No matching pending migrations selected.".to_string());
+            return UpdateOutcome::handled(Vec::new());
+        }
+        let include_advisory = !target_blocking;
+        let ids: Vec<String> = chosen.iter().map(|item| item.id.clone()).collect();
+        let mut expected_revisions = BTreeMap::new();
+        let mut consequences = Vec::new();
+        let count = chosen.len();
+        let noun = if count == 1 {
+            "migration"
+        } else {
+            "migrations"
+        };
+        consequences.push(format!(
+            "Applying {count} {noun} ({}).",
+            if include_advisory {
+                "selected advisory"
+            } else {
+                "blocking"
+            }
+        ));
+        for item in &chosen {
+            if let Some(rev) = &item.expected_revision {
+                expected_revisions.insert(item.id.clone(), rev.clone());
+            }
+            let backup_note = item.backup_path.as_deref().unwrap_or(match item.domain {
+                MigrationDomain::StoreSchema | MigrationDomain::PolicyState => {
+                    "auto 0600 local backup"
+                }
+                MigrationDomain::StoreProjections => "rebuilt from event log",
+                MigrationDomain::ConfigYaml
+                | MigrationDomain::WorkflowYaml
+                | MigrationDomain::PacksLock => "CAS revision protected",
+            });
+            let rev_note = if item.reversible {
+                "reversible"
+            } else {
+                "not automatically reversible"
+            };
+            consequences.push(format!(
+                "{} -> {} ({rev_note}; backup: {backup_note}): {}",
+                item.id, item.target, item.summary
+            ));
+        }
+        if !expected_revisions.is_empty() {
+            consequences.push(
+                "Protected by compare-and-swap revision check; modified files are never overwritten."
+                    .to_string(),
+            );
+        }
+        self.migrations.confirm = Some(MigrationConfirmState::new(
+            ids,
+            include_advisory,
+            expected_revisions,
+            consequences,
+            self.viewport,
+        ));
+        UpdateOutcome::handled(Vec::new())
     }
 
     fn handle_editor_diagnostics_key(&mut self, key: KeyEvent, is_repeat: bool) -> UpdateOutcome {
@@ -4338,6 +5616,7 @@ pub fn seeded_app() -> TuiApp {
 
     let mut app = TuiApp::new();
     app.bootstrapped = true;
+    app.connected_role = Some(Role::Admin);
     app.connection.last_revision = 4;
     app.runs = vec![run_waiting.clone(), run_running, run_stopped];
     app.selected_run_id = Some(run_waiting_id.clone());

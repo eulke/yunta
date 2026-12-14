@@ -10,6 +10,7 @@ use ratatui::Frame;
 use surco_tokens::Tone;
 use yunta_domain::knowledge::KnowledgeSourceKind;
 use yunta_domain::learning::LearningProposalStatus;
+use yunta_protocol::views::{ModelDiscoverySource, ProviderModelCatalogView, ProviderStatusView};
 
 use crate::editor::format_diagnostic_snippet;
 use crate::geometry::{hard_wrap_tokens, pad_to_width, truncate_to_width};
@@ -38,6 +39,9 @@ const ASCII_RAMP: [char; 6] = ['.', ':', '-', '=', '+', '#'];
 
 /// Minimum terminal columns required to show side-by-side list + detail split on secondary views.
 const SECONDARY_SPLIT_MIN_COLS: u16 = 80;
+
+/// Upper list rows when Providers is stacked vertically at `60..79` columns.
+const PROVIDERS_STACKED_LIST_ROWS: u16 = 6;
 
 /// Maximum bucket samples listed per row inside the Health `Enter` inspection pane.
 const INSPECT_BUCKETS_PER_LINE: usize = 6;
@@ -944,8 +948,13 @@ fn render_pack_detail(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &T
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-/// Renders the Providers health and binary availability view.
-pub(crate) fn render_providers(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &TuiTheme) {
+/// Renders the Providers health, binary availability, and truthful model discovery catalog view.
+pub(crate) fn render_providers(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &mut TuiApp,
+    theme: &TuiTheme,
+) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -966,29 +975,69 @@ pub(crate) fn render_providers(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, 
 
     render_cockpit_header(frame, header_area, app, theme);
 
+    let ids = app.provider_ids();
+    if body_area.width >= SECONDARY_SPLIT_MIN_COLS {
+        let split = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+            .split(body_area);
+        if let Some(&left) = split.first() {
+            render_providers_list(frame, left, app, &ids, theme);
+        }
+        if let Some(&right) = split.get(1) {
+            render_provider_catalog_detail(frame, right, app, &ids, theme);
+        }
+    } else {
+        let list_h = PROVIDERS_STACKED_LIST_ROWS.min(body_area.height.saturating_sub(4).max(3));
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(list_h), Constraint::Min(4)])
+            .split(body_area);
+        if let Some(&top) = split.first() {
+            render_providers_list(frame, top, app, &ids, theme);
+        }
+        if let Some(&bottom) = split.get(1) {
+            render_provider_catalog_detail(frame, bottom, app, &ids, theme);
+        }
+    }
+
+    render_status_bar(
+        frame,
+        status_area,
+        "NORMAL",
+        "Providers",
+        "j/k provider | J/K scroll models | r refresh | 1-8/M views | : palette | ? keys",
+        theme,
+    );
+}
+
+fn render_providers_list(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &TuiApp,
+    ids: &[String],
+    theme: &TuiTheme,
+) {
     let block = Block::default()
-        .title(format!(" Providers ({}) ", app.providers.len()))
+        .title(format!(" Providers ({}) ", ids.len()))
         .borders(Borders::ALL)
         .border_set(theme.border_set())
         .border_style(theme.border(true))
         .style(theme.surface());
-    let body_inner = block.inner(body_area);
+    let body_inner = block.inner(area);
     let w = usize::from(body_inner.width).max(1);
     let h = usize::from(body_inner.height).max(1);
 
     let mut lines = Vec::new();
-    if app.providers.is_empty() {
+    if ids.is_empty() {
         lines.push(Line::from(Span::styled(
             truncate_to_width("No providers reported by daemon.", w, theme.ellipsis()),
             theme.muted(),
         )));
     } else {
-        let sel = app
-            .selected_provider
-            .min(app.providers.len().saturating_sub(1));
-        let (start, end) = compute_cursor_span(app.providers.len(), sel, h);
-        for (idx, p) in app
-            .providers
+        let sel = app.selected_provider.min(ids.len().saturating_sub(1));
+        let (start, end) = compute_cursor_span(ids.len(), sel, h);
+        for (idx, id) in ids
             .iter()
             .enumerate()
             .skip(start)
@@ -996,24 +1045,34 @@ pub(crate) fn render_providers(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, 
         {
             let is_sel = idx == sel;
             let cursor = if is_sel { theme.cursor_glyph() } else { " " };
-            let state = if p.available { "ready" } else { "missing" };
-            let ipc = if p.loopback_ipc { "loopback" } else { "egress" };
-            let hosts = if p.hosts.is_empty() {
-                "none".to_string()
-            } else {
-                p.hosts.join(", ")
+            let status: Option<&ProviderStatusView> = app.providers.iter().find(|p| &p.id == id);
+            let catalog: Option<&ProviderModelCatalogView> =
+                app.provider_models.iter().find(|c| &c.provider == id);
+            let avail_tag = match status {
+                Some(p) if p.available => "ready",
+                Some(_) => "missing",
+                None => "catalog",
             };
+            let auto_tag = if catalog.is_some_and(|c| c.supports_auto) {
+                " [auto]"
+            } else {
+                ""
+            };
+            let src_tag = catalog.map_or_else(String::new, |c| {
+                format!(" [{}]", model_source_label(c.source))
+            });
             let row = format!(
-                "{cursor} {:<10} [{state:<7}] {:<12} ({ipc}) hosts: {hosts}",
-                truncate_to_width(&p.id, 10, theme.ellipsis()),
-                truncate_to_width(&p.binary, 12, theme.ellipsis()),
+                "{cursor} {:<9} [{avail_tag:<7}]{auto_tag}{src_tag}",
+                truncate_to_width(id, 9, theme.ellipsis()),
             );
             let style = if is_sel {
                 theme.selected()
-            } else if p.available {
+            } else if status.is_some_and(|p| p.available) {
                 theme.tone(Tone::Success)
-            } else {
+            } else if status.is_some() {
                 theme.tone(Tone::Warning)
+            } else {
+                theme.body()
             };
             lines.push(Line::from(Span::styled(
                 pad_to_width(&row, w, theme.ellipsis()),
@@ -1021,16 +1080,202 @@ pub(crate) fn render_providers(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, 
             )));
         }
     }
-    frame.render_widget(Paragraph::new(lines).block(block), body_area);
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
 
-    render_status_bar(
-        frame,
-        status_area,
-        "NORMAL",
-        "Providers",
-        "j/k move | r refresh | 1-8 views | : palette | ? keys",
-        theme,
-    );
+fn render_provider_catalog_detail(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &mut TuiApp,
+    ids: &[String],
+    theme: &TuiTheme,
+) {
+    let inner_w = usize::from(area.width.saturating_sub(2)).max(1);
+    let inner_h = usize::from(area.height.saturating_sub(2)).max(1);
+    let selected_id = if ids.is_empty() {
+        None
+    } else {
+        ids.get(app.selected_provider.min(ids.len() - 1))
+    };
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let Some(id) = selected_id else {
+        let block = Block::default()
+            .title(" Model Catalog ")
+            .borders(Borders::ALL)
+            .border_set(theme.border_set())
+            .border_style(theme.border(false))
+            .style(theme.surface());
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_to_width("Select a provider to inspect.", inner_w, theme.ellipsis()),
+                theme.muted(),
+            )))
+            .block(block),
+            area,
+        );
+        return;
+    };
+
+    let status = app.providers.iter().find(|p| &p.id == id);
+    let catalog = app.provider_models.iter().find(|c| &c.provider == id);
+
+    if let Some(p) = status {
+        let avail = if p.available { "ready" } else { "missing" };
+        let ipc = if p.loopback_ipc { "loopback" } else { "egress" };
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(
+                &format!("{} [{avail}] binary: {} ({ipc})", p.id, p.binary),
+                inner_w,
+                theme.ellipsis(),
+            ),
+            theme.primary(),
+        )));
+        let hosts = if p.hosts.is_empty() {
+            "none".to_string()
+        } else {
+            p.hosts.join(", ")
+        };
+        for chunk in hard_wrap_tokens(&format!("Hosts: {hosts}"), inner_w) {
+            lines.push(Line::from(Span::styled(chunk, theme.muted())));
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(id, inner_w, theme.ellipsis()),
+            theme.primary(),
+        )));
+    }
+
+    lines.push(Line::default());
+
+    if let Some(cat) = catalog {
+        let auto_badge = if cat.supports_auto {
+            "Auto (provider default)"
+        } else {
+            "Explicit model required"
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(&format!("Mode: {auto_badge}"), inner_w, theme.ellipsis()),
+            if cat.supports_auto {
+                theme.tone(Tone::Success)
+            } else {
+                theme.tone(Tone::Warning)
+            },
+        )));
+        let src_label = model_source_label(cat.source);
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(&format!("Source: {src_label}"), inner_w, theme.ellipsis()),
+            theme.tone(model_source_tone(cat.source)),
+        )));
+        if let Some(def) = &cat.default_model {
+            lines.push(Line::from(Span::styled(
+                truncate_to_width(&format!("Default model: {def}"), inner_w, theme.ellipsis()),
+                theme.body(),
+            )));
+        }
+        if let Some(note) = &cat.note {
+            for chunk in hard_wrap_tokens(&format!("Note: {note}"), inner_w) {
+                lines.push(Line::from(Span::styled(chunk, theme.muted())));
+            }
+        }
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(
+                &format!("Models ({}) [{src_label}]:", cat.models.len()),
+                inner_w,
+                theme.ellipsis(),
+            ),
+            theme.primary(),
+        )));
+        if cat.models.is_empty() {
+            lines.push(Line::from(Span::styled(
+                truncate_to_width(
+                    &format!("  (no models listed; source: {src_label})"),
+                    inner_w,
+                    theme.ellipsis(),
+                ),
+                theme.muted(),
+            )));
+        } else {
+            for model in &cat.models {
+                lines.push(Line::from(Span::styled(
+                    truncate_to_width(
+                        &format!("  {model} [{src_label}]"),
+                        inner_w,
+                        theme.ellipsis(),
+                    ),
+                    theme.body(),
+                )));
+            }
+        }
+    } else if let Some(err) = &app.provider_models_error {
+        for chunk in hard_wrap_tokens(&format!("Model catalog unavailable: {err}"), inner_w) {
+            lines.push(Line::from(Span::styled(chunk, theme.tone(Tone::Warning))));
+        }
+    } else if !app.provider_models_loaded {
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(
+                "Loading provider model catalog...",
+                inner_w,
+                theme.ellipsis(),
+            ),
+            theme.muted(),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(
+                "Model catalog unavailable for this provider.",
+                inner_w,
+                theme.ellipsis(),
+            ),
+            theme.muted(),
+        )));
+    }
+
+    let total = lines.len();
+    let max_scroll = total.saturating_sub(inner_h);
+    app.providers_detail_scroll = app.providers_detail_scroll.min(max_scroll);
+    let title = if total > inner_h {
+        let first_row = app.providers_detail_scroll + 1;
+        let last_row = (app.providers_detail_scroll + inner_h).min(total);
+        format!(" Model Catalog ({first_row}-{last_row}/{total}) ")
+    } else {
+        " Model Catalog ".to_string()
+    };
+    let block = Block::default()
+        .title(truncate_to_width(
+            &title,
+            usize::from(area.width.saturating_sub(2)),
+            theme.ellipsis(),
+        ))
+        .borders(Borders::ALL)
+        .border_set(theme.border_set())
+        .border_style(theme.border(false))
+        .style(theme.surface());
+    let visible: Vec<Line<'static>> = lines
+        .into_iter()
+        .skip(app.providers_detail_scroll)
+        .take(inner_h)
+        .collect();
+    frame.render_widget(Paragraph::new(visible).block(block), area);
+}
+
+fn model_source_label(source: ModelDiscoverySource) -> &'static str {
+    match source {
+        ModelDiscoverySource::Live => "live",
+        ModelDiscoverySource::Observed => "observed",
+        ModelDiscoverySource::RollingAliases => "rolling_aliases",
+        ModelDiscoverySource::Unavailable => "unavailable",
+    }
+}
+
+fn model_source_tone(source: ModelDiscoverySource) -> Tone {
+    match source {
+        ModelDiscoverySource::Live => Tone::Success,
+        ModelDiscoverySource::Observed => Tone::Info,
+        ModelDiscoverySource::RollingAliases => Tone::Accent,
+        ModelDiscoverySource::Unavailable => Tone::Warning,
+    }
 }
 
 /// Renders the Daemon runtime status view.
@@ -1091,6 +1336,23 @@ pub(crate) fn render_daemon(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, the
                     "offline".to_string()
                 },
             ),
+            (
+                "Maintenance",
+                d.maintenance_reason
+                    .clone()
+                    .unwrap_or_else(|| "none (ready)".to_string()),
+            ),
+            (
+                "Migrations",
+                app.migrations.plan.as_ref().map_or_else(
+                    || "press M to inspect".to_string(),
+                    |plan| {
+                        let count = plan.items.len();
+                        let noun = if count == 1 { "item" } else { "items" };
+                        format!("{count} pending {noun} (press M)")
+                    },
+                ),
+            ),
         ];
         for (k, v) in pairs {
             lines.push(Line::from(Span::styled(
@@ -1111,7 +1373,7 @@ pub(crate) fn render_daemon(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, the
         status_area,
         "NORMAL",
         "Daemon",
-        "r refresh | 1-8 views | : palette | ? keys",
+        "M migrations | r refresh | 1-8 views | : palette | ? keys",
         theme,
     );
 }

@@ -27,15 +27,17 @@ use yunta_protocol::methods::{
     KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSourcesResult, KnowledgeSyncParams,
     KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult, MergeQueueEvictParams,
     MergeQueueItemIdParams, MergeQueueStatusView, Method, MetricsFlakyResult, PackParams,
-    PolicyStatusView, RunDeleteParams, RunGrantParams, RunListParams, RunPruneParams,
-    RunPruneResult, RunResumeParams, SessionMessageParams, WorkflowCheckParams, WorkflowGetParams,
-    WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult,
+    PolicyStatusView, ProjectInitParams, Role, RunDeleteParams, RunGrantParams, RunListParams,
+    RunPruneParams, RunPruneResult, RunResumeParams, SessionMessageParams, WorkflowCheckParams,
+    WorkflowGetParams, WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
-    ConfigSourceView, DaemonStatusView, DecisionView, ExpectedRevision, PackSummary, Page,
-    ProviderStatusView, RunView, SubscriptionEvent, VoiceMessage, WorkflowCheckView,
-    WorkflowGraphView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
+    ConfigSourceView, DaemonStatusView, DecisionView, ExpectedRevision, MigrationApplyParams,
+    MigrationApplyResult, MigrationPlanParams, MigrationPlanView, PackSummary, Page,
+    PreflightReport, ProjectInitView, ProviderModelCatalogView, ProviderStatusView, RunView,
+    SubscriptionEvent, VoiceMessage, WorkflowCheckView, WorkflowGraphView, WorkflowPlace,
+    WorkflowSourceView, WorkflowSummaryView,
 };
 
 /// Configuration layer edited in the TUI Settings view.
@@ -113,6 +115,24 @@ pub enum Effect {
     GetRunEvents {
         run_id: RunId,
     },
+    RunPreflight {
+        request_id: u64,
+        workflow: String,
+        request: Option<String>,
+        gates: BTreeMap<String, String>,
+        inputs: BTreeMap<String, String>,
+    },
+    PreviewProjectInit,
+    InitProject {
+        force: bool,
+    },
+    LoadMigrationPlan,
+    ApplyMigrations {
+        ids: Vec<String>,
+        include_advisory: bool,
+        expected_revisions: BTreeMap<String, String>,
+    },
+    GetProviderModels,
     StartRun {
         workflow: String,
         request: Option<String>,
@@ -245,6 +265,11 @@ impl Effect {
             Self::GetRun { .. } => Method::RunGet,
             Self::GetRunReceipt { .. } => Method::RunReceipt,
             Self::GetRunEvents { .. } => Method::RunEvents,
+            Self::RunPreflight { .. } => Method::RunPreflight,
+            Self::PreviewProjectInit | Self::InitProject { .. } => Method::ProjectInit,
+            Self::LoadMigrationPlan => Method::MigrationPlan,
+            Self::ApplyMigrations { .. } => Method::MigrationApply,
+            Self::GetProviderModels => Method::ProviderModels,
             Self::StartRun { .. } => Method::RunStart,
             Self::StopRun { .. } => Method::RunStop,
             Self::ResumeRun { .. } => Method::RunResume,
@@ -336,6 +361,37 @@ impl Effect {
                 message: None,
                 delegated_actor: None,
             }),
+            Self::RunPreflight {
+                workflow,
+                request,
+                gates,
+                inputs,
+                ..
+            } => json!({
+                "workflow": workflow,
+                "request": request,
+                "gates": gates,
+                "inputs": inputs,
+            }),
+            Self::PreviewProjectInit => to_json(ProjectInitParams {
+                force: false,
+                dry_run: true,
+            }),
+            Self::InitProject { force } => to_json(ProjectInitParams {
+                force: *force,
+                dry_run: false,
+            }),
+            Self::LoadMigrationPlan => to_json(MigrationPlanParams { domain: None }),
+            Self::ApplyMigrations {
+                ids,
+                include_advisory,
+                expected_revisions,
+            } => to_json(MigrationApplyParams {
+                ids: ids.clone(),
+                include_advisory: *include_advisory,
+                expected_revisions: expected_revisions.clone(),
+            }),
+            Self::GetProviderModels => json!({}),
             Self::StartRun {
                 workflow,
                 request,
@@ -536,6 +592,28 @@ impl Effect {
                     events: page.items,
                 })
             }
+            Self::RunPreflight { request_id, .. } => {
+                let req_id = *request_id;
+                decode_or_err::<PreflightReport>(val, |report| News::PreflightLoaded {
+                    request_id: req_id,
+                    report,
+                })
+            }
+            Self::PreviewProjectInit => {
+                decode_or_err::<ProjectInitView>(val, News::ProjectInitPreviewed)
+            }
+            Self::InitProject { .. } => {
+                decode_or_err::<ProjectInitView>(val, News::ProjectInitialized)
+            }
+            Self::LoadMigrationPlan => {
+                decode_or_err::<MigrationPlanView>(val, News::MigrationPlanLoaded)
+            }
+            Self::ApplyMigrations { .. } => {
+                decode_or_err::<MigrationApplyResult>(val, News::MigrationsApplied)
+            }
+            Self::GetProviderModels => {
+                decode_or_err::<Vec<ProviderModelCatalogView>>(val, News::ProviderModelsLoaded)
+            }
             Self::StartRun { .. } => decode_or_err::<RunView>(val, News::RunStarted),
             Self::StopRun { .. }
             | Self::ResumeRun { .. }
@@ -695,6 +773,28 @@ fn decode_or_err<T: serde::de::DeserializeOwned>(
 /// Typed daemon responses and live push notifications delivered into [`crate::state::TuiApp`].
 #[derive(Debug, Clone)]
 pub enum News {
+    ConnectedRole(Option<Role>),
+    PreflightLoaded {
+        request_id: u64,
+        report: PreflightReport,
+    },
+    PreflightFailed {
+        request_id: u64,
+        workflow: String,
+        error: ProtocolError,
+    },
+    StartRunFailed(ProtocolError),
+    ProjectInitPreviewed(ProjectInitView),
+    ProjectInitialized(ProjectInitView),
+    ProjectInitFailed {
+        dry_run: bool,
+        error: ProtocolError,
+    },
+    MigrationPlanLoaded(MigrationPlanView),
+    MigrationsApplied(MigrationApplyResult),
+    MigrationFailed(ProtocolError),
+    ProviderModelsLoaded(Vec<ProviderModelCatalogView>),
+    ProviderModelsFailed(ProtocolError),
     RunsLoaded(Vec<RunView>),
     WorkflowsLoaded(Vec<WorkflowSummaryView>),
     WorkflowLoaded(WorkflowSourceView),
@@ -1071,6 +1171,22 @@ mod tests {
             Effect::GetRunEvents {
                 run_id: run_id.clone(),
             },
+            Effect::RunPreflight {
+                request_id: 1,
+                workflow: "w".into(),
+                request: None,
+                gates: BTreeMap::new(),
+                inputs: BTreeMap::new(),
+            },
+            Effect::PreviewProjectInit,
+            Effect::InitProject { force: false },
+            Effect::LoadMigrationPlan,
+            Effect::ApplyMigrations {
+                ids: vec!["store.schema".into()],
+                include_advisory: false,
+                expected_revisions: BTreeMap::new(),
+            },
+            Effect::GetProviderModels,
             Effect::StartRun {
                 workflow: "w".into(),
                 request: None,
