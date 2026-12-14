@@ -72,6 +72,26 @@ pub struct ResolvedProviderBinary {
     pub readable_toolchain_dirs: Vec<PathBuf>,
 }
 
+impl ResolvedProviderBinary {
+    /// Filters [`Self::readable_toolchain_dirs`] through canonicalized safety checks so relative
+    /// paths, `$HOME` or its ancestors, and any path (or symlink target) falling under `denied`
+    /// cannot override explicit read denials in Seatbelt or Bubblewrap.
+    #[must_use]
+    pub fn safe_readable_toolchain_dirs(&self, home: &Path, denied: &[PathBuf]) -> Vec<PathBuf> {
+        let canon_home = canonicalize_best_effort(home);
+        let denied_pairs: Vec<(PathBuf, PathBuf)> = denied
+            .iter()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(|d| (d.clone(), canonicalize_best_effort(d)))
+            .collect();
+        let mut out = Vec::new();
+        for dir in &self.readable_toolchain_dirs {
+            push_safe_readable(dir, home, &canon_home, &denied_pairs, &mut out);
+        }
+        out
+    }
+}
+
 /// How one provider's model catalog was obtained (mirrors protocol `ModelDiscoverySource`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiscoverySource {
@@ -933,9 +953,9 @@ fn prepare_codex_discovery(input: &CodexDiscoveryInput) -> Result<PreparedCodexD
         readable.push(canon.clone());
         if let Some(resolved) = resolve_provider_binary(override_prog, &input.path_var, &input.home)
         {
-            for dir in &resolved.readable_toolchain_dirs {
-                push_safe_readable(dir, &input.home, &canon_home, &extra_denied, &mut readable);
-            }
+            readable.extend(
+                resolved.safe_readable_toolchain_dirs(&input.home, &input.extra_unreadable),
+            );
         }
         override_prog.clone()
     } else {
@@ -943,9 +963,8 @@ fn prepare_codex_discovery(input: &CodexDiscoveryInput) -> Result<PreparedCodexD
             .ok_or_else(|| "codex CLI binary not found on PATH".to_string())?;
         readable.push(resolved.launch_path.clone());
         readable.push(resolved.canonical_path.clone());
-        for dir in &resolved.readable_toolchain_dirs {
-            push_safe_readable(dir, &input.home, &canon_home, &extra_denied, &mut readable);
-        }
+        readable
+            .extend(resolved.safe_readable_toolchain_dirs(&input.home, &input.extra_unreadable));
         resolved.launch_path
     };
 

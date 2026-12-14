@@ -665,11 +665,17 @@ pub struct SessionConfinementInput<'a> {
 pub fn build_session_confinement(
     input: &SessionConfinementInput<'_>,
 ) -> Result<Confinement, std::io::Error> {
+    build_session_confinement_with_home(input, host_home_dir())
+}
+
+fn build_session_confinement_with_home(
+    input: &SessionConfinementInput<'_>,
+    host_home: PathBuf,
+) -> Result<Confinement, std::io::Error> {
     std::fs::create_dir_all(input.session_dir)?;
     let gitconfig = write_session_git_config(input.session_dir)?;
     let path_var = std::env::var("PATH").unwrap_or_else(|_| FALLBACK_PATH_VAR.to_string());
     let user = std::env::var("USER").unwrap_or_else(|_| "yunta".to_string());
-    let host_home = host_home_dir();
     let pass_vars = collect_pass_vars(input.config);
 
     let env = build_session_env(&SessionEnvSpec {
@@ -736,14 +742,18 @@ pub fn build_session_confinement(
     if let Some(helper) = &input.helper_binary {
         readable.push(helper.clone());
     }
+    let mut toolchain_denied: Vec<PathBuf> = vec![input.data_dir.to_path_buf()];
+    for deny in &input.config.permissions.read_deny {
+        toolchain_denied.push(expand_home_path(deny, &host_home));
+    }
     if let Some(prog) = input.program_override {
         readable.push(prog.to_path_buf());
         if let Some(resolved) =
             yunta_providers::discovery::resolve_provider_binary(prog, &path_var, &host_home)
         {
-            readable.push(resolved.launch_path);
-            readable.push(resolved.canonical_path);
-            readable.extend(resolved.readable_toolchain_dirs);
+            readable.push(resolved.launch_path.clone());
+            readable.push(resolved.canonical_path.clone());
+            readable.extend(resolved.safe_readable_toolchain_dirs(&host_home, &toolchain_denied));
         }
     } else if !input.declaration.binary.trim().is_empty() {
         if let Some(resolved) = yunta_providers::discovery::resolve_provider_binary(
@@ -751,9 +761,9 @@ pub fn build_session_confinement(
             &path_var,
             &host_home,
         ) {
-            readable.push(resolved.launch_path);
-            readable.push(resolved.canonical_path);
-            readable.extend(resolved.readable_toolchain_dirs);
+            readable.push(resolved.launch_path.clone());
+            readable.push(resolved.canonical_path.clone());
+            readable.extend(resolved.safe_readable_toolchain_dirs(&host_home, &toolchain_denied));
         }
     }
 
@@ -1329,5 +1339,117 @@ mod tests {
         let matched = expand_protected_paths(td.path(), &["tests/**/*.rs".to_string()]);
         assert!(matched.contains(&target));
         assert!(!matched.iter().any(|p| p.ends_with("self-loop")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_confinement_suppresses_toolchain_grants_under_explicit_read_deny() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let td = tempfile::tempdir().unwrap();
+        let tree = td.path().join("tree");
+        let data = td.path().join("data");
+        let sess = td.path().join("sess");
+        let kb = td.path().join("ro");
+        let fake_home = td.path().join("home");
+        let mise_shims = fake_home.join(".local/share/mise/shims");
+        let mise_cfg_dir = fake_home.join(".config/mise");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&sess).unwrap();
+        std::fs::create_dir_all(&kb).unwrap();
+        std::fs::create_dir_all(&mise_shims).unwrap();
+        std::fs::create_dir_all(&mise_cfg_dir).unwrap();
+        let shim = mise_shims.join("codex");
+        std::fs::write(&shim, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(mise_cfg_dir.join("config.toml"), "").unwrap();
+
+        let decl = yunta_providers::declaration::codex_declaration();
+        let empty = BTreeSet::new();
+        let empty_env = BTreeMap::new();
+        let empty_secrets = BTreeMap::new();
+        let build_for = |cfg: &Config| {
+            build_session_confinement_with_home(
+                &SessionConfinementInput {
+                    tree: &tree,
+                    project_root: &tree,
+                    data_dir: &data,
+                    session_dir: &sess,
+                    knowledge_ro_dir: &kb,
+                    session_mark: "mise-deny-test",
+                    step_id: Some("node@1"),
+                    config: cfg,
+                    declaration: &decl,
+                    program_override: Some(&shim),
+                    provider_env: &empty_env,
+                    secrets: &empty_secrets,
+                    approved_judge_paths: &empty,
+                    spec_protected_files: &[],
+                    writable_tree: false,
+                    load_person_config: true,
+                    proxy: None,
+                    mcp_socket: None,
+                    external_sandbox: false,
+                    helper_binary: None,
+                },
+                fake_home.clone(),
+            )
+            .expect("build confinement")
+        };
+
+        // Baseline without `read_deny`: mise config.toml and .tool-versions ARE granted.
+        let cfg_allow = Config::default();
+        let conf_allow = build_for(&cfg_allow);
+        assert!(
+            conf_allow
+                .readable
+                .iter()
+                .any(|p| p.ends_with(".config/mise/config.toml")),
+            "baseline mise session must grant ~/.config/mise/config.toml: {:?}",
+            conf_allow.readable
+        );
+        assert!(
+            conf_allow
+                .readable
+                .iter()
+                .any(|p| p.ends_with(".tool-versions")),
+            "baseline mise session must grant ~/.tool-versions: {:?}",
+            conf_allow.readable
+        );
+
+        // With `read_deny: ["~/.config", "~/.tool-versions"]`: both denied paths are suppressed
+        // from `readable` while `~/.local/share/mise/shims` remains granted.
+        let mut cfg_deny = Config::default();
+        cfg_deny.permissions.read_deny.push("~/.config".to_string());
+        cfg_deny
+            .permissions
+            .read_deny
+            .push("~/.tool-versions".to_string());
+        let conf_deny = build_for(&cfg_deny);
+        assert!(
+            conf_deny
+                .readable
+                .iter()
+                .any(|p| p.ends_with(".local/share/mise/shims")),
+            "allowed mise shims must stay granted: {:?}",
+            conf_deny.readable
+        );
+        assert!(
+            !conf_deny
+                .readable
+                .iter()
+                .any(|p| p.ends_with(".config/mise/config.toml")),
+            "explicit read_deny ~/.config must suppress ~/.config/mise/config.toml: {:?}",
+            conf_deny.readable
+        );
+        assert!(
+            !conf_deny
+                .readable
+                .iter()
+                .any(|p| p.ends_with(".tool-versions")),
+            "explicit read_deny ~/.tool-versions must suppress ~/.tool-versions: {:?}",
+            conf_deny.readable
+        );
     }
 }
