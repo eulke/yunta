@@ -11,18 +11,23 @@ A shopper spends **$50**. Shipping should be free. The agent reports **“Done�
 | First patch | `total > 50` | $5 | Fails | Retry or stop |
 | Corrected patch | `total >= 50` | $0 | Passes | Accept or revise |
 
-[Follow the two runs](example.md) · [Try a workflow without a model](tutorial.md)
-
-## Start with a request
-
-On a GitHub issue or Jira ticket, a single comment can start the work with the description already attached. A Slack command can start a run and bring the review back to the conversation.
-
-![A bridge takes the request to Yunta and sends decisions back to the source.](assets/bridge.svg)
-
-- [Why the engine owns the workflow](concepts.md) explains what stays predictable when you change models.
-- [Start in GitHub, Jira or Slack](guides/bridges.md) shows how a ticket becomes a run and where the answer goes.
 - [From a failed check to review](example.md) follows the shipping change through both outcomes.
-- [Your first local run](tutorial.md) takes you from an empty project to a verified receipt.
+- [Why the engine owns the workflow](concepts.md) explains what stays predictable when you change models.
+
+## Choose how to start
+
+You can run the same workflow from a terminal, the web app, the desktop app or a coding assistant. For example, ask Claude Code or Codex to start the shipping fix through MCP, then open the run in your browser to review the diff.
+
+![The CLI, TUI, web app, desktop app and MCP connect directly to Yunta. Optional bridges connect GitHub, Jira and Slack to the same engine.](assets/entry-points.svg)
+
+**Bridges are optional.** If the bug report is already in a connected GitHub issue or Jira ticket, comment `/yunta run yunta/fix` to use its description. In Slack, include the request in the command. The bridge can send updates and review links back to the issue, ticket or thread.
+
+- [Command line (CLI)](tutorial.md) — Run your first workflow without a model.
+- [Interactive terminal (TUI)](guides/tui.md) — Start and review a run with the keyboard.
+- [Web app](guides/web.md) — Inspect a diff or edit a workflow visually.
+- [Desktop app](guides/desktop.md) — Launch a run and return to it from a notification.
+- [Claude Code or Codex (MCP)](guides/mcp.md) — Connect your assistant and start a run from a conversation.
+- [Start in GitHub, Jira or Slack](guides/bridges.md) — Connect a bridge and see what context it carries.
 
 ## Build your own flow
 
@@ -42,9 +47,6 @@ A reviewer keeps fixing the same mistake. Yunta can surface the pattern in a dra
 
 ![Knowledge informs a run. Outcomes inform a proposal that a person reviews before it becomes guidance.](assets/cycle.svg)
 
-- [Review in the browser](guides/web.md) takes you through a diff and the visual workflow editor.
-- [Work in the terminal](guides/tui.md) covers keyboard navigation and review notes.
-- [Use the desktop app](guides/desktop.md) connects local and remote workspaces.
 - [Give agents the right knowledge](guides/knowledge-sources.md) traces local files, Git sources and external search.
 - [Learn from repeated work](guides/learning.md) follows an outcome pattern into a draft pull request and a better instruction.
 - [Read metrics and manage storage](guides/metrics-rag-and-learning.md) helps you investigate rework, failures and cost.

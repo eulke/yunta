@@ -77,7 +77,7 @@ yunta check yunta/fix
 Use a project with a real test suite. For GitHub delivery, check the Git remote, push access and the daemon's GitHub credentials. Yunta can infer the repository from `origin` or use `forge.repo`. Keep tokens out of project YAML. A daemon using `GITHUB_TOKEN` or `GH_TOKEN` needs the credential in its own environment.
 
 ```sh
-yunta run yunta/fix "Apply free shipping to orders of $50 or more" --ask always
+yunta run yunta/fix 'Apply free shipping to orders of $50 or more' --ask always
 ```
 
 Inspect the waiting decision before choosing an option. A failure asks for recovery. At the starter workflow's `ship` gate, `revise` routes the work back and `ship` authorizes a push and a pull request. Use the next commands only when you intend to publish the change.

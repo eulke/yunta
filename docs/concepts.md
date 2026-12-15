@@ -21,7 +21,7 @@ A fresh run can produce different code. Given the same checked workflow and reco
 
 ## From conversation to evidence
 
-1. **Start where you work.** A [bridge](guides/bridges.md) carries a request and a reply destination. A CLI, web, desktop or MCP client can start the same workflow directly.
+1. **Choose how to start.** [Start a run directly](index.md#choose-how-to-start) or use an [optional bridge](guides/bridges.md) to bring in a request and a reply destination from an issue, ticket or chat.
 2. **Check the definition.** Yunta checks references, routes, types and permissions before launching a model. The daemon manages a Git worktree for the run.
 3. **Give the agent context.** The task can include a plan, findings, selected documents and [authorized knowledge](guides/knowledge-sources.md). Filesystem and network access depend on the [session policy](explanation/security-and-sessions.md).
 4. **Judge the change.** A step can have its own criteria. A delivery check can also require the combined change to pass before a reviewer sees a shipping decision.
@@ -31,7 +31,7 @@ A fresh run can produce different code. Given the same checked workflow and reco
 
 ![Clients and bridges connect to one daemon. The daemon connects execution, stored evidence and the forge.](assets/architecture.svg)
 
-The daemon keeps the run. You can start in an issue, open the diff in a browser, leave an inline note and check its progress from a terminal. Each client shows the state it reads through the [same protocol](reference/protocol.md). Authentication and permissions still apply when you switch clients.
+The daemon keeps the run. You can [start the shipping fix in Codex](guides/mcp.md), open the diff in the [web app](guides/web.md) and check progress with `yunta status <run-id>`. Each client reads the run history through a [shared protocol](reference/protocol.md). Authentication and permissions still apply when you switch clients.
 
 A workstation can run a local daemon. A [team server](guides/server.md) adds shared access and organization policy. [Workers](guides/cluster-and-initiatives.md) let a team spread execution across hosts.
 

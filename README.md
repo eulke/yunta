@@ -15,11 +15,13 @@ Say the rule is “Free shipping on orders of $50 or more.” Two agents can bot
 
 To read offline, download **yunta-manual** from a successful [CI run](https://github.com/eulke/yunta/actions/workflows/ci.yml), unzip it and open `index.html`. You can also [browse the Markdown](docs/index.md) or [build the manual locally](CONTRIBUTING.md#build-and-check-the-manual).
 
-## Start where the request lives
+## Choose how to start
 
-On a connected GitHub issue or Jira ticket, comment `/yunta run yunta/fix`. The bridge carries the request into a run and brings decisions back. In Slack, give the command a short brief and continue in the linked thread. You can also launch a run in the terminal, browser, desktop app or an MCP client.
+Run a workflow from the [command line](docs/tutorial.md), the [interactive terminal](docs/guides/tui.md), the [web app](docs/guides/web.md) or the [desktop app](docs/guides/desktop.md). You can also [ask Claude Code or Codex to start the workflow through MCP](docs/guides/mcp.md), then review the same run in your browser.
 
-[See what each bridge carries](docs/guides/bridges.md) · [Review a change in the browser](docs/guides/web.md)
+![The CLI, TUI, web app, desktop app and MCP connect directly to Yunta. GitHub, Jira and Slack connect through optional bridges.](docs/assets/entry-points.svg)
+
+If the request already lives in a ticket or conversation, [connect an optional bridge](docs/guides/bridges.md). Comment `/yunta run yunta/fix` on a GitHub issue or Jira ticket to reuse its description, or add a short brief to the command in Slack. Updates can return to the same conversation.
 
 ## Try it locally
 

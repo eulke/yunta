@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 440" role="img" aria-labelledby="title desc">
+  <title id="title">Two ways to start a Yunta workflow</title>
+  <desc id="desc">Start directly from the command line, terminal UI, web app, desktop app or an MCP client such as Claude Code or Codex. A separate, optional route connects GitHub, Jira or Slack to the same engine and carries updates back.</desc>
+  <defs>
+    <style>
+      text { font: 630 22px system-ui, sans-serif; fill: #142b4b }
+      .heading { font-size: 25px; font-weight: 700; fill: #194ebf }
+      .hint { font: 19px ui-monospace, monospace; text-anchor: end; fill: #38516f }
+      .clients { font-weight: 450; font-size: 20px; text-anchor: end; fill: #38516f }
+      .engine { fill: white; text-anchor: middle; font-size: 29px; font-weight: 700 }
+      .detail { fill: #e4edff; text-anchor: middle; font-size: 20px; font-weight: 500 }
+    </style>
+    <marker id="arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto-start-reverse">
+      <path d="M0 0 6 3 0 6Z" fill="#516f9f"/>
+    </marker>
+  </defs>
+  <rect width="760" height="440" rx="18" fill="#f2f6fc"/>
+
+  <text x="24" y="39" class="heading">Start directly</text>
+  <rect x="24" y="55" width="444" height="250" rx="13" fill="white" stroke="#b4c8e7"/>
+  <path d="M42 105H450 M42 155H450 M42 205H450 M42 255H450" stroke="#dae4f4"/>
+  <g fill="none" stroke="#215ce0" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M47 72l8 8-8 8m12 0h10"/>
+    <rect x="45" y="120" width="26" height="20" rx="3"/>
+    <path d="M54 120v20m5-14h7m-7 6h4"/>
+    <rect x="45" y="170" width="26" height="20" rx="3"/>
+    <path d="M45 177h26m-21-3.5h.1m4 0h.1"/>
+    <rect x="45" y="218" width="26" height="18" rx="3"/>
+    <path d="M58 236v6m-7 0h14"/>
+    <path d="M49 269h18a4 4 0 0 1 4 4v11a4 4 0 0 1-4 4H56l-7 5v-5a4 4 0 0 1-4-4v-11a4 4 0 0 1 4-4Z M52 278.5h.1m5.9 0h.1m5.9 0h.1"/>
+  </g>
+  <text x="88" y="88">CLI</text><text x="448" y="87" class="hint">yunta run &lt;workflow&gt;</text>
+  <text x="88" y="138">TUI</text><text x="448" y="137" class="hint">yunta tui</text>
+  <text x="88" y="188">Web app</text><text x="448" y="187" class="hint">yunta open</text>
+  <text x="88" y="238">Desktop app</text><text x="448" y="237" class="hint">yunta-desktop</text>
+  <text x="88" y="288">MCP</text><text x="448" y="287" class="clients">Claude Code, Codex</text>
+
+  <text x="24" y="346" class="heading" style="fill:#11634f">Optional bridges</text>
+  <rect x="24" y="361" width="444" height="56" rx="13" fill="#e0f4ed" stroke="#99cdbd"/>
+  <g text-anchor="middle">
+    <text x="103" y="397">GitHub</text><text x="246" y="397">Jira</text><text x="389" y="397">Slack</text>
+  </g>
+  <path d="M175 376v26m142-26v26" stroke="#9dc6bc"/>
+
+  <g fill="none" stroke="#516f9f" stroke-width="3" marker-start="url(#arrow)" marker-end="url(#arrow)">
+    <path d="M475 180H539"/>
+    <path d="M475 389h17q15 0 15-15v-77q0-15 15-15h17"/>
+  </g>
+  <rect x="546" y="81" width="190" height="296" rx="16" fill="#19386b"/>
+  <g fill="none" stroke="#a9cbff" stroke-width="3" stroke-linejoin="round">
+    <path d="M612 144h10q8 0 8-8v-4q0-8 8-8h18m-26 12v20q0 8 8 8h18"/>
+    <rect x="594" y="135" width="18" height="18" rx="4"/>
+    <rect x="656" y="115" width="18" height="18" rx="4"/>
+    <path d="M665 153l11 11-11 11-11-11Z" fill="#a9cbff"/>
+  </g>
+  <text x="641" y="214" class="engine">Yunta</text>
+  <text x="641" y="242" class="detail">Workflow engine</text>
+  <path d="M571 263h140" stroke="#5677ad"/>
+  <text x="641" y="294" class="detail">Steps</text>
+  <text x="641" y="322" class="detail">Checks</text>
+  <text x="641" y="350" class="detail">Decisions</text>
+</svg>

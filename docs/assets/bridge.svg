@@ -1,12 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 325" role="img" aria-labelledby="title desc">
-  <title id="title">Start a run where the request lives</title>
+  <title id="title">How an optional bridge connects an issue, ticket or chat to a run</title>
   <desc id="desc">GitHub and Jira pass issue context. Slack passes the command and a reply destination. The bridge sends a work item to Yunta. The run sends decisions and updates back through the bridge.</desc>
   <defs>
     <style>text{font-family:system-ui,sans-serif;font-size:20px;font-weight:650;fill:#162e51}.s{font-size:16px;font-weight:450;fill:#405979}.l{font-size:14px;letter-spacing:1.5px;fill:#385ba4}</style>
     <marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7z" fill="#5574a9"/></marker>
   </defs>
   <rect width="880" height="325" rx="18" fill="#f2f6fc"/>
-  <text x="28" y="36" class="l">WHERE YOU WORK</text><text x="372" y="36" class="l">HANDOFF</text><text x="652" y="36" class="l">ONE RUN</text>
+  <text x="28" y="36" class="l">ISSUE, TICKET OR CHAT</text><text x="372" y="36" class="l">OPTIONAL BRIDGE</text><text x="652" y="36" class="l">ONE RUN</text>
   <g stroke="#5574a9" stroke-width="2" fill="none">
     <path d="M274 83h20q21 0 21 21v88q0 21-21 21h-20"/>
     <path d="M274 148h96" marker-end="url(#tip)"/><path d="M565 148h84" marker-end="url(#tip)"/>
@@ -19,7 +19,7 @@
   <text x="45" y="78">GitHub</text><text x="45" y="99" class="s">Issue title and body</text>
   <text x="45" y="143">Jira</text><text x="45" y="164" class="s">Key and description</text>
   <text x="45" y="208">Slack</text><text x="45" y="229" class="s">Command and channel</text>
-  <text x="389" y="120">Bridge</text><text x="389" y="149" class="s">Request, identity,</text><text x="389" y="172" class="s">trust and where</text><text x="389" y="195" class="s">to reply</text>
+  <text x="389" y="120">Context</text><text x="389" y="149" class="s">Request, identity,</text><text x="389" y="172" class="s">trust and where</text><text x="389" y="195" class="s">to reply</text>
   <rect x="652" y="87" width="200" height="127" rx="12" fill="#19386b"/>
   <g style="fill:white"><text x="670" y="120" style="fill:inherit">Yunta</text><text x="670" y="151" class="s" style="fill:inherit">Apply policy</text><text x="670" y="174" class="s" style="fill:inherit">Run workflow</text><text x="670" y="197" class="s" style="fill:inherit">Record evidence</text></g>
   <rect x="241" y="269" width="420" height="40" rx="20" fill="#e0ebfc"/>
