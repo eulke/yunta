@@ -344,49 +344,66 @@ impl WorkspaceManager {
         Ok(path)
     }
 
-    /// Move a detached checkout to the integration head with edits in place.
-    /// Conflicts remain visible to the task instead of discarding its patch.
-    pub fn switch_task_base(&self, tree: &Path, base: &str) -> Result<(), WorkspaceError> {
+    /// Merge the sibling head into the task commit, including files both tasks add.
+    /// A mixed reset keeps all edits and conflicts available to the repair session.
+    pub fn switch_task_base(
+        &self,
+        tree: &Path,
+        task_commit: &str,
+        base: &str,
+    ) -> Result<(), WorkspaceError> {
         crate::git::validate_git_rev_arg(base)?;
-        self.git.run(
-            tree,
-            &[
-                "checkout",
-                "--no-overwrite-ignore",
-                "--merge",
-                "--detach",
-                base,
-            ],
-        )?;
-        self.clear_conflict_index(tree)
-    }
-
-    fn clear_conflict_index(&self, tree: &Path) -> Result<(), WorkspaceError> {
+        crate::git::validate_git_rev_arg(task_commit)?;
+        if task_commit == base {
+            // A no-op task contributes no patch. Refuse to overwrite unexpected edits.
+            self.git.run(
+                tree,
+                &["checkout", "--no-overwrite-ignore", "--detach", base],
+            )?;
+            return Ok(());
+        }
+        if self.git.rev_parse(tree, "HEAD")? != task_commit {
+            self.git.run(tree, &["reset", "--mixed", task_commit])?;
+        }
         if !self
             .git
-            .run(tree, &["ls-files", "--unmerged"])?
-            .stdout
-            .is_empty()
+            .rev_parse(tree, "MERGE_HEAD")
+            .is_ok_and(|head| head == base)
         {
-            self.git.run(tree, &["reset", "--mixed", "HEAD"])?;
+            if let Err(err) = self
+                .git
+                .run(tree, &["merge", "--no-ff", "--no-commit", base])
+            {
+                if !self
+                    .git
+                    .rev_parse(tree, "MERGE_HEAD")
+                    .is_ok_and(|head| head == base)
+                {
+                    return Err(err);
+                }
+            }
         }
+        self.git.run(tree, &["reset", "--mixed", base])?;
         Ok(())
     }
 
-    /// A recorded base switch can be interrupted on either side of checkout.
+    /// Validate the recorded checkout at the previous base, intermediate task
+    /// commit or completed integration base before continuing an interrupted switch.
     pub fn resume_task_repair(
         &self,
         run_id: &str,
         label: &str,
         from: &str,
+        task_commit: &str,
         base: &str,
     ) -> Result<PathBuf, WorkspaceError> {
         if let Ok(tree) = self.resume_task_tree(run_id, label, base) {
-            self.clear_conflict_index(&tree)?;
             return Ok(tree);
         }
-        let tree = self.resume_task_tree(run_id, label, from)?;
-        self.switch_task_base(&tree, base)?;
+        let tree = self
+            .resume_task_tree(run_id, label, task_commit)
+            .or_else(|_| self.resume_task_tree(run_id, label, from))?;
+        self.switch_task_base(&tree, task_commit, base)?;
         Ok(tree)
     }
 
@@ -1327,6 +1344,10 @@ mod tests {
         let tree = wm.prepare_task_tree("run", "task", &from).unwrap();
         std::fs::write(tree.join("hello.txt"), "task edit\n").unwrap();
         std::fs::write(tree.join("new.txt"), "untracked\n").unwrap();
+        std::fs::write(tree.join("shared.txt"), "task addition\n").unwrap();
+        let commit = wm.git.commit_all(&tree, "Task edits").unwrap().unwrap();
+        wm.git.run(&tree, &["reset", "--mixed", &from]).unwrap();
+        std::fs::write(repo.join("shared.txt"), "sibling addition\n").unwrap();
         std::fs::write(repo.join("hello.txt"), "sibling edit\n").unwrap();
         let base = wm
             .git
@@ -1335,11 +1356,14 @@ mod tests {
             .unwrap();
         for _ in 0..2 {
             assert_eq!(
-                wm.resume_task_repair("run", "task", &from, &base).unwrap(),
+                wm.resume_task_repair("run", "task", &from, &commit, &base)
+                    .unwrap(),
                 tree
             );
             let conflict = std::fs::read_to_string(tree.join("hello.txt")).unwrap();
             assert!(conflict.contains("task edit") && conflict.contains("sibling edit"));
+            let added = std::fs::read_to_string(tree.join("shared.txt")).unwrap();
+            assert!(added.contains("task addition") && added.contains("sibling addition"));
             assert_eq!(
                 std::fs::read_to_string(tree.join("new.txt")).unwrap(),
                 "untracked\n"

@@ -371,7 +371,7 @@ pub async fn execute_run_tasks(
                         task,
                         base_commit,
                         isolated,
-                        repair_from,
+                        repair,
                         ..
                     } = &event.body
                     {
@@ -384,7 +384,7 @@ pub async fn execute_run_tasks(
                                     .symlink_metadata()
                                     .is_ok()
                             {
-                                saved.insert(task, (base_commit.as_str(), repair_from.as_deref()));
+                                saved.insert(task, (base_commit.as_str(), repair.as_ref()));
                             }
                         }
                     }
@@ -460,12 +460,15 @@ pub async fn execute_run_tasks(
                         for task in chunk {
                             let task_label = label(task);
                             let prepared = match saved.get(&task.id).copied() {
-                                Some((base, Some(from))) => engine.workspace().resume_task_repair(
-                                    run_id.as_str(),
-                                    &task_label,
-                                    from,
-                                    base,
-                                ),
+                                Some((base, Some(repair))) => {
+                                    engine.workspace().resume_task_repair(
+                                        run_id.as_str(),
+                                        &task_label,
+                                        &repair.previous_base,
+                                        &repair.task_commit,
+                                        base,
+                                    )
+                                }
                                 Some((base, None)) => engine.workspace().resume_task_tree(
                                     run_id.as_str(),
                                     &task_label,
@@ -542,6 +545,12 @@ pub async fn execute_run_tasks(
                         }
                         let mut early_return: Option<Result<bool, ProtocolError>> = None;
                         for idx in 0..pending.len() {
+                            // Parked also covers an external stop or shutdown. Only a live
+                            // run can integrate a sibling that finished before the pause.
+                            if let Some(result) = integration_interrupted(engine, run_id) {
+                                early_return = Some(result);
+                                break;
+                            }
                             let (task, task_tree, task_res) = {
                                 let Some(slot) = pending.get_mut(idx) else {
                                     break;
@@ -566,6 +575,17 @@ pub async fn execute_run_tasks(
                                     let mut integrated_ok: Option<String> = None;
 
                                     for repair_round in 0..=MAX_INTEGRATION_REPAIRS {
+                                        if repair_round > 0 {
+                                            if let Some(result) =
+                                                integration_interrupted(engine, run_id)
+                                            {
+                                                if let Some(open) = live_session.take() {
+                                                    open.teardown_without_event(engine).await;
+                                                }
+                                                early_return = Some(result);
+                                                break;
+                                            }
+                                        }
                                         let mut conflict_detail: Option<String> = None;
                                         let integrated = if commit != prev_head {
                                             match engine
@@ -619,10 +639,31 @@ pub async fn execute_run_tasks(
                                             }
                                         }
 
+                                        if let Some(result) =
+                                            integration_interrupted(engine, run_id)
+                                        {
+                                            if let Some(open) = live_session.take() {
+                                                open.teardown_without_event(engine).await;
+                                            }
+                                            early_return = Some(rollback_integration(
+                                                engine,
+                                                &run_tree,
+                                                &prev_head,
+                                                &integrated,
+                                                result,
+                                            ));
+                                            break;
+                                        }
                                         if conflict_detail.is_none() && regressed.is_empty() {
                                             if let Some(open) = live_session.take() {
                                                 if let Err(err) = open.close(engine).await {
-                                                    early_return = Some(Err(err));
+                                                    early_return = Some(rollback_integration(
+                                                        engine,
+                                                        &run_tree,
+                                                        &prev_head,
+                                                        &integrated,
+                                                        Err(err),
+                                                    ));
                                                     break;
                                                 }
                                             }
@@ -666,7 +707,7 @@ pub async fn execute_run_tasks(
                                                 // A repair can itself pause for approval. Record the
                                                 // new base before the next turn can open a decision.
                                                 if let Err(err) = restart_for_repair(
-                                                    engine, &sess.inv, task, &prev_head,
+                                                    engine, &sess.inv, task, &commit, &prev_head,
                                                 ) {
                                                     if let Some(open) = live_session.take() {
                                                         // best-effort: close after a failed checkout.
@@ -797,7 +838,16 @@ pub async fn execute_run_tasks(
                                     let Some(integrated) = integrated_ok else {
                                         break;
                                     };
-                                    current_head = integrated.clone();
+                                    if let Some(result) = integration_interrupted(engine, run_id) {
+                                        early_return = Some(rollback_integration(
+                                            engine,
+                                            &run_tree,
+                                            &prev_head,
+                                            &integrated,
+                                            result,
+                                        ));
+                                        break;
+                                    }
                                     if let Err(err) = engine.append_next_event(
                                         run_id,
                                         Actor::engine(),
@@ -805,12 +855,19 @@ pub async fn execute_run_tasks(
                                             node: node.clone(),
                                             task: task.id.clone(),
                                             passed: true,
-                                            commit: Some(integrated),
+                                            commit: Some(integrated.clone()),
                                         },
                                     ) {
-                                        early_return = Some(Err(err));
+                                        early_return = Some(rollback_integration(
+                                            engine,
+                                            &run_tree,
+                                            &prev_head,
+                                            &integrated,
+                                            Err(err),
+                                        ));
                                         break;
                                     }
+                                    current_head = integrated;
                                     closed_ids.insert(task.id.to_string());
                                     closed_tasks.push(task.clone());
                                 }
@@ -850,8 +907,12 @@ pub async fn execute_run_tasks(
                                 ..
                             }) = rem
                             {
-                                // best-effort: close unintegrated parallel wave task session on early exit.
-                                let _ = open.close(engine).await;
+                                if integration_interrupted(engine, run_id).is_some() {
+                                    open.teardown_without_event(engine).await;
+                                } else {
+                                    // best-effort: release the unintegrated sibling session.
+                                    let _ = open.close(engine).await;
+                                }
                             }
                         }
 
@@ -956,10 +1017,51 @@ fn materialize_proofs(
     Ok(protected)
 }
 
+fn integration_interrupted(engine: &Engine, run: &RunId) -> Option<Result<bool, ProtocolError>> {
+    use yunta_domain::event::RunStatus;
+    if engine.is_shutting_down() {
+        return Some(Ok(true));
+    }
+    match engine.fold_run_state(run) {
+        Ok(state)
+            if state.run_id.is_some()
+                && matches!(state.status, RunStatus::Running | RunStatus::Waiting) =>
+        {
+            None
+        }
+        Ok(_) => Some(Ok(true)),
+        Err(err) => Some(Err(err)),
+    }
+}
+
+fn rollback_integration(
+    engine: &Engine,
+    tree: &Path,
+    base: &str,
+    integrated: &str,
+    result: Result<bool, ProtocolError>,
+) -> Result<bool, ProtocolError> {
+    let ws = engine.workspace();
+    if integrated != base
+        && ws
+            .git()
+            .rev_parse(tree, "HEAD")
+            .is_ok_and(|head| head == integrated)
+    {
+        ws.git()
+            .run(tree, &["reset", "--keep", base])
+            .map_err(|err| {
+                ProtocolError::new(ErrorCode::Internal, Some("workspace"), err.to_string())
+            })?;
+    }
+    result
+}
+
 fn restart_for_repair(
     engine: &Engine,
     session: &SessionInvocation,
     task: &TaskItem,
+    commit: &str,
     base: &str,
 ) -> Result<(), ProtocolError> {
     if base != session.base_commit {
@@ -968,7 +1070,10 @@ fn restart_for_repair(
             Actor::engine(),
             EventBody::TaskStarted {
                 isolated: true,
-                repair_from: Some(session.base_commit.clone()),
+                repair: Some(yunta_domain::event::TaskRepair {
+                    previous_base: session.base_commit.clone(),
+                    task_commit: commit.to_owned(),
+                }),
                 node: session.node.clone(),
                 task: task.id.clone(),
                 attempt: session.visit,
@@ -977,7 +1082,7 @@ fn restart_for_repair(
         )?;
         engine
             .workspace()
-            .switch_task_base(&session.tree, base)
+            .switch_task_base(&session.tree, commit, base)
             .map_err(|err| {
                 ProtocolError::new(ErrorCode::Internal, Some("workspace"), err.to_string())
             })?;
@@ -1038,7 +1143,7 @@ async fn run_single_plan_task(
         Actor::engine(),
         EventBody::TaskStarted {
             isolated: isolated_tree,
-            repair_from: None,
+            repair: None,
             node: node.clone(),
             task: task.id.clone(),
             attempt: visit,
@@ -1415,6 +1520,53 @@ fn topological_task_waves(plan: &TasksDocument) -> Vec<Vec<TaskItem>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stop_or_shutdown_blocks_integration_even_with_a_pending_decision() {
+        use std::sync::Arc;
+        use yunta_domain::{event::Surface, id::Timestamp};
+        use yunta_protocol::methods::RunRequest;
+        use yunta_protocol::views::{ExpectedRevision, WorkflowPlace};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".yunta")).unwrap();
+        std::fs::write(root.join(".yunta/config.yaml"), "version: 1\n").unwrap();
+        let engine = Engine::open(
+            root.to_owned(),
+            root.join("person"),
+            root.join("data"),
+            Arc::new(yunta_forge::port::InMemoryForge::new()),
+            Arc::new(|| Timestamp::from_millis(1)),
+            true,
+        )
+        .unwrap();
+        engine.workflows().save(
+            "review", &WorkflowPlace::Project,
+            "version: 1\nnodes:\n  review:\n    kind: gate\n    ask: always\n    message: Review\n    options: [{id: accept, label: Accept}]\n",
+            &ExpectedRevision::Absent,
+        ).unwrap();
+        let req = RunRequest {
+            workflow: "review".into(),
+            ..Default::default()
+        };
+        let actor = Actor::person("alice", Surface::Cli);
+        let first = engine.start_run(&req, actor.clone()).await.unwrap();
+        assert!(!first.decisions.is_empty());
+        assert!(integration_interrupted(&engine, &first.id).is_none());
+        engine.stop_run(&first.id, actor.clone()).await.unwrap();
+        assert!(matches!(
+            integration_interrupted(&engine, &first.id),
+            Some(Ok(true))
+        ));
+        let second = engine.start_run(&req, actor).await.unwrap();
+        assert!(integration_interrupted(&engine, &second.id).is_none());
+        engine.shutdown_async().await;
+        assert!(matches!(
+            integration_interrupted(&engine, &second.id),
+            Some(Ok(true))
+        ));
+    }
 
     #[test]
     fn fresh_proofs_replace_tracked_files_but_restored_edits_survive_rejection() {

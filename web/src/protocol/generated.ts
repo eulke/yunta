@@ -639,7 +639,7 @@ export type EventBody = {
   isolated?: boolean | undefined;
   kind: "task_started";
   node: NodePath;
-  repair_from?: string | null | undefined;
+  repair?: TaskRepair | null | undefined;
   task: TaskId;
 } | {
   kind: "judgment_started";
@@ -2327,6 +2327,11 @@ export type TaskItem = {
   title: string;
   unproven?: string | null | undefined;
   uses?: Array<string> | undefined;
+};
+
+export type TaskRepair = {
+  previous_base: string;
+  task_commit: string;
 };
 
 export type TaskView = {

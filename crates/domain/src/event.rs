@@ -562,6 +562,13 @@ pub struct ReadBinding {
     pub digest: Digest,
 }
 
+/// Durable inputs to an interrupted three-way task merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TaskRepair {
+    pub previous_base: String,
+    pub task_commit: String,
+}
+
 /// Closed set of run event bodies stored in the append-only log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -701,9 +708,8 @@ pub enum EventBody {
         session: Option<SessionId>,
     },
     TaskStarted {
-        /// Previous detached base while switching a dirty task to the integration head.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        repair_from: Option<String>,
+        repair: Option<TaskRepair>,
         /// Set only for a task that edits its own worktree instead of the run branch.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         isolated: bool,

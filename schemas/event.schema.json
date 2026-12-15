@@ -1309,11 +1309,14 @@
             "node": {
               "$ref": "#/$defs/NodePath"
             },
-            "repair_from": {
-              "description": "Previous detached base while switching a dirty task to the integration head.",
-              "type": [
-                "string",
-                "null"
+            "repair": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TaskRepair"
+                },
+                {
+                  "type": "null"
+                }
               ]
             },
             "task": {
@@ -4275,6 +4278,22 @@
     "TaskId": {
       "description": "Identifier of a task inside a tasks document or choice inside a plan.",
       "type": "string"
+    },
+    "TaskRepair": {
+      "description": "Durable inputs to an interrupted three-way task merge.",
+      "properties": {
+        "previous_base": {
+          "type": "string"
+        },
+        "task_commit": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "previous_base",
+        "task_commit"
+      ],
+      "type": "object"
     },
     "Timestamp": {
       "description": "UTC instant stored as milliseconds since Unix epoch (deterministic and WASM-safe).",

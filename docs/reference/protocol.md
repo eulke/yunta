@@ -22,7 +22,7 @@ For an integration that follows a review, keep the run ID and decision ID togeth
 
 Use the [generated method catalog](../../crates/protocol/schemas/methods.json) for request and response shapes. [Bridge consumers](../guides/bridges.md#check-the-round-trip) use a separate cursor for public events.
 
-A task session identifies its task in `session_opened`. During integration repair, `task_started.repair_from` identifies the previous checkout base so a restart can finish switching to `base_commit` with the task edits intact. A human scope request or criterion contest carries its decision ID so simultaneous requests can resolve in any order. For a contest, supply one exact ID from `task`’s `contestable_criteria` and put the explanation in `reason`. After a reply, inspect the remaining open decisions on the returned run. A parked session can have several outstanding requests even after its process exits.
+A task session identifies its task in `session_opened`. During integration repair, `task_started.repair` identifies the previous checkout base and task commit so a restart can finish switching to `base_commit` with the task edits intact. A human scope request or criterion contest carries its decision ID so simultaneous requests can resolve in any order. For a contest, supply one exact ID from `task`’s `contestable_criteria` and put the explanation in `reason`. After a reply, inspect the remaining open decisions on the returned run. A parked session can have several outstanding requests even after its process exits.
 
 ### Readiness, initialization, and provider model catalogs
 

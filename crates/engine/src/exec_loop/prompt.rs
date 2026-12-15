@@ -1822,7 +1822,7 @@ nodes:
                 task: task.clone(),
                 attempt: 1,
                 base_commit: "base".into(),
-                repair_from: None,
+                repair: None,
                 isolated: false,
             },
             EventBody::SessionOpened {
@@ -2029,7 +2029,7 @@ nodes:
             mk(
                 2,
                 EventBody::TaskStarted {
-                    repair_from: None,
+                    repair: None,
                     isolated: false,
                     node: node.clone(),
                     task: t1.clone(),
@@ -2062,7 +2062,7 @@ nodes:
             mk(
                 5,
                 EventBody::TaskStarted {
-                    repair_from: None,
+                    repair: None,
                     isolated: false,
                     node: node.clone(),
                     task: t2.clone(),
