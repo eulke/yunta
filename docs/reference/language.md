@@ -19,6 +19,8 @@ A workflow declares `version: 1` and a map of named nodes. A project file lives 
 
 Predicates in `when`, `requires`, `fits` and `criteria.expect` use typed expressions. For example, `gates.depth == "quick"` selects the short route in [Fragua](../gallery.md). A reviewer can require `open("major") == 0` before leaving a review step.
 
+An option with `requires` is available only when the expression evaluates to true. If a route skips the approval it depends on, a choice from an earlier visit cannot satisfy that requirement.
+
 An option's `fits` condition can be true, false or unknown until another step produces data. When a choice stops fitting, the gate moves forward to the next viable non-route option. An unconditional last option provides a ceiling.
 
 ## Runner configuration (`model` and `effort`)

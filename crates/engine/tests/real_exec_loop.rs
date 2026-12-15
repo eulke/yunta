@@ -6545,6 +6545,14 @@ nodes:
         > {
             Box::pin(async move {
                 let proxy_url = &spec.confinement.env["HTTPS_PROXY"];
+                let (_, password) = proxy_url.split_once("yunta:").unwrap();
+                let (token, _) = password.split_once('@').unwrap();
+                let encoded = yunta_sandbox::proxy::basic_proxy_credential(token);
+                assert_eq!(
+                    spec.redactor
+                        .redact(&format!("Proxy-Authorization: Basic {encoded}")),
+                    "Proxy-Authorization: Basic [REDACTED]"
+                );
                 assert!(spec
                     .redactor
                     .redact(proxy_url)

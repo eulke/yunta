@@ -249,7 +249,7 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
                                     } else if is_from {
                                         Some("standing option no longer fits".to_string())
                                     } else if !requires_ok {
-                                        Some("requires expression is false".to_string())
+                                        Some("requires expression is unmet".to_string())
                                     } else if !fits_ok {
                                         Some("fits expression is false".to_string())
                                     } else if opt_item.to.is_some() {
@@ -753,7 +753,7 @@ fn active_walk_from_state(
 fn option_requires_ok(opt: &crate::workflow::GateOption, env: &MapValueEnv) -> bool {
     match &opt.requires {
         None => true,
-        Some((_, req, _)) => !matches!(eval_expr(req, env), Ok(Some(ExprValue::Bool(false)))),
+        Some((_, req, _)) => matches!(eval_expr(req, env), Ok(Some(ExprValue::Bool(true)))),
     }
 }
 
@@ -784,12 +784,17 @@ fn is_recommender_skipped(
             _ => None,
         })
         .collect();
+    // Supplying a gate choice replaces advice, but cannot supply a required document.
     !gates.is_empty()
         && gates.iter().all(|gid| {
             GateId::parse(gid.as_str())
                 .ok()
                 .is_some_and(|g| state.given_gates.contains_key(&g))
         })
+        && !plan
+            .forward_deps
+            .iter()
+            .any(|(reader, deps)| deps.contains(nid) && plan.has_required_read(reader, nid))
 }
 
 /// Nodes blocked by unfinished work have no entry. Skipped nodes carry the
@@ -893,11 +898,9 @@ fn step_for_node(
             for opt in &g.options {
                 let mut offered = true;
                 let mut withheld = None;
-                if let Some((_, req, _)) = &opt.requires {
-                    if matches!(eval_expr(req, env), Ok(Some(ExprValue::Bool(false)))) {
-                        offered = false;
-                        withheld = Some("requires expression is false".to_string());
-                    }
+                if !option_requires_ok(opt, env) {
+                    offered = false;
+                    withheld = Some("requires expression is unmet".to_string());
                 }
                 if offered {
                     if let Some((_, target)) = &opt.to {
@@ -1910,7 +1913,9 @@ nodes:
     kind: gate
     recommended_by: suggest
     message: Ship?
-    options: [{id: ship, label: Ship}, {id: revise, label: Revise}]
+    options:
+      - {id: ship, label: Ship}
+      - {id: expedite, label: Expedite, requires: 'gates.approve == "accept"'}
 "#,
         )
         .unwrap();
@@ -1947,6 +1952,56 @@ nodes:
             matches!(steps.as_slice(), [Step::OpenGate { node, visit: 2, auto_answer: None, .. }] if node.as_str() == "ship"),
             "{steps:?}"
         );
+        state.given_gates.insert(
+            GateId::parse("ship").unwrap(),
+            OptionId::parse("expedite").unwrap(),
+        );
+        let steps = next(&state, &plan);
+        assert!(
+            matches!(steps.as_slice(), [Step::OpenGate { auto_answer: None, menu, .. }] if !menu[1].offered),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn given_choice_preserves_required_recommendation_reads() {
+        let workflow = parse_workflow(
+            r#"
+version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  suggest:
+    kind: agent
+    prompt: Suggest
+    outputs: {rec: recommendation}
+  approve:
+    kind: gate
+    recommended_by: suggest
+    shows: [nodes.suggest.rec]
+    message: Approve?
+    options: [{id: accept, label: Accept}]
+  publish:
+    kind: gate
+    when: 'gates.approve == "accept"'
+    message: Publish?
+    options: [{id: ok, label: OK}]
+"#,
+        )
+        .unwrap();
+        let plan = check_workflow(workflow, &test_cfg(), &CheckContext::default()).unwrap();
+        let answers = BTreeMap::from([(
+            GateId::parse("approve").unwrap(),
+            OptionId::parse("accept").unwrap(),
+        )]);
+        let (events, _) = run_pure_driver(RunId::example(), &plan, answers, &PureScript::default());
+        let visits: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.body {
+                EventBody::NodeStarted { node, .. } => Some(node.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(visits, ["suggest", "approve", "publish"]);
     }
 
     #[test]
