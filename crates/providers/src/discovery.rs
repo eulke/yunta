@@ -496,16 +496,7 @@ fn extract_safe_public_hostname(raw_url: &str) -> Option<String> {
 }
 
 fn host_matches_deny(host: &str, deny_pattern: &str) -> bool {
-    let h = normalize_hostname(host);
-    let p = normalize_hostname(deny_pattern);
-    if h.is_empty() || p.is_empty() {
-        return false;
-    }
-    if let Some(suffix) = p.strip_prefix("*.") {
-        !suffix.is_empty() && (h == suffix || h.ends_with(&format!(".{suffix}")))
-    } else {
-        h == p
-    }
+    yunta_domain::policy::host_matches_deny_pattern(host, deny_pattern)
 }
 
 /// Computes the exact egress host allowlist permitted for confined Codex `model/list` discovery:

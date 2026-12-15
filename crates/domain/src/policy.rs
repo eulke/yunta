@@ -334,6 +334,71 @@ impl OrgPolicy {
         }
         Ok(())
     }
+
+    /// Returns `true` when `host` matches any exact or wildcard entry in `network_hosts_deny`.
+    #[must_use]
+    pub fn is_host_denied(&self, host: &str) -> bool {
+        self.network_hosts_deny
+            .iter()
+            .any(|pattern| host_matches_deny_pattern(host, pattern))
+    }
+}
+
+/// Returns `true` when `host` matches a policy deny `pattern` (exact match, `*`, `*.suffix`,
+/// or glob `*` wildcard, case-insensitive with trailing DNS dots stripped).
+#[must_use]
+pub fn host_matches_deny_pattern(host: &str, pattern: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let p = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() || p.is_empty() {
+        return false;
+    }
+    if p == "*" {
+        return true;
+    }
+    let h_stripped = h.strip_prefix("*.").unwrap_or(h.as_str());
+    if let Some(suffix) = p.strip_prefix("*.") {
+        if suffix.is_empty() {
+            return false;
+        }
+        if !suffix.contains('*') {
+            return h == suffix
+                || h.ends_with(&format!(".{suffix}"))
+                || h_stripped == suffix
+                || h_stripped.ends_with(&format!(".{suffix}"));
+        }
+    }
+    if p.contains('*') {
+        return wildcard_match(&h, &p) || wildcard_match(h_stripped, &p);
+    }
+    h == p || h_stripped == p
+}
+
+fn wildcard_match(text: &str, pattern: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let Some(mut rest) = text.strip_prefix(first) else {
+        return false;
+    };
+    let remaining: Vec<&str> = parts.collect();
+    let Some((last, middle)) = remaining.split_last() else {
+        return rest.is_empty();
+    };
+    for part in middle {
+        if part.is_empty() {
+            continue;
+        }
+        let Some(pos) = rest.find(part) else {
+            return false;
+        };
+        let Some(next) = rest.get(pos.saturating_add(part.len())..) else {
+            return false;
+        };
+        rest = next;
+    }
+    rest.ends_with(last)
 }
 
 /// Ed25519-signed short-lived policy bundle held strictly in memory by daemons.
@@ -892,5 +957,41 @@ mod tests {
         assert!(pinned_policy
             .check_provider_and_model("claude", Some("claude-sonnet-5-5"))
             .is_ok());
+    }
+
+    #[test]
+    fn host_matches_deny_pattern_supports_exact_subdomain_and_glob_wildcards() {
+        assert!(host_matches_deny_pattern("evil.example", "evil.example"));
+        assert!(host_matches_deny_pattern("EVIL.EXAMPLE.", "evil.example"));
+        assert!(host_matches_deny_pattern(
+            "sub.evil.example",
+            "*.evil.example"
+        ));
+        assert!(host_matches_deny_pattern(
+            "a.b.evil.example",
+            "*.evil.example"
+        ));
+        assert!(host_matches_deny_pattern("evil.example", "*.evil.example"));
+        assert!(!host_matches_deny_pattern(
+            "notevil.example",
+            "*.evil.example"
+        ));
+        assert!(host_matches_deny_pattern(
+            "api-prod.corp.internal",
+            "api-*.corp.internal"
+        ));
+        assert!(!host_matches_deny_pattern(
+            "web-prod.corp.internal",
+            "api-*.corp.internal"
+        ));
+        assert!(host_matches_deny_pattern("anything.example", "*"));
+
+        let policy = OrgPolicy {
+            network_hosts_deny: vec!["*.exfil.invalid".into(), "blocked-*.example".into()],
+            ..OrgPolicy::default()
+        };
+        assert!(policy.is_host_denied("data.exfil.invalid"));
+        assert!(policy.is_host_denied("blocked-east.example"));
+        assert!(!policy.is_host_denied("api.anthropic.com"));
     }
 }

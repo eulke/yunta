@@ -95,7 +95,7 @@ impl PostgresStore {
         })
     }
 
-    /// Atomically marks single-use token `id` spent; returns `false` if already spent or missing.
+    /// Atomically marks single-use token `id` spent; returns `false` if already spent, revoked, or missing.
     pub fn mark_token_used_once(&self, id: &str) -> Result<bool, StoreError> {
         let pool = self.pool();
         let tid = id.to_string();
@@ -103,7 +103,7 @@ impl PostgresStore {
             let client = get_client(&pool).await?;
             let stmt = client
                 .prepare_cached(
-                    "UPDATE tokens SET used_once = TRUE WHERE token_id = $1 AND used_once = FALSE",
+                    "UPDATE tokens SET used_once = TRUE WHERE token_id = $1 AND used_once = FALSE AND revoked = FALSE",
                 )
                 .await
                 .map_err(pg_err)?;

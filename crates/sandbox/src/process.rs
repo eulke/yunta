@@ -321,8 +321,28 @@ impl Drop for ConfinedChild {
         if self.pid > 0 {
             send_group_signal(self.pid, nix::sys::signal::Signal::SIGKILL);
         }
-        sweep_marked_processes(&self.session_mark);
-        self.remove_markers();
+        let mark = std::mem::take(&mut self.session_mark);
+        let markers = std::mem::take(&mut self.cleanup_markers);
+        if mark.is_empty() && markers.is_empty() {
+            return;
+        }
+        let sweep = || {
+            if !mark.is_empty() {
+                sweep_marked_processes(&mark);
+            }
+            for marker in &markers {
+                crate::bwrap::release_marker(marker);
+            }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(sweep);
+            } else {
+                sweep();
+            }
+        } else {
+            sweep();
+        }
     }
 }
 

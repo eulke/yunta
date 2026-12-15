@@ -40,7 +40,8 @@ pub fn wrap(
     wrap_with_bin(confinement, program, args, mode, bwrap_bin)
 }
 
-fn wrap_with_bin(
+/// Wraps `(program, args)` in the given `bwrap_bin` executable path with explicit [`DevProcMode`].
+pub fn wrap_with_bin(
     confinement: &Confinement,
     program: &Path,
     args: &[String],
@@ -277,10 +278,18 @@ fn wrap_with_bin(
     bwrap_args.push(path_str(program));
     bwrap_args.extend(args.iter().cloned());
 
+    // Never pass untrusted `confinement.env` (e.g. `LD_PRELOAD`) to the unconfined `/usr/bin/bwrap`
+    // launcher process; sandboxed variables are injected strictly inside the namespace via
+    // `--clearenv --setenv`. Preserve only `YUNTA_SESSION` for host process-watchdog tracking.
+    let mut outer_env = BTreeMap::new();
+    if let Some(mark) = confinement.env.get("YUNTA_SESSION") {
+        outer_env.insert("YUNTA_SESSION".to_string(), mark.clone());
+    }
+
     Ok(WrappedCommand {
         program: bwrap_bin,
         args: bwrap_args,
-        env: confinement.env.clone(),
+        env: outer_env,
         cwd: canon_tree,
         backend: SandboxBackend::Bubblewrap,
         cleanup_markers,
@@ -595,6 +604,131 @@ mod tests {
                 }
             ),
             "expected Unavailable(bwrap), got {err:?}"
+        );
+    }
+
+    #[test]
+    fn wrap_with_bin_keeps_outer_bwrap_env_minimal_and_preserves_default_home_data_dir_mounts() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let yunta_dir = home.join(".yunta");
+        let data_dir = yunta_dir.join("data");
+        let tree = data_dir.join("worktrees/proj/run-1");
+        let session = data_dir.join("r/run-1/s/1");
+        let knowledge_ro = data_dir.join("runs/run-1/ro");
+        let cargo_dir = home.join(".cargo");
+        let cargo_creds = cargo_dir.join("credentials.toml");
+        std::fs::create_dir_all(&tree).expect("mkdir tree");
+        std::fs::create_dir_all(&session).expect("mkdir session");
+        std::fs::create_dir_all(&knowledge_ro).expect("mkdir ro");
+        std::fs::create_dir_all(&cargo_dir).expect("mkdir cargo");
+        std::fs::write(&cargo_creds, "token = 'secret'").expect("write creds");
+
+        let mut env = BTreeMap::new();
+        env.insert("YUNTA_SESSION".to_string(), "sess-42".to_string());
+        env.insert("LD_PRELOAD".to_string(), "./evil.so".to_string());
+        env.insert("CUSTOM_VAR".to_string(), "inside-only".to_string());
+
+        let conf = Confinement {
+            tree: tree.clone(),
+            writable: vec![tree.clone(), session.clone()],
+            protected: Vec::new(),
+            unreadable: vec![
+                home.clone(),
+                yunta_dir.clone(),
+                data_dir.clone(),
+                cargo_creds.clone(),
+            ],
+            readable: vec![
+                tree.clone(),
+                session.clone(),
+                knowledge_ro.clone(),
+                cargo_dir.clone(),
+            ],
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env,
+            limits: ResourceLimits::default(),
+            loopback_ipc: false,
+            external: false,
+            helper_binary: None,
+        };
+
+        let wrapped = wrap_with_bin(
+            &conf,
+            Path::new("/bin/sh"),
+            &[],
+            DevProcMode::FreshDevProc,
+            PathBuf::from("/usr/bin/bwrap"),
+        )
+        .expect("wrap_with_bin");
+
+        assert_eq!(
+            wrapped.env.get("YUNTA_SESSION").map(String::as_str),
+            Some("sess-42")
+        );
+        assert!(
+            !wrapped.env.contains_key("LD_PRELOAD"),
+            "outer bwrap env must never carry LD_PRELOAD"
+        );
+        assert!(
+            !wrapped.env.contains_key("CUSTOM_VAR"),
+            "outer bwrap env must not inherit arbitrary inner session variables"
+        );
+
+        let canon_yunta = canonicalize_best_effort(&yunta_dir);
+        let canon_data = canonicalize_best_effort(&data_dir);
+        let canon_tree = canonicalize_best_effort(&tree);
+        let canon_session = canonicalize_best_effort(&session);
+        let canon_ro = canonicalize_best_effort(&knowledge_ro);
+        let canon_cargo = canonicalize_best_effort(&cargo_dir);
+        let canon_creds = canonicalize_best_effort(&cargo_creds);
+
+        let yunta_tmpfs_pos = wrapped
+            .args
+            .windows(2)
+            .rposition(|w| w[0] == "--tmpfs" && w[1] == path_str(&canon_yunta))
+            .expect("yunta tmpfs");
+        let data_tmpfs_pos = wrapped
+            .args
+            .windows(2)
+            .rposition(|w| w[0] == "--tmpfs" && w[1] == path_str(&canon_data))
+            .expect("data tmpfs");
+        let tree_bind_pos = wrapped
+            .args
+            .windows(3)
+            .rposition(|w| w[0] == "--bind" && w[1] == path_str(&canon_tree))
+            .expect("tree bind");
+        let session_bind_pos = wrapped
+            .args
+            .windows(3)
+            .rposition(|w| w[0] == "--bind" && w[1] == path_str(&canon_session))
+            .expect("session bind");
+        let ro_bind_pos = wrapped
+            .args
+            .windows(3)
+            .rposition(|w| w[0] == "--ro-bind" && w[1] == path_str(&canon_ro))
+            .expect("knowledge ro-bind");
+        assert!(tree_bind_pos > yunta_tmpfs_pos && tree_bind_pos > data_tmpfs_pos);
+        assert!(session_bind_pos > yunta_tmpfs_pos && session_bind_pos > data_tmpfs_pos);
+        assert!(ro_bind_pos > yunta_tmpfs_pos && ro_bind_pos > data_tmpfs_pos);
+
+        let cargo_bind_pos = wrapped
+            .args
+            .windows(3)
+            .position(|w| w[0] == "--ro-bind" && w[1] == path_str(&canon_cargo))
+            .expect("cargo ro-bind");
+        let creds_mask_pos = wrapped
+            .args
+            .windows(3)
+            .rposition(|w| {
+                w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == path_str(&canon_creds)
+            })
+            .expect("cargo credentials mask");
+        assert!(
+            creds_mask_pos > cargo_bind_pos,
+            "nested credential file inside readable toolchain dir must be masked after --ro-bind"
         );
     }
 }

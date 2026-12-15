@@ -339,7 +339,7 @@ async fn run_confined_seed_command(
         &cmd_spec.cmd,
         &format!("seed-{run_id}-{}", provisioned.env_name),
         Duration::from_secs(SEED_COMMAND_TIMEOUT_SECS),
-        usize::try_from(config.limits.tool_output_inline.0).unwrap_or(8 * 1024),
+        crate::exec_loop::effective_inline_limit(config),
         &redactor,
     )
     .await

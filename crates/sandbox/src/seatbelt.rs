@@ -240,4 +240,74 @@ mod tests {
         assert!(profile.contains("(deny file-read-data (subpath \""));
         assert!(profile.contains("(allow file-read-data (subpath \""));
     }
+
+    #[test]
+    fn default_home_yunta_data_layout_keeps_worktree_session_and_knowledge_readable_while_hiding_nested_credentials(
+    ) {
+        let home = PathBuf::from("/Users/alice");
+        let yunta_dir = home.join(".yunta");
+        let data_dir = yunta_dir.join("data");
+        let tree = data_dir.join("worktrees/proj/run-1");
+        let session = data_dir.join("r/run-1/s/1");
+        let knowledge_ro = data_dir.join("runs/run-1/ro");
+        let cargo_dir = home.join(".cargo");
+        let cargo_creds = cargo_dir.join("credentials.toml");
+        let conf = Confinement {
+            tree: tree.clone(),
+            writable: vec![tree.clone(), session.clone()],
+            protected: Vec::new(),
+            unreadable: vec![
+                home.clone(),
+                yunta_dir.clone(),
+                data_dir.clone(),
+                cargo_creds.clone(),
+            ],
+            readable: vec![
+                tree.clone(),
+                session.clone(),
+                knowledge_ro.clone(),
+                cargo_dir.clone(),
+            ],
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env: BTreeMap::new(),
+            limits: Default::default(),
+            loopback_ipc: false,
+            external: false,
+            helper_binary: None,
+        };
+        let profile = render_profile(&conf);
+        let deny_yunta = profile
+            .rfind("(deny file-read-data (subpath \"/Users/alice/.yunta\"))")
+            .expect("yunta deny");
+        let deny_data = profile
+            .rfind("(deny file-read-data (subpath \"/Users/alice/.yunta/data\"))")
+            .expect("data deny");
+        let allow_tree = profile
+            .rfind(
+                "(allow file-read-data (subpath \"/Users/alice/.yunta/data/worktrees/proj/run-1\"))",
+            )
+            .expect("tree allow");
+        let allow_session = profile
+            .rfind("(allow file-read-data (subpath \"/Users/alice/.yunta/data/r/run-1/s/1\"))")
+            .expect("session allow");
+        let allow_ro = profile
+            .rfind("(allow file-read-data (subpath \"/Users/alice/.yunta/data/runs/run-1/ro\"))")
+            .expect("knowledge allow");
+        assert!(allow_tree > deny_yunta && allow_tree > deny_data);
+        assert!(allow_session > deny_yunta && allow_session > deny_data);
+        assert!(allow_ro > deny_yunta && allow_ro > deny_data);
+
+        let allow_cargo = profile
+            .find("(allow file-read-data (subpath \"/Users/alice/.cargo\"))")
+            .expect("cargo allow");
+        let deny_cargo_creds = profile
+            .rfind("(deny file-read-data (subpath \"/Users/alice/.cargo/credentials.toml\"))")
+            .expect("cargo credentials deny");
+        assert!(
+            deny_cargo_creds > allow_cargo,
+            "nested credential file inside readable toolchain dir must be denied last"
+        );
+    }
 }

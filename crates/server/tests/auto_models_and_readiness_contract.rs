@@ -1576,8 +1576,14 @@ done
         Dispatcher::new(engine, tmp.path().join("yunta.sock"), "local-admin".into()).unwrap(),
     );
 
-    // 1. Remote Viewer AND Remote Runner NEVER spawn the host codex binary.
-    for (role_label, caller) in [("viewer", remote_viewer()), ("runner", remote_runner())] {
+    // 1. Remote Viewer, Remote Runner, AND project-scoped Remote Admin NEVER spawn the host codex binary.
+    let scoped_admin =
+        AuthContext::remote_principal("scoped-admin".into(), Role::Admin, Some("default".into()));
+    for (role_label, caller) in [
+        ("viewer", remote_viewer()),
+        ("runner", remote_runner()),
+        ("scoped-admin", scoped_admin),
+    ] {
         let cats: Vec<ProviderModelCatalogView> = serde_json::from_value(
             call_rpc(&disp, &caller, "provider.models", json!({}))
                 .await

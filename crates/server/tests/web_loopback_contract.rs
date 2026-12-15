@@ -677,11 +677,33 @@ async fn local_web_enforces_purpose_separation_csrf_headers_ws_masking_and_remot
     );
     drop(ws_reader);
 
-    // 9. Remote `workflow.save` for `OtherProject` validates project existence & auth.project scope.
+    // 9. Remote `workflow.save` for `OtherProject` enforces auth.project scope before existence checks.
     let wf_yaml = "version: 1\ndescription: scoped\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  a:\n    kind: gate\n    options:\n      - id: ok\n        label: ok\n";
+    let unscoped_remote_admin =
+        AuthContext::remote_principal("remote-root-admin".into(), Role::Admin, None);
+    let missing_proj = disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(20),
+                "workflow.save",
+                json!({
+                    "name": "scoped-wf",
+                    "place": yunta_protocol::views::WorkflowPlace::OtherProject { project: "nonexistent".into() },
+                    "source": wf_yaml,
+                    "expected": yunta_protocol::views::ExpectedRevision::Absent
+                }),
+            ),
+            Surface::Web,
+            &unscoped_remote_admin,
+        )
+        .await;
+    assert_eq!(
+        missing_proj.error.as_ref().map(|e| e.code),
+        Some(yunta_protocol::error::ErrorCode::NotFound.json_rpc_code())
+    );
     let remote_admin =
         AuthContext::remote_principal("remote-admin".into(), Role::Admin, Some("alpha".into()));
-    let missing_proj = disp
+    let scoped_missing_proj = disp
         .handle_with_auth(
             RpcRequest::new(
                 RpcId::Number(20),
@@ -698,8 +720,8 @@ async fn local_web_enforces_purpose_separation_csrf_headers_ws_masking_and_remot
         )
         .await;
     assert_eq!(
-        missing_proj.error.as_ref().map(|e| e.code),
-        Some(yunta_protocol::error::ErrorCode::NotFound.json_rpc_code())
+        scoped_missing_proj.error.as_ref().map(|e| e.code),
+        Some(yunta_protocol::error::ErrorCode::Forbidden.json_rpc_code())
     );
 
     let add_proj = disp

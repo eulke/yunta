@@ -14,7 +14,6 @@ use yunta_protocol::methods::{InitializeParams, SubscribeParams};
 use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcId, RpcResponse};
 
 use crate::auth::{AuthContext, WebSocketSessionGuard};
-use crate::dispatch::notification_matches;
 use crate::maintenance::DaemonService;
 
 /// Maximum accepted WebSocket payload length per message (4 MiB).
@@ -113,7 +112,7 @@ pub async fn serve_axum_ws(
                             break;
                         }
                         if let Some(sub) = post_subscribe {
-                            let initial = service.build_initial_subscription_frames(&sub);
+                            let initial = service.build_initial_subscription_frames(&auth, &sub);
                             for notif in initial {
                                 let raw = serde_json::to_string(&notif).unwrap_or_default();
                                 if ws_tx.send(Message::Text(raw.into())).await.is_err() {
@@ -132,8 +131,10 @@ pub async fn serve_axum_ws(
             pushed = notif_rx.recv() => {
                 match pushed {
                     Ok(notif) => {
-                        if notification_matches(&subscribed, &notif) {
-                            let raw = serde_json::to_string(&notif).unwrap_or_default();
+                        if let Some(filtered) =
+                            service.filter_notification_for_auth(&auth, &subscribed, notif)
+                        {
+                            let raw = serde_json::to_string(&filtered).unwrap_or_default();
                             if ws_tx.send(Message::Text(raw.into())).await.is_err() {
                                 break;
                             }

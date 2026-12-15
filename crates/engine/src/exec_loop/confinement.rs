@@ -3,9 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use yunta_domain::config::{Config, ReadMode};
+use yunta_domain::config::{Config, ReadMode, KNOWN_CREDENTIAL_DIRS, KNOWN_CREDENTIAL_FILES};
 use yunta_domain::workflow::NetworkSpec;
 use yunta_providers::declaration::{
+    antigravity_declaration, claude_declaration, codex_declaration,
     expand_home_path as expand_provider_home_path, ProviderDeclaration, ProviderKind,
 };
 use yunta_sandbox::confinement::{Confinement, Network, ProxyEndpoint, ResourceLimits};
@@ -14,17 +15,6 @@ use yunta_sandbox::env::{
     SessionEnvSpec,
 };
 use yunta_sandbox::proxy::{EgressProxy, ProxyConfig};
-
-/// Built-in credential directories denied even under `permissions.read.mode: open`.
-const KNOWN_CREDENTIAL_DIRS: &[&str] = &[
-    ".ssh",
-    ".aws",
-    ".gnupg",
-    ".kube",
-    ".config/gh",
-    ".config/gcloud",
-    ".docker",
-];
 
 /// Default host PATH fallback when `PATH` is absent from the daemon environment.
 const FALLBACK_PATH_VAR: &str = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin";
@@ -417,6 +407,8 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
     let mut private_endpoints: BTreeSet<(String, u16)> = BTreeSet::new();
     let mut allow_open_public = false;
 
+    let ceiling = policy.map_or(NetworkCeiling::Open, |p| p.network_ceiling);
+
     if let Some(pol) = policy {
         for h in &pol.network_hosts_deny {
             let norm = normalize_proxy_host(h);
@@ -426,18 +418,42 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
         }
     }
 
-    if let Some(decl) = declaration {
-        for h in &decl.hosts {
+    if ceiling == NetworkCeiling::None {
+        if !mcp_hosts.is_empty() {
+            return Err(
+                "MCP network hosts are forbidden under organization `network.ceiling: none`"
+                    .to_string(),
+            );
+        }
+        if let Some(decl) = declaration {
+            let builtin = builtin_hosts_for_declaration(decl);
+            for h in &decl.hosts {
+                let norm = normalize_proxy_host(h);
+                if norm.is_empty() {
+                    continue;
+                }
+                if !builtin.contains(&norm) {
+                    return Err(format!(
+                        "provider host `{norm}` is forbidden under organization `network.ceiling: none`"
+                    ));
+                }
+                allowed.insert(norm);
+            }
+        }
+    } else {
+        if let Some(decl) = declaration {
+            for h in &decl.hosts {
+                let norm = normalize_proxy_host(h);
+                if !norm.is_empty() {
+                    allowed.insert(norm);
+                }
+            }
+        }
+        for h in mcp_hosts {
             let norm = normalize_proxy_host(h);
             if !norm.is_empty() {
                 allowed.insert(norm);
             }
-        }
-    }
-    for h in mcp_hosts {
-        let norm = normalize_proxy_host(h);
-        if !norm.is_empty() {
-            allowed.insert(norm);
         }
     }
     for (h, port) in extra_private_endpoints {
@@ -447,8 +463,6 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
         }
     }
 
-    let ceiling = policy.map_or(NetworkCeiling::Open, |p| p.network_ceiling);
-
     match network_spec {
         Some(NetworkSpec::None) => {
             // Agent sessions still reach provider + MCP hosts; commands have no provider so no proxy.
@@ -457,8 +471,14 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
             }
         }
         Some(NetworkSpec::Open) => {
+            if ceiling == NetworkCeiling::None {
+                return Err(
+                    "`network: open` is forbidden under organization `network.ceiling: none`"
+                        .to_string(),
+                );
+            }
             allow_open_public = ceiling == NetworkCeiling::Open;
-            if declaration.is_some() && ceiling != NetworkCeiling::None {
+            if declaration.is_some() {
                 for h in &config.network_hosts {
                     let norm = normalize_proxy_host(h);
                     if !norm.is_empty() {
@@ -468,7 +488,17 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
             }
         }
         Some(NetworkSpec::Hosts(extra)) => {
-            if ceiling != NetworkCeiling::None {
+            if ceiling == NetworkCeiling::None {
+                if !extra.is_empty() {
+                    return Err(
+                        "extra network hosts are forbidden under organization `network.ceiling: none`"
+                            .to_string(),
+                    );
+                }
+                if declaration.is_none() && extra_private_endpoints.is_empty() {
+                    return Ok(None);
+                }
+            } else {
                 if declaration.is_some() {
                     for h in &config.network_hosts {
                         let norm = normalize_proxy_host(h);
@@ -483,11 +513,6 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
                         allowed.insert(norm);
                     }
                 }
-            } else if declaration.is_none()
-                && mcp_hosts.is_empty()
-                && extra_private_endpoints.is_empty()
-            {
-                return Ok(None);
             }
         }
         None => {
@@ -507,7 +532,16 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
         }
     }
 
-    allowed.retain(|h| !denied.contains(h));
+    allowed.retain(|h| {
+        !denied
+            .iter()
+            .any(|d| yunta_domain::policy::host_matches_deny_pattern(h, d))
+    });
+    private_endpoints.retain(|(h, _)| {
+        !denied
+            .iter()
+            .any(|d| yunta_domain::policy::host_matches_deny_pattern(h, d))
+    });
 
     let proxy_cfg = ProxyConfig {
         token,
@@ -542,6 +576,24 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
     Ok(Some(proxy))
 }
 
+fn builtin_hosts_for_declaration(decl: &ProviderDeclaration) -> BTreeSet<String> {
+    let builtin = match decl.id.as_str() {
+        "claude" => Some(claude_declaration()),
+        "codex" => Some(codex_declaration()),
+        "antigravity" | "agy" => Some(antigravity_declaration()),
+        _ => None,
+    };
+    builtin
+        .map(|d| {
+            d.hosts
+                .into_iter()
+                .map(|h| normalize_proxy_host(&h))
+                .filter(|h| !h.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Parameters for building a confined command or delivery-judgment [`Confinement`].
 pub struct CommandConfinementInput<'a> {
     pub tree: &'a Path,
@@ -563,11 +615,17 @@ pub struct CommandConfinementInput<'a> {
 pub fn build_command_confinement(
     input: &CommandConfinementInput<'_>,
 ) -> Result<Confinement, std::io::Error> {
+    build_command_confinement_with_home(input, host_home_dir())
+}
+
+fn build_command_confinement_with_home(
+    input: &CommandConfinementInput<'_>,
+    host_home: PathBuf,
+) -> Result<Confinement, std::io::Error> {
     std::fs::create_dir_all(input.session_dir)?;
     let gitconfig = write_session_git_config(input.session_dir)?;
     let path_var = std::env::var("PATH").unwrap_or_else(|_| FALLBACK_PATH_VAR.to_string());
     let user = std::env::var("USER").unwrap_or_else(|_| "yunta".to_string());
-    let host_home = host_home_dir();
     let pass_vars = collect_pass_vars(input.config);
 
     let env = build_session_env(&SessionEnvSpec {
@@ -592,8 +650,13 @@ pub fn build_command_confinement(
 
     let protected = expand_protected_paths_with_judges(input.tree, input.config, &BTreeSet::new());
 
-    let (unreadable, mut readable) =
-        build_read_boundaries(input.config, &host_home, input.data_dir, input.project_root);
+    let (unreadable, mut readable) = build_read_boundaries(
+        input.config,
+        &host_home,
+        input.data_dir,
+        input.project_root,
+        input.tree,
+    );
     readable.push(input.tree.to_path_buf());
     readable.push(input.session_dir.to_path_buf());
     readable.push(input.project_root.join(".git"));
@@ -710,20 +773,43 @@ fn build_session_confinement_with_home(
         protected.push(expand_provider_home_path(&host_home, prot));
     }
 
-    let (mut unreadable, mut readable) =
-        build_read_boundaries(input.config, &host_home, input.data_dir, input.project_root);
+    let (mut unreadable, mut readable) = build_read_boundaries(
+        input.config,
+        &host_home,
+        input.data_dir,
+        input.project_root,
+        input.tree,
+    );
     readable.push(input.tree.to_path_buf());
     readable.push(input.session_dir.to_path_buf());
     readable.push(input.knowledge_ro_dir.to_path_buf());
     readable.push(input.project_root.join(".git"));
 
+    let explicit_read_denies: Vec<PathBuf> = input
+        .config
+        .permissions
+        .read_deny
+        .iter()
+        .map(|d| canonicalize_with_existing_ancestor(&expand_home_path(d, &host_home)))
+        .collect();
     for p in input
         .declaration
         .readable
         .iter()
         .chain(input.declaration.state.iter())
     {
-        readable.push(expand_provider_home_path(&host_home, p));
+        let expanded = expand_provider_home_path(&host_home, p);
+        let canon_expanded = canonicalize_with_existing_ancestor(&expanded);
+        if !explicit_read_denies
+            .iter()
+            .any(|deny| canon_expanded.starts_with(deny))
+        {
+            // Provider-declared auth paths (such as `Library/Keychains` for macOS subscription
+            // login, already absent in key-through-gateway mode) supersede the default credential
+            // deny strictly for the provider that declared them unless explicitly read-denied.
+            unreadable.retain(|u| canonicalize_with_existing_ancestor(u) != canon_expanded);
+            readable.push(expanded);
+        }
     }
     // Under `loads: run` (`load_person_config == false`), hide personal config/skills/hooks
     // inside provider state/readable directories via OS `unreadable` confinement.
@@ -747,24 +833,26 @@ fn build_session_confinement_with_home(
         toolchain_denied.push(expand_home_path(deny, &host_home));
     }
     if let Some(prog) = input.program_override {
-        readable.push(prog.to_path_buf());
-        if let Some(resolved) =
-            yunta_providers::discovery::resolve_provider_binary(prog, &path_var, &host_home)
-        {
-            readable.push(resolved.launch_path.clone());
-            readable.push(resolved.canonical_path.clone());
-            readable.extend(resolved.safe_readable_toolchain_dirs(&host_home, &toolchain_denied));
+        if is_safe_readable_override(prog, &host_home, input.data_dir) {
+            readable.push(prog.to_path_buf());
         }
+        push_safe_resolved_binary(
+            prog,
+            &path_var,
+            &host_home,
+            input.data_dir,
+            &toolchain_denied,
+            &mut readable,
+        );
     } else if !input.declaration.binary.trim().is_empty() {
-        if let Some(resolved) = yunta_providers::discovery::resolve_provider_binary(
+        push_safe_resolved_binary(
             Path::new(&input.declaration.binary),
             &path_var,
             &host_home,
-        ) {
-            readable.push(resolved.launch_path.clone());
-            readable.push(resolved.canonical_path.clone());
-            readable.extend(resolved.safe_readable_toolchain_dirs(&host_home, &toolchain_denied));
-        }
+            input.data_dir,
+            &toolchain_denied,
+            &mut readable,
+        );
     }
 
     let mut sockets = Vec::new();
@@ -819,24 +907,120 @@ pub fn apply_env_endpoints(
     }
 }
 
+fn canonicalize_with_existing_ancestor(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+            for seg in tail.into_iter().rev() {
+                canon.push(seg);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
+fn is_safe_readable_override(candidate: &Path, host_home: &Path, data_dir: &Path) -> bool {
+    let canon_cand = canonicalize_with_existing_ancestor(candidate);
+    let canon_home = canonicalize_with_existing_ancestor(host_home);
+    let canon_data = canonicalize_with_existing_ancestor(data_dir);
+
+    // Reject `/`, `$HOME`, `data_dir`, and any ancestor of `$HOME` or `data_dir`.
+    if canon_cand == Path::new("/")
+        || canon_home.starts_with(&canon_cand)
+        || canon_data.starts_with(&canon_cand)
+        || canon_cand.starts_with(&canon_data)
+    {
+        return false;
+    }
+    // Reject any candidate equal to or inside well-known credential directories/files
+    // (including `~/.yunta`, `~/.cargo/credentials.toml`, and `~/Library/Keychains`).
+    // Enclosing trusted paths such as `~/.config` remain permitted because Seatbelt and bwrap
+    // re-apply nested `unreadable` entries (`~/.config/gh`, `~/.config/gcloud`) last.
+    for cred in KNOWN_CREDENTIAL_DIRS
+        .iter()
+        .copied()
+        .chain(KNOWN_CREDENTIAL_FILES.iter().copied())
+    {
+        let cred_path = canon_home.join(cred);
+        let canon_cred = canonicalize_with_existing_ancestor(&cred_path);
+        if canon_cand.starts_with(&canon_cred) {
+            return false;
+        }
+    }
+    true
+}
+
+fn push_safe_resolved_binary(
+    binary: &Path,
+    path_var: &str,
+    host_home: &Path,
+    data_dir: &Path,
+    toolchain_denied: &[PathBuf],
+    readable: &mut Vec<PathBuf>,
+) {
+    if let Some(resolved) =
+        yunta_providers::discovery::resolve_provider_binary(binary, path_var, host_home)
+    {
+        if is_safe_readable_override(&resolved.launch_path, host_home, data_dir) {
+            readable.push(resolved.launch_path.clone());
+        }
+        if is_safe_readable_override(&resolved.canonical_path, host_home, data_dir) {
+            readable.push(resolved.canonical_path.clone());
+        }
+        for dir in resolved.safe_readable_toolchain_dirs(host_home, toolchain_denied) {
+            if is_safe_readable_override(&dir, host_home, data_dir) {
+                readable.push(dir);
+            }
+        }
+    }
+}
+
 fn build_read_boundaries(
     config: &Config,
     host_home: &Path,
     data_dir: &Path,
     project_root: &Path,
+    tree: &Path,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut unreadable = vec![data_dir.to_path_buf()];
+    // Unconditionally keep well-known credential directories and files unreadable across every
+    // ReadMode so `permissions.read.allow` can never expose `~/.ssh`, `~/.aws`, `~/.yunta`,
+    // `~/.cargo/credentials.toml`, `~/.netrc`, `~/Library/Keychains`, etc.
+    for cred in KNOWN_CREDENTIAL_DIRS
+        .iter()
+        .copied()
+        .chain(KNOWN_CREDENTIAL_FILES.iter().copied())
+    {
+        unreadable.push(host_home.join(cred));
+    }
     let mut readable = Vec::new();
+    let canon_home = canonicalize_with_existing_ancestor(host_home);
+    let canon_project_root = canonicalize_with_existing_ancestor(project_root);
+    let canon_tree = canonicalize_with_existing_ancestor(tree);
+    let mask_project_root = !canon_project_root.starts_with(&canon_home)
+        && !canon_project_root.starts_with(&canon_tree);
 
     match config.permissions.read_mode {
         ReadMode::PrivateHome => {
             unreadable.push(host_home.to_path_buf());
-            if !project_root.starts_with(host_home) {
+            if mask_project_root {
                 unreadable.push(project_root.to_path_buf());
             }
             for allow in &config.permissions.read_allow {
                 if !allow.split(['/', '\\']).any(|seg| seg == "..") {
-                    readable.push(expand_home_path(allow, host_home));
+                    let expanded = expand_home_path(allow, host_home);
+                    if is_safe_readable_override(&expanded, host_home, data_dir) {
+                        readable.push(expanded);
+                    }
                 }
             }
             for deny in &config.permissions.read_deny {
@@ -844,32 +1028,42 @@ fn build_read_boundaries(
             }
         }
         ReadMode::Open => {
-            for cred in KNOWN_CREDENTIAL_DIRS {
-                unreadable.push(host_home.join(cred));
-            }
             for deny in &config.permissions.read_deny {
                 unreadable.push(expand_home_path(deny, host_home));
             }
         }
         ReadMode::Allowlist => {
             unreadable.push(host_home.to_path_buf());
-            if !project_root.starts_with(host_home) {
+            if mask_project_root {
                 unreadable.push(project_root.to_path_buf());
             }
+            for allow in &config.permissions.read_allow {
+                if !allow.split(['/', '\\']).any(|seg| seg == "..") {
+                    let expanded = expand_home_path(allow, host_home);
+                    if is_safe_readable_override(&expanded, host_home, data_dir) {
+                        readable.push(expanded);
+                    }
+                }
+            }
+            let canon_readable_exact: Vec<PathBuf> = readable
+                .iter()
+                .map(|r| canonicalize_with_existing_ancestor(r))
+                .collect();
             // In strict `allowlist` mode, mask non-system top-level user/data filesystem roots
             // outside `permissions.read.allow` (keeping runtime system dirs like `/usr`, `/bin`,
-            // `/lib`, `/System` intact so confined tools and shells can still execute).
+            // `/lib`, `/System` intact so confined tools and shells can still execute). Skip a
+            // synthetic root when a trusted `read.allow` entry explicitly targets that exact root.
             for root in [
                 "/home", "/Users", "/root", "/var", "/opt", "/srv", "/mnt", "/media", "/tmp",
             ] {
                 let p = Path::new(root);
-                if p.exists() && !unreadable.iter().any(|existing| existing == p) {
-                    unreadable.push(p.to_path_buf());
-                }
-            }
-            for allow in &config.permissions.read_allow {
-                if !allow.split(['/', '\\']).any(|seg| seg == "..") {
-                    readable.push(expand_home_path(allow, host_home));
+                if p.exists() {
+                    let canon_p = canonicalize_with_existing_ancestor(p);
+                    if !canon_readable_exact.iter().any(|r| r == &canon_p)
+                        && !unreadable.iter().any(|existing| existing == p)
+                    {
+                        unreadable.push(p.to_path_buf());
+                    }
                 }
             }
             for deny in &config.permissions.read_deny {
@@ -1451,5 +1645,438 @@ mod tests {
             "explicit read_deny ~/.tool-versions must suppress ~/.tool-versions: {:?}",
             conf_deny.readable
         );
+    }
+
+    #[test]
+    fn build_read_boundaries_keeps_credentials_unreadable_in_all_modes_and_blocks_unsafe_overrides()
+    {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let project = tmp.path().join("repo");
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::create_dir_all(home.join(".config/gh")).unwrap();
+        std::fs::create_dir_all(home.join(".cargo")).unwrap();
+        std::fs::create_dir_all(home.join(".yunta")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+
+        for mode in [ReadMode::Open, ReadMode::PrivateHome, ReadMode::Allowlist] {
+            let mut cfg = Config::default();
+            cfg.permissions.read_mode = mode;
+            cfg.permissions.read_allow = vec![
+                "/".to_string(),
+                "~".to_string(),
+                "~/.ssh".to_string(),
+                "~/.ssh/id_rsa".to_string(),
+                "~/.yunta".to_string(),
+                "~/.cargo/credentials.toml".to_string(),
+                "~/.netrc".to_string(),
+                "~/.git-credentials".to_string(),
+                "~/Library/Keychains".to_string(),
+                "~/.config".to_string(),
+                "~/.cargo".to_string(),
+            ];
+            let (unreadable, readable) =
+                build_read_boundaries(&cfg, &home, &data, &project, &project.join("worktree"));
+            assert!(unreadable.contains(&home.join(".ssh")));
+            assert!(unreadable.contains(&home.join(".yunta")));
+            assert!(unreadable.contains(&home.join(".config/gh")));
+            assert!(unreadable.contains(&home.join("Library/Keychains")));
+            assert!(unreadable.contains(&home.join(".cargo/credentials.toml")));
+            assert!(unreadable.contains(&home.join(".netrc")));
+            assert!(!readable.contains(&PathBuf::from("/")));
+            assert!(!readable.contains(&home));
+            assert!(!readable.contains(&home.join(".ssh")));
+            assert!(!readable.contains(&home.join(".ssh/id_rsa")));
+            assert!(!readable.contains(&home.join(".yunta")));
+            assert!(!readable.contains(&home.join(".cargo/credentials.toml")));
+            assert!(!readable.contains(&home.join(".netrc")));
+            assert!(!readable.contains(&home.join("Library/Keychains")));
+            if mode != ReadMode::Open {
+                assert!(
+                    readable.contains(&home.join(".config")),
+                    "trusted ~/.config must remain readable while ~/.config/gh stays unreadable"
+                );
+                assert!(readable.contains(&home.join(".cargo")));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_home_data_dir_and_allowlist_sessions_keep_worktree_and_session_readable_in_seatbelt_and_bwrap(
+    ) {
+        let td = tempfile::tempdir().unwrap();
+        let fake_home = td.path().join("home");
+        let yunta_dir = fake_home.join(".yunta");
+        let data_dir = yunta_dir.join("data");
+        let tree = data_dir.join("worktrees/proj/run-1");
+        let session = data_dir.join("r/run-1/s/1");
+        let knowledge_ro = data_dir.join("runs/run-1/ro");
+        let repo = fake_home.join("code/repo");
+        let cargo_dir = fake_home.join(".cargo");
+        let cargo_creds = cargo_dir.join("credentials.toml");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::create_dir_all(&knowledge_ro).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&cargo_dir).unwrap();
+        std::fs::write(&cargo_creds, "token = 'secret'").unwrap();
+        std::fs::write(yunta_dir.join("config.yaml"), "secret: true\n").unwrap();
+
+        let decl = codex_declaration();
+        let empty = BTreeSet::new();
+        let empty_env = BTreeMap::new();
+        let empty_secrets = BTreeMap::new();
+
+        for mode in [ReadMode::PrivateHome, ReadMode::Open, ReadMode::Allowlist] {
+            let mut cfg = Config::default();
+            cfg.permissions.read_mode = mode;
+            cfg.permissions.read_allow = vec!["~/.cargo".to_string()];
+
+            let conf = build_session_confinement_with_home(
+                &SessionConfinementInput {
+                    tree: &tree,
+                    project_root: &repo,
+                    data_dir: &data_dir,
+                    session_dir: &session,
+                    knowledge_ro_dir: &knowledge_ro,
+                    session_mark: "default-layout-test",
+                    step_id: Some("node@1"),
+                    config: &cfg,
+                    declaration: &decl,
+                    program_override: None,
+                    provider_env: &empty_env,
+                    secrets: &empty_secrets,
+                    approved_judge_paths: &empty,
+                    spec_protected_files: &[],
+                    writable_tree: true,
+                    load_person_config: false,
+                    proxy: None,
+                    mcp_socket: None,
+                    external_sandbox: false,
+                    helper_binary: None,
+                },
+                fake_home.clone(),
+            )
+            .expect("build session confinement");
+
+            let canon_yunta = canonicalize_with_existing_ancestor(&yunta_dir);
+            let canon_data = canonicalize_with_existing_ancestor(&data_dir);
+            let canon_tree = canonicalize_with_existing_ancestor(&tree);
+            let canon_session = canonicalize_with_existing_ancestor(&session);
+            let canon_ro = canonicalize_with_existing_ancestor(&knowledge_ro);
+            let canon_creds = canonicalize_with_existing_ancestor(&cargo_creds);
+
+            // 1. macOS Seatbelt profile ordering: worktree, session_dir, and knowledge_ro MUST
+            //    be allowed AFTER `~/.yunta` and `~/.yunta/data` denies in every ReadMode.
+            let profile = yunta_sandbox::seatbelt::render_profile(&conf);
+            let deny_yunta = profile
+                .rfind(&format!(
+                    "(deny file-read-data (subpath \"{}\"))",
+                    canon_yunta.display()
+                ))
+                .expect("yunta deny");
+            let deny_data = profile
+                .rfind(&format!(
+                    "(deny file-read-data (subpath \"{}\"))",
+                    canon_data.display()
+                ))
+                .expect("data deny");
+            let allow_tree = profile
+                .rfind(&format!(
+                    "(allow file-read-data (subpath \"{}\"))",
+                    canon_tree.display()
+                ))
+                .expect("tree allow");
+            let allow_session = profile
+                .rfind(&format!(
+                    "(allow file-read-data (subpath \"{}\"))",
+                    canon_session.display()
+                ))
+                .expect("session allow");
+            let allow_ro = profile
+                .rfind(&format!(
+                    "(allow file-read-data (subpath \"{}\"))",
+                    canon_ro.display()
+                ))
+                .expect("knowledge allow");
+            assert!(
+                allow_tree > deny_yunta && allow_tree > deny_data,
+                "mode={mode:?}: worktree must stay readable after .yunta/data denies:\n{profile}"
+            );
+            assert!(
+                allow_session > deny_yunta && allow_session > deny_data,
+                "mode={mode:?}: session dir must stay readable after .yunta/data denies"
+            );
+            assert!(
+                allow_ro > deny_yunta && allow_ro > deny_data,
+                "mode={mode:?}: knowledge dir must stay readable after .yunta/data denies"
+            );
+            let canon_cargo = canonicalize_with_existing_ancestor(&cargo_dir);
+            let deny_creds = profile
+                .rfind(&format!(
+                    "(deny file-read-data (subpath \"{}\"))",
+                    canon_creds.display()
+                ))
+                .expect("mode credential file deny");
+            if mode != ReadMode::Open {
+                let allow_cargo = profile
+                    .find(&format!(
+                        "(allow file-read-data (subpath \"{}\"))",
+                        canon_cargo.display()
+                    ))
+                    .expect("cargo allow");
+                assert!(
+                    deny_creds > allow_cargo,
+                    "mode={mode:?}: ~/.cargo/credentials.toml deny must come after ~/.cargo allow"
+                );
+            }
+
+            // 2. Linux bwrap mount ordering: tree, session_dir, and knowledge_ro MUST be mounted
+            //    AFTER `--tmpfs ~/.yunta` and `--tmpfs ~/.yunta/data`, and ~/.cargo/credentials.toml
+            //    MUST be masked with `/dev/null` AFTER `--ro-bind ~/.cargo`.
+            let wrapped = yunta_sandbox::bwrap::wrap_with_bin(
+                &conf,
+                Path::new("/bin/sh"),
+                &[],
+                yunta_sandbox::bwrap::DevProcMode::FreshDevProc,
+                PathBuf::from("/usr/bin/bwrap"),
+            )
+            .expect("bwrap wrap");
+            let yunta_tmpfs = wrapped
+                .args
+                .windows(2)
+                .rposition(|w| w[0] == "--tmpfs" && w[1] == canon_yunta.to_string_lossy())
+                .expect("yunta tmpfs");
+            let data_tmpfs = wrapped
+                .args
+                .windows(2)
+                .rposition(|w| w[0] == "--tmpfs" && w[1] == canon_data.to_string_lossy())
+                .expect("data tmpfs");
+            let tree_bind = wrapped
+                .args
+                .windows(3)
+                .rposition(|w| w[0] == "--bind" && w[1] == canon_tree.to_string_lossy())
+                .expect("tree bind");
+            let session_bind = wrapped
+                .args
+                .windows(3)
+                .rposition(|w| w[0] == "--bind" && w[1] == canon_session.to_string_lossy())
+                .expect("session bind");
+            let ro_bind = wrapped
+                .args
+                .windows(3)
+                .rposition(|w| w[0] == "--ro-bind" && w[1] == canon_ro.to_string_lossy())
+                .expect("ro bind");
+            assert!(
+                tree_bind > yunta_tmpfs && tree_bind > data_tmpfs,
+                "mode={mode:?}: bwrap worktree bind must follow .yunta/data tmpfs"
+            );
+            assert!(
+                session_bind > yunta_tmpfs && session_bind > data_tmpfs,
+                "mode={mode:?}: bwrap session bind must follow .yunta/data tmpfs"
+            );
+            assert!(
+                ro_bind > yunta_tmpfs && ro_bind > data_tmpfs,
+                "mode={mode:?}: bwrap knowledge ro-bind must follow .yunta/data tmpfs"
+            );
+            let creds_mask = wrapped
+                .args
+                .windows(3)
+                .rposition(|w| {
+                    w[0] == "--ro-bind"
+                        && w[1] == "/dev/null"
+                        && w[2] == canon_creds.to_string_lossy()
+                })
+                .expect("bwrap cargo credentials /dev/null mask");
+            if mode != ReadMode::Open {
+                let cargo_bind = wrapped
+                    .args
+                    .windows(3)
+                    .position(|w| w[0] == "--ro-bind" && w[1] == canon_cargo.to_string_lossy())
+                    .expect("bwrap cargo ro-bind");
+                assert!(
+                    creds_mask > cargo_bind,
+                    "mode={mode:?}: bwrap ~/.cargo/credentials.toml mask must follow ~/.cargo ro-bind"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_confinement_external_project_root_keeps_tree_readable_in_seatbelt_and_bwrap() {
+        let td = tempfile::tempdir().unwrap();
+        let fake_home = td.path().join("home");
+        let data_dir = fake_home.join(".yunta/data");
+        let session = data_dir.join("box/1");
+        // Project root lives OUTSIDE `fake_home` and `tree == project_root` (`box.run` / non-git run).
+        let external_repo = td.path().join("external-repo");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::create_dir_all(&external_repo).unwrap();
+
+        let empty_secrets = BTreeMap::new();
+        let canon_repo = canonicalize_with_existing_ancestor(&external_repo);
+
+        for mode in [ReadMode::PrivateHome, ReadMode::Allowlist] {
+            let mut cfg = Config::default();
+            cfg.permissions.read_mode = mode;
+
+            let conf = build_command_confinement_with_home(
+                &CommandConfinementInput {
+                    tree: &external_repo,
+                    project_root: &external_repo,
+                    data_dir: &data_dir,
+                    session_dir: &session,
+                    session_mark: "box-run-ext",
+                    step_id: Some("box@1"),
+                    writable_tree: false,
+                    config: &cfg,
+                    secrets: &empty_secrets,
+                    proxy: None,
+                    external_sandbox: false,
+                    helper_binary: None,
+                },
+                fake_home.clone(),
+            )
+            .expect("build command confinement");
+
+            let profile = yunta_sandbox::seatbelt::render_profile(&conf);
+            let allow_tree = profile
+                .rfind(&format!(
+                    "(allow file-read-data (subpath \"{}\"))",
+                    canon_repo.display()
+                ))
+                .expect("tree allow");
+            assert!(
+                !profile[allow_tree..].contains(&format!(
+                    "(deny file-read-data (subpath \"{}\"))",
+                    canon_repo.display()
+                )),
+                "mode={mode:?}: external tree == project_root must never be denied after allow:\n{profile}"
+            );
+
+            let wrapped = yunta_sandbox::bwrap::wrap_with_bin(
+                &conf,
+                Path::new("/bin/sh"),
+                &[],
+                yunta_sandbox::bwrap::DevProcMode::FreshDevProc,
+                PathBuf::from("/usr/bin/bwrap"),
+            )
+            .expect("bwrap wrap");
+            let ro_tree = wrapped
+                .args
+                .windows(3)
+                .rposition(|w| w[0] == "--ro-bind" && w[1] == canon_repo.to_string_lossy())
+                .expect("bwrap tree ro-bind");
+            assert!(
+                !wrapped.args[ro_tree..]
+                    .windows(2)
+                    .any(|w| w[0] == "--tmpfs" && w[1] == canon_repo.to_string_lossy()),
+                "mode={mode:?}: bwrap must never overlay --tmpfs over tree == project_root after --ro-bind"
+            );
+            let _ = &empty_secrets;
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keychains_confinement_respects_provider_declaration_gateway_stripping_and_read_deny() {
+        let td = tempfile::tempdir().unwrap();
+        let fake_home = td.path().join("home");
+        let data_dir = fake_home.join(".yunta/data");
+        let tree = data_dir.join("worktrees/proj/run-1");
+        let session = data_dir.join("r/run-1/s/1");
+        let knowledge_ro = data_dir.join("runs/run-1/ro");
+        let repo = fake_home.join("code/repo");
+        let keychains = fake_home.join("Library/Keychains");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::create_dir_all(&knowledge_ro).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&keychains).unwrap();
+
+        let canon_kc = canonicalize_with_existing_ancestor(&keychains);
+        let deny_rule = format!("(deny file-read-data (subpath \"{}\"))", canon_kc.display());
+        let allow_rule = format!(
+            "(allow file-read-data (subpath \"{}\"))",
+            canon_kc.display()
+        );
+        let empty = BTreeSet::new();
+        let empty_env = BTreeMap::new();
+        let empty_secrets = BTreeMap::new();
+
+        let render_for = |cfg: &Config, decl: &ProviderDeclaration| {
+            let conf = build_session_confinement_with_home(
+                &SessionConfinementInput {
+                    tree: &tree,
+                    project_root: &repo,
+                    data_dir: &data_dir,
+                    session_dir: &session,
+                    knowledge_ro_dir: &knowledge_ro,
+                    session_mark: "keychains-test",
+                    step_id: Some("node@1"),
+                    config: cfg,
+                    declaration: decl,
+                    program_override: None,
+                    provider_env: &empty_env,
+                    secrets: &empty_secrets,
+                    approved_judge_paths: &empty,
+                    spec_protected_files: &[],
+                    writable_tree: false,
+                    load_person_config: false,
+                    proxy: None,
+                    mcp_socket: None,
+                    external_sandbox: false,
+                    helper_binary: None,
+                },
+                fake_home.clone(),
+            )
+            .expect("build session confinement");
+            yunta_sandbox::seatbelt::render_profile(&conf)
+        };
+
+        // 1. Provider explicitly declaring `Library/Keychains` (non-gateway subscription login):
+        //    allowed and NOT re-denied last.
+        let mut kc_decl = claude_declaration();
+        if !kc_decl.readable.iter().any(|p| p == "Library/Keychains") {
+            kc_decl.readable.push("Library/Keychains".to_string());
+        }
+        let prof_sub = render_for(&Config::default(), &kc_decl);
+        let allow_pos = prof_sub
+            .rfind(&allow_rule)
+            .expect("declaring provider must allow Keychains");
+        assert!(
+            !prof_sub[allow_pos..].contains(&deny_rule),
+            "Keychains must not be re-denied after provider allow:\n{prof_sub}"
+        );
+
+        // 2. Explicit `permissions.read.deny: ["~/Library/Keychains"]` overrides provider declaration.
+        let mut cfg_deny = Config::default();
+        cfg_deny
+            .permissions
+            .read_deny
+            .push("~/Library/Keychains".to_string());
+        let prof_deny = render_for(&cfg_deny, &kc_decl);
+        assert!(
+            prof_deny.contains(&deny_rule) && !prof_deny.contains(&allow_rule),
+            "explicit read.deny must keep Keychains denied even for declaring provider:\n{prof_deny}"
+        );
+
+        // 3. Gateway-stripped declaration (and Codex) keep Keychains strictly denied even in Open mode.
+        let mut gw_decl = kc_decl.clone();
+        gw_decl.readable.retain(|p| p != "Library/Keychains");
+        let mut cfg_open = Config::default();
+        cfg_open.permissions.read_mode = ReadMode::Open;
+        for (label, decl) in [("gateway", &gw_decl), ("codex", &codex_declaration())] {
+            let prof = render_for(&cfg_open, decl);
+            assert!(
+                prof.contains(&deny_rule) && !prof.contains(&allow_rule),
+                "{label} must keep Keychains denied even under ReadMode::Open:\n{prof}"
+            );
+        }
     }
 }

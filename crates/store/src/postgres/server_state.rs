@@ -377,6 +377,21 @@ impl PostgresStore {
         })
     }
 
+    /// Returns `true` when `webhook_event_id` has already been recorded in `delegated_approvals`.
+    pub fn has_delegated_approval(&self, webhook_event_id: &str) -> Result<bool, StoreError> {
+        let pool = self.pool();
+        let eid = webhook_event_id.to_string();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached("SELECT 1 FROM delegated_approvals WHERE webhook_event_id = $1")
+                .await
+                .map_err(pg_err)?;
+            let row = client.query_opt(&stmt, &[&eid]).await.map_err(pg_err)?;
+            Ok(row.is_some())
+        })
+    }
+
     /// Records `webhook_event_id` in `delegated_approvals`; returns `false` on replay.
     pub fn record_delegated_approval_once(
         &self,

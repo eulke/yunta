@@ -508,14 +508,29 @@ fn commit_learning_branch(
     commit_res
 }
 
-/// Validates privacy ceiling stripping helper shared with tests.
+/// Enforces `policy.actor_attribution_ceiling` on a learning signal:
+/// - `None`: strips `actor_id` completely.
+/// - `Team`: preserves only `team:`-prefixed group labels and strips individual actor identities.
+/// - `Individual`: preserves `actor_id`.
 #[must_use]
 pub fn apply_attribution_ceiling(
     mut signal: LearningSignal,
     ceiling: ActorAttributionCeiling,
 ) -> LearningSignal {
-    if ceiling == ActorAttributionCeiling::None {
-        signal.actor_id = None;
+    match ceiling {
+        ActorAttributionCeiling::None => {
+            signal.actor_id = None;
+        }
+        ActorAttributionCeiling::Team => {
+            if !signal
+                .actor_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("team:"))
+            {
+                signal.actor_id = None;
+            }
+        }
+        ActorAttributionCeiling::Individual => {}
     }
     signal
 }

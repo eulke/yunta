@@ -22,8 +22,8 @@ use axum::extract::{
     ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, State, WebSocketUpgrade,
 };
 use axum::http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, LOCATION,
-    ORIGIN, SET_COOKIE,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE,
+    HOST, LOCATION, ORIGIN, SET_COOKIE,
 };
 use axum::http::{HeaderMap, HeaderValue, Method as HttpMethod, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -35,6 +35,7 @@ use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use axum_server::{Handle, Server};
 use bytes::Bytes;
 use cookie::{Cookie, SameSite};
+use futures_util::StreamExt;
 use ipnet::IpNet;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
@@ -751,7 +752,7 @@ async fn handle_blob_put(
     headers: HeaderMap,
     AxumPath(digest_raw): AxumPath<String>,
     query: Result<Query<BlobTransferQuery>, axum::extract::rejection::QueryRejection>,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     if let Some(resp) = check_common_host_origin(&state, peer_addr.ip(), &headers, &uri, false) {
         return resp;
@@ -774,6 +775,7 @@ async fn handle_blob_put(
             b"{\"error\":\"missing signed blob query parameters\"}",
         );
     };
+    // Verify HMAC signature strictly BEFORE reading a single byte of the request body.
     if let Err(err) = verify_local_blob_signature(
         disp.policy().keypair(),
         LocalBlobOp::Put,
@@ -789,21 +791,54 @@ async fn handle_blob_put(
         let payload = serde_json::to_vec(&err).unwrap_or_default();
         return json_vec_response(StatusCode::FORBIDDEN, payload);
     }
-    if (body.len() as u64) > q.max {
-        return json_bytes_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            b"{\"error\":\"blob upload exceeds signed max_bytes\"}",
-        );
+    let effective_max = q.max.min(MAX_LOCAL_BLOB_UPLOAD_BYTES);
+    if let Some(cl_val) = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        if cl_val > effective_max {
+            return json_bytes_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                b"{\"error\":\"blob upload exceeds signed max_bytes\"}",
+            );
+        }
     }
-    let actual = Digest::of_bytes(&body);
+    let max_len = usize::try_from(effective_max).unwrap_or(usize::MAX);
+    let mut buf = Vec::new();
+    let mut stream = body.into_data_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let Ok(chunk) = chunk_res else {
+            return json_bytes_response(
+                StatusCode::BAD_REQUEST,
+                b"{\"error\":\"failed reading blob upload stream\"}",
+            );
+        };
+        let next_len = buf.len().saturating_add(chunk.len());
+        if next_len > max_len {
+            return json_bytes_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                b"{\"error\":\"blob upload exceeds signed max_bytes\"}",
+            );
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let actual = Digest::of_bytes(&buf);
     if actual != digest {
         return json_bytes_response(
             StatusCode::BAD_REQUEST,
             b"{\"error\":\"blob SHA-256 digest mismatch\"}",
         );
     }
-    match disp.engine().blobs().put(&body, q.max) {
-        Ok(_) => StatusCode::OK.into_response(),
+    let blobs = Arc::clone(disp.engine().blobs());
+    let put_res = tokio::task::spawn_blocking(move || blobs.put(&buf, effective_max)).await;
+    match put_res {
+        Ok(Ok(_)) => StatusCode::OK.into_response(),
+        Ok(Err(err)) => {
+            let payload =
+                serde_json::to_vec(&json!({ "error": err.to_string() })).unwrap_or_default();
+            json_vec_response(StatusCode::INTERNAL_SERVER_ERROR, payload)
+        }
         Err(err) => {
             let payload =
                 serde_json::to_vec(&json!({ "error": err.to_string() })).unwrap_or_default();
@@ -856,14 +891,16 @@ async fn handle_blob_get(
         let payload = serde_json::to_vec(&err).unwrap_or_default();
         return json_vec_response(StatusCode::FORBIDDEN, payload);
     }
-    match disp.engine().blobs().get(&digest) {
-        Ok(bytes) => Response::builder()
+    let blobs = Arc::clone(disp.engine().blobs());
+    let get_res = tokio::task::spawn_blocking(move || blobs.get(&digest)).await;
+    match get_res {
+        Ok(Ok(bytes)) => Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/octet-stream")
             .header(CACHE_CONTROL, "no-store")
             .body(Body::from(bytes))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        Err(_) => not_found_response(),
+        Ok(Err(_)) | Err(_) => not_found_response(),
     }
 }
 
@@ -905,28 +942,21 @@ async fn handle_metrics(
             b"{\"error\":\"caller role is not authorized to read /metrics\"}",
         );
     }
-    let active_policy = disp.policy().active_policy();
-    if active_policy.as_ref().is_some_and(|p| !p.metrics_allowed) {
-        return json_bytes_response(
-            StatusCode::FORBIDDEN,
-            b"{\"error\":\"metrics disabled by organization policy\"}",
-        );
+    match disp.render_openmetrics_for_auth(&auth) {
+        Ok(text) => Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, OPENMETRICS_CONTENT_TYPE)
+            .body(Body::from(text))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Err(err) => {
+            let status = match err.code {
+                yunta_protocol::error::ErrorCode::NotFound => StatusCode::NOT_FOUND,
+                _ => StatusCode::FORBIDDEN,
+            };
+            let payload = serde_json::to_vec(&err).unwrap_or_default();
+            json_vec_response(status, payload)
+        }
     }
-    let allow_opt_out = active_policy
-        .as_ref()
-        .is_none_or(|p| p.metrics_allow_project_opt_out);
-    if allow_opt_out && !disp.engine().load_config().metrics_enabled {
-        return json_bytes_response(
-            StatusCode::FORBIDDEN,
-            b"{\"error\":\"metrics disabled by project configuration\"}",
-        );
-    }
-    let text = disp.render_openmetrics();
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, OPENMETRICS_CONTENT_TYPE)
-        .body(Body::from(text))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn handle_jwks(

@@ -387,12 +387,12 @@ impl SqliteStore {
         Ok(changed > 0)
     }
 
-    /// Atomically marks single-use token `id` spent, returning `false` if already spent or missing.
+    /// Atomically marks single-use token `id` spent, returning `false` if already spent, revoked, or missing.
     pub fn mark_token_used_once(&self, id: &str) -> Result<bool, StoreError> {
         let conn = self.lock()?;
         let changed = conn
             .prepare_cached(
-                "UPDATE tokens SET used_once = 1 WHERE token_id = ?1 AND used_once = 0",
+                "UPDATE tokens SET used_once = 1 WHERE token_id = ?1 AND used_once = 0 AND revoked = 0",
             )?
             .execute([id])?;
         Ok(changed > 0)

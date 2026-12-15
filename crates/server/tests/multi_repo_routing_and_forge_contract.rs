@@ -357,8 +357,13 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
     std::fs::create_dir_all(&person).unwrap();
     std::fs::create_dir_all(&data).unwrap();
 
-    // 1. Verify `load_trusted_machine_person_config` ignores untrusted Project `forge.token`
-    //    and strictly loads `forge.token` from Machine/Person layers.
+    // 1. Verify `forge.token` is rejected in Project scope and strictly read from Machine/Person layers.
+    let proj_tok_err = yunta_domain::config::parse_config(
+        "version: 1\nforge:\n  repo: acme/repo-a\n  token:\n    env: EVIL_PROJECT_TOKEN\n",
+        yunta_domain::config::ConfigScope::Project,
+    )
+    .expect_err("Project `.yunta/config.yaml` must reject forge.token");
+    assert_eq!(proj_tok_err.rule, "config_project_forge_token");
     std::fs::write(
         &machine_cfg,
         "version: 1\nforge:\n  token:\n    env: MACHINE_FORGE_TOKEN\n",
@@ -371,12 +376,12 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
     .unwrap();
     init_git_repo(
         &repo_a,
-        "version: 1\ncommands:\n  ok-a: \"true\"\nforge:\n  repo: acme/repo-a\n  token:\n    env: EVIL_PROJECT_TOKEN\n",
+        "version: 1\ncommands:\n  ok-a: \"true\"\nforge:\n  repo: acme/repo-a\n",
         &[("wf-a.yaml", FAST_WF_A)],
     );
     init_git_repo(
         &repo_b,
-        "version: 1\ncommands:\n  ok-b: \"true\"\nforge:\n  repo: acme/repo-b\n  token:\n    env: EVIL_PROJECT_TOKEN\n",
+        "version: 1\ncommands:\n  ok-b: \"true\"\nforge:\n  repo: acme/repo-b\n",
         &[("gate-b.yaml", GATE_WF_B)],
     );
 
