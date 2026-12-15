@@ -26,6 +26,8 @@ use thiserror::Error;
 /// Error returned by hermetic git operations or workspace management.
 #[derive(Debug, Error)]
 pub enum WorkspaceError {
+    #[error("resolve the Git conflict markers before submitting the repair")]
+    ConflictMarkers,
     #[error("git command `{args}` failed (status {}): {stderr}", code.map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string()))]
     GitFailed {
         args: String,
@@ -578,7 +580,7 @@ impl HermeticGit {
     /// Stages all changes in `tree` and creates a commit with `message`, returning the new SHA.
     /// Returns `Ok(None)` if the tree has nothing to commit.
     pub fn commit_all(&self, tree: &Path, message: &str) -> Result<Option<String>, WorkspaceError> {
-        self.commit_all_excluding(tree, message, &std::collections::BTreeSet::new())
+        self.commit_all_excluding(tree, message, &std::collections::BTreeSet::new(), false)
     }
 
     /// Stages all changes in `tree` except repository-relative paths in `excluded` (such as
@@ -589,6 +591,7 @@ impl HermeticGit {
         tree: &Path,
         message: &str,
         excluded: &std::collections::BTreeSet<String>,
+        repairing_integration: bool,
     ) -> Result<Option<String>, WorkspaceError> {
         let (modified, untracked) = self.status_paths(tree)?;
         let has_changes = modified
@@ -615,9 +618,38 @@ impl HermeticGit {
             }
             self.run(tree, &args)?;
         }
+        // Check the exact staged patch, including files left untracked by
+        // the mixed reset after a rename conflict or an interrupted repair.
+        if repairing_integration && self.staged_conflict_markers(tree)? {
+            self.run(tree, &["reset", "--mixed", "HEAD"])?;
+            return Err(WorkspaceError::ConflictMarkers);
+        }
         self.run(tree, &["commit", "-m", message])?;
         let sha = self.rev_parse(tree, "HEAD")?;
         Ok(Some(sha))
+    }
+
+    /// Check only new conflict markers with Git's current marker size rules.
+    /// Whitespace policy belongs to the project's declared checks.
+    fn staged_conflict_markers(&self, tree: &Path) -> Result<bool, WorkspaceError> {
+        match self.run(
+            tree,
+            &[
+                "-c",
+                "core.whitespace=-trailing-space,-space-before-tab",
+                "diff",
+                "--cached",
+                "--check",
+                "--no-ext-diff",
+                "--no-textconv",
+                "HEAD",
+                "--",
+            ],
+        ) {
+            Ok(_) => Ok(false),
+            Err(WorkspaceError::GitFailed { code: Some(2), .. }) => Ok(true),
+            Err(err) => Err(err),
+        }
     }
 
     /// Cherry-picks `commit` onto `tree`. On conflict, aborts cleanly and returns `MergeConflict`.

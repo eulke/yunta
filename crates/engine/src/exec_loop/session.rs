@@ -1050,28 +1050,6 @@ impl OpenTaskSession {
             )
             .await?;
 
-            // The two task checks can both pass on the two sides of a conflict.
-            // Check the working copy even after a parked repair loses its Git index.
-            let closing = if self.inv.repairing_integration
-                && matches!(closing, ClosingVerdict::Passed { .. })
-                && engine
-                    .workspace()
-                    .has_conflict_markers(&self.inv.tree)
-                    .map_err(|err| {
-                        ProtocolError::new(ErrorCode::Internal, Some("workspace"), err.to_string())
-                    })? {
-                let feedback =
-                    "Resolve the Git conflict markers before submitting the repair.".to_owned();
-                ClosingVerdict::Retryable {
-                    failure: Failure::Merge {
-                        conflicts: vec![feedback.clone()],
-                        broken_criteria: Vec::new(),
-                    },
-                    feedback,
-                }
-            } else {
-                closing
-            };
             match closing {
                 ClosingVerdict::Passed { needs_commit } => {
                     let commit_sha = if needs_commit
@@ -1080,22 +1058,36 @@ impl OpenTaskSession {
                     {
                         let ignored_markers =
                             yunta_sandbox::bwrap::active_markers_under(&self.inv.tree);
-                        engine
-                            .workspace()
-                            .engine_commit_excluding(
-                                &self.inv.tree,
-                                self.inv.run_id.as_str(),
-                                self.inv.node.as_str(),
-                                &format!("yunta: complete {}", self.inv.node.as_str()),
-                                &ignored_markers,
-                            )
-                            .map_err(|e| {
-                                ProtocolError::new(
+                        match engine.workspace().engine_commit_excluding(
+                            &self.inv.tree,
+                            self.inv.run_id.as_str(),
+                            self.inv.node.as_str(),
+                            &format!("yunta: complete {}", self.inv.node.as_str()),
+                            &ignored_markers,
+                            self.inv.repairing_integration,
+                        ) {
+                            Ok(commit) => commit,
+                            Err(err @ yunta_workspace::git::WorkspaceError::ConflictMarkers) => {
+                                if local_attempts < max_closing_attempts {
+                                    next_turn_prompt = err.to_string();
+                                    continue;
+                                }
+                                return Ok((
+                                    None,
+                                    Some(VisitOutcome::Failed(Failure::Merge {
+                                        conflicts: vec![err.to_string()],
+                                        broken_criteria: Vec::new(),
+                                    })),
+                                ));
+                            }
+                            Err(err) => {
+                                return Err(ProtocolError::new(
                                     ErrorCode::Internal,
                                     Some("workspace"),
-                                    e.to_string(),
-                                )
-                            })?
+                                    err.to_string(),
+                                ))
+                            }
+                        }
                     } else {
                         None
                     };

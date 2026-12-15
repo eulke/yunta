@@ -344,28 +344,6 @@ impl WorkspaceManager {
         Ok(path)
     }
 
-    /// Check only new conflict markers with Git's current marker size rules.
-    /// Whitespace policy belongs to the project's declared checks.
-    pub fn has_conflict_markers(&self, tree: &Path) -> Result<bool, WorkspaceError> {
-        match self.git.run(
-            tree,
-            &[
-                "-c",
-                "core.whitespace=-trailing-space,-space-before-tab",
-                "diff",
-                "--check",
-                "--no-ext-diff",
-                "--no-textconv",
-                "HEAD",
-                "--",
-            ],
-        ) {
-            Ok(_) => Ok(false),
-            Err(WorkspaceError::GitFailed { code: Some(2), .. }) => Ok(true),
-            Err(err) => Err(err),
-        }
-    }
-
     /// Merge the sibling head into the task commit, including files both tasks add.
     /// A mixed reset keeps all edits and conflicts available to the repair session.
     pub fn switch_task_base(
@@ -925,7 +903,7 @@ impl WorkspaceManager {
         node: &str,
         summary: &str,
     ) -> Result<Option<String>, WorkspaceError> {
-        self.engine_commit_excluding(tree, run_id, node, summary, &BTreeSet::new())
+        self.engine_commit_excluding(tree, run_id, node, summary, &BTreeSet::new(), false)
     }
 
     /// Creates an engine-attributed commit for all changes in `tree` while skipping
@@ -937,9 +915,11 @@ impl WorkspaceManager {
         node: &str,
         summary: &str,
         excluded_paths: &BTreeSet<String>,
+        repairing_integration: bool,
     ) -> Result<Option<String>, WorkspaceError> {
         let msg = format!("{summary}\n\nYunta-Run: {run_id}\nYunta-Node: {node}\n");
-        self.git.commit_all_excluding(tree, &msg, excluded_paths)
+        self.git
+            .commit_all_excluding(tree, &msg, excluded_paths, repairing_integration)
     }
 
     /// Integrates `task_commit` onto `run_tree` via cherry-pick, returning the integrated SHA.
@@ -1382,7 +1362,17 @@ mod tests {
                     .unwrap(),
                 tree
             );
-            assert!(wm.has_conflict_markers(&tree).unwrap());
+            assert!(matches!(
+                wm.engine_commit_excluding(
+                    &tree,
+                    "run",
+                    "task",
+                    "Unresolved",
+                    &BTreeSet::new(),
+                    true
+                ),
+                Err(WorkspaceError::ConflictMarkers)
+            ));
             let conflict = std::fs::read_to_string(tree.join("hello.txt")).unwrap();
             assert!(conflict.contains("task edit") && conflict.contains("sibling edit"));
             let added = std::fs::read_to_string(tree.join("shared.txt")).unwrap();
@@ -1396,7 +1386,19 @@ mod tests {
         for name in ["hello.txt", "shared.txt"] {
             std::fs::write(tree.join(name), "resolved  \n").unwrap();
         }
-        assert!(!wm.has_conflict_markers(&tree).unwrap());
+        // A mixed reset can leave a renamed conflict file untracked until staging.
+        let renamed = tree.join("renamed.txt");
+        std::fs::write(&renamed, "<<<<<<< HEAD\nA\n=======\nB\n>>>>>>> sibling\n").unwrap();
+        assert!(matches!(
+            wm.engine_commit_excluding(&tree, "run", "task", "Renamed", &BTreeSet::new(), true),
+            Err(WorkspaceError::ConflictMarkers)
+        ));
+        assert_eq!(wm.git.rev_parse(&tree, "HEAD").unwrap(), base);
+        std::fs::write(renamed, "A\nB\n").unwrap();
+        assert!(wm
+            .engine_commit_excluding(&tree, "run", "task", "Resolved", &BTreeSet::new(), true)
+            .unwrap()
+            .is_some());
     }
 
     #[test]
@@ -1457,7 +1459,7 @@ mod tests {
         assert!(audit.touched_protected.is_empty());
 
         let task_sha = wm
-            .engine_commit_excluding(&task_tree, "r1", "build", "add feature", &excluded)
+            .engine_commit_excluding(&task_tree, "r1", "build", "add feature", &excluded, false)
             .unwrap()
             .unwrap();
         #[cfg(unix)]

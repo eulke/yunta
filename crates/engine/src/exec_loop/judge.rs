@@ -565,6 +565,7 @@ pub async fn execute_run_command(
                     node.as_str(),
                     &format!("yunta: command {}", node.as_str()),
                     &ignored_markers,
+                    false,
                 )
                 .map_err(|e| {
                     ProtocolError::new(ErrorCode::Internal, Some("workspace"), e.to_string())
