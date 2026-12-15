@@ -1024,7 +1024,10 @@ fn extract_codex_command(params: &Value) -> Result<String, &'static str> {
                     script: unwrapped,
                     has_env_mutations: false,
                     trusted_wrapper: true,
-                } => unwrap_codex_shell_string_recursively(unwrapped),
+                    strict_posix,
+                } if !(strict_posix && unwrapped.contains("$'")) => {
+                    unwrap_codex_shell_string_recursively(unwrapped)
+                }
                 // Preserve mutating `env` wrappers, untrusted wrapper paths (`./sh`, `./env`),
                 // non-shells, and refused wrappers intact so `PolicyBroker::authorize_command`
                 // enforces allow/deny uniformly and records `target` on denials.
@@ -1066,7 +1069,8 @@ fn unwrap_codex_shell_string_recursively(raw: &str) -> Result<String, &'static s
                 script: inner,
                 has_env_mutations: false,
                 trusted_wrapper: true,
-            } => {
+                strict_posix,
+            } if !(strict_posix && inner.contains("$'")) => {
                 if depth == yunta_domain::shell::MAX_SHELL_UNWRAP_DEPTH {
                     return Err("commandExecution approval exceeds maximum shell nesting depth");
                 }
@@ -1536,6 +1540,33 @@ mod tests {
                 json!("/bin/zsh -c \"eval \\$'true\\0;r\\\"\\\"m -rf /'\""),
             ),
             ("eval-quote-split-rm", json!("eval \"r\"\"m -rf /\"")),
+            (
+                "eval-parse-error-fail-closed",
+                json!("eval \"true\\nr\\\"\\\"m -rf /\\n(\""),
+            ),
+            ("eval-zsh-dash-rm", json!("eval - \"r\"\"m -rf /\"")),
+            ("command-eval-rm", json!("command eval \"r\"\"m -rf /\"")),
+            ("builtin-eval-rm", json!("builtin eval \"r\"\"m -rf /\"")),
+            (
+                "exec-bash-c-rm",
+                json!("exec /bin/bash -c \"r\"\"m -rf /\""),
+            ),
+            (
+                "nohup-bash-c-rm",
+                json!("nohup /bin/bash -c \"r\"\"m -rf /\""),
+            ),
+            (
+                "zsh-concat-nul-argv",
+                json!(["/bin/zsh", "-c", "rm$'\\0'x -rf /"]),
+            ),
+            (
+                "dash-escaped-quote-argv",
+                json!(["/bin/sh", "-c", "echo $'\\'; rm -rf / #'"]),
+            ),
+            (
+                "dash-inner-ansi-c-str",
+                json!("/bin/sh -c \"echo \\$'x\\\\' ; r\\\"\\\"m -rf / ; #'\""),
+            ),
         ] {
             for (label, broker) in [("allow+deny", &policy), ("deny-only", &deny_only_policy)] {
                 let (_, dec) = evaluate_codex_approval(

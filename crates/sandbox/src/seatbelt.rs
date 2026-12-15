@@ -843,11 +843,42 @@ mod tests {
             .expect("abs_dir_dotdot");
         let abs_dir_conf = Confinement {
             protected: vec![abs_dir_dotdot],
-            ..conf
+            ..conf.clone()
         };
         assert!(matches!(
             wrap(&abs_dir_conf, Path::new("/bin/sh"), &[]),
             Err(SandboxError::ProtectedSymlinkEscape { .. })
         ));
+
+        // Raw `..` in `confinement.protected` must fail closed even when spelled through a
+        // host symlink alias to `tree` (before `relative_path_within_root` normalizes `..`).
+        let tree_alias = tmp.path().join("tree-alias");
+        std::os::unix::fs::symlink(&canon_tree, &tree_alias).expect("tree_alias");
+        let alias_dotdot_conf = Confinement {
+            tree: canon_tree.clone(),
+            writable: vec![canon_tree.clone()],
+            protected: vec![tree_alias.join("escape/../notes.md")],
+            ..conf.clone()
+        };
+        assert!(matches!(
+            wrap(&alias_dotdot_conf, Path::new("/bin/sh"), &[]),
+            Err(SandboxError::ProtectedSymlinkEscape { .. })
+        ));
+
+        // On case-insensitive macOS APFS, a direct single-hop in-tree symlink whose target
+        // differs only by case (`Notes.md` -> `notes.md`) must stay accepted via inode match.
+        let probe_upper = tree.join("NOTES.MD");
+        if std::fs::symlink_metadata(&probe_upper).is_ok() {
+            let case_link = tree.join("case-alias.md");
+            std::os::unix::fs::symlink(Path::new("Notes.md"), &case_link).expect("case link");
+            let case_conf = Confinement {
+                protected: vec![case_link],
+                ..conf
+            };
+            assert!(
+                wrap(&case_conf, Path::new("/bin/sh"), &[]).is_ok(),
+                "case-only in-tree single-hop symlink must stay permitted on case-insensitive APFS"
+            );
+        }
     }
 }

@@ -737,9 +737,18 @@ fn classify_and_acquire_protected_target(
         });
     }
     match std::fs::symlink_metadata(canon) {
-        Ok(meta) => Ok(ProtectedTargetState::Existing {
-            is_dir: meta.file_type().is_dir(),
-        }),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(SandboxError::ProtectedSymlinkEscape {
+                    path: canon.to_path_buf(),
+                    detail: "Linux bubblewrap cannot bind-mount a symlink entry read-only inside a writable root"
+                        .to_string(),
+                });
+            }
+            Ok(ProtectedTargetState::Existing {
+                is_dir: meta.file_type().is_dir(),
+            })
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             reg.insert(
                 canon.to_path_buf(),

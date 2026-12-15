@@ -293,42 +293,33 @@ pub fn verify_no_protected_symlink_escapes(confinement: &Confinement) -> Result<
     }
 
     for p in &confinement.protected {
-        // Reject raw `..` components inside any protected path rooted under a writable tree
-        // before lexical normalization can collapse `symlink/../file`.
-        for (raw_root, canon_root) in &roots {
-            let raw_rel = p
-                .strip_prefix(raw_root)
-                .ok()
-                .or_else(|| p.strip_prefix(canon_root).ok());
-            if let Some(rel_raw) = raw_rel {
-                if rel_raw
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir))
-                {
-                    return Err(SandboxError::ProtectedSymlinkEscape {
-                        path: p.clone(),
-                        detail: "protected path contains parent-dir traversal".to_string(),
-                    });
-                }
-            }
-        }
-        let mut best: Option<(&Path, PathBuf)> = None;
+        let mut best: Option<(&Path, &Path, PathBuf)> = None;
         for (raw_root, canon_root) in &roots {
             if let Some(rel) = relative_path_within_root(raw_root, canon_root, p) {
                 let replace = match &best {
                     None => true,
-                    Some((prev_root, _)) => {
+                    Some((_, prev_root, _)) => {
                         canon_root.components().count() > prev_root.components().count()
                     }
                 };
                 if replace {
-                    best = Some((canon_root.as_path(), rel));
+                    best = Some((raw_root.as_path(), canon_root.as_path(), rel));
                 }
             }
         }
-        let Some((canon_root, rel)) = best else {
+        let Some((raw_root, canon_root, rel)) = best else {
             continue;
         };
+        // Reject raw `..` components inside any protected path rooted under a writable tree
+        // before lexical normalization can collapse `symlink/../file`, including when `p`
+        // names the writable root through a host symlink alias (e.g. `/tmp` -> `/private/tmp`)
+        // or case-insensitive spelling.
+        if has_raw_parent_dir_under_root(p, raw_root, canon_root) {
+            return Err(SandboxError::ProtectedSymlinkEscape {
+                path: p.clone(),
+                detail: "protected path contains parent-dir traversal".to_string(),
+            });
+        }
 
         let comps: Vec<_> = rel.components().collect();
         let mut cur = canon_root.to_path_buf();
@@ -472,6 +463,48 @@ pub fn verify_no_protected_symlink_escapes(confinement: &Confinement) -> Result<
         }
     }
     Ok(())
+}
+
+/// Returns `true` if `p` contains a raw `..` component below `raw_root`/`canon_root` (even
+/// when `p` refers to the root via a host symlink alias or differing filesystem casing) or
+/// uses pre-root `..` traversal while aliasing a writable root.
+fn has_raw_parent_dir_under_root(p: &Path, raw_root: &Path, canon_root: &Path) -> bool {
+    if !p
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    if let Ok(rel) = p.strip_prefix(raw_root) {
+        return rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+    }
+    if let Ok(rel) = p.strip_prefix(canon_root) {
+        return rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+    }
+    // Walk raw leading components of `p` before any `..` to match symlinked or differently-cased
+    // root spellings (for example `/tmp/tree/escape/../notes.md` when `canon_root` is
+    // `/private/tmp/tree`).
+    let mut prefix = PathBuf::new();
+    let mut comps = p.components();
+    while let Some(comp) = comps.next() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            // `..` occurred before matching `canon_root`: fail closed rather than normalizing.
+            return true;
+        }
+        prefix.push(comp.as_os_str());
+        let matches_root = same_filesystem_entry(&prefix, canon_root)
+            || std::fs::canonicalize(&prefix)
+                .ok()
+                .is_some_and(|c| c == canon_root);
+        if matches_root {
+            return comps.any(|c| matches!(c, std::path::Component::ParentDir));
+        }
+    }
+    true
 }
 
 /// Checks whether `a` and `b` denote the same filesystem entry (falling back to `(dev, ino)`
