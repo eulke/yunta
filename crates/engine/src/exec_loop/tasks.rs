@@ -677,7 +677,7 @@ pub async fn execute_run_tasks(
                                                     task_tree,
                                                     task,
                                                     accepted_spec.as_ref(),
-                                                    false,
+                                                    ProofCheckout::Fresh,
                                                 ) {
                                                     if let Some(open) = live_session.take() {
                                                         // best-effort: release the task after a rejected proof.
@@ -885,13 +885,20 @@ pub(crate) fn task_tree_label(plan: u64, node: &NodePath, task: &TaskId) -> Stri
     crate::workflows::sha256_hex(format!("{plan}/{node}/{task}").as_bytes())
 }
 
-/// A fresh checkout can contain the tracked predecessor of a proof. Replace it
-/// atomically without following links. A saved proof must still match the spec.
+enum ProofCheckout<'a> {
+    Fresh,
+    /// TaskStarted is durable but the initial base check can precede proof installation.
+    Preparing(&'a yunta_workspace::git::HermeticGit, &'a str),
+    Resuming,
+}
+
+/// Replace tracked predecessors atomically. Once a provider sees the proofs,
+/// existing files must match the accepted spec.
 fn materialize_proofs(
     tree: &Path,
     task: &TaskItem,
     spec: Option<&SpecDocument>,
-    restored: bool,
+    checkout: ProofCheckout<'_>,
 ) -> Result<Vec<PathBuf>, ProtocolError> {
     use std::io::Write;
     let Some(proofs) = spec.and_then(|s| s.tasks.get(&task.id)) else {
@@ -908,34 +915,40 @@ fn materialize_proofs(
             ));
         }
         let target = crate::workflows::ensure_no_symlink_escape_relpath(tree, &file.path)?;
-        if restored && target.try_exists().map_err(io_err)? {
-            if crate::workflows::read_confined_text_file(tree, &file.path)? != file.content {
+        if !matches!(checkout, ProofCheckout::Fresh) && target.try_exists().map_err(io_err)? {
+            let current = crate::workflows::read_confined_text_file(tree, &file.path)?;
+            if current == file.content {
+                protected.push(target);
+                continue;
+            }
+            if !matches!(checkout, ProofCheckout::Preparing(git, base)
+                if git.show_file_at_rev(tree, base, &file.path).is_ok_and(|prior| prior == current))
+            {
                 return Err(ProtocolError::refused(
                     "protected",
                     format!("restore the accepted proof at {}", file.path),
                 ));
             }
-        } else {
-            let parent = target
-                .parent()
-                .ok_or_else(|| ProtocolError::invalid("proof", "missing proof parent"))?;
-            std::fs::create_dir_all(parent).map_err(io_err)?;
-            let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(io_err)?;
-            tmp.write_all(file.content.as_bytes()).map_err(io_err)?;
-            #[cfg(unix)]
-            if target.try_exists().map_err(io_err)? {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = target
-                    .symlink_metadata()
-                    .map_err(io_err)?
-                    .permissions()
-                    .mode();
-                tmp.as_file()
-                    .set_permissions(std::fs::Permissions::from_mode(mode & 0o777))
-                    .map_err(io_err)?;
-            }
-            tmp.persist(&target).map_err(|err| io_err(err.error))?;
         }
+        let parent = target
+            .parent()
+            .ok_or_else(|| ProtocolError::invalid("proof", "missing proof parent"))?;
+        std::fs::create_dir_all(parent).map_err(io_err)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(io_err)?;
+        tmp.write_all(file.content.as_bytes()).map_err(io_err)?;
+        #[cfg(unix)]
+        if target.try_exists().map_err(io_err)? {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = target
+                .symlink_metadata()
+                .map_err(io_err)?
+                .permissions()
+                .mode();
+            tmp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(mode & 0o777))
+                .map_err(io_err)?;
+        }
+        tmp.persist(&target).map_err(|err| io_err(err.error))?;
         protected.push(target);
     }
     Ok(protected)
@@ -1105,12 +1118,21 @@ async fn run_single_plan_task(
     }
 
     let parked_resume = find_parked_resume_candidate(plan_events, node, Some(&task.id));
-    let spec_protected_files = materialize_proofs(
-        tree,
-        task,
-        accepted_spec,
-        restored_tree || parked_resume.is_some(),
-    )?;
+    let checkout = if !restored_tree && parked_resume.is_none() {
+        ProofCheckout::Fresh
+    } else if parked_resume.is_some()
+        || plan_events.iter().any(|event| {
+            matches!(
+                &event.body, EventBody::SessionOpened { node: n, task: owner, .. }
+                    if n == node && owner.as_ref().is_none_or(|id| id == &task.id)
+            )
+        })
+    {
+        ProofCheckout::Resuming
+    } else {
+        ProofCheckout::Preparing(engine.workspace().git(), base_commit)
+    };
+    let spec_protected_files = materialize_proofs(tree, task, accepted_spec, checkout)?;
 
     let prompt_body = load_and_render_prompt(
         engine,
@@ -1405,16 +1427,40 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        materialize_proofs(tree, &task, Some(&spec), false).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let git = yunta_workspace::git::HermeticGit::new(home.path().to_owned()).unwrap();
+        git.run(tree, &["init", "-b", "main"]).unwrap();
+        let base = git
+            .commit_all(tree, "Track the original proof")
+            .unwrap()
+            .unwrap();
+        materialize_proofs(tree, &task, Some(&spec), ProofCheckout::Fresh).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), proof.content);
+        git.run(tree, &["restore", "--", &proof.path]).unwrap();
+        assert!(materialize_proofs(tree, &task, Some(&spec), ProofCheckout::Resuming).is_err());
+        materialize_proofs(
+            tree,
+            &task,
+            Some(&spec),
+            ProofCheckout::Preparing(&git, &base),
+        )
+        .unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), proof.content);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o755);
         }
-        materialize_proofs(tree, &task, Some(&spec), true).unwrap();
+        materialize_proofs(tree, &task, Some(&spec), ProofCheckout::Resuming).unwrap();
         std::fs::write(&path, "unexpected edit").unwrap();
-        assert!(materialize_proofs(tree, &task, Some(&spec), true).is_err());
+        assert!(materialize_proofs(tree, &task, Some(&spec), ProofCheckout::Resuming).is_err());
+        assert!(materialize_proofs(
+            tree,
+            &task,
+            Some(&spec),
+            ProofCheckout::Preparing(&git, &base)
+        )
+        .is_err());
         assert_eq!(std::fs::read_to_string(path).unwrap(), "unexpected edit");
     }
 }

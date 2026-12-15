@@ -8,7 +8,7 @@ use std::io;
 use std::os::unix::fs::{symlink, MetadataExt};
 use std::path::Path;
 
-use crate::env::{is_loader_injection_var, is_secret_shaped_var};
+use crate::env::allows_cache_binding;
 
 pub(super) fn configure(
     env: &mut BTreeMap<String, String>,
@@ -35,8 +35,7 @@ pub(super) fn configure(
         if !entry.file_type()?.is_dir()
             || !name.starts_with(|c: char| c.is_ascii_alphabetic())
             || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            || is_loader_injection_var(&name)
-            || is_secret_shaped_var(&name)
+            || !allows_cache_binding(&name)
         {
             return Err(invalid(&source));
         }
@@ -99,6 +98,7 @@ mod tests {
         assert!(env.is_empty());
         fs::create_dir_all(templates.join("TOOL_HOME/index")).unwrap();
         fs::create_dir(templates.join("OTHER_CACHE")).unwrap();
+        fs::create_dir(templates.join("npm_config_cache")).unwrap();
         let seed = templates.join("TOOL_HOME/index/state");
         fs::write(&seed, "clean").unwrap();
         symlink(
@@ -107,6 +107,7 @@ mod tests {
         )
         .unwrap();
         let guard = configure(&mut env, home, &templates).unwrap();
+        assert!(Path::new(env.get("npm_config_cache").unwrap()).is_dir());
         let first = Path::new(env.get("TOOL_HOME").unwrap());
         assert!(first.starts_with(home.canonicalize().unwrap()));
         assert_eq!(
@@ -133,6 +134,10 @@ mod tests {
     fn rejects_redirected_or_sensitive_templates() {
         for key in [
             "LD_PRELOAD",
+            "YUNTA_SOCKET",
+            "No_Proxy",
+            "https_proxy",
+            "GIT_CONFIG_PARAMETERS",
             "TOOL_TOKEN",
             "../outside",
             "TOOL_HOME",
