@@ -678,6 +678,7 @@ impl HermeticGit {
                 "--no-color",
                 "--no-ext-diff",
                 "--no-textconv",
+                "--text",
                 "-U0",
                 "-G^<+ HEAD",
                 "HEAD",

@@ -1427,7 +1427,7 @@ mod tests {
         let wm = WorkspaceManager::new(repo.clone(), dir.path().join("trees")).unwrap();
         std::fs::write(
             repo.join(".gitattributes"),
-            "shared.txt conflict-marker-size=10\n",
+            "shared.txt conflict-marker-size=10\nrenamed.txt -diff\n",
         )
         .unwrap();
         let from = wm
