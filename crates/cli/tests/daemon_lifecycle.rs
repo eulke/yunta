@@ -256,13 +256,17 @@ async fn concurrent_auto_starts_converge_on_single_daemon_and_sigterm_cleans_up(
 
     // Launch 3 concurrent CLI calls against a cold socket: kernel lock converges on 1 daemon.
     let mut handles = Vec::new();
-    for _ in 0..3 {
+    for index in 0..3 {
+        // A concurrently spawned daemon can inherit a sibling's output pipe
+        // on macOS. Capture each client independently so exit suffices to read it.
+        let stdout = tmp.path().join(format!("client-{index}.out"));
+        let stderr = tmp.path().join(format!("client-{index}.err"));
         let bin = yunta_bin();
         let sock_c = sock.clone();
         let repo_c = repo.clone();
         let home_c = home.clone();
         handles.push(tokio::task::spawn_blocking(move || {
-            Command::new(bin)
+            let status = Command::new(bin)
                 .args([
                     "--json",
                     "--socket",
@@ -273,8 +277,16 @@ async fn concurrent_auto_starts_converge_on_single_daemon_and_sigterm_cleans_up(
                 .current_dir(&repo_c)
                 .env("HOME", &home_c)
                 .env("YUNTA_DAEMON_IDLE_EXIT", "5m")
-                .output()
-                .expect("spawn yunta")
+                .stdin(Stdio::null())
+                .stdout(std::fs::File::create(&stdout).unwrap())
+                .stderr(std::fs::File::create(&stderr).unwrap())
+                .status()
+                .expect("spawn yunta");
+            std::process::Output {
+                status,
+                stdout: std::fs::read(stdout).unwrap(),
+                stderr: std::fs::read(stderr).unwrap(),
+            }
         }));
     }
 

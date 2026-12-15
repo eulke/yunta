@@ -155,6 +155,9 @@ pub enum ExprError {
     Parse { pos: usize, message: String },
     #[error("expression type error: {0}")]
     Type(String),
+    /// An excluded producer has no value for a strict operator.
+    #[error("expression operand is absent")]
+    AbsentOperand,
     #[error("expression evaluation error: {0}")]
     Eval(String),
 }
@@ -1215,31 +1218,31 @@ pub fn eval_expr(expr: &Expr, env: &dyn ValueEnv) -> Result<Option<ExprValue>, E
         Expr::Lit(Literal::Int(i)) => Ok(Some(ExprValue::Int(*i))),
         Expr::Lit(Literal::Str(s)) => Ok(Some(ExprValue::Text(s.clone()))),
         Expr::Ref(path) => Ok(env.get_ref(path)),
-        Expr::Not(inner) => match eval_expr(inner, env)? {
+        Expr::Not(inner) => match eval_operand(inner, env)? {
             None => Ok(None),
             Some(ExprValue::Bool(b)) => Ok(Some(ExprValue::Bool(!b))),
             Some(_) => Err(ExprError::Eval("`!` requires a boolean".to_string())),
         },
-        Expr::And(a, b) => match eval_expr(a, env)? {
+        Expr::And(a, b) => match eval_operand(a, env)? {
             Some(ExprValue::Bool(false)) => Ok(Some(ExprValue::Bool(false))),
-            Some(ExprValue::Bool(true)) => eval_expr(b, env),
-            None => match eval_expr(b, env)? {
+            Some(ExprValue::Bool(true)) => eval_operand(b, env),
+            None => match eval_operand(b, env)? {
                 Some(ExprValue::Bool(false)) => Ok(Some(ExprValue::Bool(false))),
                 _ => Ok(None),
             },
             Some(_) => Err(ExprError::Eval("`&&` requires booleans".to_string())),
         },
-        Expr::Or(a, b) => match eval_expr(a, env)? {
+        Expr::Or(a, b) => match eval_operand(a, env)? {
             Some(ExprValue::Bool(true)) => Ok(Some(ExprValue::Bool(true))),
-            Some(ExprValue::Bool(false)) => eval_expr(b, env),
-            None => match eval_expr(b, env)? {
+            Some(ExprValue::Bool(false)) => eval_operand(b, env),
+            None => match eval_operand(b, env)? {
                 Some(ExprValue::Bool(true)) => Ok(Some(ExprValue::Bool(true))),
                 _ => Ok(None),
             },
             Some(_) => Err(ExprError::Eval("`||` requires booleans".to_string())),
         },
         Expr::Cmp { op, left, right } => {
-            let (Some(l), Some(r)) = (eval_expr(left, env)?, eval_expr(right, env)?) else {
+            let (Some(l), Some(r)) = (eval_operand(left, env)?, eval_operand(right, env)?) else {
                 return Ok(None);
             };
             let res = match (op, l, r) {
@@ -1262,9 +1265,17 @@ pub fn eval_expr(expr: &Expr, env: &dyn ValueEnv) -> Result<Option<ExprValue>, E
             Ok(Some(ExprValue::Bool(res)))
         }
         Expr::InList { left, items } => {
-            let Some(val) = eval_expr(left, env)? else {
+            let Some(val) = eval_operand(left, env)? else {
                 return Ok(None);
             };
+            if !matches!(
+                val,
+                ExprValue::Text(_) | ExprValue::Int(_) | ExprValue::Bool(_)
+            ) {
+                return Err(ExprError::Eval(
+                    "membership requires a present scalar".to_string(),
+                ));
+            }
             let found = items.iter().any(|item| match (&val, item) {
                 (ExprValue::Text(s), Literal::Str(t)) => s == t,
                 (ExprValue::Int(a), Literal::Int(b)) => a == b,
@@ -1274,6 +1285,15 @@ pub fn eval_expr(expr: &Expr, env: &dyn ValueEnv) -> Result<Option<ExprValue>, E
             Ok(Some(ExprValue::Bool(found)))
         }
         Expr::Call { name, args } => eval_call(name, args, env),
+    }
+}
+
+/// Only `present` and `coalesce` explicitly consume absent values. Propagate
+/// other absences separately from invalid runtime arguments such as bad globs.
+fn eval_operand(expr: &Expr, env: &dyn ValueEnv) -> Result<Option<ExprValue>, ExprError> {
+    match eval_expr(expr, env)? {
+        Some(ExprValue::Absent) => Err(ExprError::AbsentOperand),
+        value => Ok(value),
     }
 }
 
@@ -1314,7 +1334,7 @@ fn eval_call(
             let Some(arg) = args.first() else {
                 return Err(ExprError::Eval("`count` expects 1 argument".to_string()));
             };
-            match eval_expr(arg, env)? {
+            match eval_operand(arg, env)? {
                 None => Ok(None),
                 Some(ExprValue::DocumentCount(n)) => Ok(Some(ExprValue::Int(n))),
                 Some(ExprValue::Paths(v) | ExprValue::ListText(v)) => Ok(Some(ExprValue::Int(
@@ -1329,7 +1349,7 @@ fn eval_call(
             let Some(arg) = args.first() else {
                 return Err(ExprError::Eval("`open` expects 1 argument".to_string()));
             };
-            let Some(ExprValue::Text(sev_s)) = eval_expr(arg, env)? else {
+            let Some(ExprValue::Text(sev_s)) = eval_operand(arg, env)? else {
                 return Ok(None);
             };
             let sev = FindingSeverity::parse(&sev_s)
@@ -1340,7 +1360,7 @@ fn eval_call(
             let (Some(a), Some(b)) = (args.first(), args.get(1)) else {
                 return Err(ExprError::Eval("`matches` expects 2 arguments".to_string()));
             };
-            let (Some(va), Some(vb)) = (eval_expr(a, env)?, eval_expr(b, env)?) else {
+            let (Some(va), Some(vb)) = (eval_operand(a, env)?, eval_operand(b, env)?) else {
                 return Ok(None);
             };
             let (ExprValue::Paths(paths), ExprValue::Text(pat)) = (va, vb) else {
@@ -1374,7 +1394,7 @@ fn eval_call(
                     "`slug` expects 1 or 2 arguments".to_string(),
                 ));
             };
-            let Some(va) = eval_expr(a, env)? else {
+            let Some(va) = eval_operand(a, env)? else {
                 return Ok(None);
             };
             let ExprValue::Text(s) = va else {
@@ -1383,7 +1403,7 @@ fn eval_call(
                 ));
             };
             let max_len = if let Some(b) = args.get(1) {
-                let Some(vb) = eval_expr(b, env)? else {
+                let Some(vb) = eval_operand(b, env)? else {
                     return Ok(None);
                 };
                 let ExprValue::Int(n) = vb else {
@@ -1401,7 +1421,7 @@ fn eval_call(
             let Some(a) = args.first() else {
                 return Err(ExprError::Eval("expected 1 argument".to_string()));
             };
-            let Some(ExprValue::Text(s)) = eval_expr(a, env)? else {
+            let Some(ExprValue::Text(s)) = eval_operand(a, env)? else {
                 return Ok(None);
             };
             let res = match name {
@@ -1418,7 +1438,7 @@ fn eval_call(
                 ));
             };
             let (Some(ExprValue::Text(s)), Some(ExprValue::Int(n))) =
-                (eval_expr(a, env)?, eval_expr(b, env)?)
+                (eval_operand(a, env)?, eval_operand(b, env)?)
             else {
                 return Ok(None);
             };
@@ -1430,9 +1450,11 @@ fn eval_call(
             let (Some(a), Some(b), Some(c)) = (args.first(), args.get(1), args.get(2)) else {
                 return Err(ExprError::Eval("`replace` expects 3 arguments".to_string()));
             };
-            let (Some(ExprValue::Text(s)), Some(ExprValue::Text(from)), Some(ExprValue::Text(to))) =
-                (eval_expr(a, env)?, eval_expr(b, env)?, eval_expr(c, env)?)
-            else {
+            let (Some(ExprValue::Text(s)), Some(ExprValue::Text(from)), Some(ExprValue::Text(to))) = (
+                eval_operand(a, env)?,
+                eval_operand(b, env)?,
+                eval_operand(c, env)?,
+            ) else {
                 return Ok(None);
             };
             Ok(Some(ExprValue::Text(s.replace(&from, &to))))
@@ -1443,9 +1465,11 @@ fn eval_call(
                     "`regex_extract` expects 3 arguments".to_string(),
                 ));
             };
-            let (Some(ExprValue::Text(s)), Some(ExprValue::Text(pat)), Some(ExprValue::Int(grp))) =
-                (eval_expr(a, env)?, eval_expr(b, env)?, eval_expr(c, env)?)
-            else {
+            let (Some(ExprValue::Text(s)), Some(ExprValue::Text(pat)), Some(ExprValue::Int(grp))) = (
+                eval_operand(a, env)?,
+                eval_operand(b, env)?,
+                eval_operand(c, env)?,
+            ) else {
                 return Ok(None);
             };
             let grp_idx = usize::try_from(grp).unwrap_or(0);
@@ -1459,7 +1483,7 @@ fn eval_call(
                     "`contains` expects 2 arguments".to_string(),
                 ));
             };
-            let (Some(va), Some(vb)) = (eval_expr(a, env)?, eval_expr(b, env)?) else {
+            let (Some(va), Some(vb)) = (eval_operand(a, env)?, eval_operand(b, env)?) else {
                 return Ok(None);
             };
             let (ExprValue::ListText(list) | ExprValue::Paths(list), ExprValue::Text(item)) =

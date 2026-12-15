@@ -683,6 +683,9 @@ pub struct ProviderStatusView {
     pub available: bool,
     pub hosts: Vec<String>,
     pub loopback_ipc: bool,
+    /// Requested runner models grouped by the CLI that handles each profile.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runner_models: BTreeMap<String, yunta_domain::config::ModelSelection>,
 }
 
 /// How a provider's model catalog was obtained.

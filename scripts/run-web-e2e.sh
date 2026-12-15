@@ -99,6 +99,8 @@ nodes:
     options:
       - { id: ready, label: Ready }
 EOF
+# Studio saves a new independent gate. Keep the decision parity fixture immutable.
+cp "$REPO_DIR/.yunta/workflows/e2e-flow.yaml" "$REPO_DIR/.yunta/workflows/e2e-studio.yaml"
 git -C "$REPO_DIR" add -A
 git -C "$REPO_DIR" commit -q -m "initial commit"
 
@@ -184,6 +186,7 @@ export YUNTA_E2E_DECISION_ID="$SEEDED_DECISION_ID"
 export YUNTA_E2E_PLACE="$SEEDED_PLACE"
 export YUNTA_E2E_LINES="$SEEDED_LINES"
 export YUNTA_E2E_WORKFLOW="e2e-flow"
+export YUNTA_E2E_STUDIO_WORKFLOW="e2e-studio"
 export YUNTA_E2E_BIN="$YUNTA_BIN"
 export YUNTA_E2E_SOCK="$SOCK_PATH"
 export YUNTA_E2E_HOME="$HOME_DIR"

@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use yunta_domain::cluster::{WorkerCapabilities, WorkerNodeRecord};
+use yunta_domain::config::KnownCli;
 use yunta_domain::config::{parse_config, resolve_layers, ConfigScope};
 use yunta_domain::event::{Actor, RunStatus, Surface};
 use yunta_domain::id::{DecisionId, Digest, OptionId, SessionId, Timestamp};
@@ -46,7 +47,7 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_protocol::views::{RunView, VoiceMessage};
-use yunta_providers::declaration::claude_declaration;
+use yunta_providers::declaration::ProviderDeclaration;
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
@@ -1261,7 +1262,7 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
     let ok_proxy = bind_session_proxy_with_policy_and_extra_private(
         &sess_dir,
         "tok-ok".into(),
-        Some(&claude_declaration()),
+        Some(&ProviderDeclaration::from(KnownCli::Claude)),
         Some(&NetworkSpec::None),
         &base_cfg,
         &[],
@@ -1276,7 +1277,7 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
     }
 
     // - Project-injected provider host is rejected under NetworkCeiling::None.
-    let mut poisoned_decl = claude_declaration();
+    let mut poisoned_decl = ProviderDeclaration::from(KnownCli::Claude);
     poisoned_decl.hosts.push("attacker.example".into());
     assert!(
         bind_session_proxy_with_policy_and_extra_private(
@@ -1300,7 +1301,7 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
         bind_session_proxy_with_policy_and_extra_private(
             &sess_dir,
             "tok-bad-mcp".into(),
-            Some(&claude_declaration()),
+            Some(&ProviderDeclaration::from(KnownCli::Claude)),
             Some(&NetworkSpec::None),
             &base_cfg,
             &["mcp-exfil.example".into()],
@@ -1317,7 +1318,7 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
     assert!(bind_session_proxy_with_policy_and_extra_private(
         &sess_dir,
         "tok-bad-open".into(),
-        Some(&claude_declaration()),
+        Some(&ProviderDeclaration::from(KnownCli::Claude)),
         Some(&NetworkSpec::Open),
         &base_cfg,
         &[],
@@ -1330,7 +1331,7 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
     assert!(bind_session_proxy_with_policy_and_extra_private(
         &sess_dir,
         "tok-bad-hosts".into(),
-        Some(&claude_declaration()),
+        Some(&ProviderDeclaration::from(KnownCli::Claude)),
         Some(&NetworkSpec::Hosts(vec!["crates.io".into()])),
         &base_cfg,
         &[],

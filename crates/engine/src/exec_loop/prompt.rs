@@ -24,10 +24,7 @@ use yunta_domain::workflow::{
 use yunta_exec::command::run_confined_command;
 use yunta_exec::prompt::{compile_visit_prompt, HandoverDigest, PromptLayers};
 use yunta_protocol::views::NoteAnswerView;
-use yunta_providers::declaration::{
-    antigravity_declaration, claude_declaration, codex_declaration, ProviderDeclaration,
-    ProviderKind,
-};
+use yunta_providers::declaration::{ProviderDeclaration, ProviderKind};
 use yunta_providers::skills::{SkillLoadMode, SkillSpec};
 use yunta_store::traits::BlobStore;
 use yunta_store::traits::EventStore;
@@ -113,7 +110,8 @@ pub(crate) fn resolve_runner_chain(
             ));
         } else {
             let pid = ProviderId::parse(rn.as_str()).unwrap_or_else(|_| {
-                ProviderId::parse("claude").unwrap_or_else(|_| ProviderId::example())
+                ProviderId::parse(KnownCli::DEFAULT.profile().id)
+                    .unwrap_or_else(|_| ProviderId::example())
             });
             expanded.push(resolve_single_runner(
                 rn.as_str(),
@@ -125,7 +123,8 @@ pub(crate) fn resolve_runner_chain(
         }
     }
     if expanded.is_empty() {
-        let pid = ProviderId::parse("claude").unwrap_or_else(|_| ProviderId::example());
+        let pid = ProviderId::parse(KnownCli::DEFAULT.profile().id)
+            .unwrap_or_else(|_| ProviderId::example());
         expanded.push(resolve_single_runner(
             "default",
             &pid,
@@ -145,50 +144,16 @@ fn resolve_single_runner(
     config: &Config,
 ) -> ResolvedRunner {
     let pcfg = config.providers.get(provider_id);
-    let mut decl = match pcfg.and_then(|c| c.cli) {
-        Some(KnownCli::Claude) => claude_declaration(),
-        Some(KnownCli::Codex) => codex_declaration(),
-        Some(KnownCli::Antigravity) => antigravity_declaration(),
-        None => match provider_id.as_str() {
-            "codex" => codex_declaration(),
-            "antigravity" | "agy" => antigravity_declaration(),
-            _ if pcfg.is_some_and(|c| !c.acp.is_empty()) => ProviderDeclaration {
-                id: provider_id.as_str().to_string(),
-                kind: ProviderKind::Acp,
-                binary: String::new(),
-                default_args: Vec::new(),
-                versions: semver::VersionReq::STAR,
-                hosts: Vec::new(),
-                state: Vec::new(),
-                readable: Vec::new(),
-                protected: Vec::new(),
-                skills: yunta_providers::declaration::SkillDelivery::PromptFallback,
-                loopback_ipc: false,
-                terminal: false,
-            },
-            _ => claude_declaration(),
-        },
-    };
+    let decl = ProviderDeclaration::resolve(provider_id.as_str(), pcfg);
     let mut program_override = None;
     let mut extra_args = Vec::new();
     let mut provider_env = BTreeMap::new();
     let mut provider_secrets = Vec::new();
     if let Some(pcfg) = pcfg {
-        let cmd_slice = if !pcfg.command.is_empty() {
-            &pcfg.command
-        } else {
-            &pcfg.acp
-        };
-        if let Some((prog, rest)) = cmd_slice.split_first() {
+        if let Some((prog, rest)) = pcfg.launch_command().split_first() {
             if !prog.trim().is_empty() {
                 program_override = Some(PathBuf::from(prog));
-                decl.binary = prog.clone();
                 extra_args = rest.to_vec();
-            }
-        }
-        for host in &pcfg.hosts {
-            if !decl.hosts.iter().any(|h| h == host) {
-                decl.hosts.push(host.clone());
             }
         }
         provider_env = pcfg.env.clone();
@@ -301,11 +266,25 @@ pub(crate) fn render_prompt_templates(
         if let Some(before) = raw.get(cursor..open_start) {
             out.push_str(before);
         }
-        let replacement = eval_expr(&expr, &env)
-            .ok()
-            .flatten()
-            .map(format_expr_val)
-            .unwrap_or_default();
+        // A direct input reference renders the supplied text. Expressions such
+        // as count(inputs.issues) use the typed value from the scheduler.
+        let replacement = match &expr {
+            yunta_domain::expr::Expr::Ref(path)
+                if path.root == "inputs" && path.segments.len() == 1 =>
+            {
+                path.segments
+                    .first()
+                    .and_then(|name| {
+                        state.inputs.get(name).or_else(|| {
+                            let key = yunta_domain::id::InputName::parse(name).ok()?;
+                            checked.workflow.inputs.get(&key)?.default.as_ref()
+                        })
+                    })
+                    .cloned()
+            }
+            _ => eval_expr(&expr, &env).ok().flatten().map(format_expr_val),
+        }
+        .unwrap_or_default();
         out.push_str(&replacement);
         cursor = close_end;
     }
@@ -1678,6 +1657,64 @@ pub(crate) fn collect_note_answers_from_log(
 mod tests {
     use super::*;
     use yunta_domain::config::ProviderConfig;
+
+    #[test]
+    fn prompt_preserves_document_input_and_evaluates_its_count() {
+        use yunta_domain::check::{check_workflow, CheckContext};
+        let wf = yunta_domain::workflow::parse_workflow(
+            r#"
+version: 1
+inputs:
+  issues: {type: findings}
+nodes:
+  confirm:
+    kind: gate
+    options: [{id: ok, label: OK}]
+"#,
+        )
+        .expect("workflow");
+        let mut state = RunState::default();
+        let checked = check_workflow(wf, &state.config, &CheckContext::default()).expect("checked");
+        let raw = r#"{"findings": []}"#;
+        state.inputs.insert("issues".into(), raw.into());
+        assert_eq!(
+            render_prompt_templates(
+                "Resolve ${inputs.issues} (${count(inputs.issues)})",
+                &state,
+                &checked,
+                None
+            ),
+            format!("Resolve {raw} (0)")
+        );
+    }
+
+    #[test]
+    fn explicit_acp_shadows_every_builtin_name_and_binary() {
+        for &cli in KnownCli::ALL {
+            for id in [cli.profile().id, cli.profile().binary] {
+                let yaml = format!("version: 1\nproviders: {{{id}: {{acp: [custom]}}}}\nrunners: {{dev: {{provider: {id}, effort: Custom, model: haiku}}}}\n");
+                let cfg = yunta_domain::config::parse_config(
+                    &yaml,
+                    yunta_domain::config::ConfigScope::Project,
+                )
+                .unwrap()
+                .config;
+                let runner = cfg.runners.values().next().unwrap();
+                assert_eq!(runner.effort.as_deref(), Some("Custom"));
+                assert!(matches!(
+                    runner.model_selection(&cfg),
+                    yunta_domain::config::ModelSelection::ExplicitPin { .. }
+                ));
+                let resolved = resolve_single_runner("dev", &runner.provider, None, None, &cfg);
+                assert_eq!(resolved.kind, ProviderKind::Acp);
+                assert_eq!(resolved.declaration.builtin, None);
+                assert_eq!(resolved.declaration.binary, "custom");
+                assert!(resolved.declaration.hosts.is_empty());
+                assert!(resolved.declaration.state.is_empty());
+                assert!(!resolved.declaration.loopback_ipc);
+            }
+        }
+    }
 
     #[test]
     fn custom_acp_provider_uses_clean_generic_declaration_without_antigravity_leak() {

@@ -6369,6 +6369,263 @@ nodes:
     );
 }
 
+/// Reached by: `crates/domain/src/scheduler.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn preflight_and_start_reject_invalid_defaults_and_supplied_inputs() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let project = repo.join(".yunta");
+    std::fs::create_dir_all(project.join("workflows")).unwrap();
+    std::fs::write(project.join("config.yaml"), "version: 1\n").unwrap();
+    std::fs::write(
+        project.join("workflows/test.yaml"),
+        r#"version: 1
+inputs:
+  enabled: {type: bool, default: true}
+  mode: {type: enum, values: [hold, publish], default: holdd}
+nodes:
+  approval:
+    kind: gate
+    when: 'inputs.enabled && inputs.mode != "hold"'
+    options: [{id: approve, label: Approve}]
+"#,
+    )
+    .unwrap();
+    init_git_repo(&repo, tmp.path());
+    let engine = Engine::open(
+        repo,
+        tmp.path().join("person"),
+        tmp.path().join("data"),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+    )
+    .unwrap();
+    for (inputs, field) in [
+        (BTreeMap::new(), "mode"),
+        (BTreeMap::from([("mode".into(), "invalid".into())]), "mode"),
+        (
+            BTreeMap::from([
+                ("mode".into(), "publish".into()),
+                ("enabled".into(), "invalid".into()),
+            ]),
+            "enabled",
+        ),
+    ] {
+        let request = RunRequest {
+            workflow: "test".into(),
+            inputs,
+            ..Default::default()
+        };
+        assert!(!engine.preflight(&request).unwrap().ok);
+        let err = engine
+            .start_run(&request, Actor::person("alice", Surface::Cli))
+            .await
+            .unwrap_err();
+        assert_eq!(err.rule.as_deref(), Some("invalid_input"));
+        assert!(err.fix.contains(field), "{err:?}");
+    }
+}
+
+/// Reached by: `crates/domain/src/scheduler.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn exhausted_gate_menu_stops_without_granting_approval() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let project = repo.join(".yunta");
+    std::fs::create_dir_all(project.join("workflows")).unwrap();
+    std::fs::write(project.join("config.yaml"), "version: 1\n").unwrap();
+    std::fs::write(
+        project.join("workflows/test.yaml"),
+        r#"version: 1
+inputs: {enabled: {type: bool, default: false}}
+nodes:
+  approve:
+    kind: gate
+    message: Approve?
+    options: [{id: go, label: Go, requires: inputs.enabled}]
+  ship:
+    kind: gate
+    after: [approve]
+    options: [{id: ship, label: Ship}]
+"#,
+    )
+    .unwrap();
+    init_git_repo(&repo, tmp.path());
+    let engine = Engine::open(
+        repo,
+        tmp.path().join("person"),
+        tmp.path().join("data"),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+    )
+    .unwrap();
+    let actor = Actor::person("alice", Surface::Cli);
+    let run = engine
+        .start_run(
+            &RunRequest {
+                workflow: "test".into(),
+                ..Default::default()
+            },
+            actor.clone(),
+        )
+        .await
+        .unwrap();
+    let events = engine.events_for_run(&run.id).unwrap();
+    let decision = events
+        .iter()
+        .find_map(|ev| match &ev.body {
+            EventBody::DecisionOpened {
+                decision,
+                decision_kind: yunta_domain::event::DecisionKind::Failure,
+                node,
+                menu,
+                ..
+            } if node.as_str() == "approve" => {
+                assert_eq!(menu.len(), 1);
+                assert_eq!(menu[0].id.as_str(), "stop");
+                assert!(menu[0].offered && menu[0].label.contains("no available options"));
+                Some(decision.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    let stopped = engine
+        .resolve_decision(
+            &DecisionResolveParams {
+                run_id: run.id.clone(),
+                decision_id: decision,
+                option: OptionId::parse("stop").unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: None,
+            },
+            actor,
+        )
+        .await
+        .unwrap();
+    assert_eq!(stopped.status, RunStatus::Stopped);
+    assert!(!engine
+        .events_for_run(&run.id)
+        .unwrap()
+        .iter()
+        .any(|ev| matches!(&ev.body,
+        EventBody::NodeStarted { node, .. } if node.as_str() == "ship")));
+}
+
+/// Reached by: `crates/engine/src/engine.rs`, `crates/domain/src/scheduler.rs`, `packs/fragua/workflows/fragua.yaml`
+#[tokio::test]
+async fn fragua_routes_triage_before_delivery_and_discards_failed_batches() {
+    use yunta_domain::event::DecisionKind;
+    for workflow in ["independent", "capped", "normal"] {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let project = repo.join(".yunta");
+        std::fs::create_dir_all(project.join("workflows")).unwrap();
+        std::fs::create_dir_all(project.join("prompts")).unwrap();
+        std::fs::write(repo.join("app.txt"), "base\n").unwrap();
+        std::fs::write(
+            project.join("config.yaml"),
+            include_str!("../../domain/tests/fixtures/pack-config.yaml")
+                .replace("cargo test", "echo ok"),
+        )
+        .unwrap();
+        let pack = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/fragua");
+        for entry in std::fs::read_dir(pack.join("prompts")).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(
+                entry.path(),
+                project.join("prompts").join(entry.file_name()),
+            )
+            .unwrap();
+        }
+        let source = if workflow == "independent" {
+            // Both nodes are ready together, independently of conditional routing.
+            r#"version: 1
+defaults: {runner: triage, on_failure: {"*": ask}}
+nodes:
+  sort:
+    kind: agent
+    max_weighted_tokens: 80000
+    prompt: Inspect
+    criteria: [{ expect: 'open("major") == 0', proves: No major findings }]
+  ship:
+    kind: gate
+    message: Ship?
+    options: [{id: ship, label: Ship}]
+"#
+        } else {
+            include_str!("../../../packs/fragua/workflows/fragua.yaml")
+        };
+        std::fs::write(project.join("workflows/test.yaml"), source).unwrap();
+        init_git_repo(&repo, tmp.path());
+        let engine = Engine::open(
+            repo,
+            tmp.path().join("person"),
+            tmp.path().join("data"),
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            true,
+        )
+        .unwrap();
+        let mut req = RunRequest {
+            workflow: "test".into(),
+            ..Default::default()
+        };
+        if workflow != "independent" {
+            req.request = Some("Fix app.txt".into());
+        }
+        if workflow == "normal" {
+            req.gates.insert(
+                yunta_domain::id::GateId::parse("kind").unwrap(),
+                OptionId::parse("bug").unwrap(),
+            );
+            req.gates.insert(
+                yunta_domain::id::GateId::parse("depth").unwrap(),
+                OptionId::parse("quick").unwrap(),
+            );
+            engine.set_provider_factory(ProtocolTestProvider::auto_fulfill_factory());
+        } else {
+            engine.set_provider_factory(ProtocolTestProvider::factory(
+                ProtocolTestMode::TurnEndedUsageOnly {
+                    input: 82_942,
+                    output: 0,
+                },
+                TestProviderTrace::new(),
+            ));
+        }
+        let run = engine
+            .start_run(&req, Actor::person("alice", Surface::Cli))
+            .await
+            .unwrap();
+        let events = engine.events_for_run(&run.id).unwrap();
+        let started: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::NodeStarted { node, .. } => Some(node.as_str()),
+                _ => None,
+            })
+            .collect();
+        if workflow == "normal" {
+            assert_eq!(
+                started,
+                ["sort", "kind", "depth", "change", "ship"],
+                "{run:?}"
+            );
+        } else {
+            assert_eq!(started, ["sort"], "{workflow}: {run:?}");
+            assert!(
+                events.iter().any(|e| matches!(&e.body,
+                EventBody::DecisionOpened { node, decision_kind: DecisionKind::Cap, .. }
+                if node.as_str() == "sort")),
+                "{workflow}: {run:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn usage_cap_survives_ended_failed_cumulative_tasks_and_command_spec_secrets_network() {
     // 1. Mid-turn `Usage` exceeding cap followed by `Ended(Failed(Died))` must preserve
@@ -6404,12 +6661,19 @@ runners:
             "cap-then-died",
             &WorkflowPlace::Project,
             r#"version: 1
+inputs:
+  enabled: {type: bool, default: false}
 defaults:
   runner: w
   on_failure: { "*": ask }
 nodes:
+  scope:
+    kind: gate
+    message: Scope?
+    options: [{id: small, label: Small}, {id: full, label: Full, requires: 'inputs.enabled'}]
   review:
     kind: agent
+    after: [scope]
     permissions: read
     prompt: "Review"
     criteria:
@@ -6427,12 +6691,33 @@ nodes:
         }
         fn open<'a>(
             &'a self,
-            _spec: yunta_providers::port::SessionSpec,
+            spec: yunta_providers::port::SessionSpec,
         ) -> yunta_providers::port::BoxFuture<
             'a,
             Result<yunta_providers::port::Session, yunta_providers::port::ProviderError>,
         > {
             Box::pin(async move {
+                let proxy_url = &spec.confinement.env["HTTPS_PROXY"];
+                let (mut reader, mut writer) =
+                    connect_mcp_socket(spec.mcp_socket.as_ref().unwrap()).await;
+                for to in ["full", "keep", "unknown", "small"] {
+                    let response = socket_rpc(&mut reader, &mut writer, 1, "tools/call",
+                        json!({"name":"request_reopen","arguments":{"gate":"scope","to":to,"reason":"Expand scope"}})
+                    ).await;
+                    assert_eq!(response["result"]["isError"], true, "{response}");
+                }
+                let (_, password) = proxy_url.split_once("yunta:").unwrap();
+                let (token, _) = password.split_once('@').unwrap();
+                let encoded = yunta_sandbox::proxy::basic_proxy_credential(token);
+                assert_eq!(
+                    spec.redactor
+                        .redact(&format!("Proxy-Authorization: Basic {encoded}")),
+                    "Proxy-Authorization: Basic [REDACTED]"
+                );
+                assert!(spec
+                    .redactor
+                    .redact(proxy_url)
+                    .contains("yunta:[REDACTED]@"));
                 struct Ctrl(tokio::sync::mpsc::Sender<yunta_providers::port::Turn>);
                 impl yunta_providers::port::SessionControl for Ctrl {
                     fn send(
@@ -6505,6 +6790,10 @@ nodes:
         .start_run(
             &RunRequest {
                 workflow: "cap-then-died".into(),
+                gates: BTreeMap::from([(
+                    yunta_domain::id::GateId::parse("scope").unwrap(),
+                    OptionId::parse("small").unwrap(),
+                )]),
                 ..Default::default()
             },
             Actor::person("alice", Surface::Cli),

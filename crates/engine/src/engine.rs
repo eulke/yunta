@@ -55,9 +55,10 @@ use yunta_protocol::views::{
     ProjectInitView, ProviderModelCatalogView, ProviderStatusView, RemediationAction, RunView,
     StatsView, VerifyReport, VoiceMessage,
 };
+use yunta_providers::declaration::ProviderDeclaration;
 use yunta_providers::discovery::{
-    acp_model_catalog, binary_fingerprint, claude_model_catalog, claude_model_catalog_for,
-    discover_codex_models_confined, CodexDiscoveryInput, DiscoverySource, ModelDiscoveryCache,
+    binary_fingerprint, discover_codex_models_confined, passive_catalog, CodexDiscoveryInput,
+    DiscoverySource, ModelDiscoveryCache,
 };
 use yunta_sandbox::compose::{
     ComposeBackend, ComposeEnvManager, ProvisionedEnvironment, TeardownReport,
@@ -129,12 +130,53 @@ pub fn verify_sqlite_database_file(path: &Path) -> Result<(), ProtocolError> {
         .map_err(|err| ProtocolError::invalid("corrupt_database", err.to_string()))
 }
 
+fn validated_run_inputs(
+    wf: &Workflow,
+    req: &RunRequest,
+) -> Result<BTreeMap<String, String>, ProtocolError> {
+    let mut inputs = req.inputs.clone();
+    if let Some(request) = &req.request {
+        inputs.insert("request".into(), request.clone());
+    }
+    validate_input_values(wf, &inputs)?;
+    Ok(inputs)
+}
+
+fn validate_input_values(
+    wf: &Workflow,
+    inputs: &BTreeMap<String, String>,
+) -> Result<(), ProtocolError> {
+    for (name, input) in &wf.inputs {
+        if let Some(raw) = inputs.get(name.as_str()).or(input.default.as_ref()) {
+            if let Err(expected) = yunta_domain::scheduler::input_value(input, raw) {
+                return Err(ProtocolError::invalid(
+                    "invalid_input",
+                    format!("input `{name}` expects {expected}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Shared project advisory for preflight and migration previews.
+#[must_use]
+pub fn starter_pin_warning(runners: &str) -> String {
+    let families = KnownCli::ALL
+        .iter()
+        .flat_map(|cli| cli.profile().families().iter().copied())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("Fixed pins in .yunta/config.yaml match a starter template: {runners}. Keep intentional pins. Model aliases {families} follow the latest in each family. Review with yunta migrate. To switch all matching project pins to auto (provider default), run yunta migrate --apply --id config.project.auto_models or use Settings > Apply migration.")
+}
+
 /// Load outcome for one configuration layer (`machine`, `person`, or `project`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigLayerLoadState {
     Absent,
     Loaded {
         revision: String,
+        starter_pins: Vec<String>,
     },
     Invalid {
         path: PathBuf,
@@ -349,7 +391,27 @@ fn parse_config_layer_raw(
         }
     };
     match parse_config(raw, scope) {
-        Ok(layer) => (ConfigLayerLoadState::Loaded { revision }, Some(layer)),
+        Ok(layer) => {
+            let starter_pins = layer
+                .config
+                .runners
+                .iter()
+                .filter_map(|(name, runner)| {
+                    runner
+                        .model
+                        .as_deref()
+                        .filter(|model| yunta_domain::edit::starter_inherited_pin(model))
+                        .map(|model| format!("{name} ({model})"))
+                })
+                .collect();
+            (
+                ConfigLayerLoadState::Loaded {
+                    revision,
+                    starter_pins,
+                },
+                Some(layer),
+            )
+        }
         Err(err) => {
             let (line, column, length) = err.span.to_caret(raw);
             (
@@ -1595,6 +1657,24 @@ impl Engine {
             ));
         }
         self.append_next(run_id, actor, body).map(|_| ())
+    }
+
+    fn check_session_reopen(
+        &self,
+        run_id: &RunId,
+        state: &RunState,
+        node: &NodePath,
+        option: &OptionId,
+    ) -> Result<(), ProtocolError> {
+        if self.checked_workflow_for_run(run_id).is_some_and(|plan| {
+            yunta_domain::scheduler::may_request_reopen(state, &plan, node, option)
+        }) {
+            return Ok(());
+        }
+        Err(ProtocolError::refused(
+            "option_not_offered",
+            "the current workflow does not offer this reopen choice",
+        ))
     }
 
     /// Appends `items` sequentially inside one atomic SQLite transaction on `run_id` from
@@ -3130,6 +3210,8 @@ impl Engine {
         let (src_view, mut wf, wf_path) =
             self.workflows
                 .get_with_path_scoped(wf_name_raw, None, allow_person)?;
+        let inputs = env.to_workflow_inputs(&input_map);
+        validate_input_values(&wf, &inputs)?;
         let mut cfg = (*raw_cfg_arc).clone();
         if let Some(org) = effective_policy.as_ref() {
             apply_policy_to_config(&mut cfg, org);
@@ -3282,7 +3364,6 @@ impl Engine {
         let project_typed = ProjectId::parse(&project_id).unwrap_or_else(|_| ProjectId::example());
         let wf_typed = WorkflowName::parse(wf_name_raw)
             .map_err(|e| ProtocolError::invalid("workflow_name", e.to_string()))?;
-        let inputs = env.to_workflow_inputs(&input_map);
         let request_text = inputs.get("request").cloned();
 
         // Build `RunCreated` and any deterministic pure-event initial step so incident dedup,
@@ -3594,15 +3675,16 @@ impl Engine {
 
     /// Records a concrete resolved model and optional available model list observed passively
     /// from a live confined provider session.
-    pub fn record_observed_provider_models(
+    pub(crate) fn record_observed_provider_models(
         &self,
-        provider: &str,
+        config: &Config,
+        provider: &yunta_domain::id::ProviderId,
         resolved_model: Option<&str>,
         is_auto: bool,
         available_models: &[String],
     ) {
         self.model_discovery_cache.record_observed(
-            provider,
+            provider_key(config, provider),
             resolved_model,
             is_auto,
             available_models,
@@ -3638,158 +3720,93 @@ impl Engine {
                 .ok()
         });
 
-        let mut provider_ids: Vec<String> = yunta_providers::declaration::builtin_declarations()
-            .into_iter()
-            .map(|d| d.id)
-            .collect();
-        for custom in cfg.providers.keys() {
-            if !provider_ids.iter().any(|id| id == custom.as_str()) {
-                provider_ids.push(custom.as_str().to_string());
-            }
-        }
-
-        let mut out = Vec::with_capacity(provider_ids.len());
-        for provider_id in provider_ids {
-            let discovered = match provider_id.as_str() {
-                "claude" => {
-                    let (obs_default, _) = self.model_discovery_cache.observed_for("claude");
-                    claude_model_catalog(obs_default)
-                }
-                "codex" => {
-                    let fp = binary_fingerprint(Path::new("codex"), &path_var);
-                    if let Some(cached) = self.model_discovery_cache.get_live("codex", fp.as_ref())
+        let mut out = Vec::new();
+        for binding in provider_bindings(&cfg) {
+            let provider_id = binding.id;
+            let passive = || {
+                passive_catalog(
+                    binding.cli,
+                    self.model_discovery_cache.observed_for(provider_id),
+                )
+            };
+            let codex = yunta_providers::discovery::codex_probe_profile(provider_id, binding.cli);
+            // Never run a profile override as a live discovery probe.
+            let discovered = if let Some(codex) = codex.filter(|_| {
+                binding
+                    .configured
+                    .is_none_or(|p| p.launch_command().is_empty())
+            }) {
+                let fp = binary_fingerprint(Path::new(codex.binary), &path_var);
+                if let Some(cached) = self
+                    .model_discovery_cache
+                    .get_live(provider_id, fp.as_ref())
+                {
+                    cached
+                } else if !allow_live_probe {
+                    self.model_discovery_cache.get_cached_any(provider_id).unwrap_or_else(|| {
+                        let mut catalog = passive();
+                        if catalog.source == DiscoverySource::Unavailable {
+                            catalog.note = Some("live Codex discovery is cached on demand by local or admin callers".to_string());
+                        }
+                        catalog
+                    })
+                } else {
+                    // Serialize concurrent live Codex probes so cold-cache bursts share one spawn.
+                    let _probe_guard = self.codex_discovery_lock.lock().await;
+                    let fresh_fp = binary_fingerprint(Path::new(codex.binary), &path_var);
+                    if let Some(cached) = self
+                        .model_discovery_cache
+                        .get_live(provider_id, fresh_fp.as_ref())
                     {
                         cached
-                    } else if !allow_live_probe {
-                        if let Some(any_cached) = self.model_discovery_cache.get_cached_any("codex")
-                        {
-                            any_cached
-                        } else {
-                            let (obs_default, obs_models) =
-                                self.model_discovery_cache.observed_for("codex");
-                            if obs_default.is_some() || !obs_models.is_empty() {
-                                yunta_providers::discovery::DiscoveredProviderModels {
-                                    provider: "codex".to_string(),
-                                    source: DiscoverySource::Observed,
-                                    supports_auto: true,
-                                    default_model: obs_default,
-                                    models: obs_models,
-                                    note: None,
-                                }
-                            } else {
-                                yunta_providers::discovery::DiscoveredProviderModels {
-                                    provider: "codex".to_string(),
-                                    source: DiscoverySource::Unavailable,
-                                    supports_auto: true,
-                                    default_model: None,
-                                    models: Vec::new(),
-                                    note: Some(
-                                        "live Codex discovery is cached on demand by local or admin callers"
-                                            .to_string(),
-                                    ),
-                                }
-                            }
-                        }
+                    } else if fresh_fp.is_none() {
+                        let unavailable = yunta_providers::discovery::DiscoveredProviderModels {
+                            source: DiscoverySource::Unavailable,
+                            default_model: None,
+                            models: Vec::new(),
+                            note: Some("codex CLI binary not found on PATH".to_string()),
+                        };
+                        self.model_discovery_cache.insert_live(
+                            provider_id,
+                            None,
+                            unavailable.clone(),
+                        );
+                        unavailable
                     } else {
-                        // Serialize concurrent live Codex probes so cold-cache bursts share one spawn.
-                        let _probe_guard = self.codex_discovery_lock.lock().await;
-                        let fresh_fp = binary_fingerprint(Path::new("codex"), &path_var);
-                        if let Some(cached) = self
-                            .model_discovery_cache
-                            .get_live("codex", fresh_fp.as_ref())
-                        {
-                            cached
-                        } else if fresh_fp.is_none() {
-                            let unavailable =
-                                yunta_providers::discovery::DiscoveredProviderModels {
-                                    provider: "codex".to_string(),
-                                    source: DiscoverySource::Unavailable,
-                                    supports_auto: true,
-                                    default_model: None,
-                                    models: Vec::new(),
-                                    note: Some("codex CLI binary not found on PATH".to_string()),
-                                };
-                            self.model_discovery_cache.insert_live(
-                                "codex",
-                                None,
-                                unavailable.clone(),
-                            );
-                            unavailable
-                        } else {
-                            let mut extra_unreadable: Vec<PathBuf> = vec![self.data_dir.clone()];
-                            for d in &cfg.permissions.read_deny {
-                                extra_unreadable.push(
-                                    crate::exec_loop::confinement::expand_home_path(d, &home),
-                                );
-                            }
-                            let extra_readable: Vec<PathBuf> = cfg
-                                .permissions
-                                .read_allow
-                                .iter()
-                                .filter(|a| !a.split(['/', '\\']).any(|seg| seg == ".."))
-                                .map(|a| crate::exec_loop::confinement::expand_home_path(a, &home))
-                                .filter(|p| p.is_absolute())
-                                .collect();
-                            let res = discover_codex_models_confined(CodexDiscoveryInput {
-                                home: home.clone(),
-                                path_var: path_var.clone(),
-                                program_override: None,
-                                extra_args: Vec::new(),
-                                extra_readable,
-                                extra_unreadable,
-                                helper_binary: crate::exec_loop::confinement::resolve_helper_binary(
-                                ),
-                                external_sandbox: self.external_sandbox,
-                                policy: self.active_policy(),
-                                gateway_host: gateway_host.clone(),
-                                upstream_proxy: upstream_proxy.clone(),
-                            })
-                            .await;
-                            self.model_discovery_cache
-                                .insert_live("codex", fresh_fp, res.clone());
-                            res
+                        let mut extra_unreadable: Vec<PathBuf> = vec![self.data_dir.clone()];
+                        for d in &cfg.permissions.read_deny {
+                            extra_unreadable
+                                .push(crate::exec_loop::confinement::expand_home_path(d, &home));
                         }
+                        let extra_readable: Vec<PathBuf> = cfg
+                            .permissions
+                            .read_allow
+                            .iter()
+                            .filter(|a| !a.split(['/', '\\']).any(|seg| seg == ".."))
+                            .map(|a| crate::exec_loop::confinement::expand_home_path(a, &home))
+                            .filter(|p| p.is_absolute())
+                            .collect();
+                        let res = discover_codex_models_confined(CodexDiscoveryInput {
+                            home: home.clone(),
+                            path_var: path_var.clone(),
+                            program_override: None,
+                            extra_args: Vec::new(),
+                            extra_readable,
+                            extra_unreadable,
+                            helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
+                            external_sandbox: self.external_sandbox,
+                            policy: self.active_policy(),
+                            gateway_host: gateway_host.clone(),
+                            upstream_proxy: upstream_proxy.clone(),
+                        })
+                        .await;
+                        self.model_discovery_cache
+                            .insert_live(provider_id, fresh_fp, res.clone());
+                        res
                     }
                 }
-                _ => {
-                    let custom_cli = cfg
-                        .providers
-                        .iter()
-                        .find(|(k, _)| k.as_str() == provider_id)
-                        .and_then(|(_, p)| p.cli);
-                    let (obs_default, obs_models) =
-                        self.model_discovery_cache.observed_for(&provider_id);
-                    match custom_cli {
-                        Some(KnownCli::Claude) => {
-                            claude_model_catalog_for(&provider_id, obs_default)
-                        }
-                        Some(KnownCli::Codex) => {
-                            if obs_default.is_some() || !obs_models.is_empty() {
-                                yunta_providers::discovery::DiscoveredProviderModels {
-                                    provider: provider_id.clone(),
-                                    source: DiscoverySource::Observed,
-                                    supports_auto: true,
-                                    default_model: obs_default,
-                                    models: obs_models,
-                                    note: None,
-                                }
-                            } else {
-                                yunta_providers::discovery::DiscoveredProviderModels {
-                                    provider: provider_id.clone(),
-                                    source: DiscoverySource::Unavailable,
-                                    supports_auto: true,
-                                    default_model: None,
-                                    models: Vec::new(),
-                                    note: Some(
-                                        "models are observed automatically when a Codex session opens"
-                                            .to_string(),
-                                    ),
-                                }
-                            }
-                        }
-                        _ => acp_model_catalog(&provider_id, obs_default, obs_models),
-                    }
-                }
+            } else {
+                passive()
             };
             let note = if is_remote {
                 sanitize_remote_discovery_note(discovered.note)
@@ -3797,14 +3814,14 @@ impl Engine {
                 discovered.note
             };
             out.push(ProviderModelCatalogView {
-                provider: discovered.provider,
+                provider: provider_id.to_string(),
                 source: match discovered.source {
                     DiscoverySource::Live => ModelDiscoverySource::Live,
                     DiscoverySource::Observed => ModelDiscoverySource::Observed,
                     DiscoverySource::RollingAliases => ModelDiscoverySource::RollingAliases,
                     DiscoverySource::Unavailable => ModelDiscoverySource::Unavailable,
                 },
-                supports_auto: discovered.supports_auto,
+                supports_auto: binding.cli.is_none_or(|cli| cli.profile().supports_auto),
                 default_model: discovered.default_model,
                 models: discovered.models,
                 note,
@@ -3813,31 +3830,67 @@ impl Engine {
         out
     }
 
-    /// Lists provider status summaries for all built-in providers.
-    pub fn provider_statuses(&self) -> Vec<ProviderStatusView> {
+    fn provider_binary_lookup(&self) -> impl Fn(&str) -> bool + '_ {
         let search_override = self
             .provider_search_path
             .lock()
             .ok()
             .and_then(|g| g.clone());
-        yunta_providers::declaration::builtin_declarations()
-            .into_iter()
-            .map(|d| {
-                let available = match search_override.as_deref() {
-                    Some(custom_path) => {
-                        which::which_in(&d.binary, Some(custom_path), &self.project_root).is_ok()
-                    }
-                    None => which::which(&d.binary).is_ok(),
-                };
+        move |binary: &str| match search_override.as_deref() {
+            Some(path) => which::which_in(binary, Some(path), &self.project_root).is_ok(),
+            None => which::which(binary).is_ok(),
+        }
+    }
+
+    /// Lists built-in CLIs and configured profiles under their effective names.
+    pub fn provider_statuses(&self) -> Vec<ProviderStatusView> {
+        self.provider_statuses_for(&self.load_config_report().effective)
+    }
+
+    /// Use the caller's scoped configuration so remote status omits personal runners.
+    pub fn provider_statuses_for(&self, config: &Config) -> Vec<ProviderStatusView> {
+        let available = self.provider_binary_lookup();
+        let mut providers: Vec<_> = provider_bindings(config)
+            .map(|binding| {
+                let decl = ProviderDeclaration::resolve(binding.id, binding.configured);
+                let program = &decl.binary;
+                // Status is viewer-accessible. Keep paths, arguments and environment private.
                 ProviderStatusView {
-                    id: d.id,
-                    binary: d.binary,
-                    available,
-                    hosts: d.hosts,
-                    loopback_ipc: d.loopback_ipc,
+                    id: binding.id.to_string(),
+                    available: available(program),
+                    binary: program
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or_default()
+                        .to_string(),
+                    hosts: decl
+                        .hosts
+                        .into_iter()
+                        .map(|host| {
+                            if host
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || ".-_*:[]".contains(c))
+                            {
+                                host
+                            } else {
+                                "invalid host hidden".to_string()
+                            }
+                        })
+                        .collect(),
+                    loopback_ipc: decl.loopback_ipc,
+                    runner_models: BTreeMap::new(),
                 }
             })
-            .collect()
+            .collect();
+        for (name, runner) in &config.runners {
+            let cli = provider_key(config, &runner.provider);
+            if let Some(status) = providers.iter_mut().find(|p| p.id == cli) {
+                status
+                    .runner_models
+                    .insert(name.to_string(), runner.model_selection(config));
+            }
+        }
+        providers
     }
 
     /// Validates `req` without mutating state or starting any session.
@@ -3864,11 +3917,16 @@ impl Engine {
         is_remote: bool,
     ) -> Result<PreflightReport, ProtocolError> {
         let mut errors = Vec::new();
-        let warnings = Vec::new();
+        let mut warnings = Vec::new();
         let mut issues = Vec::new();
 
         let cfg_report = self.load_config_report_scoped(allow_person);
         let project_initialized = cfg_report.is_project_initialized();
+        if let ConfigLayerLoadState::Loaded { starter_pins, .. } = &cfg_report.project {
+            if !starter_pins.is_empty() {
+                warnings.push(starter_pin_warning(&starter_pins.join(", ")));
+            }
+        }
 
         for (scope, state) in cfg_report.invalid_layers() {
             if let Some(sanitized) = sanitize_config_layer_error(scope, state, is_remote) {
@@ -3935,6 +3993,17 @@ impl Engine {
             .get_with_path_scoped(&req.workflow, None, allow_person)
         {
             Ok((src_view, wf, wf_path)) => {
+                if let Err(err) = validated_run_inputs(&wf, req) {
+                    errors.push(err.fix.clone());
+                    issues.push(PreflightIssue {
+                        kind: PreflightIssueKind::WorkflowInvalid {
+                            rule: "invalid_input".into(),
+                        },
+                        message: err.fix,
+                        fix: "check the supplied input and its workflow default".into(),
+                        remediation: None,
+                    });
+                }
                 workflow_uses_providers = wf
                     .nodes
                     .values()
@@ -4142,37 +4211,23 @@ impl Engine {
             && !self
                 .custom_provider_factory
                 .load(std::sync::atomic::Ordering::Acquire)
+            && !self.provider_statuses_for(&cfg).iter().any(|p| p.available)
         {
-            let any_builtin = self.provider_statuses().into_iter().any(|p| p.available);
-            let search_override = self
-                .provider_search_path
-                .lock()
-                .ok()
-                .and_then(|g| g.clone());
-            let any_custom = cfg.providers.values().any(|pcfg| {
-                pcfg.command
-                    .first()
-                    .or_else(|| pcfg.acp.first())
-                    .is_some_and(|cmd| match search_override.as_deref() {
-                        Some(custom_path) => {
-                            which::which_in(cmd, Some(custom_path), &self.project_root).is_ok()
-                        }
-                        None => which::which(cmd).is_ok(),
-                    })
+            let binaries = KnownCli::ALL
+                .iter()
+                .map(|cli| format!("`{}`", cli.profile().binary))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let msg = format!("no supported provider CLI ({binaries}) was found on PATH");
+            let fix = "install a supported CLI on PATH or configure a custom `providers:` entry"
+                .to_string();
+            errors.push(format!("[no_providers_available] {msg}: {fix}"));
+            issues.push(PreflightIssue {
+                kind: PreflightIssueKind::NoProvidersAvailable,
+                message: msg,
+                fix,
+                remediation: Some(RemediationAction::CheckProviders),
             });
-            if !any_builtin && !any_custom {
-                let msg = "no supported provider CLI (`claude`, `codex`, `agy`) was found on PATH"
-                    .to_string();
-                let fix = "install `claude`, `codex`, or `agy` and ensure it is on PATH, or configure a custom `providers:` entry"
-                    .to_string();
-                errors.push(format!("[no_providers_available] {msg}: {fix}"));
-                issues.push(PreflightIssue {
-                    kind: PreflightIssueKind::NoProvidersAvailable,
-                    message: msg,
-                    fix,
-                    remediation: Some(RemediationAction::CheckProviders),
-                });
-            }
         }
 
         let base_sha = match self.workspace.resolve_base(req.base.as_deref()) {
@@ -4295,6 +4350,7 @@ impl Engine {
         let (src_view, mut wf, wf_path) =
             self.workflows
                 .get_with_path_scoped(&req.workflow, None, allow_person)?;
+        let inputs = validated_run_inputs(&wf, req)?;
         let mut effective_gates = req.gates.clone();
         if let Some(pol) = active_pol.as_ref() {
             self.enforce_packs_require_signature(Some(pol))?;
@@ -4392,11 +4448,6 @@ impl Engine {
 
         let wf_name = WorkflowName::parse(&req.workflow)
             .map_err(|e| ProtocolError::invalid("workflow_name", e.to_string()))?;
-
-        let mut inputs = req.inputs.clone();
-        if let Some(r) = &req.request {
-            inputs.insert("request".to_string(), r.clone());
-        }
 
         let spend_project = project_key
             .map(str::trim)
@@ -4519,7 +4570,7 @@ impl Engine {
             if self.is_shutting_down() {
                 return Ok(());
             }
-            let state = self.fold_run_state(run_id)?;
+            let mut state = self.fold_run_state(run_id)?;
             if state.status != RunStatus::Running {
                 break;
             }
@@ -4530,9 +4581,18 @@ impl Engine {
             }
 
             let mut waited = false;
-            for step in steps {
+            for (index, step) in steps.into_iter().enumerate() {
                 if self.is_shutting_down() {
                     return Ok(());
+                }
+                if index > 0 {
+                    // A completed visit can fail, change routing or park the run even
+                    // when its executor returns success. Only execute still-ready work.
+                    state = self.fold_run_state(run_id)?;
+                    if state.status != RunStatus::Running || !next(&state, &checked).contains(&step)
+                    {
+                        break;
+                    }
                 }
                 match step {
                     Step::LeaseTree { node, writable, .. } => {
@@ -4751,8 +4811,8 @@ impl Engine {
                     }
                     Step::CheckpointToBlob { .. } => {}
                 }
-                if self.is_shutting_down() {
-                    return Ok(());
+                if waited {
+                    break;
                 }
             }
             if waited {
@@ -5270,6 +5330,12 @@ impl Engine {
             }
         }
 
+        if open_dec.kind == DecisionKind::Reopen
+            && open_dec.parked_session.is_some()
+            && params.option.as_str() != "keep"
+        {
+            self.check_session_reopen(&params.run_id, &state, &open_dec.node, &params.option)?;
+        }
         let resolved_answers = if open_dec.kind == DecisionKind::Questions {
             if let Some(qdoc) = load_questions_document_for_decision(
                 self.blobs.as_ref(),
@@ -9843,6 +9909,45 @@ fn apply_policy_to_config(cfg: &mut Config, policy: &OrgPolicy) {
     }
 }
 
+/// Built-ins and named profiles share one effective identity across status and discovery.
+struct ProviderBinding<'a> {
+    id: &'a str,
+    cli: Option<KnownCli>,
+    configured: Option<&'a yunta_domain::config::ProviderConfig>,
+}
+
+/// Keep the executable alias separate when a profile takes the canonical name.
+fn builtin_key(config: &Config, cli: KnownCli) -> Option<&'static str> {
+    let profile = cli.profile();
+    [profile.id, profile.binary]
+        .into_iter()
+        .find(|name| !config.providers.keys().any(|key| key.as_str() == *name))
+}
+
+fn provider_bindings(cfg: &Config) -> impl Iterator<Item = ProviderBinding<'_>> {
+    let builtins = KnownCli::ALL.iter().filter_map(|&cli| {
+        Some(ProviderBinding {
+            id: builtin_key(cfg, cli)?,
+            cli: Some(cli),
+            configured: None,
+        })
+    });
+    builtins.chain(cfg.providers.iter().map(|(id, profile)| ProviderBinding {
+        id: id.as_str(),
+        cli: profile.cli,
+        configured: Some(profile),
+    }))
+}
+
+fn provider_key<'a>(config: &Config, provider: &'a yunta_domain::id::ProviderId) -> &'a str {
+    if config.providers.contains_key(provider) {
+        return provider.as_str();
+    }
+    KnownCli::lookup(provider.as_str())
+        .and_then(|cli| builtin_key(config, cli))
+        .unwrap_or(provider.as_str())
+}
+
 fn sanitize_remote_discovery_note(note: Option<String>) -> Option<String> {
     let raw = note?;
     let safe_static = matches!(
@@ -9949,7 +10054,7 @@ fn validate_policy_for_run(
                         } else if let Some(first) = cfg.runners.keys().next() {
                             runner_queue.push_back(first.to_string());
                         } else {
-                            runner_queue.push_back("claude".to_string());
+                            runner_queue.push_back(KnownCli::DEFAULT.profile().id.to_string());
                         }
                     }
                     NodeKind::Tasks(t) => {
@@ -9958,7 +10063,7 @@ fn validate_policy_for_run(
                         } else if let Some(first) = cfg.runners.keys().next() {
                             runner_queue.push_back(first.to_string());
                         } else {
-                            runner_queue.push_back("claude".to_string());
+                            runner_queue.push_back(KnownCli::DEFAULT.profile().id.to_string());
                         }
                     }
                     NodeKind::Call(_)
@@ -10040,7 +10145,7 @@ fn validate_policy_for_run(
     }
 
     for (prov_id, pcfg) in &cfg.providers {
-        let builtin = builtin_hosts_for_provider_config(prov_id.as_str(), pcfg.cli);
+        let builtin = builtin_hosts(pcfg.cli);
         for host in &pcfg.hosts {
             let norm = normalize_dns_host(host).to_ascii_lowercase();
             if norm.is_empty() {
@@ -10138,24 +10243,12 @@ fn validate_policy_for_run(
     Ok(())
 }
 
-fn builtin_hosts_for_provider_config(provider_id: &str, cli: Option<KnownCli>) -> BTreeSet<String> {
-    let decl = match cli {
-        Some(KnownCli::Claude) => Some(yunta_providers::declaration::claude_declaration()),
-        Some(KnownCli::Codex) => Some(yunta_providers::declaration::codex_declaration()),
-        Some(KnownCli::Antigravity) => {
-            Some(yunta_providers::declaration::antigravity_declaration())
-        }
-        None => match provider_id {
-            "claude" => Some(yunta_providers::declaration::claude_declaration()),
-            "codex" => Some(yunta_providers::declaration::codex_declaration()),
-            "antigravity" | "agy" => Some(yunta_providers::declaration::antigravity_declaration()),
-            _ => None,
-        },
-    };
-    decl.map(|d| {
-        d.hosts
-            .into_iter()
-            .map(|h| normalize_dns_host(&h).to_ascii_lowercase())
+pub(crate) fn builtin_hosts(cli: Option<KnownCli>) -> BTreeSet<String> {
+    cli.map(|cli| {
+        cli.profile()
+            .hosts
+            .iter()
+            .map(|h| normalize_dns_host(h).to_ascii_lowercase())
             .filter(|h| !h.is_empty())
             .collect()
     })
@@ -10658,6 +10751,25 @@ mod tests {
 
     fn fixed_clock() -> Clock {
         Arc::new(Timestamp::example)
+    }
+
+    #[test]
+    fn provider_keys_separate_custom_commands_from_builtin_aliases() {
+        let bare_alias = yunta_domain::id::ProviderId::parse("agy").unwrap();
+        assert_eq!(provider_key(&Config::default(), &bare_alias), "antigravity");
+        for shadow in ["agy", "antigravity"] {
+            let yaml = format!("version: 1\nproviders: {{{shadow}: {{acp: [custom]}}}}\n");
+            let cfg = parse_config(&yaml, ConfigScope::Project).unwrap().config;
+            let bindings: BTreeMap<_, _> = provider_bindings(&cfg).map(|b| (b.id, b.cli)).collect();
+            for id in ["agy", "antigravity"] {
+                let provider = yunta_domain::id::ProviderId::parse(id).unwrap();
+                assert_eq!(provider_key(&cfg, &provider), id);
+                assert_eq!(
+                    bindings[id],
+                    (id != shadow).then_some(KnownCli::Antigravity)
+                );
+            }
+        }
     }
 
     #[tokio::test]

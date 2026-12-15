@@ -20,7 +20,7 @@ use crate::blocks::{
     table_block, titled_doc,
 };
 use crate::views::{
-    daemon_status_rows, decision_kind_label, node_status_tone, provider_status_table,
+    daemon_status_rows, decision_kind_label, node_status_tone, provider_status_blocks,
 };
 
 /// Renders registered projects (`yunta project list`).
@@ -558,6 +558,9 @@ pub fn render_doctor_report(
             .items
             .iter()
             .map(|item| {
+                if item.id == "config.project.auto_models" {
+                    return prose(format!("Warning: {}", item.summary));
+                }
                 note(format!(
                     "[{}] {} (run `yunta migrate --apply --include-advisory`)",
                     item.id, item.summary
@@ -576,7 +579,7 @@ pub fn render_doctor_report(
     let mut provider_blocks = if providers.is_empty() {
         vec![prose("No providers configured.")]
     } else {
-        vec![provider_status_table(providers)]
+        provider_status_blocks(providers)
     };
     if available == 0 {
         provider_blocks.push(problem_callout(
