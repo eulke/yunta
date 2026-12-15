@@ -139,10 +139,10 @@ fn validated_run_inputs(
     }
     for (name, input) in &wf.inputs {
         if let Some(raw) = inputs.get(name.as_str()).or(input.default.as_ref()) {
-            if yunta_domain::scheduler::input_value(input.kind, raw).is_none() {
+            if let Err(expected) = yunta_domain::scheduler::input_value(input.kind, raw) {
                 return Err(ProtocolError::invalid(
                     "invalid_input",
-                    format!("input `{name}` expects a {:?} value", input.kind),
+                    format!("input `{name}` expects {expected}"),
                 ));
             }
         }

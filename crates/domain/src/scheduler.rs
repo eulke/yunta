@@ -468,12 +468,30 @@ fn node_required_environment(
 }
 
 /// File inputs can include a trailing newline. Preserve whitespace in text.
-pub fn input_value(kind: InputType, raw: &str) -> Option<ExprValue> {
+pub fn input_value(kind: InputType, raw: &str) -> Result<ExprValue, &'static str> {
     match kind {
-        InputType::Bool => raw.trim().parse().ok().map(ExprValue::Bool),
-        InputType::Int => raw.trim().parse().ok().map(ExprValue::Int),
+        InputType::Bool => raw
+            .trim()
+            .parse()
+            .map(ExprValue::Bool)
+            .map_err(|_| "true or false"),
+        InputType::Int => raw
+            .trim()
+            .parse()
+            .map(ExprValue::Int)
+            .map_err(|_| "an integer"),
+        InputType::Document(DocumentKind::Tasks) => serde_json::from_str::<
+            crate::document::TasksDocument,
+        >(raw)
+        .map(|doc| ExprValue::DocumentCount(i64::try_from(doc.tasks.len()).unwrap_or(i64::MAX)))
+        .map_err(|_| "a tasks document in JSON"),
+        InputType::Document(DocumentKind::Findings) => serde_json::from_str::<
+            crate::document::FindingsDocument,
+        >(raw)
+        .map(|doc| ExprValue::DocumentCount(i64::try_from(doc.findings.len()).unwrap_or(i64::MAX)))
+        .map_err(|_| "a findings document in JSON"),
         InputType::Text | InputType::Enum | InputType::Document(_) => {
-            Some(ExprValue::Text(raw.to_string()))
+            Ok(ExprValue::Text(raw.to_string()))
         }
     }
 }
@@ -486,7 +504,7 @@ pub fn value_env_from_state(state: &RunState, plan: &CheckedWorkflow) -> MapValu
         let Some(raw) = state.inputs.get(name.as_str()).or(input.default.as_ref()) else {
             continue;
         };
-        if let Some(value) = input_value(input.kind, raw) {
+        if let Ok(value) = input_value(input.kind, raw) {
             env.values.insert(format!("inputs.{name}"), value);
         }
     }
@@ -1960,6 +1978,8 @@ version: 1
 inputs:
   enabled: {type: bool, default: true}
   count: {type: int, default: 1}
+  issues: {type: findings}
+  work: {type: tasks}
 nodes:
   prepare:
     kind: gate
@@ -1977,6 +1997,8 @@ nodes:
       - {id: ship, label: Ship, requires: 'gates.approve == "accept"'}
       - {id: enabled, label: Enabled, requires: 'inputs.enabled'}
       - {id: positive, label: Positive, requires: 'inputs.count > 0'}
+      - {id: clear, label: Clear, requires: 'count(inputs.issues) == 0'}
+      - {id: empty, label: Empty, requires: 'count(inputs.work) == 0'}
       - {id: hold, label: Hold}
 "#,
         )
@@ -2003,6 +2025,12 @@ nodes:
                 },
             );
         }
+        state
+            .inputs
+            .insert("issues".into(), r#"{"findings":[]}"#.into());
+        state
+            .inputs
+            .insert("work".into(), r#"{"summary":"No work","tasks":[]}"#.into());
         for (enabled, count, expected) in [
             ("", "", true),
             ("true", "2", true),
@@ -2021,6 +2049,7 @@ nodes:
             assert!(menu[0].offered);
             assert_eq!(menu[1].offered, expected);
             assert_eq!(menu[2].offered, expected);
+            assert!(menu[3].offered && menu[4].offered);
             let mut standing = state.clone();
             standing.gates.insert(
                 GateId::parse("ship").unwrap(),

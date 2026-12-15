@@ -1431,8 +1431,23 @@ fn check_routes(
     for (id, node) in &workflow.nodes {
         let ancestors = checked.ancestors(id);
 
-        // Failure routes.
-        for (_key, (span, route)) in &node.common.on_failure {
+        // Node-specific rules, including a wildcard, take priority over defaults.
+        let local = &node.common.on_failure;
+        let mut possible = possible_workflow_failures(node);
+        if !possible.is_empty() {
+            possible.push(FailureKind::Cap);
+        }
+        let defaults = &workflow.defaults.on_failure;
+        let inherited = defaults.iter().filter(|(key, _)| {
+            !local.contains_key("*")
+                && possible.iter().any(|kind| {
+                    let kind = kind.as_str();
+                    !local.contains_key(kind)
+                        && (key.as_str() == kind
+                            || (key.as_str() == "*" && !defaults.contains_key(kind)))
+                })
+        });
+        for (_key, (span, route)) in local.iter().chain(inherited) {
             if let FailureRoute::To { target, .. } = route {
                 validate_route_target(
                     id,
@@ -1782,6 +1797,8 @@ fn check_walks(
         // at least one non-external `ask: always` gate (preventing parallel-branch bypasses).
         if ctx.profile == CheckProfile::UntrustedSafe {
             let mut guarded: BTreeSet<NodeId> = BTreeSet::new();
+            let mut guaranteed = BTreeSet::new();
+            let mut known = MapValueEnv::default();
             for id in &checked.topo_order {
                 if !walk.contains(id) {
                     continue;
@@ -1799,12 +1816,36 @@ fn check_walks(
                 let deps_guarded =
                     !active_deps.is_empty() && active_deps.iter().all(|d| guarded.contains(*d));
 
+                // An unknown predicate is a possible walk, never proof of human consent.
+                let always_present = node.common.when.as_ref().is_none_or(|(_, expr, _)| {
+                    let mut refs = Vec::new();
+                    collect_refs(expr, &mut refs);
+                    !expr_calls_open(expr)
+                        && refs.iter().all(|r| {
+                            r.root == "gates"
+                                && known
+                                    .values
+                                    .contains_key(r.to_string().trim_end_matches('?'))
+                        })
+                        && matches!(eval_expr(expr, &known), Ok(Some(ExprValue::Bool(true))))
+                }) && required_read_nodes(node).is_subset(&guaranteed);
+                if always_present {
+                    guaranteed.insert(id.clone());
+                    if let Some(answer) = combo.get(id) {
+                        known
+                            .values
+                            .insert(format!("gates.{id}"), ExprValue::Text(answer.to_string()));
+                    }
+                }
                 if let NodeKind::Gate(g) = &node.kind {
                     let effective_ask = g
                         .ask
                         .or(workflow.defaults.ask)
                         .unwrap_or(config.default_ask);
-                    if (effective_ask == AskPolicy::Always && g.external.is_none()) || deps_guarded
+                    if (always_present
+                        && effective_ask == AskPolicy::Always
+                        && g.external.is_none())
+                        || deps_guarded
                     {
                         guarded.insert(id.clone());
                     }
@@ -2416,6 +2457,74 @@ pub fn simulate_walk(checked: &CheckedWorkflow, opts: &WalkOptions) -> WalkTrace
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untrusted_work_requires_a_guaranteed_human_gate() {
+        let source = r#"
+version: 1
+inputs: {confirm: {type: bool}}
+defaults: {on_failure: {"*": ask}}
+nodes:
+  approval:
+    kind: gate
+    ask: always
+    when: inputs.confirm
+    options: [{id: ok, label: OK}]
+  build:
+    kind: command
+    script: "true"
+    after: [approval]
+"#;
+        let ctx = CheckContext {
+            profile: CheckProfile::UntrustedSafe,
+            ..Default::default()
+        };
+        let check = |yaml: &str| {
+            check_workflow(
+                crate::workflow::parse_workflow(yaml).unwrap(),
+                &Config::default(),
+                &ctx,
+            )
+        };
+        assert!(check(source)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.rule == CheckRule::UntrustedSafe));
+        check(&source.replace("    when: inputs.confirm\n", "")).unwrap();
+    }
+
+    #[test]
+    fn inherited_standby_route_requires_approval_unless_overridden() {
+        let source = r#"
+version: 1
+defaults: {on_failure: {command: {to: repair, max: 1}, "*": ask}}
+nodes:
+  build:
+    kind: command
+    script: "false"
+  approve:
+    kind: gate
+    options: [{id: accept, label: Accept}]
+  repair:
+    kind: gate
+    standby: true
+    options: [{id: fix, label: Fix, requires: 'gates.approve == "accept"'}]
+"#;
+        let check = |yaml: &str| {
+            check_workflow(
+                crate::workflow::parse_workflow(yaml).unwrap(),
+                &Config::default(),
+                &CheckContext::default(),
+            )
+        };
+        assert!(check(source)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.rule == CheckRule::StandbyReady));
+        check(&source.replace("kind: command", "kind: command\n    after: [approve]")).unwrap();
+        check(&source.replace("kind: command", "kind: command\n    on_failure: {'*': ask}"))
+            .unwrap();
+    }
 
     #[test]
     fn command_node_rejects_tasks_spec_and_recommendation_outputs_but_allows_findings_and_questions(
