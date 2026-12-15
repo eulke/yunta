@@ -5206,13 +5206,30 @@ impl Engine {
     /// suffix) to a unique [`RunId`], failing closed with `ambiguous_run_id` listing every
     /// matching full ULID whenever more than one run matches.
     pub fn resolve_run_ref(&self, run_ref: &RunRef) -> Result<RunId, ProtocolError> {
+        self.resolve_run_ref_filtered(run_ref, |_| true)
+    }
+
+    /// Resolves a user-facing [`RunRef`] restricted to runs approved by `allow_run`,
+    /// preventing cross-tenant suffix enumeration or foreign `RunId` disclosure in
+    /// `ambiguous_run_id` errors.
+    pub fn resolve_run_ref_filtered<F>(
+        &self,
+        run_ref: &RunRef,
+        allow_run: F,
+    ) -> Result<RunId, ProtocolError>
+    where
+        F: Fn(&RunId) -> bool,
+    {
         if let Some(full) = run_ref.as_full_run_id() {
             return Ok(full);
         }
-        let candidates = self
+        let candidates: Vec<RunId> = self
             .store
             .find_run_ids_by_suffix(run_ref)
-            .map_err(store_err)?;
+            .map_err(store_err)?
+            .into_iter()
+            .filter(|id| allow_run(id))
+            .collect();
         match run_ref.resolve_unique(candidates) {
             RunRefMatch::Unique(id) => Ok(id),
             RunRefMatch::NotFound => Err(ProtocolError::not_found("run", run_ref.as_str())),
@@ -5510,13 +5527,23 @@ impl Engine {
         Ok(())
     }
 
-    /// Validates that `params.run_id` exists before consuming a delegated bridge replay key
-    /// for `session.steer` or `session.interrupt`.
+    /// Validates that `params.run_id` exists and is not already in a final state before
+    /// consuming a delegated bridge replay key for `session.steer` or `session.interrupt`.
     pub fn validate_steer_session(
         &self,
         params: &SessionMessageParams,
     ) -> Result<(), ProtocolError> {
-        let _state = self.load_existing_run_state(&params.run_id)?;
+        let state = self.load_existing_run_state(&params.run_id)?;
+        if state.status.is_final() {
+            return Err(ProtocolError::refused(
+                "run_already_final",
+                format!(
+                    "run `{}` is already `{}` and cannot accept session messages",
+                    params.run_id,
+                    state.status.as_str()
+                ),
+            ));
+        }
         Ok(())
     }
 
@@ -7865,189 +7892,210 @@ impl Engine {
             .map_err(|e| ProtocolError::invalid("worker_id", e.to_string()))?;
         let now_ms = (self.clock)().as_millis();
 
-        let (run_id, lease, source_bundle_digest, base_sha, work_spec_json) =
-            if let Some(explicit_run) = params.run_id.clone() {
+        let (run_id, lease, source_bundle_digest, base_sha, work_spec_json) = if let Some(
+            explicit_run,
+        ) =
+            params.run_id.clone()
+        {
+            if let Some(scoped) = project_scope {
+                let raw_proj = self
+                    .store
+                    .get_run_project(explicit_run.as_str())
+                    .map_err(store_err)?;
+                let owner = match raw_proj.as_deref() {
+                    Some(p) if !p.trim().is_empty() && p != "01J00000000000000000000000" => p,
+                    _ => "default",
+                };
+                if owner != scoped {
+                    return Err(ProtocolError::new(
+                            ErrorCode::Forbidden,
+                            Some("project_scope_denied"),
+                            format!(
+                                "worker is scoped to project `{scoped}`; cannot claim run `{explicit_run}` belonging to `{owner}`"
+                            ),
+                        ));
+                }
+            }
+            let existing_meta = self
+                .store
+                .get_worker_lease_with_meta(explicit_run.as_str())
+                .map_err(store_err)?;
+            if !allow_steal_active && existing_meta.is_some() {
+                return Err(ProtocolError::new(
+                    ErrorCode::Conflict,
+                    Some("already_leased"),
+                    format!("run `{explicit_run}` already has an active worker lease"),
+                ));
+            }
+            let queued_meta = self
+                .store
+                .remove_worker_queue_run(explicit_run.as_str())
+                .map_err(store_err)?;
+            let source_bundle_digest = queued_meta
+                .as_ref()
+                .and_then(|q| q.source_bundle_digest.clone())
+                .or_else(|| {
+                    existing_meta
+                        .as_ref()
+                        .and_then(|m| m.source_bundle_digest.clone())
+                });
+            let base_sha = queued_meta
+                .as_ref()
+                .and_then(|q| q.base_sha.clone())
+                .or_else(|| existing_meta.as_ref().and_then(|m| m.base_sha.clone()));
+            let work_spec_json = queued_meta
+                .as_ref()
+                .and_then(|q| q.work_spec_json.clone())
+                .or_else(|| {
+                    existing_meta
+                        .as_ref()
+                        .and_then(|m| m.work_spec_json.clone())
+                });
+            let Some(lease) = self
+                .store
+                .try_claim_worker_lease_with_meta(
+                    explicit_run.as_str(),
+                    &params.worker_id,
+                    now_ms,
+                    source_bundle_digest.as_ref(),
+                    base_sha.as_deref(),
+                    work_spec_json.as_deref(),
+                    allow_steal_active,
+                )
+                .map_err(store_err)?
+            else {
+                return Err(ProtocolError::new(
+                    ErrorCode::Conflict,
+                    Some("already_leased"),
+                    format!("run `{explicit_run}` already has an active worker lease"),
+                ));
+            };
+            (
+                explicit_run,
+                lease,
+                source_bundle_digest,
+                base_sha,
+                work_spec_json,
+            )
+        } else {
+            let pool = match params.pool.clone() {
+                Some(p) if !p.trim().is_empty() => p,
+                _ => self
+                    .store
+                    .list_worker_nodes()
+                    .map_err(store_err)?
+                    .into_iter()
+                    .find(|n| n.worker_id == params.worker_id)
+                    .map(|n| n.capabilities.pool)
+                    .unwrap_or_else(|| "linux-default".to_string()),
+            };
+            /// Default per-repository concurrent worker slot cap used by WFQ scheduling.
+            const DEFAULT_MAX_CONCURRENT_PER_REPO: u32 = 4;
+            loop {
+                let mut queued = self
+                    .store
+                    .list_worker_queue(Some(&pool))
+                    .map_err(store_err)?;
+                if let Some(scoped) = project_scope {
+                    queued.retain(|r| {
+                        let proj = if r.project_id.trim().is_empty()
+                            || r.project_id == "01J00000000000000000000000"
+                        {
+                            "default"
+                        } else {
+                            r.project_id.as_str()
+                        };
+                        proj == scoped
+                    });
+                }
+                if queued.is_empty() {
+                    return Err(ProtocolError::not_found("queued_run", &pool));
+                }
+                let active_leases = self.store.list_active_worker_leases().map_err(store_err)?;
+                let mut active_per_project: BTreeMap<String, u32> = BTreeMap::new();
+                for active in &active_leases {
+                    let proj = self
+                        .store
+                        .get_run_project(&active.run_id)
+                        .map_err(store_err)?
+                        .unwrap_or_else(|| "default".to_string());
+                    let entry = active_per_project.entry(proj).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                }
+                let entries: Vec<yunta_domain::cluster::PoolQueueEntry> = queued
+                    .iter()
+                    .map(|r| yunta_domain::cluster::PoolQueueEntry {
+                        run_id: r.run_id.clone(),
+                        project_id: r.project_id.clone(),
+                        pool: r.pool.clone(),
+                        priority: r.priority,
+                        enqueued_at_ms: r.enqueued_at_ms,
+                        is_merge_repair: r.is_merge_repair,
+                    })
+                    .collect();
+                let Some(best_idx) = yunta_domain::cluster::select_next_wfq(
+                    &entries,
+                    &active_per_project,
+                    DEFAULT_MAX_CONCURRENT_PER_REPO,
+                ) else {
+                    return Err(ProtocolError::not_found("queued_run", &pool));
+                };
+                let Some(chosen) = queued.get(best_idx) else {
+                    return Err(ProtocolError::not_found("queued_run", &pool));
+                };
+                let Some(removed) = self
+                    .store
+                    .remove_worker_queue_run(&chosen.run_id)
+                    .map_err(store_err)?
+                else {
+                    // Another worker popped this run concurrently; re-evaluate WFQ queue.
+                    continue;
+                };
+                let parsed_run = RunId::parse(&removed.run_id)
+                    .map_err(|e| ProtocolError::invalid("run_id", e.to_string()))?;
                 let existing_meta = self
                     .store
-                    .get_worker_lease_with_meta(explicit_run.as_str())
+                    .get_worker_lease_with_meta(parsed_run.as_str())
                     .map_err(store_err)?;
-                if !allow_steal_active && existing_meta.is_some() {
-                    return Err(ProtocolError::new(
-                        ErrorCode::Conflict,
-                        Some("already_leased"),
-                        format!("run `{explicit_run}` already has an active worker lease"),
-                    ));
-                }
-                let queued_meta = self
-                    .store
-                    .remove_worker_queue_run(explicit_run.as_str())
-                    .map_err(store_err)?;
-                let source_bundle_digest = queued_meta
-                    .as_ref()
-                    .and_then(|q| q.source_bundle_digest.clone())
-                    .or_else(|| {
-                        existing_meta
-                            .as_ref()
-                            .and_then(|m| m.source_bundle_digest.clone())
-                    });
-                let base_sha = queued_meta
-                    .as_ref()
-                    .and_then(|q| q.base_sha.clone())
+                let source_bundle_digest = removed.source_bundle_digest.clone().or_else(|| {
+                    existing_meta
+                        .as_ref()
+                        .and_then(|m| m.source_bundle_digest.clone())
+                });
+                let base_sha = removed
+                    .base_sha
+                    .clone()
                     .or_else(|| existing_meta.as_ref().and_then(|m| m.base_sha.clone()));
-                let work_spec_json = queued_meta
-                    .as_ref()
-                    .and_then(|q| q.work_spec_json.clone())
-                    .or_else(|| {
-                        existing_meta
-                            .as_ref()
-                            .and_then(|m| m.work_spec_json.clone())
-                    });
+                let work_spec_json = removed.work_spec_json.clone().or_else(|| {
+                    existing_meta
+                        .as_ref()
+                        .and_then(|m| m.work_spec_json.clone())
+                });
                 let Some(lease) = self
                     .store
                     .try_claim_worker_lease_with_meta(
-                        explicit_run.as_str(),
+                        parsed_run.as_str(),
                         &params.worker_id,
                         now_ms,
                         source_bundle_digest.as_ref(),
                         base_sha.as_deref(),
                         work_spec_json.as_deref(),
-                        allow_steal_active,
+                        false,
                     )
                     .map_err(store_err)?
                 else {
-                    return Err(ProtocolError::new(
-                        ErrorCode::Conflict,
-                        Some("already_leased"),
-                        format!("run `{explicit_run}` already has an active worker lease"),
-                    ));
+                    // Run already has an active lease; advance to the next queued item.
+                    continue;
                 };
-                (
-                    explicit_run,
+                break (
+                    parsed_run,
                     lease,
                     source_bundle_digest,
                     base_sha,
                     work_spec_json,
-                )
-            } else {
-                let pool = match params.pool.clone() {
-                    Some(p) if !p.trim().is_empty() => p,
-                    _ => self
-                        .store
-                        .list_worker_nodes()
-                        .map_err(store_err)?
-                        .into_iter()
-                        .find(|n| n.worker_id == params.worker_id)
-                        .map(|n| n.capabilities.pool)
-                        .unwrap_or_else(|| "linux-default".to_string()),
-                };
-                /// Default per-repository concurrent worker slot cap used by WFQ scheduling.
-                const DEFAULT_MAX_CONCURRENT_PER_REPO: u32 = 4;
-                loop {
-                    let mut queued = self
-                        .store
-                        .list_worker_queue(Some(&pool))
-                        .map_err(store_err)?;
-                    if let Some(scoped) = project_scope {
-                        queued.retain(|r| {
-                            let proj = if r.project_id.trim().is_empty()
-                                || r.project_id == "01J00000000000000000000000"
-                            {
-                                "default"
-                            } else {
-                                r.project_id.as_str()
-                            };
-                            proj == scoped
-                        });
-                    }
-                    if queued.is_empty() {
-                        return Err(ProtocolError::not_found("queued_run", &pool));
-                    }
-                    let active_leases =
-                        self.store.list_active_worker_leases().map_err(store_err)?;
-                    let mut active_per_project: BTreeMap<String, u32> = BTreeMap::new();
-                    for active in &active_leases {
-                        let proj = self
-                            .store
-                            .get_run_project(&active.run_id)
-                            .map_err(store_err)?
-                            .unwrap_or_else(|| "default".to_string());
-                        let entry = active_per_project.entry(proj).or_insert(0);
-                        *entry = entry.saturating_add(1);
-                    }
-                    let entries: Vec<yunta_domain::cluster::PoolQueueEntry> = queued
-                        .iter()
-                        .map(|r| yunta_domain::cluster::PoolQueueEntry {
-                            run_id: r.run_id.clone(),
-                            project_id: r.project_id.clone(),
-                            pool: r.pool.clone(),
-                            priority: r.priority,
-                            enqueued_at_ms: r.enqueued_at_ms,
-                            is_merge_repair: r.is_merge_repair,
-                        })
-                        .collect();
-                    let Some(best_idx) = yunta_domain::cluster::select_next_wfq(
-                        &entries,
-                        &active_per_project,
-                        DEFAULT_MAX_CONCURRENT_PER_REPO,
-                    ) else {
-                        return Err(ProtocolError::not_found("queued_run", &pool));
-                    };
-                    let Some(chosen) = queued.get(best_idx) else {
-                        return Err(ProtocolError::not_found("queued_run", &pool));
-                    };
-                    let Some(removed) = self
-                        .store
-                        .remove_worker_queue_run(&chosen.run_id)
-                        .map_err(store_err)?
-                    else {
-                        // Another worker popped this run concurrently; re-evaluate WFQ queue.
-                        continue;
-                    };
-                    let parsed_run = RunId::parse(&removed.run_id)
-                        .map_err(|e| ProtocolError::invalid("run_id", e.to_string()))?;
-                    let existing_meta = self
-                        .store
-                        .get_worker_lease_with_meta(parsed_run.as_str())
-                        .map_err(store_err)?;
-                    let source_bundle_digest = removed.source_bundle_digest.clone().or_else(|| {
-                        existing_meta
-                            .as_ref()
-                            .and_then(|m| m.source_bundle_digest.clone())
-                    });
-                    let base_sha = removed
-                        .base_sha
-                        .clone()
-                        .or_else(|| existing_meta.as_ref().and_then(|m| m.base_sha.clone()));
-                    let work_spec_json = removed.work_spec_json.clone().or_else(|| {
-                        existing_meta
-                            .as_ref()
-                            .and_then(|m| m.work_spec_json.clone())
-                    });
-                    let Some(lease) = self
-                        .store
-                        .try_claim_worker_lease_with_meta(
-                            parsed_run.as_str(),
-                            &params.worker_id,
-                            now_ms,
-                            source_bundle_digest.as_ref(),
-                            base_sha.as_deref(),
-                            work_spec_json.as_deref(),
-                            false,
-                        )
-                        .map_err(store_err)?
-                    else {
-                        // Run already has an active lease; advance to the next queued item.
-                        continue;
-                    };
-                    break (
-                        parsed_run,
-                        lease,
-                        source_bundle_digest,
-                        base_sha,
-                        work_spec_json,
-                    );
-                }
-            };
+                );
+            }
+        };
 
         let epoch = yunta_domain::id::LeaseEpoch(lease.lease_epoch);
         self.append_next(
@@ -8187,6 +8235,14 @@ impl Engine {
         run_id: &RunId,
         digest: &Digest,
     ) -> Result<(), ProtocolError> {
+        // The 0-byte empty blob carries no confidential payload and may be uploaded across
+        // independent runs without colliding on cross-run ownership checks.
+        if *digest == Digest::of_bytes(b"") {
+            return self
+                .store
+                .record_object_ref(ObjectRefOwner::WorkerUpload, run_id.as_str(), digest)
+                .map_err(store_err);
+        }
         if self
             .store
             .is_object_scoped_to_run(run_id.as_str(), digest)
@@ -9322,11 +9378,18 @@ fn validate_policy_for_run(
                 if let NodeKind::Call(c) = &node.kind {
                     let target = c.workflow.as_str().to_string();
                     if visited_wfs.insert(target.clone()) {
-                        if let Ok((_, sub_wf, _)) =
-                            workflows.get_with_path_scoped(&target, None, allow_person)
-                        {
-                            wf_queue.push_back(sub_wf);
-                        }
+                        let (_, sub_wf, _) = workflows
+                            .get_with_path_scoped(&target, None, allow_person)
+                            .map_err(|err| {
+                                ProtocolError::refused(
+                                    "policy_unresolved_call",
+                                    format!(
+                                        "cannot evaluate organization policy for called workflow `{target}`: {}",
+                                        err.fix
+                                    ),
+                                )
+                            })?;
+                        wf_queue.push_back(sub_wf);
                     }
                 }
             }

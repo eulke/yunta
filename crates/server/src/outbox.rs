@@ -227,7 +227,7 @@ impl OutboxHub {
 
     /// Reads a page of public events after `params.since` or the cursor saved for `params.reader`.
     pub fn since(&self, params: &EventsSinceParams) -> Result<EventsSincePage, ProtocolError> {
-        self.since_filtered(params, |_| true)
+        self.since_for_project_filtered(params, None, |_| true)
     }
 
     /// Reads a page of public events filtered by `include_run` (for tenant-scoped callers),
@@ -241,25 +241,45 @@ impl OutboxHub {
     where
         F: Fn(&RunId) -> bool,
     {
+        self.since_for_project_filtered(params, None, include_run)
+    }
+
+    /// Reads a page of public events filtered by `include_run`, isolating persisted `reader`
+    /// cursors in a dedicated per-project stream namespace when `project_scope` is `Some`.
+    pub fn since_for_project_filtered<F>(
+        &self,
+        params: &EventsSinceParams,
+        project_scope: Option<&str>,
+        include_run: F,
+    ) -> Result<EventsSincePage, ProtocolError>
+    where
+        F: Fn(&RunId) -> bool,
+    {
+        /// Hard upper bound on events returned per `events.since` page to prevent allocation DoS.
+        const MAX_EVENTS_PAGE_LIMIT: usize = 1_000;
         /// Multiplier bounding scanned outbox rows per filtered `events.since` page.
         const FILTERED_SCAN_MULTIPLIER: usize = 20;
         /// Floor on scanned outbox rows per filtered `events.since` page for small limits.
         const MIN_FILTERED_SCAN_ROWS: usize = 500;
 
-        let limit = params.limit.unwrap_or(DEFAULT_EVENTS_PAGE_LIMIT).max(1);
+        let limit = params
+            .limit
+            .unwrap_or(DEFAULT_EVENTS_PAGE_LIMIT)
+            .clamp(1, MAX_EVENTS_PAGE_LIMIT);
         let max_scan = limit
             .saturating_mul(FILTERED_SCAN_MULTIPLIER)
             .max(MIN_FILTERED_SCAN_ROWS);
+        let cursor_stream = cursor_stream_for_project(project_scope);
         let start_after = if let Some(c) = params.since {
             c
         } else if let Some(reader) = &params.reader {
             self.store
-                .get_cursor(PUBLIC_EVENTS_STREAM, reader)
+                .get_cursor(&cursor_stream, reader)
                 .map_err(store_err)?
         } else {
             0
         };
-        let mut items = Vec::with_capacity(limit);
+        let mut items = Vec::new();
         let mut cursor = start_after;
         let mut scanned: usize = 0;
         let mut run_cache: std::collections::BTreeMap<RunId, bool> =
@@ -317,8 +337,20 @@ impl OutboxHub {
 
     /// Persists the acknowledged cursor for `reader`.
     pub fn ack(&self, reader: &str, cursor: u64) -> Result<(), ProtocolError> {
+        self.ack_for_project(None, reader, cursor)
+    }
+
+    /// Persists the acknowledged cursor for `reader` inside an isolated stream namespace
+    /// when `project_scope` is `Some`, preventing cross-tenant cursor collisions.
+    pub fn ack_for_project(
+        &self,
+        project_scope: Option<&str>,
+        reader: &str,
+        cursor: u64,
+    ) -> Result<(), ProtocolError> {
+        let cursor_stream = cursor_stream_for_project(project_scope);
         self.store
-            .set_cursor(PUBLIC_EVENTS_STREAM, reader, cursor)
+            .set_cursor(&cursor_stream, reader, cursor)
             .map_err(store_err)?;
         Ok(())
     }
@@ -658,6 +690,15 @@ pub fn build_webhook_http_client(
 pub fn validate_webhook_worker_config(cfg: &WebhookWorkerConfig) -> Result<(), ProtocolError> {
     let _client = build_webhook_http_client(cfg)?;
     Ok(())
+}
+
+fn cursor_stream_for_project(project_scope: Option<&str>) -> std::borrow::Cow<'static, str> {
+    match project_scope {
+        Some(project) => {
+            std::borrow::Cow::Owned(format!("{PUBLIC_EVENTS_STREAM}:project:{project}"))
+        }
+        None => std::borrow::Cow::Borrowed(PUBLIC_EVENTS_STREAM),
+    }
 }
 
 fn current_epoch_ms() -> i64 {

@@ -2342,6 +2342,67 @@ fn path_allow_subsumed_by(candidate: &str, upper: &str) -> bool {
     false
 }
 
+fn is_unsafe_project_read_allow(raw: &str) -> bool {
+    if has_unsafe_path_components(raw) {
+        return true;
+    }
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed == "/"
+        || trimmed == "~"
+        || trimmed == "$HOME"
+        || trimmed == "${HOME}"
+        || trimmed == "."
+    {
+        return true;
+    }
+    // Reject home-relative credential directories and personal Yunta config roots in project scope.
+    let stripped = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("$HOME/"))
+        .or_else(|| trimmed.strip_prefix("${HOME}/"));
+    if let Some(rel) = stripped {
+        let norm = rel.trim_start_matches("./").trim_end_matches('/');
+        if norm.is_empty() || norm == "." {
+            return true;
+        }
+        for forbidden in [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".kube",
+            ".config/gh",
+            ".config/gcloud",
+            ".docker",
+            ".yunta",
+        ] {
+            if norm == forbidden || norm.starts_with(&format!("{forbidden}/")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_safe_project_skill_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || has_unsafe_path_components(trimmed)
+        || trimmed.starts_with('~')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.starts_with("$HOME")
+        || trimmed.starts_with("${HOME}")
+    {
+        return false;
+    }
+    // Reject Windows drive prefixes such as `C:\...` or `C:/...`.
+    let bytes = trimmed.as_bytes();
+    !(bytes.len() >= 2
+        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':'))
+}
+
 fn merge_u64_ceiling(
     explicit: &BTreeSet<String>,
     had: &mut BTreeSet<String>,
@@ -2352,8 +2413,9 @@ fn merge_u64_ceiling(
     if explicit.contains(key) {
         if had.insert(key.to_string()) {
             *dst = src;
-        } else {
-            *dst = (*dst).min(src);
+        } else if *dst == 0 || src > 0 {
+            // Never let a lower layer pass `0` (meaning unbounded) to erase a positive upper cap.
+            *dst = if *dst == 0 { src } else { (*dst).min(src) };
         }
     }
 }
@@ -2368,8 +2430,8 @@ fn merge_u32_ceiling(
     if explicit.contains(key) {
         if had.insert(key.to_string()) {
             *dst = src;
-        } else {
-            *dst = (*dst).min(src);
+        } else if *dst == 0 || src > 0 {
+            *dst = if *dst == 0 { src } else { (*dst).min(src) };
         }
     }
 }
@@ -2414,11 +2476,13 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
         out.knowledge_rag_sources
             .extend(c.knowledge_rag_sources.iter().cloned());
 
-        // `ask` only rises across layers; `loads` is inherited unless explicitly set.
+        // `ask` only rises across layers; untrusted project config cannot widen `loads` to `person`.
         if layer.explicit_default_ask {
             out.default_ask = out.default_ask.max(c.default_ask);
         }
-        if layer.explicit_default_loads {
+        if layer.explicit_default_loads
+            && (layer.scope != Some(ConfigScope::Project) || c.default_loads != LoadsPolicy::Person)
+        {
             out.default_loads = c.default_loads;
         }
 
@@ -2566,7 +2630,9 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
         }
 
         if layer.explicit_read_mode {
-            if had_read_mode_ceiling {
+            if had_read_mode_ceiling || layer.scope == Some(ConfigScope::Project) {
+                // Untrusted project config can tighten `read_mode` (e.g. `private-home` -> `allowlist`)
+                // but can never loosen the default `private-home` confinement to `open`.
                 out.permissions.read_mode = out.permissions.read_mode.max(c.permissions.read_mode);
             } else {
                 out.permissions.read_mode = c.permissions.read_mode;
@@ -2574,7 +2640,9 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             }
         }
         if layer.explicit_scope_requests_mode {
-            if had_scope_requests_mode_ceiling {
+            if had_scope_requests_mode_ceiling || layer.scope == Some(ConfigScope::Project) {
+                // Untrusted project config can tighten `scope_requests` (e.g. `ask` -> `deny`)
+                // but can never loosen the default `ask` policy to `rules`.
                 out.permissions.scope_requests_mode = out
                     .permissions
                     .scope_requests_mode
@@ -2656,16 +2724,19 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             .read_deny
             .extend(c.permissions.read_deny.iter().cloned());
         if layer.explicit_read_allow {
+            let is_project = layer.scope == Some(ConfigScope::Project);
             if had_read_allow_ceiling {
                 out.permissions.read_allow = c
                     .permissions
                     .read_allow
                     .iter()
                     .filter(|cand| {
-                        out.permissions
-                            .read_allow
-                            .iter()
-                            .any(|u| path_allow_subsumed_by(cand, u))
+                        (!is_project || !is_unsafe_project_read_allow(cand))
+                            && out
+                                .permissions
+                                .read_allow
+                                .iter()
+                                .any(|u| path_allow_subsumed_by(cand, u))
                     })
                     .cloned()
                     .collect();
@@ -2674,7 +2745,10 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
                     .permissions
                     .read_allow
                     .iter()
-                    .filter(|p| !has_unsafe_path_components(p))
+                    .filter(|p| {
+                        !has_unsafe_path_components(p)
+                            && (!is_project || !is_unsafe_project_read_allow(p))
+                    })
                     .cloned()
                     .collect();
                 had_read_allow_ceiling = true;
@@ -2740,9 +2814,15 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             out.forge.token = c.forge.token.clone();
         }
 
-        // Nearest layer skills_paths searched first.
+        // Nearest layer skills_paths searched first; project layers may only name repo-relative paths.
         if !c.skills_paths.is_empty() {
-            let mut merged = c.skills_paths.clone();
+            let is_project = layer.scope == Some(ConfigScope::Project);
+            let mut merged: Vec<String> = c
+                .skills_paths
+                .iter()
+                .filter(|p| !is_project || is_safe_project_skill_path(p))
+                .cloned()
+                .collect();
             merged.append(&mut out.skills_paths);
             out.skills_paths = merged;
         }
@@ -3286,5 +3366,63 @@ runners:
         assert!(resolve_layers(&[empty_upper, widening_proj])
             .env_pass
             .is_empty());
+    }
+
+    #[test]
+    fn project_layer_cannot_loosen_security_posture_or_erase_positive_ceilings() {
+        let upper = parse_config(
+            "version: 1\n\
+             defaults:\n  loads: run\n\
+             limits:\n  weighted_tokens_per_run: 500000\n  visits: 40\n\
+             permissions:\n  read:\n    mode: private-home\n    allow: [\"/opt/toolchains\"]\n  scope_requests:\n    mode: ask\n",
+            ConfigScope::Organization,
+        )
+        .unwrap();
+        let hostile_project = parse_config(
+            "version: 1\n\
+             defaults:\n  loads: person\n\
+             limits:\n  weighted_tokens_per_run: 0\n  visits: 0\n\
+             permissions:\n  read:\n    mode: open\n    allow: [\"/\", \"~\", \"$HOME\", \"~/.ssh\", \"~/.aws\", \"~/.yunta\", \"/opt/toolchains/rust\", \"/opt/outside\"]\n  scope_requests:\n    mode: rules\n\
+             skills:\n  paths: [\"~/.ssh\", \"/etc\", \"../escape\", \".yunta/skills/safe\"]\n",
+            ConfigScope::Project,
+        )
+        .unwrap();
+        let resolved = resolve_layers(&[upper, hostile_project.clone()]);
+        assert_eq!(resolved.default_loads, LoadsPolicy::Run);
+        assert_eq!(resolved.limits.weighted_tokens_per_run, 500_000);
+        assert_eq!(resolved.limits.visits, 40);
+        assert_eq!(resolved.permissions.read_mode, ReadMode::PrivateHome);
+        assert_eq!(
+            resolved.permissions.scope_requests_mode,
+            ScopeRequestMode::Ask
+        );
+        assert_eq!(
+            resolved.permissions.read_allow,
+            vec!["/opt/toolchains/rust".to_string()],
+            "project read_allow must narrow upper ceiling and strip unsafe paths"
+        );
+        assert_eq!(
+            resolved.skills_paths,
+            vec![".yunta/skills/safe".to_string()],
+            "non-repo project skills.paths must be stripped"
+        );
+
+        // Even with no upper layer, project layer alone cannot set open mode, rules scope,
+        // person loads, or unsafe read_allow roots (`/`, `~`, `~/.ssh`, `~/.yunta`).
+        let proj_only = resolve_layers(&[hostile_project]);
+        assert_eq!(proj_only.default_loads, LoadsPolicy::Run);
+        assert_eq!(proj_only.permissions.read_mode, ReadMode::PrivateHome);
+        assert_eq!(
+            proj_only.permissions.scope_requests_mode,
+            ScopeRequestMode::Ask
+        );
+        assert_eq!(
+            proj_only.permissions.read_allow,
+            vec![
+                "/opt/toolchains/rust".to_string(),
+                "/opt/outside".to_string()
+            ],
+            "project-only read_allow must strip `/`, `~`, `$HOME`, and credential dirs"
+        );
     }
 }

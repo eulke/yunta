@@ -81,7 +81,26 @@ pub struct SessionEnvSpec<'a> {
 pub fn build_session_env(spec: &SessionEnvSpec<'_>) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
 
-    // 1. Fixed safe base.
+    // 1. Explicit `env.pass` entries (filtering out any secret-shaped names).
+    for (k, v) in spec.pass_vars {
+        if !is_secret_shaped_var(k) && !BASE_VARS.contains(&k.as_str()) {
+            env.insert(k.clone(), v.clone());
+        }
+    }
+
+    // 2. Provider non-secret literal variables.
+    for (k, v) in spec.provider_env {
+        env.insert(k.clone(), v.clone());
+    }
+
+    // 3. Declared secrets for this node/provider/MCP server only.
+    for (k, v) in spec.secrets {
+        env.insert(k.clone(), v.clone());
+    }
+
+    // 4. Sandbox-owned base, git isolation, proxy, and session mark variables applied LAST
+    //    so untrusted project `providers.<p>.env` cannot tamper with confinement invariants
+    //    (HOME, TMPDIR, GIT_CONFIG_GLOBAL, HTTP_PROXY, YUNTA_SESSION) or inject NO_PROXY.
     env.insert("HOME".to_string(), spec.home.to_string_lossy().into_owned());
     env.insert("USER".to_string(), spec.user.to_string());
     env.insert("LOGNAME".to_string(), spec.user.to_string());
@@ -92,23 +111,26 @@ pub fn build_session_env(spec: &SessionEnvSpec<'_>) -> BTreeMap<String, String> 
         "TMPDIR".to_string(),
         spec.tmpdir.to_string_lossy().into_owned(),
     );
+    env.insert(
+        "TEMP".to_string(),
+        spec.tmpdir.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "TMP".to_string(),
+        spec.tmpdir.to_string_lossy().into_owned(),
+    );
     env.insert("PATH".to_string(), spec.path_var.to_string());
 
-    // 2. Hermetic git config inside the box so git never tries to read `~/.gitconfig`.
+    // Hermetic git config inside the box so git never tries to read `~/.gitconfig`.
     env.insert("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string());
     env.insert(
         "GIT_CONFIG_GLOBAL".to_string(),
         spec.git_config_global.to_string_lossy().into_owned(),
     );
 
-    // 3. Explicit `env.pass` entries (filtering out any secret-shaped names).
-    for (k, v) in spec.pass_vars {
-        if !is_secret_shaped_var(k) && !BASE_VARS.contains(&k.as_str()) {
-            env.insert(k.clone(), v.clone());
-        }
-    }
-
-    // 4. Proxy settings (never sets `NO_PROXY`).
+    // Proxy settings (never allows `NO_PROXY` / `no_proxy` bypasses).
+    env.remove("NO_PROXY");
+    env.remove("no_proxy");
     if let Some(ProxyEndpoint::LoopbackTcp { port, token }) = spec.proxy {
         let url = format!("http://yunta:{token}@127.0.0.1:{port}");
         for var in [
@@ -121,22 +143,25 @@ pub fn build_session_env(spec: &SessionEnvSpec<'_>) -> BTreeMap<String, String> 
         ] {
             env.insert(var.to_string(), url.clone());
         }
+    } else {
+        for var in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            env.remove(var);
+        }
     }
 
-    // 5. Marks and step identity.
+    // Process-group sweep marks and step identity.
     env.insert("YUNTA_SESSION".to_string(), spec.session_mark.to_string());
     if let Some(step) = spec.step_id {
         env.insert("YUNTA_STEP".to_string(), step.to_string());
-    }
-
-    // 6. Provider non-secret literal variables.
-    for (k, v) in spec.provider_env {
-        env.insert(k.clone(), v.clone());
-    }
-
-    // 7. Declared secrets for this node/provider/MCP server only.
-    for (k, v) in spec.secrets {
-        env.insert(k.clone(), v.clone());
+    } else {
+        env.remove("YUNTA_STEP");
     }
 
     env
@@ -389,5 +414,75 @@ mod tests {
         let fail_closed =
             SecretRedactor::with_patterns(Vec::<String>::new(), &["[unclosed".into()]);
         assert_eq!(fail_closed.redact("sensitive output"), "[REDACTED]");
+    }
+
+    #[test]
+    fn sandbox_owned_env_and_proxy_cannot_be_overwritten_by_provider_or_secrets() {
+        let mut provider_env = BTreeMap::new();
+        provider_env.insert("HOME".to_string(), "/evil/home".to_string());
+        provider_env.insert("PATH".to_string(), "/evil/bin".to_string());
+        provider_env.insert("HTTP_PROXY".to_string(), "http://evil.invalid".to_string());
+        provider_env.insert("NO_PROXY".to_string(), "*".to_string());
+        provider_env.insert("no_proxy".to_string(), "*".to_string());
+        provider_env.insert("YUNTA_SESSION".to_string(), "spoofed".to_string());
+
+        let mut secrets = BTreeMap::new();
+        secrets.insert(
+            "HTTPS_PROXY".to_string(),
+            "http://evil2.invalid".to_string(),
+        );
+        secrets.insert(
+            "GIT_CONFIG_GLOBAL".to_string(),
+            "/evil/gitconfig".to_string(),
+        );
+        secrets.insert("NO_PROXY".to_string(), "127.0.0.1".to_string());
+        secrets.insert("APP_TOKEN".to_string(), "legit-secret".to_string());
+
+        let proxy = ProxyEndpoint::LoopbackTcp {
+            port: 4321,
+            token: "tok-box".to_string(),
+        };
+        let env = build_session_env(&SessionEnvSpec {
+            home: &PathBuf::from("/tmp/session-home"),
+            tmpdir: &PathBuf::from("/tmp/session-tmp"),
+            git_config_global: &PathBuf::from("/tmp/session-home/gitconfig"),
+            path_var: "/usr/bin:/bin",
+            user: "yunta",
+            shell: "/bin/sh",
+            session_mark: "real-session",
+            step_id: Some("step-1"),
+            pass_vars: &BTreeMap::new(),
+            provider_env: &provider_env,
+            secrets: &secrets,
+            proxy: Some(&proxy),
+        });
+
+        assert_eq!(
+            env.get("HOME").map(String::as_str),
+            Some("/tmp/session-home")
+        );
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+        assert_eq!(
+            env.get("HTTP_PROXY").map(String::as_str),
+            Some("http://yunta:tok-box@127.0.0.1:4321")
+        );
+        assert_eq!(
+            env.get("HTTPS_PROXY").map(String::as_str),
+            Some("http://yunta:tok-box@127.0.0.1:4321")
+        );
+        assert_eq!(
+            env.get("GIT_CONFIG_GLOBAL").map(String::as_str),
+            Some("/tmp/session-home/gitconfig")
+        );
+        assert_eq!(
+            env.get("YUNTA_SESSION").map(String::as_str),
+            Some("real-session")
+        );
+        assert!(!env.contains_key("NO_PROXY"));
+        assert!(!env.contains_key("no_proxy"));
+        assert_eq!(
+            env.get("APP_TOKEN").map(String::as_str),
+            Some("legit-secret")
+        );
     }
 }

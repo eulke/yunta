@@ -882,6 +882,34 @@ pub fn apply_env_endpoints(
     }
 }
 
+fn is_safe_readable_override(candidate: &Path, host_home: &Path, data_dir: &Path) -> bool {
+    let canon_cand = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    let canon_home = std::fs::canonicalize(host_home).unwrap_or_else(|_| host_home.to_path_buf());
+    let canon_data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+
+    // Reject `/`, `$HOME`, `data_dir`, and any ancestor of `$HOME` or `data_dir`.
+    if canon_cand == Path::new("/")
+        || canon_home.starts_with(&canon_cand)
+        || canon_data.starts_with(&canon_cand)
+        || canon_cand.starts_with(&canon_data)
+    {
+        return false;
+    }
+    // Reject every well-known credential directory (and `~/.yunta`) as well as any ancestor/descendant.
+    for cred in KNOWN_CREDENTIAL_DIRS
+        .iter()
+        .copied()
+        .chain(std::iter::once(".yunta"))
+    {
+        let cred_path = canon_home.join(cred);
+        let canon_cred = std::fs::canonicalize(&cred_path).unwrap_or(cred_path);
+        if canon_cand.starts_with(&canon_cred) || canon_cred.starts_with(&canon_cand) {
+            return false;
+        }
+    }
+    true
+}
+
 fn build_read_boundaries(
     config: &Config,
     host_home: &Path,
@@ -889,6 +917,11 @@ fn build_read_boundaries(
     project_root: &Path,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut unreadable = vec![data_dir.to_path_buf()];
+    // Unconditionally keep well-known credential directories unreadable across every ReadMode
+    // so `permissions.read.allow` can never punch holes through `~/.ssh`, `~/.aws`, etc.
+    for cred in KNOWN_CREDENTIAL_DIRS {
+        unreadable.push(host_home.join(cred));
+    }
     let mut readable = Vec::new();
 
     match config.permissions.read_mode {
@@ -899,7 +932,10 @@ fn build_read_boundaries(
             }
             for allow in &config.permissions.read_allow {
                 if !allow.split(['/', '\\']).any(|seg| seg == "..") {
-                    readable.push(expand_home_path(allow, host_home));
+                    let expanded = expand_home_path(allow, host_home);
+                    if is_safe_readable_override(&expanded, host_home, data_dir) {
+                        readable.push(expanded);
+                    }
                 }
             }
             for deny in &config.permissions.read_deny {
@@ -907,9 +943,6 @@ fn build_read_boundaries(
             }
         }
         ReadMode::Open => {
-            for cred in KNOWN_CREDENTIAL_DIRS {
-                unreadable.push(host_home.join(cred));
-            }
             for deny in &config.permissions.read_deny {
                 unreadable.push(expand_home_path(deny, host_home));
             }
@@ -932,7 +965,10 @@ fn build_read_boundaries(
             }
             for allow in &config.permissions.read_allow {
                 if !allow.split(['/', '\\']).any(|seg| seg == "..") {
-                    readable.push(expand_home_path(allow, host_home));
+                    let expanded = expand_home_path(allow, host_home);
+                    if is_safe_readable_override(&expanded, host_home, data_dir) {
+                        readable.push(expanded);
+                    }
                 }
             }
             for deny in &config.permissions.read_deny {

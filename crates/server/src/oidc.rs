@@ -205,11 +205,13 @@ impl OidcVerifier {
     /// Creates an [`OidcVerifier`] that discovers and caches keys from `config.issuer`.
     pub fn new(config: OidcConfig) -> Result<Self, ProtocolError> {
         let allow_loopback = issuer_is_loopback(&config.issuer);
+        let allow_private_issuer = issuer_is_private_literal(&config.issuer);
         let issuer_host_name = issuer_host(&config.issuer);
         let http = build_oidc_http_client(
             config.ca_cert_pem.as_deref(),
             allow_loopback,
             issuer_host_name,
+            allow_private_issuer,
         )?;
         Ok(Self {
             config,
@@ -222,11 +224,13 @@ impl OidcVerifier {
     /// Creates an [`OidcVerifier`] backed by a static in-memory JWK set (for deterministic tests).
     pub fn with_static_jwks(config: OidcConfig, keys: Vec<Jwk>) -> Result<Self, ProtocolError> {
         let allow_loopback = issuer_is_loopback(&config.issuer);
+        let allow_private_issuer = issuer_is_private_literal(&config.issuer);
         let issuer_host_name = issuer_host(&config.issuer);
         let http = build_oidc_http_client(
             config.ca_cert_pem.as_deref(),
             allow_loopback,
             issuer_host_name,
+            allow_private_issuer,
         )?;
         Ok(Self {
             config,
@@ -735,6 +739,17 @@ fn oidc_allow_private_env() -> bool {
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
+fn issuer_is_private_literal(issuer: &str) -> bool {
+    match Url::parse(issuer.trim())
+        .ok()
+        .and_then(|u| u.host().map(|h| h.to_owned()))
+    {
+        Some(Host::Ipv4(v4)) => is_rfc1918_or_ula_ip(IpAddr::V4(v4)),
+        Some(Host::Ipv6(v6)) => is_rfc1918_or_ula_ip(IpAddr::V6(v6)),
+        _ => false,
+    }
+}
+
 fn is_rfc1918_or_ula_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_private(),
@@ -782,7 +797,11 @@ fn validate_oidc_endpoint_url(
         .host_str()
         .map(|h| h.trim_end_matches('.').to_ascii_lowercase());
     let same_host_as_issuer = parsed_host.is_some() && parsed_host == issuer_host(issuer);
-    let allow_private = same_host_as_issuer || oidc_allow_private_env();
+    // Allow private RFC 1918/ULA addresses only when the operator configured a literal
+    // private IP issuer (same host) or explicitly set `YUNTA_OIDC_ALLOW_PRIVATE=1`,
+    // preventing DNS rebinding on public issuer hostnames.
+    let allow_private =
+        (same_host_as_issuer && issuer_is_private_literal(issuer)) || oidc_allow_private_env();
     match parsed.host() {
         Some(Host::Ipv4(v4))
             if is_oidc_ip_forbidden(IpAddr::V4(v4), allow_loopback, allow_private) =>
@@ -826,6 +845,7 @@ fn validate_oidc_endpoint_url(
 struct OidcSsrfDnsResolver {
     allow_loopback: bool,
     issuer_host: Option<String>,
+    issuer_is_private_literal: bool,
     allow_private_env: bool,
 }
 
@@ -834,8 +854,9 @@ impl reqwest::dns::Resolve for OidcSsrfDnsResolver {
         let allow_loopback = self.allow_loopback;
         let host = name.as_str().to_string();
         let norm_host = host.trim_end_matches('.').to_ascii_lowercase();
-        let allow_private =
-            self.allow_private_env || self.issuer_host.as_deref() == Some(norm_host.as_str());
+        let allow_private = self.allow_private_env
+            || (self.issuer_is_private_literal
+                && self.issuer_host.as_deref() == Some(norm_host.as_str()));
         Box::pin(async move {
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await
@@ -870,6 +891,7 @@ fn build_oidc_http_client(
     ca_pem: Option<&[u8]>,
     allow_loopback: bool,
     issuer_host: Option<String>,
+    issuer_is_private_literal: bool,
 ) -> Result<reqwest::Client, ProtocolError> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(OIDC_HTTP_TIMEOUT_SECS))
@@ -879,6 +901,7 @@ fn build_oidc_http_client(
         .dns_resolver(Arc::new(OidcSsrfDnsResolver {
             allow_loopback,
             issuer_host,
+            issuer_is_private_literal,
             allow_private_env: oidc_allow_private_env(),
         }));
     if let Some(pem) = ca_pem {

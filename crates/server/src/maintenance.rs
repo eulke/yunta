@@ -1091,7 +1091,6 @@ impl DaemonService {
                     Some(LocalProjectContext::Bound(root)) if !auth.remote => root.as_path(),
                     _ => maint.ctx.project_root.as_path(),
                 };
-                let project_cfg_path = effective_project_root.join(".yunta/config.yaml");
                 let mut raw_cfg_parts = Vec::new();
                 if let Ok(text) = tokio::fs::read_to_string(&person_cfg_path).await {
                     raw_cfg_parts.push(format!("# {}\n{text}", person_cfg_path.display()));
@@ -1100,8 +1099,13 @@ impl DaemonService {
                     effective_project_root,
                     &maint.ctx.person_dir,
                 ) {
-                    if let Ok(text) = tokio::fs::read_to_string(&project_cfg_path).await {
-                        raw_cfg_parts.push(format!("# {}\n{text}", project_cfg_path.display()));
+                    if let Ok(safe_cfg) = yunta_engine::workflows::ensure_no_symlink_escape_under(
+                        effective_project_root,
+                        &[".yunta", "config.yaml"],
+                    ) {
+                        if let Ok(text) = tokio::fs::read_to_string(&safe_cfg).await {
+                            raw_cfg_parts.push(format!("# {}\n{text}", safe_cfg.display()));
+                        }
                     }
                 }
                 let config_redacted = redactor.redact(&raw_cfg_parts.join("\n\n"));

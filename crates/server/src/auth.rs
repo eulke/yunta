@@ -69,21 +69,33 @@ impl AuthContext {
         }
     }
 
-    /// Checks whether this caller's role is authorized to invoke `method`.
+    /// Checks whether this caller's role and project scope are authorized to invoke `method`.
     pub fn authorize(&self, method: Method) -> Result<(), ProtocolError> {
-        if self.role.can_invoke(method) {
-            return Ok(());
+        if !self.role.can_invoke(method) {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("role_denied"),
+                format!(
+                    "role `{}` cannot call `{}` (requires `{}`)",
+                    role_name(self.role),
+                    method.name(),
+                    role_name(method.min_role())
+                ),
+            ));
         }
-        Err(ProtocolError::new(
-            ErrorCode::Forbidden,
-            Some("role_denied"),
-            format!(
-                "role `{}` cannot call `{}` (requires `{}`)",
-                role_name(self.role),
-                method.name(),
-                role_name(method.min_role())
-            ),
-        ))
+        if method.requires_unscoped_operator() {
+            if let Some(scoped) = self.project.as_deref() {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("project_scope_denied"),
+                    format!(
+                        "token is scoped to project `{scoped}`; organization-wide method `{}` requires an unscoped operator token",
+                        method.name()
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -430,7 +442,7 @@ impl TokenStore {
         let Some(tok) = guard.tokens.get_mut(id) else {
             return Ok(false);
         };
-        if tok.used_once {
+        if tok.used_once || tok.view.revoked {
             return Ok(false);
         }
         tok.used_once = true;
@@ -793,6 +805,25 @@ mod tests {
         assert_eq!(
             store.prune_and_count(base_ms + DEFAULT_WEB_SESSION_IDLE_MS + 100_000),
             0
+        );
+    }
+
+    #[test]
+    fn in_memory_mark_used_once_rejects_revoked_token() {
+        let store = TokenStore::new();
+        let created = store
+            .create(&TokenCreateParams {
+                name: "gate-link-revoked".into(),
+                role: Role::Viewer,
+                purpose: TokenPurpose::GateLink,
+                project: Some("proj-a".into()),
+                expires_at_ms: Some(current_epoch_ms().saturating_add(60_000)),
+            })
+            .unwrap();
+        store.revoke(&created.meta.id).unwrap();
+        assert!(
+            !store.mark_used_once(&created.meta.id).unwrap(),
+            "revoked gate_link token must never be consumed by in-memory mark_used_once"
         );
     }
 }

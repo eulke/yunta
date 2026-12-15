@@ -728,33 +728,31 @@ async fn bind_unix_listener_atomic_0600(
     if stage_sock.as_os_str().len() <= MAX_STAGED_SUN_PATH_BYTES {
         let mut dir_builder = tokio::fs::DirBuilder::new();
         dir_builder.mode(0o700);
-        if dir_builder.create(&stage_dir).await.is_ok() {
-            match UnixListener::bind(&stage_sock) {
-                Ok(listener) => {
-                    if let Err(err) =
-                        tokio::fs::set_permissions(&stage_sock, socket_mode_0600()).await
-                    {
-                        // best-effort: clean up private staging socket on chmod error.
-                        let _ = tokio::fs::remove_file(&stage_sock).await;
-                        // best-effort: clean up private staging directory on chmod error.
-                        let _ = tokio::fs::remove_dir(&stage_dir).await;
-                        return Err(err);
-                    }
-                    let rename_res = tokio::fs::rename(&stage_sock, socket_path).await;
-                    if rename_res.is_err() {
-                        // best-effort: unlink staged socket before removing staging directory.
-                        let _ = tokio::fs::remove_file(&stage_sock).await;
-                    }
-                    // best-effort: remove private staging directory after atomic rename or error.
-                    let _ = tokio::fs::remove_dir(&stage_dir).await;
-                    rename_res?;
-                    return Ok(listener);
-                }
-                Err(err) => {
-                    // best-effort: remove unused staging directory after bind error.
+        dir_builder.create(&stage_dir).await?;
+        match UnixListener::bind(&stage_sock) {
+            Ok(listener) => {
+                if let Err(err) = tokio::fs::set_permissions(&stage_sock, socket_mode_0600()).await
+                {
+                    // best-effort: clean up private staging socket on chmod error.
+                    let _ = tokio::fs::remove_file(&stage_sock).await;
+                    // best-effort: clean up private staging directory on chmod error.
                     let _ = tokio::fs::remove_dir(&stage_dir).await;
                     return Err(err);
                 }
+                let rename_res = tokio::fs::rename(&stage_sock, socket_path).await;
+                if rename_res.is_err() {
+                    // best-effort: unlink staged socket before removing staging directory.
+                    let _ = tokio::fs::remove_file(&stage_sock).await;
+                }
+                // best-effort: remove private staging directory after atomic rename or error.
+                let _ = tokio::fs::remove_dir(&stage_dir).await;
+                rename_res?;
+                return Ok(listener);
+            }
+            Err(err) => {
+                // best-effort: remove unused staging directory after bind error.
+                let _ = tokio::fs::remove_dir(&stage_dir).await;
+                return Err(err);
             }
         }
     }

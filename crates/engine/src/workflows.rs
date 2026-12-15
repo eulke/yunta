@@ -136,6 +136,97 @@ pub fn ensure_no_symlink_escape_under(
     Ok(cur)
 }
 
+/// Validates that `rel` is a strictly relative path (no leading `/`, `\`, Windows drive
+/// prefix, `..`, or NUL bytes) and verifies every path component from `base` downward
+/// contains zero symlinks and resolves inside canonical `base`.
+pub fn ensure_no_symlink_escape_relpath(base: &Path, rel: &str) -> Result<PathBuf, ProtocolError> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+    {
+        return Err(ProtocolError::refused(
+            "path_escape",
+            format!("path `{rel}` must be relative to `{}`", base.display()),
+        ));
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2
+        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+    {
+        return Err(ProtocolError::refused(
+            "path_escape",
+            format!("path `{rel}` must not include a drive prefix"),
+        ));
+    }
+    let mut segments: Vec<String> = Vec::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            std::path::Component::Normal(os) => {
+                let Some(seg) = os.to_str() else {
+                    return Err(ProtocolError::invalid(
+                        "path_escape",
+                        format!("path `{rel}` contains non-UTF-8 segment"),
+                    ));
+                };
+                segments.push(seg.to_string());
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(ProtocolError::refused(
+                    "path_escape",
+                    format!("path `{rel}` escapes `{}`", base.display()),
+                ));
+            }
+        }
+    }
+    if segments.is_empty() {
+        return Err(ProtocolError::invalid(
+            "path_escape",
+            format!("path `{rel}` resolves to directory root"),
+        ));
+    }
+    let refs: Vec<&str> = segments.iter().map(String::as_str).collect();
+    ensure_no_symlink_escape_under(base, &refs)
+}
+
+/// Safely reads a UTF-8 text file located at relative path `rel` strictly inside `base`,
+/// rejecting absolute paths, `..`, and any symlink component, and opening with `O_NOFOLLOW`
+/// on Unix to close final-component symlink races.
+pub fn read_confined_text_file(base: &Path, rel: &str) -> Result<String, ProtocolError> {
+    use std::io::Read as _;
+
+    let safe_path = ensure_no_symlink_escape_relpath(base, rel)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
+    }
+    let mut file = opts.open(&safe_path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ProtocolError::not_found("file", rel)
+        } else {
+            ProtocolError::refused("path_symlink", format!("cannot open `{rel}`: {e}"))
+        }
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+    if !meta.is_file() {
+        return Err(ProtocolError::not_found("file", rel));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+    Ok(text)
+}
+
 struct CachedWorkflow {
     raw: Vec<u8>,
     source: String,
@@ -321,7 +412,14 @@ impl WorkflowStore {
         }
 
         for (place, pack_dir, publisher) in self.pack_dirs(allow_person) {
-            let wf_dir = pack_dir.join("workflows");
+            let wf_dir = if place == WorkflowPlace::Project {
+                let Ok(safe_dir) = ensure_no_symlink_escape_under(&pack_dir, &["workflows"]) else {
+                    continue;
+                };
+                safe_dir
+            } else {
+                pack_dir.join("workflows")
+            };
             if !wf_dir.is_dir() {
                 continue;
             }
@@ -331,6 +429,11 @@ impl WorkflowStore {
             let mut wf_paths: Vec<PathBuf> = wf_entries.flatten().map(|e| e.path()).collect();
             wf_paths.sort();
             for path in wf_paths {
+                if place == WorkflowPlace::Project
+                    && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    continue;
+                }
                 if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("yaml") {
                     continue;
                 }
@@ -495,14 +598,25 @@ impl WorkflowStore {
 
         let mut known_workflows = BTreeSet::new();
         if has_call {
-            let mut dirs = vec![self.project_root.join(".yunta/workflows")];
-            if allow_person {
-                dirs.push(self.person_root.join("workflows"));
+            let mut dirs = Vec::new();
+            if let Ok(proj_wf_dir) =
+                ensure_no_symlink_escape_under(&self.project_root, &[".yunta", "workflows"])
+            {
+                dirs.push((proj_wf_dir, true));
             }
-            for dir in dirs {
+            if allow_person {
+                dirs.push((self.person_root.join("workflows"), false));
+            }
+            for (dir, is_project) in dirs {
                 if let Ok(entries) = std::fs::read_dir(&dir) {
                     for entry in entries.flatten() {
                         let path = entry.path();
+                        if is_project
+                            && std::fs::symlink_metadata(&path)
+                                .is_ok_and(|m| m.file_type().is_symlink())
+                        {
+                            continue;
+                        }
                         if path.is_file()
                             && path.extension().and_then(|e| e.to_str()) == Some("yaml")
                         {
@@ -513,11 +627,26 @@ impl WorkflowStore {
                     }
                 }
             }
-            for (_, pack_dir, publisher) in self.pack_dirs(allow_person) {
-                let wf_dir = pack_dir.join("workflows");
+            for (place, pack_dir, publisher) in self.pack_dirs(allow_person) {
+                let is_project = place == WorkflowPlace::Project;
+                let wf_dir = if is_project {
+                    let Ok(safe_dir) = ensure_no_symlink_escape_under(&pack_dir, &["workflows"])
+                    else {
+                        continue;
+                    };
+                    safe_dir
+                } else {
+                    pack_dir.join("workflows")
+                };
                 if let Ok(entries) = std::fs::read_dir(&wf_dir) {
                     for entry in entries.flatten() {
                         let path = entry.path();
+                        if is_project
+                            && std::fs::symlink_metadata(&path)
+                                .is_ok_and(|m| m.file_type().is_symlink())
+                        {
+                            continue;
+                        }
                         if path.is_file()
                             && path.extension().and_then(|e| e.to_str()) == Some("yaml")
                         {
@@ -536,15 +665,20 @@ impl WorkflowStore {
             workflow_path.map(|wf_path| {
                 let mut found = BTreeSet::new();
                 let base = Self::prompt_base_dir(wf_path);
-                let proj_yunta = self.project_root.join(".yunta");
+                let proj_yunta =
+                    ensure_no_symlink_escape_under(&self.project_root, &[".yunta"]).ok();
                 for rel in referenced_prompts {
                     let norm = rel.trim().trim_start_matches("./");
-                    if norm.is_empty() || norm.contains("..") {
+                    if norm.is_empty() {
                         continue;
                     }
-                    if base.join(norm).is_file()
-                        || (proj_yunta != base && proj_yunta.join(norm).is_file())
-                    {
+                    let base_ok =
+                        ensure_no_symlink_escape_relpath(&base, norm).is_ok_and(|p| p.is_file());
+                    let yunta_ok = proj_yunta.as_ref().is_some_and(|py| {
+                        py != &base
+                            && ensure_no_symlink_escape_relpath(py, norm).is_ok_and(|p| p.is_file())
+                    });
+                    if base_ok || yunta_ok {
                         found.insert(rel.to_string());
                     }
                 }
@@ -961,7 +1095,14 @@ impl WorkflowStore {
                 .collect();
             dirs.sort();
             for pack_dir in dirs {
-                if !pack_dir.join("pack.yaml").is_file() {
+                let manifest = pack_dir.join("pack.yaml");
+                if place == WorkflowPlace::Project
+                    && std::fs::symlink_metadata(&manifest)
+                        .is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    continue;
+                }
+                if !manifest.is_file() {
                     continue;
                 }
                 let fallback_ns = pack_dir
@@ -981,6 +1122,15 @@ impl WorkflowStore {
         name: &str,
         allow_person: bool,
     ) -> Option<(WorkflowPlace, PathBuf)> {
+        let resolve_pack_wf =
+            |place: &WorkflowPlace, dir: &Path, filename: &str| -> Option<PathBuf> {
+                let candidate = if *place == WorkflowPlace::Project {
+                    ensure_no_symlink_escape_under(dir, &["workflows", filename]).ok()?
+                } else {
+                    dir.join("workflows").join(filename)
+                };
+                candidate.is_file().then_some(candidate)
+            };
         let packs = self.pack_dirs(allow_person);
         if let Some((prefix, wf)) = name.split_once('/') {
             let filename = format!("{wf}.yaml");
@@ -988,16 +1138,14 @@ impl WorkflowStore {
             // then fall back to pack directory name.
             for (place, dir, publisher) in &packs {
                 if publisher == prefix {
-                    let candidate = dir.join("workflows").join(&filename);
-                    if candidate.is_file() {
+                    if let Some(candidate) = resolve_pack_wf(place, dir, &filename) {
                         return Some((place.clone(), candidate));
                     }
                 }
             }
             for (place, dir, _) in &packs {
                 if dir.file_name().and_then(|n| n.to_str()) == Some(prefix) {
-                    let candidate = dir.join("workflows").join(&filename);
-                    if candidate.is_file() {
+                    if let Some(candidate) = resolve_pack_wf(place, dir, &filename) {
                         return Some((place.clone(), candidate));
                     }
                 }
@@ -1006,8 +1154,7 @@ impl WorkflowStore {
         }
         let filename = format!("{name}.yaml");
         for (place, dir, _) in &packs {
-            let candidate = dir.join("workflows").join(&filename);
-            if candidate.is_file() {
+            if let Some(candidate) = resolve_pack_wf(place, dir, &filename) {
                 return Some((place.clone(), candidate));
             }
         }

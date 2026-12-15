@@ -378,7 +378,17 @@ impl Dispatcher {
                 }
             }
         }
-        schedules.load_project_schedules_yaml(engine.project_root())?;
+        if let Err(err) = schedules.load_project_schedules_yaml(engine.project_root()) {
+            if err.rule.as_deref() == Some("path_symlink") {
+                tracing::warn!(
+                    project_root = %engine.project_root().display(),
+                    error = %err,
+                    "ignoring symlinked startup `.yunta/schedules.yaml`"
+                );
+            } else {
+                return Err(err);
+            }
+        }
 
         let secrets = Arc::new(Mutex::new(SecretRedactorCache::new(
             initial_webhook_secrets,
@@ -1506,6 +1516,7 @@ impl Dispatcher {
         &self,
         method: &str,
         params: &mut Value,
+        auth: &AuthContext,
     ) -> Result<(), ProtocolError> {
         if !Self::method_accepts_run_ref(method) {
             return Ok(());
@@ -1513,11 +1524,20 @@ impl Dispatcher {
         let Some(obj) = params.as_object_mut() else {
             return Ok(());
         };
+        let resolve_one = |raw: &str| -> Result<RunId, ProtocolError> {
+            let run_ref = RunRef::parse(raw)
+                .map_err(|e| ProtocolError::invalid("invalid_run_ref", e.to_string()))?;
+            if let Some(scoped) = auth.project.as_deref() {
+                self.engine.resolve_run_ref_filtered(&run_ref, |rid| {
+                    self.run_belongs_to_project(rid, scoped)
+                })
+            } else {
+                self.engine.resolve_run_ref(&run_ref)
+            }
+        };
         if let Some(val) = obj.get_mut("run_id") {
             if let Some(raw) = val.as_str() {
-                let run_ref = RunRef::parse(raw)
-                    .map_err(|e| ProtocolError::invalid("invalid_run_ref", e.to_string()))?;
-                let resolved = self.engine.resolve_run_ref(&run_ref)?;
+                let resolved = resolve_one(raw)?;
                 *val = Value::String(resolved.as_str().to_string());
             }
         }
@@ -1526,10 +1546,7 @@ impl Dispatcher {
                 for item in batch {
                     if let Some(val) = item.as_object_mut().and_then(|o| o.get_mut("run_id")) {
                         if let Some(raw) = val.as_str() {
-                            let run_ref = RunRef::parse(raw).map_err(|e| {
-                                ProtocolError::invalid("invalid_run_ref", e.to_string())
-                            })?;
-                            let resolved = self.engine.resolve_run_ref(&run_ref)?;
+                            let resolved = resolve_one(raw)?;
                             *val = Value::String(resolved.as_str().to_string());
                         }
                     }
@@ -1549,7 +1566,7 @@ impl Dispatcher {
         local_ctx: Option<&LocalProjectContext>,
         allow_local_project_root: bool,
     ) -> Result<Value, ProtocolError> {
-        self.resolve_run_ref_in_params(method, &mut params)?;
+        self.resolve_run_ref_in_params(method, &mut params, auth)?;
         let actor = Actor::person(auth.actor_id.clone(), surface);
 
         match method {
@@ -1667,7 +1684,6 @@ impl Dispatcher {
                 })
             }
             "project.add" => {
-                require_unscoped_operator(auth, "project.add")?;
                 let p: ProjectParams = parse_params(params)?;
                 let name = p.name.unwrap_or_else(|| "default".to_string());
                 let path = p.path.unwrap_or_else(|| match local_ctx {
@@ -1726,7 +1742,6 @@ impl Dispatcher {
                 })
             }
             "project.remove" => {
-                require_unscoped_operator(auth, "project.remove")?;
                 let p: ProjectParams = parse_params(params)?;
                 let name = p.name.ok_or_else(|| {
                     ProtocolError::invalid("missing_name", "pass `name` to remove a project")
@@ -1959,6 +1974,7 @@ impl Dispatcher {
                             (proj.to_string(), eng)
                         }
                         WorkflowPlace::OtherProject { project } => {
+                            require_project_access(auth, project, "save workflows in project")?;
                             let exists = self
                                 .engine
                                 .store_arc()
@@ -1968,7 +1984,6 @@ impl Dispatcher {
                             if !exists {
                                 return Err(ProtocolError::not_found("project", project));
                             }
-                            require_project_access(auth, project, "save workflows in project")?;
                             let eng = self.engine_for_project(project)?;
                             (project.clone(), eng)
                         }
@@ -2665,7 +2680,6 @@ impl Dispatcher {
                 })
             }
             "pack.add" | "pack.update" => {
-                require_unscoped_operator(auth, method)?;
                 let p: PackParams = parse_params(params)?;
                 if auth.remote && p.global {
                     return Err(ProtocolError::new(
@@ -2776,10 +2790,12 @@ impl Dispatcher {
                 to_val(target_engine.provider_statuses())
             }
             "provider.models" => {
-                // Only local callers and remote `Admin` callers may trigger host Codex discovery
-                // probes; all other remote roles receive cached or passively observed results only.
-                let allow_live_probe =
-                    !auth.remote || auth.role == yunta_protocol::methods::Role::Admin;
+                // Only local callers and unscoped remote `Admin` callers may trigger host Codex
+                // discovery probes; scoped and non-admin remote callers receive cached or
+                // passively observed results only.
+                let allow_live_probe = !auth.remote
+                    || (auth.role == yunta_protocol::methods::Role::Admin
+                        && auth.project.is_none());
                 let gw_cfg = self.gateway.snapshot();
                 let gateway_host = if gw_cfg.enabled && gw_cfg.serves_provider_kind("codex") {
                     extract_endpoint_host(&gw_cfg.upstream_endpoint)
@@ -3259,7 +3275,6 @@ impl Dispatcher {
                 to_val(plan)
             }
             "migration.apply" => {
-                require_unscoped_operator(auth, "migration.apply")?;
                 let p: MigrationApplyParams = parse_params(params)?;
                 if auth.remote && p.ids.iter().any(|id| id.starts_with("config.person.")) {
                     return Err(ProtocolError::new(
@@ -3318,7 +3333,10 @@ impl Dispatcher {
                 for item in selected {
                     let (cfg_path, cfg_scope) = match item.id.as_str() {
                         "config.project.auto_models" => (
-                            target_engine.project_root().join(".yunta/config.yaml"),
+                            yunta_engine::workflows::ensure_no_symlink_escape_under(
+                                target_engine.project_root(),
+                                &[".yunta", "config.yaml"],
+                            )?,
                             yunta_domain::config::ConfigScope::Project,
                         ),
                         "config.person.auto_models" => (
@@ -3412,7 +3430,6 @@ impl Dispatcher {
                 })
             }
             "daemon.gc" => {
-                require_unscoped_operator(auth, "daemon.gc")?;
                 let p: GcParams = parse_params(params)?;
                 let (_, target_engine) =
                     self.resolve_request_project_or_default_engine(auth, local_ctx)?;
@@ -3425,7 +3442,6 @@ impl Dispatcher {
                 })
             }
             "daemon.rebuild" => {
-                require_unscoped_operator(auth, "daemon.rebuild")?;
                 self.engine.rebuild_projections()?;
                 to_val(AckResult {
                     ok: true,
@@ -3433,7 +3449,6 @@ impl Dispatcher {
                 })
             }
             "daemon.backup" => {
-                require_unscoped_operator(auth, "daemon.backup")?;
                 let p: BackupParams = parse_params(params)?;
                 self.audit.flush_async().await;
                 let dest = self.engine.backup(Path::new(&p.destination))?;
@@ -3443,7 +3458,6 @@ impl Dispatcher {
                 })
             }
             "daemon.diagnose" => {
-                require_unscoped_operator(auth, "daemon.diagnose")?;
                 let p: DiagnoseParams = parse_params(params)?;
                 let (_, target_engine) =
                     self.resolve_request_project_or_default_engine(auth, local_ctx)?;
@@ -3491,7 +3505,6 @@ impl Dispatcher {
                 })
             }
             "daemon.stop" => {
-                require_unscoped_operator(auth, "daemon.stop")?;
                 let p: DaemonStopParams = parse_params(params)?;
                 if p.only_if_idle
                     && (self.live_running_count() != 0
@@ -3512,7 +3525,6 @@ impl Dispatcher {
                 })
             }
             "daemon.restart" => {
-                require_unscoped_operator(auth, "daemon.restart")?;
                 // Leave active runs marked `Running` in SQLite so the restarted daemon
                 // automatically resumes them via `resume_interrupted_runs` on startup.
                 self.request_shutdown();
@@ -3641,17 +3653,10 @@ impl Dispatcher {
                             p.expires_at_ms = Some(max_exp);
                         }
                         let created = self.tokens.create(&p)?;
-                        if created.meta.expires_at_ms.is_some() {
-                            self.register_ephemeral_secret(
-                                created.token.clone(),
-                                created.meta.expires_at_ms,
-                            );
-                        } else {
-                            // Long-lived service tokens without an expiry stay permanently
-                            // registered in the redactor so they are never evicted by
-                            // short-lived `web` or `gate_link` bursts.
-                            self.register_secret(created.token.clone());
-                        }
+                        self.register_ephemeral_secret(
+                            created.token.clone(),
+                            created.meta.expires_at_ms,
+                        );
                         to_val(created)
                     }
                 }
@@ -3724,14 +3729,13 @@ impl Dispatcher {
                 to_val(res)
             }
             "events.since" => {
-                let mut p: EventsSinceParams = parse_params(params)?;
+                let p: EventsSinceParams = parse_params(params)?;
                 if let Some(scoped) = auth.project.as_deref() {
-                    if let Some(reader) = p.reader.as_mut() {
-                        *reader = format!("project:{scoped}:{reader}");
-                    }
                     to_val(
                         self.outbox
-                            .since_filtered(&p, |rid| self.run_belongs_to_project(rid, scoped))?,
+                            .since_for_project_filtered(&p, Some(scoped), |rid| {
+                                self.run_belongs_to_project(rid, scoped)
+                            })?,
                     )
                 } else {
                     to_val(self.outbox.since(&p)?)
@@ -3739,19 +3743,14 @@ impl Dispatcher {
             }
             "events.ack" => {
                 let p: EventsAckParams = parse_params(params)?;
-                let storage_reader = if let Some(scoped) = auth.project.as_deref() {
-                    format!("project:{scoped}:{}", p.reader)
-                } else {
-                    p.reader.clone()
-                };
-                self.outbox.ack(&storage_reader, p.cursor)?;
+                self.outbox
+                    .ack_for_project(auth.project.as_deref(), &p.reader, p.cursor)?;
                 to_val(AckResult {
                     ok: true,
                     detail: Some(format!("{}@{}", p.reader, p.cursor)),
                 })
             }
             "webhook.list" => {
-                require_unscoped_operator(auth, "webhook.list")?;
                 let items = self.outbox.list_webhooks()?;
                 to_val(Page {
                     items,
@@ -3759,14 +3758,12 @@ impl Dispatcher {
                 })
             }
             "webhook.set" => {
-                require_unscoped_operator(auth, "webhook.set")?;
                 let p: WebhookSetParams = parse_params(params)?;
                 let entry = self.outbox.set_webhook(&p)?;
                 self.set_webhook_secret(p.name, p.secret);
                 to_val(entry)
             }
             "webhook.remove" => {
-                require_unscoped_operator(auth, "webhook.remove")?;
                 let p: WebhookNameParams = parse_params(params)?;
                 self.outbox.remove_webhook(&p.name)?;
                 self.remove_webhook_secret(&p.name);
@@ -3777,7 +3774,6 @@ impl Dispatcher {
             }
             "policy.status" => to_val(self.policy.status(self.gateway.is_enabled())?),
             "policy.save" => {
-                require_unscoped_operator(auth, "policy.save")?;
                 let p: PolicySaveParams = parse_params(params)?;
                 let view = self.policy.save_policy(
                     p.policy,
@@ -3800,7 +3796,6 @@ impl Dispatcher {
                 to_val(view)
             }
             "audit.export" => {
-                require_unscoped_operator(auth, "audit.export")?;
                 let p: AuditExportParams = parse_params(params)?;
                 to_val(self.audit.export_async(&p).await?)
             }
@@ -4050,18 +4045,15 @@ impl Dispatcher {
                 )?)
             }
             "learning.proposals" => {
-                require_unscoped_operator(auth, "learning.proposals")?;
                 let active_policy = self.policy.active_policy();
                 to_val(self.engine.learning_proposals(active_policy.as_ref())?)
             }
             "learning.dismiss" => {
-                require_unscoped_operator(auth, "learning.dismiss")?;
                 let p: LearningDismissParams = parse_params(params)?;
                 let active_policy = self.policy.active_policy();
                 to_val(self.engine.learning_dismiss(&p, active_policy.as_ref())?)
             }
             "learning.trigger" => {
-                require_unscoped_operator(auth, "learning.trigger")?;
                 let p: LearningTriggerParams = parse_params(params)?;
                 let (_, target_engine) =
                     self.resolve_request_project_engine(auth, local_ctx, false)?;
@@ -4080,17 +4072,7 @@ impl Dispatcher {
                 })
             }
             "learning.purge_actor" => {
-                require_unscoped_operator(auth, "learning.purge_actor")?;
                 let p: LearningPurgeActorParams = parse_params(params)?;
-                if let Some(scoped) = auth.project.as_deref() {
-                    return Err(ProtocolError::new(
-                        ErrorCode::Forbidden,
-                        Some("project_scope_denied"),
-                        format!(
-                            "token is scoped to project `{scoped}`; cannot purge actor learning signals across all projects"
-                        ),
-                    ));
-                }
                 let purged = self.engine.learning_purge_actor(&p.actor_id)?;
                 to_val(AckResult {
                     ok: true,
@@ -6856,22 +6838,6 @@ fn normalize_optional_project_id(raw: &mut Option<String>) -> Option<String> {
         .map(str::to_string);
     *raw = norm.clone();
     norm
-}
-
-/// Enforces that organization-wide or host-global control-plane RPCs can only be invoked
-/// by an unscoped operator token (`auth.project.is_none()`), refusing project-scoped tokens
-/// with `Forbidden("project_scope_denied")`.
-fn require_unscoped_operator(auth: &AuthContext, method: &str) -> Result<(), ProtocolError> {
-    if let Some(scoped) = auth.project.as_deref() {
-        return Err(ProtocolError::new(
-            ErrorCode::Forbidden,
-            Some("project_scope_denied"),
-            format!(
-                "token is scoped to project `{scoped}`; organization-wide method `{method}` requires an unscoped operator token"
-            ),
-        ));
-    }
-    Ok(())
 }
 
 /// Enforces tenant project isolation when `auth.project` is set, returning `Forbidden`

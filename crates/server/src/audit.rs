@@ -14,6 +14,9 @@ use yunta_store::backend::ControlStore;
 /// Default maximum audit records returned per `audit.export` page.
 const DEFAULT_AUDIT_PAGE_LIMIT: usize = 200;
 
+/// Hard upper bound on audit records returned per `audit.export` page.
+const MAX_AUDIT_PAGE_LIMIT: usize = 1_000;
+
 /// Maximum buffered read-only audit entries queued ahead of the background flusher
 /// before callers automatically apply backpressure by awaiting the durable batch commit.
 const MAX_BUFFERED_AUDIT_ROWS: usize = 4096;
@@ -37,6 +40,7 @@ struct AuditGroupQueue {
     fail_epoch: u64,
     pending: Vec<PendingAuditItem>,
     flush_waiters: Vec<(u64, tokio::sync::oneshot::Sender<bool>)>,
+    runtime_handle: Option<tokio::runtime::Handle>,
 }
 
 struct PendingAuditItem {
@@ -270,6 +274,9 @@ impl AuditLog {
             let Ok(mut q) = self.group_queue.lock() else {
                 return false;
             };
+            if q.runtime_handle.is_none() {
+                q.runtime_handle = tokio::runtime::Handle::try_current().ok();
+            }
             let must_wait = wait_durable || q.pending.len() >= MAX_BUFFERED_AUDIT_ROWS;
             let (tx, rx) = if must_wait {
                 let (tx, rx) = tokio::sync::oneshot::channel();
@@ -331,6 +338,9 @@ impl AuditLog {
             let Ok(mut q) = self.group_queue.lock() else {
                 return false;
             };
+            if q.runtime_handle.is_none() {
+                q.runtime_handle = tokio::runtime::Handle::try_current().ok();
+            }
             let target = q.enqueued_seq;
             if q.committed_seq >= target || (!q.flushing && q.pending.is_empty()) {
                 return true;
@@ -412,7 +422,10 @@ impl AuditLog {
         params: &AuditExportParams,
     ) -> Result<AuditExportPage, ProtocolError> {
         let after = params.since_seq.unwrap_or(0);
-        let limit = params.limit.unwrap_or(DEFAULT_AUDIT_PAGE_LIMIT).max(1);
+        let limit = params
+            .limit
+            .unwrap_or(DEFAULT_AUDIT_PAGE_LIMIT)
+            .clamp(1, MAX_AUDIT_PAGE_LIMIT);
         let rows = self
             .store
             .list_audit_since(after, limit)
@@ -511,6 +524,11 @@ fn requeue_failed_audit_rows_and_collect_waiters(
         let drop_count = combined
             .len()
             .saturating_sub(MAX_RETAINED_FAILED_AUDIT_ROWS);
+        tracing::warn!(
+            dropped = drop_count,
+            retained = MAX_RETAINED_FAILED_AUDIT_ROWS,
+            "retained failed audit queue exceeded ceiling; dropping oldest failed rows"
+        );
         combined.drain(0..drop_count);
     }
     q.pending = combined;
@@ -523,12 +541,22 @@ fn spawn_flusher_task(
     queue_arc: Arc<Mutex<AuditGroupQueue>>,
     cv_arc: Arc<Condvar>,
 ) {
+    let handle = tokio::runtime::Handle::current();
+    spawn_flusher_task_on(&handle, db_arc, queue_arc, cv_arc);
+}
+
+fn spawn_flusher_task_on(
+    handle: &tokio::runtime::Handle,
+    db_arc: Arc<ControlStore>,
+    queue_arc: Arc<Mutex<AuditGroupQueue>>,
+    cv_arc: Arc<Condvar>,
+) {
     let mut guard = FlushingResetGuard {
         queue: Arc::clone(&queue_arc),
         cv: Arc::clone(&cv_arc),
         armed: true,
     };
-    tokio::task::spawn_blocking(move || loop {
+    handle.spawn_blocking(move || loop {
         let (batch, batch_max_seq) = {
             let Ok(mut q) = queue_arc.lock() else {
                 break;
@@ -641,19 +669,41 @@ fn flush_non_blocking(
     let Ok(mut next_q) = queue.lock() else {
         return;
     };
-    let (ready, outcome): (Vec<tokio::sync::oneshot::Sender<bool>>, bool) = if committed_ok {
+    let (ready, outcome, handoff): (
+        Vec<tokio::sync::oneshot::Sender<bool>>,
+        bool,
+        Option<tokio::runtime::Handle>,
+    ) = if committed_ok {
         next_q.committed_seq = next_q.committed_seq.max(batch_max_seq);
         let committed = next_q.committed_seq;
-        let ready = take_ready_waiters(&mut next_q.flush_waiters, committed);
-        next_q.flushing = false;
-        (ready, true)
+        let mut ready = take_ready_waiters(&mut next_q.flush_waiters, committed);
+        if next_q.pending.is_empty() {
+            for (_, done) in std::mem::take(&mut next_q.flush_waiters) {
+                ready.push(done);
+            }
+            next_q.flushing = false;
+            (ready, true, None)
+        } else if let Some(handle) = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| next_q.runtime_handle.clone())
+        {
+            // Keep `flushing = true` and hand off newly arrived async rows to the flusher
+            // task so concurrent `record_async` / `flush_async` callers are never stranded.
+            (ready, true, Some(handle))
+        } else {
+            next_q.flushing = false;
+            (ready, true, None)
+        }
     } else {
         let waiters = requeue_failed_audit_rows_and_collect_waiters(&mut next_q, failed_rows);
-        (waiters, false)
+        (waiters, false, None)
     };
     guard.disarm();
     cv.notify_all();
     drop(next_q);
+    if let Some(handle) = handoff {
+        spawn_flusher_task_on(&handle, Arc::clone(db), Arc::clone(queue), Arc::clone(cv));
+    }
     for done in ready {
         // best-effort: wake async waiters after non-blocking drain.
         let _ = done.send(outcome);
@@ -666,8 +716,14 @@ fn flush_store(db: &Arc<ControlStore>, queue: &Arc<Mutex<AuditGroupQueue>>, cv: 
     };
     let target = q.enqueued_seq;
     let start_fail_epoch = q.fail_epoch;
-    while q.committed_seq < target {
+    loop {
+        if q.committed_seq >= target && q.pending.is_empty() {
+            return;
+        }
         if q.flushing {
+            if q.committed_seq >= target {
+                return;
+            }
             let Ok(next) = cv.wait(q) else {
                 return;
             };
@@ -696,24 +752,53 @@ fn flush_store(db: &Arc<ControlStore>, queue: &Arc<Mutex<AuditGroupQueue>>, cv: 
         let Ok(mut next_q) = queue.lock() else {
             return;
         };
-        let (ready, outcome): (Vec<tokio::sync::oneshot::Sender<bool>>, bool) = if committed_ok {
+        let (ready, outcome, handoff, done_flushing): (
+            Vec<tokio::sync::oneshot::Sender<bool>>,
+            bool,
+            Option<tokio::runtime::Handle>,
+            bool,
+        ) = if committed_ok {
             next_q.committed_seq = next_q.committed_seq.max(batch_max_seq);
             let committed = next_q.committed_seq;
-            let ready = take_ready_waiters(&mut next_q.flush_waiters, committed);
-            next_q.flushing = false;
-            (ready, true)
+            let mut ready = take_ready_waiters(&mut next_q.flush_waiters, committed);
+            if next_q.pending.is_empty() {
+                for (_, done) in std::mem::take(&mut next_q.flush_waiters) {
+                    ready.push(done);
+                }
+                next_q.flushing = false;
+                (ready, true, None, true)
+            } else if committed >= target {
+                if let Some(handle) = tokio::runtime::Handle::try_current()
+                    .ok()
+                    .or_else(|| next_q.runtime_handle.clone())
+                {
+                    // Hand off rows enqueued during our sync commit to a background flusher
+                    // while keeping `flushing = true` so concurrent async callers never deadlock.
+                    (ready, true, Some(handle), true)
+                } else {
+                    // Pure sync environment with no Tokio runtime: keep draining remaining rows.
+                    next_q.flushing = false;
+                    (ready, true, None, false)
+                }
+            } else {
+                next_q.flushing = false;
+                (ready, true, None, false)
+            }
         } else {
             let waiters = requeue_failed_audit_rows_and_collect_waiters(&mut next_q, failed_rows);
-            (waiters, false)
+            (waiters, false, None, true)
         };
         guard.disarm();
         cv.notify_all();
         drop(next_q);
+        if let Some(handle) = handoff {
+            spawn_flusher_task_on(&handle, Arc::clone(db), Arc::clone(queue), Arc::clone(cv));
+        }
         for done in ready {
             // best-effort: wake async waiters satisfied by this synchronous flush batch.
             let _ = done.send(outcome);
         }
-        if !committed_ok {
+        if done_flushing {
             return;
         }
         let Ok(re_q) = queue.lock() else {
@@ -1022,5 +1107,64 @@ mod tests {
             16,
             "all 16 failed audit rows must be retained and committed upon recovery"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sync_flush_racing_record_async_never_deadlocks_and_clamps_export_limit() {
+        let store = Arc::new(ControlStore::open_in_memory().unwrap());
+        let audit = Arc::new(AuditLog::with_store(Arc::clone(&store)));
+        let iterations = 64usize;
+
+        // Race synchronous `flush()` on a dedicated non-Tokio OS thread against concurrent
+        // `record_async()` and `flush_async()` tasks to verify handoff never strands waiters.
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            for round in 0..iterations {
+                let a_sync = Arc::clone(&audit);
+                let sync_thread = std::thread::spawn(move || {
+                    a_sync.flush();
+                });
+                let mut tasks = Vec::with_capacity(4);
+                for k in 0..4usize {
+                    let a_async = Arc::clone(&audit);
+                    let seq = i64::try_from(round * 4 + k).unwrap_or(0);
+                    tasks.push(tokio::spawn(async move {
+                        assert!(
+                            a_async
+                                .record_async_checked(
+                                    1_700_000_000_000 + seq,
+                                    "actor-race",
+                                    Role::Admin,
+                                    Surface::Cli,
+                                    "run.start",
+                                    true,
+                                    None,
+                                    None,
+                                )
+                                .await
+                        );
+                    }));
+                }
+                let a_flush = Arc::clone(&audit);
+                let async_flush = tokio::spawn(async move {
+                    assert!(a_flush.flush_async_checked().await);
+                });
+                sync_thread.join().unwrap();
+                for t in tasks {
+                    t.await.unwrap();
+                }
+                async_flush.await.unwrap();
+            }
+        })
+        .await;
+        result.expect("sync flush racing record_async must never deadlock");
+
+        let exported = audit
+            .export_async(&AuditExportParams {
+                since_seq: Some(0),
+                limit: Some(usize::MAX),
+            })
+            .await
+            .expect("clamped huge limit must succeed without allocation panic");
+        assert_eq!(exported.records.len(), iterations * 4);
     }
 }

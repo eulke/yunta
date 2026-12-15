@@ -2145,3 +2145,343 @@ async fn pack_blob_worker_memory_socket_and_delegated_replay_contract() {
         sock_srv.stop().await;
     }
 }
+
+#[tokio::test]
+async fn round3_hardening_exhaustiveness_cursor_suffix_call_policy_and_empty_blob_contract() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+
+    let call_unresolved_wf = r#"version: 1
+description: Calls missing sub-workflow
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  step:
+    kind: call
+    workflow: does-not-exist
+"#;
+    init_git_repo(
+        &repo_a,
+        base_config(),
+        &[
+            ("gate.yaml", GATE_WF),
+            ("cmd.yaml", CMD_WF),
+            ("call-missing.yaml", call_unresolved_wf),
+        ],
+    );
+    init_git_repo(&repo_b, base_config(), &[("gate.yaml", GATE_WF)]);
+
+    let eng = build_engine(&repo_a, &person, &data);
+    let disp =
+        Arc::new(Dispatcher::new(eng, tmp.path().join("yunta.sock"), "local".into()).unwrap());
+
+    rpc_local(
+        &disp,
+        "project.add",
+        json!({ "name": "proj-a", "path": repo_a.display().to_string() }),
+    )
+    .await
+    .unwrap();
+    rpc_local(
+        &disp,
+        "project.add",
+        json!({ "name": "proj-b", "path": repo_b.display().to_string() }),
+    )
+    .await
+    .unwrap();
+
+    let admin_a =
+        AuthContext::remote_principal("admin-a".into(), Role::Admin, Some("proj-a".into()));
+    let viewer_a =
+        AuthContext::remote_principal("viewer-a".into(), Role::Viewer, Some("proj-a".into()));
+    let viewer_b =
+        AuthContext::remote_principal("viewer-b".into(), Role::Viewer, Some("proj-b".into()));
+    let runner_a =
+        AuthContext::remote_principal("runner-a".into(), Role::Runner, Some("proj-a".into()));
+    let runner_b =
+        AuthContext::remote_principal("runner-b".into(), Role::Runner, Some("proj-b".into()));
+
+    // 1. Exhaustive Method::ALL check: EVERY organization-wide operator method MUST be rejected
+    //    with Forbidden("project_scope_denied") for a project-scoped Admin token.
+    let mut checked_operator_methods = 0usize;
+    for m in Method::ALL {
+        if m.requires_unscoped_operator() {
+            checked_operator_methods += 1;
+            let err = rpc_call(&disp, &admin_a, m.name(), json!({}))
+                .await
+                .expect_err(
+                    "project-scoped Admin must be denied organization-wide operator method",
+                );
+            assert_eq!(
+                err.code,
+                ErrorCode::Forbidden,
+                "method `{}` must return Forbidden",
+                m.name()
+            );
+            assert_eq!(
+                err.rule.as_deref(),
+                Some("project_scope_denied"),
+                "method `{}` must return project_scope_denied",
+                m.name()
+            );
+        }
+    }
+    assert!(
+        checked_operator_methods >= 20,
+        "Method::requires_unscoped_operator must cover all organization-wide control-plane RPCs"
+    );
+
+    // 2. Start runs in proj-a and proj-b.
+    let run_a: RunView = serde_json::from_value(
+        rpc_call(
+            &disp,
+            &runner_a,
+            "run.start",
+            json!(RunRequest {
+                workflow: "gate".into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let run_b: RunView = serde_json::from_value(
+        rpc_call(
+            &disp,
+            &runner_b,
+            "run.start",
+            json!(RunRequest {
+                workflow: "gate".into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 3. `events.since` with `limit: usize::MAX` must clamp safely without panicking/aborting,
+    //    and per-project cursor namespaces isolate identical reader names across tenants.
+    let huge_page = rpc_call(
+        &disp,
+        &viewer_a,
+        "events.since",
+        json!({ "limit": usize::MAX, "reader": "relay" }),
+    )
+    .await
+    .expect("events.since with usize::MAX limit must clamp instead of panicking");
+    let huge_cursor = huge_page["next_cursor"].as_u64().unwrap();
+    assert!(huge_cursor > 0);
+    let huge_events = huge_page["events"].as_array().unwrap();
+    assert!(
+        !huge_events.is_empty()
+            && huge_events
+                .iter()
+                .all(|ev| ev["run_id"].as_str() == Some(run_a.id.as_str())),
+        "proj-a viewer must only see proj-a events"
+    );
+    rpc_call(
+        &disp,
+        &runner_a,
+        "events.ack",
+        json!({ "reader": "relay", "cursor": huge_cursor }),
+    )
+    .await
+    .unwrap();
+    // proj-b using the EXACT same reader name `"relay"` must still start at cursor 0 and see run_b.
+    let b_page = rpc_call(
+        &disp,
+        &viewer_b,
+        "events.since",
+        json!({ "reader": "relay" }),
+    )
+    .await
+    .unwrap();
+    let b_events = b_page["events"].as_array().unwrap();
+    assert!(
+        !b_events.is_empty()
+            && b_events
+                .iter()
+                .all(|ev| ev["run_id"].as_str() == Some(run_b.id.as_str())),
+        "proj-b cursor for reader `relay` must be isolated from proj-a ack"
+    );
+
+    // 4. Short `run_id` suffix resolution must filter by caller's project scope so foreign
+    //    run IDs are never disclosed via suffix resolution or ambiguity errors.
+    let suffix_a = &run_a.id.as_str()[run_a.id.as_str().len() - 8..];
+    let suffix_b = &run_b.id.as_str()[run_b.id.as_str().len() - 8..];
+    let own_by_suffix: RunView = serde_json::from_value(
+        rpc_call(&disp, &viewer_a, "run.get", json!({ "run_id": suffix_a }))
+            .await
+            .expect("own run short suffix must resolve"),
+    )
+    .unwrap();
+    assert_eq!(own_by_suffix.id, run_a.id);
+
+    let foreign_suffix_err = rpc_call(&disp, &viewer_a, "run.get", json!({ "run_id": suffix_b }))
+        .await
+        .expect_err("foreign project short suffix must return NotFound");
+    assert_eq!(foreign_suffix_err.code, ErrorCode::NotFound);
+    assert!(
+        !foreign_suffix_err.to_string().contains(run_b.id.as_str()),
+        "error must never disclose foreign RunId: {foreign_suffix_err}"
+    );
+
+    // 5. `workflow.save` targeting an unregistered foreign project must return Forbidden
+    //    `project_scope_denied` BEFORE leaking project existence via NotFound.
+    let wf_save_err = rpc_call(
+        &disp,
+        &admin_a,
+        "workflow.save",
+        json!(yunta_protocol::methods::WorkflowSaveParams {
+            name: "probe".into(),
+            place: yunta_protocol::views::WorkflowPlace::OtherProject {
+                project: "ghost-tenant".into(),
+            },
+            source: GATE_WF.into(),
+            expected: yunta_protocol::views::ExpectedRevision::Absent,
+        }),
+    )
+    .await
+    .expect_err("cross-project workflow.save must deny scope before existence check");
+    assert_eq!(wf_save_err.code, ErrorCode::Forbidden);
+    assert_eq!(wf_save_err.rule.as_deref(), Some("project_scope_denied"));
+
+    // 6. Multi-run 0-byte empty blob presign PUT must succeed for BOTH run_a and run_b
+    //    without false `blob_owned_by_other_run` conflict.
+    let w_id_a = yunta_domain::id::WorkerId::example().to_string();
+    let w_id_b = yunta_domain::id::WorkerId::parse("01J9Z000000000000000000002")
+        .unwrap()
+        .to_string();
+    let w_auth_a =
+        AuthContext::remote_principal(w_id_a.clone(), Role::Worker, Some("proj-a".into()));
+    let w_auth_b =
+        AuthContext::remote_principal(w_id_b.clone(), Role::Worker, Some("proj-b".into()));
+    for (wa, wid) in [(&w_auth_a, &w_id_a), (&w_auth_b, &w_id_b)] {
+        rpc_call(
+            &disp,
+            wa,
+            "worker.register",
+            json!(WorkerRegisterParams {
+                worker_id: wid.clone(),
+                capabilities: WorkerCapabilities {
+                    pool: "linux-default".into(),
+                    os: "linux".into(),
+                    arch: "x86_64".into(),
+                    max_slots: 1,
+                    has_env_runtime: false,
+                },
+            }),
+        )
+        .await
+        .unwrap();
+    }
+    let claim_a = rpc_call(
+        &disp,
+        &w_auth_a,
+        "worker.claim",
+        json!(WorkerClaimParams {
+            worker_id: w_id_a.clone(),
+            run_id: Some(run_a.id.clone()),
+            pool: None,
+        }),
+    )
+    .await
+    .unwrap();
+    let epoch_a = claim_a["lease_epoch"].as_u64().unwrap();
+    let claim_b = rpc_call(
+        &disp,
+        &w_auth_b,
+        "worker.claim",
+        json!(WorkerClaimParams {
+            worker_id: w_id_b.clone(),
+            run_id: Some(run_b.id.clone()),
+            pool: None,
+        }),
+    )
+    .await
+    .unwrap();
+    let epoch_b = claim_b["lease_epoch"].as_u64().unwrap();
+    let empty_digest = Digest::of_bytes(b"");
+    rpc_call(
+        &disp,
+        &w_auth_a,
+        "blob.presign_put",
+        json!(BlobPresignPutParams {
+            digest: empty_digest.clone(),
+            max_bytes: 0,
+            run_id: Some(run_a.id.clone()),
+            worker_id: Some(w_id_a.clone()),
+            lease_epoch: Some(epoch_a),
+            ttl_secs: Some(60),
+        }),
+    )
+    .await
+    .expect("empty blob presign_put for run_a must succeed");
+    rpc_call(
+        &disp,
+        &w_auth_b,
+        "blob.presign_put",
+        json!(BlobPresignPutParams {
+            digest: empty_digest,
+            max_bytes: 0,
+            run_id: Some(run_b.id.clone()),
+            worker_id: Some(w_id_b.clone()),
+            lease_epoch: Some(epoch_b),
+            ttl_secs: Some(60),
+        }),
+    )
+    .await
+    .expect("empty blob presign_put for run_b must also succeed without cross-run conflict");
+
+    // 7. Policy validation fails closed (`policy_unresolved_call`) when a workflow contains
+    //    a `call` node targeting an unresolvable sub-workflow under an active org policy.
+    let pol = OrgPolicy {
+        network_ceiling: NetworkCeiling::None,
+        ..OrgPolicy::default()
+    };
+    rpc_local(
+        &disp,
+        "policy.save",
+        json!({ "policy": pol, "ttl_ms": 3_600_000 }),
+    )
+    .await
+    .unwrap();
+    let call_pol_err = rpc_call(
+        &disp,
+        &runner_a,
+        "run.start",
+        json!(RunRequest {
+            workflow: "call-missing".into(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect_err("unresolved call target must fail closed under active org policy");
+    assert_eq!(call_pol_err.code, ErrorCode::Refused);
+    assert_eq!(call_pol_err.rule.as_deref(), Some("policy_unresolved_call"));
+
+    // 8. `session.steer` on a closed (final) run fails with `run_already_final`.
+    rpc_local(&disp, "run.close", json!({ "run_id": run_a.id }))
+        .await
+        .unwrap();
+    let steer_err = rpc_call(
+        &disp,
+        &runner_a,
+        "session.steer",
+        json!({
+            "run_id": run_a.id,
+            "session_id": SessionId::example(),
+            "message": "late steer"
+        }),
+    )
+    .await
+    .expect_err("session.steer on closed run must fail");
+    assert_eq!(steer_err.rule.as_deref(), Some("run_finalized"));
+}
