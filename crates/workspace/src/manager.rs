@@ -391,7 +391,7 @@ impl WorkspaceManager {
         )?;
         for path in unresolved.stdout.split_terminator('\0') {
             if path.contains(char::REPLACEMENT_CHARACTER)
-                || !self.git.conflict_markers(tree, Some(path))?
+                || !self.git.has_merge_block(tree, path)?
             {
                 let label = tree.file_name().unwrap_or_default().to_string_lossy();
                 return Err(WorkspaceError::InvalidInput(format!(
@@ -1385,10 +1385,55 @@ mod tests {
     }
 
     #[test]
+    fn trailing_space_cannot_resolve_a_task_deletion_or_block_a_staged_repair() {
+        let (dir, repo) = init_temp_repo();
+        let wm = WorkspaceManager::new(repo.clone(), dir.path().join("trees")).unwrap();
+        std::fs::write(
+            repo.join(".gitattributes"),
+            "*.txt whitespace=trailing-space\n",
+        )
+        .unwrap();
+        let from = wm
+            .git
+            .commit_all(&repo, "Whitespace rule")
+            .unwrap()
+            .unwrap();
+        let tree = wm.prepare_task_tree("run", "task", &from).unwrap();
+        std::fs::remove_file(tree.join("hello.txt")).unwrap();
+        let commit = wm.git.commit_all(&tree, "Task deletion").unwrap().unwrap();
+        wm.git.run(&tree, &["reset", "--mixed", &from]).unwrap();
+        std::fs::write(repo.join("hello.txt"), "sibling edit \n").unwrap();
+        let base = wm.git.commit_all(&repo, "Sibling edit").unwrap().unwrap();
+        let resume = || wm.resume_task_repair("run", "task", &from, &commit, &base);
+        for _ in 0..2 {
+            assert!(resume().is_err());
+            let unmerged = wm.git.run(&tree, &["ls-files", "-u"]).unwrap().stdout;
+            assert_eq!(unmerged.matches("hello.txt").count(), 2);
+            assert_eq!(wm.git.rev_parse(&tree, "MERGE_HEAD").unwrap(), base);
+        }
+        std::fs::write(tree.join("hello.txt"), "combined \n").unwrap();
+        wm.git.run(&tree, &["add", "hello.txt"]).unwrap();
+        assert_eq!(resume().unwrap(), tree);
+        assert!(wm
+            .engine_commit_excluding(&tree, "run", "task", "Resolved", &BTreeSet::new(), true)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
     fn interrupted_repair_keeps_edits_on_both_sides_of_checkout() {
         let (dir, repo) = init_temp_repo();
         let wm = WorkspaceManager::new(repo.clone(), dir.path().join("trees")).unwrap();
-        let from = wm.git.rev_parse(&repo, "HEAD").unwrap();
+        std::fs::write(
+            repo.join(".gitattributes"),
+            "shared.txt conflict-marker-size=10\n",
+        )
+        .unwrap();
+        let from = wm
+            .git
+            .commit_all(&repo, "Custom marker size")
+            .unwrap()
+            .unwrap();
         let tree = wm.prepare_task_tree("run", "task", &from).unwrap();
         std::fs::write(tree.join("hello.txt"), "task edit\n").unwrap();
         std::fs::write(tree.join("new.txt"), "untracked\n").unwrap();
@@ -1422,6 +1467,7 @@ mod tests {
             let conflict = std::fs::read_to_string(tree.join("hello.txt")).unwrap();
             assert!(conflict.contains("task edit") && conflict.contains("sibling edit"));
             let added = std::fs::read_to_string(tree.join("shared.txt")).unwrap();
+            assert!(added.contains("<<<<<<<<<< HEAD"));
             assert!(added.contains("task addition") && added.contains("sibling addition"));
             assert_eq!(
                 std::fs::read_to_string(tree.join("new.txt")).unwrap(),

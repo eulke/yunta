@@ -142,6 +142,16 @@ impl HermeticGit {
         args: &[&str],
         auth: &RemoteGitAuth,
     ) -> Result<GitOutput, WorkspaceError> {
+        self.run_with_status(cwd, args, auth, None)
+    }
+
+    fn run_with_status(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        auth: &RemoteGitAuth,
+        additional_success: Option<i32>,
+    ) -> Result<GitOutput, WorkspaceError> {
         let mut cmd = Command::new("git");
         cmd.current_dir(cwd)
             .env_clear()
@@ -220,7 +230,9 @@ impl HermeticGit {
                 stderr = stderr.replace(tok, "[REDACTED]");
             }
         }
-        if !output.status.success() {
+        if !output.status.success()
+            && !additional_success.is_some_and(|code| output.status.code() == Some(code))
+        {
             return Err(WorkspaceError::GitFailed {
                 args: args.join(" "),
                 code: output.status.code(),
@@ -620,7 +632,7 @@ impl HermeticGit {
         }
         // Check the exact staged patch, including files left untracked by
         // the mixed reset after a rename conflict or an interrupted repair.
-        if repairing_integration && self.conflict_markers(tree, None)? {
+        if repairing_integration && self.staged_conflict_markers(tree)? {
             self.run(tree, &["reset", "--mixed", "HEAD"])?;
             return Err(WorkspaceError::ConflictMarkers);
         }
@@ -629,33 +641,79 @@ impl HermeticGit {
         Ok(Some(sha))
     }
 
-    /// Check only new conflict markers with Git's current marker size rules.
-    /// Whitespace policy belongs to the project's declared checks.
-    /// Check a single unmerged worktree path or the entire staged repair.
-    pub(crate) fn conflict_markers(
-        &self,
-        tree: &Path,
-        unmerged: Option<&str>,
-    ) -> Result<bool, WorkspaceError> {
-        let mut args = vec![
-            "--literal-pathspecs",
-            "-c",
-            "core.whitespace=-trailing-space,-space-before-tab",
-            "diff",
-            "--check",
-            "--no-ext-diff",
-            "--no-textconv",
-        ];
-        if unmerged.is_none() {
-            args.push("--cached");
+    /// Git reports whitespace errors and conflict markers with the same exit
+    /// code, even with core.whitespace disabled when a path sets its own rules.
+    /// The hermetic environment keeps Git's diagnostics in the C locale.
+    fn staged_conflict_markers(&self, tree: &Path) -> Result<bool, WorkspaceError> {
+        let check = self.run_with_status(
+            tree,
+            &[
+                "diff",
+                "--cached",
+                "--check",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "HEAD",
+                "--",
+            ],
+            &RemoteGitAuth::default(),
+            Some(2),
+        )?;
+        Ok(check
+            .stdout
+            .lines()
+            .any(|line| line.ends_with(": leftover conflict marker")))
+    }
+
+    /// Only a marker block added against both regular-file parents can
+    /// represent both sides after the index is reset. In a combined diff
+    /// these lines start with two plus signs. Marker width is per path.
+    pub(crate) fn has_merge_block(&self, tree: &Path, path: &str) -> Result<bool, WorkspaceError> {
+        let stages = self.run(
+            tree,
+            &["--literal-pathspecs", "ls-files", "-u", "-z", "--", path],
+        )?;
+        let regular = stages
+            .stdout
+            .split_terminator('\0')
+            .filter_map(|entry| {
+                let (meta, name) = entry.split_once('\t')?;
+                if name != path || !meta.starts_with("100") {
+                    return None;
+                }
+                meta.rsplit(' ').next()
+            })
+            .collect::<Vec<_>>();
+        if !regular.ends_with(&["2", "3"]) {
+            return Ok(false);
         }
-        args.extend(["HEAD", "--"]);
-        args.extend(unmerged);
-        match self.run(tree, &args) {
-            Ok(_) => Ok(false),
-            Err(WorkspaceError::GitFailed { code: Some(2), .. }) => Ok(true),
-            Err(err) => Err(err),
-        }
+        let diff = self.run(
+            tree,
+            &[
+                "--literal-pathspecs",
+                "diff",
+                "--cc",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--",
+                path,
+            ],
+        )?;
+        let mut added = diff
+            .stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("++"));
+        let Some(open) = added
+            .find(|line| line.starts_with('<') && line.trim_start_matches('<').starts_with(' '))
+        else {
+            return Ok(false);
+        };
+        let width = open.bytes().take_while(|b| *b == b'<').count();
+        let divider = "=".repeat(width);
+        let close = format!("{} ", ">".repeat(width));
+        Ok(added.any(|line| line == divider) && added.any(|line| line.starts_with(&close)))
     }
 
     /// Cherry-picks `commit` onto `tree`. On conflict, aborts cleanly and returns `MergeConflict`.
