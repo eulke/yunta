@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import { lazy, type ReactNode, Suspense, useEffect, useRef, useState } from "react";
+import yuntaLogo from "../brand/yunta.svg?no-inline";
 import { StartRunDialog } from "../features/work/StartRunDialog";
 import { useTheme } from "../lib/theme";
 import { isTypingOrDialogOpen } from "../lib/ui-helpers";
@@ -176,12 +177,8 @@ export function AppShell({ children }: { children: ReactNode }) {
     <div className="min-h-dvh bg-surface-canvas text-ink-body flex flex-col">
       <header className="sticky top-0 z-30 h-[52px] shrink-0 border-b border-border-subtle bg-surface-base px-4 md:px-6 flex items-center justify-between gap-3">
         <div className="flex items-center gap-5 min-w-0">
-          <Link
-            to="/today"
-            className="flex items-center gap-2 text-title3 text-ink-primary hover:opacity-90 shrink-0"
-          >
-            <span className="h-2.5 w-2.5 rounded-full bg-tone-accent-solid" aria-hidden="true" />
-            <span>Yunta</span>
+          <Link to="/today" className="shrink-0 hover:opacity-90">
+            <img src={yuntaLogo} alt="Yunta" width="92" height="24" />
           </Link>
 
           {!isFocusRoute ? (

@@ -1,67 +1,55 @@
-# Yunta
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/yunta-dark.png">
+  <img src="docs/assets/yunta-light.png" alt="Yunta. Agents write code. Yunta runs the workflow.">
+</picture>
 
-Yunta is a workflow engine for software teams working with coding agents. You declare the steps of a change, the criteria that prove it works, and the gates where a person decides; the engine enforces every check in confined workspaces and derives every run state from an append-only event log.
+# Give a coding agent a task. Keep the workflow in Git.
 
-## Why Yunta
+Yunta is a workflow engine for software teams. You decide which steps run, what an agent can change, which tests count and where a person has a say. Yunta enforces those decisions outside the model and records the result of each run.
 
-- **Evidence over trust:** Declared criteria and delivery judgments decide when work is complete. Agents do not grade their own proof or bypass failing checks.
-- **Confinement by default:** Every agent session runs inside an operating-system sandbox (`sandbox-exec` on macOS, `bwrap` on Linux) with a fresh environment, a private home directory, and a per-session egress proxy allowing only declared hosts.
-- **Deterministic replay:** Every run is an append-only event log. Crash recovery, inspection, receipts, and UI views derive from folding that log.
-- **One daemon, calm interfaces:** The CLI, terminal UI, web UI, native desktop app, MCP server, and GitHub/Jira/Slack bridges all speak one JSON-RPC protocol. Every interface shows the same facts and records the same audit trail.
-- **Workflows live in git:** YAML workflows are statically checked before a token is spent and can be edited as text or on a visual canvas that preserves comments and key order.
+Say the rule is “Free shipping on orders of $50 or more.” Two agents can both say “Done.” One writes `> 50`. The other writes `>= 50`. A test at **exactly $50** catches the difference before a reviewer accepts the change.
 
-## Install
+![Yunta runs the check outside the editing agent. Failure offers retry or stop. A passing check opens review.](docs/assets/flow.svg)
 
-### macOS and Linux (installer script, SHA-256 verified)
+[**Open the interactive manual**](https://eulke.github.io/yunta/) · [Run your first workflow](docs/tutorial.md) · [See the shipping example](docs/example.md) · [Choose a workflow](docs/gallery.md)
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/eulke/yunta/main/install.sh | sh
-```
+To read offline, download **yunta-manual** from a successful [CI run](https://github.com/eulke/yunta/actions/workflows/ci.yml), unzip it and open `index.html`. You can also [browse the Markdown](docs/index.md) or [build the manual locally](CONTRIBUTING.md#build-and-check-the-manual).
 
-Set `YUNTA_INSTALL_WORKER=1` to also install the standalone `yunta-worker` binary.
+## Start where the request lives
 
-### Homebrew (macOS and Linux)
+On a connected GitHub issue or Jira ticket, comment `/yunta run yunta/fix`. The bridge carries the request into a run and brings decisions back. In Slack, give the command a short brief and continue in the linked thread. You can also launch a run in the terminal, browser, desktop app or an MCP client.
 
-```sh
-brew install eulke/tap/yunta
-```
+[See what each bridge carries](docs/guides/bridges.md) · [Review a change in the browser](docs/guides/web.md)
 
-### Container images (rootless, with `bwrap`)
+## Try it locally
+
+Install on macOS or Linux with [Homebrew or the installer](docs/guides/configure.md#install-yunta). In a Git repository with an initial commit, preview the setup and inspect the starter workflows.
 
 ```sh
-docker run --rm ghcr.io/eulke/yunta:latest --version
-docker run --rm ghcr.io/eulke/yunta-worker:latest --version
+yunta init --dry-run
+yunta init
+yunta list
+yunta check yunta/fix
 ```
 
-Windows client binaries, native `yunta-desktop` archives, public JSON schemas, and CycloneDX SBOMs are published alongside every GitHub Release.
+The [first run](docs/tutorial.md) uses a shell check and a human decision. It needs no model or GitHub account. For a real change, [connect a provider and your test command](docs/guides/configure.md).
 
-## Quickstart
+## See the workflow you run
 
-```sh
-yunta doctor          # verify OS confinement and available coding agent CLIs
-yunta init            # initialize .yunta/ and install the starter workflow pack
-yunta list            # list workflows from .yunta/ and installed packs
-yunta check yunta/fix # statically validate a workflow before spending a token
-yunta run yunta/fix "Fix flaky test"
-yunta tui             # open the interactive terminal workspace
-yunta open            # open the local browser workspace and visual workflow editor
-```
+Run `yunta open` and choose **Studio**. In this example, approving the change continues to a handoff. Asking for an adjustment takes the blue route to a revision step.
 
-## Manual map
+![Workflow Studio shows the prepare command, the review decision and two routes to ship or revise.](docs/assets/studio.png)
 
-Start from product concepts and move into hands-on usage and technical reference:
+[Build a workflow](docs/guides/writing-workflows.md) · [Understand the engine](docs/concepts.md) · [Connect a team server](docs/guides/server.md)
 
-- [Manual Home](docs/index.md) — navigation across overview, guides, and technical reference.
-- [Tutorial](docs/tutorial.md) — hands-on walkthrough from `yunta init` through plan review notes, forge sync, receipt verification, and `yunta mcp`.
-- [Core Concepts](docs/concepts.md) — plain-language guide to workflows, runs, gates, evidence, confinement, workspaces, and deployment profiles.
-- [Workflow Language & Store Reference](docs/reference/language.md) — YAML workflow syntax, typed expressions, static check rules, bundled packs (`starter`, `fragua`), and SQLite event store.
-- [Protocol Reference](docs/reference/protocol.md) — JSON-RPC 2.0 handshake, method catalog, structured errors, and CLI/MCP parity.
-- [Compatibility & Version Matrix](docs/compatibility.md) — event-log replay guarantees, protocol versioning, provider CLI version ranges, and release artifact matrix.
-- [Confinement & Provider Sessions](docs/explanation/security-and-sessions.md) — OS sandbox backends, egress proxy, session MCP bridge, and persistent Claude Code, Codex, and Antigravity drivers.
-- [Public Roadmap](docs/roadmap.md) — live capability tracker across all shipped features.
-- [Security Model](SECURITY.md) — threat model, operating-system confinement guarantees, measured credential reachability, and vulnerability reporting.
-- [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Changelog](CHANGELOG.md).
+## Improve the next run
 
-## License
+When a team keeps fixing the same problem after review, the history gives it a place to look. Yunta groups outcome signals and can open a draft pull request. A reviewer investigates the pattern and decides which instruction, example or check belongs in the project.
 
-Apache 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+![Sources feed runs. Repeated outcomes can lead to a reviewed change and a new round of checks.](docs/assets/cycle.svg)
+
+[Trace the sources](docs/guides/knowledge-sources.md) · [Walk through a learning proposal](docs/guides/learning.md) · [Inspect the evidence](docs/guides/metrics-rag-and-learning.md)
+
+## Project
+
+[Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Changelog](CHANGELOG.md) · [Apache 2.0 license](LICENSE) · [Notice](NOTICE)

@@ -1,6 +1,8 @@
-# Configuring Organizations, Policy Bundles, and Key-Through-Gateway
+# Set policy across projects
 
-Organization governance in Yunta is completely inactive when no policy bundle exists. Individual developers use Yunta with their own configuration and provider CLIs with zero extra setup.
+A team wants every repository to use approved providers and protect the same checks. Put those limits in an organization policy. Project owners can narrow them. Without a policy bundle, a developer can start with [project configuration](configure.md).
+
+**Rollout order** · Define the limits → Sign the bundle → Verify the active policy → Check a representative workflow → Inspect the audit trail
 
 ## Policy ceilings and monotonic clamping
 
@@ -51,3 +53,5 @@ yunta audit export --jsonl
 ## Rootless container deployment
 
 [Containerfile](../../deploy/Containerfile) packages the `yunta` server binary as a non-root user (`uid 10001`) with `bubblewrap` (`bwrap`) installed so each session runs inside the same Linux confinement box as on bare metal. Grant unprivileged user namespaces in your container runtime profile (`seccomp` and `apparmor` settings matching the Linux confinement guide) so `bwrap` can mount session sandboxes cleanly.
+
+[Configure authentication](server.md) · [Classify incoming work](ingestion-and-adoption.md) · [Understand the security model](../../SECURITY.md)

@@ -32,6 +32,47 @@ Keep local iteration fast by matching the check tier to the change:
    RUSTC_WRAPPER=sccache cargo xtask ci
    ```
 
+## Build and check the manual
+
+Edit the English Markdown in [the manual](docs/index.md). Keep the first link of each topic list item pointed at one guide. The site reads the order and labels from this page and checks that every manual page appears once. Use relative links and descriptive alt text. The same content works on GitHub and in a static directory.
+
+From the repository root, use Node.js 24 or later and the web lockfile. Open `target/manual/index.html` directly after the build. The manual needs no server, provider account or external scripts. The CI web job also offers the directory as the `yunta-manual` artifact.
+
+```sh
+npm --prefix web ci
+npm --prefix web run docs:build
+```
+
+The build checks local files, section anchors, Markdown navigation, images and YAML syntax. Browser tests cover search, interactive diagrams and offline reading at three widths. The CLI test parses documented shell commands. The example check uses an isolated repository, exercises the command-only tutorial, checks the shipping workflow and compares the Fragua routes with the simulator.
+
+```sh
+(cd web && npx playwright install chromium)
+npm --prefix web run docs:test
+cargo test --locked -p yunta --test docs_sync
+cargo build --locked --bin yunta
+./scripts/check-manual.sh
+```
+
+To make an example part of the executable fixture, put `workflow=<name>` or `config=project` after the YAML fence language, or `file=<relative-path>` after a shell fence language. The build writes these files under `target/manual-examples/`. Keep each guide usable without JavaScript.
+
+### Publish the manual
+
+Each push to `main` runs [the Pages workflow](.github/workflows/pages.yml). It builds the manual, runs the browser checks and publishes only `target/manual/` at [the project site](https://eulke.github.io/yunta/). The deployment job alone has permission to publish. A pull request builds a downloadable preview in CI.
+
+To repeat a deployment, choose **Actions → Publish manual → Run workflow** on `main`. Keep GitHub Pages set to **GitHub Actions**. Use relative links so the same files work under `/yunta/` and when opened from disk.
+
+### Refresh product screenshots
+
+Use the isolated example project from the real browser tests. Build the web workspace and CLI first. Keep the generated screenshots in the build directory until you inspect them for sensitive content and confirm the selected state still matches the guide.
+
+```sh
+cargo xtask web
+cargo build --locked --bin yunta
+YUNTA_E2E_SCREENSHOT_DIR="$PWD/target/manual-shots" ./scripts/run-web-e2e.sh live-workspace
+```
+
+Use the Chromium desktop captures for `studio`, `health` and `knowledge` under `docs/assets/`. The `decision-desk` capture supplies `decision.png`. Use the existing asset names so the README and offline pages stay in sync.
+
 ## Code quality and documentation rules
 
 - Workspace lints forbid `unsafe` code and deny `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `indexing_slicing`, `exit`, and `dbg_macro` in production code (unit tests exempt assertion helpers via `clippy.toml`).

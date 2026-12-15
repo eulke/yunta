@@ -1,6 +1,12 @@
-# Bidirectional Ingestion, Untrusted Safety, and Gradual Adoption
+# Route incoming work safely
 
-Yunta ingests work items from GitHub Issues, Jira Issues, and custom tools through a single normalized `WorkItemEnvelope` (`ingestion.submit`), protects repositories against untrusted external reporters, verifies signed pack lockfiles, and enforces gradual adoption ceilings.
+A customer files a bug. A maintainer adds a label. A webhook retries the delivery. Yunta needs to answer three questions before work starts.
+
+1. **Which project and workflow own the request?** The bridge submits a target. The server can apply routing and input mappings.
+2. **Is this a repeat?** A stable fingerprint ties the issue to its incident. Check the returned run ID before submitting again.
+3. **Who can authorize the work?** A trusted maintainer can trigger work on untrusted content. Keep the reporter's trust level separate from the actor's permission to act.
+
+[Walk through GitHub, Jira and Slack](bridges.md) to see the request and reply from the user's perspective.
 
 ## Normalized ingestion and deduplication
 
@@ -18,11 +24,9 @@ Submit an envelope directly from CLI or MCP:
 yunta ingest submit ./work-item.json
 ```
 
-## GitHub and Jira bridges with delegated approvals
+## Verify the human behind an action
 
-- **`yunta-bridge-github`** ingests labeled Issues (`ai-ready`) or `/yunta run` comments via `ingestion.submit`, classifies `ContentTrust` from `author_association` (`MEMBER` / `OWNER` -> `internal`; all others -> `external_untrusted`), ignores bot-authored events and bridge markers to prevent webhook loops, and renders PR status comments via `yunta-render` + `surco-markdown`.
-- **`yunta-bridge-jira`** verifies Jira HMAC-SHA256 webhook signatures or HS256 JWT tokens, ignores `bot_account_id` and bridge markers, classifies `ContentTrust` from Jira `accountType` and org groups, converts rendered status comments to Atlassian Document Format (ADF) + Markdown with configured Jira transitions (`in_review`, `done`, `needs_human`), and relays `/yunta decide|note|say` commands.
-- **Delegated approvals:** When `policy.trusted_identity_mapping: true` is enabled, `bridge_relay` calls include `delegated_actor` (`provider`, `external_account_id`, `webhook_event_id`). The server checks `delegated_approvals` against replay, resolves the immutable `identity_mappings` entry to an `oidc_subject` (refusing unmapped external accounts with `forbidden`), enforces `no_self_approval` against that subject, and records `actor.relayed_by` in the event log.
+The bridge identifies the external account and webhook event. When trusted identity mapping is enabled, the daemon checks replay protection, maps the external account to a verified subject and enforces the approval policy, including `no_self_approval`. The event records the service that relays the action. An unknown account has no delegated approval rights.
 
 ## Untrusted input safety (`--profile untrusted-safe`)
 
@@ -46,3 +50,5 @@ The `untrusted-safe` checker proves that every path to a privileged node passes 
 yunta adoption status --project default --pack yunta/bugfix-repro
 yunta adoption promote yunta/bugfix-repro 1 --project default
 ```
+
+[Install a pack](writing-packs.md) · [Check policy](organizations.md) · [Queue a reviewed change](environments-and-merge-queue.md)

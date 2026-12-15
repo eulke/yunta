@@ -2,6 +2,10 @@
 
 Yunta runs every coding agent CLI inside a real operating-system sandbox (`sandbox-exec` on macOS and `bubblewrap` on Linux) unless the machine administrator explicitly declares `sandbox: external` inside an outer VM or container. There is no silent fallback to unconfined execution.
 
+## Trace a write
+
+In the [shipping workflow](../guides/writing-workflows.md), an agent can change the implementation under `src/`. The test stays under `tests/`. The engine runs that test as a separate command. When designing your own workflow, keep the proof outside the writer's scope and check which credentials and network hosts the provider needs.
+
 ## Confinement model
 
 Every session receives a declarative `Confinement` specification enforced by `yunta-sandbox`:
@@ -37,3 +41,5 @@ Key driver invariants enforced across all three protocols:
 - `SandboxContract` (`crates/sandbox/tests/sandbox_contract.rs`) verifies every filesystem, private-home, hardlink, egress-proxy, socket-isolation, process-cleanup, and environment guarantee with negative controls on macOS Seatbelt, Linux `bubblewrap`, and inside unprivileged Linux containers.
 - `DriverContract` (`crates/testkit/tests/driver_contract.rs`) runs all three drivers inside the real OS sandbox against compiled Rust doubles (`fake-claude`, `fake-codex`, `fake-acp`) and a Unix-socket MCP `TestToolServer`.
 - `cargo xtask canary --provider <claude|codex|antigravity>` opens a real confined session against the installed CLI, verifies multi-turn exchange and bridge tool calls, reports allowed and denied proxy traffic, and measures startup latency (`--bench <N>`).
+
+[Read the threat model](../../SECURITY.md) · [Troubleshoot a blocked session](../guides/recovery.md)

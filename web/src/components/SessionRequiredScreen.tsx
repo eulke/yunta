@@ -1,4 +1,5 @@
 import { KeyRound, RefreshCw, Terminal } from "lucide-react";
+import yuntaLogo from "../brand/yunta.svg?no-inline";
 import type { YuntaRpcError } from "../protocol/client";
 import { Button } from "./ui";
 
@@ -17,6 +18,7 @@ export function SessionRequiredScreen({
   return (
     <main className="min-h-dvh bg-surface-canvas px-4 py-12 flex items-center justify-center">
       <section className="w-full max-w-[32rem] rounded-lg border border-border-default bg-surface-base p-6 shadow-sm">
+        <img src={yuntaLogo} alt="Yunta" width="107" height="28" className="mb-5" />
         <div className="flex items-center gap-2.5 text-tone-warning-fg">
           <KeyRound className="h-5 w-5 shrink-0" />
           <span className="text-label font-medium">Session required</span>

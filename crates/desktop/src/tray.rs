@@ -11,12 +11,6 @@
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-/// Icon width and height in RGBA pixels (`16x16` monochrome status glyph).
-const TRAY_ICON_SIZE_PX: u32 = 16;
-
-/// Bytes per RGBA pixel (`4` channels: R, G, B, A).
-const RGBA_BYTES_PER_PIXEL: usize = 4;
-
 /// Environment flag disabling OS tray creation for headless smoke tests.
 pub const DISABLE_TRAY_ENV: &str = "YUNTA_DESKTOP_DISABLE_TRAY";
 
@@ -56,7 +50,7 @@ impl TrayHandle {
             return None;
         }
 
-        let icon = build_monochrome_tray_icon(false).ok()?;
+        let icon = build_tray_icon(false)?;
         let menu = Menu::new();
         let show_item = MenuItem::new("Show Yunta Workstation", true, None);
         let pending_item = MenuItem::new("Pending Decisions (0)", true, None);
@@ -125,7 +119,7 @@ impl TrayHandle {
         };
         // best-effort: tray daemon may restart independently of the workstation.
         let _ = self.tray.set_tooltip(Some(tip));
-        if let Ok(icon) = build_monochrome_tray_icon(count > 0) {
+        if let Some(icon) = build_tray_icon(count > 0) {
             #[cfg(target_os = "macos")]
             {
                 // Preserve template rendering when idle so macOS auto-tints for light/dark bars;
@@ -173,56 +167,30 @@ impl TrayHandle {
     }
 }
 
-/// Builds a crisp `16x16` RGBA glyph representing Yunta (plus an upper-right attention dot when
-/// `has_pending` is true).
-fn build_monochrome_tray_icon(has_pending: bool) -> Result<Icon, tray_icon::BadIcon> {
-    let total = (TRAY_ICON_SIZE_PX as usize)
-        .saturating_mul(TRAY_ICON_SIZE_PX as usize)
-        .saturating_mul(RGBA_BYTES_PER_PIXEL);
-    let mut rgba = vec![0u8; total];
-
-    let mut set_px = |x: u32, y: u32, r: u8, g: u8, b: u8, a: u8| {
-        if x >= TRAY_ICON_SIZE_PX || y >= TRAY_ICON_SIZE_PX {
-            return;
-        }
-        let base = ((y * TRAY_ICON_SIZE_PX + x) as usize) * RGBA_BYTES_PER_PIXEL;
-        if let Some(slice) = rgba.get_mut(base..base + RGBA_BYTES_PER_PIXEL) {
-            slice.copy_from_slice(&[r, g, b, a]);
-        }
-    };
-
-    // Draw a dark subtle outline behind the Y monogram so non-template icons stay
-    // legible on both light and dark taskbars/menu bars across all OSes.
-    for step in 0..5u32 {
-        set_px(2 + step, 3 + step, 28, 32, 38, 220);
-        set_px(5 + step, 3 + step, 28, 32, 38, 220);
-        set_px(13 - step, 3 + step, 28, 32, 38, 220);
-        set_px(10 - step, 3 + step, 28, 32, 38, 220);
-    }
-    for y in 8..15u32 {
-        set_px(6, y, 28, 32, 38, 220);
-        set_px(9, y, 28, 32, 38, 220);
-    }
-    // Draw a geometric Y monogram centered inside the 16x16 canvas.
-    for step in 0..5u32 {
-        set_px(3 + step, 3 + step, 235, 238, 244, 255);
-        set_px(4 + step, 3 + step, 235, 238, 244, 255);
-        set_px(12 - step, 3 + step, 235, 238, 244, 255);
-        set_px(11 - step, 3 + step, 235, 238, 244, 255);
-    }
-    for y in 8..14u32 {
-        set_px(7, y, 235, 238, 244, 255);
-        set_px(8, y, 235, 238, 244, 255);
-    }
+/// Keeps the small mark available without a resource directory beside the binary.
+fn tray_image(has_pending: bool) -> Option<image::RgbaImage> {
+    let mut mark =
+        image::load_from_memory_with_format(include_bytes!("buey.png"), image::ImageFormat::Png)
+            .ok()?
+            .into_rgba8();
     if has_pending {
-        for y in 1..5u32 {
-            for x in 11..15u32 {
-                set_px(x, y, 245, 165, 36, 255);
+        // Keep the amber badge clear of the right horn on the 16-pixel canvas.
+        for (x, y, pixel) in mark.enumerate_pixels_mut() {
+            if x >= 11 && y < 5 {
+                *pixel = match (x, y) {
+                    (13..=14, 0..=3) | (12..=15, 1..=2) => image::Rgba([245, 165, 36, 255]),
+                    _ => image::Rgba([0, 0, 0, 0]),
+                };
             }
         }
     }
+    Some(mark)
+}
 
-    Icon::from_rgba(rgba, TRAY_ICON_SIZE_PX, TRAY_ICON_SIZE_PX)
+fn build_tray_icon(has_pending: bool) -> Option<Icon> {
+    let mark = tray_image(has_pending)?;
+    let (width, height) = mark.dimensions();
+    Icon::from_rgba(mark.into_raw(), width, height).ok()
 }
 
 /// OS-abstracted desktop notification service routing attention strictly to Layer 2 confirmation.
@@ -293,9 +261,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tray_icon_rgba_builder_produces_valid_16x16_icons_for_idle_and_pending() {
-        assert!(build_monochrome_tray_icon(false).is_ok());
-        assert!(build_monochrome_tray_icon(true).is_ok());
+    fn the_attention_badge_leaves_the_face_intact() -> Result<(), &'static str> {
+        let idle = tray_image(false).ok_or("missing idle icon")?;
+        let pending = tray_image(true).ok_or("missing pending icon")?;
+        assert_eq!(idle.dimensions(), (16, 16));
+        assert_eq!(pending.dimensions(), idle.dimensions());
+        assert_ne!(idle.get_pixel(13, 1), pending.get_pixel(13, 1));
+        for (x, y, pixel) in idle.enumerate_pixels() {
+            if x < 11 || y >= 5 {
+                assert_eq!(pixel, pending.get_pixel(x, y));
+            }
+        }
+        assert!(build_tray_icon(false).is_some());
+        assert!(build_tray_icon(true).is_some());
+        Ok(())
     }
 
     #[test]

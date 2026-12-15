@@ -1,60 +1,87 @@
-# Guide: Writing Workflows
+# Build a workflow with a delivery check
 
-Workflows are YAML files checked statically before any session opens. Store project workflows in `.yunta/workflows/<name>.yaml` and personal reusable workflows in `~/.yunta/workflows/<name>.yaml`.
+Give a coding agent permission to change shipping logic, keep the tests outside its write scope and put a person in charge of the final decision. This exercise ends locally. It has no pull request step.
 
-## Structure
+## Give the engine a test it can trust
 
-Every workflow declares `version: 1`, `description`, optional `inputs`, `defaults`, and `nodes`:
+Use a disposable Git repository with [the shipping configuration](configure.md#connect-a-provider-and-a-real-test) and an authenticated provider. Create `src` and `tests`. Save this starting implementation as `src/shipping.sh`.
 
-```yaml
+```sh file=src/shipping.sh
+if [ "$1" -gt 50 ]; then echo 0; else echo 5; fi
+```
+
+Save the following check as `tests/shipping.sh`. It asks for the price just below, at and just above the threshold.
+
+```sh file=tests/shipping.sh
+set -eu
+test "$(sh src/shipping.sh 49)" = 5
+test "$(sh src/shipping.sh 50)" = 0
+test "$(sh src/shipping.sh 51)" = 0
+```
+
+Run `sh tests/shipping.sh`. The command exits with status 1 at $50. Commit both files to the repository's base branch so the run starts with that failure.
+
+## Define the workflow
+
+Save the following file as `.yunta/workflows/shipping.yaml`. The project directory holds team workflows. The personal equivalent is `~/.yunta/workflows/`.
+
+```yaml workflow=shipping
 version: 1
-description: Plan, approve, implement, and open a pull request.
-inputs:
-  request: { type: text, description: Change to build }
+description: Check the free shipping threshold before review.
 defaults:
   runner: builder
   on_failure: { "*": ask }
 nodes:
-  plan:
+  fix:
     kind: agent
-    prompt: Write a verified task plan.
-    outputs: { tasks: tasks }
-  approve:
-    kind: gate
-    shows: [nodes.plan.tasks]
-    options:
-      - { id: approve, label: Approve plan }
-      - { id: adjust, label: Adjust plan, to: plan, max: 3 }
-  implement:
-    kind: tasks
-    plan: nodes.plan.tasks
-    after: [approve]
-    prompt: Implement the assigned task.
-  tests:
+    permissions: edit
+    scope: ["src/**"]
+    prompt: Apply free shipping to orders of $50 or more.
+  shipping:
     kind: command
     run: test
     invariant: true
-  pr:
-    kind: pull_request
-    after: [implement]
+  review:
+    kind: gate
+    after: [fix]
+    ask: always
+    shows: [changes]
+    message: Accept the shipping change?
+    options:
+      - { id: accept, label: Accept change }
+      - { id: revise, label: Revise change, to: fix, max: 2 }
 ```
 
-## Command-node context and outputs
+## Read the route
 
-When a `kind: command` node declares `reads`, the engine materializes the upstream context into a read-only file and sets `YUNTA_CONTEXT` to its path inside the session directory. When a `kind: command` node declares `outputs`, the engine sets `YUNTA_OUTPUTS` to a regular JSON file path in the session directory and validates every declared scalar or document output (`findings`, `questions`, `text`) atomically after the command exits before recording `DocumentAccepted` or `FindingPosted` events in one transaction; `tasks`, `spec`, and `recommendation` documents require `kind: agent` nodes so engine plan, proof, and judge-approval invariants apply.
+![The engine checks a scoped edit before a person can accept it.](../assets/flow.svg)
 
-When a run hits a token or cost cap (`Cap`) under an `ask` failure route, the engine opens a cap decision offering `grant` (extending the run's token budget within any active organization policy ceiling) and `stop`.
+1. **`fix`** asks the `builder` runner to edit only `src/**`. The test lives under `tests/`.
+2. **`shipping`** references the project's `test` command. An `invariant` stands alone in the graph. The engine applies it at delivery, including before a gate that shows changes on a new commit. Adding `after: [fix]` to this invariant makes it invalid.
+3. **`review`** depends on `fix`. A passing judgment opens the diff for a person. `revise` sends it back to `fix` at most twice. A failed judgment takes the failure route, where `accept` is unavailable.
 
-## Static verification rules
+## Check, inspect and run
 
-Run `yunta check <workflow>` (or pass a file path) to validate all static rules:
+```sh
+yunta check shipping
+yunta show shipping
+yunta graph shipping --format mermaid
+yunta run shipping --json
+```
 
-- **Explicit node kinds:** every node declares `kind: agent | tasks | command | gate | pull_request | call`.
-- **Writers declare scope:** every editing agent declares `scope` (explicit globs, `run`, `test_paths`, or `tree`).
-- **Findings settle:** read-only review agents that can post findings must be followed by an `expect: open("major") == 0` criterion or a gate with `shows: [findings]`.
-- **Known names:** every `runner`, `run` command, `after` node, and `nodes.<id>.<output>` reference resolves statically.
-- **No unguarded cycles:** every loop back-edge (`to:`) terminates through an option `max` or a stopping condition.
+The graph shows declared dependencies. A standalone check can appear disconnected because the engine schedules it at delivery. Open `yunta decide <run-id> --json` to see which choices are available. At review, accept the result or ask for a specific revision.
 
-## Safe compare-and-swap saves
+```sh
+yunta decide <run-id> revise --text "Keep the $49 and $51 cases intact."
+```
 
-`workflow.save` compares the caller's expected revision (`absent` or the SHA-256 hash read by `workflow.get`) under a lock before replacing the file atomically via temp-file rename. Stale revisions fail with `conflict` and modify nothing on disk. Project workflows and personal workflows (`--global`) stay isolated even when both layers contain a workflow of the same name.
+For an accepted change, run `yunta verify <run-id> --json`. [Compare the event trails](../example.md#read-the-trail) if the decision differs from what you expect.
+
+## Make it your own
+
+- **Start with a plan.** Run `yunta new feature --shape tasks`, then `yunta check feature`. The scaffold plans, asks for approval and implements tasks. Add a delivery step if you want a PR. See the [starter fix](../../packs/starter/workflows/fix.yaml) for an example.
+- **Pass data between steps.** A command's `reads` can expose upstream context through the read-only file at `YUNTA_CONTEXT`. Write declared command outputs to `YUNTA_OUTPUTS`. Yunta validates them together after the command exits. Use an agent for plans, specifications and recommendations.
+- **Control failure.** Keep the default question while exploring. A budget decision can offer `grant` within policy or `stop`. For automated recovery, use a bounded retry or route to a repair step. [Fragua](../gallery.md#explore-fragua) shows both.
+- **Edit visually.** In [Studio](web.md#edit-a-workflow-in-studio), inspect a node and its YAML together. A save compares your revision with the current file. If someone else saves first, reload and reapply your changes.
+
+[Look up the language](../reference/language.md) · [Package your workflow](writing-packs.md)
