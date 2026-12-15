@@ -62,7 +62,7 @@ Public subscription topics:
 
 ## Control MCP parity
 
-To give an MCP host access to the same workflows, configure a standard input/output server with `yunta` as the command and `mcp` as the argument. Start the host in the repository or configure a remote server. Ask it to list workflows and inspect a definition before you start a run. The control server manages runs. An agent inside a run receives a separate set of [session tools](../explanation/security-and-sessions.md).
+The control server lets an [MCP client such as Claude Code or Codex](../guides/mcp.md) start and manage runs. An agent inside a run receives a separate set of [session tools](../explanation/security-and-sessions.md).
 
 `yunta mcp` exposes every non-internal method in the catalog as an MCP tool named `<group>_<action>` (for example `run_start`, `decision_note`, `decision_resolve`, `workflow_graph`). Every tool advertises its generated JSON Schema parameter contract in `tools/list`, validates argument types strictly without coercion, and shares a single persistent daemon connection across invocations. Each successful call returns:
 

@@ -15,7 +15,7 @@ Choose a starting point based on the work you want to hand over. Each row names 
 
 ## Choose how to operate it
 
-- **One developer.** Run a local daemon. Switch between the [terminal](guides/tui.md), [browser](guides/web.md), [desktop](guides/desktop.md) and [MCP](reference/protocol.md#control-mcp-parity).
+- **One developer.** Run a local daemon. Switch between the [command line](tutorial.md), [terminal UI](guides/tui.md), [web app](guides/web.md), [desktop app](guides/desktop.md) and [MCP clients](guides/mcp.md).
 - **One team.** Add [authenticated access](guides/server.md), [policy](guides/organizations.md) and [safe ingestion](guides/ingestion-and-adoption.md). Try one low-risk workflow before increasing its adoption level.
 - **Multiple hosts.** Plan [storage and metrics](guides/metrics-rag-and-learning.md), [worker leases](guides/cluster-and-initiatives.md) and [recovery](guides/recovery.md) together.
 

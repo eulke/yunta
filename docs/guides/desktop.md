@@ -1,6 +1,8 @@
 # Use the desktop app
 
-Use the desktop app when you want to return to the same review after switching projects or daemons. Open `yunta-desktop --preview` for a sample workspace that needs no connection. For live work, select your daemon, open **Work**, choose a run and inspect its waiting decision. A notification takes you to the review. You still confirm the action in the app.
+Open `yunta-desktop --preview` for a sample workspace that needs no connection. For live work, select your daemon and open **Work**. Choose **Start Run**, select a workflow and enter your request. Check that the workflow is ready, then choose **Start Run** to launch it.
+
+To review an existing run, select it in **Work** or follow a desktop notification. You can switch projects or daemons and return to the same review. You still confirm the action in the app.
 
 Look for the ox in the system tray. An amber dot means a decision needs your attention. Choose **Pending Decisions** to open the review.
 
