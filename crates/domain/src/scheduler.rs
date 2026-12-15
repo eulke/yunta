@@ -992,6 +992,27 @@ fn step_for_node(
                 });
             }
 
+            if !menu.iter().any(|choice| choice.offered) {
+                // A gate with no possible answer cannot resume. Offer only an
+                // explicit stop, never a fabricated approval or a futile retry.
+                let detail = format!(
+                    "Gate `{nid}` has no available options. Check requirements and route limits."
+                );
+                let stop = DecisionOption {
+                    id: OptionId::parse("stop").unwrap_or_else(|_| OptionId::example()),
+                    label: format!("Stop run. {detail}"),
+                    offered: true,
+                    withheld_reason: None,
+                    to: None,
+                };
+                return Step::OpenFailureDecision {
+                    step: StepId::derive(&path, visit, None, StepKind::Decision, 1),
+                    node: path,
+                    failure: Failure::Guards { red: vec![detail] },
+                    menu: vec![stop],
+                };
+            }
+
             let ask_always = g.ask == Some(crate::config::AskPolicy::Always)
                 || plan.workflow.defaults.ask == Some(crate::config::AskPolicy::Always)
                 || state.config.default_ask == crate::config::AskPolicy::Always;
@@ -2006,6 +2027,34 @@ nodes:
                 .iter()
                 .any(|error| error.rule == crate::check::CheckRule::StandbyReady),
             "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn gate_with_no_eligible_choices_offers_a_failure_exit() {
+        let wf = parse_workflow(
+            r#"version: 1
+inputs: {enabled: {type: bool, default: false}}
+nodes:
+  approve:
+    kind: gate
+    message: Approve?
+    options: [{id: go, label: Go, requires: inputs.enabled}]
+"#,
+        )
+        .unwrap();
+        let plan = check_workflow(wf, &test_cfg(), &CheckContext::default()).unwrap();
+        let mut state = replay(&[mk_ev(1, base_created())]);
+        let steps = next(&state, &plan);
+        assert!(
+            matches!(steps.as_slice(), [Step::OpenFailureDecision { menu, .. }]
+            if menu.iter().any(|o| o.offered && o.id.as_str() == "stop")),
+            "{steps:?}"
+        );
+        state.inputs.insert("enabled".into(), "true".into());
+        assert!(
+            matches!(next(&state, &plan).as_slice(), [Step::OpenGate { menu, .. }]
+            if menu.iter().any(|o| o.offered && o.id.as_str() == "go"))
         );
     }
 

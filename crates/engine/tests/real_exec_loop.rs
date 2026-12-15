@@ -6369,6 +6369,94 @@ nodes:
     );
 }
 
+/// Reached by: `crates/domain/src/scheduler.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
+async fn exhausted_gate_menu_stops_without_granting_approval() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let project = repo.join(".yunta");
+    std::fs::create_dir_all(project.join("workflows")).unwrap();
+    std::fs::write(project.join("config.yaml"), "version: 1\n").unwrap();
+    std::fs::write(
+        project.join("workflows/test.yaml"),
+        r#"version: 1
+inputs: {enabled: {type: bool, default: false}}
+nodes:
+  approve:
+    kind: gate
+    message: Approve?
+    options: [{id: go, label: Go, requires: inputs.enabled}]
+  ship:
+    kind: gate
+    after: [approve]
+    options: [{id: ship, label: Ship}]
+"#,
+    )
+    .unwrap();
+    init_git_repo(&repo, tmp.path());
+    let engine = Engine::open(
+        repo,
+        tmp.path().join("person"),
+        tmp.path().join("data"),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+    )
+    .unwrap();
+    let actor = Actor::person("alice", Surface::Cli);
+    let run = engine
+        .start_run(
+            &RunRequest {
+                workflow: "test".into(),
+                ..Default::default()
+            },
+            actor.clone(),
+        )
+        .await
+        .unwrap();
+    let events = engine.events_for_run(&run.id).unwrap();
+    let decision = events
+        .iter()
+        .find_map(|ev| match &ev.body {
+            EventBody::DecisionOpened {
+                decision,
+                decision_kind: yunta_domain::event::DecisionKind::Failure,
+                node,
+                menu,
+                ..
+            } if node.as_str() == "approve" => {
+                assert_eq!(menu.len(), 1);
+                assert_eq!(menu[0].id.as_str(), "stop");
+                assert!(menu[0].offered && menu[0].label.contains("no available options"));
+                Some(decision.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    let stopped = engine
+        .resolve_decision(
+            &DecisionResolveParams {
+                run_id: run.id.clone(),
+                decision_id: decision,
+                option: OptionId::parse("stop").unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: None,
+            },
+            actor,
+        )
+        .await
+        .unwrap();
+    assert_eq!(stopped.status, RunStatus::Stopped);
+    assert!(!engine
+        .events_for_run(&run.id)
+        .unwrap()
+        .iter()
+        .any(|ev| matches!(&ev.body,
+        EventBody::NodeStarted { node, .. } if node.as_str() == "ship")));
+}
+
 /// Reached by: `crates/engine/src/engine.rs`, `crates/domain/src/scheduler.rs`, `packs/fragua/workflows/fragua.yaml`
 #[tokio::test]
 async fn fragua_routes_triage_before_delivery_and_discards_failed_batches() {

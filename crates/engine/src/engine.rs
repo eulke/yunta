@@ -138,6 +138,14 @@ fn validated_run_inputs(
     if let Some(request) = &req.request {
         inputs.insert("request".into(), request.clone());
     }
+    validate_input_values(wf, &inputs)?;
+    Ok(inputs)
+}
+
+fn validate_input_values(
+    wf: &Workflow,
+    inputs: &BTreeMap<String, String>,
+) -> Result<(), ProtocolError> {
     for (name, input) in &wf.inputs {
         if let Some(raw) = inputs.get(name.as_str()).or(input.default.as_ref()) {
             if let Err(expected) = yunta_domain::scheduler::input_value(input.kind, raw) {
@@ -148,7 +156,7 @@ fn validated_run_inputs(
             }
         }
     }
-    Ok(inputs)
+    Ok(())
 }
 
 /// Shared project advisory for preflight and migration previews.
@@ -3202,6 +3210,8 @@ impl Engine {
         let (src_view, mut wf, wf_path) =
             self.workflows
                 .get_with_path_scoped(wf_name_raw, None, allow_person)?;
+        let inputs = env.to_workflow_inputs(&input_map);
+        validate_input_values(&wf, &inputs)?;
         let mut cfg = (*raw_cfg_arc).clone();
         if let Some(org) = effective_policy.as_ref() {
             apply_policy_to_config(&mut cfg, org);
@@ -3354,7 +3364,6 @@ impl Engine {
         let project_typed = ProjectId::parse(&project_id).unwrap_or_else(|_| ProjectId::example());
         let wf_typed = WorkflowName::parse(wf_name_raw)
             .map_err(|e| ProtocolError::invalid("workflow_name", e.to_string()))?;
-        let inputs = env.to_workflow_inputs(&input_map);
         let request_text = inputs.get("request").cloned();
 
         // Build `RunCreated` and any deterministic pure-event initial step so incident dedup,
