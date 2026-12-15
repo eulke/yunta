@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 432" role="img" aria-labelledby="title desc">
   <title id="title">One daemon connects clients, execution and evidence</title>
-  <desc id="desc">CLI, browser, desktop, MCP and external bridges send requests over a shared protocol. The daemon runs the workflow with its configuration, policy and knowledge. It schedules confined work in Git, records events and can publish a pull request through the forge. Clients read the same run history.</desc>
+  <desc id="desc">The CLI, TUI, web app, desktop app, MCP clients and optional bridges send requests over a shared protocol. The daemon runs the workflow with its configuration, policy and knowledge. It schedules confined work in Git, records events and can publish a pull request through the forge. Clients read the same run history.</desc>
   <defs>
     <style>text{font-family:system-ui,sans-serif;fill:#172e4f;font-size:20px;font-weight:650}.s{fill:#445c78;font-size:16px;font-weight:450}.l{fill:#345eae;font-size:14px;letter-spacing:1.2px}</style>
     <marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse"><path d="M0 0 7 3.5 0 7z" fill="#5574a9"/></marker>
@@ -15,9 +15,9 @@
     <path d="M155 259v45"/><path d="M440 259v45"/><path d="M725 259v45"/>
   </g>
   <g text-anchor="middle">
-    <text x="155" y="61">Workspaces</text><text x="155" y="90" class="s">Terminal, web, desktop</text>
-    <text x="440" y="61">Integrations</text><text x="440" y="90" class="s">CLI scripts and MCP clients</text>
-    <text x="725" y="61">Bridges</text><text x="725" y="90" class="s">GitHub, Jira, Slack</text>
+    <text x="155" y="61">Yunta clients</text><text x="155" y="90" class="s">CLI, TUI, web, desktop</text>
+    <text x="440" y="61">MCP clients</text><text x="440" y="90" class="s">Claude Code, Codex</text>
+    <text x="725" y="61">Optional bridges</text><text x="725" y="90" class="s">GitHub, Jira, Slack</text>
     <rect x="458" y="128" width="147" height="30" rx="15" fill="#dfebff"/>
     <text x="532" y="149" class="l">JSON-RPC</text>
     <rect x="25" y="171" width="830" height="84" rx="12" fill="#19386b"/>

@@ -1,6 +1,6 @@
-# Start work where the request lives
+# Start a workflow from GitHub, Jira or Slack
 
-The bug report already lives in a GitHub issue. The reproduction steps sit in a Jira ticket. Or the person who can clarify the edge case is in Slack. A **bridge** lets you start a workflow there and continue the conversation when Yunta needs a decision.
+A **bridge** is an optional connection between Yunta and a tool your team uses. It lets you start a workflow from a bug report or a Slack command and get updates in the same conversation. You can [start directly in Yunta](../index.md#choose-how-to-start) without setting up a bridge.
 
 ![GitHub, Jira and Slack send a request and identity through a bridge. Yunta routes work and returns updates to the source.](../assets/bridge.svg)
 
