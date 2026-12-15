@@ -255,12 +255,14 @@ fn load_prompt_file_for_workflow(
 ) -> Option<String> {
     if let Some(wf_path) = wf_path {
         let base = WorkflowStore::prompt_base_dir(wf_path);
-        if wf_path.starts_with(engine.person_root()) {
-            // Trusted person-scope workflow: allow symlinked personal prompt repositories.
-            let candidate = base.join(rel);
-            if candidate.is_file() {
-                if let Ok(text) = std::fs::read_to_string(&candidate) {
-                    return Some(text);
+        if !engine.is_remote_mode() && wf_path.starts_with(engine.person_root()) {
+            // Trusted local person-scope workflow: reject `..` and absolute escapes lexically,
+            // while permitting symlinked personal prompt repositories under `base`.
+            if let Ok(candidate) = crate::workflows::resolve_lexical_relative_path(&base, rel) {
+                if candidate.is_file() {
+                    if let Ok(text) = std::fs::read_to_string(&candidate) {
+                        return Some(text);
+                    }
                 }
             }
         } else if let Ok(text) = crate::workflows::read_confined_text_file(&base, rel) {
@@ -2344,7 +2346,33 @@ mod tests {
             Some("TRUSTED_PERSONAL_SYMLINK_PROMPT"),
             "trusted personal workflow with symlinked prompt file must load at runtime"
         );
-        // Negative control: project workflow referencing a symlinked prompt file MUST fail static check.
+        // Negative controls for personal workflows: `..` traversal AND absolute paths MUST fail
+        // both static check and runtime load (even for workflows inside `person_root`).
+        for bad_rel in [
+            "../host-secret.txt".to_string(),
+            outside_secret.display().to_string(),
+        ] {
+            let bad_personal_wf = format!(
+                "version: 1\ndescription: Bad personal escape\ndefaults:\n  runner: dev\n  on_failure: {{ \"*\": ask }}\nnodes:\n  step:\n    kind: agent\n    prompt: {{ file: \"{bad_rel}\" }}\n  done:\n    kind: gate\n    after: [step]\n    shows: [findings]\n    options:\n      - {{ id: approve, label: Approve }}\n"
+            );
+            let bad_check = engine.workflows().check_source_with_context_scoped(
+                &bad_personal_wf,
+                &check_cfg,
+                Some(&personal_wf_path),
+                yunta_domain::check::CheckProfile::Standard,
+                true,
+            );
+            assert!(
+                !bad_check.ok,
+                "personal workflow with escaping prompt `{bad_rel}` must fail static check"
+            );
+            assert!(
+                load_prompt_file_for_workflow(&engine, Some(&personal_wf_path), &bad_rel).is_none(),
+                "personal workflow with escaping prompt `{bad_rel}` must fail runtime load"
+            );
+        }
+        // Negative control: project workflow referencing a symlinked prompt file MUST fail static
+        // check even when `allow_person = true`.
         let proj_sym_wf_src = "version: 1\ndescription: Project symlink prompt\ndefaults:\n  runner: dev\n  on_failure: { \"*\": ask }\nnodes:\n  step:\n    kind: agent\n    prompt: { file: prompts/evil.md }\n  done:\n    kind: gate\n    after: [step]\n    shows: [findings]\n    options:\n      - { id: approve, label: Approve }\n";
         let proj_sym_wf_path = project.join(".yunta/workflows/proj-symlink.yaml");
         let proj_check = engine.workflows().check_source_with_context_scoped(
@@ -2352,7 +2380,7 @@ mod tests {
             &check_cfg,
             Some(&proj_sym_wf_path),
             yunta_domain::check::CheckProfile::Standard,
-            false,
+            true,
         );
         assert!(
             !proj_check.ok,

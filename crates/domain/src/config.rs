@@ -2773,17 +2773,17 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
         }
 
         if layer.explicit_read_mode {
-            if had_read_mode_ceiling || layer.scope == Some(ConfigScope::Project) {
+            if had_read_mode_ceiling || is_project_layer {
                 // Untrusted project config can tighten `read_mode` (e.g. `private-home` -> `allowlist`)
                 // but can never loosen the default `private-home` confinement to `open`.
                 out.permissions.read_mode = out.permissions.read_mode.max(c.permissions.read_mode);
             } else {
                 out.permissions.read_mode = c.permissions.read_mode;
-                had_read_mode_ceiling = true;
             }
+            had_read_mode_ceiling = true;
         }
         if layer.explicit_scope_requests_mode {
-            if had_scope_requests_mode_ceiling || layer.scope == Some(ConfigScope::Project) {
+            if had_scope_requests_mode_ceiling || is_project_layer {
                 // Untrusted project config can tighten `scope_requests` (e.g. `ask` -> `deny`)
                 // but can never loosen the default `ask` policy to `rules`.
                 out.permissions.scope_requests_mode = out
@@ -2792,8 +2792,8 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
                     .max(c.permissions.scope_requests_mode);
             } else {
                 out.permissions.scope_requests_mode = c.permissions.scope_requests_mode;
-                had_scope_requests_mode_ceiling = true;
             }
+            had_scope_requests_mode_ceiling = true;
         }
         if layer.explicit_scope_requests_max_files {
             if had_scope_requests_max_files_ceiling || is_project_layer {
@@ -2803,8 +2803,8 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
                     .min(c.permissions.scope_requests_max_files);
             } else {
                 out.permissions.scope_requests_max_files = c.permissions.scope_requests_max_files;
-                had_scope_requests_max_files_ceiling = true;
             }
+            had_scope_requests_max_files_ceiling = true;
         }
         if layer.explicit_scope_requests_allow {
             if had_scope_requests_allow_ceiling {

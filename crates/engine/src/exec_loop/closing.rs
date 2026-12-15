@@ -1133,7 +1133,11 @@ async fn audit_tree_against_policy(
         let tree_owned = tree.to_path_buf();
         let rel_owned = rel.clone();
         if let Ok(Ok(text)) = tokio::task::spawn_blocking(move || {
-            crate::workflows::read_confined_text_file(&tree_owned, &rel_owned)
+            crate::workflows::read_confined_text_file_prefix(
+                &tree_owned,
+                &rel_owned,
+                crate::workflows::MAX_CONFINED_TEXT_FILE_BYTES,
+            )
         })
         .await
         {
@@ -1457,8 +1461,14 @@ async fn classify_spec_files(
         if let Some(tspec) = spec.tasks.get(&task.id) {
             for f in &tspec.files {
                 let rel = f.path.trim().trim_start_matches("./").replace('\\', "/");
-                match tokio::fs::read_to_string(tree.join(&rel)).await {
-                    Ok(actual) if actual == f.content => {
+                let tree_owned = tree.to_path_buf();
+                let rel_owned = rel.clone();
+                let read_res = tokio::task::spawn_blocking(move || {
+                    crate::workflows::read_confined_text_file(&tree_owned, &rel_owned)
+                })
+                .await;
+                match read_res {
+                    Ok(Ok(actual)) if actual == f.content => {
                         unchanged.insert(rel);
                     }
                     _ => {

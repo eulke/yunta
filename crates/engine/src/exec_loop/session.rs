@@ -1865,6 +1865,18 @@ pub(crate) async fn run_confined_session(
             let proxy_ep = proxy.as_ref().map(|p| p.endpoint().clone());
 
             let helper_bin = super::confinement::resolve_helper_binary();
+            let mut effective_declaration = runner.declaration.clone();
+            if gateway_cred.is_some() {
+                // In key-through-gateway mode, strip macOS Keychain access from the provider
+                // declaration so `~/Library/Keychains` remains strictly unreadable.
+                let is_keychain_path = |p: &String| {
+                    p == "Library/Keychains" || p == "Library/Preferences/com.apple.security.plist"
+                };
+                effective_declaration
+                    .readable
+                    .retain(|p| !is_keychain_path(p));
+                effective_declaration.state.retain(|p| !is_keychain_path(p));
+            }
             let mut confinement = build_session_confinement(&SessionConfinementInput {
                 tree: &inv.tree,
                 project_root: engine.project_root(),
@@ -1876,7 +1888,7 @@ pub(crate) async fn run_confined_session(
                 writable_tree: writes_tree,
                 approved_judge_paths: &inv.approved_judge_paths,
                 spec_protected_files: &inv.spec_protected_files,
-                declaration: &runner.declaration,
+                declaration: &effective_declaration,
                 config: &inv.state.config,
                 provider_env: &runner.provider_env,
                 secrets: &resolved_secrets,
