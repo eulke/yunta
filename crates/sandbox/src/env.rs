@@ -3,7 +3,7 @@
 //! No confined child ever inherits the daemon or caller environment. Variables
 //! enter strictly through fixed base keys, non-secret `env.pass` entries, proxy
 //! variables (with zero `NO_PROXY`), marks, literal provider env, and declared
-//! secrets.
+//! secrets. The launcher binds operator cache directories at process creation.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -58,6 +58,34 @@ pub fn is_secret_shaped_var(name: &str) -> bool {
     SECRET_PREFIXES.iter().any(|p| upper.starts_with(p))
         || SECRET_SUFFIXES.iter().any(|s| upper.ends_with(s))
         || upper.contains("_PRIVATE")
+}
+
+fn proxy_control(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY"
+    )
+}
+
+fn git_config_control(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper == "GIT_CONFIG_COUNT"
+        || upper.starts_with("GIT_CONFIG_KEY_")
+        || upper.starts_with("GIT_CONFIG_VALUE_")
+        || upper == "GIT_CONFIG_PARAMETERS"
+}
+
+/// A cache binding contains only a generated path. Unlike env.pass, it never
+/// copies a host value, including for tools whose variable prefix also covers credentials.
+#[cfg(unix)]
+pub(crate) fn allows_cache_binding(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    !is_loader_injection_var(name)
+        && !proxy_control(name)
+        && !git_config_control(name)
+        && !upper.starts_with("YUNTA_")
+        && !upper.contains("_PRIVATE")
+        && !SECRET_SUFFIXES.iter().any(|suffix| upper.ends_with(suffix))
 }
 
 /// Inputs used to construct a clean from-scratch session environment.
@@ -152,12 +180,7 @@ pub fn build_session_env(spec: &SessionEnvSpec<'_>) -> BTreeMap<String, String> 
     // Hermetic git config inside the box so git never tries to read `~/.gitconfig` and
     // repo-local `.git/config` `commit.gpgsign=true` / `tag.gpgsign=true` never breaks
     // confined commits when gpg-agent is unreachable inside the sandbox.
-    env.retain(|k, _| {
-        !k.eq_ignore_ascii_case("git_config_count")
-            && !k.to_ascii_uppercase().starts_with("GIT_CONFIG_KEY_")
-            && !k.to_ascii_uppercase().starts_with("GIT_CONFIG_VALUE_")
-            && !k.eq_ignore_ascii_case("git_config_parameters")
-    });
+    env.retain(|k, _| !git_config_control(k));
     env.insert("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string());
     env.insert(
         "GIT_CONFIG_GLOBAL".to_string(),
@@ -170,12 +193,7 @@ pub fn build_session_env(spec: &SessionEnvSpec<'_>) -> BTreeMap<String, String> 
     env.insert("GIT_CONFIG_VALUE_1".to_string(), "false".to_string());
 
     // Proxy settings (never allows `NO_PROXY` bypasses in any casing).
-    env.retain(|k, _| {
-        !k.eq_ignore_ascii_case("no_proxy")
-            && !k.eq_ignore_ascii_case("http_proxy")
-            && !k.eq_ignore_ascii_case("https_proxy")
-            && !k.eq_ignore_ascii_case("all_proxy")
-    });
+    env.retain(|k, _| !proxy_control(k));
     if let Some(ProxyEndpoint::LoopbackTcp { port, token }) = spec.proxy {
         let url = format!("http://yunta:{token}@127.0.0.1:{port}");
         for var in [

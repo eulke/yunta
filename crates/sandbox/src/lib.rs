@@ -3,6 +3,7 @@
 //! Its map:
 //!
 //! - `confinement`: Declarative [`confinement::Confinement`] model, path canonicalization, and backend dispatch.
+//! - `cache`: Process-scoped private cache directories seeded from operator templates.
 //! - `compose`: Egress-blocked Compose ephemeral environment lifecycle, concurrency caps, and forwarder bindings.
 //! - `env`: From-scratch session environment builder and [`env::SecretRedactor`].
 //! - `hardlink`: Pre-session hardlink alias check over protected paths.
@@ -14,6 +15,8 @@
 //! - `probe`: Cached host confinement verification and actionable remediation reporting.
 
 pub mod bwrap;
+#[cfg(unix)]
+mod cache;
 pub mod compose;
 pub mod confinement;
 pub mod env;

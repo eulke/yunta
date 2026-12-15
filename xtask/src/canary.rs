@@ -366,6 +366,7 @@ async fn prepare_canary_session(
         loopback_ipc: decl.loopback_ipc,
         denied_loopback_ports: Vec::new(),
         session_dir: Some(sess_dir.clone()),
+        cache_templates: None,
         marker_dir: None,
         external: false,
         helper_binary: Some(yunta_bin.to_path_buf()),

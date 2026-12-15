@@ -17,6 +17,7 @@ import type {
   DecisionGetParams,
   DecisionNoteParams,
   DecisionResolveParams,
+  DecisionView,
   KnowledgeGetParams,
   KnowledgeSearchParams,
   KnowledgeSyncParams,
@@ -969,8 +970,21 @@ export function useDecisionMutations() {
     resolveDecision: useMutation({
       mutationFn: (params: DecisionResolveParams) => yuntaClient.call("decision.resolve", params),
       onSuccess: (run, vars) => {
-        qc.setQueryData(queryKeys.run(run.id), run);
+        qc.setQueryData<RunView>(queryKeys.run(run.id), (old) =>
+          old && old.revision > run.revision ? old : run,
+        );
+        const resolved = run.decisions.find((item) => item.id === vars.decision_id && !item.open);
+        if (resolved) {
+          qc.setQueryData<DecisionView>(queryKeys.decision(vars.run_id, vars.decision_id), (old) =>
+            old
+              ? { ...old, open: false, resolved_option: resolved.resolved_option ?? vars.option }
+              : old,
+          );
+        }
         void qc.invalidateQueries({ queryKey: ["runs"] });
+      },
+      onSettled: (_data, _error, vars) => {
+        void qc.invalidateQueries({ queryKey: queryKeys.run(vars.run_id) });
         void qc.invalidateQueries({ queryKey: queryKeys.decision(vars.run_id, vars.decision_id) });
       },
     }),

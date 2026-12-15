@@ -73,6 +73,7 @@ mod unix_contract {
             loopback_ipc: false,
             denied_loopback_ports: Vec::new(),
             session_dir: Some(session_dir.to_path_buf()),
+            cache_templates: None,
             marker_dir: None,
             external: false,
             helper_binary: None,
@@ -99,6 +100,46 @@ mod unix_contract {
         let out = out_task.await.unwrap();
         let err = err_task.await.unwrap();
         (status.success(), out, err)
+    }
+
+    #[tokio::test]
+    async fn checks_reusing_confinement_get_fresh_caches_and_release_them_on_exit() {
+        let root = TempDir::new().unwrap();
+        let scratch = root.path().join("scratch");
+        let templates = root.path().join("templates");
+        let seed = templates.join("TOOL_HOME/index");
+        std::fs::create_dir_all(templates.join("TOOL_HOME")).unwrap();
+        std::fs::write(&seed, "clean").unwrap();
+        std::fs::create_dir(&scratch).unwrap();
+        let mut conf = base_confinement(
+            &scratch,
+            vec![scratch.clone()],
+            vec![],
+            vec![templates.clone()],
+            vec![],
+            Network::None,
+            vec![],
+            "contract-cache",
+            &scratch,
+        );
+        conf.cache_templates = Some(templates);
+        for _ in 0..2 {
+            let (ok, out, err) = run_sh(
+                &conf,
+                r#"
+                test "$(cat "$TOOL_HOME/index")" = clean &&
+                echo changed > "$TOOL_HOME/index" &&
+                printf '%s' "$TOOL_HOME"
+            "#,
+                "contract-cache",
+            )
+            .await;
+            assert!(ok, "{err}");
+            let path = Path::new(&out);
+            assert!(path.starts_with(scratch.canonicalize().unwrap()));
+            assert!(!path.exists());
+        }
+        assert_eq!(std::fs::read_to_string(seed).unwrap(), "clean");
     }
 
     #[tokio::test]
@@ -750,6 +791,7 @@ mod unix_contract {
             loopback_ipc: false,
             denied_loopback_ports: Vec::new(),
             session_dir: Some(sess.clone()),
+            cache_templates: None,
             marker_dir: None,
             external: false,
             helper_binary: None,

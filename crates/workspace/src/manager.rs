@@ -301,6 +301,133 @@ impl WorkspaceManager {
         Ok((tree_path, effective_base))
     }
 
+    /// Stable path for an engine-generated task label and run identifier.
+    pub fn task_tree_path(&self, run_id: &str, label: &str) -> PathBuf {
+        self.worktrees_root
+            .join(format!("run-{run_id}-task-{label}"))
+    }
+
+    /// Reopens a paused task only at its recorded path and base in this repository.
+    pub fn resume_task_tree(
+        &self,
+        run_id: &str,
+        label: &str,
+        base: &str,
+    ) -> Result<PathBuf, WorkspaceError> {
+        let path = self.task_tree_path(run_id, label);
+        let invalid = || {
+            WorkspaceError::InvalidInput(
+                "paused task tree is missing or has a different repository or base".into(),
+            )
+        };
+        let tree = self.confine_existing_run_tree(&path).ok_or_else(invalid)?;
+        if tree.parent() != Some(self.worktrees_root.canonicalize()?.as_path())
+            || !tree
+                .join(".git")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+            || self.git.rev_parse(&tree, "HEAD")? != base
+        {
+            return Err(invalid());
+        }
+        let common = |dir: &Path| -> Result<PathBuf, WorkspaceError> {
+            let output = self.git.run(dir, &["rev-parse", "--git-common-dir"])?;
+            Ok(dir.join(output.stdout.trim()).canonicalize()?)
+        };
+        let repo = common(&self.repo_root)?;
+        let dir = self.git.run(&tree, &["rev-parse", "--absolute-git-dir"])?;
+        let admin = Path::new(dir.stdout.trim()).canonicalize()?;
+        if common(&tree)? != repo
+            || admin.parent() != Some(repo.join("worktrees").as_path())
+            || Path::new(std::fs::read_to_string(admin.join("gitdir"))?.trim()).canonicalize()?
+                != tree.join(".git")
+            || std::fs::read_to_string(admin.join("HEAD"))?.trim() != base
+        {
+            return Err(invalid());
+        }
+        Ok(path)
+    }
+
+    /// Merge the sibling head into the task commit, including files both tasks add.
+    /// A mixed reset keeps all edits and conflicts available to the repair session.
+    pub fn switch_task_base(
+        &self,
+        tree: &Path,
+        task_commit: &str,
+        base: &str,
+    ) -> Result<(), WorkspaceError> {
+        crate::git::validate_git_rev_arg(base)?;
+        crate::git::validate_git_rev_arg(task_commit)?;
+        if task_commit == base {
+            // A no-op task contributes no patch. Refuse to overwrite unexpected edits.
+            self.git.run(
+                tree,
+                &["checkout", "--no-overwrite-ignore", "--detach", base],
+            )?;
+            return Ok(());
+        }
+        if self.git.rev_parse(tree, "HEAD")? != task_commit {
+            self.git.run(tree, &["reset", "--mixed", task_commit])?;
+        }
+        if !self
+            .git
+            .rev_parse(tree, "MERGE_HEAD")
+            .is_ok_and(|head| head == base)
+        {
+            if let Err(err) = self
+                .git
+                .run(tree, &["merge", "--no-ff", "--no-commit", base])
+            {
+                if !self
+                    .git
+                    .rev_parse(tree, "MERGE_HEAD")
+                    .is_ok_and(|head| head == base)
+                {
+                    return Err(err);
+                }
+            }
+        }
+        // A binary or modify/delete conflict can leave a single side in the
+        // worktree. Keep the Git stages until an operator records a resolution.
+        let unresolved = self.git.run(
+            tree,
+            &["diff", "--name-only", "--diff-filter=U", "-z", "--"],
+        )?;
+        for path in unresolved.stdout.split_terminator('\0') {
+            if path.contains(char::REPLACEMENT_CHARACTER)
+                || !self.git.has_merge_block(tree, path)?
+            {
+                let label = tree.file_name().unwrap_or_default().to_string_lossy();
+                return Err(WorkspaceError::InvalidInput(format!(
+                    "resolve and stage the conflict in task worktree {label} before resuming: {}",
+                    path.escape_debug()
+                )));
+            }
+        }
+        self.git.run(tree, &["reset", "--mixed", base])?;
+        Ok(())
+    }
+
+    /// Validate the recorded checkout at the previous base, intermediate task
+    /// commit or completed integration base before continuing an interrupted switch.
+    pub fn resume_task_repair(
+        &self,
+        run_id: &str,
+        label: &str,
+        from: &str,
+        task_commit: &str,
+        base: &str,
+    ) -> Result<PathBuf, WorkspaceError> {
+        if let Ok(tree) = self.resume_task_tree(run_id, label, base) {
+            return Ok(tree);
+        }
+        let tree = self
+            .resume_task_tree(run_id, label, task_commit)
+            .or_else(|_| self.resume_task_tree(run_id, label, from))?;
+        self.switch_task_base(&tree, task_commit, base)?;
+        Ok(tree)
+    }
+
     /// Prepares an isolated worktree for one parallel task at `head_sha`.
     pub fn prepare_task_tree(
         &self,
@@ -318,11 +445,31 @@ impl WorkspaceManager {
                 }
             })
             .collect();
-        let tree_path = self
-            .worktrees_root
-            .join(format!("run-{run_id}-task-{safe_task}"));
-        if tree_path.exists() {
-            self.git.remove_worktree(&self.repo_root, &tree_path)?;
+        let tree_path = self.task_tree_path(run_id, &safe_task);
+        if tree_path.symlink_metadata().is_ok() {
+            // Checkout can complete before TaskStarted reaches the log. Reuse only
+            // a verified detached checkout without tracked, untracked or ignored edits.
+            let tree = self.resume_task_tree(run_id, &safe_task, head_sha)?;
+            if self
+                .git
+                .run(
+                    &tree,
+                    &[
+                        "status",
+                        "--porcelain",
+                        "--untracked-files=all",
+                        "--ignored",
+                        "--ignore-submodules=none",
+                    ],
+                )?
+                .stdout
+                .is_empty()
+            {
+                return Ok(tree);
+            }
+            return Err(WorkspaceError::InvalidInput(
+                "task worktree already exists, preserve it for recovery".into(),
+            ));
         }
         self.git
             .add_worktree(&self.repo_root, &tree_path, head_sha)?;
@@ -777,7 +924,7 @@ impl WorkspaceManager {
         node: &str,
         summary: &str,
     ) -> Result<Option<String>, WorkspaceError> {
-        self.engine_commit_excluding(tree, run_id, node, summary, &BTreeSet::new())
+        self.engine_commit_excluding(tree, run_id, node, summary, &BTreeSet::new(), false)
     }
 
     /// Creates an engine-attributed commit for all changes in `tree` while skipping
@@ -789,9 +936,11 @@ impl WorkspaceManager {
         node: &str,
         summary: &str,
         excluded_paths: &BTreeSet<String>,
+        repairing_integration: bool,
     ) -> Result<Option<String>, WorkspaceError> {
         let msg = format!("{summary}\n\nYunta-Run: {run_id}\nYunta-Node: {node}\n");
-        self.git.commit_all_excluding(tree, &msg, excluded_paths)
+        self.git
+            .commit_all_excluding(tree, &msg, excluded_paths, repairing_integration)
     }
 
     /// Integrates `task_commit` onto `run_tree` via cherry-pick, returning the integrated SHA.
@@ -1246,6 +1395,143 @@ mod tests {
     }
 
     #[test]
+    fn binary_and_delete_conflicts_keep_both_index_stages_until_explicit_resolution() {
+        let (dir, repo) = init_temp_repo();
+        let wm = WorkspaceManager::new(repo.clone(), dir.path().join("trees")).unwrap();
+        let from = wm.git.rev_parse(&repo, "HEAD").unwrap();
+        let tree = wm.prepare_task_tree("run", "task", &from).unwrap();
+        std::fs::write(tree.join("hello.txt"), "edited\n").unwrap();
+        std::fs::write(tree.join("asset"), b"\0task").unwrap();
+        let commit = wm.git.commit_all(&tree, "Task edits").unwrap().unwrap();
+        wm.git.run(&tree, &["reset", "--mixed", &from]).unwrap();
+        std::fs::remove_file(repo.join("hello.txt")).unwrap();
+        std::fs::write(repo.join("asset"), b"\0sibling").unwrap();
+        let base = wm.git.commit_all(&repo, "Sibling edits").unwrap().unwrap();
+        let resume = || wm.resume_task_repair("run", "task", &from, &commit, &base);
+        for _ in 0..2 {
+            assert!(resume().is_err());
+            let unmerged = wm.git.run(&tree, &["ls-files", "-u"]).unwrap().stdout;
+            assert!(unmerged.contains("hello.txt"));
+            assert_eq!(unmerged.matches("asset").count(), 2);
+            assert_eq!(wm.git.rev_parse(&tree, "MERGE_HEAD").unwrap(), base);
+        }
+        wm.git.run(&tree, &["add", "asset"]).unwrap();
+        assert!(resume().is_err());
+        wm.git.run(&tree, &["rm", "-f", "hello.txt"]).unwrap();
+        assert_eq!(resume().unwrap(), tree);
+        assert_eq!(std::fs::read(tree.join("asset")).unwrap(), b"\0task");
+        assert!(!tree.join("hello.txt").exists());
+        assert_eq!(wm.git.rev_parse(&tree, "HEAD").unwrap(), base);
+    }
+
+    #[test]
+    fn trailing_space_cannot_resolve_a_task_deletion_or_block_a_staged_repair() {
+        let (dir, repo) = init_temp_repo();
+        let wm = WorkspaceManager::new(repo.clone(), dir.path().join("trees")).unwrap();
+        std::fs::write(
+            repo.join(".gitattributes"),
+            "*.txt whitespace=trailing-space\n",
+        )
+        .unwrap();
+        let from = wm
+            .git
+            .commit_all(&repo, "Whitespace rule")
+            .unwrap()
+            .unwrap();
+        let tree = wm.prepare_task_tree("run", "task", &from).unwrap();
+        std::fs::remove_file(tree.join("hello.txt")).unwrap();
+        let commit = wm.git.commit_all(&tree, "Task deletion").unwrap().unwrap();
+        wm.git.run(&tree, &["reset", "--mixed", &from]).unwrap();
+        std::fs::write(repo.join("hello.txt"), "sibling edit \n").unwrap();
+        let base = wm.git.commit_all(&repo, "Sibling edit").unwrap().unwrap();
+        let resume = || wm.resume_task_repair("run", "task", &from, &commit, &base);
+        for _ in 0..2 {
+            assert!(resume().is_err());
+            let unmerged = wm.git.run(&tree, &["ls-files", "-u"]).unwrap().stdout;
+            assert_eq!(unmerged.matches("hello.txt").count(), 2);
+            assert_eq!(wm.git.rev_parse(&tree, "MERGE_HEAD").unwrap(), base);
+        }
+        std::fs::write(tree.join("hello.txt"), "combined \n").unwrap();
+        wm.git.run(&tree, &["add", "hello.txt"]).unwrap();
+        assert_eq!(resume().unwrap(), tree);
+        assert!(wm
+            .engine_commit_excluding(&tree, "run", "task", "Resolved", &BTreeSet::new(), true)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn interrupted_repair_keeps_edits_on_both_sides_of_checkout() {
+        let (dir, repo) = init_temp_repo();
+        let wm = WorkspaceManager::new(repo.clone(), dir.path().join("trees")).unwrap();
+        std::fs::write(
+            repo.join(".gitattributes"),
+            "shared.txt conflict-marker-size=10\nrenamed.txt -diff\n",
+        )
+        .unwrap();
+        let from = wm
+            .git
+            .commit_all(&repo, "Custom marker size")
+            .unwrap()
+            .unwrap();
+        let tree = wm.prepare_task_tree("run", "task", &from).unwrap();
+        std::fs::write(tree.join("hello.txt"), "task edit\n").unwrap();
+        std::fs::write(tree.join("new.txt"), "untracked\n").unwrap();
+        std::fs::write(tree.join("shared.txt"), "task addition\n").unwrap();
+        let commit = wm.git.commit_all(&tree, "Task edits").unwrap().unwrap();
+        wm.git.run(&tree, &["reset", "--mixed", &from]).unwrap();
+        std::fs::write(repo.join("shared.txt"), "sibling addition\n").unwrap();
+        std::fs::write(repo.join("hello.txt"), "sibling edit\n").unwrap();
+        let base = wm
+            .git
+            .commit_all(&repo, "Integrate sibling")
+            .unwrap()
+            .unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                wm.resume_task_repair("run", "task", &from, &commit, &base)
+                    .unwrap(),
+                tree
+            );
+            assert!(matches!(
+                wm.engine_commit_excluding(
+                    &tree,
+                    "run",
+                    "task",
+                    "Unresolved",
+                    &BTreeSet::new(),
+                    true
+                ),
+                Err(WorkspaceError::ConflictMarkers)
+            ));
+            let conflict = std::fs::read_to_string(tree.join("hello.txt")).unwrap();
+            assert!(conflict.contains("task edit") && conflict.contains("sibling edit"));
+            let added = std::fs::read_to_string(tree.join("shared.txt")).unwrap();
+            assert!(added.contains("<<<<<<<<<< HEAD"));
+            assert!(added.contains("task addition") && added.contains("sibling addition"));
+            assert_eq!(
+                std::fs::read_to_string(tree.join("new.txt")).unwrap(),
+                "untracked\n"
+            );
+            assert_eq!(wm.git.rev_parse(&tree, "HEAD").unwrap(), base);
+        }
+        // Renaming the actual block changes the applicable marker width from ten to seven.
+        let renamed = tree.join("renamed.txt");
+        std::fs::rename(tree.join("shared.txt"), &renamed).unwrap();
+        std::fs::write(tree.join("hello.txt"), "resolved  \n").unwrap();
+        assert!(matches!(
+            wm.engine_commit_excluding(&tree, "run", "task", "Renamed", &BTreeSet::new(), true),
+            Err(WorkspaceError::ConflictMarkers)
+        ));
+        assert_eq!(wm.git.rev_parse(&tree, "HEAD").unwrap(), base);
+        std::fs::write(renamed, "A\nB\n").unwrap();
+        assert!(wm
+            .engine_commit_excluding(&tree, "run", "task", "Resolved", &BTreeSet::new(), true)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
     fn prepare_commit_audit_with_changes_integrate_and_gc() {
         let (dir, repo) = init_temp_repo();
         let wm = WorkspaceManager::new(repo.clone(), dir.path().join("wts")).unwrap();
@@ -1263,7 +1549,13 @@ mod tests {
         // Task tree writes a file, commits, and integrates cleanly into run tree,
         // even while an excluded 000-mode sandbox marker file sits in the worktree.
         let task_tree = wm.prepare_task_tree("r1", "t1", &eff_base).unwrap();
+        assert_eq!(
+            wm.prepare_task_tree("r1", "t1", &eff_base).unwrap(),
+            task_tree
+        );
+        assert!(wm.prepare_task_tree("r1", "t1", &base).is_err());
         std::fs::write(task_tree.join("feature.rs"), "pub fn f() {}\n").unwrap();
+        assert!(wm.prepare_task_tree("r1", "t1", &eff_base).is_err());
         let marker_path = task_tree.join("AGENTS.md");
         std::fs::write(&marker_path, "").unwrap();
         #[cfg(unix)]
@@ -1297,7 +1589,7 @@ mod tests {
         assert!(audit.touched_protected.is_empty());
 
         let task_sha = wm
-            .engine_commit_excluding(&task_tree, "r1", "build", "add feature", &excluded)
+            .engine_commit_excluding(&task_tree, "r1", "build", "add feature", &excluded, false)
             .unwrap()
             .unwrap();
         #[cfg(unix)]

@@ -1704,6 +1704,81 @@ mod tests {
         cfg
     }
 
+    /// Reached by: `crates/domain/src/fold.rs`, `crates/engine/src/exec_loop/tasks.rs`
+    #[test]
+    fn parked_reply_leaves_a_sibling_failure_for_the_declared_route() {
+        let workflow = parse_workflow(
+            r#"
+version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  implement:
+    kind: tasks
+    plan: self
+    prompt: Implement
+"#,
+        )
+        .unwrap();
+        let plan = check_workflow(workflow, &test_cfg(), &CheckContext::default()).unwrap();
+        let node = NodePath::parse("implement").unwrap();
+        let decision = DecisionId::example();
+        let state = replay(&[
+            mk_ev(1, base_created()),
+            mk_ev(
+                2,
+                EventBody::NodeStarted {
+                    node: node.clone(),
+                    visit: 1,
+                    base_commit: "a".repeat(40),
+                    reads: vec![],
+                    owed_by_route: None,
+                    run_changed_digest: None,
+                },
+            ),
+            mk_ev(
+                3,
+                EventBody::DecisionOpened {
+                    decision: decision.clone(),
+                    decision_kind: DecisionKind::Scope,
+                    node: node.clone(),
+                    menu: vec![],
+                    commit: None,
+                    expires_at: None,
+                    parked_session: Some(SessionId::example()),
+                    discarded_auto: None,
+                    allowed_approvers: None,
+                },
+            ),
+            mk_ev(
+                4,
+                EventBody::NodeFailed {
+                    node: node.clone(),
+                    visit: 1,
+                    failure: Failure::Session {
+                        cause: SessionFailureCause::Died,
+                    },
+                    retry_at: None,
+                },
+            ),
+        ]);
+        assert!(next(&state, &plan).is_empty());
+        let state = fold(
+            state,
+            &mk_ev(
+                5,
+                EventBody::DecisionResolved {
+                    decision,
+                    option: OptionId::parse("approve").unwrap(),
+                    text: None,
+                    how: DecisionResolutionHow::Person,
+                },
+            ),
+        );
+        assert!(
+            matches!(next(&state, &plan).as_slice(), [Step::OpenFailureDecision {node: failed,..}] if failed == &node)
+        );
+    }
+
     #[test]
     fn findings_route_waits_for_review_and_failure_precedes_reopening() {
         let workflow = parse_workflow(

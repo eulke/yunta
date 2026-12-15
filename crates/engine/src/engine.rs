@@ -1018,6 +1018,8 @@ pub enum PruneRunOwner {
     OrphanedStoreOnly,
 }
 
+type RunDrivers = Arc<Mutex<BTreeMap<RunId, std::sync::Weak<tokio::sync::Mutex<()>>>>>;
+
 type ActiveLeaseMap = Arc<Mutex<BTreeMap<(RunId, LeaseId), (TreeLease, bool)>>>;
 
 /// Event-sourced Yunta execution engine backing the local daemon and tests.
@@ -1064,6 +1066,7 @@ pub struct Engine {
     custom_provider_factory: Arc<std::sync::atomic::AtomicBool>,
     model_discovery_cache: Arc<ModelDiscoveryCache>,
     codex_discovery_lock: Arc<tokio::sync::Mutex<()>>,
+    run_drivers: RunDrivers,
     provider_search_path: Arc<Mutex<Option<String>>>,
     voice_sink: Arc<Mutex<Option<VoiceSink>>>,
     run_event_sink: Arc<Mutex<Option<RunEventSink>>>,
@@ -1194,6 +1197,7 @@ impl Engine {
             custom_provider_factory: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             model_discovery_cache: Arc::new(ModelDiscoveryCache::new()),
             codex_discovery_lock: Arc::new(tokio::sync::Mutex::new(())),
+            run_drivers: Arc::default(),
             provider_search_path: Arc::new(Mutex::new(None)),
             voice_sink: Arc::new(Mutex::new(None)),
             run_event_sink: Arc::new(Mutex::new(None)),
@@ -1285,6 +1289,7 @@ impl Engine {
             custom_provider_factory: Arc::clone(&self.custom_provider_factory),
             model_discovery_cache: Arc::clone(&self.model_discovery_cache),
             codex_discovery_lock: Arc::clone(&self.codex_discovery_lock),
+            run_drivers: Arc::clone(&self.run_drivers),
             provider_search_path: Arc::clone(&self.provider_search_path),
             voice_sink: Arc::clone(&self.voice_sink),
             run_event_sink: Arc::clone(&self.run_event_sink),
@@ -5727,6 +5732,19 @@ impl Engine {
     /// Drives a run forward through deterministic scheduler steps until it finishes,
     /// stops, or waits for a decision.
     pub async fn drive_run(&self, run_id: &RunId, actor: Actor) -> Result<(), ProtocolError> {
+        // A reply can arrive before the previous task batch releases its worktrees.
+        // Queue its drive, then fold the latest log under exclusive ownership of this run.
+        let driver = {
+            let mut drivers = self.run_drivers.lock().unwrap_or_else(|e| e.into_inner());
+            drivers.retain(|_, lock| lock.strong_count() > 0);
+            let slot = drivers.entry(run_id.clone()).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                *slot = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        let _guard = driver.lock().await;
         match Box::pin(self.drive_run_inner(run_id, actor)).await {
             Ok(()) => Ok(()),
             Err(err)
@@ -5838,12 +5856,24 @@ impl Engine {
                     }
                     Step::RunTasks { node, visit, .. } => {
                         let events = self.events_for_run(run_id)?;
-                        if crate::exec_loop::tasks::execute_run_tasks(
+                        match crate::exec_loop::tasks::execute_run_tasks(
                             self, run_id, &state, &events, &checked, node, visit,
                         )
-                        .await?
+                        .await
                         {
-                            waited = true;
+                            Ok(paused) => waited = paused,
+                            Err(err) => {
+                                if self.fold_run_state(run_id)?.status == RunStatus::Running {
+                                    crate::exec_loop::judge::emit_run_stopped(
+                                        self,
+                                        run_id,
+                                        StopReason::EngineFault {
+                                            fault_id: "task_execution".into(),
+                                        },
+                                    )?;
+                                }
+                                return Err(err);
+                            }
                         }
                     }
                     Step::OpenGate {
@@ -6782,19 +6812,85 @@ impl Engine {
             text: text_digest,
             how: DecisionResolutionHow::Person,
         };
-        if let Some(expected_rev) = expected_revision {
-            let next_seq = Seq::new(expected_rev.saturating_add(1)).map_err(|_| {
-                ProtocolError::invalid("expected_revision", "expected_revision overflowed")
-            })?;
-            let ev = Event {
-                run: params.run_id.clone(),
-                seq: next_seq,
-                at: (self.clock)(),
-                actor: actor.clone(),
-                body: resolved_body,
-            };
-            match self.store.append(&ev) {
-                Ok(()) => self.emit_run_event(&params.run_id),
+        // The last answer unblocks scheduling. Make its grant or waiver visible
+        // in the same transaction so another driver cannot observe half a reply.
+        let mut batch = vec![(actor.clone(), resolved_body)];
+        match open_dec.kind {
+            DecisionKind::Scope => {
+                let sess = open_dec
+                    .parked_session
+                    .clone()
+                    .unwrap_or_else(SessionId::example);
+                batch.push((
+                    actor.clone(),
+                    EventBody::ScopeDecided {
+                        decision: Some(params.decision_id.clone()),
+                        session: sess,
+                        granted: params.option.as_str() == "approve",
+                        by: actor.id.clone(),
+                    },
+                ));
+            }
+            DecisionKind::Contest => {
+                let open_idx = events
+                    .iter()
+                    .rposition(|ev| {
+                        matches!(
+                            &ev.body,
+                            EventBody::DecisionOpened { decision, .. }
+                                if decision == &params.decision_id
+                        )
+                    })
+                    .unwrap_or(events.len());
+                let requests = events.get(..open_idx).unwrap_or_default();
+                let contested_crit = requests
+                    .iter()
+                    .rev()
+                    .find_map(|ev| match &ev.body {
+                        EventBody::CriterionContested {
+                            node,
+                            criterion,
+                            decision: Some(id),
+                            ..
+                        } if node == &open_dec.node && id == &params.decision_id => {
+                            Some(criterion.clone())
+                        }
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        // A request without an ID can only own its immediately following decision.
+                        match &requests.last()?.body {
+                            EventBody::CriterionContested {
+                                node,
+                                criterion,
+                                decision: None,
+                                ..
+                            } if node == &open_dec.node => Some(criterion.clone()),
+                            _ => None,
+                        }
+                    });
+                batch.push((
+                    actor.clone(),
+                    EventBody::ContestResolved {
+                        decision: params.decision_id.clone(),
+                        accepted_criterion: (params.option.as_str() == "approve")
+                            .then_some(contested_crit)
+                            .flatten(),
+                    },
+                ));
+            }
+            _ => {}
+        }
+        if expected_revision.is_some() || batch.len() > 1 {
+            let expected_rev = state.last_seq;
+            match self.store.append_checked_batch(
+                &params.run_id,
+                expected_rev,
+                (self.clock)(),
+                batch,
+            ) {
+                Ok(Some(_)) => self.emit_run_event(&params.run_id),
+                Ok(None) => return Err(ProtocolError::not_found("run", params.run_id.as_str())),
                 Err(StoreError::SequenceMismatch { expected, .. }) => {
                     let current = expected.saturating_sub(1);
                     return Err(ProtocolError::conflict(
@@ -6811,7 +6907,7 @@ impl Engine {
                 Err(err) => return Err(store_err(err)),
             }
         } else {
-            self.append_next(&params.run_id, actor.clone(), resolved_body)?;
+            self.append_next_batch_raw(&params.run_id, batch)?;
         }
 
         match open_dec.kind {
@@ -6982,54 +7078,7 @@ impl Engine {
                     }
                 }
             }
-            DecisionKind::Scope => {
-                let sess = open_dec
-                    .parked_session
-                    .clone()
-                    .unwrap_or_else(SessionId::example);
-                self.append_next(
-                    &params.run_id,
-                    actor.clone(),
-                    EventBody::ScopeDecided {
-                        session: sess,
-                        granted: params.option.as_str() == "approve",
-                        by: actor.id.clone(),
-                    },
-                )?;
-            }
-            DecisionKind::Contest => {
-                let open_idx = events
-                    .iter()
-                    .rposition(|ev| {
-                        matches!(
-                            &ev.body,
-                            EventBody::DecisionOpened { decision, .. }
-                                if decision == &params.decision_id
-                        )
-                    })
-                    .unwrap_or(events.len());
-                let contested_crit = events
-                    .get(..open_idx)
-                    .unwrap_or(events.as_slice())
-                    .iter()
-                    .rev()
-                    .find_map(|ev| match &ev.body {
-                        EventBody::CriterionContested {
-                            node, criterion, ..
-                        } if node == &open_dec.node => Some(criterion.clone()),
-                        _ => None,
-                    });
-                self.append_next(
-                    &params.run_id,
-                    actor.clone(),
-                    EventBody::ContestResolved {
-                        decision: params.decision_id.clone(),
-                        accepted_criterion: (params.option.as_str() == "approve")
-                            .then_some(contested_crit)
-                            .flatten(),
-                    },
-                )?;
-            }
+            DecisionKind::Scope | DecisionKind::Contest => {}
             DecisionKind::Reopen => {
                 if params.option.as_str() != "keep" {
                     if let Some(opt) = open_dec.menu.iter().find(|o| o.id == params.option) {
@@ -7375,6 +7424,29 @@ impl Engine {
                 .join(crate::exec_loop::short_run_id(run_id)),
         );
         raw_paths.insert(wt_root.join(format!("run-{run_id}")));
+        // Include suspended tasks from every plan, even after routing back to planning.
+        // Derive exact paths from the log instead of sweeping directories by prefix.
+        if let Ok(events) = self.events_for_run(run_id) {
+            let mut plan = 0;
+            for event in events {
+                match event.body {
+                    EventBody::DocumentAccepted {
+                        doc_kind: yunta_domain::document::DocumentKind::Tasks,
+                        ..
+                    } => plan = event.seq.get(),
+                    EventBody::TaskStarted {
+                        node,
+                        task,
+                        isolated: true,
+                        ..
+                    } => {
+                        let label = crate::exec_loop::tasks::task_tree_label(plan, &node, &task);
+                        raw_paths.insert(self.workspace.task_tree_path(run_id.as_str(), &label));
+                    }
+                    _ => {}
+                }
+            }
+        }
         raw_paths
             .into_iter()
             .filter_map(|p| self.workspace.confine_existing_run_tree(&p))

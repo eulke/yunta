@@ -361,6 +361,7 @@ pub fn wrap(
     wrapped_args.extend(args.iter().cloned());
 
     Ok(WrappedCommand {
+        cache: None,
         program: bin,
         args: wrapped_args,
         env: confinement.env.clone(),
@@ -466,6 +467,7 @@ mod tests {
             external: false,
             helper_binary: None,
             session_dir: None,
+            cache_templates: None,
             marker_dir: None,
         };
         let profile = render_profile(&conf);
@@ -513,6 +515,7 @@ mod tests {
             external: false,
             helper_binary: None,
             session_dir: None,
+            cache_templates: None,
             marker_dir: None,
         };
         let profile = render_profile(&conf);
@@ -585,6 +588,7 @@ mod tests {
             external: false,
             helper_binary: None,
             session_dir: Some(session.clone()),
+            cache_templates: None,
             marker_dir: None,
         };
         let profile = render_profile(&conf);
@@ -642,6 +646,7 @@ mod tests {
             external: false,
             helper_binary: None,
             session_dir: None,
+            cache_templates: None,
             marker_dir: None,
         };
         let profile = render_profile(&conf);
@@ -722,6 +727,7 @@ mod tests {
             external: false,
             helper_binary: None,
             session_dir: None,
+            cache_templates: None,
             marker_dir: None,
         };
         let profile = render_profile(&conf);

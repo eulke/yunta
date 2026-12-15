@@ -1821,9 +1821,24 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
         ],
     };
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum Scenario {
+        Clean,
+        PauseBoth,
+        PauseFirst,
+        PauseRepair,
+        Regress,
+    }
+    #[derive(Default)]
+    struct Race {
+        asked: tokio::sync::Notify,
+        editing: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
     struct ParallelTaskDouble {
+        race: Option<Arc<Race>>,
         plan: TasksDocument,
-        break_t1_in_t2: bool,
+        scenario: Scenario,
     }
     impl yunta_providers::port::ProviderRuntime for ParallelTaskDouble {
         fn kind(&self) -> yunta_providers::declaration::ProviderKind {
@@ -1837,7 +1852,10 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
             Result<yunta_providers::port::Session, yunta_providers::port::ProviderError>,
         > {
             let plan = self.plan.clone();
-            let break_t1 = self.break_t1_in_t2;
+            let race = self.race.clone();
+            let scenario = self.scenario;
+            let park = matches!(scenario, Scenario::PauseBoth | Scenario::PauseFirst);
+            let finish_b = scenario == Scenario::PauseFirst;
             Box::pin(async move {
                 let (events_tx, events_rx) = tokio::sync::mpsc::channel(32);
                 let (turns_tx, mut turns_rx) =
@@ -1903,6 +1921,77 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
                                     "plan submit failed: {resp}"
                                 );
                             }
+                        } else if scenario == Scenario::PauseRepair
+                            && spec.tree.join("src/poison.txt").exists()
+                        {
+                            assert_eq!(
+                                std::fs::read_to_string(spec.tree.join("src/a.txt")).unwrap(),
+                                "done-a\n"
+                            );
+                            assert_eq!(
+                                std::fs::read_to_string(spec.tree.join("src/b.txt")).unwrap(),
+                                "done-b\n"
+                            );
+                            if turn.prompt.contains("Integration failed") {
+                                let (mut rd, mut wr) =
+                                    connect_mcp_socket(spec.mcp_socket.as_ref().unwrap()).await;
+                                let resp = socket_rpc(&mut rd, &mut wr, 1, "tools/call", json!({
+                                    "name":"request_scope","arguments":{"paths":["extra-b"],"reason":"repair integration"}
+                                })).await;
+                                assert_eq!(resp["result"]["isError"], false, "{resp}");
+                            } else {
+                                std::fs::remove_file(spec.tree.join("src/poison.txt")).unwrap();
+                            }
+                        } else if park && (!finish_b || turn.prompt.contains("Current Task (`t1`)"))
+                        {
+                            let is_a = turn.prompt.contains("Current Task (`t1`)");
+                            let (file, proof, done) = if is_a {
+                                ("src/a.txt", "tests/test_a.sh", "done-a")
+                            } else {
+                                ("src/b.txt", "tests/test_b.sh", "done-b")
+                            };
+                            if std::fs::read_to_string(spec.tree.join(file)).unwrap() == "base\n" {
+                                std::fs::write(spec.tree.join(file), format!("{done}\n")).unwrap();
+                                let (mut rd, mut wr) =
+                                    connect_mcp_socket(spec.mcp_socket.as_ref().unwrap()).await;
+                                let path = if is_a { "extra-a" } else { "extra-b" };
+                                let resp = socket_rpc(&mut rd,&mut wr,1,"tools/call",json!({
+                                    "name":"request_scope","arguments":{"paths":[path],"reason":format!("check {done}")}
+                                })).await;
+                                assert_eq!(resp["result"]["isError"], false, "{resp}");
+                                if let Some(race) = &race {
+                                    race.asked.notify_one();
+                                } else if finish_b {
+                                    let other = socket_rpc(&mut rd,&mut wr,2,"tools/call",json!({
+                                        "name":"request_scope","arguments":{"paths":["extra-denied"],"reason":"check done-a separately"}
+                                    })).await;
+                                    assert_eq!(other["result"]["isError"], false, "{other}");
+                                }
+                            } else {
+                                use yunta_providers::port::PermissionDecision;
+                                assert!(matches!(
+                                    spec.policy.authorize_write(&spec.tree.join("extra-denied")),
+                                    PermissionDecision::Deny { .. }
+                                ));
+                                let (own, other) = if is_a {
+                                    ("extra-a", "extra-b")
+                                } else {
+                                    ("extra-b", "extra-a")
+                                };
+                                assert!(matches!(
+                                    spec.policy.authorize_write(&spec.tree.join(own)),
+                                    PermissionDecision::Allow
+                                ));
+                                assert!(matches!(
+                                    spec.policy.authorize_write(&spec.tree.join(other)),
+                                    PermissionDecision::Deny { .. }
+                                ));
+                                std::fs::write(
+                                    spec.tree.join(proof),
+                                    format!("#!/bin/sh\ngrep -qx {done} {file}\n"),
+                                )
+                                .unwrap();
+                            }
                         } else if turn.prompt.contains("Current Task (`t1`)") {
                             std::fs::write(
                                 spec.tree.join("tests/test_a.sh"),
@@ -1917,7 +2006,15 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
                             )
                             .unwrap();
                             std::fs::write(spec.tree.join("src/b.txt"), "done-b\n").unwrap();
-                            if break_t1 {
+                            if let Some(race) = &race {
+                                race.editing.notify_one();
+                                race.release.notified().await;
+                                assert_eq!(
+                                    std::fs::read_to_string(spec.tree.join("src/b.txt")).unwrap(),
+                                    "done-b\n"
+                                );
+                            }
+                            if matches!(scenario, Scenario::Regress | Scenario::PauseRepair) {
                                 // Add a disjoint file so git cherry-pick succeeds cleanly,
                                 // then judged integration catches that t1's criterion regressed
                                 // and rolls `run_tree` back so `src/poison.txt` never lands!
@@ -1983,8 +2080,9 @@ nodes:
     let plan_ok = plan_doc.clone();
     engine.set_provider_factory(Arc::new(move |_| {
         Box::new(ParallelTaskDouble {
+            race: None,
             plan: plan_ok.clone(),
-            break_t1_in_t2: false,
+            scenario: Scenario::Clean,
         })
     }));
     let run = engine
@@ -2026,10 +2124,248 @@ nodes:
     assert_eq!(closed_task_count, 2);
     assert!(engine.verify_run(&run.id).unwrap().ok);
 
+    // Answer A while B is still editing. There must be no second task batch
+    // until B has integrated its original tree.
+    let race = Arc::new(Race::default());
+    let control = race.clone();
+    let race_plan = plan_doc.clone();
+    engine.set_provider_factory(Arc::new(move |_| {
+        Box::new(ParallelTaskDouble {
+            race: Some(control.clone()),
+            plan: race_plan.clone(),
+            scenario: Scenario::PauseFirst,
+        })
+    }));
+    let request = RunRequest {
+        workflow: "real-parallel".into(),
+        ..Default::default()
+    };
+    let start = engine.start_run(&request, Actor::person("alice", Surface::Web));
+    let reply = async {
+        race.asked.notified().await;
+        race.editing.notified().await;
+        let run = engine
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.decisions.iter().any(|d| d.open))
+            .unwrap();
+        let params = DecisionResolveParams {
+            run_id: run.id.clone(),
+            decision_id: run.decisions.iter().find(|d| d.open).unwrap().id.clone(),
+            option: OptionId::parse("approve").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        };
+        let reply = engine.resolve_decision(&params, Actor::person("alice", Surface::Web));
+        tokio::pin!(reply);
+        assert!(futures_util::poll!(&mut reply).is_pending());
+        let started =
+            || {
+                engine.events_for_run(&run.id).unwrap().iter().filter(|e|
+            matches!(&e.body,EventBody::TaskStarted {task,..} if task.as_str() == "t2")
+        ).count()
+            };
+        assert_eq!(started(), 1);
+        race.release.notify_one();
+        let resumed = reply.await.unwrap();
+        assert_eq!(started(), 1);
+        assert_eq!(resumed.status, RunStatus::Finished);
+    };
+    let (initial, ()) = tokio::join!(start, reply);
+    initial.unwrap();
+
+    // Two tasks suspend together. A reply must leave the other question and both edits intact.
+    for finish_b in [false, true] {
+        let pause_plan = plan_doc.clone();
+        engine.set_provider_factory(Arc::new(move |_| {
+            Box::new(ParallelTaskDouble {
+                race: None,
+                plan: pause_plan.clone(),
+                scenario: if finish_b {
+                    Scenario::PauseFirst
+                } else {
+                    Scenario::PauseBoth
+                },
+            })
+        }));
+        let mut waiting = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "real-parallel".into(),
+                    ..Default::default()
+                },
+                Actor::person("alice", Surface::Web),
+            )
+            .await
+            .unwrap();
+        let count = if finish_b { 1 } else { 2 };
+        assert_eq!(waiting.decisions.iter().filter(|d| d.open).count(), 2);
+        assert_eq!(waiting.sessions.iter().filter(|s| s.parked).count(), count);
+        assert_eq!(
+            waiting
+                .tasks
+                .iter()
+                .filter(|t| t.status == "waiting")
+                .count(),
+            count
+        );
+        let prefix = format!("run-{}-task-", waiting.id);
+        let tree = std::fs::read_dir(engine.workspace().worktrees_root())
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .unwrap()
+            .path();
+        let saved = tmp.path().join("preserved");
+        for left in [1, 0] {
+            let d = waiting.decisions.iter().rfind(|d| d.open).unwrap();
+            let detail = engine.get_decision(&waiting.id, &d.id).unwrap();
+            assert!(
+                detail.question.contains("extra-") && detail.question.contains("check done-"),
+                "{detail:?}"
+            );
+            let missing = finish_b && left == 0;
+            if missing {
+                std::fs::rename(&tree, &saved).unwrap();
+            }
+            let answer = engine
+                .resolve_decision(
+                    &DecisionResolveParams {
+                        run_id: waiting.id.clone(),
+                        decision_id: d.id.clone(),
+                        option: OptionId::parse(if detail.question.contains("extra-denied") {
+                            "deny"
+                        } else {
+                            "approve"
+                        })
+                        .unwrap(),
+                        text: None,
+                        answers: BTreeMap::new(),
+                        delegated_actor: None,
+                        expected_revision: Some(waiting.revision),
+                    },
+                    Actor::person("alice", Surface::Web),
+                )
+                .await;
+            waiting = if missing {
+                assert_eq!(answer.unwrap_err().rule.as_deref(), Some("workspace"));
+                let stopped = engine.get_run(&waiting.id).unwrap();
+                assert_eq!(stopped.status, RunStatus::Stopped);
+                assert!(stopped.decisions.iter().all(|d| !d.open));
+                std::fs::rename(&saved, &tree).unwrap();
+                engine
+                    .resume_run(
+                        &RunResumeParams {
+                            run_id: waiting.id.clone(),
+                            grant_tokens: None,
+                            runner_override: None,
+                            delegated_actor: None,
+                        },
+                        Actor::person("alice", Surface::Web),
+                    )
+                    .await
+                    .unwrap()
+            } else {
+                answer.unwrap()
+            };
+            if left == 1 {
+                assert_eq!(waiting.status, RunStatus::Waiting);
+                assert_eq!(waiting.sessions.iter().filter(|s| s.parked).count(), 1);
+                assert_eq!(
+                    waiting
+                        .tasks
+                        .iter()
+                        .filter(|t| t.status == "waiting")
+                        .count(),
+                    1
+                );
+            }
+            assert_eq!(
+                waiting.decisions.iter().filter(|d| d.open).count(),
+                left,
+                "{waiting:?}"
+            );
+        }
+        assert_eq!(waiting.status, RunStatus::Finished, "{waiting:?}");
+        assert!(waiting.tasks.iter().all(|t| t.status == "passed"));
+    }
+    let paused = engine
+        .start_run(
+            &RunRequest {
+                workflow: "real-parallel".into(),
+                ..Default::default()
+            },
+            Actor::person("alice", Surface::Web),
+        )
+        .await
+        .unwrap();
+    let retained = || {
+        std::fs::read_dir(engine.workspace().worktrees_root())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("run-{}-task-", paused.id))
+            })
+            .count()
+    };
+    assert_eq!(retained(), 1);
+    engine
+        .close_run(&paused.id, Actor::person("alice", Surface::Web))
+        .await
+        .unwrap();
+    assert_eq!(retained(), 0);
+
     // Sub-case 2: parallel task `t2` breaks `t1`'s criterion during judged integration ->
     // `Failure::Merge` is emitted AND `run_tree` is rolled back cleanly (regressed commit does NOT land!).
     let mut plan_reg = plan_doc;
     plan_reg.tasks[1].scope.push("src/poison.txt".into());
+    // Repair starts on the integrated sibling's commit. Preserve that base across a pause.
+    let repair_plan = plan_reg.clone();
+    engine.set_provider_factory(Arc::new(move |_| {
+        Box::new(ParallelTaskDouble {
+            race: None,
+            plan: repair_plan.clone(),
+            scenario: Scenario::PauseRepair,
+        })
+    }));
+    let repairing = engine
+        .start_run(
+            &RunRequest {
+                workflow: "real-parallel".into(),
+                ..Default::default()
+            },
+            Actor::person("alice", Surface::Web),
+        )
+        .await
+        .unwrap();
+    let request = repairing.decisions.iter().find(|d| d.open).unwrap();
+    assert!(engine
+        .get_decision(&repairing.id, &request.id)
+        .unwrap()
+        .question
+        .contains("repair integration"));
+    let repaired = engine
+        .resolve_decision(
+            &DecisionResolveParams {
+                run_id: repairing.id.clone(),
+                decision_id: request.id.clone(),
+                option: OptionId::parse("approve").unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: Some(repairing.revision),
+            },
+            Actor::person("alice", Surface::Web),
+        )
+        .await
+        .unwrap();
+    assert_eq!(repaired.status, RunStatus::Finished, "{repaired:?}");
+
     let engine2 = Engine::open(
         proj,
         tmp.path().join("person2"),
@@ -2041,8 +2377,9 @@ nodes:
     .unwrap();
     engine2.set_provider_factory(Arc::new(move |_| {
         Box::new(ParallelTaskDouble {
+            race: None,
             plan: plan_reg.clone(),
-            break_t1_in_t2: true,
+            scenario: Scenario::Regress,
         })
     }));
     let reg_run = engine2
@@ -2717,6 +3054,17 @@ nodes:
                             saw_silencer.store(true, Ordering::SeqCst);
                             let _ = std::fs::remove_file(spec.tree.join("src/new_silenced.rs"));
                             std::fs::write(spec.tree.join("src/app.txt"), "fixed\n").unwrap();
+                            for invalid in [
+                                "task:t1:c2 (and spec:t1:t1): cargo test",
+                                "task:t1:c3",
+                                "spec:t1:t999",
+                                "task:t2:c2",
+                            ] {
+                                let refused = socket_rpc(&mut reader,&mut wr,4,"tools/call",json!({
+                                    "name":"contest","arguments":{"criterion":invalid,"reason":"incorrect identifier"}
+                                })).await;
+                                assert_eq!(refused["result"]["isError"], true, "{refused}");
+                            }
                             // Contest the unreachable `task:t1:c2` criterion so the person can accept it.
                             let c_resp = socket_rpc(
                                 &mut reader,
@@ -3028,6 +3376,7 @@ nodes:
         plan: TasksDocument,
         saw_repair: Arc<AtomicBool>,
         mode_new_task_regression: bool,
+        leave_conflicts: bool,
     }
     impl yunta_providers::port::ProviderRuntime for RepairDouble {
         fn kind(&self) -> yunta_providers::declaration::ProviderKind {
@@ -3043,6 +3392,7 @@ nodes:
             let plan = self.plan.clone();
             let saw_repair = Arc::clone(&self.saw_repair);
             let mode_reg = self.mode_new_task_regression;
+            let leave_conflicts = self.leave_conflicts;
             Box::pin(async move {
                 let (events_tx, events_rx) = tokio::sync::mpsc::channel(32);
                 let (turns_tx, mut turns_rx) =
@@ -3105,15 +3455,12 @@ nodes:
                         } else if turn.prompt.contains("Integration failed") {
                             saw_repair.store(true, Ordering::SeqCst);
                             if !mode_reg {
-                                // Preserve t1's content from the updated run head and append marker-2!
-                                let existing =
-                                    std::fs::read_to_string(spec.tree.join("src/shared.txt"))
-                                        .unwrap_or_default();
-                                std::fs::write(
-                                    spec.tree.join("src/shared.txt"),
-                                    format!("{existing}marker-2\n"),
-                                )
-                                .unwrap();
+                                let path = spec.tree.join("src/shared.txt");
+                                let marked = std::fs::read_to_string(&path).unwrap();
+                                assert!(marked.contains("marker-1") && marked.contains("marker-2"));
+                                if !leave_conflicts {
+                                    std::fs::write(path, "marker-1\nmarker-2\n").unwrap();
+                                }
                             }
                         } else if mode_reg {
                             if turn.prompt.contains("`t1`") {
@@ -3155,16 +3502,53 @@ nodes:
         }
     }
 
+    // Both grep checks pass on an unresolved conflict. An empty repair must still fail.
+    let unresolved = plan_conflict.clone();
+    engine.set_provider_factory(Arc::new(move |_| {
+        Box::new(RepairDouble {
+            plan: unresolved.clone(),
+            saw_repair: Arc::new(AtomicBool::new(false)),
+            mode_new_task_regression: false,
+            leave_conflicts: true,
+        })
+    }));
+    let blocked = engine
+        .start_run(
+            &RunRequest {
+                workflow: "parallel-repair".into(),
+                ..Default::default()
+            },
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked.status, RunStatus::Waiting);
+    let history = engine.events_for_run(&blocked.id).unwrap();
+    assert!(history.iter().any(|e| matches!(
+        &e.body,
+        EventBody::NodeFailed {
+            failure: yunta_domain::event::Failure::Merge { .. },
+            ..
+        }
+    )));
+    assert!(!history
+        .iter()
+        .any(|e| matches!(&e.body, EventBody::TaskClosed {
+        task, passed: true, ..
+    } if task.as_str() == "t2")));
+
     let p_a = Arc::new(RepairDouble {
         plan: plan_conflict,
         saw_repair: Arc::clone(&saw_repair_turn),
         mode_new_task_regression: false,
+        leave_conflicts: false,
     });
     engine.set_provider_factory(Arc::new(move |_| {
         Box::new(RepairDouble {
             plan: p_a.plan.clone(),
             saw_repair: Arc::clone(&p_a.saw_repair),
             mode_new_task_regression: false,
+            leave_conflicts: false,
         })
     }));
 
@@ -3259,12 +3643,14 @@ nodes:
         plan: plan_own_reg,
         saw_repair: Arc::clone(&saw_reg_repair),
         mode_new_task_regression: true,
+        leave_conflicts: false,
     });
     engine.set_provider_factory(Arc::new(move |_| {
         Box::new(RepairDouble {
             plan: p_b.plan.clone(),
             saw_repair: Arc::clone(&p_b.saw_repair),
             mode_new_task_regression: true,
+            leave_conflicts: false,
         })
     }));
 
@@ -3509,7 +3895,8 @@ nodes:
                                 );
                                 assert!(
                                     matches!(
-                                        spec.policy.authorize_write(&spec.tree.join("src/denied.txt")),
+                                        spec.policy
+                                            .authorize_write(&spec.tree.join("src/denied.txt")),
                                         PermissionDecision::Deny { .. }
                                     ),
                                     "previously denied scope path must NOT leak into granted_scope!"
@@ -4320,8 +4707,9 @@ nodes:
                             );
                             assert!(
                                 matches!(
-                                    spec.policy
-                                        .authorize_write(&spec.tree.join(".github/workflows/ci.yml")),
+                                    spec.policy.authorize_write(
+                                        &spec.tree.join(".github/workflows/ci.yml")
+                                    ),
                                     PermissionDecision::Deny { .. }
                                 ),
                                 "scope: tree agent node must keep .github/workflows/ci.yml protected"

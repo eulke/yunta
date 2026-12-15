@@ -38,6 +38,7 @@ pub fn project_run_view(
     let mut sessions_map: BTreeMap<SessionId, SessionView> = BTreeMap::new();
     let mut decision_summaries: BTreeMap<DecisionId, DecisionSummaryView> = BTreeMap::new();
     let mut findings_map: BTreeMap<String, FindingView> = BTreeMap::new();
+    let mut session_tasks = BTreeMap::new();
     let mut tasks_map: BTreeMap<String, TaskView> = BTreeMap::new();
     let mut deliveries: Vec<DeliveryView> = Vec::new();
     let mut trees_map: BTreeMap<String, TreeView> = BTreeMap::new();
@@ -57,8 +58,12 @@ pub fn project_run_view(
                 provider,
                 model,
                 runner_name,
+                task,
                 ..
             } => {
+                if let Some(id) = task {
+                    session_tasks.insert(session.clone(), id.to_string());
+                }
                 sessions_map.insert(
                     session.clone(),
                     SessionView {
@@ -85,13 +90,11 @@ pub fn project_run_view(
             EventBody::SessionClosed { session, .. } | EventBody::SessionLost { session, .. } => {
                 if let Some(s) = sessions_map.get_mut(session) {
                     s.active = false;
-                    s.parked = false;
                 }
             }
             EventBody::RunClosed | EventBody::RunFinished { .. } => {
                 for s in sessions_map.values_mut() {
                     s.active = false;
-                    s.parked = false;
                 }
             }
             EventBody::DecisionOpened {
@@ -99,14 +102,8 @@ pub fn project_run_view(
                 decision_kind,
                 node,
                 expires_at,
-                parked_session,
                 ..
             } => {
-                if let Some(sid) = parked_session {
-                    if let Some(s) = sessions_map.get_mut(sid) {
-                        s.parked = true;
-                    }
-                }
                 decision_summaries.insert(
                     decision.clone(),
                     DecisionSummaryView {
@@ -135,11 +132,6 @@ pub fn project_run_view(
                 if let Some(summary) = decision_summaries.get_mut(decision) {
                     summary.open = false;
                     summary.resolved_option = Some(option.clone());
-                }
-                for s in sessions_map.values_mut() {
-                    if !state.parked_sessions.contains_key(&s.id) {
-                        s.parked = false;
-                    }
                 }
             }
             EventBody::FindingPosted {
@@ -288,6 +280,27 @@ pub fn project_run_view(
         }
     }
 
+    for summary in decision_summaries.values_mut() {
+        summary.open = state.open_decisions.contains_key(&summary.id);
+    }
+
+    // Process exit and pending human input are independent. Several questions can share a session.
+    for session in sessions_map.values_mut() {
+        session.parked = state.parked_sessions.contains_key(&session.id);
+    }
+    for task in tasks_map
+        .values_mut()
+        .filter(|task| task.status == "running")
+    {
+        let linked = |s: &&SessionView| session_tasks.get(&s.id) == Some(&task.id);
+        if sessions_map.values().filter(linked).any(|s| s.parked) {
+            task.status = "waiting".into();
+        } else if !state.open_decisions.is_empty()
+            && !sessions_map.values().filter(linked).any(|s| s.active)
+        {
+            task.status = "pending".into();
+        }
+    }
     let mut route_nodes = Vec::new();
     if let Some(wf) = workflow {
         for (nid, node) in &wf.nodes {
@@ -301,7 +314,13 @@ pub fn project_run_view(
                 NodeKind::PullRequest(_) => "pull_request",
                 NodeKind::Call(_) => "call",
             };
-            let status = if let Some(vs) = visit_state {
+            let status = if state
+                .open_decisions
+                .values()
+                .any(|d| d.node.as_str() == nid.as_str() && d.parked_session.is_some())
+            {
+                "waiting"
+            } else if let Some(vs) = visit_state {
                 if vs.in_flight {
                     "running"
                 } else if vs.last_failed.is_some() {
@@ -396,6 +415,10 @@ pub fn project_decision_view<B: BlobStore>(
     workflow: Option<&Workflow>,
     blobs: &B,
 ) -> Result<DecisionView, ProtocolError> {
+    let mut request_question = None;
+    let mut session_tasks = BTreeMap::new();
+    let mut scope_requests = BTreeMap::new();
+    let mut contests = BTreeMap::new();
     let mut target_kind: Option<DecisionKind> = None;
     let mut target_node: Option<NodePath> = None;
     let mut raw_menu = Vec::new();
@@ -431,6 +454,7 @@ pub fn project_decision_view<B: BlobStore>(
             }
             EventBody::RunFinished { .. } | EventBody::RunClosed => {
                 run_finished = true;
+                open = false;
             }
             EventBody::SessionOpened {
                 session,
@@ -438,8 +462,12 @@ pub fn project_decision_view<B: BlobStore>(
                 visit,
                 provider,
                 model,
+                task,
                 ..
             } => {
+                if let Some(id) = task {
+                    session_tasks.insert(session.clone(), id);
+                }
                 sessions_by_node_visit.insert(
                     (node.clone(), *visit),
                     (session.clone(), provider.to_string(), model.clone()),
@@ -548,14 +576,62 @@ pub fn project_decision_view<B: BlobStore>(
                     f.settled = true;
                 }
             }
+            EventBody::ScopeRequested {
+                decision,
+                session,
+                paths,
+                reason,
+            } => {
+                scope_requests.insert((session, decision.as_ref()), (paths, reason));
+            }
+            EventBody::CriterionContested {
+                decision,
+                task,
+                criterion,
+                reason,
+                node,
+            } => {
+                contests.insert((node, decision.as_ref()), (task, criterion, reason));
+            }
             EventBody::DecisionOpened {
                 decision,
                 decision_kind,
                 node,
                 menu,
+                parked_session,
                 ..
             } => {
                 if decision == decision_id {
+                    let task = parked_session
+                        .as_ref()
+                        .and_then(|s| session_tasks.get(s))
+                        .map_or_else(|| node.to_string(), ToString::to_string);
+                    match decision_kind {
+                        DecisionKind::Scope => {
+                            if let Some((paths, reason)) = parked_session.as_ref().and_then(|s| {
+                                scope_requests
+                                    .get(&(s, Some(decision)))
+                                    .or_else(|| scope_requests.get(&(s, None)))
+                            }) {
+                                request_question = Some(format!(
+                                    "Allow {task} to edit {}?\n{reason}",
+                                    paths.join(", ")
+                                ));
+                            }
+                        }
+                        DecisionKind::Contest => {
+                            if let Some((owner, criterion, reason)) = contests
+                                .get(&(node, Some(decision)))
+                                .or_else(|| contests.get(&(node, None)))
+                            {
+                                let task = owner.as_ref().map_or(task, ToString::to_string);
+                                request_question = Some(format!(
+                                    "Accept {criterion} without proof for {task}?\n{reason}"
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
                     target_kind = Some(*decision_kind);
                     target_node = Some(node.clone());
                     raw_menu = menu.clone();
@@ -784,7 +860,10 @@ pub fn project_decision_view<B: BlobStore>(
                 .find(|go| go.id == opt.id)
                 .and_then(|go| go.max)
         });
-        let next_nodes = if opt.to.is_none() {
+        let intervention = matches!(kind, DecisionKind::Scope | DecisionKind::Contest);
+        let next_nodes = if intervention {
+            vec![node.clone()]
+        } else if opt.to.is_none() {
             downstream_next_nodes.clone()
         } else {
             Vec::new()
@@ -803,7 +882,10 @@ pub fn project_decision_view<B: BlobStore>(
             next_round,
             max_rounds,
             next_nodes,
-            next_task_count: plan.as_ref().map(|p| p.tasks.len()),
+            next_task_count: plan
+                .as_ref()
+                .filter(|_| !intervention)
+                .map(|p| p.tasks.len()),
             settles_findings,
             note_routing: routing,
             recommended: gate_rec.is_some_and(|r| r.option == opt.id),
@@ -900,7 +982,9 @@ pub fn project_decision_view<B: BlobStore>(
         None
     };
 
-    let question = if let Some(qdoc) = &questions {
+    let question = if let Some(request) = request_question {
+        request
+    } else if let Some(qdoc) = &questions {
         if qdoc.questions.len() == 1 {
             qdoc.questions
                 .first()

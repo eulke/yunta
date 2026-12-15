@@ -87,6 +87,9 @@ pub struct Confinement {
     /// Optional per-session scratch directory guaranteed readable even beneath an unreadable `data_dir`.
     #[serde(default)]
     pub session_dir: Option<PathBuf>,
+    /// Local operator seed directory. Never accepted over the wire.
+    #[serde(skip)]
+    pub cache_templates: Option<PathBuf>,
     /// Optional daemon-private directory (never exposed in `writable` or `readable`, typically
     /// `<data_dir>/bwrap-markers`) used on Linux `bwrap` to hold ephemeral read-only placeholders
     /// and crash-recovery marker manifests.
@@ -125,8 +128,9 @@ pub struct ConfinementRecord {
 }
 
 /// Command line prepared to launch a confined process.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct WrappedCommand {
+    pub(crate) cache: Option<tempfile::TempDir>,
     pub program: PathBuf,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
@@ -533,8 +537,27 @@ pub fn wrap_command(
     crate::hardlink::verify_no_hardlink_aliases(&confinement.protected)?;
     verify_no_protected_symlink_escapes(confinement)?;
 
+    #[cfg(unix)]
+    if let (Some(templates), Some(scratch)) =
+        (&confinement.cache_templates, &confinement.session_dir)
+    {
+        let mut prepared = confinement.clone();
+        let cache = crate::cache::configure(&mut prepared.env, scratch, templates)?;
+        let mut wrapped = wrap_prepared(&prepared, program, args)?;
+        wrapped.cache = cache;
+        return Ok(wrapped);
+    }
+    wrap_prepared(confinement, program, args)
+}
+
+fn wrap_prepared(
+    confinement: &Confinement,
+    program: &Path,
+    args: &[String],
+) -> Result<WrappedCommand, SandboxError> {
     if confinement.external {
         return Ok(WrappedCommand {
+            cache: None,
             program: program.to_path_buf(),
             args: args.to_vec(),
             env: confinement.env.clone(),

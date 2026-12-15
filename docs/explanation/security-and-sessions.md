@@ -6,6 +6,14 @@ Yunta runs every coding agent CLI inside a real operating-system sandbox (`sandb
 
 In the [shipping workflow](../guides/writing-workflows.md), an agent can change the implementation under `src/`. The test stays under `tests/`. The engine runs that test as a separate command. When designing your own workflow, keep the proof outside the writer's scope and check which credentials and network hosts the provider needs.
 
+## Private tool caches
+
+The daemon operator can provide a directory of cache templates at `<data_dir>/cache-templates`. Each child directory names one environment variable. For example, empty `PIP_CACHE_DIR` and `XDG_CACHE_HOME` directories give both tools fresh writable caches. A tool that uses `CARGO_HOME` can start with a seed of its dependency databases and a link to an immutable package registry. No project markers or language detection are involved.
+
+Each agent and each check gets a separate copy under its own scratch directory. The child can update locks, indexes and files there. The daemon removes that copy when it releases the child process, even when checks reuse a session directory. Absolute symbolic links stay links, so the sandbox still controls access to their targets. A template never grants access to the host cache. An existing environment binding takes precedence.
+
+Only the daemon operator should write templates. **Every project served by this daemon can read the seed files.** Use public dependency data only. Keep credentials, personal settings, executable hooks and private source code out of templates. Yunta rejects linked template roots, hard-linked files and special files.
+
 ## Confinement model
 
 Every session receives a declarative `Confinement` specification enforced by `yunta-sandbox`:

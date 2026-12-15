@@ -511,6 +511,7 @@ pub fn wrap_with_bin(
     let cleanup_markers = rollback_guard.into_cleanup_markers();
 
     Ok(WrappedCommand {
+        cache: None,
         program: bwrap_bin,
         args: bwrap_args,
         env: outer_env,
@@ -1233,6 +1234,7 @@ mod tests {
             external: false,
             helper_binary: None,
             session_dir: None,
+            cache_templates: None,
             marker_dir: None,
         };
 
@@ -1326,6 +1328,7 @@ mod tests {
             external: false,
             helper_binary: None,
             session_dir: None,
+            cache_templates: None,
             marker_dir: Some(marker_dir.clone()),
         };
 
@@ -1518,6 +1521,7 @@ mod tests {
             external: false,
             helper_binary: None,
             session_dir: None,
+            cache_templates: None,
             marker_dir: None,
         };
         let err = wrap_with_bin(
@@ -1594,6 +1598,7 @@ mod tests {
             external: false,
             helper_binary: None,
             session_dir: Some(sess.clone()),
+            cache_templates: None,
             marker_dir: Some(markers_dir.clone()),
         };
         assert!(wrap_with_bin(
@@ -1631,6 +1636,7 @@ mod tests {
             external: false,
             helper_binary: None,
             session_dir: Some(sess.clone()),
+            cache_templates: None,
             marker_dir: Some(markers_dir.clone()),
         };
         let wrapped = wrap_with_bin(
@@ -1753,6 +1759,7 @@ mod tests {
             external: false,
             helper_binary: None,
             session_dir: Some(sess),
+            cache_templates: None,
             marker_dir: Some(markers_dir),
         };
         let nested_wrapped = wrap_with_bin(
@@ -1813,6 +1820,7 @@ mod tests {
             external: false,
             helper_binary: None,
             session_dir: None,
+            cache_templates: None,
             marker_dir: None,
         };
         let wrapped = wrap_with_bin(
@@ -1864,6 +1872,7 @@ mod tests {
             external: false,
             helper_binary: None,
             session_dir: None,
+            cache_templates: None,
             marker_dir: None,
         };
 
@@ -1935,6 +1944,7 @@ mod tests {
             external: false,
             helper_binary: None,
             session_dir: Some(session.clone()),
+            cache_templates: None,
             marker_dir: None,
         };
 
@@ -2040,6 +2050,7 @@ mod tests {
             external: false,
             helper_binary: None,
             session_dir: Some(session),
+            cache_templates: None,
             marker_dir: Some(marker_dir),
         };
 
@@ -2101,6 +2112,7 @@ mod tests {
             external: false,
             helper_binary: None,
             session_dir: Some(session),
+            cache_templates: None,
             marker_dir: Some(bad_marker_dir.clone()),
         };
 
@@ -2151,6 +2163,7 @@ mod tests {
             external: false,
             helper_binary: None,
             session_dir: Some(session),
+            cache_templates: None,
             marker_dir: Some(marker_dir),
         };
 
@@ -2200,6 +2213,7 @@ mod tests {
             external: false,
             helper_binary: None,
             session_dir: Some(session.clone()),
+            cache_templates: None,
             marker_dir: Some(marker_dir.clone()),
         };
 

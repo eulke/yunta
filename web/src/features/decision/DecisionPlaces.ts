@@ -1,5 +1,6 @@
 import type {
   DecisionView,
+  EventBody,
   FindingView,
   NoteView,
   Part,
@@ -228,4 +229,33 @@ export function notesForPart(
   predicate: (part: Part) => boolean,
 ): NoteView[] {
   return notes.filter((n) => predicate(n.part));
+}
+
+/** Estimate only work that has not started, using observed spend on this node in the current plan. */
+export function taskBudgetRisk(
+  bodies: EventBody[],
+  node: string,
+  planned: number,
+  remaining: number,
+) {
+  const tasks = new Set<string>();
+  const sessions = new Set<string>();
+  let spent = 0;
+  for (const body of bodies) {
+    if (body.kind === "document_accepted" && body.doc_kind === "tasks") {
+      tasks.clear();
+      sessions.clear();
+      spent = 0;
+    } else if (body.kind === "task_started" && body.node === node) {
+      tasks.add(body.task);
+    } else if (body.kind === "session_opened" && body.node === node && tasks.size > 0) {
+      sessions.add(body.session);
+    } else if (body.kind === "turn_finished" && sessions.has(body.session)) {
+      spent += body.usage.weighted_tokens;
+    }
+  }
+  const unstarted = planned - tasks.size;
+  if (!tasks.size || unstarted <= 0) return null;
+  const estimate = Math.ceil((spent * unstarted) / tasks.size);
+  return estimate > remaining ? { unstarted, estimate } : null;
 }

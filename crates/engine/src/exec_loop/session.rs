@@ -213,7 +213,7 @@ pub async fn execute_run_agent(
         )
     };
     let (granted_scope, decision_resolutions) =
-        collect_resolved_parked_context(engine, events, &node);
+        collect_resolved_parked_context(engine, events, &node, None);
     let parked_resume = find_parked_resume_candidate(events, &node, None);
     let recommended_gate_menus = collect_recommended_gate_menus(&checked.workflow, node.as_str());
     let carried_notes = collect_carried_notes(engine, events, &node, None);
@@ -302,6 +302,7 @@ pub async fn execute_run_agent(
                         approved_judge_paths: BTreeSet::new(),
                         run_approved_judge_paths: run_approved_judge_paths.clone(),
                         keep_open_for_integration: false,
+                        repairing_integration: false,
                         parked_resume: None,
                         knowledge_rag: agent_node.knowledge_rag.clone(),
                         run_starter_actor_kind: starter_actor_kind,
@@ -400,6 +401,7 @@ pub async fn execute_run_agent(
             approved_judge_paths: BTreeSet::new(),
             run_approved_judge_paths,
             keep_open_for_integration: false,
+            repairing_integration: false,
             parked_resume,
             knowledge_rag: agent_node.knowledge_rag.clone(),
             run_starter_actor_kind: starter_actor_kind,
@@ -504,6 +506,7 @@ pub(crate) struct SessionInvocation {
     /// Run-level judge paths already approved via `JudgeChange` (used by planners during `submit`).
     pub(crate) run_approved_judge_paths: BTreeSet<String>,
     pub(crate) keep_open_for_integration: bool,
+    pub(crate) repairing_integration: bool,
     pub(crate) parked_resume: Option<ParkedResumeCandidate>,
     pub(crate) knowledge_rag: Vec<yunta_domain::id::SourceId>,
     pub(crate) run_starter_actor_kind: yunta_domain::event::ActorKind,
@@ -1128,25 +1131,54 @@ impl OpenTaskSession {
                     {
                         let ignored_markers =
                             yunta_sandbox::bwrap::active_markers_under(&self.inv.tree);
-                        engine
-                            .workspace()
-                            .engine_commit_excluding(
-                                &self.inv.tree,
-                                self.inv.run_id.as_str(),
-                                self.inv.node.as_str(),
-                                &format!("yunta: complete {}", self.inv.node.as_str()),
-                                &ignored_markers,
-                            )
-                            .map_err(|e| {
-                                ProtocolError::new(
+                        match engine.workspace().engine_commit_excluding(
+                            &self.inv.tree,
+                            self.inv.run_id.as_str(),
+                            self.inv.node.as_str(),
+                            &format!("yunta: complete {}", self.inv.node.as_str()),
+                            &ignored_markers,
+                            self.inv.repairing_integration,
+                        ) {
+                            Ok(commit) => commit,
+                            Err(err @ yunta_workspace::git::WorkspaceError::ConflictMarkers) => {
+                                if local_attempts < max_closing_attempts {
+                                    next_turn_prompt = err.to_string();
+                                    continue;
+                                }
+                                return Ok((
+                                    None,
+                                    Some(VisitOutcome::Failed(Failure::Merge {
+                                        conflicts: vec![err.to_string()],
+                                        broken_criteria: Vec::new(),
+                                    })),
+                                ));
+                            }
+                            Err(err) => {
+                                return Err(ProtocolError::new(
                                     ErrorCode::Internal,
                                     Some("workspace"),
-                                    e.to_string(),
-                                )
-                            })?
+                                    err.to_string(),
+                                ))
+                            }
+                        }
                     } else {
                         None
                     };
+                    // Preserve edits on their recorded base until the run integrates them.
+                    // A repair or shutdown can pause even after the task commit is created.
+                    if self.inv.keep_open_for_integration && commit_sha.is_some() {
+                        engine
+                            .workspace()
+                            .git()
+                            .run(&self.inv.tree, &["reset", "--mixed", &self.inv.base_commit])
+                            .map_err(|err| {
+                                ProtocolError::new(
+                                    ErrorCode::Internal,
+                                    Some("workspace"),
+                                    err.to_string(),
+                                )
+                            })?;
+                    }
                     let outputs = self
                         .tool_state
                         .lock()
@@ -2242,6 +2274,7 @@ pub(crate) async fn run_confined_session(
                 &inv.run_id,
                 Actor::engine(),
                 EventBody::SessionOpened {
+                    task: inv.current_task.as_ref().map(|t| t.id.clone()),
                     session: session_id.clone(),
                     node: inv.node.clone(),
                     visit: inv.visit,

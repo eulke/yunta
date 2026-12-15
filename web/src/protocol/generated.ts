@@ -605,6 +605,7 @@ export type EventBody = {
   resume_handle?: string | null | undefined;
   runner_name?: RunnerName | null | undefined;
   session: SessionId;
+  task?: TaskId | null | undefined;
   visit: number;
 } | {
   kind: "session_model_resolved";
@@ -656,8 +657,10 @@ export type EventBody = {
 } | {
   attempt: number;
   base_commit: string;
+  isolated?: boolean | undefined;
   kind: "task_started";
   node: NodePath;
+  repair?: TaskRepair | null | undefined;
   task: TaskId;
 } | {
   kind: "judgment_started";
@@ -685,6 +688,7 @@ export type EventBody = {
   task: TaskId;
 } | {
   criterion: string;
+  decision?: DecisionId | null | undefined;
   kind: "criterion_contested";
   node: NodePath;
   reason: string;
@@ -694,12 +698,14 @@ export type EventBody = {
   decision: DecisionId;
   kind: "contest_resolved";
 } | {
+  decision?: DecisionId | null | undefined;
   kind: "scope_requested";
   paths: Array<string>;
   reason: string;
   session: SessionId;
 } | {
   by: string;
+  decision?: DecisionId | null | undefined;
   granted: boolean;
   kind: "scope_decided";
   session: SessionId;
@@ -2379,6 +2385,11 @@ export type TaskItem = {
   title: string;
   unproven?: string | null | undefined;
   uses?: Array<string> | undefined;
+};
+
+export type TaskRepair = {
+  previous_base: string;
+  task_commit: string;
 };
 
 export type TaskView = {
