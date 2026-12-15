@@ -264,6 +264,7 @@ pub async fn execute_run_agent(
                         approved_judge_paths: BTreeSet::new(),
                         run_approved_judge_paths: run_approved_judge_paths.clone(),
                         keep_open_for_integration: false,
+                        repairing_integration: false,
                         parked_resume: None,
                         knowledge_rag: agent_node.knowledge_rag.clone(),
                         run_starter_actor_kind: starter_actor_kind,
@@ -358,6 +359,7 @@ pub async fn execute_run_agent(
             approved_judge_paths: BTreeSet::new(),
             run_approved_judge_paths,
             keep_open_for_integration: false,
+            repairing_integration: false,
             parked_resume,
             knowledge_rag: agent_node.knowledge_rag.clone(),
             run_starter_actor_kind: starter_actor_kind,
@@ -458,6 +460,7 @@ pub(crate) struct SessionInvocation {
     /// Run-level judge paths already approved via `JudgeChange` (used by planners during `submit`).
     pub(crate) run_approved_judge_paths: BTreeSet<String>,
     pub(crate) keep_open_for_integration: bool,
+    pub(crate) repairing_integration: bool,
     pub(crate) parked_resume: Option<ParkedResumeCandidate>,
     pub(crate) knowledge_rag: Vec<yunta_domain::id::SourceId>,
     pub(crate) run_starter_actor_kind: yunta_domain::event::ActorKind,
@@ -1047,6 +1050,28 @@ impl OpenTaskSession {
             )
             .await?;
 
+            // The two task checks can both pass on the two sides of a conflict.
+            // Check the working copy even after a parked repair loses its Git index.
+            let closing = if self.inv.repairing_integration
+                && matches!(closing, ClosingVerdict::Passed { .. })
+                && engine
+                    .workspace()
+                    .has_conflict_markers(&self.inv.tree)
+                    .map_err(|err| {
+                        ProtocolError::new(ErrorCode::Internal, Some("workspace"), err.to_string())
+                    })? {
+                let feedback =
+                    "Resolve the Git conflict markers before submitting the repair.".to_owned();
+                ClosingVerdict::Retryable {
+                    failure: Failure::Merge {
+                        conflicts: vec![feedback.clone()],
+                        broken_criteria: Vec::new(),
+                    },
+                    feedback,
+                }
+            } else {
+                closing
+            };
             match closing {
                 ClosingVerdict::Passed { needs_commit } => {
                     let commit_sha = if needs_commit

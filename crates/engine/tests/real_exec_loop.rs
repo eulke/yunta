@@ -3366,6 +3366,7 @@ nodes:
         plan: TasksDocument,
         saw_repair: Arc<AtomicBool>,
         mode_new_task_regression: bool,
+        leave_conflicts: bool,
     }
     impl yunta_providers::port::ProviderRuntime for RepairDouble {
         fn kind(&self) -> yunta_providers::declaration::ProviderKind {
@@ -3381,6 +3382,7 @@ nodes:
             let plan = self.plan.clone();
             let saw_repair = Arc::clone(&self.saw_repair);
             let mode_reg = self.mode_new_task_regression;
+            let leave_conflicts = self.leave_conflicts;
             Box::pin(async move {
                 let (events_tx, events_rx) = tokio::sync::mpsc::channel(32);
                 let (turns_tx, mut turns_rx) =
@@ -3443,15 +3445,12 @@ nodes:
                         } else if turn.prompt.contains("Integration failed") {
                             saw_repair.store(true, Ordering::SeqCst);
                             if !mode_reg {
-                                // Preserve t1's content from the updated run head and append marker-2!
-                                let existing =
-                                    std::fs::read_to_string(spec.tree.join("src/shared.txt"))
-                                        .unwrap_or_default();
-                                std::fs::write(
-                                    spec.tree.join("src/shared.txt"),
-                                    format!("{existing}marker-2\n"),
-                                )
-                                .unwrap();
+                                let path = spec.tree.join("src/shared.txt");
+                                let marked = std::fs::read_to_string(&path).unwrap();
+                                assert!(marked.contains("marker-1") && marked.contains("marker-2"));
+                                if !leave_conflicts {
+                                    std::fs::write(path, "marker-1\nmarker-2\n").unwrap();
+                                }
                             }
                         } else if mode_reg {
                             if turn.prompt.contains("`t1`") {
@@ -3493,16 +3492,53 @@ nodes:
         }
     }
 
+    // Both grep checks pass on an unresolved conflict. An empty repair must still fail.
+    let unresolved = plan_conflict.clone();
+    engine.set_provider_factory(Arc::new(move |_| {
+        Box::new(RepairDouble {
+            plan: unresolved.clone(),
+            saw_repair: Arc::new(AtomicBool::new(false)),
+            mode_new_task_regression: false,
+            leave_conflicts: true,
+        })
+    }));
+    let blocked = engine
+        .start_run(
+            &RunRequest {
+                workflow: "parallel-repair".into(),
+                ..Default::default()
+            },
+            Actor::person("alice", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked.status, RunStatus::Waiting);
+    let history = engine.events_for_run(&blocked.id).unwrap();
+    assert!(history.iter().any(|e| matches!(
+        &e.body,
+        EventBody::NodeFailed {
+            failure: yunta_domain::event::Failure::Merge { .. },
+            ..
+        }
+    )));
+    assert!(!history
+        .iter()
+        .any(|e| matches!(&e.body, EventBody::TaskClosed {
+        task, passed: true, ..
+    } if task.as_str() == "t2")));
+
     let p_a = Arc::new(RepairDouble {
         plan: plan_conflict,
         saw_repair: Arc::clone(&saw_repair_turn),
         mode_new_task_regression: false,
+        leave_conflicts: false,
     });
     engine.set_provider_factory(Arc::new(move |_| {
         Box::new(RepairDouble {
             plan: p_a.plan.clone(),
             saw_repair: Arc::clone(&p_a.saw_repair),
             mode_new_task_regression: false,
+            leave_conflicts: false,
         })
     }));
 
@@ -3597,12 +3633,14 @@ nodes:
         plan: plan_own_reg,
         saw_repair: Arc::clone(&saw_reg_repair),
         mode_new_task_regression: true,
+        leave_conflicts: false,
     });
     engine.set_provider_factory(Arc::new(move |_| {
         Box::new(RepairDouble {
             plan: p_b.plan.clone(),
             saw_repair: Arc::clone(&p_b.saw_repair),
             mode_new_task_regression: true,
+            leave_conflicts: false,
         })
     }));
 

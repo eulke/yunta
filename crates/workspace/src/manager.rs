@@ -344,6 +344,28 @@ impl WorkspaceManager {
         Ok(path)
     }
 
+    /// Check only new conflict markers with Git's current marker size rules.
+    /// Whitespace policy belongs to the project's declared checks.
+    pub fn has_conflict_markers(&self, tree: &Path) -> Result<bool, WorkspaceError> {
+        match self.git.run(
+            tree,
+            &[
+                "-c",
+                "core.whitespace=-trailing-space,-space-before-tab",
+                "diff",
+                "--check",
+                "--no-ext-diff",
+                "--no-textconv",
+                "HEAD",
+                "--",
+            ],
+        ) {
+            Ok(_) => Ok(false),
+            Err(WorkspaceError::GitFailed { code: Some(2), .. }) => Ok(true),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Merge the sibling head into the task commit, including files both tasks add.
     /// A mixed reset keeps all edits and conflicts available to the repair session.
     pub fn switch_task_base(
@@ -1360,6 +1382,7 @@ mod tests {
                     .unwrap(),
                 tree
             );
+            assert!(wm.has_conflict_markers(&tree).unwrap());
             let conflict = std::fs::read_to_string(tree.join("hello.txt")).unwrap();
             assert!(conflict.contains("task edit") && conflict.contains("sibling edit"));
             let added = std::fs::read_to_string(tree.join("shared.txt")).unwrap();
@@ -1370,6 +1393,10 @@ mod tests {
             );
             assert_eq!(wm.git.rev_parse(&tree, "HEAD").unwrap(), base);
         }
+        for name in ["hello.txt", "shared.txt"] {
+            std::fs::write(tree.join(name), "resolved  \n").unwrap();
+        }
+        assert!(!wm.has_conflict_markers(&tree).unwrap());
     }
 
     #[test]

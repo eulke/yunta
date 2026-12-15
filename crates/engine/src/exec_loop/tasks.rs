@@ -185,6 +185,7 @@ pub async fn execute_run_tasks(
                     approved_judge_paths: session_approved_judge_paths(events, None, true),
                     run_approved_judge_paths: collect_approved_judge_paths(events),
                     keep_open_for_integration: false,
+                    repairing_integration: false,
                     parked_resume: find_parked_resume_candidate(events, &node, None),
                     knowledge_rag: tasks_node.knowledge_rag.clone(),
                     run_starter_actor_kind: super::session::run_starter_actor_kind(events),
@@ -730,6 +731,7 @@ pub async fn execute_run_tasks(
                                                     break;
                                                 }
                                                 sess.inv.base_commit = prev_head.clone();
+                                                sess.inv.repairing_integration = true;
                                                 sess.inv.closed_task_guards = closed_tasks.clone();
                                                 let mut repair_prompt = String::new();
                                                 if let Some(ref c) = conflict_detail {
@@ -1314,6 +1316,12 @@ async fn run_single_plan_task(
             approved_judge_paths: session_approved_judge_paths(&fresh_events, Some(task), false),
             run_approved_judge_paths: collect_approved_judge_paths(&fresh_events),
             keep_open_for_integration: isolated_tree,
+            repairing_integration: isolated_tree && plan_events.iter().any(|e| {
+                matches!(
+                    &e.body, EventBody::TaskStarted { node: owner, task: id, repair: Some(_), .. }
+                        if owner == node && id == &task.id
+                )
+            }),
             parked_resume,
             knowledge_rag: tasks_node.knowledge_rag.clone(),
             run_starter_actor_kind: super::session::run_starter_actor_kind(&fresh_events),
