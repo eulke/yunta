@@ -174,17 +174,6 @@ impl CheckedWorkflow {
     }
 }
 
-/// Producers whose outputs or decisions govern membership in the active walk.
-pub(crate) fn routing_dependencies(node: &Node) -> impl Iterator<Item = NodeId> {
-    let mut refs = Vec::new();
-    if let Some((_, expr, _)) = &node.common.when {
-        collect_refs(expr, &mut refs);
-    }
-    refs.into_iter()
-        .filter(|r| matches!(r.root.as_str(), "gates" | "nodes"))
-        .filter_map(|r| NodeId::parse(r.segments.first()?).ok())
-}
-
 /// Context passed into [`check_workflow`] beyond the workflow and config.
 #[derive(Debug, Clone, Default)]
 pub struct CheckContext {
@@ -287,9 +276,21 @@ pub fn check_workflow(
         }
         structural_deps.insert(id.clone(), deps.clone());
         // `when` references to gates/nodes create ordering edges (and must not cycle).
-        deps.extend(
-            routing_dependencies(node).filter(|target| workflow.nodes.contains_key(target)),
-        );
+        if let Some((_, expr, _)) = &node.common.when {
+            let mut refs = Vec::new();
+            collect_refs(expr, &mut refs);
+            for r in refs {
+                if r.root == "gates" || r.root == "nodes" {
+                    if let Some(target_s) = r.segments.first() {
+                        if let Ok(target) = NodeId::parse(target_s) {
+                            if workflow.nodes.contains_key(&target) {
+                                deps.insert(target);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         forward_deps.insert(id.clone(), deps);
     }
 

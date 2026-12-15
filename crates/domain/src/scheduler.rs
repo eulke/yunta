@@ -321,8 +321,8 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
     }
 
     // 6. Find ready nodes in the active walk using the single "up to date" rule.
-    // A branch outside the active walk may still enter it. Propagate unresolved
-    // routing through required reads so joins cannot outrun an upstream gate.
+    // A skipped branch can still connect a join to unfinished work. Preserve
+    // ordering through skipped nodes until every active predecessor settles.
     let mut unsettled = BTreeSet::new();
     let mut ready_steps = Vec::new();
     let mut writer_scheduled = state
@@ -340,25 +340,17 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
         {
             continue;
         }
-        let mut dependencies = plan.forward_deps.get(nid).into_iter().flatten();
-        if !active_walk.contains(nid) {
-            // Findings are mutable and have no named producer in the expression.
-            let reads_findings = node
-                .common
-                .when
-                .as_ref()
-                .is_some_and(|(_, expr, _)| crate::expr::expr_calls_open(expr));
-            if crate::check::routing_dependencies(node).any(|dep| unsettled.contains(&dep))
-                || dependencies.any(|dep| {
-                    unsettled.contains(dep) && (reads_findings || plan.has_required_read(nid, dep))
-                })
-            {
-                unsettled.insert(nid.clone());
-            }
+        if plan
+            .forward_deps
+            .get(nid)
+            .into_iter()
+            .flatten()
+            .any(|dep| unsettled.contains(dep))
+        {
+            unsettled.insert(nid.clone());
             continue;
         }
-        if dependencies.any(|dep| unsettled.contains(dep)) {
-            unsettled.insert(nid.clone());
+        if !active_walk.contains(nid) {
             continue;
         }
         let path = NodePath::from_node(nid);
@@ -1408,9 +1400,15 @@ nodes:
   review:
     kind: agent
     prompt: Review
-  fix:
+  optional:
     kind: gate
     after: [review]
+    when: 'false'
+    message: Optional?
+    options: [{id: ok, label: OK}]
+  fix:
+    kind: gate
+    after: [optional]
     when: 'open("major") > 0'
     message: Fix?
     options: [{id: ok, label: OK}]
