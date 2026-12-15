@@ -336,6 +336,18 @@ impl ControlStore {
         dispatch_store!(self, list_learning_signals(since_seq, limit))
     }
 
+    pub fn list_learning_signals_for_project(
+        &self,
+        project_id: Option<&str>,
+        since_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<LearningSignal>, StoreError> {
+        dispatch_store!(
+            self,
+            list_learning_signals_for_project(project_id, since_seq, limit)
+        )
+    }
+
     pub fn purge_learning_by_run(&self, run_id: &str) -> Result<usize, StoreError> {
         dispatch_store!(self, purge_learning_by_run(run_id))
     }

@@ -231,7 +231,8 @@ impl OutboxHub {
     }
 
     /// Reads a page of public events filtered by `include_run` (for tenant-scoped callers),
-    /// advancing `next_cursor` across skipped foreign-project events so scoped readers never stall.
+    /// advancing `next_cursor` across skipped foreign-project events within a bounded per-call
+    /// scan budget so scoped readers make steady progress without triggering full-table scans.
     pub fn since_filtered<F>(
         &self,
         params: &EventsSinceParams,
@@ -240,7 +241,15 @@ impl OutboxHub {
     where
         F: Fn(&RunId) -> bool,
     {
+        /// Multiplier bounding scanned outbox rows per filtered `events.since` page.
+        const FILTERED_SCAN_MULTIPLIER: usize = 20;
+        /// Floor on scanned outbox rows per filtered `events.since` page for small limits.
+        const MIN_FILTERED_SCAN_ROWS: usize = 500;
+
         let limit = params.limit.unwrap_or(DEFAULT_EVENTS_PAGE_LIMIT).max(1);
+        let max_scan = limit
+            .saturating_mul(FILTERED_SCAN_MULTIPLIER)
+            .max(MIN_FILTERED_SCAN_ROWS);
         let start_after = if let Some(c) = params.since {
             c
         } else if let Some(reader) = &params.reader {
@@ -252,19 +261,32 @@ impl OutboxHub {
         };
         let mut items = Vec::with_capacity(limit);
         let mut cursor = start_after;
-        loop {
+        let mut scanned: usize = 0;
+        let mut run_cache: std::collections::BTreeMap<RunId, bool> =
+            std::collections::BTreeMap::new();
+        while scanned < max_scan {
+            let remaining = max_scan.saturating_sub(scanned);
+            let fetch_limit = limit.min(remaining).max(1);
             let rows = self
                 .store
-                .list_public_event_records_since(cursor, limit)
+                .list_public_event_records_since(cursor, fetch_limit)
                 .map_err(store_err)?;
             if rows.is_empty() {
                 break;
             }
             let batch_len = rows.len();
             for row in rows {
+                scanned = scanned.saturating_add(1);
                 cursor = row.position;
                 let run_id = RunId::parse(&row.run_id).unwrap_or_else(|_| RunId::example());
-                if !include_run(&run_id) {
+                let allowed = if let Some(&cached) = run_cache.get(&run_id) {
+                    cached
+                } else {
+                    let decision = include_run(&run_id);
+                    run_cache.insert(run_id.clone(), decision);
+                    decision
+                };
+                if !allowed {
                     continue;
                 }
                 let mut payload: serde_json::Value =
@@ -283,7 +305,7 @@ impl OutboxHub {
                     });
                 }
             }
-            if batch_len < limit {
+            if batch_len < fetch_limit {
                 break;
             }
         }

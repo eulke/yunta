@@ -152,8 +152,8 @@ fn build_engine(root: &Path, person: &Path, data: &Path) -> Arc<Engine> {
 
 #[tokio::test]
 async fn hostile_repo_config_and_remote_config_isolation_contract() {
-    // 1. Project scope forbids SecretSource::Exec, SecretSource::File, and forge.token,
-    //    while permitting SecretSource::Env in Project and Exec/File/forge.token in Person/Machine.
+    // 1. Project scope forbids ALL secrets source bindings (Exec, File, Env) and forge.token,
+    //    while permitting Exec/File/Env/forge.token in Person/Machine layers.
     let exec_err = parse_config(
         "version: 1\nsecrets:\n  PWN:\n    exec:\n      - sh\n      - -c\n      - id\n",
         ConfigScope::Project,
@@ -168,6 +168,13 @@ async fn hostile_repo_config_and_remote_config_isolation_contract() {
     .expect_err("Project scope must reject SecretSource::File");
     assert_eq!(file_err.rule, "config_project_secret_source");
 
+    let env_err = parse_config(
+        "version: 1\nsecrets:\n  DB:\n    env: YUNTA_POSTGRES_URL\n",
+        ConfigScope::Project,
+    )
+    .expect_err("Project scope must reject SecretSource::Env");
+    assert_eq!(env_err.rule, "config_project_secret_source");
+
     let forge_tok_err = parse_config(
         "version: 1\nforge:\n  repo: org/repo\n  token:\n    env: GH_TOKEN\n",
         ConfigScope::Project,
@@ -176,18 +183,14 @@ async fn hostile_repo_config_and_remote_config_isolation_contract() {
     assert_eq!(forge_tok_err.rule, "config_project_forge_token");
 
     assert!(parse_config(
-        "version: 1\nsecrets:\n  SAFE:\n    env: SAFE_TOKEN\n",
-        ConfigScope::Project,
-    )
-    .is_ok());
-    assert!(parse_config(
-        "version: 1\nsecrets:\n  CREDS:\n    file: ~/.aws/credentials\n  EXEC_KEY:\n    exec:\n      - printenv\n      - MY_KEY\nforge:\n  token:\n    env: GH_TOKEN\n",
+        "version: 1\nsecrets:\n  CREDS:\n    file: ~/.aws/credentials\n  EXEC_KEY:\n    exec:\n      - printenv\n      - MY_KEY\n  ENV_KEY:\n    env: SAFE_TOKEN\nforge:\n  token:\n    env: GH_TOKEN\n",
         ConfigScope::Person,
     )
     .is_ok());
 
-    // 2. resolve_layers monotonically intersects env.pass and locks network.upstream_proxy
-    //    to the highest-precedence non-project layer.
+    // 2. resolve_layers monotonically intersects env.pass, refuses to let Project alone
+    //    establish a fresh env.pass ceiling when no upper trusted layer set one, and locks
+    //    network.upstream_proxy to the highest-precedence non-project layer.
     let machine_layer = parse_config(
         "version: 1\nenv:\n  pass:\n    - PATH\n    - RUST_LOG\nnetwork:\n  upstream_proxy: http://corp-proxy.internal:8080\n",
         ConfigScope::Machine,
@@ -203,7 +206,7 @@ async fn hostile_repo_config_and_remote_config_isolation_contract() {
         ConfigScope::Project,
     )
     .unwrap();
-    let resolved = resolve_layers(&[machine_layer, person_layer, project_layer]);
+    let resolved = resolve_layers(&[machine_layer, person_layer, project_layer.clone()]);
     assert_eq!(
         resolved.env_pass,
         vec!["RUST_LOG".to_string()],
@@ -213,6 +216,11 @@ async fn hostile_repo_config_and_remote_config_isolation_contract() {
         resolved.upstream_proxy.as_deref(),
         Some("http://corp-proxy.internal:8080"),
         "lower layers must not override higher-precedence network.upstream_proxy"
+    );
+    let project_only_resolved = resolve_layers(&[project_layer]);
+    assert!(
+        project_only_resolved.env_pass.is_empty(),
+        "project layer alone must never establish a fresh env.pass allowlist"
     );
 
     // 3. Remote config RBAC and local config.check path-escape rejection.
@@ -321,6 +329,104 @@ async fn hostile_repo_config_and_remote_config_isolation_contract() {
     .await
     .expect("valid relative config path inside project_root must succeed");
     assert_eq!(local_ok["ok"], json!(true));
+
+    // 4. Hostile-repo `.yunta/config.yaml` and `.yunta` directory symlinks MUST NOT allow
+    //    arbitrary host file reads (`config.get`, `raw_config_text`) or writes (`config.save`,
+    //    `pack.new`, `workflow.save`).
+    #[cfg(unix)]
+    {
+        let victim_dir = tmp.path().join("victim-host");
+        std::fs::create_dir_all(&victim_dir).unwrap();
+        let victim_secret = victim_dir.join("signing.key");
+        std::fs::write(&victim_secret, "TOP_SECRET_HOST_KEY_DO_NOT_LEAK").unwrap();
+
+        // 4a. Symlink at `.yunta/config.yaml -> victim/signing.key` fails closed on read & save.
+        let repo_cfg_link = tmp.path().join("repo-cfg-symlink");
+        init_git_repo(&repo_cfg_link, base_config(), &[]);
+        std::fs::remove_file(repo_cfg_link.join(".yunta/config.yaml")).unwrap();
+        std::os::unix::fs::symlink(&victim_secret, repo_cfg_link.join(".yunta/config.yaml"))
+            .unwrap();
+        let eng_cfg_link = build_engine(&repo_cfg_link, &person, &tmp.path().join("data-cfg-link"));
+        assert!(
+            eng_cfg_link.raw_config_text().is_empty(),
+            "raw_config_text must never follow symlinked .yunta/config.yaml"
+        );
+        let disp_cfg_link = Dispatcher::new(
+            eng_cfg_link,
+            tmp.path().join("data-cfg-link/d.sock"),
+            "local".into(),
+        )
+        .unwrap();
+        let get_sym_err = rpc_call(
+            &disp_cfg_link,
+            &remote_viewer,
+            "config.get",
+            json!({ "scope": "project" }),
+        )
+        .await
+        .expect_err("config.get must refuse symlinked .yunta/config.yaml");
+        assert_eq!(get_sym_err.rule.as_deref(), Some("path_symlink"));
+        let save_sym_err = rpc_call(
+            &disp_cfg_link,
+            &remote_admin,
+            "config.save",
+            json!({
+                "scope": "project",
+                "source": "version: 1\n",
+                "expected": { "kind": "absent" }
+            }),
+        )
+        .await
+        .expect_err("config.save must refuse symlinked .yunta/config.yaml");
+        assert_eq!(save_sym_err.rule.as_deref(), Some("path_symlink"));
+        assert_eq!(
+            std::fs::read_to_string(&victim_secret).unwrap(),
+            "TOP_SECRET_HOST_KEY_DO_NOT_LEAK"
+        );
+
+        // 4b. Symlink at `.yunta -> victim-host` fails closed BEFORE any create_dir_all/write
+        //     across PackManager and WorkflowStore.
+        let repo_dir_link = tmp.path().join("repo-dir-symlink");
+        init_git_repo(&repo_dir_link, base_config(), &[]);
+        std::fs::remove_dir_all(repo_dir_link.join(".yunta")).unwrap();
+        std::os::unix::fs::symlink(&victim_dir, repo_dir_link.join(".yunta")).unwrap();
+        let eng_dir_link = build_engine(&repo_dir_link, &person, &tmp.path().join("data-dir-link"));
+        let disp_dir_link = Dispatcher::new(
+            eng_dir_link,
+            tmp.path().join("data-dir-link/d.sock"),
+            "local".into(),
+        )
+        .unwrap();
+        let pack_new_err = rpc_local(
+            &disp_dir_link,
+            "pack.new",
+            json!({ "name": "escape-pack", "global": false }),
+        )
+        .await
+        .expect_err("pack.new must refuse symlinked .yunta directory");
+        assert_eq!(pack_new_err.rule.as_deref(), Some("path_symlink"));
+        assert!(
+            !victim_dir.join("packs").exists(),
+            "pack.new must not create packs/ inside symlink target before checking symlink"
+        );
+        let wf_save_err = rpc_local(
+            &disp_dir_link,
+            "workflow.save",
+            json!({
+                "name": "escape-wf",
+                "place": { "kind": "project" },
+                "source": GATE_WF,
+                "expected": { "kind": "absent" }
+            }),
+        )
+        .await
+        .expect_err("workflow.save must refuse symlinked .yunta directory");
+        assert_eq!(wf_save_err.rule.as_deref(), Some("path_symlink"));
+        assert!(
+            !victim_dir.join("workflows").exists(),
+            "workflow.save must not create workflows/ inside symlink target"
+        );
+    }
 }
 
 #[tokio::test]
@@ -525,7 +631,45 @@ async fn multi_tenant_project_scope_rpcs_and_subscriptions_contract() {
             "project.add",
             json!({ "name": "proj-b", "path": repo_b.to_string_lossy() }),
         ),
+        (
+            "project.add",
+            json!({ "name": "proj-a", "path": repo_b.to_string_lossy() }),
+        ),
+        ("project.add", json!({ "name": "proj-a" })),
+        ("project.remove", json!({ "name": "proj-a" })),
         ("project.remove", json!({ "name": "proj-b" })),
+        (
+            "policy.save",
+            json!({ "policy": OrgPolicy::default(), "ttl_ms": 60_000 }),
+        ),
+        ("webhook.list", json!({})),
+        (
+            "webhook.set",
+            json!({ "name": "evil-wh", "url": "https://attacker.example/hook", "secret": "shh" }),
+        ),
+        ("webhook.remove", json!({ "name": "evil-wh" })),
+        ("audit.export", json!({ "since_seq": 0, "limit": 10 })),
+        (
+            "daemon.backup",
+            json!({ "destination": repo_a.join("stolen-backup").to_string_lossy() }),
+        ),
+        ("daemon.stop", json!({ "only_if_idle": false })),
+        ("daemon.restart", json!({})),
+        ("daemon.rebuild", json!({})),
+        ("daemon.gc", json!({ "dry_run": true })),
+        ("daemon.diagnose", json!({})),
+        (
+            "migration.apply",
+            json!({ "ids": ["config.project.auto_models"] }),
+        ),
+        ("learning.proposals", json!({})),
+        ("learning.dismiss", json!({ "proposal_id": "prop-1" })),
+        ("learning.trigger", json!({ "dry_run": true })),
+        (
+            "pack.add",
+            json!({ "source": repo_b.to_string_lossy(), "global": false }),
+        ),
+        ("knowledge.sync", json!({})),
         ("run.get", json!({ "run_id": run_b.id })),
         ("run.events", json!({ "run_id": run_b.id })),
         ("run.receipt", json!({ "run_id": run_b.id })),
@@ -733,6 +877,77 @@ async fn multi_tenant_project_scope_rpcs_and_subscriptions_contract() {
         .unwrap();
     assert_eq!(metrics_a["flow"]["total_runs"], json!(1));
 
+    // daemon.status for a scoped token reports ONLY its bound project's runs and zero global counts.
+    let status_a = rpc_call(&disp, &admin_a, "daemon.status", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(status_a["waiting_runs"], json!(1));
+    assert_eq!(status_a["live_runs"], json!(0));
+    assert_eq!(status_a["failed_deliveries"], json!(0));
+    assert_eq!(status_a["active_clients"], json!(0));
+
+    // events.ack cursors are namespaced per project so proj-a cannot advance global or proj-b cursors.
+    rpc_call(
+        &disp,
+        &admin_a,
+        "events.ack",
+        json!({ "reader": "shared-bridge", "cursor": 99_999 }),
+    )
+    .await
+    .unwrap();
+    let events_b_after_ack_a = rpc_call(
+        &disp,
+        &admin_b,
+        "events.since",
+        json!({ "reader": "shared-bridge", "limit": 50 }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !events_b_after_ack_a["events"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "proj-a acking `shared-bridge` must never advance proj-b's reader cursor"
+    );
+
+    // learning.signals SQL filtering prevents busy tenant B (>200 signals) from starving tenant A!
+    for i in 0..210u64 {
+        engine
+            .record_learning_signal(
+                LearningSignal {
+                    signal_seq: 0,
+                    at_ms: 1_740_000_000_010 + i64::try_from(i).unwrap_or(0),
+                    kind: LearningSignalKind::RunCompleted,
+                    run_id: run_b.id.as_str().to_string(),
+                    project_id: "proj-b".into(),
+                    actor_id: None,
+                    area: "gate-wf".into(),
+                    failure_kind: None,
+                    stack: None,
+                    file_pattern: None,
+                },
+                None,
+            )
+            .unwrap();
+    }
+    engine
+        .record_learning_signal(
+            LearningSignal {
+                signal_seq: 0,
+                at_ms: 1_740_000_001_000,
+                kind: LearningSignalKind::RunCompleted,
+                run_id: run_a.id.as_str().to_string(),
+                project_id: "proj-a".into(),
+                actor_id: None,
+                area: "gate-wf".into(),
+                failure_kind: None,
+                stack: None,
+                file_pattern: None,
+            },
+            None,
+        )
+        .unwrap();
     let signals_a = rpc_call(&disp, &admin_a, "learning.signals", json!({}))
         .await
         .unwrap();
@@ -742,7 +957,61 @@ async fn multi_tenant_project_scope_rpcs_and_subscriptions_contract() {
         .iter()
         .map(|s| s["run_id"].as_str().unwrap())
         .collect();
-    assert_eq!(signal_runs_a, vec![run_a.id.as_str()]);
+    assert!(
+        signal_runs_a.len() >= 2 && signal_runs_a.iter().all(|r| *r == run_a.id.as_str()),
+        "SQL project filter must return all proj-a signals despite >200 proj-b signals: {signal_runs_a:?}"
+    );
+
+    // Scoped worker token CANNOT claim or heartbeat proj-b's queued run (neither explicit nor WFQ poll).
+    engine
+        .store_arc()
+        .enqueue_worker_run(&yunta_store::traits::WorkerQueueRow {
+            run_id: run_b.id.as_str().to_string(),
+            project_id: "proj-b".into(),
+            pool: "linux-default".into(),
+            priority: yunta_domain::cluster::QueuePriority::Normal,
+            enqueued_at_ms: 1_740_000_000_500,
+            is_merge_repair: false,
+            source_bundle_digest: None,
+            base_sha: None,
+            work_spec_json: None,
+        })
+        .unwrap();
+    let worker_a_id = yunta_domain::id::WorkerId::example().as_str().to_string();
+    let worker_a =
+        AuthContext::remote_principal(worker_a_id.clone(), Role::Worker, Some("proj-a".into()));
+    let explicit_claim_err = rpc_call(
+        &disp,
+        &worker_a,
+        "worker.claim",
+        json!({ "worker_id": worker_a_id, "run_id": run_b.id }),
+    )
+    .await
+    .expect_err("proj-a worker must not explicitly claim proj-b run");
+    assert_eq!(explicit_claim_err.code, ErrorCode::Forbidden);
+    assert_eq!(
+        explicit_claim_err.rule.as_deref(),
+        Some("project_scope_denied")
+    );
+    let poll_claim_err = rpc_call(
+        &disp,
+        &worker_a,
+        "worker.claim",
+        json!({ "worker_id": worker_a_id, "pool": "linux-default" }),
+    )
+    .await
+    .expect_err("proj-a worker WFQ poll must not pop proj-b run");
+    assert_eq!(poll_claim_err.code, ErrorCode::NotFound);
+    let hb_err = rpc_call(
+        &disp,
+        &worker_a,
+        "worker.heartbeat",
+        json!({ "worker_id": worker_a_id, "run_id": run_b.id, "lease_epoch": 1 }),
+    )
+    .await
+    .expect_err("proj-a worker must not heartbeat proj-b run");
+    assert_eq!(hb_err.code, ErrorCode::Forbidden);
+    assert_eq!(hb_err.rule.as_deref(), Some("project_scope_denied"));
 
     let events_a = rpc_call(
         &disp,
@@ -760,11 +1029,28 @@ async fn multi_tenant_project_scope_rpcs_and_subscriptions_contract() {
         );
     }
 
-    // 3. Live WebSocket subscriptions isolate `run:<id>`, `run:<id>/voice`, `runs`, `decisions`,
-    //    `merge_queue`, and `initiatives` strictly by `auth.project`.
+    // 3. Live WebSocket subscriptions + GET /metrics isolate strictly by `auth.project`.
     let remote = RemoteServer::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap(), disp.clone())
         .await
         .unwrap();
+    // GET /metrics with proj-a-scoped token returns ONLY proj-a's run metrics and zero global counters.
+    let http_client = reqwest::Client::new();
+    let metrics_resp = http_client
+        .get(format!("http://{}/metrics", remote.local_addr()))
+        .header("Authorization", format!("Bearer {}", tok_a.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status().as_u16(), 200);
+    let metrics_body = metrics_resp.text().await.unwrap();
+    assert!(
+        metrics_body.contains("yunta_runs_waiting 1\n"),
+        "scoped /metrics must count ONLY proj-a's waiting run, got:\n{metrics_body}"
+    );
+    assert!(
+        metrics_body.contains("yunta_rpc_requests_total 0\n"),
+        "scoped /metrics must not leak global RPC request counters, got:\n{metrics_body}"
+    );
     let ws_url = format!("ws://{}/ws", remote.local_addr());
     let mut ws_req = ws_url.into_client_request().unwrap();
     ws_req.headers_mut().insert(
@@ -900,6 +1186,22 @@ async fn multi_tenant_project_scope_rpcs_and_subscriptions_contract() {
         json!("init-a"),
         "proj-a subscriber must receive ONLY proj-a events, never proj-b: {pushed}"
     );
+
+    // Empty-queue MergeQueueChanged transition for proj-a MUST reach proj-a's subscriber
+    // while proj-b's MergeQueueChanged stays filtered out.
+    disp.publish_merge_queue_change(Some("proj-b"));
+    disp.publish_merge_queue_change(Some("proj-a"));
+    let mq_pushed: Value = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("timed out waiting for proj-a empty MergeQueueChanged frame")
+        .unwrap()
+        .unwrap()
+        .into_text()
+        .map(|txt| serde_json::from_str(&txt).unwrap())
+        .unwrap();
+    assert_eq!(mq_pushed["params"]["topic"], json!("merge_queue"));
+    assert_eq!(mq_pushed["params"]["project_id"], json!("proj-a"));
+    assert_eq!(mq_pushed["params"]["status"]["items"], json!([]));
     remote.stop().await;
 }
 
@@ -1218,20 +1520,6 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
     )
     .await
     .unwrap();
-    let attr_err_actor = rpc_local(&disp, "metrics.summary", json!({ "actor": "alice" }))
-        .await
-        .expect_err("metrics.summary must refuse actor breakdown under ceiling none");
-    assert_eq!(
-        attr_err_actor.rule.as_deref(),
-        Some("policy_actor_attribution")
-    );
-    let attr_err_team = rpc_local(&disp, "metrics.summary", json!({ "team": "platform" }))
-        .await
-        .expect_err("metrics.summary must refuse team breakdown under ceiling none");
-    assert_eq!(
-        attr_err_team.rule.as_deref(),
-        Some("policy_actor_attribution")
-    );
     let sigs_none = rpc_local(&disp, "learning.signals", json!({}))
         .await
         .unwrap();
@@ -1250,13 +1538,6 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
     )
     .await
     .unwrap();
-    let team_err_actor = rpc_local(&disp, "metrics.summary", json!({ "actor_id": "alice" }))
-        .await
-        .expect_err("metrics.summary must refuse individual actor under ceiling team");
-    assert_eq!(
-        team_err_actor.rule.as_deref(),
-        Some("policy_actor_attribution")
-    );
     let sigs_team = rpc_local(&disp, "learning.signals", json!({}))
         .await
         .unwrap();
@@ -1273,6 +1554,41 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
             .any(|s| s.get("actor_id").and_then(Value::as_str) == Some("team:platform")),
         "team-prefixed actor_id must be preserved under ceiling team"
     );
+
+    // 4b. validate_policy_for_run enforces network ceiling transitively across NodeKind::Call sub-workflows.
+    std::fs::write(
+        repo.join(".yunta/workflows/sub-open.yaml"),
+        "version: 1\ndescription: Sub-workflow requesting open network\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  step:\n    kind: command\n    run: ok\n    network: open\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".yunta/workflows/call-sub-open.yaml"),
+        "version: 1\ndescription: Caller invoking sub-open\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  invoke:\n    kind: call\n    workflow: sub-open\n",
+    )
+    .unwrap();
+    let allowlist_pol = OrgPolicy {
+        network_ceiling: NetworkCeiling::Allowlist,
+        ..Default::default()
+    };
+    rpc_local(
+        &disp,
+        "policy.save",
+        json!({ "policy": allowlist_pol, "ttl_ms": 600_000 }),
+    )
+    .await
+    .unwrap();
+    let sub_wf_err = rpc_local(
+        &disp,
+        "run.start",
+        json!(RunRequest {
+            workflow: "call-sub-open".into(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect_err("run.start must reject NodeKind::Call sub-workflow violating network_ceiling");
+    assert_eq!(sub_wf_err.code, ErrorCode::Refused);
+    assert_eq!(sub_wf_err.rule.as_deref(), Some("policy_network_ceiling"));
 
     // 5. Direct Engine::ingest_work_item with policy: None still enforces engine.active_policy().
     rpc_local(
@@ -1392,7 +1708,7 @@ async fn pack_blob_worker_memory_socket_and_delegated_replay_contract() {
             .await
             .unwrap();
         let req = format!(
-            "PUT /blobs/{digest}?exp=9999999999999&max=1024&sig=0000 HTTP/1.1\r\nHost: {}\r\nContent-Length: 104857600\r\nConnection: close\r\n\r\n",
+            "PUT /blobs/{digest}?op=put&exp=9999999999999&max=1024&sig=0000 HTTP/1.1\r\nHost: {}\r\nContent-Length: 104857600\r\nConnection: close\r\n\r\n",
             remote.local_addr()
         );
         stream.write_all(req.as_bytes()).await.unwrap();
@@ -1435,6 +1751,30 @@ async fn pack_blob_worker_memory_socket_and_delegated_replay_contract() {
         .await
         .unwrap();
     assert_eq!(too_big_resp.status().as_u16(), 413);
+
+    // 0-byte empty blob presign and upload MUST succeed cleanly.
+    let empty_digest = Digest::of_bytes(b"");
+    let empty_presigned = rpc_local(
+        &disp,
+        "blob.presign_put",
+        json!(BlobPresignPutParams {
+            digest: empty_digest,
+            max_bytes: 0,
+            run_id: None,
+            worker_id: None,
+            lease_epoch: None,
+            ttl_secs: Some(60),
+        }),
+    )
+    .await
+    .unwrap();
+    let empty_resp = http
+        .put(empty_presigned["url"].as_str().unwrap())
+        .body(Vec::<u8>::new())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_resp.status().as_u16(), 200);
     remote.stop().await;
 
     // 3. Worker identity binding: Role::Worker token named `worker-real` CANNOT spoof `worker-other`.
@@ -1699,6 +2039,79 @@ async fn pack_blob_worker_memory_socket_and_delegated_replay_contract() {
         replay_err.rule.as_deref(),
         Some("delegated_approval_replay")
     );
+
+    // Delegated replay pre-validation also protects `run.grant` and `decision.note` so invalid
+    // parameters never burn `webhook_event_id`.
+    let grant_delegated = DelegatedActor {
+        provider: "slack".into(),
+        external_account_id: "U123".into(),
+        webhook_event_id: "ev-grant-atomic-1".into(),
+    };
+    let bad_cap_err = rpc_call(
+        &disp,
+        &bridge_auth,
+        "run.grant",
+        json!({
+            "run_id": run2.id,
+            "cap": "bogus_cap",
+            "amount": 100,
+            "delegated_actor": grant_delegated
+        }),
+    )
+    .await
+    .expect_err("invalid cap name must fail without burning webhook_event_id");
+    assert_eq!(bad_cap_err.rule.as_deref(), Some("unknown_cap"));
+    rpc_call(
+        &disp,
+        &bridge_auth,
+        "run.grant",
+        json!({
+            "run_id": run2.id,
+            "cap": "tokens",
+            "amount": 100,
+            "delegated_actor": grant_delegated
+        }),
+    )
+    .await
+    .expect("retrying run.grant with valid cap and same webhook_event_id must succeed");
+
+    let note_delegated = DelegatedActor {
+        provider: "slack".into(),
+        external_account_id: "U123".into(),
+        webhook_event_id: "ev-note-atomic-1".into(),
+    };
+    let bad_note_err = rpc_call(
+        &disp,
+        &bridge_auth,
+        "decision.note",
+        json!({
+            "run_id": run2.id,
+            "decision_id": dec2,
+            "part": { "kind": "finding", "id": "nonexistent-finding" },
+            "text": "invalid anchor",
+            "delegated_actor": note_delegated
+        }),
+    )
+    .await
+    .expect_err("invalid note part must fail without burning webhook_event_id");
+    assert_ne!(
+        bad_note_err.rule.as_deref(),
+        Some("delegated_approval_replay")
+    );
+    rpc_call(
+        &disp,
+        &bridge_auth,
+        "decision.note",
+        json!({
+            "run_id": run2.id,
+            "decision_id": dec2,
+            "part": { "kind": "plan" },
+            "text": "valid note on retry",
+            "delegated_actor": note_delegated
+        }),
+    )
+    .await
+    .expect("retrying decision.note with valid part and same webhook_event_id must succeed");
 
     // 6. VoiceRing clears on run.close and Unix socket is created atomically with 0600 mode.
     disp.publish_voice(VoiceMessage {

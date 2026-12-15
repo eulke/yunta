@@ -320,6 +320,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         handler,
         Arc::clone(&blobs),
         initial_run_digests,
+        None,
         4 * 1024 * 1024,
         0,
     )

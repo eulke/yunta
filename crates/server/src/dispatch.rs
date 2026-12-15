@@ -149,15 +149,17 @@ impl PublishedRunState {
 
 struct SecretRedactorCache {
     persistent: Vec<String>,
+    webhook_secrets: BTreeMap<String, String>,
     ephemeral: VecDeque<(String, i64)>,
     cached_patterns: Vec<String>,
     cached: Option<Arc<SecretRedactor>>,
 }
 
 impl SecretRedactorCache {
-    fn new(initial_persistent: Vec<String>) -> Self {
+    fn new(initial_webhook_secrets: BTreeMap<String, String>) -> Self {
         Self {
-            persistent: initial_persistent,
+            persistent: Vec::new(),
+            webhook_secrets: initial_webhook_secrets,
             ephemeral: VecDeque::new(),
             cached_patterns: Vec::new(),
             cached: None,
@@ -170,6 +172,23 @@ impl SecretRedactorCache {
         }
         self.persistent.push(secret);
         self.cached = None;
+    }
+
+    fn set_webhook_secret(&mut self, name: String, secret: String) {
+        if secret.is_empty() {
+            if self.webhook_secrets.remove(&name).is_some() {
+                self.cached = None;
+            }
+            return;
+        }
+        self.webhook_secrets.insert(name, secret);
+        self.cached = None;
+    }
+
+    fn remove_webhook_secret(&mut self, name: &str) {
+        if self.webhook_secrets.remove(name).is_some() {
+            self.cached = None;
+        }
     }
 
     fn push_ephemeral(&mut self, secret: String, expires_at_ms: i64, now_ms: i64) {
@@ -201,8 +220,11 @@ impl SecretRedactorCache {
                 return Arc::clone(existing);
             }
         }
-        let mut vals = Vec::with_capacity(self.persistent.len() + self.ephemeral.len());
+        let mut vals = Vec::with_capacity(
+            self.persistent.len() + self.webhook_secrets.len() + self.ephemeral.len(),
+        );
         vals.extend(self.persistent.iter().cloned());
+        vals.extend(self.webhook_secrets.values().cloned());
         vals.extend(self.ephemeral.iter().map(|(s, _)| s.clone()));
         let compiled = Arc::new(SecretRedactor::with_patterns(vals, patterns));
         self.cached_patterns = patterns.to_vec();
@@ -337,8 +359,8 @@ impl Dispatcher {
         let schedules = Arc::new(ScheduleStore::with_store(Arc::clone(&store)));
 
         // Seed the `default` project entry if not already present and reload
-        // persisted webhook signing secrets into the active redactor.
-        let mut initial_secrets = Vec::new();
+        // persisted webhook signing secrets into the active redactor keyed by webhook name.
+        let mut initial_webhook_secrets = BTreeMap::new();
         let has_non_default_projects;
         {
             let existing_projects = store.list_projects().map_err(store_err)?;
@@ -352,13 +374,15 @@ impl Dispatcher {
             }
             for wh in store.list_webhooks().map_err(store_err)? {
                 if !wh.secret.is_empty() {
-                    initial_secrets.push(wh.secret);
+                    initial_webhook_secrets.insert(wh.name, wh.secret);
                 }
             }
         }
         schedules.load_project_schedules_yaml(engine.project_root())?;
 
-        let secrets = Arc::new(Mutex::new(SecretRedactorCache::new(initial_secrets)));
+        let secrets = Arc::new(Mutex::new(SecretRedactorCache::new(
+            initial_webhook_secrets,
+        )));
         {
             let redactor_secrets = Arc::clone(&secrets);
             let redactor_policy = Arc::clone(&policy);
@@ -409,10 +433,7 @@ impl Dispatcher {
                 }
                 if let Some(eng) = engine_weak.upgrade() {
                     if let Ok(Some(status)) = eng.store_arc().get_run_status(run_id.as_str()) {
-                        if matches!(
-                            status.as_str(),
-                            "finished" | "stopped" | "failed" | "closed"
-                        ) {
+                        if matches!(status.as_str(), "finished" | "closed") {
                             gateway_cb.evict_run(run_id.as_str());
                         }
                     }
@@ -1000,6 +1021,18 @@ impl Dispatcher {
         }
     }
 
+    fn set_webhook_secret(&self, name: String, secret: String) {
+        if let Ok(mut cache) = self.secrets.lock() {
+            cache.set_webhook_secret(name, secret);
+        }
+    }
+
+    fn remove_webhook_secret(&self, name: &str) {
+        if let Ok(mut cache) = self.secrets.lock() {
+            cache.remove_webhook_secret(name);
+        }
+    }
+
     /// Appends one daemon diagnostic log line after applying the active secret redactor,
     /// emitting it via `tracing` (written as JSON Lines to `<data_dir>/logs/daemon.log*` when
     /// daemon logging is active) and retaining a bounded tail for `daemon.diagnose`.
@@ -1031,13 +1064,71 @@ impl Dispatcher {
     /// Renders a valid OpenMetrics 1.0 exposition snapshot via `prometheus-client` for `GET /metrics`.
     #[must_use]
     pub fn render_openmetrics(&self) -> String {
+        self.render_openmetrics_scoped(None, &self.active_default_engine())
+    }
+
+    /// Authorizes `GET /metrics` against organization policy, the caller's project
+    /// `metrics_enabled` opt-out, and `auth.project` tenant boundaries, returning an
+    /// OpenMetrics exposition scoped strictly to `auth.project` when present.
+    pub fn render_openmetrics_for_auth(&self, auth: &AuthContext) -> Result<String, ProtocolError> {
+        let active_policy = self.policy.active_policy();
+        if active_policy.as_ref().is_some_and(|p| !p.metrics_allowed) {
+            return Err(ProtocolError::refused(
+                "feature_disabled",
+                "metrics disabled by organization policy",
+            ));
+        }
+        let target_engine = if let Some(scoped) = auth.project.as_deref() {
+            self.engine_for_project(scoped)?
+        } else {
+            self.active_default_engine()
+        };
+        let allow_opt_out = active_policy
+            .as_ref()
+            .is_none_or(|p| p.metrics_allow_project_opt_out);
+        if allow_opt_out && !target_engine.load_config().metrics_enabled {
+            return Err(ProtocolError::refused(
+                "feature_disabled",
+                "metrics disabled by project configuration",
+            ));
+        }
+        Ok(self.render_openmetrics_scoped(auth.project.as_deref(), &target_engine))
+    }
+
+    fn render_openmetrics_scoped(
+        &self,
+        project_filter: Option<&str>,
+        target_engine: &yunta_engine::engine::Engine,
+    ) -> String {
         use prometheus_client::metrics::counter::Counter;
         use prometheus_client::metrics::gauge::Gauge;
         use prometheus_client::registry::Registry;
 
-        let (live, waiting) = self.engine.run_status_counts();
-        let total_reqs = self.shared.requests_total();
-        let failed_wh = self.outbox.total_failed_deliveries();
+        let active_policy = self.policy.active_policy();
+        let summary_res =
+            target_engine.metrics_summary_for_project(active_policy.as_ref(), project_filter);
+        let (live, waiting, total_reqs, failed_wh) = if project_filter.is_some() {
+            let (l, w) = summary_res
+                .as_ref()
+                .ok()
+                .and_then(|s| s.flow.as_ref())
+                .map_or((0, 0), |f| {
+                    (
+                        usize::try_from(f.running_runs).unwrap_or(usize::MAX),
+                        usize::try_from(f.waiting_runs).unwrap_or(usize::MAX),
+                    )
+                });
+            // Never expose global cross-tenant RPC or webhook counters to a project-scoped token.
+            (l, w, 0, 0)
+        } else {
+            let (l, w) = self.engine.run_status_counts();
+            (
+                l,
+                w,
+                self.shared.requests_total(),
+                self.outbox.total_failed_deliveries(),
+            )
+        };
 
         let mut registry = Registry::default();
 
@@ -1073,8 +1164,7 @@ impl Dispatcher {
             failed_counter,
         );
 
-        let active_policy = self.policy.active_policy();
-        if let Ok(summary) = self.engine.metrics_summary(active_policy.as_ref()) {
+        if let Ok(summary) = summary_res {
             yunta_engine::engine::Engine::register_factory_openmetrics(&mut registry, &summary);
         }
 
@@ -1577,13 +1667,9 @@ impl Dispatcher {
                 })
             }
             "project.add" => {
+                require_unscoped_operator(auth, "project.add")?;
                 let p: ProjectParams = parse_params(params)?;
-                let name = p.name.unwrap_or_else(|| {
-                    auth.project
-                        .clone()
-                        .unwrap_or_else(|| "default".to_string())
-                });
-                require_project_access(auth, &name, "register project")?;
+                let name = p.name.unwrap_or_else(|| "default".to_string());
                 let path = p.path.unwrap_or_else(|| match local_ctx {
                     Some(
                         LocalProjectContext::Bound(root) | LocalProjectContext::Unregistered(root),
@@ -1640,11 +1726,11 @@ impl Dispatcher {
                 })
             }
             "project.remove" => {
+                require_unscoped_operator(auth, "project.remove")?;
                 let p: ProjectParams = parse_params(params)?;
                 let name = p.name.ok_or_else(|| {
                     ProtocolError::invalid("missing_name", "pass `name` to remove a project")
                 })?;
-                require_project_access(auth, &name, "remove project")?;
                 let (prev_path, removed) = {
                     let _reg_guard = self.project_register_lock.lock().map_err(|_| {
                         ProtocolError::new(
@@ -2082,7 +2168,10 @@ impl Dispatcher {
                 let eng =
                     self.engine_for_run_store_backed_authorized(auth, &p.run_id, "stop run")?;
                 self.check_delegated_replay_not_seen(replay.as_ref())?;
-                self.commit_delegated_approval_replay(replay.as_ref())?;
+                if replay.is_some() {
+                    eng.validate_stop_or_close_run(&p.run_id, "stopped")?;
+                    self.commit_delegated_approval_replay(replay.as_ref())?;
+                }
                 let run = eng.stop_run(&p.run_id, effective_actor).await?;
                 self.broadcast_worker_control(&p.run_id, WorkerControlSignal::Interrupt);
                 self.outbox.notify_deliveries();
@@ -2120,7 +2209,10 @@ impl Dispatcher {
                     now_epoch_ms(),
                 )?;
                 self.check_delegated_replay_not_seen(replay.as_ref())?;
-                self.commit_delegated_approval_replay(replay.as_ref())?;
+                if replay.is_some() {
+                    eng.validate_resume_run(&p)?;
+                    self.commit_delegated_approval_replay(replay.as_ref())?;
+                }
                 let run = eng.resume_run(&p, effective_actor).await?;
                 self.outbox.notify_deliveries();
                 self.publish_run_change(&run);
@@ -2133,7 +2225,10 @@ impl Dispatcher {
                 let (eng, repo_available) =
                     self.engine_for_run_with_availability_authorized(auth, &p.run_id, "close run")?;
                 self.check_delegated_replay_not_seen(replay.as_ref())?;
-                self.commit_delegated_approval_replay(replay.as_ref())?;
+                if replay.is_some() {
+                    eng.validate_stop_or_close_run(&p.run_id, "closed")?;
+                    self.commit_delegated_approval_replay(replay.as_ref())?;
+                }
                 let run = eng
                     .close_run_with_repo_available(&p.run_id, effective_actor, repo_available)
                     .await?;
@@ -2228,7 +2323,10 @@ impl Dispatcher {
                     self.prepare_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
                 let eng = self.engine_for_run_authorized(auth, &p.run_id, "grant run")?;
                 self.check_delegated_replay_not_seen(replay.as_ref())?;
-                self.commit_delegated_approval_replay(replay.as_ref())?;
+                if replay.is_some() {
+                    eng.validate_grant_run(&p)?;
+                    self.commit_delegated_approval_replay(replay.as_ref())?;
+                }
                 let run = eng.grant_run(&p, effective_actor)?;
                 self.publish_run_change(&run);
                 to_val(run)
@@ -2407,13 +2505,7 @@ impl Dispatcher {
                     )?;
                     self.check_delegated_replay_not_seen(replay.as_ref())?;
                     if replay.is_some() {
-                        let existing = eng.get_decision(&first.run_id, &first.decision_id)?;
-                        if !existing.open {
-                            return Err(ProtocolError::not_found(
-                                "decision",
-                                first.decision_id.as_str(),
-                            ));
-                        }
+                        eng.validate_note_decision_batch(&batch)?;
                         self.commit_delegated_approval_replay(replay.as_ref())?;
                     }
                     let dec = eng.note_decision_batch(&batch, effective_actor)?;
@@ -2432,13 +2524,7 @@ impl Dispatcher {
                         self.engine_for_run_authorized(auth, &p.run_id, "note decision for run")?;
                     self.check_delegated_replay_not_seen(replay.as_ref())?;
                     if replay.is_some() {
-                        let existing = eng.get_decision(&p.run_id, &p.decision_id)?;
-                        if !existing.open {
-                            return Err(ProtocolError::not_found(
-                                "decision",
-                                p.decision_id.as_str(),
-                            ));
-                        }
+                        eng.validate_note_decision_batch(std::slice::from_ref(&p))?;
                         self.commit_delegated_approval_replay(replay.as_ref())?;
                     }
                     let dec = eng.note_decision(&p, effective_actor)?;
@@ -2525,7 +2611,10 @@ impl Dispatcher {
                     self.prepare_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
                 let eng = self.engine_for_run_authorized(auth, &p.run_id, "steer session")?;
                 self.check_delegated_replay_not_seen(replay.as_ref())?;
-                self.commit_delegated_approval_replay(replay.as_ref())?;
+                if replay.is_some() {
+                    eng.validate_steer_session(&p)?;
+                    self.commit_delegated_approval_replay(replay.as_ref())?;
+                }
                 eng.steer_session(&p, false, effective_actor).await?;
                 self.broadcast_worker_control(
                     &p.run_id,
@@ -2544,7 +2633,10 @@ impl Dispatcher {
                     self.prepare_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
                 let eng = self.engine_for_run_authorized(auth, &p.run_id, "interrupt session")?;
                 self.check_delegated_replay_not_seen(replay.as_ref())?;
-                self.commit_delegated_approval_replay(replay.as_ref())?;
+                if replay.is_some() {
+                    eng.validate_steer_session(&p)?;
+                    self.commit_delegated_approval_replay(replay.as_ref())?;
+                }
                 eng.steer_session(&p, true, effective_actor).await?;
                 self.broadcast_worker_control(&p.run_id, WorkerControlSignal::Interrupt);
                 to_val(AckResult {
@@ -2573,6 +2665,7 @@ impl Dispatcher {
                 })
             }
             "pack.add" | "pack.update" => {
+                require_unscoped_operator(auth, method)?;
                 let p: PackParams = parse_params(params)?;
                 if auth.remote && p.global {
                     return Err(ProtocolError::new(
@@ -2730,7 +2823,10 @@ impl Dispatcher {
                                     revision: None,
                                 });
                             }
-                            target_engine.project_root().join(".yunta/config.yaml")
+                            yunta_engine::workflows::ensure_no_symlink_escape_under(
+                                target_engine.project_root(),
+                                &[".yunta", "config.yaml"],
+                            )?
                         }
                         other => {
                             return Err(ProtocolError::invalid(
@@ -3000,10 +3096,11 @@ impl Dispatcher {
                                 "cannot save project configuration into `/` or the personal configuration directory",
                             ));
                         }
-                        (
-                            yunta_domain::config::ConfigScope::Project,
-                            target_engine.project_root().join(".yunta/config.yaml"),
-                        )
+                        let safe_cfg = yunta_engine::workflows::ensure_no_symlink_escape_under(
+                            target_engine.project_root(),
+                            &[".yunta", "config.yaml"],
+                        )?;
+                        (yunta_domain::config::ConfigScope::Project, safe_cfg)
                     }
                     other => {
                         return Err(ProtocolError::invalid(
@@ -3071,7 +3168,29 @@ impl Dispatcher {
                 })
             }
             "daemon.status" => {
-                let (live_runs, waiting_runs) = self.engine.run_status_counts();
+                let (live_runs, waiting_runs, active_clients, failed_deliveries) =
+                    if let Some(scoped) = auth.project.as_deref() {
+                        let summary = self
+                            .engine
+                            .store_arc()
+                            .compute_metrics_summary_for_project(Some(scoped))
+                            .map_err(store_err)?;
+                        let (l, w) = summary.flow.as_ref().map_or((0, 0), |f| {
+                            (
+                                usize::try_from(f.running_runs).unwrap_or(usize::MAX),
+                                usize::try_from(f.waiting_runs).unwrap_or(usize::MAX),
+                            )
+                        });
+                        (l, w, 0, 0)
+                    } else {
+                        let (l, w) = self.engine.run_status_counts();
+                        (
+                            l,
+                            w,
+                            self.active_clients(),
+                            self.outbox.total_failed_deliveries(),
+                        )
+                    };
                 let backend =
                     yunta_sandbox::probe::probe_sandbox(self.engine.is_external_sandbox())
                         .map(|r| r.backend.as_str().to_string())
@@ -3097,8 +3216,8 @@ impl Dispatcher {
                     exe_path,
                     exe_fingerprint,
                     instance_id: Some(self.instance_id.clone()),
-                    active_clients: self.active_clients(),
-                    failed_deliveries: self.outbox.total_failed_deliveries(),
+                    active_clients,
+                    failed_deliveries,
                     maintenance_reason: None,
                 })
             }
@@ -3140,6 +3259,7 @@ impl Dispatcher {
                 to_val(plan)
             }
             "migration.apply" => {
+                require_unscoped_operator(auth, "migration.apply")?;
                 let p: MigrationApplyParams = parse_params(params)?;
                 if auth.remote && p.ids.iter().any(|id| id.starts_with("config.person.")) {
                     return Err(ProtocolError::new(
@@ -3292,6 +3412,7 @@ impl Dispatcher {
                 })
             }
             "daemon.gc" => {
+                require_unscoped_operator(auth, "daemon.gc")?;
                 let p: GcParams = parse_params(params)?;
                 let (_, target_engine) =
                     self.resolve_request_project_or_default_engine(auth, local_ctx)?;
@@ -3304,6 +3425,7 @@ impl Dispatcher {
                 })
             }
             "daemon.rebuild" => {
+                require_unscoped_operator(auth, "daemon.rebuild")?;
                 self.engine.rebuild_projections()?;
                 to_val(AckResult {
                     ok: true,
@@ -3311,6 +3433,7 @@ impl Dispatcher {
                 })
             }
             "daemon.backup" => {
+                require_unscoped_operator(auth, "daemon.backup")?;
                 let p: BackupParams = parse_params(params)?;
                 self.audit.flush_async().await;
                 let dest = self.engine.backup(Path::new(&p.destination))?;
@@ -3320,6 +3443,7 @@ impl Dispatcher {
                 })
             }
             "daemon.diagnose" => {
+                require_unscoped_operator(auth, "daemon.diagnose")?;
                 let p: DiagnoseParams = parse_params(params)?;
                 let (_, target_engine) =
                     self.resolve_request_project_or_default_engine(auth, local_ctx)?;
@@ -3367,6 +3491,7 @@ impl Dispatcher {
                 })
             }
             "daemon.stop" => {
+                require_unscoped_operator(auth, "daemon.stop")?;
                 let p: DaemonStopParams = parse_params(params)?;
                 if p.only_if_idle
                     && (self.live_running_count() != 0
@@ -3387,6 +3512,7 @@ impl Dispatcher {
                 })
             }
             "daemon.restart" => {
+                require_unscoped_operator(auth, "daemon.restart")?;
                 // Leave active runs marked `Running` in SQLite so the restarted daemon
                 // automatically resumes them via `resume_interrupted_runs` on startup.
                 self.request_shutdown();
@@ -3467,10 +3593,17 @@ impl Dispatcher {
                         }
                         enforce_token_project_scope(auth, &mut p.project)?;
                         let created = self.tokens.create(&p)?;
-                        self.register_ephemeral_secret(
-                            created.token.clone(),
-                            created.meta.expires_at_ms,
-                        );
+                        if created.meta.expires_at_ms.is_some() {
+                            self.register_ephemeral_secret(
+                                created.token.clone(),
+                                created.meta.expires_at_ms,
+                            );
+                        } else {
+                            // Long-lived service tokens without an expiry stay permanently
+                            // registered in the redactor so they are never evicted by
+                            // short-lived `web` or `gate_link` bursts.
+                            self.register_secret(created.token.clone());
+                        }
                         to_val(created)
                     }
                     yunta_protocol::methods::TokenPurpose::GateLink => {
@@ -3508,10 +3641,17 @@ impl Dispatcher {
                             p.expires_at_ms = Some(max_exp);
                         }
                         let created = self.tokens.create(&p)?;
-                        self.register_ephemeral_secret(
-                            created.token.clone(),
-                            created.meta.expires_at_ms,
-                        );
+                        if created.meta.expires_at_ms.is_some() {
+                            self.register_ephemeral_secret(
+                                created.token.clone(),
+                                created.meta.expires_at_ms,
+                            );
+                        } else {
+                            // Long-lived service tokens without an expiry stay permanently
+                            // registered in the redactor so they are never evicted by
+                            // short-lived `web` or `gate_link` bursts.
+                            self.register_secret(created.token.clone());
+                        }
                         to_val(created)
                     }
                 }
@@ -3584,8 +3724,11 @@ impl Dispatcher {
                 to_val(res)
             }
             "events.since" => {
-                let p: EventsSinceParams = parse_params(params)?;
+                let mut p: EventsSinceParams = parse_params(params)?;
                 if let Some(scoped) = auth.project.as_deref() {
+                    if let Some(reader) = p.reader.as_mut() {
+                        *reader = format!("project:{scoped}:{reader}");
+                    }
                     to_val(
                         self.outbox
                             .since_filtered(&p, |rid| self.run_belongs_to_project(rid, scoped))?,
@@ -3596,13 +3739,19 @@ impl Dispatcher {
             }
             "events.ack" => {
                 let p: EventsAckParams = parse_params(params)?;
-                self.outbox.ack(&p.reader, p.cursor)?;
+                let storage_reader = if let Some(scoped) = auth.project.as_deref() {
+                    format!("project:{scoped}:{}", p.reader)
+                } else {
+                    p.reader.clone()
+                };
+                self.outbox.ack(&storage_reader, p.cursor)?;
                 to_val(AckResult {
                     ok: true,
                     detail: Some(format!("{}@{}", p.reader, p.cursor)),
                 })
             }
             "webhook.list" => {
+                require_unscoped_operator(auth, "webhook.list")?;
                 let items = self.outbox.list_webhooks()?;
                 to_val(Page {
                     items,
@@ -3610,16 +3759,17 @@ impl Dispatcher {
                 })
             }
             "webhook.set" => {
+                require_unscoped_operator(auth, "webhook.set")?;
                 let p: WebhookSetParams = parse_params(params)?;
                 let entry = self.outbox.set_webhook(&p)?;
-                if !p.secret.is_empty() {
-                    self.register_secret(p.secret);
-                }
+                self.set_webhook_secret(p.name, p.secret);
                 to_val(entry)
             }
             "webhook.remove" => {
+                require_unscoped_operator(auth, "webhook.remove")?;
                 let p: WebhookNameParams = parse_params(params)?;
                 self.outbox.remove_webhook(&p.name)?;
+                self.remove_webhook_secret(&p.name);
                 to_val(AckResult {
                     ok: true,
                     detail: Some(p.name),
@@ -3627,6 +3777,7 @@ impl Dispatcher {
             }
             "policy.status" => to_val(self.policy.status(self.gateway.is_enabled())?),
             "policy.save" => {
+                require_unscoped_operator(auth, "policy.save")?;
                 let p: PolicySaveParams = parse_params(params)?;
                 let view = self.policy.save_policy(
                     p.policy,
@@ -3649,6 +3800,7 @@ impl Dispatcher {
                 to_val(view)
             }
             "audit.export" => {
+                require_unscoped_operator(auth, "audit.export")?;
                 let p: AuditExportParams = parse_params(params)?;
                 to_val(self.audit.export_async(&p).await?)
             }
@@ -3677,6 +3829,16 @@ impl Dispatcher {
                             pinned_sha: None,
                         });
                     }
+                }
+                if let Some(scoped) = auth.project.as_deref() {
+                    sources.retain(|s| {
+                        let proj_ok = s.allowed_projects.is_empty()
+                            || s.allowed_projects.iter().any(|p| p == scoped);
+                        let group_ok = !auth.remote
+                            || s.allowed_groups.is_empty()
+                            || s.allowed_groups.iter().any(|g| auth.groups.contains(g));
+                        proj_ok && group_ok
+                    });
                 }
                 to_val(KnowledgeSourcesResult { sources })
             }
@@ -3783,6 +3945,35 @@ impl Dispatcher {
                 let p: KnowledgeSyncParams = parse_params(params)?;
                 let (_, target_engine) =
                     self.resolve_request_project_engine(auth, local_ctx, false)?;
+                if let Some(scoped) = auth.project.as_deref() {
+                    let Some(ref sid) = p.source_id else {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Forbidden,
+                            Some("project_scope_denied"),
+                            format!(
+                                "token is scoped to project `{scoped}`; pass `source_id` authorized for that project instead of syncing all sources"
+                            ),
+                        ));
+                    };
+                    let sources = target_engine.knowledge().sources()?;
+                    let found = sources.into_iter().find(|s| s.source_id == *sid);
+                    if let Some(spec) = found {
+                        let proj_ok = spec.allowed_projects.is_empty()
+                            || spec.allowed_projects.iter().any(|ap| ap == scoped);
+                        let group_ok = !auth.remote
+                            || spec.allowed_groups.is_empty()
+                            || spec.allowed_groups.iter().any(|g| auth.groups.contains(g));
+                        if !proj_ok || !group_ok {
+                            return Err(ProtocolError::new(
+                                ErrorCode::Forbidden,
+                                Some("project_scope_denied"),
+                                format!(
+                                    "token is scoped to project `{scoped}`; cannot sync restricted knowledge source `{sid}`"
+                                ),
+                            ));
+                        }
+                    }
+                }
                 to_val(target_engine.sync_knowledge(&p)?)
             }
             "ingestion.submit" => {
@@ -3820,7 +4011,6 @@ impl Dispatcher {
                 let (_, target_engine) =
                     self.resolve_request_project_or_default_engine(auth, local_ctx)?;
                 let active_policy = self.policy.active_policy();
-                check_metrics_attribution_params(&params, active_policy.as_ref())?;
                 to_val(
                     target_engine.metrics_summary_for_project(
                         active_policy.as_ref(),
@@ -3860,15 +4050,18 @@ impl Dispatcher {
                 )?)
             }
             "learning.proposals" => {
+                require_unscoped_operator(auth, "learning.proposals")?;
                 let active_policy = self.policy.active_policy();
                 to_val(self.engine.learning_proposals(active_policy.as_ref())?)
             }
             "learning.dismiss" => {
+                require_unscoped_operator(auth, "learning.dismiss")?;
                 let p: LearningDismissParams = parse_params(params)?;
                 let active_policy = self.policy.active_policy();
                 to_val(self.engine.learning_dismiss(&p, active_policy.as_ref())?)
             }
             "learning.trigger" => {
+                require_unscoped_operator(auth, "learning.trigger")?;
                 let p: LearningTriggerParams = parse_params(params)?;
                 let (_, target_engine) =
                     self.resolve_request_project_engine(auth, local_ctx, false)?;
@@ -3887,6 +4080,7 @@ impl Dispatcher {
                 })
             }
             "learning.purge_actor" => {
+                require_unscoped_operator(auth, "learning.purge_actor")?;
                 let p: LearningPurgeActorParams = parse_params(params)?;
                 if let Some(scoped) = auth.project.as_deref() {
                     return Err(ProtocolError::new(
@@ -4110,11 +4304,20 @@ impl Dispatcher {
             "worker.claim" => {
                 let p: WorkerClaimParams = parse_params(params)?;
                 enforce_worker_actor_binding(auth, &p.worker_id)?;
-                to_val(self.engine.worker_claim(&p)?)
+                if let Some(ref rid) = p.run_id {
+                    self.require_run_project_access(auth, rid, "claim worker lease for run")?;
+                }
+                to_val(
+                    self.engine
+                        .worker_claim_scoped(&p, auth.project.as_deref())?,
+                )
             }
             "worker.heartbeat" => {
                 let p: WorkerHeartbeatParams = parse_params(params)?;
                 enforce_worker_actor_binding(auth, &p.worker_id)?;
+                if let Some(ref rid) = p.run_id {
+                    self.require_run_project_access(auth, rid, "heartbeat worker lease for run")?;
+                }
                 to_val(self.engine.worker_heartbeat(&p)?)
             }
             "worker.append_events" => {
@@ -4208,11 +4411,15 @@ impl Dispatcher {
         auth: &AuthContext,
         params: &BlobPresignPutParams,
     ) -> Result<BlobPresignResult, ProtocolError> {
-        if params.max_bytes == 0 || params.max_bytes > MAX_LOCAL_BLOB_UPLOAD_BYTES {
+        let empty_blob_ok =
+            params.max_bytes == 0 && params.digest == yunta_domain::id::Digest::of_bytes(b"");
+        if (!empty_blob_ok && params.max_bytes == 0)
+            || params.max_bytes > MAX_LOCAL_BLOB_UPLOAD_BYTES
+        {
             return Err(ProtocolError::invalid(
                 "blob_size_limit",
                 format!(
-                    "blob upload size {} must be between 1 and {} bytes",
+                    "blob upload size {} must be between 1 and {} bytes (or 0 for the empty digest)",
                     params.max_bytes, MAX_LOCAL_BLOB_UPLOAD_BYTES
                 ),
             ));
@@ -4903,11 +5110,16 @@ impl Dispatcher {
                 engine.person_root(),
             )
         {
-            candidates.push((
-                "config.project.auto_models",
-                engine.project_root().join(".yunta/config.yaml"),
-                ".yunta/config.yaml".to_string(),
-            ));
+            if let Ok(safe_cfg) = yunta_engine::workflows::ensure_no_symlink_escape_under(
+                engine.project_root(),
+                &[".yunta", "config.yaml"],
+            ) {
+                candidates.push((
+                    "config.project.auto_models",
+                    safe_cfg,
+                    ".yunta/config.yaml".to_string(),
+                ));
+            }
         }
         if allow_person {
             let person_path = engine.person_root().join("config.yaml");
@@ -5307,6 +5519,7 @@ impl Dispatcher {
         }) {
             let notif = yunta_protocol::views::SubscriptionEvent::MergeQueueChanged {
                 topic: "merge_queue".to_string(),
+                project_id: project_id.map(str::to_string),
                 status,
             }
             .into_notification();
@@ -6141,15 +6354,24 @@ impl Dispatcher {
             yunta_protocol::views::SubscriptionEvent::DecisionsChanged { run_id, .. } => self
                 .run_belongs_to_project(&run_id, scoped)
                 .then_some(notif),
-            yunta_protocol::views::SubscriptionEvent::MergeQueueChanged { topic, mut status } => {
+            yunta_protocol::views::SubscriptionEvent::MergeQueueChanged {
+                topic,
+                project_id,
+                mut status,
+            } => {
+                let owns_origin = project_id.as_deref() == Some(scoped);
                 let has_own = status.items.iter().any(|i| i.project_id == scoped);
-                if !has_own {
+                if !owns_origin && !has_own {
                     return None;
                 }
                 status.items.retain(|i| i.project_id == scoped);
                 Some(
-                    yunta_protocol::views::SubscriptionEvent::MergeQueueChanged { topic, status }
-                        .into_notification(),
+                    yunta_protocol::views::SubscriptionEvent::MergeQueueChanged {
+                        topic,
+                        project_id: Some(scoped.to_string()),
+                        status,
+                    }
+                    .into_notification(),
                 )
             }
             yunta_protocol::views::SubscriptionEvent::InitiativesChanged {
@@ -6636,6 +6858,22 @@ fn normalize_optional_project_id(raw: &mut Option<String>) -> Option<String> {
     norm
 }
 
+/// Enforces that organization-wide or host-global control-plane RPCs can only be invoked
+/// by an unscoped operator token (`auth.project.is_none()`), refusing project-scoped tokens
+/// with `Forbidden("project_scope_denied")`.
+fn require_unscoped_operator(auth: &AuthContext, method: &str) -> Result<(), ProtocolError> {
+    if let Some(scoped) = auth.project.as_deref() {
+        return Err(ProtocolError::new(
+            ErrorCode::Forbidden,
+            Some("project_scope_denied"),
+            format!(
+                "token is scoped to project `{scoped}`; organization-wide method `{method}` requires an unscoped operator token"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Enforces tenant project isolation when `auth.project` is set, returning `Forbidden`
 /// (`project_scope_denied`) whenever `target_project` does not match the caller's bound project.
 fn require_project_access(
@@ -6683,62 +6921,6 @@ fn enforce_worker_actor_binding(auth: &AuthContext, worker_id: &str) -> Result<(
                 auth.actor_id
             ),
         ));
-    }
-    Ok(())
-}
-
-/// Rejects per-actor or per-team attribution query filters on `metrics.summary` that exceed
-/// the active organization policy's `actor_attribution_ceiling`.
-fn check_metrics_attribution_params(
-    params: &Value,
-    policy: Option<&yunta_domain::policy::OrgPolicy>,
-) -> Result<(), ProtocolError> {
-    let Some(pol) = policy else {
-        return Ok(());
-    };
-    let Some(obj) = params.as_object() else {
-        return Ok(());
-    };
-    let has_non_empty = |key: &str| {
-        obj.get(key).is_some_and(|v| match v {
-            Value::Null => false,
-            Value::String(s) => !s.trim().is_empty(),
-            _ => true,
-        })
-    };
-    let group_by = obj
-        .get("group_by")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .map(str::to_ascii_lowercase);
-    match pol.actor_attribution_ceiling {
-        yunta_domain::metrics::ActorAttributionCeiling::None => {
-            if has_non_empty("actor")
-                || has_non_empty("actor_id")
-                || has_non_empty("team")
-                || matches!(
-                    group_by.as_deref(),
-                    Some("actor" | "individual" | "person" | "team")
-                )
-            {
-                return Err(ProtocolError::refused(
-                    "policy_actor_attribution",
-                    "organization policy sets `actor_attribution_ceiling: none`; per-actor and per-team metrics breakdowns are forbidden",
-                ));
-            }
-        }
-        yunta_domain::metrics::ActorAttributionCeiling::Team => {
-            if has_non_empty("actor")
-                || has_non_empty("actor_id")
-                || matches!(group_by.as_deref(), Some("actor" | "individual" | "person"))
-            {
-                return Err(ProtocolError::refused(
-                    "policy_actor_attribution",
-                    "organization policy sets `actor_attribution_ceiling: team`; individual actor metrics breakdowns are forbidden",
-                ));
-            }
-        }
-        yunta_domain::metrics::ActorAttributionCeiling::Individual => {}
     }
     Ok(())
 }

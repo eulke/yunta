@@ -289,6 +289,17 @@ fn read_config_layer_raw(path: &Path) -> ConfigLayerRawRead {
     }
 }
 
+fn read_project_config_layer_raw(project_root: &Path) -> ConfigLayerRawRead {
+    if !project_root.exists() {
+        return ConfigLayerRawRead::Absent;
+    }
+    match crate::workflows::ensure_no_symlink_escape_under(project_root, &[".yunta", "config.yaml"])
+    {
+        Ok(safe_path) => read_config_layer_raw(&safe_path),
+        Err(err) => ConfigLayerRawRead::IoError(err.fix),
+    }
+}
+
 fn parse_config_layer_raw(
     raw_read: &ConfigLayerRawRead,
     path: PathBuf,
@@ -388,10 +399,22 @@ pub fn project_yunta_collides_with_person(project_root: &Path, person_root: &Pat
     canon_proj_yunta == canon_person
 }
 
-fn load_config_layers(spec: &[(PathBuf, ConfigScope)], log_context: &str) -> Config {
+fn load_config_layers(
+    spec: &[(PathBuf, ConfigScope)],
+    project_root: Option<&Path>,
+    log_context: &str,
+) -> Config {
     let mut layers = Vec::new();
     for (path, scope) in spec {
-        let raw_read = read_config_layer_raw(path);
+        let raw_read = if *scope == ConfigScope::Project {
+            if let Some(root) = project_root {
+                read_project_config_layer_raw(root)
+            } else {
+                read_config_layer_raw(path)
+            }
+        } else {
+            read_config_layer_raw(path)
+        };
         let (state, parsed) = parse_config_layer_raw(&raw_read, path.clone(), *scope);
         match state {
             ConfigLayerLoadState::Loaded { .. } => {
@@ -432,6 +455,7 @@ pub fn load_trusted_machine_person_config(machine_path: &Path, person_root: &Pat
             (machine_path.to_path_buf(), ConfigScope::Machine),
             (person_root.join("config.yaml"), ConfigScope::Person),
         ],
+        None,
         "in trusted scope",
     )
 }
@@ -453,7 +477,7 @@ pub fn load_effective_config_with_machine_path(
             ConfigScope::Project,
         ));
     }
-    load_config_layers(&spec, "during daemon startup")
+    load_config_layers(&spec, Some(project_root), "during daemon startup")
 }
 
 /// Pre-resolved ingestion routing decision passed from a dispatcher into
@@ -1387,13 +1411,20 @@ impl Engine {
         &self.forge
     }
 
-    /// Returns the raw project configuration YAML text (empty when no config file exists or
-    /// when `project_root` is `/` or collides with `person_root`).
+    /// Returns the raw project configuration YAML text (empty when no config file exists,
+    /// when `.yunta/config.yaml` traverses a symlink, or when `project_root` is `/` or
+    /// collides with `person_root`).
     pub fn raw_config_text(&self) -> String {
         if crate::workflows::is_unsafe_implicit_init_root(&self.project_root, &self.person_root) {
             return String::new();
         }
-        std::fs::read_to_string(self.project_root.join(".yunta/config.yaml")).unwrap_or_default()
+        let Ok(safe_path) = crate::workflows::ensure_no_symlink_escape_under(
+            &self.project_root,
+            &[".yunta", "config.yaml"],
+        ) else {
+            return String::new();
+        };
+        std::fs::read_to_string(safe_path).unwrap_or_default()
     }
 
     /// Returns the shared event store handle for server-managed durable tables.
@@ -1837,15 +1868,15 @@ impl Engine {
             p.actor_attribution_ceiling
         });
         let store = &*self.store;
-        let mut signals: Vec<LearningSignal> = store
-            .list_learning_signals(params.since_seq.unwrap_or(0), params.limit.unwrap_or(200))
-            .map_err(store_err)?
+        let since_seq = params.since_seq.unwrap_or(0);
+        let limit = params.limit.unwrap_or(200);
+        let raw_signals = store
+            .list_learning_signals_for_project(project_filter, since_seq, limit)
+            .map_err(store_err)?;
+        let signals: Vec<LearningSignal> = raw_signals
             .into_iter()
             .map(|s| crate::learning::apply_attribution_ceiling(s, ceiling))
             .collect();
-        if let Some(proj) = project_filter {
-            signals.retain(|s| s.project_id == proj);
-        }
         let clusters = cluster_learning_signals(
             &signals,
             DEFAULT_LEARNING_MIN_CLUSTER_RUNS,
@@ -2954,7 +2985,7 @@ impl Engine {
         ) {
             ConfigLayerRawRead::Absent
         } else {
-            read_config_layer_raw(&project_path)
+            read_project_config_layer_raw(&self.project_root)
         };
 
         if let Ok(guard) = self.config_cache.lock() {
@@ -4343,6 +4374,112 @@ impl Engine {
         self.note_decision_batch(std::slice::from_ref(params), actor)
     }
 
+    /// Validates all preconditions for a batch of gate notes without mutating state or blobs,
+    /// used before consuming single-use delegated bridge replay keys.
+    pub fn validate_note_decision_batch(
+        &self,
+        notes: &[DecisionNoteParams],
+    ) -> Result<(), ProtocolError> {
+        let Some(first) = notes.first() else {
+            return Err(ProtocolError::invalid(
+                "empty_note_batch",
+                "at least one note is required",
+            ));
+        };
+        for note in notes.iter().skip(1) {
+            if note.run_id != first.run_id || note.decision_id != first.decision_id {
+                return Err(ProtocolError::invalid(
+                    "mixed_note_batch",
+                    "all notes in an atomic batch must target the same run and decision",
+                ));
+            }
+        }
+        let events = self.events_for_run(&first.run_id)?;
+        let mut state = RunState::default();
+        let mut ever_opened = false;
+        for ev in &events {
+            if matches!(
+                &ev.body,
+                EventBody::DecisionOpened { decision, .. } if decision == &first.decision_id
+            ) {
+                ever_opened = true;
+            }
+            state = fold(state, ev);
+        }
+        if !ever_opened {
+            return Err(ProtocolError::not_found(
+                "decision",
+                first.decision_id.as_str(),
+            ));
+        }
+        if state.status.is_final() {
+            return Err(ProtocolError::refused(
+                "run_closed",
+                "cannot leave a note on a finished or closed run",
+            ));
+        }
+        let Some(open_dec) = state.open_decisions.get(&first.decision_id) else {
+            return Err(ProtocolError::refused(
+                "decision_not_open",
+                "notes are accepted only on open gate decisions",
+            ));
+        };
+        if open_dec.kind != DecisionKind::Gate {
+            return Err(ProtocolError::refused(
+                "not_a_gate",
+                "notes are accepted only on `gate` decisions",
+            ));
+        }
+        let wf = self.workflow_for_run(&first.run_id);
+        let mut shown_count: usize = 0;
+        if let Some(w) = &wf {
+            if let Ok(nid) = NodeId::parse(open_dec.node.as_str()) {
+                if let Some(n) = w.nodes.get(&nid) {
+                    if let NodeKind::Gate(g) = &n.kind {
+                        if g.external.is_some() {
+                            return Err(ProtocolError::refused(
+                                "external_gate_no_notes",
+                                "external gates do not accept notes; comment on the pull request instead",
+                            ));
+                        }
+                        shown_count = g.shows.len();
+                    }
+                }
+            }
+        }
+        let current_view = project_decision_view(
+            &first.run_id,
+            &first.decision_id,
+            &events,
+            wf.as_ref(),
+            self.blobs.as_ref(),
+        )?;
+        let diff_files = decision_diff_files(&first.decision_id, &events, self.blobs.as_ref());
+        let finding_ids: Vec<&str> = current_view
+            .findings
+            .iter()
+            .map(|f| f.id.as_str())
+            .collect();
+        for params in notes {
+            crate::notes::validate_part_exists_in_decision(
+                &params.part,
+                current_view.plan.as_ref(),
+                &current_view.proof_files,
+                &diff_files,
+                Some(&finding_ids),
+                Some(shown_count),
+            )?;
+            let _extracted = extract_passage(
+                &params.part,
+                params.passage,
+                current_view.plan.as_ref(),
+                &current_view.proof_files,
+                &diff_files,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Validates and commits a batch of notes on one open non-external `gate` decision
     /// atomically: if any note fails passage/anchor validation, zero notes are appended.
     pub fn note_decision_batch(
@@ -5294,6 +5431,93 @@ impl Engine {
             return Err(ProtocolError::not_found("run", run_id.as_str()));
         }
         Ok(state)
+    }
+
+    /// Validates that `run_id` exists and is not already in a final state before consuming
+    /// a delegated bridge replay key for `run.stop` or `run.close`.
+    pub fn validate_stop_or_close_run(
+        &self,
+        run_id: &RunId,
+        action: &str,
+    ) -> Result<(), ProtocolError> {
+        let state = self.load_existing_run_state(run_id)?;
+        if state.status.is_final() {
+            return Err(ProtocolError::refused(
+                "run_already_final",
+                format!(
+                    "run `{run_id}` is already `{}` and cannot be {action}",
+                    state.status.as_str()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates policy, pack signatures, runner override, and token cap ceilings before
+    /// consuming a delegated bridge replay key for `run.resume`.
+    pub fn validate_resume_run(&self, params: &RunResumeParams) -> Result<(), ProtocolError> {
+        let state = self.load_existing_run_state(&params.run_id)?;
+        if let Some(org) = self.active_policy() {
+            self.enforce_packs_require_signature(Some(&org))?;
+            let allow_person = !self.is_remote_mode();
+            let wf = if let Some(cached) = self.workflow_for_run(&params.run_id) {
+                cached
+            } else {
+                let wf_name = state
+                    .workflow
+                    .as_ref()
+                    .ok_or_else(|| ProtocolError::not_found("workflow", params.run_id.as_str()))?;
+                self.workflows
+                    .get_with_path_scoped(wf_name.as_str(), None, allow_person)?
+                    .1
+            };
+            validate_policy_for_run(
+                &wf,
+                &state.config,
+                &self.workflows,
+                allow_person,
+                self.external_sandbox,
+                &org,
+            )?;
+            if let Some(ref ovr) = params.runner_override {
+                validate_runner_override_against_policy(ovr.as_str(), &state.config, &org)?;
+            }
+        }
+        if let Some(amount) = params.grant_tokens {
+            self.enforce_org_token_cap_for_grant(&params.run_id, amount)?;
+        }
+        Ok(())
+    }
+
+    /// Validates cap name, run existence, and organization token cap ceiling before
+    /// consuming a delegated bridge replay key for `run.grant`.
+    pub fn validate_grant_run(&self, params: &RunGrantParams) -> Result<(), ProtocolError> {
+        let cap = match params.cap.as_str() {
+            "tokens" => CapKind::Tokens,
+            "visits" => CapKind::Visits,
+            "wall_time" => CapKind::WallTime,
+            other => {
+                return Err(ProtocolError::invalid(
+                    "unknown_cap",
+                    format!("unknown cap `{other}`; expected `tokens`, `visits`, or `wall_time`"),
+                ));
+            }
+        };
+        let _state = self.load_existing_run_state(&params.run_id)?;
+        if cap == CapKind::Tokens {
+            self.enforce_org_token_cap_for_grant(&params.run_id, params.amount)?;
+        }
+        Ok(())
+    }
+
+    /// Validates that `params.run_id` exists before consuming a delegated bridge replay key
+    /// for `session.steer` or `session.interrupt`.
+    pub fn validate_steer_session(
+        &self,
+        params: &SessionMessageParams,
+    ) -> Result<(), ProtocolError> {
+        let _state = self.load_existing_run_state(&params.run_id)?;
+        Ok(())
     }
 
     /// Stops an active run cleanly (terminating live sessions, releasing worker leases
@@ -7618,13 +7842,24 @@ impl Engine {
         &self,
         params: &yunta_protocol::methods::WorkerClaimParams,
     ) -> Result<yunta_protocol::methods::WorkerClaimResult, ProtocolError> {
-        self.worker_claim_inner(params, false)
+        self.worker_claim_inner(params, false, None)
+    }
+
+    /// Claims a queued run constrained to `project_scope` when `Some`, preventing a
+    /// project-scoped worker token from polling or claiming another tenant's run.
+    pub fn worker_claim_scoped(
+        &self,
+        params: &yunta_protocol::methods::WorkerClaimParams,
+        project_scope: Option<&str>,
+    ) -> Result<yunta_protocol::methods::WorkerClaimResult, ProtocolError> {
+        self.worker_claim_inner(params, false, project_scope)
     }
 
     fn worker_claim_inner(
         &self,
         params: &yunta_protocol::methods::WorkerClaimParams,
         allow_steal_active: bool,
+        project_scope: Option<&str>,
     ) -> Result<yunta_protocol::methods::WorkerClaimResult, ProtocolError> {
         let wid = yunta_domain::id::WorkerId::parse(&params.worker_id)
             .map_err(|e| ProtocolError::invalid("worker_id", e.to_string()))?;
@@ -7708,10 +7943,22 @@ impl Engine {
                 /// Default per-repository concurrent worker slot cap used by WFQ scheduling.
                 const DEFAULT_MAX_CONCURRENT_PER_REPO: u32 = 4;
                 loop {
-                    let queued = self
+                    let mut queued = self
                         .store
                         .list_worker_queue(Some(&pool))
                         .map_err(store_err)?;
+                    if let Some(scoped) = project_scope {
+                        queued.retain(|r| {
+                            let proj = if r.project_id.trim().is_empty()
+                                || r.project_id == "01J00000000000000000000000"
+                            {
+                                "default"
+                            } else {
+                                r.project_id.as_str()
+                            };
+                            proj == scoped
+                        });
+                    }
                     if queued.is_empty() {
                         return Err(ProtocolError::not_found("queued_run", &pool));
                     }
@@ -8426,6 +8673,7 @@ impl Engine {
                 pool: None,
             },
             true,
+            None,
         )?;
         Ok((claimed.lease, latest_ckpt))
     }
@@ -9062,16 +9310,37 @@ fn validate_policy_for_run(
         }
     }
 
+    // Collect all transitively reachable workflows (`NodeKind::Call`) once so provider,
+    // model, network ceiling, and denied-host policies apply uniformly across sub-workflows.
+    let mut reachable_wfs: Vec<Workflow> = Vec::new();
+    {
+        let mut wf_queue: std::collections::VecDeque<Workflow> =
+            std::collections::VecDeque::from([wf.clone()]);
+        let mut visited_wfs: BTreeSet<String> = BTreeSet::new();
+        while let Some(cur_wf) = wf_queue.pop_front() {
+            for node in cur_wf.nodes.values() {
+                if let NodeKind::Call(c) = &node.kind {
+                    let target = c.workflow.as_str().to_string();
+                    if visited_wfs.insert(target.clone()) {
+                        if let Ok((_, sub_wf, _)) =
+                            workflows.get_with_path_scoped(&target, None, allow_person)
+                        {
+                            wf_queue.push_back(sub_wf);
+                        }
+                    }
+                }
+            }
+            reachable_wfs.push(cur_wf);
+        }
+    }
+
     // Enforce `providers_allow` and `models_allow` transitively across all workflow nodes,
     // `NodeKind::Call` target workflows, and `RunnerConfig.fallback` chains.
     if !policy.providers_allow.is_empty() || !policy.models_allow.is_empty() {
         let mut runner_queue: std::collections::VecDeque<String> =
             std::collections::VecDeque::new();
-        let mut wf_queue: std::collections::VecDeque<Workflow> =
-            std::collections::VecDeque::from([wf.clone()]);
-        let mut visited_wfs: BTreeSet<String> = BTreeSet::new();
 
-        while let Some(cur_wf) = wf_queue.pop_front() {
+        for cur_wf in &reachable_wfs {
             for node in cur_wf.nodes.values() {
                 match &node.kind {
                     NodeKind::Agent(a) => {
@@ -9098,17 +9367,10 @@ fn validate_policy_for_run(
                             runner_queue.push_back("claude".to_string());
                         }
                     }
-                    NodeKind::Call(c) => {
-                        let target = c.workflow.as_str().to_string();
-                        if visited_wfs.insert(target.clone()) {
-                            if let Ok((_, sub_wf, _)) =
-                                workflows.get_with_path_scoped(&target, None, allow_person)
-                            {
-                                wf_queue.push_back(sub_wf);
-                            }
-                        }
-                    }
-                    NodeKind::Command(_) | NodeKind::Gate(_) | NodeKind::PullRequest(_) => {}
+                    NodeKind::Call(_)
+                    | NodeKind::Command(_)
+                    | NodeKind::Gate(_)
+                    | NodeKind::PullRequest(_) => {}
                 }
             }
         }
@@ -9138,46 +9400,48 @@ fn validate_policy_for_run(
         }
     }
 
-    for (node_id, node) in &wf.nodes {
-        let net = match &node.kind {
-            NodeKind::Agent(a) => a.network.as_ref(),
-            NodeKind::Tasks(t) => t.network.as_ref(),
-            NodeKind::Command(c) => c.network.as_ref(),
-            _ => None,
-        };
-        match net {
-            Some(NetworkSpec::Open) if policy.network_ceiling != NetworkCeiling::Open => {
-                return Err(ProtocolError::new(
-                    ErrorCode::Refused,
-                    Some("policy_network_ceiling"),
-                    format!(
-                        "node `{node_id}` declares `network: open`, which exceeds organization `network.ceiling`"
-                    ),
-                ));
-            }
-            Some(NetworkSpec::Hosts(hosts)) => {
-                if policy.network_ceiling == NetworkCeiling::None && !hosts.is_empty() {
+    for cur_wf in &reachable_wfs {
+        for (node_id, node) in &cur_wf.nodes {
+            let net = match &node.kind {
+                NodeKind::Agent(a) => a.network.as_ref(),
+                NodeKind::Tasks(t) => t.network.as_ref(),
+                NodeKind::Command(c) => c.network.as_ref(),
+                _ => None,
+            };
+            match net {
+                Some(NetworkSpec::Open) if policy.network_ceiling != NetworkCeiling::Open => {
                     return Err(ProtocolError::new(
                         ErrorCode::Refused,
                         Some("policy_network_ceiling"),
                         format!(
-                            "node `{node_id}` declares extra network hosts, which exceeds organization `network.ceiling: none`"
+                            "node `{node_id}` declares `network: open`, which exceeds organization `network.ceiling`"
                         ),
                     ));
                 }
-                for host in hosts {
-                    if policy.is_host_denied(host) {
+                Some(NetworkSpec::Hosts(hosts)) => {
+                    if policy.network_ceiling == NetworkCeiling::None && !hosts.is_empty() {
                         return Err(ProtocolError::new(
                             ErrorCode::Refused,
-                            Some("policy_network_host_denied"),
+                            Some("policy_network_ceiling"),
                             format!(
-                                "node `{node_id}` requests host `{host}`, which is denied by organization policy"
+                                "node `{node_id}` declares extra network hosts, which exceeds organization `network.ceiling: none`"
                             ),
                         ));
                     }
+                    for host in hosts {
+                        if policy.is_host_denied(host) {
+                            return Err(ProtocolError::new(
+                                ErrorCode::Refused,
+                                Some("policy_network_host_denied"),
+                                format!(
+                                    "node `{node_id}` requests host `{host}`, which is denied by organization policy"
+                                ),
+                            ));
+                        }
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
 

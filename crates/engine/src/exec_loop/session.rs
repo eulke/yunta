@@ -1748,12 +1748,20 @@ pub(crate) async fn run_confined_session(
                 ))
             };
             let run_digests = engine.run_blob_digests(&inv.run_id);
+            let store_for_read = engine.store_arc();
+            let run_id_for_read = inv.run_id.to_string();
+            let is_run_blob: crate::tools::RunBlobScopeFn = Arc::new(move |digest| {
+                store_for_read
+                    .is_object_scoped_to_run(&run_id_for_read, digest)
+                    .unwrap_or(false)
+            });
             let tool_server = RunToolServer::bind_scoped(
                 &tool_sock,
                 allowed_tools,
                 handler,
                 Arc::clone(engine.blobs()),
                 run_digests,
+                Some(is_run_blob),
                 max_object_bytes,
                 effective_inline_limit(&inv.state.config),
             )

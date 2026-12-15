@@ -82,6 +82,50 @@ impl PostgresStore {
         })
     }
 
+    /// Lists learning signals strictly after `since_seq`, optionally filtered to `project_id`
+    /// in SQL before `LIMIT` so busy tenants never starve other projects.
+    pub fn list_learning_signals_for_project(
+        &self,
+        project_id: Option<&str>,
+        since_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<LearningSignal>, StoreError> {
+        let Some(proj_str) = project_id else {
+            return self.list_learning_signals(since_seq, limit);
+        };
+        let pool = self.pool();
+        let proj = proj_str.to_string();
+        let since_i = i64::try_from(since_seq).unwrap_or(i64::MAX);
+        let limit_i = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "SELECT signal_seq, body_json::text
+                     FROM learning_events
+                     WHERE signal_seq > $1
+                       AND kind <> 'sequence_allocated'
+                       AND body_json->>'project_id' = $2
+                     ORDER BY signal_seq ASC LIMIT $3",
+                )
+                .await
+                .map_err(pg_err)?;
+            let rows = client
+                .query(&stmt, &[&since_i, &proj, &limit_i])
+                .await
+                .map_err(pg_err)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let seq_i: i64 = row.get(0);
+                let raw: String = row.get(1);
+                let mut sig: LearningSignal = serde_json::from_str(&raw)?;
+                sig.signal_seq = u64::try_from(seq_i).unwrap_or(0);
+                out.push(sig);
+            }
+            Ok(out)
+        })
+    }
+
     /// Purges all learning signals tied to `run_id`.
     pub fn purge_learning_by_run(&self, run_id: &str) -> Result<usize, StoreError> {
         let pool = self.pool();
@@ -325,7 +369,7 @@ impl PostgresStore {
                             COALESCE(SUM(r.estimated_cost_cents), 0)::BIGINT
                          FROM runs r
                          LEFT JOIN run_starters rs ON rs.run_id = r.run_id
-                         WHERE COALESCE(NULLIF(rs.project_id, ''), r.project_id) = $1",
+                         WHERE COALESCE(NULLIF(rs.project_id, ''), NULLIF(NULLIF(r.project_id, ''), '01J00000000000000000000000'), 'default') = $1",
                         &[proj],
                     )
                     .await

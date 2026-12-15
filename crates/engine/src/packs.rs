@@ -12,7 +12,7 @@ use yunta_domain::yaml::parse_yaml;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::PackSummary;
 
-use crate::workflows::sha256_hex;
+use crate::workflows::{ensure_no_symlink_escape_under, sha256_hex};
 
 /// Manages installed packs and `packs.lock` for project and person layers.
 pub struct PackManager {
@@ -29,17 +29,44 @@ impl PackManager {
         }
     }
 
-    fn base_dir(&self, global: bool) -> PathBuf {
+    fn resolve_safe_path(
+        &self,
+        global: bool,
+        rel_components: &[&str],
+        create_person_root: bool,
+    ) -> Result<Option<PathBuf>, ProtocolError> {
         if global {
-            self.person_root.clone()
+            if let Ok(meta) = std::fs::symlink_metadata(&self.person_root) {
+                if meta.file_type().is_symlink() {
+                    return Err(ProtocolError::refused(
+                        "pack_symlink",
+                        format!(
+                            "person root `{}` must not be a symlink",
+                            self.person_root.display()
+                        ),
+                    ));
+                }
+            } else if create_person_root {
+                std::fs::create_dir_all(&self.person_root).map_err(|e| {
+                    ProtocolError::new(ErrorCode::Internal, Some("io"), format!("person dir: {e}"))
+                })?;
+            } else {
+                return Ok(None);
+            }
+            ensure_no_symlink_escape_under(&self.person_root, rel_components).map(Some)
         } else {
-            self.project_root.join(".yunta")
+            let mut full = Vec::with_capacity(rel_components.len() + 1);
+            full.push(".yunta");
+            full.extend_from_slice(rel_components);
+            ensure_no_symlink_escape_under(&self.project_root, &full).map(Some)
         }
     }
 
     /// Lists all installed packs in the selected scope.
     pub fn list(&self, global: bool) -> Result<Vec<PackSummary>, ProtocolError> {
-        let packs_dir = self.base_dir(global).join("packs");
+        let Some(packs_dir) = self.resolve_safe_path(global, &["packs"], false)? else {
+            return Ok(Vec::new());
+        };
         if !packs_dir.is_dir() {
             return Ok(Vec::new());
         }
@@ -53,8 +80,13 @@ impl PackManager {
         })?;
         for entry in entries.flatten() {
             let dir = entry.path();
+            if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+                continue;
+            }
             let manifest_path = dir.join("pack.yaml");
-            if !manifest_path.is_file() {
+            if std::fs::symlink_metadata(&manifest_path).is_ok_and(|m| m.file_type().is_symlink())
+                || !manifest_path.is_file()
+            {
                 continue;
             }
             if let Ok(manifest) = load_manifest(&manifest_path) {
@@ -280,10 +312,16 @@ impl PackManager {
         entry.signature = Some(yunta_domain::ingestion::sign_locked_pack(
             pack_ref, entry, keypair,
         ));
-        let base = self.base_dir(global);
+        let Some(lock_path) = self.resolve_safe_path(global, &["packs.lock"], true)? else {
+            return Err(ProtocolError::new(
+                ErrorCode::Internal,
+                Some("io"),
+                "pack lock path unavailable",
+            ));
+        };
         let raw = serde_json::to_string_pretty(&lock)
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
-        std::fs::write(base.join("packs.lock"), raw)
+        std::fs::write(&lock_path, raw)
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
         Ok(())
     }
@@ -359,7 +397,7 @@ impl PackManager {
             ),
         ];
 
-        let dst = self.base_dir(false).join("packs").join("starter");
+        let dst = self.resolve_pack_target_dir("starter", false, true)?;
         if dst.join("pack.yaml").is_file() && !force {
             let manifest = load_manifest(&dst.join("pack.yaml"))?;
             return Ok(PackSummary {
@@ -370,7 +408,7 @@ impl PackManager {
                 manifest,
             });
         }
-        if dst.exists() {
+        if std::fs::symlink_metadata(&dst).is_ok() {
             std::fs::remove_dir_all(&dst).map_err(|e| {
                 ProtocolError::new(
                     ErrorCode::Internal,
@@ -432,7 +470,11 @@ impl PackManager {
     }
 
     fn read_lock(&self, global: bool) -> Result<PacksLock, ProtocolError> {
-        let lock_path = self.base_dir(global).join("packs.lock");
+        let Some(lock_path) = self.resolve_safe_path(global, &["packs.lock"], false)? else {
+            return Ok(PacksLock {
+                packs: BTreeMap::new(),
+            });
+        };
         if !lock_path.is_file() {
             return Ok(PacksLock {
                 packs: BTreeMap::new(),
@@ -452,12 +494,20 @@ impl PackManager {
     ) -> Result<(), ProtocolError> {
         let mut lock = self.read_lock(global)?;
         lock.packs.insert(pack_ref, entry);
-        let base = self.base_dir(global);
-        std::fs::create_dir_all(&base)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+        let Some(lock_path) = self.resolve_safe_path(global, &["packs.lock"], true)? else {
+            return Err(ProtocolError::new(
+                ErrorCode::Internal,
+                Some("io"),
+                "pack lock path unavailable",
+            ));
+        };
+        if let Some(base) = lock_path.parent() {
+            std::fs::create_dir_all(base)
+                .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+        }
         let raw = serde_json::to_string_pretty(&lock)
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
-        std::fs::write(base.join("packs.lock"), raw)
+        std::fs::write(&lock_path, raw)
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
         Ok(())
     }
@@ -469,7 +519,9 @@ impl PackManager {
     ) -> Result<(), ProtocolError> {
         let mut lock = self.read_lock(global)?;
         lock.packs.remove(pack_ref);
-        let lock_path = self.base_dir(global).join("packs.lock");
+        let Some(lock_path) = self.resolve_safe_path(global, &["packs.lock"], false)? else {
+            return Ok(());
+        };
         if lock_path.is_file() {
             let raw = serde_json::to_string_pretty(&lock).map_err(|e| {
                 ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string())
@@ -487,24 +539,21 @@ impl PackManager {
         create_root: bool,
     ) -> Result<PathBuf, ProtocolError> {
         validate_pack_slug(name)?;
-        let packs_root = self.base_dir(global).join("packs");
+        // Check EVERY component from project_root (including `.yunta`, `.yunta/packs`, and
+        // `.yunta/packs/<name>`) BEFORE any `create_dir_all` so symlinks never escape.
+        let Some(packs_root) = self.resolve_safe_path(global, &["packs"], create_root)? else {
+            return Err(ProtocolError::not_found("pack", name));
+        };
+        let Some(checked_target) = self.resolve_safe_path(global, &["packs", name], create_root)?
+        else {
+            return Err(ProtocolError::not_found("pack", name));
+        };
         if create_root {
             std::fs::create_dir_all(&packs_root).map_err(|e| {
                 ProtocolError::new(ErrorCode::Internal, Some("io"), format!("packs dir: {e}"))
             })?;
         } else if !packs_root.exists() {
             return Err(ProtocolError::not_found("pack", name));
-        }
-        if let Ok(meta) = std::fs::symlink_metadata(&packs_root) {
-            if meta.file_type().is_symlink() {
-                return Err(ProtocolError::refused(
-                    "pack_symlink",
-                    format!(
-                        "packs root directory `{}` must not be a symlink",
-                        packs_root.display()
-                    ),
-                ));
-            }
         }
         let canon_root = std::fs::canonicalize(&packs_root).map_err(|e| {
             ProtocolError::new(
@@ -514,7 +563,10 @@ impl PackManager {
             )
         })?;
         let dst = canon_root.join(name);
-        if dst.parent() != Some(canon_root.as_path()) || !dst.starts_with(&canon_root) {
+        if dst != checked_target
+            || dst.parent() != Some(canon_root.as_path())
+            || !dst.starts_with(&canon_root)
+        {
             return Err(ProtocolError::invalid(
                 "invalid_pack_name",
                 format!("pack name `{name}` escapes packs directory"),

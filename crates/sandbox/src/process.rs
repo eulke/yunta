@@ -326,22 +326,22 @@ impl Drop for ConfinedChild {
         if mark.is_empty() && markers.is_empty() {
             return;
         }
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn_blocking(move || {
-                if !mark.is_empty() {
-                    sweep_marked_processes(&mark);
-                }
-                for marker in markers {
-                    crate::bwrap::release_marker(&marker);
-                }
-            });
-        } else {
+        let sweep = || {
             if !mark.is_empty() {
                 sweep_marked_processes(&mark);
             }
-            for marker in markers {
-                crate::bwrap::release_marker(&marker);
+            for marker in &markers {
+                crate::bwrap::release_marker(marker);
             }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(sweep);
+            } else {
+                sweep();
+            }
+        } else {
+            sweep();
         }
     }
 }

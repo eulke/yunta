@@ -192,21 +192,21 @@ impl S3BlobStore {
     }
 
     /// Generates a real AWS SigV4 query-parameter presigned `PUT` URL scoped to `digest`
-    /// expiring after `ttl_secs` and signing the exact `content-length` (`max_bytes`).
+    /// expiring after `ttl_secs` and signing the exact `content-length` (`exact_bytes`).
     pub fn presign_put(
         &self,
         digest: &Digest,
-        max_bytes: u64,
+        exact_bytes: u64,
         now_ms: i64,
         ttl_secs: u64,
     ) -> Result<PresignedBlobUrl, StoreError> {
-        if max_bytes == 0 || max_bytes > MAX_S3_BLOB_BYTES {
+        if exact_bytes > MAX_S3_BLOB_BYTES {
             return Err(StoreError::ObjectTooLarge {
-                size: max_bytes,
+                size: exact_bytes,
                 limit: MAX_S3_BLOB_BYTES,
             });
         }
-        self.presign_query("PUT", digest, Some(max_bytes), now_ms, ttl_secs)
+        self.presign_query("PUT", digest, Some(exact_bytes), now_ms, ttl_secs)
     }
 
     /// Generates a real AWS SigV4 query-parameter presigned `GET` URL scoped to `digest`
@@ -987,9 +987,18 @@ mod tests {
             .contains("X-Amz-SignedHeaders=content-length%3Bhost"));
         assert!(put_url.url.contains("X-Amz-Signature="));
         assert_eq!(put_url.signature.len(), 64);
-        assert!(s3
-            .presign_put(&digest, 0, 1_700_000_000_000, DEFAULT_PRESIGN_TTL_SECS)
-            .is_err());
+        let empty_digest = Digest::of_bytes(b"");
+        let empty_put = s3
+            .presign_put(
+                &empty_digest,
+                0,
+                1_700_000_000_000,
+                DEFAULT_PRESIGN_TTL_SECS,
+            )
+            .unwrap();
+        assert!(empty_put
+            .url
+            .contains("X-Amz-SignedHeaders=content-length%3Bhost"));
         assert!(s3
             .presign_put(
                 &digest,

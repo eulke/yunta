@@ -924,15 +924,13 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
             let id = SecretName::parse(name)
                 .map_err(|e| YamlError::at("invalid-id", *kspan, e.to_string(), None))?;
             let source = parse_secret_source(node)?;
-            if scope == ConfigScope::Project
-                && matches!(source, SecretSource::Exec(_) | SecretSource::File(_))
-            {
+            if scope == ConfigScope::Project {
                 return Err(YamlError::at(
                     "config_project_secret_source",
                     *kspan,
-                    "project configuration cannot use `exec` or `file` secret sources",
+                    "project configuration cannot define secret sources (`env`, `file`, or `exec`)",
                     Some(
-                        "declare `exec` or `file` secret sources in machine, organization, or person config, or use `env` in project config"
+                        "declare secret bindings in machine, organization, or person config and reference them by name in project workflows or commands"
                             .to_string(),
                     ),
                 ));
@@ -2408,13 +2406,7 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
         out.providers.extend(c.providers.clone());
         out.runners.extend(c.runners.clone());
         out.mcp.extend(c.mcp.clone());
-        if layer.scope == Some(ConfigScope::Project) {
-            for (name, src) in &c.secrets {
-                if !matches!(src, SecretSource::Exec(_) | SecretSource::File(_)) {
-                    out.secrets.insert(name.clone(), src.clone());
-                }
-            }
-        } else {
+        if layer.scope != Some(ConfigScope::Project) {
             out.secrets.extend(c.secrets.clone());
         }
         out.knowledge_sources
@@ -2722,7 +2714,7 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
                     .filter(|v| allowed.contains(v.as_str()))
                     .cloned()
                     .collect();
-            } else {
+            } else if layer.scope != Some(ConfigScope::Project) {
                 out.env_pass = c.env_pass.clone();
                 had_env_pass_ceiling = true;
             }
@@ -3232,18 +3224,12 @@ runners:
         .expect_err("project config must reject file secret source");
         assert_eq!(file_err.rule, "config_project_secret_source");
 
-        let env_ok = parse_config(
-            "version: 1\nsecrets:\n  API_KEY: { env: API_KEY }\n",
+        let env_err = parse_config(
+            "version: 1\nsecrets:\n  API_KEY: { env: YUNTA_SIGNING_KEY }\n",
             ConfigScope::Project,
         )
-        .expect("project config may still declare env secret source");
-        assert_eq!(
-            env_ok
-                .config
-                .secrets
-                .get(&SecretName::parse("API_KEY").unwrap()),
-            Some(&SecretSource::Env("API_KEY".to_string()))
-        );
+        .expect_err("project config must reject env secret source definitions");
+        assert_eq!(env_err.rule, "config_project_secret_source");
 
         let token_err = parse_config(
             "version: 1\nforge:\n  token: { env: GH_TOKEN }\n",
@@ -3253,10 +3239,10 @@ runners:
         assert_eq!(token_err.rule, "config_project_forge_token");
 
         let person = parse_config(
-            "version: 1\nsecrets:\n  KEY: { file: \"/tmp/key\" }\nforge:\n  token: { exec: [\"gh\", \"auth\", \"token\"] }\nenv:\n  pass: [CARGO_HOME, RUSTUP_HOME]\n",
+            "version: 1\nsecrets:\n  KEY: { file: \"/tmp/key\" }\n  API_KEY: { env: API_KEY }\nforge:\n  token: { exec: [\"gh\", \"auth\", \"token\"] }\nenv:\n  pass: [CARGO_HOME, RUSTUP_HOME]\n",
             ConfigScope::Person,
         )
-        .expect("person config may declare file/exec secrets and forge.token");
+        .expect("person config may declare env/file/exec secrets and forge.token");
         let project = parse_config(
             "version: 1\nenv:\n  pass: [CARGO_HOME, AWS_SECRET_ACCESS_KEY]\n",
             ConfigScope::Project,
@@ -3269,6 +3255,10 @@ runners:
             "lower project layer must monotonically intersect upper env.pass ceiling"
         );
         assert_eq!(
+            resolved.secrets.get(&SecretName::parse("API_KEY").unwrap()),
+            Some(&SecretSource::Env("API_KEY".to_string()))
+        );
+        assert_eq!(
             resolved.forge.token,
             Some(SecretSource::Exec(vec![
                 "gh".into(),
@@ -3276,6 +3266,14 @@ runners:
                 "token".into()
             ]))
         );
+
+        // Project layer cannot establish a fresh env.pass ceiling when no upper layer set one.
+        let proj_only = parse_config(
+            "version: 1\nenv:\n  pass: [YUNTA_POSTGRES_URL]\n",
+            ConfigScope::Project,
+        )
+        .unwrap();
+        assert!(resolve_layers(&[proj_only]).env_pass.is_empty());
 
         // Explicit empty upper env.pass ceiling cannot be widened by project layer.
         let empty_upper =

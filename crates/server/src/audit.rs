@@ -18,6 +18,10 @@ const DEFAULT_AUDIT_PAGE_LIMIT: usize = 200;
 /// before callers automatically apply backpressure by awaiting the durable batch commit.
 const MAX_BUFFERED_AUDIT_ROWS: usize = 4096;
 
+/// Maximum failed audit rows retained in memory for retry after a transient store error
+/// so audit trails survive brief database outages without unbounded memory growth.
+const MAX_RETAINED_FAILED_AUDIT_ROWS: usize = 4096;
+
 /// Append-only protocol command audit log backed durably by a [`ControlStore`] and exportable as JSON Lines.
 pub struct AuditLog {
     store: Arc<ControlStore>,
@@ -30,13 +34,14 @@ struct AuditGroupQueue {
     flushing: bool,
     enqueued_seq: u64,
     committed_seq: u64,
+    fail_epoch: u64,
     pending: Vec<PendingAuditItem>,
-    flush_waiters: Vec<(u64, tokio::sync::oneshot::Sender<()>)>,
+    flush_waiters: Vec<(u64, tokio::sync::oneshot::Sender<bool>)>,
 }
 
 struct PendingAuditItem {
     row: (i64, String, String, String),
-    done: Option<tokio::sync::oneshot::Sender<()>>,
+    done: Option<tokio::sync::oneshot::Sender<bool>>,
 }
 
 struct FlushingResetGuard {
@@ -56,14 +61,25 @@ impl Drop for FlushingResetGuard {
         if self.armed {
             let orphaned_waiters = if let Ok(mut q) = self.queue.lock() {
                 q.flushing = false;
+                q.fail_epoch = q.fail_epoch.saturating_add(1);
+                let mut waiters: Vec<tokio::sync::oneshot::Sender<bool>> =
+                    std::mem::take(&mut q.flush_waiters)
+                        .into_iter()
+                        .map(|(_, done)| done)
+                        .collect();
+                for item in &mut q.pending {
+                    if let Some(done) = item.done.take() {
+                        waiters.push(done);
+                    }
+                }
                 self.cv.notify_all();
-                std::mem::take(&mut q.flush_waiters)
+                waiters
             } else {
                 Vec::new()
             };
-            for (_, done) in orphaned_waiters {
-                // best-effort: unblock async flush waiters if the flusher panicked or aborted.
-                let _ = done.send(());
+            for done in orphaned_waiters {
+                // best-effort: unblock async waiters if the flusher panicked or aborted.
+                let _ = done.send(false);
             }
         }
     }
@@ -144,6 +160,36 @@ impl AuditLog {
         error_code: Option<ErrorCode>,
         rule: Option<String>,
     ) {
+        // best-effort: durable failure is logged and failed rows stay queued for retry.
+        let _ = self
+            .record_async_checked(
+                timestamp_ms,
+                actor_id,
+                role,
+                surface,
+                method,
+                allowed,
+                error_code,
+                rule,
+            )
+            .await;
+    }
+
+    /// Records one protocol command execution or rejection asynchronously and returns
+    /// `true` when the batch was durably committed or `false` when retained for retry after
+    /// a store failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_async_checked(
+        &self,
+        timestamp_ms: i64,
+        actor_id: &str,
+        role: Role,
+        surface: Surface,
+        method: &str,
+        allowed: bool,
+        error_code: Option<ErrorCode>,
+        rule: Option<String>,
+    ) -> bool {
         self.record_async_inner(
             timestamp_ms,
             actor_id,
@@ -155,7 +201,7 @@ impl AuditLog {
             rule,
             true,
         )
-        .await;
+        .await
     }
 
     /// Enqueues one read-only allowed protocol audit record into the durable control-store
@@ -176,18 +222,20 @@ impl AuditLog {
         error_code: Option<ErrorCode>,
         rule: Option<String>,
     ) {
-        self.record_async_inner(
-            timestamp_ms,
-            actor_id,
-            role,
-            surface,
-            method,
-            allowed,
-            error_code,
-            rule,
-            false,
-        )
-        .await;
+        // best-effort: buffered read-only audit records flush in the background.
+        let _ = self
+            .record_async_inner(
+                timestamp_ms,
+                actor_id,
+                role,
+                surface,
+                method,
+                allowed,
+                error_code,
+                rule,
+                false,
+            )
+            .await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -202,7 +250,7 @@ impl AuditLog {
         error_code: Option<ErrorCode>,
         rule: Option<String>,
         wait_durable: bool,
-    ) {
+    ) -> bool {
         let db = &self.store;
         let rec = AuditRecord {
             seq: 0,
@@ -216,11 +264,11 @@ impl AuditLog {
             rule,
         };
         let Ok(detail_json) = serde_json::to_string(&rec) else {
-            return;
+            return false;
         };
         let (rx, spawn_flusher) = {
             let Ok(mut q) = self.group_queue.lock() else {
-                return;
+                return false;
             };
             let must_wait = wait_durable || q.pending.len() >= MAX_BUFFERED_AUDIT_ROWS;
             let (tx, rx) = if must_wait {
@@ -255,8 +303,9 @@ impl AuditLog {
             );
         }
         if let Some(rx) = rx {
-            // best-effort: await durable group-commit confirmation before returning RPC response.
-            let _ = rx.await;
+            rx.await.unwrap_or(false)
+        } else {
+            true
         }
     }
 
@@ -270,14 +319,21 @@ impl AuditLog {
     /// Asynchronously awaits durability for all audit entries queued at the time of the call
     /// without parking a blocking pool thread or starving under continuous concurrent traffic.
     pub async fn flush_async(&self) {
+        // best-effort: store errors leave failed rows retained for the next flush attempt.
+        let _ = self.flush_async_checked().await;
+    }
+
+    /// Asynchronously flushes queued audit rows, returning `true` when durable or `false`
+    /// when a store error occurred (leaving failed rows queued for retry).
+    pub async fn flush_async_checked(&self) -> bool {
         let db = &self.store;
         let (rx, spawn_flusher) = {
             let Ok(mut q) = self.group_queue.lock() else {
-                return;
+                return false;
             };
             let target = q.enqueued_seq;
             if q.committed_seq >= target || (!q.flushing && q.pending.is_empty()) {
-                return;
+                return true;
             }
             let (tx, rx) = tokio::sync::oneshot::channel();
             q.flush_waiters.push((target, tx));
@@ -296,8 +352,7 @@ impl AuditLog {
                 Arc::clone(&self.flushed_cv),
             );
         }
-        // best-effort: await point-in-time audit durability barrier before export/backup/shutdown.
-        let _ = rx.await;
+        rx.await.unwrap_or(false)
     }
 
     /// Records one protocol command execution or rejection.
@@ -414,9 +469,9 @@ impl AuditLog {
 }
 
 fn take_ready_waiters(
-    waiters: &mut Vec<(u64, tokio::sync::oneshot::Sender<()>)>,
+    waiters: &mut Vec<(u64, tokio::sync::oneshot::Sender<bool>)>,
     committed_seq: u64,
-) -> Vec<tokio::sync::oneshot::Sender<()>> {
+) -> Vec<tokio::sync::oneshot::Sender<bool>> {
     let mut ready = Vec::new();
     let mut i = 0;
     while i < waiters.len() {
@@ -427,6 +482,40 @@ fn take_ready_waiters(
         }
     }
     ready
+}
+
+fn requeue_failed_audit_rows_and_collect_waiters(
+    q: &mut AuditGroupQueue,
+    failed_rows: Vec<(i64, String, String, String)>,
+) -> Vec<tokio::sync::oneshot::Sender<bool>> {
+    q.fail_epoch = q.fail_epoch.saturating_add(1);
+    let mut waiters_to_fail: Vec<tokio::sync::oneshot::Sender<bool>> =
+        std::mem::take(&mut q.flush_waiters)
+            .into_iter()
+            .map(|(_, done)| done)
+            .collect();
+    let existing = std::mem::take(&mut q.pending);
+    let mut combined = Vec::with_capacity(failed_rows.len().saturating_add(existing.len()));
+    for row in failed_rows {
+        combined.push(PendingAuditItem { row, done: None });
+    }
+    for mut item in existing {
+        // Wake concurrent callers parked on `record_async` so they never deadlock when
+        // the flusher exits after a store error, while retaining their rows for retry.
+        if let Some(done) = item.done.take() {
+            waiters_to_fail.push(done);
+        }
+        combined.push(item);
+    }
+    if combined.len() > MAX_RETAINED_FAILED_AUDIT_ROWS {
+        let drop_count = combined
+            .len()
+            .saturating_sub(MAX_RETAINED_FAILED_AUDIT_ROWS);
+        combined.drain(0..drop_count);
+    }
+    q.pending = combined;
+    q.flushing = false;
+    waiters_to_fail
 }
 
 fn spawn_flusher_task(
@@ -452,13 +541,13 @@ fn spawn_flusher_task(
                 drop(q);
                 for (_, done) in ready {
                     // best-effort: wake flush waiters once the queue is fully drained.
-                    let _ = done.send(());
+                    let _ = done.send(true);
                 }
                 break;
             }
             (std::mem::take(&mut q.pending), q.enqueued_seq)
         };
-        let committed_ok = commit_audit_batch(&db_arc, batch);
+        let (committed_ok, failed_rows) = commit_audit_batch(&db_arc, batch);
         let ready = {
             let Ok(mut q) = queue_arc.lock() else {
                 break;
@@ -470,32 +559,32 @@ fn spawn_flusher_task(
                 cv_arc.notify_all();
                 ready
             } else {
-                // Do not advance `committed_seq` on durable store failure; wake flush waiters
-                // and terminate this flusher pass so callers do not deadlock.
-                let ready: Vec<tokio::sync::oneshot::Sender<()>> =
-                    std::mem::take(&mut q.flush_waiters)
-                        .into_iter()
-                        .map(|(_, done)| done)
-                        .collect();
-                q.flushing = false;
+                // Retain failed rows at the front of `pending`, wake all flush waiters and
+                // concurrently-arrived `record_async` waiters with `false` so nothing deadlocks,
+                // and terminate this flusher pass without advancing `committed_seq`.
+                let waiters_to_fail =
+                    requeue_failed_audit_rows_and_collect_waiters(&mut q, failed_rows);
                 guard.disarm();
                 cv_arc.notify_all();
                 drop(q);
-                for done in ready {
-                    // best-effort: unblock flush waiters after store error.
-                    let _ = done.send(());
+                for done in waiters_to_fail {
+                    // best-effort: report durable store error to all parked callers.
+                    let _ = done.send(false);
                 }
                 break;
             }
         };
         for done in ready {
             // best-effort: wake async flush barrier whose target sequence is now durable.
-            let _ = done.send(());
+            let _ = done.send(true);
         }
     });
 }
 
-fn commit_audit_batch(db: &Arc<ControlStore>, batch: Vec<PendingAuditItem>) -> bool {
+fn commit_audit_batch(
+    db: &Arc<ControlStore>,
+    batch: Vec<PendingAuditItem>,
+) -> (bool, Vec<(i64, String, String, String)>) {
     let mut rows = Vec::with_capacity(batch.len());
     let mut waiters = Vec::with_capacity(batch.len());
     for item in batch {
@@ -516,10 +605,14 @@ fn commit_audit_batch(db: &Arc<ControlStore>, batch: Vec<PendingAuditItem>) -> b
         }
     };
     for done in waiters {
-        // best-effort: wake caller waiting on durable audit commit.
-        let _ = done.send(());
+        // best-effort: report durable commit outcome to caller waiting on this batch.
+        let _ = done.send(committed_ok);
     }
-    committed_ok
+    if committed_ok {
+        (true, Vec::new())
+    } else {
+        (false, rows)
+    }
 }
 
 fn flush_non_blocking(
@@ -543,28 +636,27 @@ fn flush_non_blocking(
         cv: Arc::clone(cv),
         armed: true,
     };
-    let committed_ok = commit_audit_batch(db, batch);
+    let (committed_ok, failed_rows) = commit_audit_batch(db, batch);
 
     let Ok(mut next_q) = queue.lock() else {
         return;
     };
-    let ready: Vec<tokio::sync::oneshot::Sender<()>> = if committed_ok {
+    let (ready, outcome): (Vec<tokio::sync::oneshot::Sender<bool>>, bool) = if committed_ok {
         next_q.committed_seq = next_q.committed_seq.max(batch_max_seq);
         let committed = next_q.committed_seq;
-        take_ready_waiters(&mut next_q.flush_waiters, committed)
+        let ready = take_ready_waiters(&mut next_q.flush_waiters, committed);
+        next_q.flushing = false;
+        (ready, true)
     } else {
-        std::mem::take(&mut next_q.flush_waiters)
-            .into_iter()
-            .map(|(_, done)| done)
-            .collect()
+        let waiters = requeue_failed_audit_rows_and_collect_waiters(&mut next_q, failed_rows);
+        (waiters, false)
     };
-    next_q.flushing = false;
     guard.disarm();
     cv.notify_all();
     drop(next_q);
     for done in ready {
-        // best-effort: wake async flush waiters after non-blocking drain.
-        let _ = done.send(());
+        // best-effort: wake async waiters after non-blocking drain.
+        let _ = done.send(outcome);
     }
 }
 
@@ -573,13 +665,14 @@ fn flush_store(db: &Arc<ControlStore>, queue: &Arc<Mutex<AuditGroupQueue>>, cv: 
         return;
     };
     let target = q.enqueued_seq;
+    let start_fail_epoch = q.fail_epoch;
     while q.committed_seq < target {
         if q.flushing {
             let Ok(next) = cv.wait(q) else {
                 return;
             };
             q = next;
-            if !q.flushing && q.pending.is_empty() && q.committed_seq < target {
+            if !q.flushing && q.fail_epoch != start_fail_epoch && q.committed_seq < target {
                 // Background flusher stopped after a durable store error without advancing committed_seq.
                 return;
             }
@@ -598,28 +691,27 @@ fn flush_store(db: &Arc<ControlStore>, queue: &Arc<Mutex<AuditGroupQueue>>, cv: 
             cv: Arc::clone(cv),
             armed: true,
         };
-        let committed_ok = commit_audit_batch(db, batch);
+        let (committed_ok, failed_rows) = commit_audit_batch(db, batch);
 
         let Ok(mut next_q) = queue.lock() else {
             return;
         };
-        let ready: Vec<tokio::sync::oneshot::Sender<()>> = if committed_ok {
+        let (ready, outcome): (Vec<tokio::sync::oneshot::Sender<bool>>, bool) = if committed_ok {
             next_q.committed_seq = next_q.committed_seq.max(batch_max_seq);
             let committed = next_q.committed_seq;
-            take_ready_waiters(&mut next_q.flush_waiters, committed)
+            let ready = take_ready_waiters(&mut next_q.flush_waiters, committed);
+            next_q.flushing = false;
+            (ready, true)
         } else {
-            std::mem::take(&mut next_q.flush_waiters)
-                .into_iter()
-                .map(|(_, done)| done)
-                .collect()
+            let waiters = requeue_failed_audit_rows_and_collect_waiters(&mut next_q, failed_rows);
+            (waiters, false)
         };
-        next_q.flushing = false;
         guard.disarm();
         cv.notify_all();
         drop(next_q);
         for done in ready {
-            // best-effort: wake async flush waiters satisfied by this synchronous flush batch.
-            let _ = done.send(());
+            // best-effort: wake async waiters satisfied by this synchronous flush batch.
+            let _ = done.send(outcome);
         }
         if !committed_ok {
             return;
@@ -857,6 +949,78 @@ mod tests {
         assert!(
             page.records.iter().any(|r| r.actor_id == "ok-actor"),
             "valid rows after corrupt rows must still export cleanly"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn audit_store_error_retains_rows_and_never_deadlocks_concurrent_waiters() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("audit-fail.db");
+        let store = Arc::new(ControlStore::open_sqlite(&db_path).unwrap());
+        let audit = Arc::new(AuditLog::with_store(Arc::clone(&store)));
+
+        // Inject a transient SQLite failure on `audit` inserts.
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_audit_insert BEFORE INSERT ON audit
+             BEGIN SELECT RAISE(ABORT, 'simulated transient disk error'); END;",
+        )
+        .unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(16));
+        let mut handles = Vec::with_capacity(16);
+        for i in 0..16i64 {
+            let log = Arc::clone(&audit);
+            let b = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                log.record_async_checked(
+                    1_700_000_000_100 + i,
+                    &format!("actor-{i}"),
+                    Role::Admin,
+                    Surface::Cli,
+                    "policy.save",
+                    true,
+                    None,
+                    None,
+                )
+                .await
+            }));
+        }
+
+        // Every concurrent waiter MUST complete promptly with `false` (zero deadlock).
+        let results = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                out.push(h.await.unwrap());
+            }
+            out
+        })
+        .await
+        .expect("concurrent audit waiters must never deadlock when store commit fails");
+        assert!(
+            results.iter().all(|&ok| !ok),
+            "failed commit must report false rather than false success: {results:?}"
+        );
+
+        // Clear transient outage and flush: ALL 16 retained rows MUST persist durably!
+        conn.execute_batch("DROP TRIGGER fail_audit_insert;")
+            .unwrap();
+        assert!(
+            audit.flush_async_checked().await,
+            "subsequent flush after recovery must succeed"
+        );
+        let exported = audit
+            .export_async(&AuditExportParams {
+                since_seq: Some(0),
+                limit: Some(64),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            exported.records.len(),
+            16,
+            "all 16 failed audit rows must be retained and committed upon recovery"
         );
     }
 }

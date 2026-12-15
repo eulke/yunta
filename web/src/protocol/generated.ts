@@ -2260,6 +2260,7 @@ export type SubscriptionEvent = {
   topic: string;
 } | {
   kind: "merge_queue_changed";
+  project_id?: string | null | undefined;
   status: MergeQueueStatusView;
   topic: string;
 } | {

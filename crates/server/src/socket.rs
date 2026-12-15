@@ -741,7 +741,11 @@ async fn bind_unix_listener_atomic_0600(
                         return Err(err);
                     }
                     let rename_res = tokio::fs::rename(&stage_sock, socket_path).await;
-                    // best-effort: remove empty private staging directory after atomic rename.
+                    if rename_res.is_err() {
+                        // best-effort: unlink staged socket before removing staging directory.
+                        let _ = tokio::fs::remove_file(&stage_sock).await;
+                    }
+                    // best-effort: remove private staging directory after atomic rename or error.
                     let _ = tokio::fs::remove_dir(&stage_dir).await;
                     rename_res?;
                     return Ok(listener);

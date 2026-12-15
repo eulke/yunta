@@ -396,6 +396,8 @@ pub enum SubscriptionEvent {
     /// Merge queue status snapshot update on `merge_queue`.
     MergeQueueChanged {
         topic: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
         status: crate::methods::MergeQueueStatusView,
     },
     /// Multi-repository initiative state update on `initiatives`.

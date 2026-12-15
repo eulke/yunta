@@ -17,7 +17,7 @@ use crate::confinement::ProxyEndpoint;
 /// Fixed safe base environment variables copied or synthesized for every session.
 const BASE_VARS: &[&str] = &["HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM"];
 
-/// Prefixes of credential-shaped environment variables blocked from `env.pass`.
+/// Prefixes of credential-shaped or daemon-control environment variables blocked from `env.pass`.
 const SECRET_PREFIXES: &[&str] = &[
     "AWS_",
     "GH_",
@@ -29,16 +29,35 @@ const SECRET_PREFIXES: &[&str] = &[
     "GITLAB_",
     "STRIPE_",
     "NPM_",
+    "YUNTA_",
+    "PG",
+    "DATABASE_",
+    "POSTGRES_",
+    "REDIS_",
+    "S3_",
+    "LD_",
+    "DYLD_",
 ];
 
 /// Suffixes of credential-shaped environment variables blocked from `env.pass`.
-const SECRET_SUFFIXES: &[&str] = &["_TOKEN", "_KEY", "_SECRET", "_PASSWORD", "_CREDENTIAL"];
+const SECRET_SUFFIXES: &[&str] = &[
+    "_TOKEN",
+    "_KEY",
+    "_SECRET",
+    "_PASSWORD",
+    "_CREDENTIAL",
+    "_URL",
+    "_DSN",
+    "_AUTH",
+    "_CERT",
+];
 
-/// Returns `true` if `name` looks like a secret variable that must never flow through `env.pass`.
+/// Returns `true` if `name` looks like a secret or sensitive daemon variable that must never flow through `env.pass`.
 pub fn is_secret_shaped_var(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     SECRET_PREFIXES.iter().any(|p| upper.starts_with(p))
         || SECRET_SUFFIXES.iter().any(|s| upper.ends_with(s))
+        || upper.contains("_PRIVATE")
 }
 
 /// Inputs used to construct a clean from-scratch session environment.

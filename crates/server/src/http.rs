@@ -830,8 +830,15 @@ async fn handle_blob_put(
             b"{\"error\":\"blob SHA-256 digest mismatch\"}",
         );
     }
-    match disp.engine().blobs().put(&buf, effective_max) {
-        Ok(_) => StatusCode::OK.into_response(),
+    let blobs = Arc::clone(disp.engine().blobs());
+    let put_res = tokio::task::spawn_blocking(move || blobs.put(&buf, effective_max)).await;
+    match put_res {
+        Ok(Ok(_)) => StatusCode::OK.into_response(),
+        Ok(Err(err)) => {
+            let payload =
+                serde_json::to_vec(&json!({ "error": err.to_string() })).unwrap_or_default();
+            json_vec_response(StatusCode::INTERNAL_SERVER_ERROR, payload)
+        }
         Err(err) => {
             let payload =
                 serde_json::to_vec(&json!({ "error": err.to_string() })).unwrap_or_default();
@@ -884,14 +891,16 @@ async fn handle_blob_get(
         let payload = serde_json::to_vec(&err).unwrap_or_default();
         return json_vec_response(StatusCode::FORBIDDEN, payload);
     }
-    match disp.engine().blobs().get(&digest) {
-        Ok(bytes) => Response::builder()
+    let blobs = Arc::clone(disp.engine().blobs());
+    let get_res = tokio::task::spawn_blocking(move || blobs.get(&digest)).await;
+    match get_res {
+        Ok(Ok(bytes)) => Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/octet-stream")
             .header(CACHE_CONTROL, "no-store")
             .body(Body::from(bytes))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        Err(_) => not_found_response(),
+        Ok(Err(_)) | Err(_) => not_found_response(),
     }
 }
 
@@ -933,28 +942,21 @@ async fn handle_metrics(
             b"{\"error\":\"caller role is not authorized to read /metrics\"}",
         );
     }
-    let active_policy = disp.policy().active_policy();
-    if active_policy.as_ref().is_some_and(|p| !p.metrics_allowed) {
-        return json_bytes_response(
-            StatusCode::FORBIDDEN,
-            b"{\"error\":\"metrics disabled by organization policy\"}",
-        );
+    match disp.render_openmetrics_for_auth(&auth) {
+        Ok(text) => Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, OPENMETRICS_CONTENT_TYPE)
+            .body(Body::from(text))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Err(err) => {
+            let status = match err.code {
+                yunta_protocol::error::ErrorCode::NotFound => StatusCode::NOT_FOUND,
+                _ => StatusCode::FORBIDDEN,
+            };
+            let payload = serde_json::to_vec(&err).unwrap_or_default();
+            json_vec_response(status, payload)
+        }
     }
-    let allow_opt_out = active_policy
-        .as_ref()
-        .is_none_or(|p| p.metrics_allow_project_opt_out);
-    if allow_opt_out && !disp.engine().load_config().metrics_enabled {
-        return json_bytes_response(
-            StatusCode::FORBIDDEN,
-            b"{\"error\":\"metrics disabled by project configuration\"}",
-        );
-    }
-    let text = disp.render_openmetrics();
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, OPENMETRICS_CONTENT_TYPE)
-        .body(Body::from(text))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn handle_jwks(

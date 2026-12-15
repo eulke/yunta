@@ -907,32 +907,59 @@ impl SqliteStore {
         Ok(u64::try_from(seq).unwrap_or(1))
     }
 
+    /// Lists persisted learning signals after `since_seq` ordered by `signal_seq ASC`,
+    /// optionally filtering by `project_id` in SQL BEFORE `LIMIT` so busy tenants cannot starve others.
+    pub fn list_learning_signals_for_project(
+        &self,
+        project_id: Option<&str>,
+        since_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<yunta_domain::learning::LearningSignal>, StoreError> {
+        let conn = self.lock()?;
+        let since_i = i64::try_from(since_seq).unwrap_or(i64::MAX);
+        let limit_i = i64::try_from(limit).unwrap_or(200);
+        let mut out = Vec::new();
+        if let Some(proj) = project_id {
+            let mut stmt = conn.prepare_cached(
+                "SELECT signal_seq, body_json FROM learning_events
+                 WHERE signal_seq > ?1
+                   AND json_extract(body_json, '$.project_id') = ?2
+                 ORDER BY signal_seq ASC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![since_i, proj, limit_i], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (seq_i, raw) = row?;
+                let mut sig: yunta_domain::learning::LearningSignal = serde_json::from_str(&raw)?;
+                sig.signal_seq = u64::try_from(seq_i).unwrap_or(0);
+                out.push(sig);
+            }
+        } else {
+            let mut stmt = conn.prepare_cached(
+                "SELECT signal_seq, body_json FROM learning_events
+                 WHERE signal_seq > ?1 ORDER BY signal_seq ASC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![since_i, limit_i], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (seq_i, raw) = row?;
+                let mut sig: yunta_domain::learning::LearningSignal = serde_json::from_str(&raw)?;
+                sig.signal_seq = u64::try_from(seq_i).unwrap_or(0);
+                out.push(sig);
+            }
+        }
+        Ok(out)
+    }
+
     /// Lists persisted learning signals after `since_seq` ordered by `signal_seq ASC`.
     pub fn list_learning_signals(
         &self,
         since_seq: u64,
         limit: usize,
     ) -> Result<Vec<yunta_domain::learning::LearningSignal>, StoreError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT signal_seq, body_json FROM learning_events
-             WHERE signal_seq > ?1 ORDER BY signal_seq ASC LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(
-            params![
-                i64::try_from(since_seq).unwrap_or(i64::MAX),
-                i64::try_from(limit).unwrap_or(200)
-            ],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-        )?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (seq_i, raw) = row?;
-            let mut sig: yunta_domain::learning::LearningSignal = serde_json::from_str(&raw)?;
-            sig.signal_seq = u64::try_from(seq_i).unwrap_or(0);
-            out.push(sig);
-        }
-        Ok(out)
+        self.list_learning_signals_for_project(None, since_seq, limit)
     }
 
     /// Deletes all `learning_events` rows referencing `run_id`, returning rows purged.
@@ -1227,7 +1254,7 @@ impl SqliteStore {
                 COALESCE(SUM(r.estimated_cost_cents), 0)
              FROM runs r
              LEFT JOIN run_starters rs ON rs.run_id = r.run_id
-             WHERE COALESCE(NULLIF(rs.project_id, ''), r.project_id) = ?1",
+             WHERE COALESCE(NULLIF(rs.project_id, ''), NULLIF(NULLIF(r.project_id, ''), '01J00000000000000000000000'), 'default') = ?1",
             )?
             .query_row([proj], map_agg)?
         } else {
@@ -1264,7 +1291,7 @@ impl SqliteStore {
                      FROM runs r
                      LEFT JOIN run_starters rs ON rs.run_id = r.run_id
                      WHERE r.status = 'finished'
-                       AND COALESCE(NULLIF(rs.project_id, ''), r.project_id) = ?1",
+                       AND COALESCE(NULLIF(rs.project_id, ''), NULLIF(NULLIF(r.project_id, ''), '01J00000000000000000000000'), 'default') = ?1",
                 )?;
                 let mut rows = stmt.query([proj])?;
                 while let Some(row) = rows.next()? {

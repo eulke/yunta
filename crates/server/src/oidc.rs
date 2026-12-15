@@ -205,7 +205,12 @@ impl OidcVerifier {
     /// Creates an [`OidcVerifier`] that discovers and caches keys from `config.issuer`.
     pub fn new(config: OidcConfig) -> Result<Self, ProtocolError> {
         let allow_loopback = issuer_is_loopback(&config.issuer);
-        let http = build_oidc_http_client(config.ca_cert_pem.as_deref(), allow_loopback)?;
+        let issuer_host_name = issuer_host(&config.issuer);
+        let http = build_oidc_http_client(
+            config.ca_cert_pem.as_deref(),
+            allow_loopback,
+            issuer_host_name,
+        )?;
         Ok(Self {
             config,
             http,
@@ -217,7 +222,12 @@ impl OidcVerifier {
     /// Creates an [`OidcVerifier`] backed by a static in-memory JWK set (for deterministic tests).
     pub fn with_static_jwks(config: OidcConfig, keys: Vec<Jwk>) -> Result<Self, ProtocolError> {
         let allow_loopback = issuer_is_loopback(&config.issuer);
-        let http = build_oidc_http_client(config.ca_cert_pem.as_deref(), allow_loopback)?;
+        let issuer_host_name = issuer_host(&config.issuer);
+        let http = build_oidc_http_client(
+            config.ca_cert_pem.as_deref(),
+            allow_loopback,
+            issuer_host_name,
+        )?;
         Ok(Self {
             config,
             http,
@@ -713,11 +723,33 @@ fn issuer_is_loopback(issuer: &str) -> bool {
     }
 }
 
-fn is_oidc_ip_forbidden(ip: IpAddr, allow_loopback: bool) -> bool {
+fn issuer_host(issuer: &str) -> Option<String> {
+    Url::parse(issuer.trim()).ok().and_then(|u| {
+        u.host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+    })
+}
+
+fn oidc_allow_private_env() -> bool {
+    std::env::var("YUNTA_OIDC_ALLOW_PRIVATE")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn is_rfc1918_or_ula_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private(),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+fn is_oidc_ip_forbidden(ip: IpAddr, allow_loopback: bool, allow_private: bool) -> bool {
     if is_cloud_metadata_ip(ip) {
         return true;
     }
     if allow_loopback && ip.is_loopback() {
+        return false;
+    }
+    if allow_private && is_rfc1918_or_ula_ip(ip) {
         return false;
     }
     is_non_global_ip(ip)
@@ -746,15 +778,24 @@ fn validate_oidc_endpoint_url(
         ));
     }
     let allow_loopback = issuer_is_loopback(issuer);
+    let parsed_host = parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase());
+    let same_host_as_issuer = parsed_host.is_some() && parsed_host == issuer_host(issuer);
+    let allow_private = same_host_as_issuer || oidc_allow_private_env();
     match parsed.host() {
-        Some(Host::Ipv4(v4)) if is_oidc_ip_forbidden(IpAddr::V4(v4), allow_loopback) => {
+        Some(Host::Ipv4(v4))
+            if is_oidc_ip_forbidden(IpAddr::V4(v4), allow_loopback, allow_private) =>
+        {
             return Err(ProtocolError::new(
                 ErrorCode::Unavailable,
                 Some("oidc_ssrf_blocked"),
                 format!("OIDC `{field}` URL `{trimmed}` resolves to forbidden IP `{v4}`"),
             ));
         }
-        Some(Host::Ipv6(v6)) if is_oidc_ip_forbidden(IpAddr::V6(v6), allow_loopback) => {
+        Some(Host::Ipv6(v6))
+            if is_oidc_ip_forbidden(IpAddr::V6(v6), allow_loopback, allow_private) =>
+        {
             return Err(ProtocolError::new(
                 ErrorCode::Unavailable,
                 Some("oidc_ssrf_blocked"),
@@ -768,7 +809,7 @@ fn validate_oidc_endpoint_url(
                 || (!allow_loopback
                     && (lower == "localhost"
                         || lower.ends_with(".localhost")
-                        || lower.ends_with(".local")))
+                        || (!allow_private && lower.ends_with(".local"))))
             {
                 return Err(ProtocolError::new(
                     ErrorCode::Unavailable,
@@ -784,12 +825,17 @@ fn validate_oidc_endpoint_url(
 
 struct OidcSsrfDnsResolver {
     allow_loopback: bool,
+    issuer_host: Option<String>,
+    allow_private_env: bool,
 }
 
 impl reqwest::dns::Resolve for OidcSsrfDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let allow_loopback = self.allow_loopback;
         let host = name.as_str().to_string();
+        let norm_host = host.trim_end_matches('.').to_ascii_lowercase();
+        let allow_private =
+            self.allow_private_env || self.issuer_host.as_deref() == Some(norm_host.as_str());
         Box::pin(async move {
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await
@@ -798,7 +844,7 @@ impl reqwest::dns::Resolve for OidcSsrfDnsResolver {
             let mut filtered = Vec::with_capacity(addrs.len());
             for addr in addrs {
                 let ip = addr.ip();
-                if is_oidc_ip_forbidden(ip, allow_loopback) {
+                if is_oidc_ip_forbidden(ip, allow_loopback, allow_private) {
                     return Err(Box::new(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         format!("OIDC host `{host}` resolved to blocked IP `{ip}`"),
@@ -823,13 +869,18 @@ impl reqwest::dns::Resolve for OidcSsrfDnsResolver {
 fn build_oidc_http_client(
     ca_pem: Option<&[u8]>,
     allow_loopback: bool,
+    issuer_host: Option<String>,
 ) -> Result<reqwest::Client, ProtocolError> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(OIDC_HTTP_TIMEOUT_SECS))
         .timeout(Duration::from_secs(OIDC_HTTP_TIMEOUT_SECS))
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
-        .dns_resolver(Arc::new(OidcSsrfDnsResolver { allow_loopback }));
+        .dns_resolver(Arc::new(OidcSsrfDnsResolver {
+            allow_loopback,
+            issuer_host,
+            allow_private_env: oidc_allow_private_env(),
+        }));
     if let Some(pem) = ca_pem {
         let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|err| {
             ProtocolError::invalid(
@@ -904,5 +955,37 @@ mod tests {
                 .as_deref(),
             Some("oidc_ssrf_blocked")
         );
+        // Operator-configured private RFC 1918 corporate IdP works on its own host, while
+        // still rejecting redirects/jwks_uri to OTHER private hosts or cloud metadata.
+        let corp_issuer = "https://10.20.30.40/oidc";
+        assert!(validate_oidc_endpoint_url(
+            "https://10.20.30.40/oidc/jwks.json",
+            corp_issuer,
+            "jwks_uri"
+        )
+        .is_ok());
+        assert_eq!(
+            validate_oidc_endpoint_url("https://10.20.30.99/jwks.json", corp_issuer, "jwks_uri")
+                .unwrap_err()
+                .rule
+                .as_deref(),
+            Some("oidc_ssrf_blocked")
+        );
+        assert_eq!(
+            validate_oidc_endpoint_url(
+                "https://169.254.169.254/latest/meta-data",
+                corp_issuer,
+                "jwks_uri"
+            )
+            .unwrap_err()
+            .rule
+            .as_deref(),
+            Some("oidc_ssrf_blocked")
+        );
+        assert!(is_oidc_ip_forbidden(
+            IpAddr::V4(std::net::Ipv4Addr::new(169, 254, 169, 254)),
+            true,
+            true
+        ));
     }
 }

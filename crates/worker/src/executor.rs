@@ -404,10 +404,33 @@ fn build_worker_confinement(
         secrets: &empty,
         proxy: None,
     });
-    let project_cfg = std::fs::read_to_string(workspace_dir.join(".yunta/config.yaml"))
-        .ok()
-        .and_then(|raw| parse_config(&raw, ConfigScope::Project).ok())
-        .map(|layer| layer.config);
+    let yunta_dir = workspace_dir.join(".yunta");
+    let cfg_path = yunta_dir.join("config.yaml");
+    let cfg_safe = !std::fs::symlink_metadata(&yunta_dir).is_ok_and(|m| m.file_type().is_symlink())
+        && !std::fs::symlink_metadata(&cfg_path).is_ok_and(|m| m.file_type().is_symlink());
+    let project_cfg = if cfg_safe {
+        match std::fs::read_to_string(&cfg_path) {
+            Ok(raw) => match parse_config(&raw, ConfigScope::Project) {
+                Ok(layer) => Some(layer.config),
+                Err(err) => {
+                    tracing::warn!(
+                        path = %cfg_path.display(),
+                        rule = %err.rule,
+                        "worker ignoring invalid project config while building confinement: {}",
+                        err.message
+                    );
+                    None
+                }
+            },
+            Err(_) => None,
+        }
+    } else {
+        tracing::warn!(
+            path = %cfg_path.display(),
+            "worker ignoring symlinked `.yunta/config.yaml` while building confinement"
+        );
+        None
+    };
 
     let mut protected_set: BTreeSet<PathBuf> = BTreeSet::new();
     for fixed in [".yunta", ".git", "AGENTS.md", "CLAUDE.md"] {
@@ -466,7 +489,7 @@ fn build_worker_confinement(
     let protected: Vec<PathBuf> = protected_set.into_iter().collect();
     let unreadable = std::env::var_os("HOME")
         .map(PathBuf::from)
-        .filter(|h| h != session_home && !workspace_dir.starts_with(h))
+        .filter(|h| h != session_home && h != workspace_dir)
         .into_iter()
         .collect();
     Confinement {

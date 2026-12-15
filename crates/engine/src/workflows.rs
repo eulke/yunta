@@ -66,6 +66,76 @@ pub fn is_unsafe_implicit_init_root(project_root: &Path, person_root: &Path) -> 
     home_from_dirs.as_deref() == Some(canonical_root.as_path())
 }
 
+/// Verifies that every existing path component from `base` through `rel_components`
+/// is free of symlinks and resolves strictly inside canonical `base`.
+///
+/// Must run before reading, creating, writing, or deleting inside an untrusted
+/// repository's `.yunta/` tree so committed symlinks cannot escape `project_root`.
+pub fn ensure_no_symlink_escape_under(
+    base: &Path,
+    rel_components: &[&str],
+) -> Result<PathBuf, ProtocolError> {
+    let canon_base = std::fs::canonicalize(base).map_err(|e| {
+        ProtocolError::new(
+            ErrorCode::Internal,
+            Some("io"),
+            format!("canonicalize root `{}`: {e}", base.display()),
+        )
+    })?;
+    let mut cur = canon_base.clone();
+    for seg in rel_components {
+        if seg.is_empty()
+            || *seg == "."
+            || *seg == ".."
+            || seg.contains('/')
+            || seg.contains('\\')
+            || seg.contains('\0')
+        {
+            return Err(ProtocolError::invalid(
+                "path_escape",
+                format!("invalid path segment `{seg}`"),
+            ));
+        }
+        cur = cur.join(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(ProtocolError::refused(
+                        "path_symlink",
+                        format!("path `{}` must not be a symlink", cur.display()),
+                    ));
+                }
+                let canon_cur = std::fs::canonicalize(&cur).map_err(|e| {
+                    ProtocolError::new(
+                        ErrorCode::Internal,
+                        Some("io"),
+                        format!("canonicalize `{}`: {e}", cur.display()),
+                    )
+                })?;
+                if !canon_cur.starts_with(&canon_base) {
+                    return Err(ProtocolError::refused(
+                        "path_escape",
+                        format!(
+                            "path `{}` escapes `{}`",
+                            cur.display(),
+                            canon_base.display()
+                        ),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("io"),
+                    format!("inspect `{}`: {err}", cur.display()),
+                ));
+            }
+        }
+    }
+    Ok(cur)
+}
+
 struct CachedWorkflow {
     raw: Vec<u8>,
     source: String,
@@ -143,12 +213,13 @@ impl WorkflowStore {
             &read_allow,
         );
 
-        let yunta_dir = self.project_root.join(".yunta");
-        let cfg_path = yunta_dir.join("config.yaml");
         let wrote_config = if dry_run {
             false
         } else {
-            let wf_dir = yunta_dir.join("workflows");
+            let wf_dir =
+                ensure_no_symlink_escape_under(&self.project_root, &[".yunta", "workflows"])?;
+            let cfg_path =
+                ensure_no_symlink_escape_under(&self.project_root, &[".yunta", "config.yaml"])?;
             std::fs::create_dir_all(&wf_dir).map_err(|e| {
                 ProtocolError::new(
                     ErrorCode::Internal,
@@ -201,10 +272,12 @@ impl WorkflowStore {
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
 
-        let mut roots = vec![(
-            self.project_root.join(".yunta/workflows"),
-            WorkflowPlace::Project,
-        )];
+        let mut roots = Vec::new();
+        if let Ok(proj_wf_dir) =
+            ensure_no_symlink_escape_under(&self.project_root, &[".yunta", "workflows"])
+        {
+            roots.push((proj_wf_dir, WorkflowPlace::Project));
+        }
         if allow_person {
             roots.push((self.person_root.join("workflows"), WorkflowPlace::Person));
         }
@@ -219,6 +292,11 @@ impl WorkflowStore {
             let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
             paths.sort();
             for path in paths {
+                if place == WorkflowPlace::Project
+                    && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    continue;
+                }
                 if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("yaml") {
                     continue;
                 }
@@ -284,15 +362,19 @@ impl WorkflowStore {
     /// Resolves the filesystem path for `(name, place)`.
     pub fn path_for(&self, name: &str, place: &WorkflowPlace) -> Result<PathBuf, ProtocolError> {
         validate_workflow_filename(name)?;
+        let filename = format!("{name}.yaml");
         match place {
-            WorkflowPlace::Project => Ok(self
-                .project_root
-                .join(".yunta/workflows")
-                .join(format!("{name}.yaml"))),
-            WorkflowPlace::Person => Ok(self
-                .person_root
-                .join("workflows")
-                .join(format!("{name}.yaml"))),
+            WorkflowPlace::Project => {
+                if self.project_root.exists() {
+                    ensure_no_symlink_escape_under(
+                        &self.project_root,
+                        &[".yunta", "workflows", &filename],
+                    )
+                } else {
+                    Ok(self.project_root.join(".yunta/workflows").join(filename))
+                }
+            }
+            WorkflowPlace::Person => Ok(self.person_root.join("workflows").join(filename)),
             WorkflowPlace::OtherProject { project } => Err(ProtocolError::refused(
                 "other_project_unavailable",
                 format!("project `{project}` is not registered in this local daemon"),
@@ -846,13 +928,15 @@ impl WorkflowStore {
     /// `~/.yunta/packs` when `allow_person` is `false`.
     fn pack_dirs(&self, allow_person: bool) -> Vec<(WorkflowPlace, PathBuf, String)> {
         let mut out = Vec::new();
-        let mut roots = vec![
-            (
-                self.project_root.join(".yunta/packs"),
-                WorkflowPlace::Project,
-            ),
-            (self.project_root.join("packs"), WorkflowPlace::Project),
-        ];
+        let mut roots = Vec::new();
+        if let Ok(yunta_packs) =
+            ensure_no_symlink_escape_under(&self.project_root, &[".yunta", "packs"])
+        {
+            roots.push((yunta_packs, WorkflowPlace::Project));
+        }
+        if let Ok(repo_packs) = ensure_no_symlink_escape_under(&self.project_root, &["packs"]) {
+            roots.push((repo_packs, WorkflowPlace::Project));
+        }
         if allow_person {
             roots.push((self.person_root.join("packs"), WorkflowPlace::Person));
         }
@@ -866,7 +950,14 @@ impl WorkflowStore {
             let mut dirs: Vec<PathBuf> = entries
                 .flatten()
                 .map(|e| e.path())
-                .filter(|p| p.is_dir())
+                .filter(|p| {
+                    if place == WorkflowPlace::Project
+                        && std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+                    {
+                        return false;
+                    }
+                    p.is_dir()
+                })
                 .collect();
             dirs.sort();
             for pack_dir in dirs {

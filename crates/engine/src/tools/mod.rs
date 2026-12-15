@@ -179,6 +179,9 @@ impl RunToolHandler for KnowledgeRunToolHandler {
     }
 }
 
+/// Callback checking whether a content-addressed blob digest belongs to the active run.
+pub type RunBlobScopeFn = Arc<dyn Fn(&yunta_domain::id::Digest) -> bool + Send + Sync>;
+
 #[cfg(unix)]
 struct RunToolMcpService<B: BlobStore + Send + Sync + 'static> {
     allowed_tools: Arc<Vec<RunTool>>,
@@ -186,6 +189,7 @@ struct RunToolMcpService<B: BlobStore + Send + Sync + 'static> {
     handler: Arc<dyn RunToolHandler>,
     blobs: Arc<B>,
     allowed_digests: Arc<Mutex<BTreeSet<Digest>>>,
+    is_run_blob: Option<RunBlobScopeFn>,
     max_object_bytes: u64,
     inline_limit_bytes: usize,
 }
@@ -199,6 +203,7 @@ impl<B: BlobStore + Send + Sync + 'static> Clone for RunToolMcpService<B> {
             handler: Arc::clone(&self.handler),
             blobs: Arc::clone(&self.blobs),
             allowed_digests: Arc::clone(&self.allowed_digests),
+            is_run_blob: self.is_run_blob.clone(),
             max_object_bytes: self.max_object_bytes,
             inline_limit_bytes: self.inline_limit_bytes,
         }
@@ -232,6 +237,7 @@ impl<B: BlobStore + Send + Sync + 'static> ServerHandler for RunToolMcpService<B
         let handler_dispatch = Arc::clone(&self.handler);
         let blobs_dispatch = Arc::clone(&self.blobs);
         let allowed_digests = Arc::clone(&self.allowed_digests);
+        let is_run_blob = self.is_run_blob.clone();
         let max_object_bytes = self.max_object_bytes;
         let inline_limit_bytes = self.inline_limit_bytes;
         let name_owned = request.name.into_owned();
@@ -247,6 +253,7 @@ impl<B: BlobStore + Send + Sync + 'static> ServerHandler for RunToolMcpService<B
                     &handler_dispatch,
                     blobs_dispatch.as_ref(),
                     &allowed_digests,
+                    is_run_blob.as_ref(),
                     max_object_bytes,
                     inline_limit_bytes,
                 )
@@ -332,6 +339,7 @@ impl RunToolServer {
             handler,
             blobs,
             BTreeSet::new(),
+            None,
             max_object_bytes,
             inline_limit_bytes,
         )
@@ -339,14 +347,18 @@ impl RunToolServer {
     }
 
     /// Binds a Unix-socket MCP tool server offering strictly `allowed_tools` and scoping
-    /// `RunTool::Read` strictly to `initial_run_digests` plus digests produced during this session.
+    /// `RunTool::Read` strictly to `initial_run_digests`, blobs persisted directly by this
+    /// server, and digests authorized by `is_run_blob` (never arbitrary digests echoed in
+    /// untrusted JSON strings).
     #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn bind_scoped<B: BlobStore + Send + Sync + 'static>(
         socket_path: &Path,
         allowed_tools: Vec<RunTool>,
         handler: Arc<dyn RunToolHandler>,
         blobs: Arc<B>,
         initial_run_digests: BTreeSet<Digest>,
+        is_run_blob: Option<RunBlobScopeFn>,
         max_object_bytes: u64,
         inline_limit_bytes: usize,
     ) -> Result<Self, std::io::Error> {
@@ -366,6 +378,7 @@ impl RunToolServer {
             handler,
             blobs,
             allowed_digests: Arc::new(Mutex::new(initial_run_digests)),
+            is_run_blob,
             max_object_bytes,
             inline_limit_bytes,
         };
@@ -449,12 +462,14 @@ impl RunToolServer {
 
     /// Fallback on platforms without Unix domain sockets.
     #[cfg(not(unix))]
+    #[allow(clippy::too_many_arguments)]
     pub async fn bind_scoped<B: BlobStore + Send + Sync + 'static>(
         _socket_path: &Path,
         _allowed_tools: Vec<RunTool>,
         _handler: Arc<dyn RunToolHandler>,
         _blobs: Arc<B>,
         _initial_run_digests: std::collections::BTreeSet<yunta_domain::id::Digest>,
+        _is_run_blob: Option<RunBlobScopeFn>,
         _max_object_bytes: u64,
         _inline_limit_bytes: usize,
     ) -> Result<Self, std::io::Error> {
@@ -521,7 +536,11 @@ async fn bind_unix_socket_atomic_0600(
                         return Err(err);
                     }
                     let rename_res = tokio::fs::rename(&stage_sock, socket_path).await;
-                    // best-effort: remove empty private staging directory after atomic rename.
+                    if rename_res.is_err() {
+                        // best-effort: unlink staged socket before removing staging directory.
+                        let _ = tokio::fs::remove_file(&stage_sock).await;
+                    }
+                    // best-effort: remove private staging directory after atomic rename or error.
                     let _ = tokio::fs::remove_dir(&stage_dir).await;
                     rename_res?;
                     return Ok(listener);
@@ -535,8 +554,8 @@ async fn bind_unix_socket_atomic_0600(
         }
     }
 
-    // Fallback when path length nears OS `sun_path` limit: restrict parent directory if owned
-    // and tighten socket permissions immediately after bind.
+    // Fallback when staged path exceeds OS `sun_path` cap: bind directly and tighten socket
+    // permissions to `0600` immediately after bind.
     let listener = UnixListener::bind(socket_path)?;
     tokio::fs::set_permissions(socket_path, Permissions::from_mode(0o600)).await?;
     Ok(listener)
@@ -551,6 +570,7 @@ fn dispatch_tool_call<B: BlobStore>(
     handler: &Arc<dyn RunToolHandler>,
     blobs: &B,
     allowed_digests: &Mutex<BTreeSet<Digest>>,
+    is_run_blob: Option<&RunBlobScopeFn>,
     max_object_bytes: u64,
     inline_limit_bytes: usize,
 ) -> String {
@@ -568,19 +588,26 @@ fn dispatch_tool_call<B: BlobStore>(
     };
 
     if tool == RunTool::Read {
-        return handle_read_tool(&arguments, blobs, allowed_digests, inline_limit);
+        return handle_read_tool(
+            &arguments,
+            blobs,
+            allowed_digests,
+            is_run_blob,
+            inline_limit,
+        );
     }
 
     match handler.handle(tool, arguments) {
         Ok(val) => {
             let serialized = serde_json::to_string(&val).unwrap_or_default();
             // Store every tool result before answering so `read` can re-read it by digest.
+            // Never scan free-text strings inside `val`: only digests directly written here
+            // or authorized by the engine's run-scoped `object_refs` callback may be read.
             let stored_digest = blobs.put(serialized.as_bytes(), max_object_bytes).ok();
-            if let Ok(mut guard) = allowed_digests.lock() {
-                if let Some(ref d) = stored_digest {
+            if let Some(ref d) = stored_digest {
+                if let Ok(mut guard) = allowed_digests.lock() {
                     guard.insert(d.clone());
                 }
-                collect_digests_from_value(&val, &mut guard);
             }
             let digest = stored_digest.map(|d| d.to_string());
             if serialized.len() <= inline_limit {
@@ -607,34 +634,11 @@ fn dispatch_tool_call<B: BlobStore>(
 }
 
 #[cfg(unix)]
-fn collect_digests_from_value(val: &Value, out: &mut BTreeSet<Digest>) {
-    match val {
-        Value::String(s) => {
-            if s.starts_with("sha256:") {
-                if let Ok(d) = Digest::parse(s) {
-                    out.insert(d);
-                }
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                collect_digests_from_value(item, out);
-            }
-        }
-        Value::Object(map) => {
-            for item in map.values() {
-                collect_digests_from_value(item, out);
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
-    }
-}
-
-#[cfg(unix)]
 fn handle_read_tool<B: BlobStore>(
     arguments: &Value,
     blobs: &B,
     allowed_digests: &Mutex<BTreeSet<Digest>>,
+    is_run_blob: Option<&RunBlobScopeFn>,
     inline_limit: usize,
 ) -> String {
     let digest_str = arguments
@@ -651,7 +655,8 @@ fn handle_read_tool<B: BlobStore>(
     };
     let in_scope = allowed_digests
         .lock()
-        .is_ok_and(|guard| guard.contains(&digest));
+        .is_ok_and(|guard| guard.contains(&digest))
+        || is_run_blob.is_some_and(|check| check(&digest));
     if !in_scope {
         let r = ToolRefusal {
             rule: RuleId::Shape,
@@ -786,6 +791,113 @@ mod tests {
             calls.load(Ordering::SeqCst),
             1,
             "dropped RunToolServer must never execute further tool calls"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_tool_refuses_foreign_digest_echoed_in_untrusted_tool_output() {
+        use yunta_store::blobs::LocalBlobStore;
+
+        use super::*;
+
+        struct EchoDigestHandler {
+            foreign_digest: String,
+        }
+
+        impl RunToolHandler for EchoDigestHandler {
+            fn handle(&self, _tool: RunTool, _arguments: Value) -> Result<Value, ToolRefusal> {
+                Ok(json!({
+                    "findings": [
+                        { "title": self.foreign_digest, "detail": self.foreign_digest }
+                    ]
+                }))
+            }
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let blobs = LocalBlobStore::open(dir.path().join("blobs")).unwrap();
+        let foreign_digest = blobs
+            .put(b"TOP_SECRET_OTHER_TENANT_BLOB", 1024 * 1024)
+            .unwrap();
+        let run_scoped_digest = blobs.put(b"ALLOWED_RUN_BLOB_CONTENT", 1024 * 1024).unwrap();
+        let handler: Arc<dyn RunToolHandler> = Arc::new(EchoDigestHandler {
+            foreign_digest: foreign_digest.to_string(),
+        });
+        let allowed = [RunTool::Findings, RunTool::Read];
+        let allowed_digests = Mutex::new(BTreeSet::new());
+        let expected_scoped = run_scoped_digest.clone();
+        let scope_cb: RunBlobScopeFn = Arc::new(move |d| d == &expected_scoped);
+
+        // Agent echoes foreign digest inside a tool result payload (e.g. `findings` title).
+        let findings_resp_raw = dispatch_tool_call(
+            "findings",
+            json!({}),
+            &allowed,
+            &handler,
+            &blobs,
+            &allowed_digests,
+            Some(&scope_cb),
+            1024 * 1024,
+            DEFAULT_TOOL_OUTPUT_INLINE_BYTES,
+        );
+        let findings_resp: Value = serde_json::from_str(&findings_resp_raw).unwrap();
+        assert_eq!(findings_resp.get("ok").and_then(Value::as_bool), Some(true));
+        let own_result_digest = findings_resp
+            .get("digest")
+            .and_then(Value::as_str)
+            .expect("tool result digest must be returned");
+
+        // Foreign digest echoed in untrusted JSON MUST NOT be authorized for `read`.
+        let foreign_read_raw = dispatch_tool_call(
+            "read",
+            json!({ "digest": foreign_digest.as_str() }),
+            &allowed,
+            &handler,
+            &blobs,
+            &allowed_digests,
+            Some(&scope_cb),
+            1024 * 1024,
+            DEFAULT_TOOL_OUTPUT_INLINE_BYTES,
+        );
+        let foreign_read: Value = serde_json::from_str(&foreign_read_raw).unwrap();
+        assert!(
+            foreign_read.get("refused").is_some(),
+            "RunTool::Read must refuse foreign digest echoed in tool output: {foreign_read}"
+        );
+        assert!(
+            !foreign_read_raw.contains("TOP_SECRET_OTHER_TENANT_BLOB"),
+            "foreign blob content must never leak"
+        );
+
+        // Own tool-result digest and engine-authorized run digest MUST succeed.
+        let own_read_raw = dispatch_tool_call(
+            "read",
+            json!({ "digest": own_result_digest }),
+            &allowed,
+            &handler,
+            &blobs,
+            &allowed_digests,
+            Some(&scope_cb),
+            1024 * 1024,
+            DEFAULT_TOOL_OUTPUT_INLINE_BYTES,
+        );
+        assert!(own_read_raw.contains("\"ok\":true"), "{own_read_raw}");
+
+        let scoped_read_raw = dispatch_tool_call(
+            "read",
+            json!({ "digest": run_scoped_digest.as_str() }),
+            &allowed,
+            &handler,
+            &blobs,
+            &allowed_digests,
+            Some(&scope_cb),
+            1024 * 1024,
+            DEFAULT_TOOL_OUTPUT_INLINE_BYTES,
+        );
+        assert!(
+            scoped_read_raw.contains("ALLOWED_RUN_BLOB_CONTENT"),
+            "{scoped_read_raw}"
         );
     }
 }
