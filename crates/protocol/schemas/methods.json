@@ -13107,6 +13107,13 @@
                   "node": {
                     "$ref": "#/$defs/NodePath"
                   },
+                  "repair_from": {
+                    "description": "Previous detached base while switching a dirty task to the integration head.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "task": {
                     "$ref": "#/$defs/TaskId"
                   }
@@ -33832,6 +33839,13 @@
                   },
                   "node": {
                     "$ref": "#/$defs/NodePath"
+                  },
+                  "repair_from": {
+                    "description": "Previous detached base while switching a dirty task to the integration head.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   },
                   "task": {
                     "$ref": "#/$defs/TaskId"

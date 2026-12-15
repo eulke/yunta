@@ -639,6 +639,7 @@ export type EventBody = {
   isolated?: boolean | undefined;
   kind: "task_started";
   node: NodePath;
+  repair_from?: string | null | undefined;
   task: TaskId;
 } | {
   kind: "judgment_started";

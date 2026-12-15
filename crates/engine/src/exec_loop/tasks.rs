@@ -371,6 +371,7 @@ pub async fn execute_run_tasks(
                         task,
                         base_commit,
                         isolated,
+                        repair_from,
                         ..
                     } = &event.body
                     {
@@ -383,12 +384,12 @@ pub async fn execute_run_tasks(
                                     .symlink_metadata()
                                     .is_ok()
                             {
-                                saved.insert(task, base_commit.as_str());
+                                saved.insert(task, (base_commit.as_str(), repair_from.as_deref()));
                             }
                         }
                     }
                 }
-                let saved_base = |task: &TaskItem| saved.get(&task.id).copied();
+                let saved_base = |task: &TaskItem| saved.get(&task.id).map(|(base, _)| *base);
                 for chunk in pending_wave.chunks(max_parallel) {
                     if chunk.len() == 1 && !chunk.iter().any(|t| saved_base(t).is_some()) {
                         for task in chunk {
@@ -458,8 +459,14 @@ pub async fn execute_run_tasks(
                             Vec::with_capacity(chunk.len());
                         for task in chunk {
                             let task_label = label(task);
-                            let prepared = match saved_base(task) {
-                                Some(base) => engine.workspace().resume_task_tree(
+                            let prepared = match saved.get(&task.id).copied() {
+                                Some((base, Some(from))) => engine.workspace().resume_task_repair(
+                                    run_id.as_str(),
+                                    &task_label,
+                                    from,
+                                    base,
+                                ),
+                                Some((base, None)) => engine.workspace().resume_task_tree(
                                     run_id.as_str(),
                                     &task_label,
                                     base,
@@ -662,17 +669,12 @@ pub async fn execute_run_tasks(
                                                     engine, &sess.inv, task, &prev_head,
                                                 ) {
                                                     if let Some(open) = live_session.take() {
-                                                        // best-effort: close after a failed reset.
+                                                        // best-effort: close after a failed checkout.
                                                         let _ = open.close(engine).await;
                                                     }
                                                     early_return = Some(Err(err));
                                                     break;
                                                 }
-                                                let applied_cleanly = engine
-                                                    .workspace()
-                                                    .git()
-                                                    .cherry_pick_no_commit(task_tree, &commit)
-                                                    .unwrap_or(false);
                                                 if let Err(err) = materialize_proofs(
                                                     task_tree,
                                                     task,
@@ -700,13 +702,13 @@ pub async fn execute_run_tasks(
                                                         regressed.join("\n- ")
                                                     ));
                                                 }
-                                                if applied_cleanly {
+                                                if conflict_detail.is_none() {
                                                     repair_prompt.push_str(
                                                         "Your task worktree has been rebased onto the latest run head with your changes applied uncommitted. Repair the regression so all task and earlier criteria pass.\n",
                                                     );
                                                 } else {
                                                     repair_prompt.push_str(
-                                                        "Your task worktree has been reset cleanly onto the latest run head because your prior patch conflicted. Re-apply and adapt your changes cleanly so all task and earlier criteria pass.\n",
+                                                        "Your task worktree contains your edits on the latest run head. Resolve any conflict markers and adapt your changes so all task and earlier criteria pass.\n",
                                                     );
                                                     if !prior_diff.trim().is_empty() {
                                                         repair_prompt.push_str(
@@ -960,24 +962,25 @@ fn restart_for_repair(
     task: &TaskItem,
     base: &str,
 ) -> Result<(), ProtocolError> {
-    engine
-        .workspace()
-        .reset_tree_hard(&session.tree, base)
-        .map_err(|err| {
-            ProtocolError::new(ErrorCode::Internal, Some("workspace"), err.to_string())
-        })?;
     if base != session.base_commit {
         engine.append_next_event(
             &session.run_id,
             Actor::engine(),
             EventBody::TaskStarted {
                 isolated: true,
+                repair_from: Some(session.base_commit.clone()),
                 node: session.node.clone(),
                 task: task.id.clone(),
                 attempt: session.visit,
                 base_commit: base.to_owned(),
             },
         )?;
+        engine
+            .workspace()
+            .switch_task_base(&session.tree, base)
+            .map_err(|err| {
+                ProtocolError::new(ErrorCode::Internal, Some("workspace"), err.to_string())
+            })?;
     }
     Ok(())
 }
@@ -1035,6 +1038,7 @@ async fn run_single_plan_task(
         Actor::engine(),
         EventBody::TaskStarted {
             isolated: isolated_tree,
+            repair_from: None,
             node: node.clone(),
             task: task.id.clone(),
             attempt: visit,

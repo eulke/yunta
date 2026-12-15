@@ -701,6 +701,9 @@ pub enum EventBody {
         session: Option<SessionId>,
     },
     TaskStarted {
+        /// Previous detached base while switching a dirty task to the integration head.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repair_from: Option<String>,
         /// Set only for a task that edits its own worktree instead of the run branch.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         isolated: bool,
