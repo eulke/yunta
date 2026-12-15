@@ -651,7 +651,7 @@ impl SqliteStore {
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
-        self.append_batch_internal(run, None, at, items)
+        self.append_batch_internal(run, None, at, items, None)
     }
 
     /// Atomically verifies that `run`'s latest sequence equals `expected_last_seq` and
@@ -664,7 +664,21 @@ impl SqliteStore {
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
-        self.append_batch_internal(run, Some(expected_last_seq), at, items)
+        self.append_batch_internal(run, Some(expected_last_seq), at, items, None)
+    }
+
+    /// Atomically verifies `expected_last_seq`, appends `items`, and enqueues `enqueue_row`
+    /// onto `worker_queue` (only when `worker_leases` holds no active lease) inside one immediate
+    /// SQLite transaction so worker retry authorization and re-enqueue cannot diverge or race.
+    pub fn append_checked_batch_and_enqueue_worker_run(
+        &self,
+        run: &RunId,
+        expected_last_seq: u64,
+        at: Timestamp,
+        items: Vec<(Actor, EventBody)>,
+        enqueue_row: crate::traits::WorkerQueueRow,
+    ) -> Result<Option<Vec<Event>>, StoreError> {
+        self.append_batch_internal(run, Some(expected_last_seq), at, items, Some(enqueue_row))
     }
 
     fn append_batch_internal(
@@ -673,6 +687,7 @@ impl SqliteStore {
         expected_last_seq: Option<u64>,
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
+        enqueue_worker: Option<crate::traits::WorkerQueueRow>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
         if items.is_empty() {
             return Ok(Some(Vec::new()));
@@ -719,6 +734,41 @@ impl SqliteStore {
             append_event_unchecked_in_tx(&tx, &ev)?;
             appended.push(ev);
             next_seq = next_seq.saturating_add(1);
+        }
+        if let Some(ref wq_row) = enqueue_worker {
+            let active_lease: Option<i64> = tx
+                .prepare_cached("SELECT 1 FROM worker_leases WHERE run_id = ?1 AND active = 1")?
+                .query_row([wq_row.run_id.as_str()], |r| r.get(0))
+                .optional()?;
+            if active_lease.is_none() {
+                let prio_s = serde_json::to_string(&wq_row.priority)?;
+                tx.prepare_cached(
+                    "INSERT INTO worker_queue
+                     (run_id, project_id, pool, priority, enqueued_at_ms, is_merge_repair,
+                      source_bundle_digest, base_sha, work_spec_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(run_id) DO UPDATE SET
+                       project_id = excluded.project_id,
+                       pool = excluded.pool,
+                       priority = excluded.priority,
+                       enqueued_at_ms = excluded.enqueued_at_ms,
+                       is_merge_repair = excluded.is_merge_repair,
+                       source_bundle_digest = COALESCE(excluded.source_bundle_digest, worker_queue.source_bundle_digest),
+                       base_sha = COALESCE(excluded.base_sha, worker_queue.base_sha),
+                       work_spec_json = COALESCE(excluded.work_spec_json, worker_queue.work_spec_json)",
+                )?
+                .execute(params![
+                    wq_row.run_id.as_str(),
+                    wq_row.project_id.as_str(),
+                    wq_row.pool.as_str(),
+                    prio_s,
+                    wq_row.enqueued_at_ms,
+                    i64::from(wq_row.is_merge_repair),
+                    wq_row.source_bundle_digest.as_ref().map(Digest::as_str),
+                    wq_row.base_sha.as_deref(),
+                    wq_row.work_spec_json.as_deref(),
+                ])?;
+            }
         }
         let status_changed = appended
             .iter()
@@ -2365,6 +2415,10 @@ impl SqliteStore {
         }
         struct QueuedMetaRow {
             project_id: String,
+            pool: String,
+            priority_json: String,
+            enqueued_at_ms: i64,
+            is_merge_repair: i64,
             source_bundle_digest: Option<String>,
             base_sha: Option<String>,
             work_spec_json: Option<String>,
@@ -2402,15 +2456,20 @@ impl SqliteStore {
         }
         let queued: Option<QueuedMetaRow> = tx
             .prepare_cached(
-                "SELECT project_id, source_bundle_digest, base_sha, work_spec_json
+                "SELECT project_id, pool, priority, enqueued_at_ms, is_merge_repair,
+                        source_bundle_digest, base_sha, work_spec_json
                  FROM worker_queue WHERE run_id = ?1",
             )?
             .query_row([run_id], |r| {
                 Ok(QueuedMetaRow {
                     project_id: r.get(0)?,
-                    source_bundle_digest: r.get(1)?,
-                    base_sha: r.get(2)?,
-                    work_spec_json: r.get(3)?,
+                    pool: r.get(1)?,
+                    priority_json: r.get(2)?,
+                    enqueued_at_ms: r.get(3)?,
+                    is_merge_repair: r.get(4)?,
+                    source_bundle_digest: r.get(5)?,
+                    base_sha: r.get(6)?,
+                    work_spec_json: r.get(7)?,
                 })
             })
             .optional()?;
@@ -2520,8 +2579,30 @@ impl SqliteStore {
             work_spec_json.as_deref(),
             leased_at_ms,
         ])?;
+        let dequeued_row = match &queued {
+            Some(q) => {
+                let prio: yunta_domain::cluster::QueuePriority =
+                    serde_json::from_str(&q.priority_json)?;
+                let q_bundle = match q.source_bundle_digest.as_deref() {
+                    Some(s) => Some(Digest::parse(s)?),
+                    None => None,
+                };
+                Some(crate::traits::WorkerQueueRow {
+                    run_id: run_id.to_string(),
+                    project_id: q.project_id.clone(),
+                    pool: q.pool.clone(),
+                    priority: prio,
+                    enqueued_at_ms: q.enqueued_at_ms,
+                    is_merge_repair: q.is_merge_repair != 0,
+                    source_bundle_digest: q_bundle,
+                    base_sha: q.base_sha.clone(),
+                    work_spec_json: q.work_spec_json.clone(),
+                })
+            }
+            None => None,
+        };
         tx.commit()?;
-        Ok(crate::traits::ExplicitClaimOutcome::Claimed(
+        Ok(crate::traits::ExplicitClaimOutcome::Claimed(Box::new(
             crate::traits::ClaimedQueuedRun {
                 run_id: run_id.to_string(),
                 project_id,
@@ -2533,8 +2614,9 @@ impl SqliteStore {
                 source_bundle_digest,
                 base_sha,
                 work_spec_json,
+                dequeued_row,
             },
-        ))
+        )))
     }
 
     /// Atomically evaluates per-project concurrency limits + WFQ selection, removes the selected
@@ -2656,12 +2738,27 @@ impl SqliteStore {
         ) else {
             return Ok(None);
         };
-        let Some((chosen_proj, _, chosen)) = candidates.into_iter().nth(best_idx) else {
+        let Some((chosen_proj, chosen_prio, chosen)) = candidates.into_iter().nth(best_idx) else {
             return Ok(None);
         };
 
         tx.prepare_cached("DELETE FROM worker_queue WHERE run_id = ?1")?
             .execute([chosen.run_id.as_str()])?;
+        let q_bundle_digest = match chosen.q_bundle.as_deref() {
+            Some(s) => Some(Digest::parse(s)?),
+            None => None,
+        };
+        let dequeued_row = Some(crate::traits::WorkerQueueRow {
+            run_id: chosen.run_id.clone(),
+            project_id: chosen.project_id.clone(),
+            pool: chosen.pool.clone(),
+            priority: chosen_prio,
+            enqueued_at_ms: chosen.enqueued_at_ms,
+            is_merge_repair: chosen.is_merge_repair != 0,
+            source_bundle_digest: q_bundle_digest,
+            base_sha: chosen.q_base.clone(),
+            work_spec_json: chosen.q_spec.clone(),
+        });
         let bundle_s = chosen.q_bundle.or(chosen.e_bundle);
         let base_sha = chosen.q_base.or(chosen.e_base);
         let work_spec_json = chosen.q_spec.or(chosen.e_spec);
@@ -2707,7 +2804,146 @@ impl SqliteStore {
             source_bundle_digest,
             base_sha,
             work_spec_json,
+            dequeued_row,
         }))
+    }
+
+    /// Atomically deactivates a freshly claimed lease and restores any dequeued `worker_queue`
+    /// row when a post-claim event append or checkpoint lookup fails.
+    pub fn rollback_worker_claim_atomic(
+        &self,
+        run_id: &str,
+        lease_epoch: u64,
+        restore_row: Option<&crate::traits::WorkerQueueRow>,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx
+            .prepare_cached(
+                "UPDATE worker_leases SET active = 0
+                 WHERE run_id = ?1 AND lease_epoch = ?2 AND active = 1",
+            )?
+            .execute(params![
+                run_id,
+                i64::try_from(lease_epoch).unwrap_or(i64::MAX),
+            ])?;
+        if changed > 0 {
+            if let Some(wq_row) = restore_row {
+                let prio_s = serde_json::to_string(&wq_row.priority)?;
+                tx.prepare_cached(
+                    "INSERT OR IGNORE INTO worker_queue
+                     (run_id, project_id, pool, priority, enqueued_at_ms, is_merge_repair,
+                      source_bundle_digest, base_sha, work_spec_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )?
+                .execute(params![
+                    wq_row.run_id.as_str(),
+                    wq_row.project_id.as_str(),
+                    wq_row.pool.as_str(),
+                    prio_s,
+                    wq_row.enqueued_at_ms,
+                    i64::from(wq_row.is_merge_repair),
+                    wq_row.source_bundle_digest.as_ref().map(Digest::as_str),
+                    wq_row.base_sha.as_deref(),
+                    wq_row.work_spec_json.as_deref(),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically releases a stale active worker lease (fenced by `lease_epoch` and
+    /// `stale_cutoff_ms`), appends `events` when the run is still non-terminal, and optionally
+    /// re-enqueues `requeue_row` inside one immediate SQLite transaction.
+    pub fn reap_stale_worker_lease_atomic(
+        &self,
+        run: &RunId,
+        lease_epoch: u64,
+        stale_cutoff_ms: i64,
+        at: Timestamp,
+        events: Vec<(Actor, EventBody)>,
+        requeue_row: Option<crate::traits::WorkerQueueRow>,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let released = tx
+            .prepare_cached(
+                "UPDATE worker_leases SET active = 0
+                 WHERE run_id = ?1 AND lease_epoch = ?2 AND active = 1
+                   AND MAX(last_heartbeat_ms, leased_at_ms) <= ?3",
+            )?
+            .execute(params![
+                run.as_str(),
+                i64::try_from(lease_epoch).unwrap_or(i64::MAX),
+                stale_cutoff_ms,
+            ])?;
+        if released == 0 {
+            return Ok(false);
+        }
+        let existing: Option<(String, i64)> = tx
+            .prepare_cached("SELECT status, last_seq FROM runs WHERE run_id = ?1")?
+            .query_row([run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let mut status_changed = false;
+        if let Some((status_s, last_seq_i)) = existing {
+            if status_s != "finished" && status_s != "closed" {
+                let mut next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
+                for (actor, body) in events {
+                    if event_may_change_run_status(&body) {
+                        status_changed = true;
+                    }
+                    let ev = Event {
+                        run: run.clone(),
+                        seq: Seq::new(next_seq)?,
+                        at,
+                        actor,
+                        body,
+                    };
+                    append_event_unchecked_in_tx(&tx, &ev)?;
+                    next_seq = next_seq.saturating_add(1);
+                }
+                if let Some(ref wq_row) = requeue_row {
+                    let prio_s = serde_json::to_string(&wq_row.priority)?;
+                    tx.prepare_cached(
+                        "INSERT INTO worker_queue
+                         (run_id, project_id, pool, priority, enqueued_at_ms, is_merge_repair,
+                          source_bundle_digest, base_sha, work_spec_json)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                         ON CONFLICT(run_id) DO UPDATE SET
+                           project_id = excluded.project_id,
+                           pool = excluded.pool,
+                           priority = excluded.priority,
+                           enqueued_at_ms = excluded.enqueued_at_ms,
+                           is_merge_repair = excluded.is_merge_repair,
+                           source_bundle_digest = COALESCE(excluded.source_bundle_digest, worker_queue.source_bundle_digest),
+                           base_sha = COALESCE(excluded.base_sha, worker_queue.base_sha),
+                           work_spec_json = COALESCE(excluded.work_spec_json, worker_queue.work_spec_json)",
+                    )?
+                    .execute(params![
+                        wq_row.run_id.as_str(),
+                        wq_row.project_id.as_str(),
+                        wq_row.pool.as_str(),
+                        prio_s,
+                        wq_row.enqueued_at_ms,
+                        i64::from(wq_row.is_merge_repair),
+                        wq_row.source_bundle_digest.as_ref().map(Digest::as_str),
+                        wq_row.base_sha.as_deref(),
+                        wq_row.work_spec_json.as_deref(),
+                    ])?;
+                }
+            }
+        }
+        let counts = if status_changed {
+            Some(count_live_and_waiting_on_conn(&tx)?)
+        } else {
+            None
+        };
+        tx.commit()?;
+        if let Some((running, waiting)) = counts {
+            self.run_counts.store(running, waiting);
+        }
+        Ok(true)
     }
 
     /// Returns the active [`yunta_domain::cluster::WorkerLeaseRecord`] for `run_id`, if any.

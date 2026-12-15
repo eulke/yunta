@@ -928,39 +928,64 @@ pub(crate) fn finalize_merged_evidence_and_state(
         .map_err(store_err)
 }
 
+/// Typed failure from validating a queue item's persisted [`RejudgmentReceipt`].
+pub(crate) enum RejudgmentReceiptCheckError {
+    /// Receipt digest is missing, blob is definitively absent, corrupted, failing, or mismatched.
+    Invalid(String),
+    /// Transient storage or transport error while reading the receipt blob; retry without evicting.
+    Transient(String),
+}
+
 /// Validates that `item`'s persisted [`RejudgmentReceipt`] blob exists, hashes cleanly, passes,
 /// and binds `item.pr_head_sha` and `item.parent_receipt`.
 pub(crate) fn validate_passing_rejudgment_receipt<B: BlobStore>(
     blobs: &B,
     item: &MergeQueueItem,
-) -> Result<RejudgmentReceipt, String> {
+) -> Result<RejudgmentReceipt, RejudgmentReceiptCheckError> {
     let Some(ref digest) = item.rejudgment_receipt else {
-        return Err("missing RejudgmentReceipt digest on queue item".to_string());
+        return Err(RejudgmentReceiptCheckError::Invalid(
+            "missing RejudgmentReceipt digest on queue item".to_string(),
+        ));
     };
-    let bytes = blobs
-        .get(digest)
-        .map_err(|e| format!("missing RejudgmentReceipt blob `{}`: {e}", digest.as_str()))?;
+    let bytes = blobs.get(digest).map_err(|err| match err {
+        yunta_store::traits::StoreError::ObjectNotFound { .. }
+        | yunta_store::traits::StoreError::DigestMismatch { .. }
+        | yunta_store::traits::StoreError::Serde(_)
+        | yunta_store::traits::StoreError::Id(_) => RejudgmentReceiptCheckError::Invalid(format!(
+            "missing or invalid RejudgmentReceipt blob `{}`: {err}",
+            digest.as_str()
+        )),
+        other => RejudgmentReceiptCheckError::Transient(format!(
+            "transient blob store error reading RejudgmentReceipt `{}`: {other}",
+            digest.as_str()
+        )),
+    })?;
     let actual = Digest::of_bytes(&bytes);
     if &actual != digest {
-        return Err(format!(
+        return Err(RejudgmentReceiptCheckError::Invalid(format!(
             "RejudgmentReceipt blob digest mismatch: expected `{}`, got `{}`",
             digest.as_str(),
             actual.as_str()
-        ));
+        )));
     }
-    let receipt: RejudgmentReceipt = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("invalid RejudgmentReceipt JSON: {e}"))?;
+    let receipt: RejudgmentReceipt = serde_json::from_slice(&bytes).map_err(|e| {
+        RejudgmentReceiptCheckError::Invalid(format!("invalid RejudgmentReceipt JSON: {e}"))
+    })?;
     if !receipt.passed {
-        return Err("RejudgmentReceipt did not pass".to_string());
+        return Err(RejudgmentReceiptCheckError::Invalid(
+            "RejudgmentReceipt did not pass".to_string(),
+        ));
     }
     if receipt.parent_receipt != item.parent_receipt {
-        return Err("RejudgmentReceipt `parent_receipt` does not match queue item".to_string());
+        return Err(RejudgmentReceiptCheckError::Invalid(
+            "RejudgmentReceipt `parent_receipt` does not match queue item".to_string(),
+        ));
     }
     if receipt.head_sha != item.pr_head_sha {
-        return Err(format!(
+        return Err(RejudgmentReceiptCheckError::Invalid(format!(
             "RejudgmentReceipt `head_sha` `{}` does not match item head `{}`",
             receipt.head_sha, item.pr_head_sha
-        ));
+        )));
     }
     Ok(receipt)
 }
@@ -1266,22 +1291,43 @@ where
                         msg,
                     ));
                 }
+                Err(
+                    e @ (yunta_forge::port::ForgeError::AuthRefused(_)
+                    | yunta_forge::port::ForgeError::NotFound { .. }),
+                ) => {
+                    // Definitive pre-merge refusal: evict directly from the fenced `Rejudging`
+                    // revision instead of rolling back to `Queued` with an advanced revision.
+                    return evict_item_fenced(
+                        store,
+                        forge,
+                        &MergeQueueEvictParams {
+                            item_id: item.item_id.clone(),
+                            reason: format!(
+                                "PR #{} merge definitively refused by forge: {e}",
+                                item.pr_number
+                            ),
+                        },
+                        now,
+                        merging_rev,
+                        MergeQueueItemState::Rejudging,
+                        &fence,
+                    );
+                }
                 Err(e) => {
                     let mut rolled_back = item.clone();
                     rolled_back.state = MergeQueueItemState::Queued;
                     rolled_back.updated_at_ms = next_updated_at_ms(merging_rev, now);
-                    // best-effort: restore `Queued` state after a definitive pre-merge rejection.
+                    // best-effort: restore `Queued` state after a merge conflict so next tick re-syncs.
                     let _ = store.cas_upsert_merge_queue_item(
                         &rolled_back,
                         merging_rev,
                         Some(MergeQueueItemState::Rejudging),
                     );
-                    let code = match e {
-                        yunta_forge::port::ForgeError::AuthRefused(_) => ErrorCode::Refused,
-                        yunta_forge::port::ForgeError::NotFound { .. } => ErrorCode::NotFound,
-                        _ => ErrorCode::Conflict,
-                    };
-                    return Err(ProtocolError::new(code, Some("forge_merge"), e.to_string()));
+                    return Err(ProtocolError::new(
+                        ErrorCode::Conflict,
+                        Some("forge_merge"),
+                        e.to_string(),
+                    ));
                 }
             };
             let audit_detail = format!("merged PR #{} via pr_api_strict", item.pr_number);
@@ -1408,4 +1454,93 @@ fn load_item(store: &ControlStore, item_id: &str) -> Result<MergeQueueItem, Prot
 
 fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
     crate::engine::store_error_to_protocol(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yunta_store::traits::StoreError;
+
+    struct StubBlobStore {
+        mode: StubBlobMode,
+    }
+
+    enum StubBlobMode {
+        TransientS3,
+        Missing,
+    }
+
+    impl BlobStore for StubBlobStore {
+        fn put(&self, _bytes: &[u8], _max_size: u64) -> Result<Digest, StoreError> {
+            Err(StoreError::S3("read-only stub".into()))
+        }
+
+        fn get(&self, digest: &Digest) -> Result<Vec<u8>, StoreError> {
+            match self.mode {
+                StubBlobMode::TransientS3 => Err(StoreError::S3("503 service unavailable".into())),
+                StubBlobMode::Missing => Err(StoreError::ObjectNotFound {
+                    digest: digest.clone(),
+                }),
+            }
+        }
+
+        fn exists(&self, _digest: &Digest) -> bool {
+            false
+        }
+
+        fn list(&self) -> Result<Vec<Digest>, StoreError> {
+            Ok(Vec::new())
+        }
+
+        fn delete(&self, _digest: &Digest) -> Result<bool, StoreError> {
+            Ok(false)
+        }
+    }
+
+    #[test]
+    fn rejudgment_receipt_validation_distinguishes_transient_storage_errors_from_missing_blobs() {
+        let receipt_digest = Digest::of_bytes(b"placeholder");
+        let item = MergeQueueItem {
+            item_id: "mq-default-pr1".into(),
+            project_id: "default".into(),
+            pr_number: 1,
+            run_id: RunId::example().as_str().to_string(),
+            branch_name: "feat/x".into(),
+            target_branch: "main".into(),
+            pr_head_sha: "abc123".into(),
+            parent_receipt: Digest::of_bytes(b"parent"),
+            rejudgment_receipt: Some(receipt_digest),
+            state: MergeQueueItemState::Rejudging,
+            repair_count: 0,
+            repair_run_id: None,
+            repair_expected_sha: None,
+            requires_human_reapproval: false,
+            human_approved_sha: None,
+            merge_sha: None,
+            eviction_reason: None,
+            updated_at_ms: 2,
+        };
+
+        let transient = validate_passing_rejudgment_receipt(
+            &StubBlobStore {
+                mode: StubBlobMode::TransientS3,
+            },
+            &item,
+        );
+        assert!(
+            matches!(transient, Err(RejudgmentReceiptCheckError::Transient(_))),
+            "transient S3 failure must classify as Transient so recovery retries instead of evicting"
+        );
+
+        let missing = validate_passing_rejudgment_receipt(
+            &StubBlobStore {
+                mode: StubBlobMode::Missing,
+            },
+            &item,
+        );
+        assert!(
+            matches!(missing, Err(RejudgmentReceiptCheckError::Invalid(_))),
+            "definitive ObjectNotFound must classify as Invalid"
+        );
+    }
 }

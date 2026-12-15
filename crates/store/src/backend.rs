@@ -256,6 +256,60 @@ impl ControlStore {
         )
     }
 
+    pub fn append_checked_batch_and_enqueue_worker_run(
+        &self,
+        run: &RunId,
+        expected_last_seq: u64,
+        at: Timestamp,
+        items: Vec<(Actor, EventBody)>,
+        enqueue_row: crate::traits::WorkerQueueRow,
+    ) -> Result<Option<Vec<Event>>, StoreError> {
+        dispatch_store!(
+            self,
+            append_checked_batch_and_enqueue_worker_run(
+                run,
+                expected_last_seq,
+                at,
+                items,
+                enqueue_row
+            )
+        )
+    }
+
+    pub fn rollback_worker_claim_atomic(
+        &self,
+        run_id: &str,
+        lease_epoch: u64,
+        restore_row: Option<&crate::traits::WorkerQueueRow>,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(
+            self,
+            rollback_worker_claim_atomic(run_id, lease_epoch, restore_row)
+        )
+    }
+
+    pub fn reap_stale_worker_lease_atomic(
+        &self,
+        run: &RunId,
+        lease_epoch: u64,
+        stale_cutoff_ms: i64,
+        at: Timestamp,
+        events: Vec<(Actor, EventBody)>,
+        requeue_row: Option<crate::traits::WorkerQueueRow>,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            reap_stale_worker_lease_atomic(
+                run,
+                lease_epoch,
+                stale_cutoff_ms,
+                at,
+                events,
+                requeue_row
+            )
+        )
+    }
+
     /// Atomically verifies the active worker lease `(run, worker_id, expected_epoch)`
     /// and appends `bodies` in the same database transaction.
     ///
@@ -1012,6 +1066,26 @@ impl ControlStore {
         )
     }
 
+    pub fn complete_schedule_firing_atomic(
+        &self,
+        schedule_name: &str,
+        fire_at_ms: i64,
+        run_id: Option<&str>,
+        status: &str,
+        delete_queue_slot_id: Option<i64>,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(
+            self,
+            complete_schedule_firing_atomic(
+                schedule_name,
+                fire_at_ms,
+                run_id,
+                status,
+                delete_queue_slot_id
+            )
+        )
+    }
+
     pub fn reserve_schedule_firing_run(
         &self,
         schedule_name: &str,
@@ -1184,6 +1258,17 @@ impl ControlStore {
         updated_at_ms: i64,
     ) -> Result<(), StoreError> {
         dispatch_store!(self, save_policy_bundle_json(bundle_json, updated_at_ms))
+    }
+
+    pub fn save_policy_bundle_monotonic(
+        &self,
+        bundle_json: &str,
+        updated_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            save_policy_bundle_monotonic(bundle_json, updated_at_ms)
+        )
     }
 
     pub fn load_policy_bundle_json(&self) -> Result<Option<String>, StoreError> {

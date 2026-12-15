@@ -152,11 +152,18 @@ pub async fn execute_claimed_run_with_steering(
             )
         })?;
         if artifact.interrupted_non_repeatable {
-            return Err(ProtocolError::new(
-                ErrorCode::Refused,
-                Some("interrupted_non_repeatable"),
-                "prior checkpoint recorded an interrupted non-repeatable step; refusing silent re-execution without human resolution",
-            ));
+            let authorized = claim.retry_authorization.as_ref().is_some_and(|auth| {
+                auth.checkpoint_digest == *cp_digest
+                    && auth.lease_epoch == lease_epoch
+                    && !auth.decision_id.trim().is_empty()
+            });
+            if !authorized {
+                return Err(ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("interrupted_non_repeatable"),
+                    "prior checkpoint recorded an interrupted non-repeatable step; refusing silent re-execution without human resolution",
+                ));
+            }
         }
         let bundle_bytes = runner
             .download_blob_presigned(

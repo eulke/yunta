@@ -423,7 +423,8 @@ impl PostgresStore {
             }
             let queued_peek = tx
                 .query_opt(
-                    "SELECT project_id, source_bundle_digest, base_sha, work_spec_json
+                    "SELECT project_id, pool, priority, enqueued_at_ms, is_merge_repair,
+                            source_bundle_digest, base_sha, work_spec_json
                      FROM worker_queue WHERE run_id = $1",
                     &[&rid],
                 )
@@ -501,9 +502,36 @@ impl PostgresStore {
                     .await
                     .map_err(pg_err)?;
             }
-            let q_bundle: Option<String> = queued_peek.as_ref().and_then(|r| r.get(1));
-            let q_base: Option<String> = queued_peek.as_ref().and_then(|r| r.get(2));
-            let q_spec: Option<String> = queued_peek.as_ref().and_then(|r| r.get(3));
+            let q_bundle: Option<String> = queued_peek.as_ref().and_then(|r| r.get(5));
+            let q_base: Option<String> = queued_peek.as_ref().and_then(|r| r.get(6));
+            let q_spec: Option<String> = queued_peek.as_ref().and_then(|r| r.get(7));
+            let dequeued_row = match queued_peek.as_ref() {
+                Some(qr) => {
+                    let q_proj: String = qr.get(0);
+                    let q_pool: String = qr.get(1);
+                    let q_prio_s: String = qr.get(2);
+                    let q_enq: i64 = qr.get(3);
+                    let q_repair: bool = qr.get(4);
+                    let q_prio: yunta_domain::cluster::QueuePriority =
+                        serde_json::from_str(&q_prio_s)?;
+                    let q_bundle_digest = match q_bundle.as_deref() {
+                        Some(s) => Some(Digest::parse(s)?),
+                        None => None,
+                    };
+                    Some(crate::traits::WorkerQueueRow {
+                        run_id: rid.clone(),
+                        project_id: q_proj,
+                        pool: q_pool,
+                        priority: q_prio,
+                        enqueued_at_ms: q_enq,
+                        is_merge_repair: q_repair,
+                        source_bundle_digest: q_bundle_digest,
+                        base_sha: q_base.clone(),
+                        work_spec_json: q_spec.clone(),
+                    })
+                }
+                None => None,
+            };
             let e_bundle: Option<String> = existing.as_ref().and_then(|r| r.get(1));
             let e_base: Option<String> = existing.as_ref().and_then(|r| r.get(2));
             let e_spec: Option<String> = existing.as_ref().and_then(|r| r.get(3));
@@ -535,7 +563,7 @@ impl PostgresStore {
                 .map_err(pg_err)?;
             tx.commit().await.map_err(pg_err)?;
             let epoch_i: i64 = row.get(0);
-            Ok(crate::traits::ExplicitClaimOutcome::Claimed(
+            Ok(crate::traits::ExplicitClaimOutcome::Claimed(Box::new(
                 crate::traits::ClaimedQueuedRun {
                     run_id: rid.clone(),
                     project_id,
@@ -547,8 +575,9 @@ impl PostgresStore {
                     source_bundle_digest,
                     base_sha,
                     work_spec_json,
+                    dequeued_row,
                 },
-            ))
+            )))
         })
     }
 
@@ -598,7 +627,22 @@ impl PostgresStore {
                 )
                 .await
                 .map_err(pg_err)?;
-            let mut candidates = Vec::new();
+            struct PgCandidateQueueRow {
+                norm_proj: String,
+                raw_proj: String,
+                priority: yunta_domain::cluster::QueuePriority,
+                run_id: String,
+                pool_col: String,
+                enqueued_at_ms: i64,
+                is_merge_repair: bool,
+                q_bundle: Option<String>,
+                q_base: Option<String>,
+                q_spec: Option<String>,
+                e_bundle: Option<String>,
+                e_base: Option<String>,
+                e_spec: Option<String>,
+            }
+            let mut candidates: Vec<PgCandidateQueueRow> = Vec::new();
             for r in rows {
                 let raw_proj: String = r.get(1);
                 let norm_proj = crate::sqlite::normalize_incident_project(&raw_proj).to_string();
@@ -609,27 +653,21 @@ impl PostgresStore {
                 }
                 let prio_s: String = r.get(3);
                 let priority: yunta_domain::cluster::QueuePriority = serde_json::from_str(&prio_s)?;
-                let run_id: String = r.get(0);
-                let pool_col: String = r.get(2);
-                let enqueued_at_ms: i64 = r.get(4);
-                let is_merge_repair: bool = r.get(5);
-                let q_bundle: Option<String> = r.get(6);
-                let q_base: Option<String> = r.get(7);
-                let q_spec: Option<String> = r.get(8);
-                let e_bundle: Option<String> = r.get(9);
-                let e_base: Option<String> = r.get(10);
-                let e_spec: Option<String> = r.get(11);
-                candidates.push((
+                candidates.push(PgCandidateQueueRow {
                     norm_proj,
+                    raw_proj,
                     priority,
-                    run_id,
-                    pool_col,
-                    enqueued_at_ms,
-                    is_merge_repair,
-                    q_bundle.or(e_bundle),
-                    q_base.or(e_base),
-                    q_spec.or(e_spec),
-                ));
+                    run_id: r.get(0),
+                    pool_col: r.get(2),
+                    enqueued_at_ms: r.get(4),
+                    is_merge_repair: r.get(5),
+                    q_bundle: r.get(6),
+                    q_base: r.get(7),
+                    q_spec: r.get(8),
+                    e_bundle: r.get(9),
+                    e_base: r.get(10),
+                    e_spec: r.get(11),
+                });
             }
             if candidates.is_empty() {
                 return Ok(None);
@@ -655,12 +693,12 @@ impl PostgresStore {
             let entries: Vec<yunta_domain::cluster::PoolQueueEntry> = candidates
                 .iter()
                 .map(|c| yunta_domain::cluster::PoolQueueEntry {
-                    run_id: c.2.clone(),
-                    project_id: c.0.clone(),
-                    pool: c.3.clone(),
-                    priority: c.1,
-                    enqueued_at_ms: c.4,
-                    is_merge_repair: c.5,
+                    run_id: c.run_id.clone(),
+                    project_id: c.norm_proj.clone(),
+                    pool: c.pool_col.clone(),
+                    priority: c.priority,
+                    enqueued_at_ms: c.enqueued_at_ms,
+                    is_merge_repair: c.is_merge_repair,
                 })
                 .collect();
             let Some(best_idx) = yunta_domain::cluster::select_next_wfq_with_limits(
@@ -671,11 +709,29 @@ impl PostgresStore {
             ) else {
                 return Ok(None);
             };
-            let Some((chosen_proj, _, rid, _, _, _, bundle_s, base_sha, work_spec_json)) =
-                candidates.into_iter().nth(best_idx)
-            else {
+            let Some(chosen) = candidates.into_iter().nth(best_idx) else {
                 return Ok(None);
             };
+            let chosen_proj = chosen.norm_proj;
+            let rid = chosen.run_id;
+            let q_bundle_digest = match chosen.q_bundle.as_deref() {
+                Some(s) => Some(Digest::parse(s)?),
+                None => None,
+            };
+            let dequeued_row = Some(crate::traits::WorkerQueueRow {
+                run_id: rid.clone(),
+                project_id: chosen.raw_proj,
+                pool: chosen.pool_col,
+                priority: chosen.priority,
+                enqueued_at_ms: chosen.enqueued_at_ms,
+                is_merge_repair: chosen.is_merge_repair,
+                source_bundle_digest: q_bundle_digest,
+                base_sha: chosen.q_base.clone(),
+                work_spec_json: chosen.q_spec.clone(),
+            });
+            let bundle_s = chosen.q_bundle.or(chosen.e_bundle);
+            let base_sha = chosen.q_base.or(chosen.e_base);
+            let work_spec_json = chosen.q_spec.or(chosen.e_spec);
             tx.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended($1, 2))",
                 &[&rid],
@@ -721,7 +777,68 @@ impl PostgresStore {
                 source_bundle_digest,
                 base_sha,
                 work_spec_json,
+                dequeued_row,
             }))
+        })
+    }
+
+    /// Atomically deactivates a freshly claimed lease and restores any dequeued `worker_queue`
+    /// row when a post-claim event append or checkpoint lookup fails.
+    pub fn rollback_worker_claim_atomic(
+        &self,
+        run_id: &str,
+        lease_epoch: u64,
+        restore_row: Option<&crate::traits::WorkerQueueRow>,
+    ) -> Result<(), StoreError> {
+        let pool = self.pool();
+        let rid = run_id.to_string();
+        let epoch_i = i64::try_from(lease_epoch).unwrap_or(i64::MAX);
+        let restore = restore_row.cloned();
+        self.block_on(async move {
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 2))",
+                &[&rid],
+            )
+            .await
+            .map_err(pg_err)?;
+            let changed = tx
+                .execute(
+                    "UPDATE worker_leases SET active = FALSE
+                     WHERE run_id = $1 AND lease_epoch = $2::BIGINT AND active = TRUE",
+                    &[&rid, &epoch_i],
+                )
+                .await
+                .map_err(pg_err)?;
+            if changed > 0 {
+                if let Some(ref wq_row) = restore {
+                    let prio_s = serde_json::to_string(&wq_row.priority)?;
+                    let bundle_s = wq_row.source_bundle_digest.as_ref().map(Digest::as_str);
+                    tx.execute(
+                        "INSERT INTO worker_queue
+                         (run_id, project_id, pool, priority, enqueued_at_ms, is_merge_repair,
+                          source_bundle_digest, base_sha, work_spec_json)
+                         VALUES ($1, $2, $3, $4, $5::BIGINT, $6, $7, $8, $9)
+                         ON CONFLICT (run_id) DO NOTHING",
+                        &[
+                            &wq_row.run_id,
+                            &wq_row.project_id,
+                            &wq_row.pool,
+                            &prio_s,
+                            &wq_row.enqueued_at_ms,
+                            &wq_row.is_merge_repair,
+                            &bundle_s,
+                            &wq_row.base_sha,
+                            &wq_row.work_spec_json,
+                        ],
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                }
+            }
+            tx.commit().await.map_err(pg_err)?;
+            Ok(())
         })
     }
 

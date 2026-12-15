@@ -846,6 +846,11 @@ impl SqliteStore {
             Some((ref owner, ref prev_spec, cur_gen)) if owner != project_id => {
                 tx.prepare_cached("DELETE FROM schedule_queue WHERE schedule_name = ?1")?
                     .execute([name])?;
+                tx.prepare_cached(
+                    "UPDATE schedule_firings SET status = 'failed'
+                     WHERE schedule_name = ?1 AND status = 'starting'",
+                )?
+                .execute([name])?;
                 (false, cur_gen.saturating_add(1), Some(prev_spec.as_str()))
             }
             Some((_, ref prev_spec, cur_gen)) => (true, cur_gen, Some(prev_spec.as_str())),
@@ -872,6 +877,11 @@ impl SqliteStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.prepare_cached("DELETE FROM schedule_queue WHERE schedule_name = ?1")?
             .execute([name])?;
+        tx.prepare_cached(
+            "UPDATE schedule_firings SET status = 'failed'
+             WHERE schedule_name = ?1 AND status = 'starting'",
+        )?
+        .execute([name])?;
         let changed = tx
             .prepare_cached("DELETE FROM schedules WHERE id = ?1")?
             .execute([name])?;
@@ -907,6 +917,11 @@ impl SqliteStore {
         if changed > 0 || (allowed_project.is_none() && existing_owner.is_none()) {
             tx.prepare_cached("DELETE FROM schedule_queue WHERE schedule_name = ?1")?
                 .execute([name])?;
+            tx.prepare_cached(
+                "UPDATE schedule_firings SET status = 'failed'
+                 WHERE schedule_name = ?1 AND status = 'starting'",
+            )?
+            .execute([name])?;
         }
         tx.commit()?;
         Ok(Ok(changed > 0))
@@ -996,36 +1011,39 @@ impl SqliteStore {
         if workflow.is_empty() {
             return Ok(false);
         }
-        let live_run: Option<i64> = tx
-            .prepare_cached(
-                "SELECT 1
-                 FROM runs r
-                 LEFT JOIN run_starters rs ON rs.run_id = r.run_id
-                 WHERE r.workflow = ?1
-                   AND r.status NOT IN ('finished', 'closed')
-                   AND COALESCE(NULLIF(NULLIF(rs.project_id, ''), '01J00000000000000000000000'), 'default') = ?2
-                 LIMIT 1",
-            )?
-            .query_row(params![workflow, project_id], |r| r.get(0))
-            .optional()?;
-        if live_run.is_some() {
-            return Ok(true);
-        }
         let mut stmt = tx.prepare_cached(
-            "SELECT sf.schedule_name, sf.fire_at_ms, s.spec_json
+            "SELECT 1 AS is_live, '' AS schedule_name, 0 AS fire_at_ms, '' AS spec_json
+             FROM runs r
+             LEFT JOIN run_starters rs ON rs.run_id = r.run_id
+             WHERE r.workflow = ?1
+               AND r.status NOT IN ('finished', 'closed')
+               AND COALESCE(NULLIF(NULLIF(rs.project_id, ''), '01J00000000000000000000000'), 'default') = ?2
+             UNION ALL
+             SELECT 0 AS is_live, sf.schedule_name, sf.fire_at_ms, s.spec_json
              FROM schedule_firings sf
-             JOIN schedules s ON s.id = sf.schedule_name
-             WHERE sf.status = 'starting' AND s.project_id = ?1",
+             JOIN schedule_queue sq
+               ON sq.schedule_name = sf.schedule_name
+              AND sq.fire_at_ms = sf.fire_at_ms
+              AND sq.project_id = ?2
+             JOIN schedules s
+               ON s.id = sf.schedule_name
+              AND s.project_id = sq.project_id
+              AND s.generation = sq.schedule_generation
+             WHERE sf.status = 'starting'",
         )?;
-        let rows = stmt.query_map([project_id], |r| {
+        let rows = stmt.query_map(params![workflow, project_id], |r| {
             Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
             ))
         })?;
         for row in rows {
-            let (s_name, s_fire, s_spec) = row?;
+            let (is_live, s_name, s_fire, s_spec) = row?;
+            if is_live != 0 {
+                return Ok(true);
+            }
             if let Some((ex_name, ex_fire)) = exclude_slot {
                 if s_name == ex_name && s_fire == ex_fire {
                     continue;
@@ -1170,7 +1188,7 @@ impl SqliteStore {
     }
 
     /// Updates a claimed firing slot with its resulting `run_id` and `status`, preserving any
-    /// previously reserved `run_id` when `run_id` is `None`.
+    /// previously reserved `run_id` when `run_id` is `None` and never regressing terminal `'started'`.
     pub fn record_schedule_firing_run(
         &self,
         schedule_name: &str,
@@ -1180,10 +1198,39 @@ impl SqliteStore {
     ) -> Result<(), StoreError> {
         let conn = self.lock()?;
         conn.prepare_cached(
-            "UPDATE schedule_firings SET run_id = COALESCE(?3, run_id), status = ?4
+            "UPDATE schedule_firings
+             SET run_id = COALESCE(?3, run_id),
+                 status = CASE WHEN status = 'started' THEN 'started' ELSE ?4 END
              WHERE schedule_name = ?1 AND fire_at_ms = ?2",
         )?
         .execute(params![schedule_name, fire_at_ms, run_id, status])?;
+        Ok(())
+    }
+
+    /// Atomically updates `schedule_firings` (never regressing terminal `'started'`) and
+    /// optionally removes the matching `schedule_queue` slot inside one transaction.
+    pub fn complete_schedule_firing_atomic(
+        &self,
+        schedule_name: &str,
+        fire_at_ms: i64,
+        run_id: Option<&str>,
+        status: &str,
+        delete_queue_slot_id: Option<i64>,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.prepare_cached(
+            "UPDATE schedule_firings
+             SET run_id = COALESCE(?3, run_id),
+                 status = CASE WHEN status = 'started' THEN 'started' ELSE ?4 END
+             WHERE schedule_name = ?1 AND fire_at_ms = ?2",
+        )?
+        .execute(params![schedule_name, fire_at_ms, run_id, status])?;
+        if let Some(slot_id) = delete_queue_slot_id {
+            tx.prepare_cached("DELETE FROM schedule_queue WHERE id = ?1")?
+                .execute([slot_id])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1271,6 +1318,11 @@ impl SqliteStore {
         let Some(spec_json) = sched_spec else {
             tx.prepare_cached("DELETE FROM schedule_queue WHERE id = ?1")?
                 .execute([slot_id])?;
+            tx.prepare_cached(
+                "UPDATE schedule_firings SET status = 'failed'
+                 WHERE schedule_name = ?1 AND fire_at_ms = ?2 AND status = 'starting'",
+            )?
+            .execute(params![schedule_name, fire_at_ms])?;
             tx.commit()?;
             return Ok(DeferredScheduleReservation::Stale);
         };
@@ -1675,6 +1727,28 @@ impl SqliteStore {
         )?
         .execute(params![bundle_json, updated_at_ms])?;
         Ok(())
+    }
+
+    /// Atomically persists a signed policy bundle only when no bundle exists yet or the existing
+    /// persisted `updated_at_ms` is strictly older than `updated_at_ms`. Returns `true` when
+    /// persisted and `false` when superseded by an equal or newer bundle.
+    pub fn save_policy_bundle_monotonic(
+        &self,
+        bundle_json: &str,
+        updated_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let changed = conn
+            .prepare_cached(
+                "INSERT INTO policy_state (id, bundle_json, updated_at_ms)
+                 VALUES (1, ?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET
+                   bundle_json = excluded.bundle_json,
+                   updated_at_ms = excluded.updated_at_ms
+                 WHERE policy_state.updated_at_ms < excluded.updated_at_ms",
+            )?
+            .execute(params![bundle_json, updated_at_ms])?;
+        Ok(changed > 0)
     }
 
     /// Loads the persisted signed organization policy bundle JSON, if any.

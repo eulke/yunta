@@ -167,13 +167,16 @@ pub struct ClaimedQueuedRun {
     pub source_bundle_digest: Option<Digest>,
     pub base_sha: Option<String>,
     pub work_spec_json: Option<String>,
+    /// Exact row removed from `worker_queue` (if any), preserved so failed post-claim event
+    /// commits can restore the queue entry atomically alongside lease rollback.
+    pub dequeued_row: Option<WorkerQueueRow>,
 }
 
 /// Outcome of an atomic explicit-run worker claim (`worker.claim` with explicit `run_id`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExplicitClaimOutcome {
     /// Run was claimed and removed from `worker_queue` inside the transaction.
-    Claimed(ClaimedQueuedRun),
+    Claimed(Box<ClaimedQueuedRun>),
     /// Run already holds an active lease and stealing is disallowed.
     AlreadyLeased,
     /// Run does not exist in `runs`.

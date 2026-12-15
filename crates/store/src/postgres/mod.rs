@@ -922,7 +922,7 @@ impl PostgresStore {
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
-        self.append_batch_internal(run, None, at, items)
+        self.append_batch_internal(run, None, at, items, None)
     }
 
     /// Atomically verifies that `run`'s latest sequence equals `expected_last_seq` and
@@ -934,7 +934,128 @@ impl PostgresStore {
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
-        self.append_batch_internal(run, Some(expected_last_seq), at, items)
+        self.append_batch_internal(run, Some(expected_last_seq), at, items, None)
+    }
+
+    /// Atomically verifies `expected_last_seq`, appends `items`, and enqueues `enqueue_row`
+    /// onto `worker_queue` (only when `worker_leases` holds no active lease) inside one serialized
+    /// PostgreSQL transaction.
+    pub fn append_checked_batch_and_enqueue_worker_run(
+        &self,
+        run: &RunId,
+        expected_last_seq: u64,
+        at: Timestamp,
+        items: Vec<(Actor, EventBody)>,
+        enqueue_row: crate::traits::WorkerQueueRow,
+    ) -> Result<Option<Vec<Event>>, StoreError> {
+        self.append_batch_internal(run, Some(expected_last_seq), at, items, Some(enqueue_row))
+    }
+
+    /// Atomically releases a stale active worker lease (fenced by `lease_epoch` and
+    /// `stale_cutoff_ms`), appends `events` when the run is still non-terminal, and optionally
+    /// re-enqueues `requeue_row` inside one serialized PostgreSQL transaction.
+    pub fn reap_stale_worker_lease_atomic(
+        &self,
+        run: &RunId,
+        lease_epoch: u64,
+        stale_cutoff_ms: i64,
+        at: Timestamp,
+        events: Vec<(Actor, EventBody)>,
+        requeue_row: Option<crate::traits::WorkerQueueRow>,
+    ) -> Result<bool, StoreError> {
+        let pool = self.pool.clone();
+        let run_counts = Arc::clone(&self.run_counts);
+        let run_clone = run.clone();
+        let epoch_i = i64::try_from(lease_epoch).unwrap_or(i64::MAX);
+        self.block_on(async move {
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 2))",
+                &[&run_clone.as_str()],
+            )
+            .await
+            .map_err(pg_err)?;
+            lock_run_xact(&tx, run_clone.as_str()).await?;
+            let released = tx
+                .execute(
+                    "UPDATE worker_leases SET active = FALSE
+                     WHERE run_id = $1 AND lease_epoch = $2::BIGINT AND active = TRUE
+                       AND GREATEST(last_heartbeat_ms, leased_at_ms) <= $3::BIGINT",
+                    &[&run_clone.as_str(), &epoch_i, &stale_cutoff_ms],
+                )
+                .await
+                .map_err(pg_err)?;
+            if released == 0 {
+                return Ok(false);
+            }
+            let existing = tx
+                .query_opt(
+                    "SELECT status, last_seq FROM runs WHERE run_id = $1",
+                    &[&run_clone.as_str()],
+                )
+                .await
+                .map_err(pg_err)?;
+            let mut last_appended: Option<Event> = None;
+            if let Some(row) = existing {
+                let status_s: String = row.get(0);
+                let last_seq_i: i64 = row.get(1);
+                if status_s != "finished" && status_s != "closed" {
+                    let mut next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
+                    for (actor, body) in events {
+                        let ev = Event {
+                            run: run_clone.clone(),
+                            seq: Seq::new(next_seq)?,
+                            at,
+                            actor,
+                            body,
+                        };
+                        insert_event_and_projections_in_tx(&tx, &ev).await?;
+                        last_appended = Some(ev);
+                        next_seq = next_seq.saturating_add(1);
+                    }
+                    if let Some(ref wq_row) = requeue_row {
+                        let prio_s = serde_json::to_string(&wq_row.priority)?;
+                        let bundle_s = wq_row.source_bundle_digest.as_ref().map(Digest::as_str);
+                        tx.execute(
+                            "INSERT INTO worker_queue
+                             (run_id, project_id, pool, priority, enqueued_at_ms, is_merge_repair,
+                              source_bundle_digest, base_sha, work_spec_json)
+                             VALUES ($1, $2, $3, $4, $5::BIGINT, $6, $7, $8, $9)
+                             ON CONFLICT (run_id) DO UPDATE SET
+                               project_id = EXCLUDED.project_id,
+                               pool = EXCLUDED.pool,
+                               priority = EXCLUDED.priority,
+                               enqueued_at_ms = EXCLUDED.enqueued_at_ms,
+                               is_merge_repair = EXCLUDED.is_merge_repair,
+                               source_bundle_digest = COALESCE(EXCLUDED.source_bundle_digest, worker_queue.source_bundle_digest),
+                               base_sha = COALESCE(EXCLUDED.base_sha, worker_queue.base_sha),
+                               work_spec_json = COALESCE(EXCLUDED.work_spec_json, worker_queue.work_spec_json)",
+                            &[
+                                &wq_row.run_id,
+                                &wq_row.project_id,
+                                &wq_row.pool,
+                                &prio_s,
+                                &wq_row.enqueued_at_ms,
+                                &wq_row.is_merge_repair,
+                                &bundle_s,
+                                &wq_row.base_sha,
+                                &wq_row.work_spec_json,
+                            ],
+                        )
+                        .await
+                        .map_err(pg_err)?;
+                    }
+                }
+            }
+            if let Some(ref last) = last_appended {
+                notify_run_event_in_tx(&tx, last).await?;
+            }
+            let counts = count_live_and_waiting_on_tx(&tx).await?;
+            tx.commit().await.map_err(pg_err)?;
+            run_counts.store(counts.0, counts.1);
+            Ok(true)
+        })
     }
 
     fn append_batch_internal(
@@ -943,6 +1064,7 @@ impl PostgresStore {
         expected_last_seq: Option<u64>,
         at: Timestamp,
         items: Vec<(Actor, EventBody)>,
+        enqueue_worker: Option<crate::traits::WorkerQueueRow>,
     ) -> Result<Option<Vec<Event>>, StoreError> {
         if items.is_empty() {
             return Ok(Some(Vec::new()));
@@ -953,6 +1075,14 @@ impl PostgresStore {
         self.block_on(async move {
             let mut client = get_client(&pool).await?;
             let tx = client.transaction().await.map_err(pg_err)?;
+            if enqueue_worker.is_some() {
+                tx.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 2))",
+                    &[&run_clone.as_str()],
+                )
+                .await
+                .map_err(pg_err)?;
+            }
             lock_run_xact(&tx, run_clone.as_str()).await?;
             let existing = tx
                 .query_opt(
@@ -999,6 +1129,47 @@ impl PostgresStore {
                 insert_event_and_projections_in_tx(&tx, &ev).await?;
                 appended.push(ev);
                 next_seq = next_seq.saturating_add(1);
+            }
+            if let Some(ref wq_row) = enqueue_worker {
+                let active_lease = tx
+                    .query_opt(
+                        "SELECT 1 FROM worker_leases WHERE run_id = $1 AND active = TRUE",
+                        &[&wq_row.run_id],
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                if active_lease.is_none() {
+                    let prio_s = serde_json::to_string(&wq_row.priority)?;
+                    let bundle_s = wq_row.source_bundle_digest.as_ref().map(Digest::as_str);
+                    tx.execute(
+                        "INSERT INTO worker_queue
+                         (run_id, project_id, pool, priority, enqueued_at_ms, is_merge_repair,
+                          source_bundle_digest, base_sha, work_spec_json)
+                         VALUES ($1, $2, $3, $4, $5::BIGINT, $6, $7, $8, $9)
+                         ON CONFLICT (run_id) DO UPDATE SET
+                           project_id = EXCLUDED.project_id,
+                           pool = EXCLUDED.pool,
+                           priority = EXCLUDED.priority,
+                           enqueued_at_ms = EXCLUDED.enqueued_at_ms,
+                           is_merge_repair = EXCLUDED.is_merge_repair,
+                           source_bundle_digest = COALESCE(EXCLUDED.source_bundle_digest, worker_queue.source_bundle_digest),
+                           base_sha = COALESCE(EXCLUDED.base_sha, worker_queue.base_sha),
+                           work_spec_json = COALESCE(EXCLUDED.work_spec_json, worker_queue.work_spec_json)",
+                        &[
+                            &wq_row.run_id,
+                            &wq_row.project_id,
+                            &wq_row.pool,
+                            &prio_s,
+                            &wq_row.enqueued_at_ms,
+                            &wq_row.is_merge_repair,
+                            &bundle_s,
+                            &wq_row.base_sha,
+                            &wq_row.work_spec_json,
+                        ],
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                }
             }
             if let Some(last) = appended.last() {
                 notify_run_event_in_tx(&tx, last).await?;

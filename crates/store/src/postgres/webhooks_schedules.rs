@@ -162,6 +162,13 @@ impl PostgresStore {
                     tx.execute("DELETE FROM schedule_queue WHERE schedule_name = $1", &[&n])
                         .await
                         .map_err(pg_err)?;
+                    tx.execute(
+                        "UPDATE schedule_firings SET status = 'failed'
+                         WHERE schedule_name = $1 AND status = 'starting'",
+                        &[&n],
+                    )
+                    .await
+                    .map_err(pg_err)?;
                     (false, cur_gen.saturating_add(1), Some(prev_spec.as_str()))
                 }
                 Some((_, ref prev_spec, cur_gen)) => (true, cur_gen, Some(prev_spec.as_str())),
@@ -209,6 +216,13 @@ impl PostgresStore {
             tx.execute("DELETE FROM schedule_queue WHERE schedule_name = $1", &[&n])
                 .await
                 .map_err(pg_err)?;
+            tx.execute(
+                "UPDATE schedule_firings SET status = 'failed'
+                 WHERE schedule_name = $1 AND status = 'starting'",
+                &[&n],
+            )
+            .await
+            .map_err(pg_err)?;
             let changed = tx
                 .execute("DELETE FROM schedules WHERE id = $1", &[&n])
                 .await
@@ -263,6 +277,13 @@ impl PostgresStore {
                 tx.execute("DELETE FROM schedule_queue WHERE schedule_name = $1", &[&n])
                     .await
                     .map_err(pg_err)?;
+                tx.execute(
+                    "UPDATE schedule_firings SET status = 'failed'
+                     WHERE schedule_name = $1 AND status = 'starting'",
+                    &[&n],
+                )
+                .await
+                .map_err(pg_err)?;
             }
             tx.commit().await.map_err(pg_err)?;
             Ok(Ok(changed > 0))
@@ -382,36 +403,40 @@ impl PostgresStore {
         if workflow.is_empty() {
             return Ok(false);
         }
-        let live_run = tx
-            .query_opt(
-                "SELECT 1
+        // Evaluate both live runs and active recoverable `starting` reservations in a single
+        // SQL statement so PostgreSQL `READ COMMITTED` uses one consistent MVCC snapshot.
+        let rows = tx
+            .query(
+                "SELECT 1::INT AS is_live, ''::TEXT AS schedule_name, 0::BIGINT AS fire_at_ms, ''::TEXT AS spec_json
                  FROM runs r
                  LEFT JOIN run_starters rs ON rs.run_id = r.run_id
                  WHERE r.workflow = $1
                    AND r.status NOT IN ('finished', 'closed')
                    AND COALESCE(NULLIF(NULLIF(rs.project_id, ''), '01J00000000000000000000000'), 'default') = $2
-                 LIMIT 1",
+                 UNION ALL
+                 SELECT 0::INT AS is_live, sf.schedule_name, sf.fire_at_ms, s.spec_json
+                 FROM schedule_firings sf
+                 JOIN schedule_queue sq
+                   ON sq.schedule_name = sf.schedule_name
+                  AND sq.fire_at_ms = sf.fire_at_ms
+                  AND sq.project_id = $2
+                 JOIN schedules s
+                   ON s.id = sf.schedule_name
+                  AND s.project_id = sq.project_id
+                  AND s.generation = sq.schedule_generation
+                 WHERE sf.status = 'starting'",
                 &[&workflow, &project_id],
             )
             .await
             .map_err(pg_err)?;
-        if live_run.is_some() {
-            return Ok(true);
-        }
-        let rows = tx
-            .query(
-                "SELECT sf.schedule_name, sf.fire_at_ms, s.spec_json
-                 FROM schedule_firings sf
-                 JOIN schedules s ON s.id = sf.schedule_name
-                 WHERE sf.status = 'starting' AND s.project_id = $1",
-                &[&project_id],
-            )
-            .await
-            .map_err(pg_err)?;
         for row in rows {
-            let s_name: String = row.get(0);
-            let s_fire: i64 = row.get(1);
-            let s_spec: String = row.get(2);
+            let is_live: i32 = row.get(0);
+            if is_live != 0 {
+                return Ok(true);
+            }
+            let s_name: String = row.get(1);
+            let s_fire: i64 = row.get(2);
+            let s_spec: String = row.get(3);
             if let Some((ex_name, ex_fire)) = exclude_slot {
                 if s_name == ex_name && s_fire == ex_fire {
                     continue;
@@ -604,7 +629,9 @@ impl PostgresStore {
             let client = get_client(&pool).await?;
             let stmt = client
                 .prepare_cached(
-                    "UPDATE schedule_firings SET run_id = COALESCE($1, run_id), status = $2
+                    "UPDATE schedule_firings
+                     SET run_id = COALESCE($1, run_id),
+                         status = CASE WHEN status = 'started' THEN 'started' ELSE $2 END
                      WHERE schedule_name = $3 AND fire_at_ms = $4",
                 )
                 .await
@@ -613,6 +640,51 @@ impl PostgresStore {
                 .execute(&stmt, &[&rid, &st, &n, &fire_at_ms])
                 .await
                 .map_err(pg_err)?;
+            Ok(())
+        })
+    }
+
+    /// Atomically updates `schedule_firings` (never regressing terminal `'started'`) and
+    /// optionally removes the matching `schedule_queue` slot inside one serialized transaction.
+    pub fn complete_schedule_firing_atomic(
+        &self,
+        schedule_name: &str,
+        fire_at_ms: i64,
+        run_id: Option<&str>,
+        status: &str,
+        delete_queue_slot_id: Option<i64>,
+    ) -> Result<(), StoreError> {
+        let pool = self.pool();
+        let n = schedule_name.to_string();
+        let rid = run_id.map(ToString::to_string);
+        let st = status.to_string();
+        self.block_on(async move {
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('yunta_schedule'), hashtext($1))",
+                &[&n],
+            )
+            .await
+            .map_err(pg_err)?;
+            tx.execute(
+                "UPDATE schedule_firings
+                 SET run_id = COALESCE($1, run_id),
+                     status = CASE WHEN status = 'started' THEN 'started' ELSE $2 END
+                 WHERE schedule_name = $3 AND fire_at_ms = $4::BIGINT",
+                &[&rid, &st, &n, &fire_at_ms],
+            )
+            .await
+            .map_err(pg_err)?;
+            if let Some(slot_id) = delete_queue_slot_id {
+                tx.execute(
+                    "DELETE FROM schedule_queue WHERE id = $1::BIGINT",
+                    &[&slot_id],
+                )
+                .await
+                .map_err(pg_err)?;
+            }
+            tx.commit().await.map_err(pg_err)?;
             Ok(())
         })
     }
@@ -730,6 +802,13 @@ impl PostgresStore {
                 tx.execute("DELETE FROM schedule_queue WHERE id = $1::BIGINT", &[&slot_id])
                     .await
                     .map_err(pg_err)?;
+                tx.execute(
+                    "UPDATE schedule_firings SET status = 'failed'
+                     WHERE schedule_name = $1 AND fire_at_ms = $2::BIGINT AND status = 'starting'",
+                    &[&n, &fire_at_ms],
+                )
+                .await
+                .map_err(pg_err)?;
                 tx.commit().await.map_err(pg_err)?;
                 return Ok(crate::server_state::DeferredScheduleReservation::Stale);
             };

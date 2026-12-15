@@ -797,6 +797,38 @@ impl PostgresStore {
         })
     }
 
+    /// Atomically persists a signed policy bundle only when no bundle exists yet or the existing
+    /// persisted `updated_at_ms` is strictly older than `updated_at_ms`. Returns `true` when
+    /// persisted and `false` when superseded by an equal or newer bundle.
+    pub fn save_policy_bundle_monotonic(
+        &self,
+        bundle_json: &str,
+        updated_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let pool = self.pool();
+        let body = bundle_json.to_string();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "INSERT INTO policy_state (id, bundle_json, updated_at_ms)
+                     VALUES (1, $1, $2)
+                     ON CONFLICT (id) DO UPDATE SET
+                       bundle_json = EXCLUDED.bundle_json,
+                       updated_at_ms = EXCLUDED.updated_at_ms
+                     WHERE policy_state.updated_at_ms < EXCLUDED.updated_at_ms
+                     RETURNING id",
+                )
+                .await
+                .map_err(pg_err)?;
+            let row = client
+                .query_opt(&stmt, &[&body, &updated_at_ms])
+                .await
+                .map_err(pg_err)?;
+            Ok(row.is_some())
+        })
+    }
+
     /// Loads the persisted signed organization policy bundle JSON.
     pub fn load_policy_bundle_json(&self) -> Result<Option<String>, StoreError> {
         let pool = self.pool();

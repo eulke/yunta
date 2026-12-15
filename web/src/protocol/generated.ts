@@ -2572,6 +2572,7 @@ export type WorkerClaimResult = {
   base_sha?: string | null | undefined;
   checkpoint_digest?: Digest | null | undefined;
   lease_epoch: number;
+  retry_authorization?: WorkerRetryAuthorization | null | undefined;
   run_id: string;
   source_bundle_digest?: Digest | null | undefined;
   work_spec?: WorkerWorkSpec | null | undefined;
@@ -2639,6 +2640,12 @@ export type WorkerReleaseParams = {
 };
 
 export type WorkerReleaseReason = "completed" | "parked" | "preempted";
+
+export type WorkerRetryAuthorization = {
+  checkpoint_digest: Digest;
+  decision_id: string;
+  lease_epoch: number;
+};
 
 export type WorkerVoiceStreamParams = {
   lease_epoch: number;

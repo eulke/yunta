@@ -364,7 +364,8 @@ impl PolicyManager {
     }
 
     /// Serializes store reload + verification + engine propagation under [`Self::sync_lock`],
-    /// refusing to regress an already-installed newer `issued_at_ms` bundle.
+    /// refusing to regress an already-installed newer `issued_at_ms` bundle or accept a
+    /// conflicting bundle at an equal `issued_at_ms`.
     pub fn reload_from_store_and_apply<F>(&self, apply: F) -> Result<(), ProtocolError>
     where
         F: FnOnce(Option<OrgPolicy>),
@@ -383,9 +384,31 @@ impl PolicyManager {
                 .map_err(PolicyAttachError::into_protocol_error)?;
         let active_pol = {
             let mut guard = self.inner.lock().map_err(|_| lock_err())?;
-            let current_issued = guard.bundle.as_ref().map(|b| b.issued_at_ms);
-            let should_install = match (&loaded, current_issued) {
-                (Some(new_b), Some(cur_ts)) => new_b.issued_at_ms >= cur_ts,
+            let should_install = match (&loaded, &guard.bundle) {
+                (Some(new_b), Some(cur_b)) => {
+                    if new_b.issued_at_ms > cur_b.issued_at_ms {
+                        true
+                    } else if new_b.issued_at_ms == cur_b.issued_at_ms {
+                        let clamped_new = match guard.ceiling {
+                            Some(ref upper) => OrgPolicy::clamp_lower(upper, &new_b.policy),
+                            None => new_b.policy.clone(),
+                        };
+                        if new_b.signature_hex != cur_b.signature_hex || clamped_new != cur_b.policy
+                        {
+                            return Err(ProtocolError::conflict(
+                                "policy_revision_conflict",
+                                serde_json::json!({ "issued_at_ms": cur_b.issued_at_ms }),
+                                format!(
+                                    "persisted organization policy bundle conflicts with installed policy at equal issued_at_ms ({})",
+                                    cur_b.issued_at_ms
+                                ),
+                            ));
+                        }
+                        false
+                    } else {
+                        false
+                    }
+                }
                 (None, Some(_)) => false,
                 _ => true,
             };
@@ -416,10 +439,11 @@ impl PolicyManager {
     }
 
     /// Signs, durably persists, installs, and propagates a new policy bundle atomically under
-    /// [`Self::sync_lock`], advancing `issued_at_ms` monotonically past any installed bundle.
+    /// [`Self::sync_lock`], enforcing monotonic `issued_at_ms` across both local state and any
+    /// competing replicas sharing the control store.
     pub fn save_policy_and_apply<F>(
         &self,
-        mut policy: OrgPolicy,
+        policy: OrgPolicy,
         now_ms: i64,
         ttl_ms: Option<i64>,
         gateway_enabled: bool,
@@ -428,20 +452,41 @@ impl PolicyManager {
     where
         F: FnOnce(Option<OrgPolicy>),
     {
+        /// Maximum monotonic CAS retries when competing control-plane replicas save policies concurrently.
+        const MAX_POLICY_SAVE_RETRIES: usize = 4;
+
         let _sync_guard = self.sync_lock.lock().map_err(|_| lock_err())?;
         let ttl = ttl_ms.unwrap_or(DEFAULT_POLICY_TTL_MS).max(1);
-        let (view, active_pol) = {
+        for _attempt in 0..MAX_POLICY_SAVE_RETRIES {
+            let store_opt = {
+                let guard = self.inner.lock().map_err(|_| lock_err())?;
+                guard.store.clone()
+            };
+            let persisted_issued_ms = if let Some(ref db) = store_opt {
+                let raw = db.load_policy_bundle_json().map_err(store_err)?;
+                inspect_persisted_policy_bundle(raw.as_deref(), Some(&self.keypair))
+                    .map_err(PolicyAttachError::into_protocol_error)?
+                    .map(|b| b.issued_at_ms)
+            } else {
+                None
+            };
+
             let mut guard = self.inner.lock().map_err(|_| lock_err())?;
-            if let Some(ref upper) = guard.ceiling {
-                policy = OrgPolicy::clamp_lower(upper, &policy);
-            }
-            let effective_issued_ms = guard.bundle.as_ref().map_or(now_ms, |prev| {
+            let clamped = if let Some(ref upper) = guard.ceiling {
+                OrgPolicy::clamp_lower(upper, &policy)
+            } else {
+                policy.clone()
+            };
+            let mut effective_issued_ms = guard.bundle.as_ref().map_or(now_ms, |prev| {
                 now_ms.max(prev.issued_at_ms.saturating_add(1))
             });
+            if let Some(db_ts) = persisted_issued_ms {
+                effective_issued_ms = effective_issued_ms.max(db_ts.saturating_add(1));
+            }
             let expires_at_ms = effective_issued_ms.saturating_add(ttl);
             let bundle = self
                 .keypair
-                .sign_bundle(policy, effective_issued_ms, expires_at_ms);
+                .sign_bundle(clamped, effective_issued_ms, expires_at_ms);
             let bundle_json = serde_json::to_string(&bundle).map_err(|e| {
                 ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string())
             })?;
@@ -450,15 +495,27 @@ impl PolicyManager {
                 guard.pending_key_persist = None;
             }
             if let Some(ref db) = guard.store {
-                db.save_policy_bundle_json(&bundle_json, effective_issued_ms)
+                let persisted = db
+                    .save_policy_bundle_monotonic(&bundle_json, effective_issued_ms)
                     .map_err(store_err)?;
+                if !persisted {
+                    drop(guard);
+                    continue;
+                }
             }
             let active = Some(bundle.policy.clone());
             guard.bundle = Some(bundle);
-            (self.build_status_view(&guard, gateway_enabled), active)
-        };
-        apply(active_pol);
-        Ok(view)
+            guard.rate_limiter = None;
+            let view = self.build_status_view(&guard, gateway_enabled);
+            drop(guard);
+            apply(active);
+            return Ok(view);
+        }
+        Err(ProtocolError::conflict(
+            "policy_save_conflict",
+            serde_json::json!({}),
+            "concurrent organization policy updates superseded this save; retry policy.save",
+        ))
     }
 
     /// Installs an externally signed policy bundle after verifying its Ed25519 signature and expiry.

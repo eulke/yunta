@@ -433,6 +433,22 @@ impl ScheduleStore {
         Ok(())
     }
 
+    /// Atomically updates `schedule_firings` (never regressing terminal `'started'`) and
+    /// optionally removes the matching `schedule_queue` slot inside one transaction.
+    pub fn complete_firing_atomic(
+        &self,
+        name: &str,
+        fire_at_ms: i64,
+        run_id: Option<&str>,
+        status: &str,
+        delete_queue_slot_id: Option<i64>,
+    ) -> Result<(), ProtocolError> {
+        self.store
+            .complete_schedule_firing_atomic(name, fire_at_ms, run_id, status, delete_queue_slot_id)
+            .map_err(store_err)?;
+        Ok(())
+    }
+
     /// Durably reserves a deterministic `run_id` for a claimed `(name, fire_at_ms)` firing.
     pub fn reserve_firing_run(
         &self,

@@ -195,6 +195,15 @@ pub struct WorkerWorkSpec {
     pub max_checkpoint_bytes: Option<u64>,
 }
 
+/// One-use human retry authorization permitting a worker lease to resume an interrupted
+/// non-repeatable checkpoint matching `checkpoint_digest` strictly on `lease_epoch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerRetryAuthorization {
+    pub decision_id: String,
+    pub checkpoint_digest: Digest,
+    pub lease_epoch: u64,
+}
+
 /// Control-plane directive delivered over `worker.heartbeat` or `worker.control_stream`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]

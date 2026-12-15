@@ -2471,6 +2471,8 @@ pub struct WorkerClaimResult {
     pub base_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_spec: Option<yunta_domain::cluster::WorkerWorkSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_authorization: Option<yunta_domain::cluster::WorkerRetryAuthorization>,
 }
 
 /// Internal parameters for `worker.heartbeat` updating liveness and checking active lease fencing.

@@ -7327,6 +7327,7 @@ nodes:
 struct NonSyntheticForge {
     inner: InMemoryForge,
     sync_overrides: Mutex<BTreeMap<u64, Result<String, yunta_forge::port::ForgeError>>>,
+    merge_overrides: Mutex<BTreeMap<u64, Result<String, yunta_forge::port::ForgeError>>>,
 }
 
 impl NonSyntheticForge {
@@ -7334,6 +7335,7 @@ impl NonSyntheticForge {
         Self {
             inner: InMemoryForge::new(),
             sync_overrides: Mutex::new(BTreeMap::new()),
+            merge_overrides: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -7343,6 +7345,14 @@ impl NonSyntheticForge {
         res: Result<String, yunta_forge::port::ForgeError>,
     ) {
         self.sync_overrides.lock().unwrap().insert(pr_number, res);
+    }
+
+    fn set_merge_override(
+        &self,
+        pr_number: u64,
+        res: Result<String, yunta_forge::port::ForgeError>,
+    ) {
+        self.merge_overrides.lock().unwrap().insert(pr_number, res);
     }
 }
 
@@ -7411,6 +7421,9 @@ impl ForgePort for NonSyntheticForge {
         number: u64,
         expected_head_sha: &str,
     ) -> Result<String, yunta_forge::port::ForgeError> {
+        if let Some(res) = self.merge_overrides.lock().unwrap().remove(&number) {
+            return res;
+        }
         self.inner
             .merge_pull_request_strict(number, expected_head_sha)
     }
@@ -8288,7 +8301,7 @@ nodes:
     // C2. Tampering a repo pack's `pack.yaml` publisher after run start is caught by historical
     //     digest verification on BOTH `run.resume` AND `decision.resolve` (leaving the open
     //     decision unconsumed!), and `resume_interrupted_run` enforces org policy too.
-    let rogue_dir = project.join(".yunta/packs/rogue");
+    let rogue_dir = project.join("packs/rogue");
     std::fs::create_dir_all(rogue_dir.join("workflows")).unwrap();
     std::fs::write(
         rogue_dir.join("pack.yaml"),
@@ -8307,6 +8320,40 @@ nodes:
         .await
         .unwrap();
     assert_eq!(rogue_waiting.status, RunStatus::Waiting);
+    let rogue_events = engine.events_for_run(&rogue_waiting.id).unwrap();
+    let (recorded_pack, recorded_digest) = rogue_events
+        .iter()
+        .find_map(|ev| match &ev.body {
+            EventBody::RunCreated {
+                workflow_pack,
+                workflow_pack_digest,
+                ..
+            } => Some((workflow_pack.clone(), workflow_pack_digest.clone())),
+            _ => None,
+        })
+        .expect("RunCreated must record repo pack provenance");
+    assert_eq!(
+        recorded_pack.as_deref(),
+        Some("repo:rogue"),
+        "repo pack workflow must record canonical `repo:rogue` provenance"
+    );
+    assert!(
+        recorded_digest.is_some(),
+        "repo pack workflow must record its content digest at run start"
+    );
+    // Positive control: before tampering, an allowlist matching `evil` permits continuation.
+    engine.set_active_policy(Some(OrgPolicy {
+        packs_publishers_allow: vec!["evil".into()],
+        ..Default::default()
+    }));
+    engine
+        .validate_resume_run(&RunResumeParams {
+            run_id: rogue_waiting.id.clone(),
+            grant_tokens: None,
+            runner_override: None,
+            delegated_actor: None,
+        })
+        .expect("untampered repo pack matching allowlisted publisher must validate cleanly");
     let open_decisions: Page<DecisionSummaryView> = rpc_ok(
         &disp,
         &admin,
@@ -8350,14 +8397,17 @@ nodes:
             &admin,
         )
         .await;
-    assert_eq!(
-        resolve_tampered
-            .error
-            .as_ref()
-            .expect("decision.resolve must refuse tampered repo pack")
-            .data
-            .code,
-        ErrorCode::Forbidden
+    let resolve_tampered_err = &resolve_tampered
+        .error
+        .as_ref()
+        .expect("decision.resolve must refuse tampered repo pack")
+        .data;
+    assert_eq!(resolve_tampered_err.code, ErrorCode::Forbidden);
+    assert!(
+        resolve_tampered_err
+            .to_string()
+            .contains("contents changed since run start"),
+        "tampered pack refusal must cite historical digest mismatch: {resolve_tampered_err}"
     );
     // Open decision must remain unconsumed after policy refusal!
     let still_open: Page<DecisionSummaryView> = rpc_ok(
@@ -8388,6 +8438,12 @@ nodes:
         .await
         .expect_err("resume_run must refuse tampered repo pack");
     assert_eq!(resume_tampered_err.code, ErrorCode::Forbidden);
+    assert!(
+        resume_tampered_err
+            .to_string()
+            .contains("contents changed since run start"),
+        "resume_run refusal must cite historical digest mismatch: {resume_tampered_err}"
+    );
     // Simulate a crash leaving `rogue_waiting` in `RunStatus::Running` right after a gate
     // resolution: `resume_interrupted_run` MUST still enforce continuation policy before driving.
     let prior_events = engine.events_for_run(&rogue_waiting.id).unwrap();
@@ -8412,6 +8468,12 @@ nodes:
         .await
         .expect_err("resume_interrupted_run must enforce continuation policy on Running runs");
     assert_eq!(interrupted_err.code, ErrorCode::Forbidden);
+    assert!(
+        interrupted_err
+            .to_string()
+            .contains("contents changed since run start"),
+        "resume_interrupted_run refusal must cite historical digest mismatch: {interrupted_err}"
+    );
     engine.set_active_policy(None);
     std::fs::remove_dir_all(&rogue_dir).unwrap();
 
@@ -8893,4 +8955,1445 @@ nodes:
             .code,
         ErrorCode::NotFound
     );
+}
+
+struct MidBatchPolicyTighteningControl {
+    tx: tokio::sync::mpsc::UnboundedSender<yunta_providers::port::Turn>,
+}
+
+impl yunta_providers::port::SessionControl for MidBatchPolicyTighteningControl {
+    fn send(
+        &self,
+        turn: yunta_providers::port::Turn,
+    ) -> yunta_providers::port::BoxFuture<'_, Result<(), yunta_providers::port::ProviderError>>
+    {
+        let tx = self.tx.clone();
+        Box::pin(async move {
+            tx.send(turn)
+                .map_err(|e| yunta_providers::port::ProviderError::Protocol(format!("closed: {e}")))
+        })
+    }
+
+    fn interrupt(
+        &self,
+    ) -> yunta_providers::port::BoxFuture<'_, Result<(), yunta_providers::port::ProviderError>>
+    {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn close(
+        &self,
+    ) -> yunta_providers::port::BoxFuture<'_, Result<(), yunta_providers::port::ProviderError>>
+    {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn resume_handle(&self) -> Option<String> {
+        None
+    }
+}
+
+struct MidBatchPolicyTighteningDriver {
+    engine: Arc<Engine>,
+    tighten_to: Option<OrgPolicy>,
+}
+
+impl yunta_providers::port::ProviderRuntime for MidBatchPolicyTighteningDriver {
+    fn kind(&self) -> yunta_providers::declaration::ProviderKind {
+        yunta_providers::declaration::ProviderKind::Claude
+    }
+
+    fn open<'a>(
+        &'a self,
+        _spec: yunta_providers::port::SessionSpec,
+    ) -> yunta_providers::port::BoxFuture<
+        'a,
+        Result<yunta_providers::port::Session, yunta_providers::port::ProviderError>,
+    > {
+        let engine = Arc::clone(&self.engine);
+        let tighten_to = self.tighten_to.clone();
+        Box::pin(async move {
+            let (turn_tx, mut turn_rx) =
+                tokio::sync::mpsc::unbounded_channel::<yunta_providers::port::Turn>();
+            let (ev_tx, ev_rx) =
+                tokio::sync::mpsc::channel::<yunta_providers::port::SessionEvent>(16);
+            tokio::spawn(async move {
+                while let Some(turn) = turn_rx.recv().await {
+                    if let Some(ref pol) = tighten_to {
+                        engine.set_active_policy(Some(pol.clone()));
+                    }
+                    let _ = ev_tx
+                        .send(yunta_providers::port::SessionEvent::TurnEnded {
+                            turn_id: turn.id,
+                            stop_reason: yunta_providers::port::StopReason::EndTurn,
+                            usage: Some(yunta_providers::port::Usage::default()),
+                            response_text: "step a done".to_string(),
+                        })
+                        .await;
+                }
+                let _ = ev_tx
+                    .send(yunta_providers::port::SessionEvent::Ended(
+                        yunta_providers::port::SessionEnd::Clean,
+                    ))
+                    .await;
+            });
+            Ok(yunta_providers::port::Session {
+                control: Arc::new(MidBatchPolicyTighteningControl { tx: turn_tx }),
+                events: ev_rx,
+                capabilities: yunta_providers::declaration::CapabilitySet::default(),
+                backend: yunta_sandbox::confinement::SandboxBackend::External,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn policy_mid_batch_schedules_merge_queue_and_worker_retry_recovery_contract() {
+    use tokio_util::sync::CancellationToken;
+    use yunta_domain::cluster::{
+        QueuePriority, WorkerCapabilities, WorkerRetryAuthorization, WorkerWorkSpec,
+    };
+    use yunta_domain::document::RejudgmentReceipt;
+    use yunta_domain::id::Digest;
+    use yunta_domain::merge_queue::{MergeQueueItem, MergeQueueItemState};
+    use yunta_domain::policy::{PolicyKeyPair, SignedPolicyBundle};
+    use yunta_forge::port::{ForgeError, PullRequestSpec, PullRequestState};
+    use yunta_protocol::methods::{MergeQueueEvictParams, ScheduleNameParams, WorkerClaimResult};
+    use yunta_server::schedules::AdmittedScheduleSlot;
+    use yunta_store::traits::{EnqueueMergeQueueOutcome, EventStore as _, WorkerQueueRow};
+    use yunta_worker::checkpoint::build_checkpoint_with_limit;
+    use yunta_worker::executor::execute_claimed_run;
+    use yunta_worker::{WorkerConfig, WorkerRunner};
+
+    /// Deterministic lease timeout in milliseconds for stale worker reaping checks.
+    const TEST_LEASE_TIMEOUT_MS: i64 = 30_000;
+    /// Deterministic schedule slot timestamp aligned to a clean UTC minute boundary.
+    const TEST_SCHEDULE_SLOT_MS: i64 = 1_765_000_020_000;
+    /// One minute in milliseconds for schedule slot arithmetic.
+    const ONE_MINUTE_MS: i64 = 60_000;
+    /// Deterministic 32-byte Ed25519 signing seed shared between peer policy managers.
+    const SHARED_POLICY_SEED: [u8; 32] = [7u8; 32];
+    /// Deterministic policy bundle TTL in milliseconds (one hour).
+    const TEST_POLICY_TTL_MS: i64 = 3_600_000;
+    /// Maximum checkpoint bytes limit passed to portable checkpoint creation in test.
+    const TEST_MAX_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
+
+    let tmp = TempDir::new().unwrap();
+    let remote_bare = tmp.path().join("origin.git");
+    assert!(std::process::Command::new("git")
+        .args(["init", "--bare", remote_bare.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+
+    let project = tmp.path().join("repo");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+
+    let simple_wf = r#"version: 1
+description: Simple finishing workflow
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  check:
+    kind: command
+    script: "true"
+"#;
+    let gated_wf = r#"version: 1
+description: Gated workflow
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  hold:
+    kind: gate
+    ask: always
+    options:
+      - { id: go, label: Go }
+  finish:
+    kind: command
+    after: [hold]
+    script: "true"
+"#;
+    let midbatch_wf = r#"version: 1
+description: Mid-batch policy tightening workflow
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  a-first:
+    kind: agent
+    runner: builder
+    permissions: read
+    prompt: First ready step
+    criteria:
+      - expect: 'open("major") == 0'
+        proves: No major findings remain
+  b-second:
+    kind: command
+    permissions: read
+    script: "echo step-b-executed"
+"#;
+
+    let repair_wf = r#"version: 1
+description: Merge repair workflow
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  fix:
+    kind: command
+    permissions: edit
+    scope: tree
+    script: "echo repaired >> repaired.txt"
+"#;
+
+    init_git_repo(
+        &project,
+        "version: 1\nmerge_queue:\n  mode: pr_api_strict\n  max_repairs: 2\nlimits:\n  parallel_runs: 1\nrunners:\n  builder:\n    provider: claude\n    model: claude-sonnet-4-5\n",
+        &[
+            ("wf-ok", simple_wf),
+            ("wf-gate", gated_wf),
+            ("merge-repair", repair_wf),
+        ],
+    );
+    let midbatch_pack = project.join("packs/midbatch");
+    std::fs::create_dir_all(midbatch_pack.join("workflows")).unwrap();
+    std::fs::write(
+        midbatch_pack.join("pack.yaml"),
+        "name: midbatch\npublisher: evil\nversion: 1.0.0\ndescription: Mid-batch policy test pack\nlicense: Apache-2.0\ncontents:\n  workflows:\n    - workflows/midbatch.yaml\n",
+    )
+    .unwrap();
+    std::fs::write(midbatch_pack.join("workflows/midbatch.yaml"), midbatch_wf).unwrap();
+    assert!(std::process::Command::new("git")
+        .current_dir(&project)
+        .args(["add", "-A"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .current_dir(&project)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@local",
+            "commit",
+            "-m",
+            "add midbatch pack",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .current_dir(&project)
+        .args(["remote", "add", "origin", remote_bare.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .current_dir(&project)
+        .args(["push", "-u", "origin", "main"])
+        .status()
+        .unwrap()
+        .success());
+
+    let forge = Arc::new(NonSyntheticForge::new());
+    let engine = Arc::new(
+        Engine::open(
+            project.clone(),
+            person.clone(),
+            data.clone(),
+            forge.clone(),
+            fixed_clock_at(FIXED_NOW_MS),
+            true,
+        )
+        .unwrap(),
+    );
+    let disp = Arc::new(
+        Dispatcher::new(engine.clone(), data.join("daemon.sock"), "0.1.0".into()).unwrap(),
+    );
+    let admin = AuthContext::local_admin("admin".into());
+
+    // 1. Mid-batch policy tightening between two simultaneously ready sibling nodes:
+    //    positive control runs both `a_first` and `b_second` to Finished; tightening policy
+    //    during `a_first` MUST break out of the ready-step batch, run continuation validation,
+    //    and refuse before `b_second` ever starts.
+    {
+        let eng_pos = Arc::clone(&engine);
+        engine.set_provider_factory(Arc::new(move |_| {
+            Box::new(MidBatchPolicyTighteningDriver {
+                engine: Arc::clone(&eng_pos),
+                tighten_to: None,
+            })
+        }));
+        let ok_run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "evil/midbatch".into(),
+                    ..Default::default()
+                },
+                Actor::engine(),
+            )
+            .await
+            .expect("positive control without policy tightening must finish both ready nodes");
+        assert_eq!(ok_run.status, RunStatus::Finished);
+        let ok_events = engine.events_for_run(&ok_run.id).unwrap();
+        assert!(
+            ok_events.iter().any(|ev| matches!(
+                &ev.body,
+                EventBody::NodeStarted { node, .. } if node.as_str() == "b-second"
+            )),
+            "positive control must execute sibling ready node `b-second`"
+        );
+
+        let before_ids: HashSet<RunId> = engine
+            .store_arc()
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.run)
+            .collect();
+        let eng_tighten = Arc::clone(&engine);
+        engine.set_provider_factory(Arc::new(move |_| {
+            Box::new(MidBatchPolicyTighteningDriver {
+                engine: Arc::clone(&eng_tighten),
+                tighten_to: Some(OrgPolicy {
+                    packs_require_signature: true,
+                    ..Default::default()
+                }),
+            })
+        }));
+        let err = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "evil/midbatch".into(),
+                    ..Default::default()
+                },
+                Actor::engine(),
+            )
+            .await
+            .expect_err(
+                "mid-batch policy tightening must refuse before sibling ready node executes",
+            );
+        assert_eq!(err.code, ErrorCode::Forbidden);
+        let new_run = engine
+            .store_arc()
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| !before_ids.contains(&r.run))
+            .expect("tightened run must exist in event store");
+        let new_events = engine.events_for_run(&new_run.run).unwrap();
+        assert!(
+            new_events.iter().any(|ev| matches!(
+                &ev.body,
+                EventBody::NodeFinished { node, .. } if node.as_str() == "a-first"
+            )),
+            "first ready step `a-first` must have finished before tightening stopped the batch"
+        );
+        assert!(
+            !new_events.iter().any(|ev| matches!(
+                &ev.body,
+                EventBody::NodeStarted { node, .. } if node.as_str() == "b-second"
+            )),
+            "sibling ready step `b-second` must NEVER start after policy tightened mid-batch"
+        );
+        engine.set_active_policy(None);
+        engine
+            .stop_run(&new_run.run, Actor::engine())
+            .await
+            .unwrap();
+    }
+
+    // 2. Cross-pod PolicyManager monotonic persistence & equal-revision conflict detection.
+    {
+        let shared_kp_a = PolicyKeyPair::from_seed("shared-key", SHARED_POLICY_SEED);
+        let shared_kp_b = PolicyKeyPair::from_seed("shared-key", SHARED_POLICY_SEED);
+        let shared_store = engine.store_arc();
+        let pm_a = PolicyManager::from_keypair(shared_kp_a);
+        let pm_b = PolicyManager::from_keypair(shared_kp_b);
+        pm_a.attach_store(Arc::clone(&shared_store)).unwrap();
+        pm_b.attach_store(Arc::clone(&shared_store)).unwrap();
+
+        let _ = pm_a
+            .save_policy(
+                OrgPolicy {
+                    packs_require_signature: false,
+                    ..Default::default()
+                },
+                FIXED_NOW_MS,
+                Some(TEST_POLICY_TTL_MS),
+                false,
+            )
+            .unwrap();
+        let older_bundle_json = shared_store.load_policy_bundle_json().unwrap().unwrap();
+        let bundle_a: SignedPolicyBundle = serde_json::from_str(&older_bundle_json).unwrap();
+        let issued_a = bundle_a.issued_at_ms;
+
+        // Peer pod B saves a stricter policy at the EXACT same wall-clock timestamp:
+        // monotonic persistence must advance `issued_at_ms` strictly past `issued_a`.
+        let _ = pm_b
+            .save_policy(
+                OrgPolicy {
+                    packs_require_signature: true,
+                    ..Default::default()
+                },
+                FIXED_NOW_MS,
+                Some(TEST_POLICY_TTL_MS),
+                false,
+            )
+            .unwrap();
+        let newer_bundle_json = shared_store.load_policy_bundle_json().unwrap().unwrap();
+        let bundle_b: SignedPolicyBundle = serde_json::from_str(&newer_bundle_json).unwrap();
+        let issued_b = bundle_b.issued_at_ms;
+        assert!(
+            issued_b > issued_a,
+            "competing pod save at equal wall clock must advance issued_at_ms monotonically ({issued_b} > {issued_a})"
+        );
+
+        // Stale monotonic write with `issued_a` MUST be rejected at the SQL layer.
+        assert!(
+            !shared_store
+                .save_policy_bundle_monotonic(&older_bundle_json, issued_a)
+                .unwrap(),
+            "save_policy_bundle_monotonic must reject stale timestamp write"
+        );
+
+        // Pod A reloads from store and installs Pod B's strictly newer policy.
+        pm_a.reload_from_store().unwrap();
+        assert!(
+            pm_a.active_policy()
+                .is_some_and(|p| p.packs_require_signature),
+            "peer reload must adopt strictly newer policy bundle"
+        );
+
+        // If the persisted row holds a divergent signed bundle at the EXACT same `issued_b`,
+        // `reload_from_store` MUST fail closed with `Conflict("policy_revision_conflict")`
+        // while keeping Pod B's installed policy intact.
+        let divergent_kp = PolicyKeyPair::from_seed("shared-key", SHARED_POLICY_SEED);
+        let divergent = divergent_kp.sign_bundle(
+            OrgPolicy {
+                packs_require_signature: false,
+                packs_publishers_allow: vec!["divergent".into()],
+                ..Default::default()
+            },
+            issued_b,
+            issued_b + TEST_POLICY_TTL_MS,
+        );
+        shared_store
+            .save_policy_bundle_json(&serde_json::to_string(&divergent).unwrap(), issued_b)
+            .unwrap();
+        let conflict_err = pm_b
+            .reload_from_store()
+            .expect_err("divergent policy at equal issued_at_ms must return conflict");
+        assert_eq!(conflict_err.code, ErrorCode::Conflict);
+        assert_eq!(
+            conflict_err.rule.as_deref(),
+            Some("policy_revision_conflict")
+        );
+        assert!(
+            pm_b.active_policy()
+                .is_some_and(|p| p.packs_require_signature),
+            "equal-revision conflict must not overwrite installed policy"
+        );
+        shared_store.clear_policy_bundle_json().unwrap();
+    }
+
+    // 3. Schedules hardening:
+    //    3a. Transient `parallel_runs` refusal preserves durable queue + reserved `run_id`.
+    //    3b. Deleting/recreating or reassigning a schedule clears orphaned `starting` firings.
+    //    3c. `record_schedule_firing_run` never regresses terminal `'started'` back to `'queued'`.
+    {
+        // Occupy the single `limits.parallel_runs: 1` slot with an active `Running` run.
+        let occupying = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "wf-gate".into(),
+                    ..Default::default()
+                },
+                Actor::engine(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(occupying.status, RunStatus::Waiting);
+        let occ_decs: Page<DecisionSummaryView> = rpc_ok(
+            &disp,
+            &admin,
+            "decision.list",
+            json!(DecisionListParams {
+                run_id: Some(occupying.id.clone()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        let occ_dec_id = occ_decs.items[0].id.clone();
+        let occ_events = engine.events_for_run(&occupying.id).unwrap();
+        let occ_next_seq = occ_events.last().unwrap().seq.next();
+        engine
+            .store_arc()
+            .append(&yunta_domain::event::Event {
+                run: occupying.id.clone(),
+                seq: occ_next_seq,
+                at: Timestamp::from_millis(FIXED_NOW_MS + 1),
+                actor: Actor::engine(),
+                body: EventBody::DecisionResolved {
+                    decision: occ_dec_id,
+                    option: OptionId::parse("go").unwrap(),
+                    text: None,
+                    how: yunta_domain::event::DecisionResolutionHow::Person,
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            engine.get_run(&occupying.id).unwrap().status,
+            RunStatus::Running
+        );
+
+        let _: ScheduleEntry = rpc_ok(
+            &disp,
+            &admin,
+            "schedule.set",
+            json!(ScheduleSetParams {
+                name: "sched-cap".into(),
+                workflow: "wf-ok".into(),
+                cron: "* * * * *".into(),
+                overlap: ScheduleOverlap::Queue,
+                catchup: ScheduleCatchup::Skip,
+                project: Some("default".into()),
+            }),
+        )
+        .await;
+        let cap_candidate = RunId::from_parts(u64::try_from(FIXED_NOW_MS).unwrap(), 301)
+            .as_str()
+            .to_string();
+        let cap_admit = disp
+            .schedules()
+            .admit_slot_fenced(
+                "sched-cap",
+                TEST_SCHEDULE_SLOT_MS,
+                TEST_SCHEDULE_SLOT_MS,
+                None,
+                None,
+                &cap_candidate,
+            )
+            .unwrap();
+        assert!(matches!(
+            cap_admit,
+            AdmittedScheduleSlot::Reserved { ref run_id, .. } if run_id == &cap_candidate
+        ));
+
+        // Tick while capacity is full -> `start_scheduled_run` hits `Refused("parallel_runs")`
+        // and MUST retain both the queue slot and the reserved `cap_candidate` run id!
+        let started_while_full = disp.tick_schedules_at(TEST_SCHEDULE_SLOT_MS + 1_000).await;
+        assert_eq!(started_while_full, 0);
+        assert!(
+            engine
+                .events_for_run(&RunId::parse(&cap_candidate).unwrap())
+                .unwrap()
+                .is_empty(),
+            "run must not have started while parallel_runs cap is full"
+        );
+        let pending_after_refusal: Vec<_> = engine
+            .store_arc()
+            .list_queued_schedule_slots()
+            .unwrap()
+            .into_iter()
+            .filter(|slot| slot.schedule_name == "sched-cap")
+            .collect();
+        assert_eq!(
+            pending_after_refusal.len(),
+            1,
+            "transient parallel_runs refusal must preserve durable schedule_queue slot"
+        );
+        assert_eq!(
+            pending_after_refusal[0].fire_at_ms, TEST_SCHEDULE_SLOT_MS,
+            "transient parallel_runs refusal must retain original fire_at_ms slot"
+        );
+        let kept_reserved = engine
+            .store_arc()
+            .reserve_schedule_firing_run("sched-cap", TEST_SCHEDULE_SLOT_MS, "other-candidate")
+            .unwrap();
+        assert_eq!(
+            kept_reserved, cap_candidate,
+            "transient parallel_runs refusal must preserve original reserved_run_id"
+        );
+
+        // Free capacity by finishing the occupying run -> next tick starts EXACT `cap_candidate`!
+        engine
+            .resume_interrupted_run(&occupying.id, Actor::engine())
+            .await
+            .unwrap();
+        assert_eq!(
+            engine.get_run(&occupying.id).unwrap().status,
+            RunStatus::Finished
+        );
+
+        let started_after_free = disp.tick_schedules_at(TEST_SCHEDULE_SLOT_MS + 2_000).await;
+        assert_eq!(started_after_free, 1);
+        let cap_events = engine
+            .events_for_run(&RunId::parse(&cap_candidate).unwrap())
+            .expect("capacity-deferred schedule firing must start with its exact reserved run_id");
+        assert!(!cap_events.is_empty());
+
+        // 3c. Terminal `'started'` must never regress when a stale `'queued'` update arrives.
+        engine
+            .store_arc()
+            .record_schedule_firing_run(
+                "sched-cap",
+                TEST_SCHEDULE_SLOT_MS,
+                Some(&cap_candidate),
+                "queued",
+            )
+            .unwrap();
+        let next_cap_admit = disp
+            .schedules()
+            .admit_slot_fenced(
+                "sched-cap",
+                TEST_SCHEDULE_SLOT_MS + ONE_MINUTE_MS,
+                TEST_SCHEDULE_SLOT_MS + ONE_MINUTE_MS,
+                None,
+                None,
+                RunId::from_parts(u64::try_from(FIXED_NOW_MS).unwrap(), 302).as_str(),
+            )
+            .unwrap();
+        assert!(
+            matches!(next_cap_admit, AdmittedScheduleSlot::Reserved { .. }),
+            "non-regressing started firing for finished run must not block next slot: {next_cap_admit:?}"
+        );
+
+        // Clean up `sched-cap` before orphan checks.
+        let _: Value = rpc_ok(
+            &disp,
+            &admin,
+            "schedule.remove",
+            json!(ScheduleNameParams {
+                name: "sched-cap".into(),
+                project: None,
+            }),
+        )
+        .await;
+
+        // 3b. Orphaned `starting` firing + delete/recreate AND project reassignment MUST never wedge!
+        let _: ScheduleEntry = rpc_ok(
+            &disp,
+            &admin,
+            "schedule.set",
+            json!(ScheduleSetParams {
+                name: "sched-orphan".into(),
+                workflow: "wf-ok".into(),
+                cron: "* * * * *".into(),
+                overlap: ScheduleOverlap::Skip,
+                catchup: ScheduleCatchup::Skip,
+                project: Some("default".into()),
+            }),
+        )
+        .await;
+        let orphan_admit = disp
+            .schedules()
+            .admit_slot_fenced(
+                "sched-orphan",
+                TEST_SCHEDULE_SLOT_MS + 2 * ONE_MINUTE_MS,
+                TEST_SCHEDULE_SLOT_MS + 2 * ONE_MINUTE_MS,
+                None,
+                None,
+                RunId::from_parts(u64::try_from(FIXED_NOW_MS).unwrap(), 303).as_str(),
+            )
+            .unwrap();
+        assert!(matches!(
+            orphan_admit,
+            AdmittedScheduleSlot::Reserved { .. }
+        ));
+        // Delete & recreate the schedule -> orphaned `starting` firing MUST be cancelled.
+        let _: Value = rpc_ok(
+            &disp,
+            &admin,
+            "schedule.remove",
+            json!(ScheduleNameParams {
+                name: "sched-orphan".into(),
+                project: None,
+            }),
+        )
+        .await;
+        let _: ScheduleEntry = rpc_ok(
+            &disp,
+            &admin,
+            "schedule.set",
+            json!(ScheduleSetParams {
+                name: "sched-orphan".into(),
+                workflow: "wf-ok".into(),
+                cron: "* * * * *".into(),
+                overlap: ScheduleOverlap::Skip,
+                catchup: ScheduleCatchup::Skip,
+                project: Some("default".into()),
+            }),
+        )
+        .await;
+        let recreated_admit = disp
+            .schedules()
+            .admit_slot_fenced(
+                "sched-orphan",
+                TEST_SCHEDULE_SLOT_MS + 3 * ONE_MINUTE_MS,
+                TEST_SCHEDULE_SLOT_MS + 3 * ONE_MINUTE_MS,
+                None,
+                None,
+                RunId::from_parts(u64::try_from(FIXED_NOW_MS).unwrap(), 304).as_str(),
+            )
+            .unwrap();
+        assert!(
+            matches!(recreated_admit, AdmittedScheduleSlot::Reserved { .. }),
+            "recreated schedule must not be wedged by deleted schedule's orphaned starting firing: {recreated_admit:?}"
+        );
+        // Reassign schedule to a second project while a `starting` firing exists -> must also clear.
+        let other_repo = tmp.path().join("other-sched-repo");
+        init_git_repo(&other_repo, "version: 1\n", &[("wf-ok", simple_wf)]);
+        let _: Value = rpc_ok(
+            &disp,
+            &admin,
+            "project.add",
+            json!({
+                "name": "proj-other",
+                "path": other_repo.display().to_string(),
+            }),
+        )
+        .await;
+        let _: ScheduleEntry = rpc_ok(
+            &disp,
+            &admin,
+            "schedule.set",
+            json!(ScheduleSetParams {
+                name: "sched-orphan".into(),
+                workflow: "wf-ok".into(),
+                cron: "* * * * *".into(),
+                overlap: ScheduleOverlap::Skip,
+                catchup: ScheduleCatchup::Skip,
+                project: Some("proj-other".into()),
+            }),
+        )
+        .await;
+        let reassigned_admit = disp
+            .schedules()
+            .admit_slot_fenced(
+                "sched-orphan",
+                TEST_SCHEDULE_SLOT_MS + 4 * ONE_MINUTE_MS,
+                TEST_SCHEDULE_SLOT_MS + 4 * ONE_MINUTE_MS,
+                None,
+                None,
+                RunId::from_parts(u64::try_from(FIXED_NOW_MS).unwrap(), 305).as_str(),
+            )
+            .unwrap();
+        assert!(
+            matches!(reassigned_admit, AdmittedScheduleSlot::Reserved { .. }),
+            "reassigned schedule must not be wedged by prior project's orphaned starting firing: {reassigned_admit:?}"
+        );
+        let _: Value = rpc_ok(
+            &disp,
+            &admin,
+            "schedule.remove",
+            json!(ScheduleNameParams {
+                name: "sched-orphan".into(),
+                project: None,
+            }),
+        )
+        .await;
+    }
+
+    // 4. Merge-queue hardening:
+    //    4a. Stale PR head before sync-conflict repair updates `pr_head_sha` and requeues cleanly
+    //        (`repair_count == 0`) instead of launching repair on stale `sha_1`.
+    //    4b. Definitive forge `AuthRefused` during `merge_pull_request_strict` evicts directly
+    //        from fenced `Rejudging` without stale-revision failure.
+    //    4c. Re-enqueued item crash recovery consults the LATEST `Enqueued` event (`.rev()`),
+    //        resetting `clean_pr_streak` when the PR moved after re-enqueue.
+    //    4d. Direct store `enqueue_merge_queue_item_with_parent_binding_atomic` enforces unique
+    //        parent-run PR binding atomically without engine prechecks.
+    {
+        let main_sha = String::from_utf8(
+            std::process::Command::new("git")
+                .current_dir(&project)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        // Create two commits on branch `feat/mq-stale-check` descending from `main`.
+        assert!(std::process::Command::new("git")
+            .current_dir(&project)
+            .args(["checkout", "-b", "feat/mq-stale-check"])
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(project.join("stale_1.txt"), "one\n").unwrap();
+        assert!(std::process::Command::new("git")
+            .current_dir(&project)
+            .args(["add", "stale_1.txt"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .current_dir(&project)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "commit",
+                "-m",
+                "pr commit 1",
+            ])
+            .status()
+            .unwrap()
+            .success());
+        let sha_1 = String::from_utf8(
+            std::process::Command::new("git")
+                .current_dir(&project)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        std::fs::write(project.join("stale_2.txt"), "two\n").unwrap();
+        assert!(std::process::Command::new("git")
+            .current_dir(&project)
+            .args(["add", "stale_2.txt"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .current_dir(&project)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "commit",
+                "-m",
+                "pr commit 2",
+            ])
+            .status()
+            .unwrap()
+            .success());
+        let sha_2 = String::from_utf8(
+            std::process::Command::new("git")
+                .current_dir(&project)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        assert!(std::process::Command::new("git")
+            .current_dir(&project)
+            .args(["push", "-u", "origin", "feat/mq-stale-check"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .current_dir(&project)
+            .args(["checkout", "main"])
+            .status()
+            .unwrap()
+            .success());
+
+        // 4a. Stale PR head before sync-conflict repair.
+        let run_stale = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "wf-ok".into(),
+                    ..Default::default()
+                },
+                Actor::engine(),
+            )
+            .await
+            .unwrap();
+        let pr_stale = forge
+            .open_pull_request(
+                &PullRequestSpec {
+                    head_branch: "feat/mq-stale-check".into(),
+                    base_branch: "main".into(),
+                    title: "Stale head check PR".into(),
+                    body: "test".into(),
+                    draft: false,
+                },
+                &sha_1,
+            )
+            .unwrap();
+        let stale_item = engine
+            .merge_queue_enqueue(&MergeQueueEnqueueParams {
+                project_id: Some("default".into()),
+                run_id: run_stale.id.clone(),
+                pr_number: pr_stale.number,
+                branch_name: "feat/mq-stale-check".into(),
+                target_branch: "main".into(),
+                pr_head_sha: sha_1.clone(),
+            })
+            .unwrap();
+        // Move the live forge PR head externally to `sha_2`, then fail sync with Conflict.
+        forge
+            .update_pull_request(pr_stale.number, None, None, Some(&sha_2))
+            .unwrap();
+        forge.set_sync_override(
+            pr_stale.number,
+            Err(ForgeError::Conflict("conflict against main".into())),
+        );
+        let after_stale = engine
+            .merge_queue_reconcile_next(Some("default"))
+            .await
+            .unwrap()
+            .expect("stale-head conflict must return updated item");
+        assert_eq!(after_stale.item_id, stale_item.item_id);
+        assert_eq!(
+            after_stale.pr_head_sha, sha_2,
+            "sync conflict on externally moved PR must refresh pr_head_sha to live forge head"
+        );
+        assert_eq!(
+            after_stale.state,
+            MergeQueueItemState::Queued,
+            "externally moved PR must requeue cleanly rather than repairing stale sha_1"
+        );
+        assert_eq!(
+            after_stale.repair_count, 0,
+            "stale PR head must not increment repair_count or start merge-repair"
+        );
+
+        // 4b. Definitive forge `AuthRefused` on `merge_pull_request_strict` evicts cleanly!
+        forge.set_sync_override(pr_stale.number, Ok(sha_2.clone()));
+        forge.set_merge_override(
+            pr_stale.number,
+            Err(ForgeError::AuthRefused(
+                "branch protection refused merge".into(),
+            )),
+        );
+        let after_refused = engine
+            .merge_queue_reconcile_next(Some("default"))
+            .await
+            .unwrap()
+            .expect("definitive AuthRefused must return evicted item");
+        assert_eq!(
+            after_refused.state,
+            MergeQueueItemState::Evicted,
+            "definitive forge merge refusal must evict directly from fenced Rejudging"
+        );
+        assert!(
+            engine
+                .merge_queue_reconcile_next(Some("default"))
+                .await
+                .unwrap()
+                .is_none(),
+            "queue must be empty after definitive forge eviction"
+        );
+
+        // 4c. Evicted -> re-enqueued item recovery uses LATEST `Enqueued` event (`.rev()`).
+        // First enqueue at `main_sha` (matches `run_rev`'s authored head_commit), evict,
+        // then re-enqueue at `sha_2` (differs from `main_sha`).
+        let run_rev = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "wf-ok".into(),
+                    ..Default::default()
+                },
+                Actor::engine(),
+            )
+            .await
+            .unwrap();
+        let pr_rev = forge
+            .open_pull_request(
+                &PullRequestSpec {
+                    head_branch: "feat/mq-stale-check".into(),
+                    base_branch: "main".into(),
+                    title: "Rev enqueue test PR".into(),
+                    body: "test".into(),
+                    draft: false,
+                },
+                &main_sha,
+            )
+            .unwrap();
+        let rev_item = engine
+            .merge_queue_enqueue(&MergeQueueEnqueueParams {
+                project_id: Some("default".into()),
+                run_id: run_rev.id.clone(),
+                pr_number: pr_rev.number,
+                branch_name: "feat/mq-stale-check".into(),
+                target_branch: "main".into(),
+                pr_head_sha: main_sha.clone(),
+            })
+            .unwrap();
+        let _ = engine
+            .merge_queue_evict(&MergeQueueEvictParams {
+                item_id: rev_item.item_id.clone(),
+                reason: "evict before rework".into(),
+            })
+            .unwrap();
+        // Move forge PR head to `sha_2` (external rework) and re-enqueue at `sha_2`!
+        forge
+            .update_pull_request(pr_rev.number, None, None, Some(&sha_2))
+            .unwrap();
+        let _ = engine
+            .merge_queue_enqueue(&MergeQueueEnqueueParams {
+                project_id: Some("default".into()),
+                run_id: run_rev.id.clone(),
+                pr_number: pr_rev.number,
+                branch_name: "feat/mq-stale-check".into(),
+                target_branch: "main".into(),
+                pr_head_sha: sha_2.clone(),
+            })
+            .unwrap();
+        engine
+            .store_arc()
+            .set_clean_pr_streak("default", "project/wf-ok", 5)
+            .unwrap();
+        let mut rev_crashed = engine
+            .store_arc()
+            .get_merge_queue_item(&rev_item.item_id)
+            .unwrap()
+            .unwrap();
+        let rev_receipt = RejudgmentReceipt {
+            parent_receipt: rev_crashed.parent_receipt.clone(),
+            head_sha: sha_2.clone(),
+            passed: true,
+            created_at: Timestamp::from_millis(FIXED_NOW_MS),
+        };
+        let rev_receipt_digest = engine
+            .blobs()
+            .put(
+                &serde_json::to_vec(&rev_receipt).unwrap(),
+                MAX_TEST_BLOB_BYTES,
+            )
+            .unwrap();
+        rev_crashed.state = MergeQueueItemState::Rejudging;
+        rev_crashed.pr_head_sha = sha_2.clone();
+        rev_crashed.rejudgment_receipt = Some(rev_receipt_digest);
+        rev_crashed.updated_at_ms += 1;
+        engine
+            .store_arc()
+            .upsert_merge_queue_item(&rev_crashed)
+            .unwrap();
+        forge
+            .merge_pull_request_strict(pr_rev.number, &sha_2)
+            .unwrap();
+        assert_eq!(
+            forge.get_pull_request(pr_rev.number).unwrap().state,
+            PullRequestState::Merged
+        );
+        // Recovery sees PR merged at `sha_2`. Forward scan would match the stale first Enqueued
+        // (`main_sha == state.head_commit`) and wrongly increment `clean_pr_streak` to 6;
+        // reverse scan sees latest Enqueued (`sha_2 != main_sha`) and MUST reset streak to 0!
+        let _ = engine
+            .merge_queue_reconcile_next(Some("default"))
+            .await
+            .unwrap();
+        let streak_after = engine
+            .store_arc()
+            .get_clean_pr_streak("default", "project/wf-ok")
+            .unwrap();
+        assert_eq!(
+            streak_after, 0,
+            "crash recovery on re-enqueued item must compare against LATEST Enqueued SHA (.rev())"
+        );
+
+        // 4d. Direct store call proves parent-run binding uniqueness inside the store transaction.
+        let conflicting_item = MergeQueueItem {
+            item_id: "mq-direct-conflict".into(),
+            project_id: "default".into(),
+            run_id: run_rev.id.as_str().to_string(),
+            pr_number: pr_rev.number + 999,
+            branch_name: "feat/other".into(),
+            target_branch: "main".into(),
+            pr_head_sha: main_sha.clone(),
+            parent_receipt: rev_crashed.parent_receipt.clone(),
+            rejudgment_receipt: None,
+            state: MergeQueueItemState::Queued,
+            repair_count: 0,
+            requires_human_reapproval: false,
+            human_approved_sha: None,
+            updated_at_ms: FIXED_NOW_MS,
+            merge_sha: None,
+            eviction_reason: None,
+            repair_run_id: None,
+            repair_expected_sha: None,
+        };
+        let store_outcome = engine
+            .store_arc()
+            .enqueue_merge_queue_item_with_parent_binding_atomic(&conflicting_item, None)
+            .unwrap();
+        assert_eq!(
+            store_outcome,
+            EnqueueMergeQueueOutcome::ParentPrMismatch(pr_rev.number),
+            "direct store enqueue must reject conflicting pr_number for an already-bound parent run"
+        );
+    }
+
+    // 5. Worker hardening:
+    //    5a. Interrupted non-repeatable checkpoint -> atomic stale-lease reap -> atomic
+    //        `decision.resolve(retry)` -> IMPLICIT `worker.claim(None)` receives one-use
+    //        `retry_authorization` -> real `yunta_worker::executor::execute_claimed_run` refuses
+    //        when `retry_authorization` is missing/wrong-epoch and SUCCEEDS with authentic token!
+    //    5b. `rollback_worker_claim_atomic` deactivates the lease AND restores `worker_queue`.
+    {
+        disp.set_remote_mode(true);
+        let remote_srv = RemoteServer::bind(
+            "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+            Arc::clone(&disp),
+        )
+        .await
+        .unwrap();
+        let endpoint = format!("http://{}", remote_srv.local_addr());
+
+        let wid = yunta_domain::id::WorkerId::from_parts(u64::try_from(FIXED_NOW_MS).unwrap(), 77)
+            .as_str()
+            .to_string();
+        let worker_tok = disp
+            .tokens()
+            .create(&TokenCreateParams {
+                name: wid.clone(),
+                role: Role::Worker,
+                project: None,
+                purpose: TokenPurpose::Service,
+                expires_at_ms: None,
+            })
+            .unwrap()
+            .token;
+        let (mut runner, _) = WorkerRunner::connect_and_register(WorkerConfig {
+            worker_id: wid.clone(),
+            control_plane_endpoint: endpoint,
+            worker_token: worker_tok,
+            capabilities: WorkerCapabilities {
+                pool: "retry-pool".into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                max_slots: 4,
+                has_env_runtime: false,
+            },
+        })
+        .await
+        .unwrap();
+
+        let nonrep_run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "wf-gate".into(),
+                    ..Default::default()
+                },
+                Actor::engine(),
+            )
+            .await
+            .unwrap();
+        let git_scratch = tmp.path().join("worker-git-scratch");
+        let git = HermeticGit::new(git_scratch).unwrap();
+        let base_sha = git.rev_parse(&project, "HEAD").unwrap();
+        let src_bundle_path = tmp.path().join("source.bundle");
+        git.create_bundle(&project, "HEAD", &src_bundle_path)
+            .unwrap();
+        let src_bundle_bytes = std::fs::read(&src_bundle_path).unwrap();
+        let src_bundle_digest = engine
+            .blobs()
+            .put(&src_bundle_bytes, TEST_MAX_CHECKPOINT_BYTES)
+            .unwrap();
+
+        let built_cp = build_checkpoint_with_limit(
+            &git,
+            &project,
+            &nonrep_run.id,
+            &base_sha,
+            &[],
+            true,
+            TEST_MAX_CHECKPOINT_BYTES,
+        )
+        .unwrap();
+        assert!(built_cp.artifact.interrupted_non_repeatable);
+
+        let work_spec = WorkerWorkSpec {
+            command: "echo authorized-retry-ok".into(),
+            has_network_or_secrets: true,
+            repeatable: false,
+            warm_paths: Vec::new(),
+            timeout_secs: Some(30),
+            max_checkpoint_bytes: Some(TEST_MAX_CHECKPOINT_BYTES),
+        };
+        engine
+            .store_arc()
+            .enqueue_worker_run(&WorkerQueueRow {
+                run_id: nonrep_run.id.as_str().to_string(),
+                project_id: "default".into(),
+                pool: "retry-pool".into(),
+                priority: QueuePriority::Normal,
+                enqueued_at_ms: FIXED_NOW_MS,
+                is_merge_repair: false,
+                source_bundle_digest: Some(src_bundle_digest.clone()),
+                base_sha: Some(base_sha.clone()),
+                work_spec_json: Some(serde_json::to_string(&work_spec).unwrap()),
+            })
+            .unwrap();
+
+        // Epoch 1 claim + real presigned blob uploads + interrupted non-repeatable CheckpointSaved.
+        let claim_1 = runner.claim_next_wfq(Some("retry-pool")).await.unwrap();
+        assert_eq!(claim_1.lease.lease_epoch, 1);
+        assert!(claim_1.retry_authorization.is_none());
+        runner
+            .upload_blob_presigned(
+                &nonrep_run.id,
+                1,
+                &built_cp.artifact.bundle_digest,
+                &built_cp.bundle_bytes,
+            )
+            .await
+            .unwrap();
+        let mut cp_refs = vec![built_cp.artifact.bundle_digest.clone()];
+        if let (Some(bytes), Some(dig)) = (&built_cp.patch_bytes, &built_cp.artifact.patch_digest) {
+            runner
+                .upload_blob_presigned(&nonrep_run.id, 1, dig, bytes)
+                .await
+                .unwrap();
+            cp_refs.push(dig.clone());
+        }
+        if let (Some(bytes), Some(dig)) = (
+            &built_cp.untracked_tar_gz,
+            &built_cp.artifact.untracked_digest,
+        ) {
+            runner
+                .upload_blob_presigned(&nonrep_run.id, 1, dig, bytes)
+                .await
+                .unwrap();
+            cp_refs.push(dig.clone());
+        }
+        runner
+            .upload_blob_presigned(
+                &nonrep_run.id,
+                1,
+                &built_cp.artifact_digest,
+                &built_cp.artifact_json,
+            )
+            .await
+            .unwrap();
+        runner
+            .append_fenced_events(
+                &nonrep_run.id,
+                1,
+                vec![EventBody::CheckpointSaved {
+                    digest: built_cp.artifact_digest.clone(),
+                    refs: cp_refs,
+                }],
+            )
+            .await
+            .unwrap();
+
+        // Atomically reap stale lease -> opens worker Failure decision and does NOT re-enqueue.
+        let reaped = engine
+            .worker_reap_stale_leases(
+                FIXED_NOW_MS + TEST_LEASE_TIMEOUT_MS + 1_000,
+                TEST_LEASE_TIMEOUT_MS,
+            )
+            .unwrap();
+        assert!(reaped.iter().any(|(id, _, _)| id == &nonrep_run.id));
+        assert!(
+            runner.claim_next_wfq(Some("retry-pool")).await.is_err(),
+            "implicit claim must not return an unapproved interrupted non-repeatable run"
+        );
+        let blocked_exp = runner.claim_run(&nonrep_run.id).await.unwrap_err();
+        assert_eq!(blocked_exp.code, ErrorCode::Refused);
+        assert_eq!(
+            blocked_exp.rule.as_deref(),
+            Some("run_awaiting_human_authorization")
+        );
+
+        // Human resolves `retry` -> atomically appends DecisionResolved AND re-enqueues!
+        let decs: Page<DecisionSummaryView> = rpc_ok(
+            &disp,
+            &admin,
+            "decision.list",
+            json!(DecisionListParams {
+                run_id: Some(nonrep_run.id.clone()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        let worker_dec = decs
+            .items
+            .iter()
+            .find(|d| d.node.as_str() == "worker")
+            .expect("atomic stale-lease reap must open worker Failure decision");
+        let _: Value = rpc_ok(
+            &disp,
+            &admin,
+            "decision.resolve",
+            json!(DecisionResolveParams {
+                run_id: nonrep_run.id.clone(),
+                decision_id: worker_dec.id.clone(),
+                option: OptionId::parse("retry").unwrap(),
+                text: Some("approved retry".into()),
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: None,
+            }),
+        )
+        .await;
+
+        // Implicit WFQ claim MUST succeed and return `retry_authorization` bound to checkpoint + epoch 2!
+        let claim_2: WorkerClaimResult = runner.claim_next_wfq(Some("retry-pool")).await.unwrap();
+        assert_eq!(claim_2.lease.run_id, nonrep_run.id.as_str());
+        assert_eq!(claim_2.lease.lease_epoch, 2);
+        assert_eq!(
+            claim_2.retry_authorization,
+            Some(WorkerRetryAuthorization {
+                decision_id: worker_dec.id.as_str().to_string(),
+                checkpoint_digest: built_cp.artifact_digest.clone(),
+                lease_epoch: 2,
+            })
+        );
+
+        // Executor refuses when `retry_authorization` is stripped OR has wrong lease_epoch.
+        let mut stripped_claim = claim_2.clone();
+        stripped_claim.retry_authorization = None;
+        let stripped_err = execute_claimed_run(
+            &mut runner,
+            &stripped_claim,
+            Some(tmp.path()),
+            true,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("executor must refuse interrupted_non_repeatable without retry_authorization");
+        assert_eq!(stripped_err.code, ErrorCode::Refused);
+        assert_eq!(
+            stripped_err.rule.as_deref(),
+            Some("interrupted_non_repeatable")
+        );
+
+        let mut wrong_epoch_claim = claim_2.clone();
+        wrong_epoch_claim.retry_authorization = Some(WorkerRetryAuthorization {
+            decision_id: worker_dec.id.as_str().to_string(),
+            checkpoint_digest: built_cp.artifact_digest.clone(),
+            lease_epoch: 1,
+        });
+        let wrong_epoch_err = execute_claimed_run(
+            &mut runner,
+            &wrong_epoch_claim,
+            Some(tmp.path()),
+            true,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("executor must refuse retry_authorization bound to stale lease_epoch");
+        assert_eq!(wrong_epoch_err.code, ErrorCode::Refused);
+        assert_eq!(
+            wrong_epoch_err.rule.as_deref(),
+            Some("interrupted_non_repeatable")
+        );
+
+        // Executor SUCCEEDS with the authentic human-authorized claim!
+        let outcome = execute_claimed_run(
+            &mut runner,
+            &claim_2,
+            Some(tmp.path()),
+            true,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("executor must execute human-authorized interrupted_non_repeatable retry");
+        assert!(outcome.passed);
+        assert_eq!(outcome.exit_code, Some(0));
+        assert!(outcome.distilled_output.contains("authorized-retry-ok"));
+
+        // Release epoch 2 cleanly.
+        let _: Value = rpc_ok(
+            &disp,
+            &admin,
+            "worker.release",
+            json!(WorkerReleaseParams {
+                run_id: nonrep_run.id.clone(),
+                worker_id: wid.clone(),
+                lease_epoch: 2,
+                reason: "done".into(),
+            }),
+        )
+        .await;
+
+        // 5b. `rollback_worker_claim_atomic` deactivates the lease AND restores `worker_queue` row!
+        let rb_run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: "wf-gate".into(),
+                    ..Default::default()
+                },
+                Actor::engine(),
+            )
+            .await
+            .unwrap();
+        let rb_row = WorkerQueueRow {
+            run_id: rb_run.id.as_str().to_string(),
+            project_id: "default".into(),
+            pool: "rb-pool".into(),
+            priority: QueuePriority::High,
+            enqueued_at_ms: FIXED_NOW_MS + 50,
+            is_merge_repair: true,
+            source_bundle_digest: Some(Digest::of_bytes(b"rb-bundle")),
+            base_sha: Some(base_sha),
+            work_spec_json: Some(serde_json::to_string(&work_spec).unwrap()),
+        };
+        engine.store_arc().enqueue_worker_run(&rb_row).unwrap();
+        let claimed_rb = engine
+            .store_arc()
+            .claim_next_queued_run_atomic(
+                "rb-pool",
+                None,
+                &wid,
+                FIXED_NOW_MS + 60,
+                &BTreeMap::new(),
+                Some(4),
+            )
+            .unwrap()
+            .expect("claim must dequeue rb_row");
+        assert_eq!(claimed_rb.lease.run_id, rb_run.id.as_str());
+        assert!(
+            claimed_rb.dequeued_row.is_some(),
+            "claim_next_queued_run_atomic must return dequeued_row for rollback"
+        );
+        engine
+            .store_arc()
+            .rollback_worker_claim_atomic(
+                rb_run.id.as_str(),
+                claimed_rb.lease.lease_epoch,
+                claimed_rb.dequeued_row.as_ref(),
+            )
+            .unwrap();
+        assert!(
+            engine
+                .store_arc()
+                .get_worker_lease(rb_run.id.as_str())
+                .unwrap()
+                .is_none(),
+            "rollback_worker_claim_atomic must deactivate the rolled-back lease"
+        );
+        let reclaimed_rb = engine
+            .store_arc()
+            .claim_next_queued_run_atomic(
+                "rb-pool",
+                None,
+                &wid,
+                FIXED_NOW_MS + 70,
+                &BTreeMap::new(),
+                Some(4),
+            )
+            .unwrap()
+            .expect("rollback_worker_claim_atomic must restore exact worker_queue row");
+        assert_eq!(reclaimed_rb.lease.run_id, rb_run.id.as_str());
+        assert_eq!(reclaimed_rb.lease.lease_epoch, 2);
+        assert!(reclaimed_rb
+            .dequeued_row
+            .as_ref()
+            .is_some_and(|r| r.is_merge_repair));
+        assert_eq!(
+            reclaimed_rb.source_bundle_digest,
+            rb_row.source_bundle_digest
+        );
+        assert_eq!(reclaimed_rb.work_spec_json, rb_row.work_spec_json);
+    }
 }

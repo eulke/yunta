@@ -32884,6 +32884,28 @@
             "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
             "type": "string"
           },
+          "WorkerRetryAuthorization": {
+            "description": "One-use human retry authorization permitting a worker lease to resume an interrupted\nnon-repeatable checkpoint matching `checkpoint_digest` strictly on `lease_epoch`.",
+            "properties": {
+              "checkpoint_digest": {
+                "$ref": "#/$defs/Digest"
+              },
+              "decision_id": {
+                "type": "string"
+              },
+              "lease_epoch": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "decision_id",
+              "checkpoint_digest",
+              "lease_epoch"
+            ],
+            "type": "object"
+          },
           "WorkerWorkSpec": {
             "description": "Execution specification dispatched to a standalone `yunta-worker` for a leased run.",
             "properties": {
@@ -32952,6 +32974,16 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "retry_authorization": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkerRetryAuthorization"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "run_id": {
             "type": "string"

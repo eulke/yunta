@@ -801,6 +801,12 @@ async fn github_forge_hardening_redirects_merge_method_cold_sync_draft_paginatio
         .sync_pr_branch(42, "main")
         .expect("unchanged SHA confirmed behind_by == 0 must succeed");
     assert_eq!(already_synced, "sha-warm-synced");
+    assert!(
+        state.lock().unwrap().requests.iter().any(|(m, p)| {
+            m == "GET" && p == "/repos/eulke/yunta/compare/main...sha-warm-synced"
+        }),
+        "compare verification must query `/compare/{{base}}...{{head}}` in exact base-to-head direction"
+    );
     {
         let mut g = state.lock().unwrap();
         g.keep_unchanged_on_update_branch = false;

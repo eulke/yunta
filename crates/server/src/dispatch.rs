@@ -6843,24 +6843,26 @@ impl Dispatcher {
             .filter(|s| !s.is_empty())
             .unwrap_or("default");
         let finish_err = |err: ProtocolError| -> ProtocolError {
-            let permanent = matches!(
-                err.code,
-                ErrorCode::NotFound
-                    | ErrorCode::Forbidden
-                    | ErrorCode::Invalid
-                    | ErrorCode::Refused
-            );
+            let transient_refusal = err.code == ErrorCode::Refused
+                && matches!(err.rule.as_deref(), Some("parallel_runs" | "rate_limited"));
+            let permanent = !transient_refusal
+                && matches!(
+                    err.code,
+                    ErrorCode::NotFound
+                        | ErrorCode::Forbidden
+                        | ErrorCode::Invalid
+                        | ErrorCode::Refused
+                );
             let next_status = if permanent { "failed" } else { "queued" };
-            // best-effort: release overlap hold (`failed` or retryable `queued`) against claimed slot.
-            let _ =
-                self.schedules
-                    .record_firing_outcome(&entry.name, fire_at_ms, None, next_status);
-            if permanent {
-                if let Some(slot_id) = queue_slot_id {
-                    // best-effort: prune permanently invalid pending firing slot from schedule_queue.
-                    let _ = self.schedules.delete_queued_slot(slot_id);
-                }
-            }
+            let prune_slot = if permanent { queue_slot_id } else { None };
+            // best-effort: atomically release overlap hold and prune permanently failed slot.
+            let _ = self.schedules.complete_firing_atomic(
+                &entry.name,
+                fire_at_ms,
+                None,
+                next_status,
+                prune_slot,
+            );
             err
         };
         let target_eng = match self.engine_for_project(project_id) {
@@ -6909,17 +6911,14 @@ impl Dispatcher {
             .await
         {
             Ok(run) => {
-                // best-effort: record started run id against claimed schedule slot.
-                let _ = self.schedules.record_firing_outcome(
+                // best-effort: atomically mark firing started and prune its recovery queue slot.
+                let _ = self.schedules.complete_firing_atomic(
                     &entry.name,
                     fire_at_ms,
                     Some(run.id.as_str()),
                     "started",
+                    queue_slot_id,
                 );
-                if let Some(slot_id) = queue_slot_id {
-                    // best-effort: prune completed firing slot from schedule_queue.
-                    let _ = self.schedules.delete_queued_slot(slot_id);
-                }
                 self.outbox.notify_deliveries();
                 self.publish_run_change(&run);
                 Ok(ScheduleFireResult {
@@ -7517,11 +7516,13 @@ impl Dispatcher {
                     Some(run_state.head_commit.clone())
                 };
                 let recorded_pr_num = pr_opened.as_ref().map(|(num, _)| *num);
-                let queue_items = self
+                let Ok(queue_items) = self
                     .engine
                     .store_arc()
                     .list_merge_queue_items(Some(&stage_rt.project_id))
-                    .unwrap_or_default();
+                else {
+                    continue;
+                };
                 let matching_queue_item = queue_items.into_iter().find(|i| {
                     i.run_id == *run_id_raw && recorded_pr_num.is_none_or(|num| i.pr_number == num)
                 });
