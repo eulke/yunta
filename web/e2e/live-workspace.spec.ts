@@ -687,6 +687,11 @@ test.describe("Live Yunta Web Workspace", () => {
     await signBtn.click();
     await expect(page.getByText(/Resolved with/i)).toBeVisible({ timeout: 10_000 });
 
+    // The answer is visible before the scheduler opens the next gate.
+    await expect(page.getByRole("link", { name: /Review gate for ship/i })).toBeVisible({
+      timeout: 10_000,
+    });
+
     // 4. Fetch Run A `run.events` and verify canonicalized byte-for-byte JSON equality with
     //    Run B differing ONLY in `actor.via` (`web` vs `cli`), keeping `actor.kind`, `actor.id`,
     //    and `actor.relayed_by` strictly unmasked.

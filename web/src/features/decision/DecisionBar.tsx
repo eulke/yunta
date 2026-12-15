@@ -19,6 +19,7 @@ export function DecisionBar({
   canResolve,
   resolving,
   resolveError,
+  otherDecisions = 0,
   onAnswerTextChange,
   onJumpToQuestions,
   onJumpToPlace,
@@ -37,6 +38,7 @@ export function DecisionBar({
   canResolve: boolean;
   resolving: boolean;
   resolveError: unknown;
+  otherDecisions?: number;
   onAnswerTextChange: (text: string) => void;
   onJumpToQuestions: () => void;
   onJumpToPlace: (placeId: string) => void;
@@ -122,12 +124,23 @@ export function DecisionBar({
         ref={containerRef}
         className="shrink-0 border-t border-border-default bg-surface-base px-4 py-3 md:px-6"
       >
+        {resolveError ? (
+          <div role="alert" className="mb-2">
+            <p>This decision is closed. Check the recorded option and run status.</p>
+            <ErrorBanner error={resolveError} />
+          </div>
+        ) : null}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-label text-tone-success-fg">
             <CheckCircle2 className="h-4 w-4" />
             <span>
-              Resolved with{" "}
-              <strong className="font-mono">{decision.resolved_option ?? "decision"}</strong>
+              {decision.resolved_option ? (
+                <>
+                  Resolved with <strong className="font-mono">{decision.resolved_option}</strong>
+                </>
+              ) : (
+                "Closed without a decision"
+              )}
             </span>
           </div>
           {decision.resolved_text ? (
@@ -310,16 +323,25 @@ export function DecisionBar({
                 Confirm: {formatOptionLabel(selectedEntry.option)}
               </h2>
               <p className="text-caption text-ink-muted">
-                {selectedEntry.to_node
-                  ? `Routes back to ${selectedEntry.to_node}${selectedEntry.next_round && selectedEntry.max_rounds ? ` (round ${selectedEntry.next_round} of ${selectedEntry.max_rounds})` : ""}.`
-                  : selectedEntry.next_nodes && selectedEntry.next_nodes.length > 0
-                    ? `Advances to ${selectedEntry.next_nodes.join(", ")}${selectedEntry.next_task_count ? ` (${selectedEntry.next_task_count} tasks)` : ""}.`
-                    : "Records your signed decision on this run."}
+                {otherDecisions > 0
+                  ? `This records your answer. The run still needs ${otherDecisions} more ${otherDecisions === 1 ? "decision" : "decisions"}.`
+                  : decision.kind === "scope" || decision.kind === "contest"
+                    ? "The agent receives your answer when the task resumes."
+                    : selectedEntry.to_node
+                      ? `Routes back to ${selectedEntry.to_node}${selectedEntry.next_round && selectedEntry.max_rounds ? ` (round ${selectedEntry.next_round} of ${selectedEntry.max_rounds})` : ""}.`
+                      : selectedEntry.next_nodes && selectedEntry.next_nodes.length > 0
+                        ? `Advances to ${selectedEntry.next_nodes.join(", ")}${selectedEntry.next_task_count ? ` (${selectedEntry.next_task_count} tasks)` : ""}.`
+                        : "Records your signed decision on this run."}
               </p>
             </div>
             <TonePill tone="neutral">Step 2 of 2</TonePill>
           </div>
 
+          {decision.kind === "scope" || decision.kind === "contest" ? (
+            <p className="whitespace-pre-wrap break-words text-body text-ink-primary">
+              {decision.question}
+            </p>
+          ) : null}
           {staleConfirm ? (
             <div
               role="alert"

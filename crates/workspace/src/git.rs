@@ -26,6 +26,8 @@ use thiserror::Error;
 /// Error returned by hermetic git operations or workspace management.
 #[derive(Debug, Error)]
 pub enum WorkspaceError {
+    #[error("resolve the Git conflict markers before submitting the repair")]
+    ConflictMarkers,
     #[error("git command `{args}` failed (status {}): {stderr}", code.map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string()))]
     GitFailed {
         args: String,
@@ -140,6 +142,16 @@ impl HermeticGit {
         args: &[&str],
         auth: &RemoteGitAuth,
     ) -> Result<GitOutput, WorkspaceError> {
+        self.run_with_status(cwd, args, auth, None)
+    }
+
+    fn run_with_status(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        auth: &RemoteGitAuth,
+        additional_success: Option<i32>,
+    ) -> Result<GitOutput, WorkspaceError> {
         let mut cmd = Command::new("git");
         cmd.current_dir(cwd)
             .env_clear()
@@ -218,7 +230,9 @@ impl HermeticGit {
                 stderr = stderr.replace(tok, "[REDACTED]");
             }
         }
-        if !output.status.success() {
+        if !output.status.success()
+            && !additional_success.is_some_and(|code| output.status.code() == Some(code))
+        {
             return Err(WorkspaceError::GitFailed {
                 args: args.join(" "),
                 code: output.status.code(),
@@ -578,7 +592,7 @@ impl HermeticGit {
     /// Stages all changes in `tree` and creates a commit with `message`, returning the new SHA.
     /// Returns `Ok(None)` if the tree has nothing to commit.
     pub fn commit_all(&self, tree: &Path, message: &str) -> Result<Option<String>, WorkspaceError> {
-        self.commit_all_excluding(tree, message, &std::collections::BTreeSet::new())
+        self.commit_all_excluding(tree, message, &std::collections::BTreeSet::new(), false)
     }
 
     /// Stages all changes in `tree` except repository-relative paths in `excluded` (such as
@@ -589,6 +603,7 @@ impl HermeticGit {
         tree: &Path,
         message: &str,
         excluded: &std::collections::BTreeSet<String>,
+        repairing_integration: bool,
     ) -> Result<Option<String>, WorkspaceError> {
         let (modified, untracked) = self.status_paths(tree)?;
         let has_changes = modified
@@ -615,9 +630,116 @@ impl HermeticGit {
             }
             self.run(tree, &args)?;
         }
+        // Check the exact staged patch, including files left untracked by
+        // the mixed reset after a rename conflict or an interrupted repair.
+        if repairing_integration && self.staged_conflict_markers(tree)? {
+            self.run(tree, &["reset", "--mixed", "HEAD"])?;
+            return Err(WorkspaceError::ConflictMarkers);
+        }
         self.run(tree, &["commit", "-m", message])?;
         let sha = self.rev_parse(tree, "HEAD")?;
         Ok(Some(sha))
+    }
+
+    /// Git reports whitespace errors and conflict markers with the same exit
+    /// code, even with core.whitespace disabled when a path sets its own rules.
+    /// The hermetic environment keeps Git's diagnostics in the C locale.
+    fn staged_conflict_markers(&self, tree: &Path) -> Result<bool, WorkspaceError> {
+        let check = self.run_with_status(
+            tree,
+            &[
+                "diff",
+                "--cached",
+                "--check",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "HEAD",
+                "--",
+            ],
+            &RemoteGitAuth::default(),
+            Some(2),
+        )?;
+        if check
+            .stdout
+            .lines()
+            .any(|line| line.ends_with(": leftover conflict marker"))
+        {
+            return Ok(true);
+        }
+        // A rename can change the marker width that Git checks. Inspect
+        // newly added blocks with the original merge label as well.
+        let patch = self.run(
+            tree,
+            &[
+                "diff",
+                "--cached",
+                "--no-renames",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--text",
+                "-U0",
+                "-G^<+ HEAD",
+                "HEAD",
+                "--",
+            ],
+        )?;
+        Ok(patch
+            .stdout
+            .split("\ndiff --git ")
+            .any(|file| Self::added_merge_block(file, "+")))
+    }
+
+    /// Only a marker block added against both regular-file parents can
+    /// represent both sides after the index is reset. In a combined diff
+    /// these lines start with two plus signs. Marker width is per path.
+    pub(crate) fn has_merge_block(&self, tree: &Path, path: &str) -> Result<bool, WorkspaceError> {
+        let stages = self.run(
+            tree,
+            &["--literal-pathspecs", "ls-files", "-u", "-z", "--", path],
+        )?;
+        let regular = stages
+            .stdout
+            .split_terminator('\0')
+            .filter_map(|entry| {
+                let (meta, name) = entry.split_once('\t')?;
+                if name != path || !meta.starts_with("100") {
+                    return None;
+                }
+                meta.rsplit(' ').next()
+            })
+            .collect::<Vec<_>>();
+        if !regular.ends_with(&["2", "3"]) {
+            return Ok(false);
+        }
+        let diff = self.run(
+            tree,
+            &[
+                "--literal-pathspecs",
+                "diff",
+                "--cc",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--",
+                path,
+            ],
+        )?;
+        Ok(Self::added_merge_block(&diff.stdout, "++"))
+    }
+
+    fn added_merge_block(patch: &str, prefix: &str) -> bool {
+        let mut added = patch.lines().filter_map(|line| line.strip_prefix(prefix));
+        let Some(open) = added.find(|line| {
+            line.starts_with('<') && line.trim_start_matches('<').starts_with(" HEAD")
+        }) else {
+            return false;
+        };
+        let width = open.bytes().take_while(|b| *b == b'<').count();
+        let divider = "=".repeat(width);
+        let close = format!("{} ", ">".repeat(width));
+        added.any(|line| line == divider) && added.any(|line| line.starts_with(&close))
     }
 
     /// Cherry-picks `commit` onto `tree`. On conflict, aborts cleanly and returns `MergeConflict`.

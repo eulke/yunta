@@ -189,6 +189,16 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             .map_err(|e| refusal(RuleId::ObjectSize, Some(&e.to_string())))
     }
 
+    fn contestable_ids(&self, task: &TaskItem) -> Vec<String> {
+        use crate::exec_loop::closing::{task_check_specs, task_gone_specs};
+        task_check_specs(task, &self.rt.config, self.rt.accepted_spec.as_ref())
+            .into_iter()
+            .filter(|check| !check.is_guard)
+            .map(|check| check.id)
+            .chain(task_gone_specs(task).into_iter().map(|check| check.0))
+            .collect()
+    }
+
     fn handle_task(&self) -> Result<Value, ToolRefusal> {
         let Some(task) = &self.rt.current_task else {
             return Ok(json!({
@@ -225,6 +235,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
         Ok(json!({
             "task": task,
             "spec_files": spec_files,
+            "contestable_criteria": self.contestable_ids(task),
             "carried_notes": notes,
         }))
     }
@@ -863,23 +874,28 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 )),
             ));
         }
-        self.emit(EventBody::ScopeRequested {
-            session: self.rt.session_id.clone(),
-            paths: paths.clone(),
-            reason,
-        })?;
+        let record = |decision: Option<DecisionId>| {
+            self.emit(EventBody::ScopeRequested {
+                decision,
+                session: self.rt.session_id.clone(),
+                paths: paths.clone(),
+                reason: reason.clone(),
+            })
+        };
 
         match self.rt.config.permissions.scope_requests_mode {
             ScopeRequestMode::Deny => {
+                record(None)?;
                 self.emit(EventBody::ScopeDecided {
+                    decision: None,
                     session: self.rt.session_id.clone(),
                     granted: false,
                     by: "policy".to_string(),
                 })?;
-                Err(refusal(
+                return Err(refusal(
                     RuleId::ScopeAllowed,
                     Some("scope expansion is disabled (`permissions.scope_requests.mode: deny`)"),
-                ))
+                ));
             }
             ScopeRequestMode::Rules => {
                 let max_files =
@@ -908,7 +924,9 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 if all_allowed {
                     (self.rt.expand_scope)(&paths)
                         .map_err(|e| refusal(RuleId::ScopeAllowed, Some(&e)))?;
+                    record(None)?;
                     self.emit(EventBody::ScopeDecided {
+                        decision: None,
                         session: self.rt.session_id.clone(),
                         granted: true,
                         by: "rule".to_string(),
@@ -916,17 +934,13 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     if let Ok(mut st) = self.rt.state.lock() {
                         st.granted_extra_scope.extend(paths.clone());
                     }
-                    Ok(json!({ "granted": true, "paths": paths }))
-                } else {
-                    self.open_scope_decision()
+                    return Ok(json!({ "granted": true, "paths": paths }));
                 }
             }
-            ScopeRequestMode::Ask => self.open_scope_decision(),
+            ScopeRequestMode::Ask => {}
         }
-    }
-
-    fn open_scope_decision(&self) -> Result<Value, ToolRefusal> {
         let dec_id = (self.rt.next_decision_id)();
+        record(Some(dec_id.clone()))?;
         self.emit(EventBody::DecisionOpened {
             decision: dec_id.clone(),
             decision_kind: DecisionKind::Scope,
@@ -972,69 +986,48 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 Some("project guards and workflow invariants cannot be contested"),
             ));
         }
-        if let Some(task) = &self.rt.current_task {
-            if let Some(rest) = criterion
-                .strip_prefix("task:")
-                .or_else(|| criterion.strip_prefix("spec:"))
-            {
-                if let Some((target_tid, _)) = rest.split_once(':') {
-                    if target_tid != task.id.as_str() {
-                        return Err(refusal(
-                            RuleId::Shape,
-                            Some("cannot contest a criterion belonging to another task"),
-                        ));
-                    }
-                }
-            }
-            for (idx, crit) in task.criteria.iter().enumerate() {
-                let is_guard = matches!(
-                    crit,
-                    TaskCriterion::Cmd { guard: true, .. } | TaskCriterion::Run { guard: true, .. }
-                );
-                if is_guard && criterion == format!("task:{}:c{}", task.id, idx + 1) {
-                    return Err(refusal(
-                        RuleId::Shape,
-                        Some("guard criteria cannot be contested"),
-                    ));
-                }
-            }
-        } else if self.rt.plan_self {
-            if let Some(plan) = self
+        // Use the judge's identifiers. Free prose belongs in reason, never in a waiver key.
+        if self.rt.current_task.is_some() || self.rt.plan_self {
+            let submitted = self
                 .rt
                 .state
                 .lock()
                 .ok()
-                .and_then(|s| s.accepted_tasks.clone())
-            {
-                for task in &plan.tasks {
-                    for (idx, crit) in task.criteria.iter().enumerate() {
-                        let is_guard = matches!(
-                            crit,
-                            TaskCriterion::Cmd { guard: true, .. }
-                                | TaskCriterion::Run { guard: true, .. }
-                        );
-                        if is_guard && criterion == format!("task:{}:c{}", task.id, idx + 1) {
-                            return Err(refusal(
-                                RuleId::Shape,
-                                Some("guard criteria cannot be contested"),
-                            ));
-                        }
-                    }
-                }
+                .and_then(|st| st.accepted_tasks.clone());
+            let tasks = self
+                .rt
+                .current_task
+                .as_ref()
+                .map(std::slice::from_ref)
+                .or_else(|| submitted.as_ref().map(|p| p.tasks.as_slice()))
+                .unwrap_or_default();
+            let allowed: Vec<_> = tasks
+                .iter()
+                .flat_map(|task| self.contestable_ids(task))
+                .collect();
+            if !allowed.contains(&criterion) {
+                return Err(refusal(
+                    RuleId::Shape,
+                    Some(&format!(
+                        "Use one exact criterion ID from [{}] and put the explanation in reason",
+                        allowed.join(", ")
+                    )),
+                ));
             }
         } else if criterion.starts_with("task:") || criterion.starts_with("spec:") {
             return Err(refusal(
                 RuleId::Shape,
-                Some("cannot contest a task or spec criterion outside that task session"),
+                Some("cannot contest a criterion belonging to another task"),
             ));
         }
+        let dec_id = (self.rt.next_decision_id)();
         self.emit(EventBody::CriterionContested {
+            decision: Some(dec_id.clone()),
             node: self.rt.node.clone(),
             task: self.rt.current_task.as_ref().map(|t| t.id.clone()),
             criterion,
             reason,
         })?;
-        let dec_id = (self.rt.next_decision_id)();
         self.emit(EventBody::DecisionOpened {
             decision: dec_id.clone(),
             decision_kind: DecisionKind::Contest,

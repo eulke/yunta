@@ -72,6 +72,14 @@ yunta resume <run-id>
 
 When a provider hits `quota_exhausted` or `authentication`, pass `--runner <alternate-runner>` to `yunta resume` to continue on another configured runner with the Handover Digest while preserving all completed tasks and worktree changes.
 
+### Waiting for more than one decision
+
+One reply resolves one request. If another request stays open, follow the next decision link on the Web decision page. Check the task, affected paths or criterion, and reason before signing. The budget warning uses recorded token usage per started task to estimate the cost of tasks that have yet to start. It excludes further work on active tasks and later review.
+
+A parallel task keeps its isolated worktree while it waits. Other completed tasks can integrate independently. A path grant applies only to the requesting task in the current plan. If the saved tree is missing or its base changes, Yunta records the reply and stops. Restore the original detached worktree at its recorded base, then run `yunta resume <run-id>`. The reply stays signed. Closing or deleting the run also removes its saved task worktrees.
+
+When Git cannot mark a conflict in the file itself, such as two different binary additions or an edit against a deletion, Yunta keeps the unresolved Git index. In the named task worktree under `<data_dir>/worktrees`, inspect `git status`, resolve each path and stage the result with `git add` or `git rm`. Leave the commit to Yunta and run `yunta resume <run-id>`.
+
 ### Parked-session native resume and Handover Digest degradation
 
 When an agent session pauses on an open decision (for example an `ask` questions pause or a reopened gate while holding its worktree lease), resolving the decision resumes the same provider and model natively through the recorded `resume_handle`. The engine delivers a concise follow-up turn containing the resolved option, text, and structured answers (including default `assumes` values) without requiring the agent to resubmit already accepted outputs.

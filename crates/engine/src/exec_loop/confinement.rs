@@ -708,6 +708,7 @@ fn build_command_confinement_with_home(
         loopback_ipc: false,
         denied_loopback_ports: Vec::new(),
         session_dir: Some(input.session_dir.to_path_buf()),
+        cache_templates: Some(input.data_dir.join("cache-templates")),
         marker_dir: Some(
             input
                 .data_dir
@@ -902,6 +903,7 @@ fn build_session_confinement_with_home(
         loopback_ipc: input.declaration.loopback_ipc,
         denied_loopback_ports: Vec::new(),
         session_dir: Some(input.session_dir.to_path_buf()),
+        cache_templates: Some(input.data_dir.join("cache-templates")),
         marker_dir: Some(
             input
                 .data_dir

@@ -565,6 +565,7 @@ pub async fn execute_run_command(
                     node.as_str(),
                     &format!("yunta: command {}", node.as_str()),
                     &ignored_markers,
+                    false,
                 )
                 .map_err(|e| {
                     ProtocolError::new(ErrorCode::Internal, Some("workspace"), e.to_string())
@@ -2142,10 +2143,8 @@ fn build_and_store_receipt(
     let mut sessions: Vec<ReceiptSession> = Vec::new();
     let mut cited_set: BTreeSet<Digest> = BTreeSet::new();
     let mut accepted_without_evidence: Vec<AcceptedDeviation> = Vec::new();
-    let mut contested_by_criterion: BTreeMap<
-        String,
-        (NodePath, Option<yunta_domain::id::TaskId>, String),
-    > = BTreeMap::new();
+    let mut contests = BTreeMap::new();
+    let mut unkeyed = BTreeMap::new();
 
     let mut session_index_by_id: BTreeMap<SessionId, usize> = BTreeMap::new();
     for ev in &prefix {
@@ -2205,23 +2204,29 @@ fn build_and_store_receipt(
                 }
             }
             EventBody::CriterionContested {
+                decision,
                 node,
                 task,
                 criterion,
                 reason,
             } => {
-                contested_by_criterion.insert(
-                    criterion.clone(),
-                    (node.clone(), task.clone(), reason.clone()),
-                );
+                let details = (node.clone(), task.clone(), reason.clone());
+                if let Some(id) = decision {
+                    contests.insert(id, details);
+                } else {
+                    unkeyed
+                        .entry(criterion)
+                        .and_modify(|value| *value = None)
+                        .or_insert(Some(details));
+                }
             }
             EventBody::ContestResolved {
+                decision,
                 accepted_criterion: Some(crit),
-                ..
             } => {
-                let (node, task, reason) = contested_by_criterion
-                    .get(crit)
-                    .cloned()
+                let (node, task, reason) = contests
+                    .remove(decision)
+                    .or_else(|| unkeyed.remove(crit).flatten())
                     .unwrap_or_else(|| {
                         (
                             NodePath::example(),

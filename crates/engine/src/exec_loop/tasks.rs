@@ -106,11 +106,11 @@ pub async fn execute_run_tasks(
             node_secrets.extend(mcfg.secrets.iter().cloned());
         }
     }
-    let (granted_scope, decision_resolutions) =
-        collect_resolved_parked_context(engine, events, &node);
 
     match &tasks_node.plan {
         TaskPlanSource::SelfPlan => {
+            let (granted_scope, decision_resolutions) =
+                collect_resolved_parked_context(engine, events, &node, None);
             let prompt_body = load_and_render_prompt(
                 engine,
                 run_id,
@@ -185,6 +185,7 @@ pub async fn execute_run_tasks(
                     approved_judge_paths: session_approved_judge_paths(events, None, true),
                     run_approved_judge_paths: collect_approved_judge_paths(events),
                     keep_open_for_integration: false,
+                    repairing_integration: false,
                     parked_resume: find_parked_resume_candidate(events, &node, None),
                     knowledge_rag: tasks_node.knowledge_rag.clone(),
                     run_starter_actor_kind: super::session::run_starter_actor_kind(events),
@@ -355,9 +356,43 @@ pub async fn execute_run_tasks(
                 if pending_wave.is_empty() {
                     continue;
                 }
-                let use_isolated_task_trees = max_parallel > 1 && pending_wave.len() > 1;
+                let plan_events = events
+                    .iter()
+                    .position(|e| e.seq.get() > latest_plan_seq)
+                    .and_then(|start| events.get(start..))
+                    .unwrap_or_default();
+                let label = |task: &TaskItem| task_tree_label(latest_plan_seq, &node, &task.id);
+                // Tree ownership survives a provider restart, independently of a native handle.
+                // A run without isolation metadata may have a manually restored checkout.
+                // Validate it against the recorded base just like a parked task.
+                let mut saved = BTreeMap::new();
+                for event in plan_events {
+                    if let EventBody::TaskStarted {
+                        node: n,
+                        task,
+                        base_commit,
+                        isolated,
+                        repair,
+                        ..
+                    } = &event.body
+                    {
+                        if *n == node {
+                            let label = task_tree_label(latest_plan_seq, &node, task);
+                            if *isolated
+                                || engine
+                                    .workspace()
+                                    .task_tree_path(run_id.as_str(), &label)
+                                    .symlink_metadata()
+                                    .is_ok()
+                            {
+                                saved.insert(task, (base_commit.as_str(), repair.as_ref()));
+                            }
+                        }
+                    }
+                }
+                let saved_base = |task: &TaskItem| saved.get(&task.id).map(|(base, _)| *base);
                 for chunk in pending_wave.chunks(max_parallel) {
-                    if !use_isolated_task_trees || chunk.len() <= 1 {
+                    if chunk.len() == 1 && !chunk.iter().any(|t| saved_base(t).is_some()) {
                         for task in chunk {
                             let res = run_single_plan_task(
                                 engine,
@@ -371,14 +406,15 @@ pub async fn execute_run_tasks(
                                 accepted_spec.as_ref(),
                                 &run_tree,
                                 &current_head,
+                                &current_head,
+                                false,
                                 false,
                                 &runners,
                                 load_person_config,
                                 tasks_node,
                                 &node_secrets,
                                 &mcp_hosts,
-                                &granted_scope,
-                                &decision_resolutions,
+                                plan_events,
                                 &closed_tasks,
                             )
                             .await?;
@@ -390,7 +426,9 @@ pub async fn execute_run_tasks(
                                     if let Some(open) = live_session {
                                         open.close(engine).await?;
                                     }
-                                    current_head = new_head;
+                                    if let Some(head) = new_head {
+                                        current_head = head;
+                                    }
                                     closed_ids.insert(task.id.to_string());
                                     closed_tasks.push(task.clone());
                                 }
@@ -421,16 +459,34 @@ pub async fn execute_run_tasks(
                         let mut prepared_trees: Vec<(TaskItem, PathBuf)> =
                             Vec::with_capacity(chunk.len());
                         for task in chunk {
-                            let nonce = next_temp_nonce();
-                            let task_label = format!("{}-{nonce}", task.id.as_str());
-                            match engine.workspace().prepare_task_tree(
-                                run_id.as_str(),
-                                &task_label,
-                                &current_head,
-                            ) {
+                            let task_label = label(task);
+                            let prepared = match saved.get(&task.id).copied() {
+                                Some((base, Some(repair))) => {
+                                    engine.workspace().resume_task_repair(
+                                        run_id.as_str(),
+                                        &task_label,
+                                        &repair.previous_base,
+                                        &repair.task_commit,
+                                        base,
+                                    )
+                                }
+                                Some((base, None)) => engine.workspace().resume_task_tree(
+                                    run_id.as_str(),
+                                    &task_label,
+                                    base,
+                                ),
+                                None => engine.workspace().prepare_task_tree(
+                                    run_id.as_str(),
+                                    &task_label,
+                                    &current_head,
+                                ),
+                            };
+                            match prepared {
                                 Ok(task_tree) => prepared_trees.push((task.clone(), task_tree)),
                                 Err(err) => {
-                                    cleanup_task_trees(engine, &prepared_trees);
+                                    cleanup_task_trees(engine, &prepared_trees, |t| {
+                                        saved_base(t).is_none()
+                                    });
                                     return Err(ProtocolError::new(
                                         ErrorCode::Internal,
                                         Some("workspace"),
@@ -454,15 +510,16 @@ pub async fn execute_run_tasks(
                                     &plan,
                                     accepted_spec.as_ref(),
                                     task_tree,
+                                    saved_base(task).unwrap_or(&current_head),
                                     &current_head,
                                     true,
+                                    saved_base(task).is_some(),
                                     &runners,
                                     load_person_config,
                                     tasks_node,
                                     &node_secrets,
                                     &mcp_hosts,
-                                    &granted_scope,
-                                    &decision_resolutions,
+                                    plan_events,
                                     &closed_tasks,
                                 )
                             })
@@ -481,8 +538,20 @@ pub async fn execute_run_tasks(
                             .map(|((task, tree), res)| (task, tree, res))
                             .collect();
 
+                        let mut parked = BTreeSet::new();
+                        for (task, _, result) in &pending {
+                            if matches!(result, Ok(TaskRunResult::Parked)) {
+                                parked.insert(task.id.clone());
+                            }
+                        }
                         let mut early_return: Option<Result<bool, ProtocolError>> = None;
                         for idx in 0..pending.len() {
+                            // Parked also covers an external stop or shutdown. Only a live
+                            // run can integrate a sibling that finished before the pause.
+                            if let Some(result) = integration_interrupted(engine, run_id) {
+                                early_return = Some(result);
+                                break;
+                            }
                             let (task, task_tree, task_res) = {
                                 let Some(slot) = pending.get_mut(idx) else {
                                     break;
@@ -499,13 +568,25 @@ pub async fn execute_run_tasks(
                             };
                             match res {
                                 TaskRunResult::Closed {
-                                    mut commit,
+                                    commit,
                                     mut live_session,
                                 } => {
                                     let prev_head = current_head.clone();
+                                    let mut commit = commit.unwrap_or_else(|| prev_head.clone());
                                     let mut integrated_ok: Option<String> = None;
 
                                     for repair_round in 0..=MAX_INTEGRATION_REPAIRS {
+                                        if repair_round > 0 {
+                                            if let Some(result) =
+                                                integration_interrupted(engine, run_id)
+                                            {
+                                                if let Some(open) = live_session.take() {
+                                                    open.teardown_without_event(engine).await;
+                                                }
+                                                early_return = Some(result);
+                                                break;
+                                            }
+                                        }
                                         let mut conflict_detail: Option<String> = None;
                                         let integrated = if commit != prev_head {
                                             match engine
@@ -559,10 +640,31 @@ pub async fn execute_run_tasks(
                                             }
                                         }
 
+                                        if let Some(result) =
+                                            integration_interrupted(engine, run_id)
+                                        {
+                                            if let Some(open) = live_session.take() {
+                                                open.teardown_without_event(engine).await;
+                                            }
+                                            early_return = Some(rollback_integration(
+                                                engine,
+                                                &run_tree,
+                                                &prev_head,
+                                                &integrated,
+                                                result,
+                                            ));
+                                            break;
+                                        }
                                         if conflict_detail.is_none() && regressed.is_empty() {
                                             if let Some(open) = live_session.take() {
                                                 if let Err(err) = open.close(engine).await {
-                                                    early_return = Some(Err(err));
+                                                    early_return = Some(rollback_integration(
+                                                        engine,
+                                                        &run_tree,
+                                                        &prev_head,
+                                                        &integrated,
+                                                        Err(err),
+                                                    ));
                                                     break;
                                                 }
                                             }
@@ -603,45 +705,33 @@ pub async fn execute_run_tasks(
                                                         Some(&commit),
                                                     )
                                                     .unwrap_or_default();
-                                                let synced = engine
-                                                    .workspace()
-                                                    .reset_tree_hard(task_tree, &prev_head)
-                                                    .is_ok();
-                                                let applied_cleanly = if synced {
-                                                    engine
-                                                        .workspace()
-                                                        .git()
-                                                        .cherry_pick_no_commit(task_tree, &commit)
-                                                        .unwrap_or(false)
-                                                } else {
-                                                    false
-                                                };
-                                                if let Some(spec) = accepted_spec.as_ref() {
-                                                    if let Some(tspec) = spec.tasks.get(&task.id) {
-                                                        for f in &tspec.files {
-                                                            if is_safe_tree_relative_path(&f.path) {
-                                                                let target =
-                                                                    task_tree.join(&f.path);
-                                                                if let Some(parent) =
-                                                                    target.parent()
-                                                                {
-                                                                    // best-effort: recreate parent dir for spec proof.
-                                                                    let _ =
-                                                                        tokio::fs::create_dir_all(
-                                                                            parent,
-                                                                        )
-                                                                        .await;
-                                                                }
-                                                                // best-effort: restore read-only spec proof file after reset.
-                                                                let _ = tokio::fs::write(
-                                                                    &target, &f.content,
-                                                                )
-                                                                .await;
-                                                            }
-                                                        }
+                                                // A repair can itself pause for approval. Record the
+                                                // new base before the next turn can open a decision.
+                                                if let Err(err) = restart_for_repair(
+                                                    engine, &sess.inv, task, &commit, &prev_head,
+                                                ) {
+                                                    if let Some(open) = live_session.take() {
+                                                        // best-effort: close after a failed checkout.
+                                                        let _ = open.close(engine).await;
                                                     }
+                                                    early_return = Some(Err(err));
+                                                    break;
+                                                }
+                                                if let Err(err) = materialize_proofs(
+                                                    task_tree,
+                                                    task,
+                                                    accepted_spec.as_ref(),
+                                                    ProofCheckout::Fresh,
+                                                ) {
+                                                    if let Some(open) = live_session.take() {
+                                                        // best-effort: release the task after a rejected proof.
+                                                        let _ = open.close(engine).await;
+                                                    }
+                                                    early_return = Some(Err(err));
+                                                    break;
                                                 }
                                                 sess.inv.base_commit = prev_head.clone();
+                                                sess.inv.repairing_integration = true;
                                                 sess.inv.closed_task_guards = closed_tasks.clone();
                                                 let mut repair_prompt = String::new();
                                                 if let Some(ref c) = conflict_detail {
@@ -655,13 +745,13 @@ pub async fn execute_run_tasks(
                                                         regressed.join("\n- ")
                                                     ));
                                                 }
-                                                if applied_cleanly {
+                                                if conflict_detail.is_none() {
                                                     repair_prompt.push_str(
                                                         "Your task worktree has been rebased onto the latest run head with your changes applied uncommitted. Repair the regression so all task and earlier criteria pass.\n",
                                                     );
                                                 } else {
                                                     repair_prompt.push_str(
-                                                        "Your task worktree has been reset cleanly onto the latest run head because your prior patch conflicted. Re-apply and adapt your changes cleanly so all task and earlier criteria pass.\n",
+                                                        "Your task worktree contains your edits on the latest run head. Resolve any conflict markers and adapt your changes so all task and earlier criteria pass.\n",
                                                     );
                                                     if !prior_diff.trim().is_empty() {
                                                         repair_prompt.push_str(
@@ -693,6 +783,7 @@ pub async fn execute_run_tasks(
                                                                 .close_with_reason(engine, "parked")
                                                                 .await;
                                                         }
+                                                        parked.insert(task.id.clone());
                                                         early_return = Some(Ok(true));
                                                         break;
                                                     }
@@ -749,7 +840,16 @@ pub async fn execute_run_tasks(
                                     let Some(integrated) = integrated_ok else {
                                         break;
                                     };
-                                    current_head = integrated.clone();
+                                    if let Some(result) = integration_interrupted(engine, run_id) {
+                                        early_return = Some(rollback_integration(
+                                            engine,
+                                            &run_tree,
+                                            &prev_head,
+                                            &integrated,
+                                            result,
+                                        ));
+                                        break;
+                                    }
                                     if let Err(err) = engine.append_next_event(
                                         run_id,
                                         Actor::engine(),
@@ -757,19 +857,24 @@ pub async fn execute_run_tasks(
                                             node: node.clone(),
                                             task: task.id.clone(),
                                             passed: true,
-                                            commit: Some(integrated),
+                                            commit: Some(integrated.clone()),
                                         },
                                     ) {
-                                        early_return = Some(Err(err));
+                                        early_return = Some(rollback_integration(
+                                            engine,
+                                            &run_tree,
+                                            &prev_head,
+                                            &integrated,
+                                            Err(err),
+                                        ));
                                         break;
                                     }
+                                    current_head = integrated;
                                     closed_ids.insert(task.id.to_string());
                                     closed_tasks.push(task.clone());
                                 }
-                                TaskRunResult::Parked => {
-                                    early_return = Some(Ok(true));
-                                    break;
-                                }
+                                // Other completed tasks can still be integrated in plan order.
+                                TaskRunResult::Parked => continue,
                                 TaskRunResult::Stopped(reason) => {
                                     early_return = Some(
                                         emit_run_stopped(engine, run_id, reason).map(|()| true),
@@ -804,16 +909,24 @@ pub async fn execute_run_tasks(
                                 ..
                             }) = rem
                             {
-                                // best-effort: close unintegrated parallel wave task session on early exit.
-                                let _ = open.close(engine).await;
+                                if integration_interrupted(engine, run_id).is_some() {
+                                    open.teardown_without_event(engine).await;
+                                } else {
+                                    // best-effort: release the unintegrated sibling session.
+                                    let _ = open.close(engine).await;
+                                }
                             }
                         }
 
-                        // Deterministically remove every temporary chunk worktree on all exit paths.
-                        cleanup_task_trees(engine, &prepared_trees);
-
+                        // A provider stop or an error does not discharge task ownership.
+                        cleanup_task_trees(engine, &prepared_trees, |t| {
+                            closed_ids.contains(t.id.as_str())
+                        });
                         if let Some(ret) = early_return {
                             return ret;
+                        }
+                        if !parked.is_empty() {
+                            return Ok(true);
                         }
                     }
                 }
@@ -833,8 +946,161 @@ pub async fn execute_run_tasks(
     }
 }
 
-fn cleanup_task_trees(engine: &Engine, prepared: &[(TaskItem, PathBuf)]) {
-    for (_, tree) in prepared {
+pub(crate) fn task_tree_label(plan: u64, node: &NodePath, task: &TaskId) -> String {
+    crate::workflows::sha256_hex(format!("{plan}/{node}/{task}").as_bytes())
+}
+
+enum ProofCheckout<'a> {
+    Fresh,
+    /// TaskStarted is durable but the initial base check can precede proof installation.
+    Preparing(&'a yunta_workspace::git::HermeticGit, &'a str),
+    Resuming,
+}
+
+/// Replace tracked predecessors atomically. Once a provider sees the proofs,
+/// existing files must match the accepted spec.
+fn materialize_proofs(
+    tree: &Path,
+    task: &TaskItem,
+    spec: Option<&SpecDocument>,
+    checkout: ProofCheckout<'_>,
+) -> Result<Vec<PathBuf>, ProtocolError> {
+    use std::io::Write;
+    let Some(proofs) = spec.and_then(|s| s.tasks.get(&task.id)) else {
+        return Ok(Vec::new());
+    };
+    let io_err =
+        |err: std::io::Error| ProtocolError::new(ErrorCode::Internal, Some("io"), err.to_string());
+    let mut protected = Vec::new();
+    for file in &proofs.files {
+        if !is_safe_tree_relative_path(&file.path) {
+            return Err(ProtocolError::refused(
+                "protected",
+                "proof path must stay inside the task tree",
+            ));
+        }
+        let target = crate::workflows::ensure_no_symlink_escape_relpath(tree, &file.path)?;
+        if !matches!(checkout, ProofCheckout::Fresh) && target.try_exists().map_err(io_err)? {
+            let current = crate::workflows::read_confined_text_file(tree, &file.path)?;
+            if current == file.content {
+                protected.push(target);
+                continue;
+            }
+            if !matches!(checkout, ProofCheckout::Preparing(git, base)
+                if git.show_file_at_rev(tree, base, &file.path).is_ok_and(|prior| prior == current))
+            {
+                return Err(ProtocolError::refused(
+                    "protected",
+                    format!("restore the accepted proof at {}", file.path),
+                ));
+            }
+        }
+        let parent = target
+            .parent()
+            .ok_or_else(|| ProtocolError::invalid("proof", "missing proof parent"))?;
+        std::fs::create_dir_all(parent).map_err(io_err)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(io_err)?;
+        tmp.write_all(file.content.as_bytes()).map_err(io_err)?;
+        #[cfg(unix)]
+        if target.try_exists().map_err(io_err)? {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = target
+                .symlink_metadata()
+                .map_err(io_err)?
+                .permissions()
+                .mode();
+            tmp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(mode & 0o777))
+                .map_err(io_err)?;
+        }
+        tmp.persist(&target).map_err(|err| io_err(err.error))?;
+        protected.push(target);
+    }
+    Ok(protected)
+}
+
+fn integration_interrupted(engine: &Engine, run: &RunId) -> Option<Result<bool, ProtocolError>> {
+    use yunta_domain::event::RunStatus;
+    if engine.is_shutting_down() {
+        return Some(Ok(true));
+    }
+    match engine.fold_run_state(run) {
+        Ok(state)
+            if state.run_id.is_some()
+                && matches!(state.status, RunStatus::Running | RunStatus::Waiting) =>
+        {
+            None
+        }
+        Ok(_) => Some(Ok(true)),
+        Err(err) => Some(Err(err)),
+    }
+}
+
+fn rollback_integration(
+    engine: &Engine,
+    tree: &Path,
+    base: &str,
+    integrated: &str,
+    result: Result<bool, ProtocolError>,
+) -> Result<bool, ProtocolError> {
+    let ws = engine.workspace();
+    if integrated != base
+        && ws
+            .git()
+            .rev_parse(tree, "HEAD")
+            .is_ok_and(|head| head == integrated)
+    {
+        ws.git()
+            .run(tree, &["reset", "--keep", base])
+            .map_err(|err| {
+                ProtocolError::new(ErrorCode::Internal, Some("workspace"), err.to_string())
+            })?;
+    }
+    result
+}
+
+fn restart_for_repair(
+    engine: &Engine,
+    session: &SessionInvocation,
+    task: &TaskItem,
+    commit: &str,
+    base: &str,
+) -> Result<(), ProtocolError> {
+    if base != session.base_commit {
+        engine.append_next_event(
+            &session.run_id,
+            Actor::engine(),
+            EventBody::TaskStarted {
+                isolated: true,
+                repair: Some(yunta_domain::event::TaskRepair {
+                    previous_base: session.base_commit.clone(),
+                    task_commit: commit.to_owned(),
+                }),
+                node: session.node.clone(),
+                task: task.id.clone(),
+                attempt: session.visit,
+                base_commit: base.to_owned(),
+            },
+        )?;
+        engine
+            .workspace()
+            .switch_task_base(&session.tree, commit, base)
+            .map_err(|err| {
+                ProtocolError::new(ErrorCode::Internal, Some("workspace"), err.to_string())
+            })?;
+    }
+    Ok(())
+}
+
+fn cleanup_task_trees(
+    engine: &Engine,
+    prepared: &[(TaskItem, PathBuf)],
+    remove: impl Fn(&TaskItem) -> bool,
+) {
+    for (task, tree) in prepared {
+        if !remove(task) {
+            continue;
+        }
         // best-effort: clean up temporary isolated task worktree.
         let _ = engine.workspace().remove_tree(tree);
     }
@@ -842,7 +1108,7 @@ fn cleanup_task_trees(engine: &Engine, prepared: &[(TaskItem, PathBuf)]) {
 
 enum TaskRunResult {
     Closed {
-        commit: String,
+        commit: Option<String>,
         live_session: Option<Box<OpenTaskSession>>,
     },
     Parked,
@@ -863,20 +1129,23 @@ async fn run_single_plan_task(
     accepted_spec: Option<&SpecDocument>,
     tree: &Path,
     base_commit: &str,
+    integration_head: &str,
     isolated_tree: bool,
+    restored_tree: bool,
     runners: &[ResolvedRunner],
     load_person_config: bool,
     tasks_node: &yunta_domain::workflow::TasksNode,
     node_secrets: &[yunta_domain::id::SecretName],
     mcp_hosts: &[String],
-    granted_scope: &[String],
-    decision_resolutions: &[String],
+    plan_events: &[Event],
     closed_tasks: &[TaskItem],
 ) -> Result<TaskRunResult, ProtocolError> {
     engine.append_next_event(
         run_id,
         Actor::engine(),
         EventBody::TaskStarted {
+            isolated: isolated_tree,
+            repair: None,
             node: node.clone(),
             task: task.id.clone(),
             attempt: visit,
@@ -887,9 +1156,28 @@ async fn run_single_plan_task(
     // Task-start `base` re-check: when earlier tasks already advanced `base_commit` beyond the
     // run's original base, verify this task's non-guard criteria still fail on `base_commit`
     // (skipping any criteria already accepted as contested deviations).
+    let (granted_scope, decision_resolutions) =
+        collect_resolved_parked_context(engine, plan_events, node, Some(&task.id));
     let fresh_events = engine.events_for_run(run_id)?;
     let accepted_contested = collect_accepted_contested_criteria(&fresh_events);
-    if !closed_tasks.is_empty() && tree.join(".git").exists() && !base_commit.is_empty() {
+    // A sibling can integrate while this tree waits. Its checks apply at integration,
+    // not against a detached base that predates the sibling's changes.
+    let mut local_guards = closed_tasks.to_vec();
+    if isolated_tree && base_commit != integration_head {
+        let visible: BTreeSet<_> = plan_events
+            .iter()
+            .rev()
+            .skip_while(|e| {
+                !matches!(&e.body, EventBody::TaskClosed { commit: Some(sha), .. } if sha == base_commit)
+            })
+            .filter_map(|e| match &e.body {
+                EventBody::TaskClosed { node: n, task, passed: true, .. } if n == node => Some(task),
+                _ => None,
+            })
+            .collect();
+        local_guards.retain(|task| visible.contains(&task.id));
+    }
+    if !local_guards.is_empty() && tree.join(".git").exists() && !base_commit.is_empty() {
         let rt = engine.runtime_handle();
         for (idx, crit) in task.criteria.iter().enumerate() {
             let crit_id = format!("task:{}:c{}", task.id, idx + 1);
@@ -923,6 +1211,7 @@ async fn run_single_plan_task(
                             run_id,
                             Actor::engine(),
                             EventBody::CriterionContested {
+                                decision: None,
                                 node: node.clone(),
                                 task: Some(task.id.clone()),
                                 criterion: crit_id.clone(),
@@ -939,34 +1228,22 @@ async fn run_single_plan_task(
         }
     }
 
-    // Materialize read-only `spec` proof files into the task tree before session open,
-    // strictly validating every path against traversal or absolute escapes.
-    let mut spec_protected_files = Vec::new();
-    if let Some(spec) = accepted_spec {
-        if let Some(tspec) = spec.tasks.get(&task.id) {
-            for f in &tspec.files {
-                if !is_safe_tree_relative_path(&f.path) {
-                    return Ok(TaskRunResult::Failed(Failure::Protected {
-                        paths: vec![(
-                            f.path.clone(),
-                            "spec proof file must be a safe relative path inside the worktree"
-                                .to_string(),
-                        )],
-                    }));
-                }
-                let target = tree.join(&f.path);
-                if let Some(parent) = target.parent() {
-                    tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
-                    })?;
-                }
-                tokio::fs::write(&target, &f.content).await.map_err(|e| {
-                    ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
-                })?;
-                spec_protected_files.push(target);
-            }
-        }
-    }
+    let parked_resume = find_parked_resume_candidate(plan_events, node, Some(&task.id));
+    let checkout = if !restored_tree && parked_resume.is_none() {
+        ProofCheckout::Fresh
+    } else if parked_resume.is_some()
+        || plan_events.iter().any(|event| {
+            matches!(
+                &event.body, EventBody::SessionOpened { node: n, task: owner, .. }
+                    if n == node && owner.as_ref().is_none_or(|id| id == &task.id)
+            )
+        })
+    {
+        ProofCheckout::Resuming
+    } else {
+        ProofCheckout::Preparing(engine.workspace().git(), base_commit)
+    };
+    let spec_protected_files = materialize_proofs(tree, task, accepted_spec, checkout)?;
 
     let prompt_body = load_and_render_prompt(
         engine,
@@ -1012,13 +1289,13 @@ async fn run_single_plan_task(
             node_kind: SessionNodeKind::Tasks,
             permissions: PermissionsMode::Edit,
             scope_patterns,
-            granted_scope: granted_scope.to_vec(),
+            granted_scope,
             tree: tree.to_path_buf(),
             base_commit: base_commit.to_string(),
             runners: runners.to_vec(),
             prompt_body,
             context_sections,
-            decision_resolutions: decision_resolutions.to_vec(),
+            decision_resolutions,
             declared_outputs: BTreeMap::new(),
             plan_self: false,
             current_task: Some(task.clone()),
@@ -1035,13 +1312,17 @@ async fn run_single_plan_task(
             load_person_config,
             max_weighted_tokens: tasks_node.max_weighted_tokens,
             spec_protected_files,
-            closed_task_guards: closed_tasks.to_vec(),
+            closed_task_guards: local_guards,
             approved_judge_paths: session_approved_judge_paths(&fresh_events, Some(task), false),
             run_approved_judge_paths: collect_approved_judge_paths(&fresh_events),
             keep_open_for_integration: isolated_tree,
-            parked_resume: (!isolated_tree)
-                .then(|| find_parked_resume_candidate(&fresh_events, node, Some(&task.id)))
-                .flatten(),
+            repairing_integration: isolated_tree && plan_events.iter().any(|e| {
+                matches!(
+                    &e.body, EventBody::TaskStarted { node: owner, task: id, repair: Some(_), .. }
+                        if owner == node && id == &task.id
+                )
+            }),
+            parked_resume,
             knowledge_rag: tasks_node.knowledge_rag.clone(),
             run_starter_actor_kind: super::session::run_starter_actor_kind(&fresh_events),
         },
@@ -1070,12 +1351,14 @@ async fn run_single_plan_task(
                     },
                 )?;
                 return Ok(TaskRunResult::Closed {
-                    commit: final_sha,
+                    commit: Some(final_sha),
                     live_session: None,
                 });
             }
+            // A no-op on an older detached base contributes nothing to the newer head.
+            let commit = (final_sha != base_commit).then_some(final_sha);
             Ok(TaskRunResult::Closed {
-                commit: final_sha,
+                commit,
                 live_session,
             })
         }
@@ -1240,4 +1523,108 @@ fn topological_task_waves(plan: &TasksDocument) -> Vec<Vec<TaskItem>> {
         waves.push(wave);
     }
     waves
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stop_or_shutdown_blocks_integration_even_with_a_pending_decision() {
+        use std::sync::Arc;
+        use yunta_domain::{event::Surface, id::Timestamp};
+        use yunta_protocol::methods::RunRequest;
+        use yunta_protocol::views::{ExpectedRevision, WorkflowPlace};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".yunta")).unwrap();
+        std::fs::write(root.join(".yunta/config.yaml"), "version: 1\n").unwrap();
+        let engine = Engine::open(
+            root.to_owned(),
+            root.join("person"),
+            root.join("data"),
+            Arc::new(yunta_forge::port::InMemoryForge::new()),
+            Arc::new(|| Timestamp::from_millis(1)),
+            true,
+        )
+        .unwrap();
+        engine.workflows().save(
+            "review", &WorkflowPlace::Project,
+            "version: 1\nnodes:\n  review:\n    kind: gate\n    ask: always\n    message: Review\n    options: [{id: accept, label: Accept}]\n",
+            &ExpectedRevision::Absent,
+        ).unwrap();
+        let req = RunRequest {
+            workflow: "review".into(),
+            ..Default::default()
+        };
+        let actor = Actor::person("alice", Surface::Cli);
+        let first = engine.start_run(&req, actor.clone()).await.unwrap();
+        assert!(!first.decisions.is_empty());
+        assert!(integration_interrupted(&engine, &first.id).is_none());
+        engine.stop_run(&first.id, actor.clone()).await.unwrap();
+        assert!(matches!(
+            integration_interrupted(&engine, &first.id),
+            Some(Ok(true))
+        ));
+        let second = engine.start_run(&req, actor).await.unwrap();
+        assert!(integration_interrupted(&engine, &second.id).is_none());
+        engine.shutdown_async().await;
+        assert!(matches!(
+            integration_interrupted(&engine, &second.id),
+            Some(Ok(true))
+        ));
+    }
+
+    #[test]
+    fn fresh_proofs_replace_tracked_files_but_restored_edits_survive_rejection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = tmp.path();
+        let task = TasksDocument::example().tasks.pop().unwrap();
+        let spec = SpecDocument::example();
+        let proof = spec.tasks.get(&task.id).unwrap().files.first().unwrap();
+        let path = tree.join(&proof.path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "tracked").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let home = tempfile::tempdir().unwrap();
+        let git = yunta_workspace::git::HermeticGit::new(home.path().to_owned()).unwrap();
+        git.run(tree, &["init", "-b", "main"]).unwrap();
+        let base = git
+            .commit_all(tree, "Track the original proof")
+            .unwrap()
+            .unwrap();
+        materialize_proofs(tree, &task, Some(&spec), ProofCheckout::Fresh).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), proof.content);
+        git.run(tree, &["restore", "--", &proof.path]).unwrap();
+        assert!(materialize_proofs(tree, &task, Some(&spec), ProofCheckout::Resuming).is_err());
+        materialize_proofs(
+            tree,
+            &task,
+            Some(&spec),
+            ProofCheckout::Preparing(&git, &base),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), proof.content);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+        }
+        materialize_proofs(tree, &task, Some(&spec), ProofCheckout::Resuming).unwrap();
+        std::fs::write(&path, "unexpected edit").unwrap();
+        assert!(materialize_proofs(tree, &task, Some(&spec), ProofCheckout::Resuming).is_err());
+        assert!(materialize_proofs(
+            tree,
+            &task,
+            Some(&spec),
+            ProofCheckout::Preparing(&git, &base)
+        )
+        .is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "unexpected edit");
+    }
 }

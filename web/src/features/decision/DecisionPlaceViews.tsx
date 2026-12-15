@@ -74,6 +74,16 @@ export function OverviewPlace({
 
   return (
     <div className="space-y-5">
+      {(decision.kind === "scope" || decision.kind === "contest") && (
+        <section className="rounded-md border border-tone-info-border bg-tone-info-bg/50 p-4 space-y-2">
+          <h2 className="text-label font-medium text-tone-info-fg">
+            {decision.kind === "scope" ? "Scope request" : "Criterion exception"}
+          </h2>
+          <p className="whitespace-pre-wrap break-words text-body text-ink-primary">
+            {decision.question}
+          </p>
+        </section>
+      )}
       {decision.previous_round ? (
         <section className="rounded-md border border-tone-info-border bg-tone-info-bg/50 p-4 space-y-2">
           <h2 className="text-label font-medium text-tone-info-fg">
