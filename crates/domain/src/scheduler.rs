@@ -321,9 +321,7 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
     }
 
     // 6. Find ready nodes in the active walk using the single "up to date" rule.
-    // A skipped branch can still connect a join to unfinished work. Preserve
-    // ordering through skipped nodes until every active predecessor settles.
-    let mut unsettled = BTreeSet::new();
+    let progress = walk_progress(state, plan, &active_walk);
     let mut ready_steps = Vec::new();
     let mut writer_scheduled = state
         .writer_lease_held_by
@@ -334,30 +332,10 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
         let Some(node) = plan.workflow.nodes.get(nid) else {
             continue;
         };
-        if node.common.standby
-            || node.is_invariant()
-            || is_recommender_skipped(nid, node, state, plan)
-        {
-            continue;
-        }
-        if plan
-            .forward_deps
-            .get(nid)
-            .into_iter()
-            .flatten()
-            .any(|dep| unsettled.contains(dep))
-        {
-            unsettled.insert(nid.clone());
-            continue;
-        }
-        if !active_walk.contains(nid) {
+        if !matches!(progress.get(nid), Some(Visit::Ready)) {
             continue;
         }
         let path = NodePath::from_node(nid);
-        if is_up_to_date(nid, state, plan, &active_walk) {
-            continue;
-        }
-        unsettled.insert(nid.clone());
         if state
             .nodes
             .get(&path)
@@ -802,6 +780,58 @@ fn is_recommender_skipped(
         })
 }
 
+/// Nodes blocked by unfinished work have no entry. Skipped nodes carry the
+/// latest active predecessor finish so a later visit also invalidates the join.
+enum Visit {
+    Ready,
+    Current(u64),
+    Skipped(u64),
+}
+
+fn walk_progress(
+    state: &RunState,
+    plan: &CheckedWorkflow,
+    active_walk: &BTreeSet<NodeId>,
+) -> BTreeMap<NodeId, Visit> {
+    let mut progress = BTreeMap::new();
+    for nid in &plan.topo_order {
+        let Some(node) = plan.workflow.nodes.get(nid) else {
+            continue;
+        };
+        let latest = plan
+            .forward_deps
+            .get(nid)
+            .into_iter()
+            .flatten()
+            .try_fold(0, |latest, dep| match progress.get(dep) {
+                Some(Visit::Current(seq) | Visit::Skipped(seq)) => Some(latest.max(*seq)),
+                Some(Visit::Ready) | None => None,
+            });
+        let Some(latest) = latest else {
+            continue;
+        };
+        if !active_walk.contains(nid) || is_recommender_skipped(nid, node, state, plan) {
+            progress.insert(nid.clone(), Visit::Skipped(latest));
+            continue;
+        }
+        let finished = state
+            .nodes
+            .get(&NodePath::from_node(nid))
+            .and_then(|visit| {
+                let start = visit.last_started_seq?;
+                let finish = visit.last_finished_seq?;
+                (start > latest
+                    && finish >= start
+                    && !visit.in_flight
+                    && !visit.owed_by_route
+                    && visit.last_failed.is_none())
+                .then_some(finish)
+            });
+        progress.insert(nid.clone(), finished.map_or(Visit::Ready, Visit::Current));
+    }
+    progress
+}
+
 /// The single "up to date" predicate governing initial walks, rounds, failure routes, and reopenings.
 pub fn is_up_to_date(
     nid: &NodeId,
@@ -809,49 +839,10 @@ pub fn is_up_to_date(
     plan: &CheckedWorkflow,
     active_walk: &BTreeSet<NodeId>,
 ) -> bool {
-    let path = NodePath::from_node(nid);
-    let Some(ns) = state.nodes.get(&path) else {
-        return false;
-    };
-    let (Some(started_seq), Some(finished_seq)) = (ns.last_started_seq, ns.last_finished_seq)
-    else {
-        return false;
-    };
-    if finished_seq < started_seq {
-        return false;
-    }
-    if ns.in_flight || ns.owed_by_route || ns.last_failed.is_some() {
-        return false;
-    }
-    // Every in-walk dependency must be up to date AND have finished before our last visit started.
-    for dep in plan
-        .forward_deps
-        .get(nid)
-        .into_iter()
-        .flat_map(|s| s.iter())
-    {
-        if !active_walk.contains(dep) {
-            continue;
-        }
-        if let Some(dep_node) = plan.workflow.nodes.get(dep) {
-            if is_recommender_skipped(dep, dep_node, state, plan) {
-                continue;
-            }
-        }
-        if !is_up_to_date(dep, state, plan, active_walk) {
-            return false;
-        }
-        let dep_path = NodePath::from_node(dep);
-        let dep_finished = state
-            .nodes
-            .get(&dep_path)
-            .and_then(|s| s.last_finished_seq)
-            .unwrap_or(u64::MAX);
-        if dep_finished >= started_seq {
-            return false;
-        }
-    }
-    true
+    matches!(
+        walk_progress(state, plan, active_walk).get(nid),
+        Some(Visit::Current(_))
+    )
 }
 
 fn step_for_node(
@@ -1442,6 +1433,26 @@ nodes:
         assert!(
             matches!(next(&state, &plan).as_slice(), [Step::OpenGate { node, .. }] if node.as_str() == "ship")
         );
+        state.nodes.insert(
+            NodePath::parse("ship").unwrap(),
+            crate::fold::NodeVisitState {
+                visits: 1,
+                last_started_seq: Some(4),
+                last_finished_seq: Some(5),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            next(&state, &plan).as_slice(),
+            [Step::Finish { .. }]
+        ));
+        let visit = state.nodes.get_mut(&review).unwrap();
+        visit.visits += 1;
+        visit.last_started_seq = Some(6);
+        visit.last_finished_seq = Some(7);
+        assert!(
+            matches!(next(&state, &plan).as_slice(), [Step::OpenGate { node, visit: 2, .. }] if node.as_str() == "ship")
+        );
         state.open_findings.insert(
             crate::id::FindingId::example(),
             crate::document::FindingSeverity::Major,
@@ -1851,6 +1862,57 @@ nodes:
                 .iter()
                 .any(|s| matches!(s, Step::RunAgent { node, .. } if *node == repair)),
             "retrying failed standby node must re-enter `repair`, got {steps:?}"
+        );
+    }
+
+    #[test]
+    fn given_gate_skips_recommendation_but_waits_for_its_review() {
+        let workflow = parse_workflow(
+            r#"
+version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  review:
+    kind: agent
+    prompt: Review
+  suggest:
+    kind: agent
+    prompt: Suggest
+    after: [review]
+    outputs: {rec: recommendation}
+  ship:
+    kind: gate
+    recommended_by: suggest
+    shows: [findings]
+    message: Ship?
+    options: [{id: ship, label: Ship}, {id: revise, label: Revise}]
+"#,
+        )
+        .unwrap();
+        let plan = check_workflow(workflow, &test_cfg(), &CheckContext::default()).unwrap();
+        let mut state = replay(&[mk_ev(1, base_created())]);
+        state.given_gates.insert(
+            GateId::parse("ship").unwrap(),
+            OptionId::parse("ship").unwrap(),
+        );
+        assert!(
+            matches!(next(&state, &plan).as_slice(), [Step::RunAgent { node, .. }] if node.as_str() == "review")
+        );
+        state.nodes.insert(
+            NodePath::parse("review").unwrap(),
+            crate::fold::NodeVisitState {
+                visits: 1,
+                last_started_seq: Some(2),
+                last_finished_seq: Some(3),
+                ..Default::default()
+            },
+        );
+        state.open_findings.insert(
+            crate::id::FindingId::example(),
+            crate::document::FindingSeverity::Major,
+        );
+        assert!(
+            matches!(next(&state, &plan).as_slice(), [Step::OpenGate { node, auto_answer: None, .. }] if node.as_str() == "ship")
         );
     }
 
