@@ -1435,7 +1435,19 @@ fn check_routes(
         let local = &node.common.on_failure;
         let mut possible = possible_workflow_failures(node);
         if !possible.is_empty() {
-            possible.push(FailureKind::Cap);
+            possible.extend([
+                FailureKind::Cap,
+                FailureKind::Interrupted,
+                FailureKind::Checkout,
+            ]);
+            if matches!(&node.kind, NodeKind::Command(cmd) if !cmd.outputs.is_empty())
+                || matches!(node.kind, NodeKind::Tasks(_))
+            {
+                possible.push(FailureKind::Document);
+            }
+            if matches!(node.kind, NodeKind::Agent(_) | NodeKind::Tasks(_)) {
+                possible.extend([FailureKind::Notes, FailureKind::Contested]);
+            }
         }
         let defaults = &workflow.defaults.on_failure;
         let inherited = defaults.iter().filter(|(key, _)| {
@@ -1644,6 +1656,25 @@ fn validate_route_target(
     }
 }
 
+fn known_gate_condition(expr: &Expr, known: &MapValueEnv) -> Option<bool> {
+    let mut refs = Vec::new();
+    collect_refs(expr, &mut refs);
+    if expr_calls_open(expr)
+        || refs.iter().any(|r| {
+            r.root != "gates"
+                || !known
+                    .values
+                    .contains_key(r.to_string().trim_end_matches('?'))
+        })
+    {
+        return None;
+    }
+    match eval_expr(expr, known) {
+        Ok(Some(ExprValue::Bool(value))) => Some(value),
+        _ => None,
+    }
+}
+
 fn check_walks(
     workflow: &Workflow,
     checked: &CheckedWorkflow,
@@ -1798,37 +1829,35 @@ fn check_walks(
         if ctx.profile == CheckProfile::UntrustedSafe {
             let mut guarded: BTreeSet<NodeId> = BTreeSet::new();
             let mut guaranteed = BTreeSet::new();
+            let mut possible = BTreeSet::new();
             let mut known = MapValueEnv::default();
             for id in &checked.topo_order {
-                if !walk.contains(id) {
-                    continue;
-                }
                 let Some(node) = workflow.nodes.get(id) else {
                     continue;
                 };
-                let active_deps: Vec<&NodeId> = checked
+                if node.common.standby || node.is_invariant() {
+                    continue;
+                }
+                // Missing runtime inputs and findings prove neither absence of
+                // privileged work nor presence of a human approval.
+                let condition = match &node.common.when {
+                    None => Some(true),
+                    Some((_, expr, _)) => known_gate_condition(expr, &known),
+                };
+                let required = required_read_nodes(node);
+                if condition == Some(false) || !required.is_subset(&possible) {
+                    continue;
+                }
+                possible.insert(id.clone());
+                let mut deps = checked
                     .forward_deps
                     .get(id)
                     .into_iter()
-                    .flat_map(|s| s.iter())
-                    .filter(|d| walk.contains(*d))
-                    .collect();
-                let deps_guarded =
-                    !active_deps.is_empty() && active_deps.iter().all(|d| guarded.contains(*d));
-
-                // An unknown predicate is a possible walk, never proof of human consent.
-                let always_present = node.common.when.as_ref().is_none_or(|(_, expr, _)| {
-                    let mut refs = Vec::new();
-                    collect_refs(expr, &mut refs);
-                    !expr_calls_open(expr)
-                        && refs.iter().all(|r| {
-                            r.root == "gates"
-                                && known
-                                    .values
-                                    .contains_key(r.to_string().trim_end_matches('?'))
-                        })
-                        && matches!(eval_expr(expr, &known), Ok(Some(ExprValue::Bool(true))))
-                }) && required_read_nodes(node).is_subset(&guaranteed);
+                    .flatten()
+                    .filter(|d| possible.contains(*d))
+                    .peekable();
+                let deps_guarded = deps.peek().is_some() && deps.all(|d| guarded.contains(d));
+                let always_present = condition == Some(true) && required.is_subset(&guaranteed);
                 if always_present {
                     guaranteed.insert(id.clone());
                     if let Some(answer) = combo.get(id) {
@@ -2490,6 +2519,16 @@ nodes:
             .unwrap_err()
             .iter()
             .any(|d| d.rule == CheckRule::UntrustedSafe));
+        let dynamic = source
+            .replace("type: bool", "type: bool, default: false")
+            .replace(
+                "after: [approval]",
+                "after: [approval]\n    when: 'present(inputs.confirm?)'",
+            );
+        assert!(check(&dynamic)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.rule == CheckRule::UntrustedSafe));
         check(&source.replace("    when: inputs.confirm\n", "")).unwrap();
     }
 
@@ -2518,6 +2557,14 @@ nodes:
             )
         };
         assert!(check(source)
+            .unwrap_err()
+            .iter()
+            .any(|d| d.rule == CheckRule::StandbyReady));
+        let missing_output = source.replace("command: {to:", "document: {to:").replace(
+            "script: \"false\"",
+            "script: \"true\"\n    outputs: {note: text}",
+        );
+        assert!(check(&missing_output)
             .unwrap_err()
             .iter()
             .any(|d| d.rule == CheckRule::StandbyReady));

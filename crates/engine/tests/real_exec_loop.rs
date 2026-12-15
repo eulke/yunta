@@ -6554,7 +6554,7 @@ nodes:
                 let proxy_url = &spec.confinement.env["HTTPS_PROXY"];
                 let (mut reader, mut writer) =
                     connect_mcp_socket(spec.mcp_socket.as_ref().unwrap()).await;
-                for to in ["full", "keep", "unknown"] {
+                for to in ["full", "keep", "unknown", "small"] {
                     let response = socket_rpc(&mut reader, &mut writer, 1, "tools/call",
                         json!({"name":"request_reopen","arguments":{"gate":"scope","to":to,"reason":"Expand scope"}})
                     ).await;

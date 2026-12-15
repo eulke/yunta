@@ -536,26 +536,19 @@ pub fn value_env_from_state(state: &RunState, plan: &CheckedWorkflow) -> MapValu
         if node.common.standby || node.is_invariant() {
             continue;
         }
-        let condition = node
-            .common
-            .when
-            .as_ref()
-            .map(|(_, expr, _)| eval_expr(expr, &env));
-        let when_is_false = matches!(condition, Some(Ok(Some(ExprValue::Bool(false)))));
+        let condition = when_matches(node, &env);
         let mut required = plan
             .forward_deps
             .get(nid)
             .into_iter()
             .flatten()
             .filter(|dep| plan.has_required_read(nid, dep));
-        let absent = when_is_false
+        let absent = condition == Some(false)
             || required.clone().any(|dep| excluded.contains(dep))
             || is_recommender_skipped(nid, node, state, plan);
         if absent {
             excluded.insert(nid.clone());
-        } else if matches!(condition, Some(Ok(None)))
-            || required.any(|dep| unresolved.contains(dep))
-        {
+        } else if condition.is_none() || required.any(|dep| unresolved.contains(dep)) {
             unresolved.insert(nid.clone());
         } else {
             continue;
@@ -748,6 +741,18 @@ fn json_to_expr_value(val: &serde_json::Value) -> Option<ExprValue> {
     }
 }
 
+/// Unknown inputs may still arrive. Absent or invalid predicates cannot activate work.
+fn when_matches(node: &crate::workflow::Node, env: &MapValueEnv) -> Option<bool> {
+    let Some((_, expr, _)) = &node.common.when else {
+        return Some(true);
+    };
+    match eval_expr(expr, env) {
+        Ok(None) => None,
+        Ok(Some(ExprValue::Bool(value))) => Some(value),
+        _ => Some(false),
+    }
+}
+
 fn active_walk_from_state(
     _state: &RunState,
     plan: &CheckedWorkflow,
@@ -761,12 +766,8 @@ fn active_walk_from_state(
         if node.common.standby || node.is_invariant() {
             continue;
         }
-        if let Some((_, when_expr, _)) = &node.common.when {
-            match eval_expr(when_expr, env) {
-                Ok(Some(ExprValue::Bool(false))) => continue,
-                Ok(None) => continue,
-                _ => {}
-            }
+        if when_matches(node, env) != Some(true) {
+            continue;
         }
         // Required read of an excluded node excludes this node too.
         let missing_req = plan
@@ -805,7 +806,11 @@ pub fn may_request_reopen(
         return false;
     };
     let env = value_env_from_state(state, plan);
-    env.values.contains_key(&format!("gates.{gid}"))
+    state
+        .gates
+        .get(&gid)
+        .is_some_and(|standing| standing != target)
+        && env.values.contains_key(&format!("gates.{gid}"))
         && target.as_str() != "keep"
         && gate
             .options
@@ -1937,6 +1942,36 @@ nodes:
                 .any(|s| matches!(s, Step::RunAgent { node, .. } if *node == repair)),
             "retrying failed standby node must re-enter `repair`, got {steps:?}"
         );
+    }
+
+    #[test]
+    fn missing_output_never_activates_a_guarded_command() {
+        for predicate in ["nodes.prepare.allow", "nodes.prepare.allow == true"] {
+            let wf = parse_workflow(&format!(
+                r#"
+version: 1
+inputs: {{enabled: {{type: bool, default: false}}}}
+defaults: {{on_failure: {{"*": ask}}}}
+nodes:
+  prepare:
+    kind: command
+    script: "true"
+    when: inputs.enabled
+    outputs: {{allow: bool}}
+  publish:
+    kind: command
+    script: "true"
+    when: '{predicate}'
+"#
+            ))
+            .unwrap();
+            let plan = check_workflow(wf, &test_cfg(), &CheckContext::default()).unwrap();
+            let state = replay(&[mk_ev(1, base_created())]);
+            assert!(
+                matches!(next(&state, &plan).as_slice(), [Step::Finish { .. }]),
+                "{predicate}"
+            );
+        }
     }
 
     #[test]

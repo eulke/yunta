@@ -1114,6 +1114,17 @@ commands:
         true,
     )
     .unwrap();
+    let shadow = yunta_domain::config::parse_config(
+        "version: 1\nproviders: {claude: {acp: [/private/agent, private-argument]}}\nrunners: {custom: {provider: claude, model: haiku}}\n",
+        ConfigScope::Project,
+    ).unwrap().config;
+    let statuses = engine.provider_statuses_for(&shadow);
+    let custom = statuses.iter().find(|p| p.id == "claude").unwrap();
+    assert_eq!(custom.binary, "agent");
+    assert!(matches!(
+        custom.runner_models["custom"],
+        yunta_domain::config::ModelSelection::ExplicitPin { .. }
+    ));
     let disp = Dispatcher::new(
         Arc::new(engine),
         tmp.path().join("yunta.sock"),

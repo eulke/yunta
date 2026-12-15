@@ -304,7 +304,12 @@ impl RunnerConfig {
             None => ModelSelection::Auto,
             Some(model) if model.eq_ignore_ascii_case("auto") => ModelSelection::Auto,
             Some(model)
-                if self.cli_name(config) == "claude" && CLAUDE_ROLLING_ALIASES.contains(&model) =>
+                if self.cli_name(config) == "claude"
+                    && !config
+                        .providers
+                        .get(&self.provider)
+                        .is_some_and(|p| !p.acp.is_empty())
+                    && CLAUDE_ROLLING_ALIASES.contains(&model) =>
             {
                 ModelSelection::FamilyAlias {
                     model: model.into(),

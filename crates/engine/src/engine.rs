@@ -3911,15 +3911,14 @@ impl Engine {
             })
             .collect();
         for (id, profile) in &config.providers {
-            if profile.acp.is_empty()
-                || yunta_providers::declaration::declaration_for(id.as_str()).is_some()
-            {
+            if profile.acp.is_empty() || matches!(id.as_str(), "codex" | "antigravity" | "agy") {
                 continue;
             }
             let Some(program) = profile.command.first().or_else(|| profile.acp.first()) else {
                 continue;
             };
             // Status is viewer-accessible. Do not expose executable paths, arguments or environment.
+            providers.retain(|p| p.id != id.as_str());
             providers.push(ProviderStatusView {
                 id: id.to_string(),
                 available: available(program),
