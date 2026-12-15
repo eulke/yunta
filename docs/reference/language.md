@@ -21,6 +21,8 @@ Predicates in `when`, `requires`, `fits` and `criteria.expect` use typed express
 
 For an `enum` input, the supplied value or its default must match one of the declared `values` exactly. Preflight and run start reject an unknown value.
 
+A false `when` skips its branch. If Yunta cannot evaluate the condition after its dependencies finish, it offers to stop the run before downstream work starts.
+
 An option with `requires` is available only when the expression evaluates to true. If a route skips the approval it depends on, a choice from an earlier visit cannot satisfy that requirement. If requirements and route limits leave no available option, Yunta offers to stop the run. Check the gate conditions and inputs before starting again.
 
 An option's `fits` condition can be true, false or unknown until another step produces data. When a choice stops fitting, the gate moves forward to the next viable non-route option. An unconditional last option provides a ceiling.

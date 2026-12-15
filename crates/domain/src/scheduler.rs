@@ -12,7 +12,7 @@ use crate::event::{
     Actor, DeadlineKind, DecisionKind, DecisionOption, DecisionResolutionHow, Event, EventBody,
     Failure, RunOutcome, RunStatus,
 };
-use crate::expr::{eval_expr, eval_fits, ExprValue, FitsOutcome, MapValueEnv};
+use crate::expr::{eval_expr, eval_fits, ExprError, ExprValue, FitsOutcome, MapValueEnv};
 use crate::fold::RunState;
 use crate::id::{
     DecisionId, Digest, GateId, NodeId, NodePath, OptionId, OutputName, RunId, Seq, StepId,
@@ -148,10 +148,12 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
         return Vec::new();
     }
 
-    let env = value_env_from_state(state, plan);
-
-    // 3. Compute current active walk (excluding invariants, false `when`, inherited missing required reads).
-    let active_walk = active_walk_from_state(state, plan, &env);
+    // 3. Resolve branch membership and remove stale values in dependency order.
+    let Walk {
+        env,
+        active: active_walk,
+        unresolved,
+    } = resolve_walk(state, plan);
 
     // 3b. Route any failed node according to its declared `on_failure` (or `defaults.on_failure`),
     // unless a retry backoff deadline is currently pending.
@@ -186,6 +188,21 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
             ) {
                 return vec![step];
             }
+        }
+    }
+
+    // A condition can be unknown while its producers run. Once they settle,
+    // an unresolved guard must block the join just like a failed prerequisite.
+    let progress = walk_progress(state, plan, &active_walk);
+    for nid in &plan.topo_order {
+        if unresolved.contains(nid) && progress.contains_key(nid) {
+            let path = NodePath::from_node(nid);
+            let visit = state.nodes.get(&path).map_or(1, |s| s.visits + 1);
+            return vec![guard_failure(
+                path,
+                visit,
+                format!("Cannot evaluate `when` for `{nid}`. Check the condition and its inputs."),
+            )];
         }
     }
 
@@ -324,7 +341,6 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
     }
 
     // 6. Find ready nodes in the active walk using the single "up to date" rule.
-    let progress = walk_progress(state, plan, &active_walk);
     let mut ready_steps = Vec::new();
     let mut writer_scheduled = state
         .writer_lease_held_by
@@ -502,6 +518,16 @@ pub fn input_value(input: &WorkflowInput, raw: &str) -> Result<ExprValue, &'stat
 /// Builds a [`MapValueEnv`] containing all run inputs, resolved gate choices,
 /// accepted node outputs, recommender-skipped absences, and open-finding counts.
 pub fn value_env_from_state(state: &RunState, plan: &CheckedWorkflow) -> MapValueEnv {
+    resolve_walk(state, plan).env
+}
+
+struct Walk {
+    env: MapValueEnv,
+    active: BTreeSet<NodeId>,
+    unresolved: BTreeSet<NodeId>,
+}
+
+fn resolve_walk(state: &RunState, plan: &CheckedWorkflow) -> Walk {
     let mut env = MapValueEnv::default();
     for (name, input) in &plan.workflow.inputs {
         let Some(raw) = state.inputs.get(name.as_str()).or(input.default.as_ref()) else {
@@ -541,6 +567,7 @@ pub fn value_env_from_state(state: &RunState, plan: &CheckedWorkflow) -> MapValu
     // Mark outputs of nodes definitively excluded by `when == false` (or a required read of a
     // definitively excluded node) as `ExprValue::Absent` in topological order so downstream
     // `present(nodes.X.out?)` resolves to `false` instead of staying `NotYetKnown` forever.
+    let mut active = BTreeSet::new();
     let mut excluded: BTreeSet<NodeId> = BTreeSet::new();
     let mut unresolved = BTreeSet::new();
     for nid in &plan.topo_order {
@@ -565,14 +592,16 @@ pub fn value_env_from_state(state: &RunState, plan: &CheckedWorkflow) -> MapValu
         } else if condition.is_none() || required.any(|dep| unresolved.contains(dep)) {
             unresolved.insert(nid.clone());
         } else {
+            active.insert(nid.clone());
             continue;
         }
         // Previous visits stay in the log, but cannot authorize a different branch.
-        if matches!(node.kind, NodeKind::Gate(_)) {
-            env.values.remove(&format!("gates.{nid}"));
-        }
-        for out_name in node.declared_outputs().keys() {
-            let key = format!("nodes.{nid}.{out_name}");
+        let gate = matches!(node.kind, NodeKind::Gate(_)).then(|| format!("gates.{nid}"));
+        let outputs = node.declared_outputs();
+        for key in gate
+            .into_iter()
+            .chain(outputs.keys().map(|out| format!("nodes.{nid}.{out}")))
+        {
             if absent {
                 env.values.insert(key, ExprValue::Absent);
             } else {
@@ -580,7 +609,11 @@ pub fn value_env_from_state(state: &RunState, plan: &CheckedWorkflow) -> MapValu
             }
         }
     }
-    env
+    Walk {
+        env,
+        active,
+        unresolved,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -757,47 +790,16 @@ fn output_value(kind: Option<OutputType>, val: &serde_json::Value) -> Option<Exp
     }
 }
 
-/// Unknown inputs may still arrive. Absent or invalid predicates cannot activate work.
+/// Only a false condition or an absent branch operand settles a skip.
 fn when_matches(node: &crate::workflow::Node, env: &MapValueEnv) -> Option<bool> {
     let Some((_, expr, _)) = &node.common.when else {
         return Some(true);
     };
     match eval_expr(expr, env) {
-        Ok(None) => None,
         Ok(Some(ExprValue::Bool(value))) => Some(value),
-        _ => Some(false),
+        Ok(Some(ExprValue::Absent)) | Err(ExprError::AbsentOperand) => Some(false),
+        _ => None,
     }
-}
-
-fn active_walk_from_state(
-    _state: &RunState,
-    plan: &CheckedWorkflow,
-    env: &MapValueEnv,
-) -> BTreeSet<NodeId> {
-    let mut in_walk = BTreeSet::new();
-    for nid in &plan.topo_order {
-        let Some(node) = plan.workflow.nodes.get(nid) else {
-            continue;
-        };
-        if node.common.standby || node.is_invariant() {
-            continue;
-        }
-        if when_matches(node, env) != Some(true) {
-            continue;
-        }
-        // Required read of an excluded node excludes this node too.
-        let missing_req = plan
-            .forward_deps
-            .get(nid)
-            .into_iter()
-            .flat_map(|s| s.iter())
-            .any(|dep| plan.has_required_read(nid, dep) && !in_walk.contains(dep));
-        if missing_req {
-            continue;
-        }
-        in_walk.insert(nid.clone());
-    }
-    in_walk
 }
 
 fn option_requires_ok(opt: &crate::workflow::GateOption, env: &MapValueEnv) -> bool {
@@ -826,7 +828,10 @@ pub fn may_request_reopen(
         .gates
         .get(&gid)
         .is_some_and(|standing| standing != target)
-        && env.values.contains_key(&format!("gates.{gid}"))
+        && matches!(
+            env.values.get(&format!("gates.{gid}")),
+            Some(ExprValue::Text(_))
+        )
         && target.as_str() != "keep"
         && gate
             .options
@@ -939,6 +944,22 @@ pub fn is_up_to_date(
     )
 }
 
+fn guard_failure(path: NodePath, visit: u32, detail: String) -> Step {
+    let stop = DecisionOption {
+        id: OptionId::parse("stop").unwrap_or_else(|_| OptionId::example()),
+        label: format!("Stop run. {detail}"),
+        offered: true,
+        withheld_reason: None,
+        to: None,
+    };
+    Step::OpenFailureDecision {
+        step: StepId::derive(&path, visit, None, StepKind::Decision, 1),
+        node: path,
+        failure: Failure::Guards { red: vec![detail] },
+        menu: vec![stop],
+    }
+}
+
 fn step_for_node(
     nid: &NodeId,
     node: &crate::workflow::Node,
@@ -1014,19 +1035,7 @@ fn step_for_node(
                 let detail = format!(
                     "Gate `{nid}` has no available options. Check requirements and route limits."
                 );
-                let stop = DecisionOption {
-                    id: OptionId::parse("stop").unwrap_or_else(|_| OptionId::example()),
-                    label: format!("Stop run. {detail}"),
-                    offered: true,
-                    withheld_reason: None,
-                    to: None,
-                };
-                return Step::OpenFailureDecision {
-                    step: StepId::derive(&path, visit, None, StepKind::Decision, 1),
-                    node: path,
-                    failure: Failure::Guards { red: vec![detail] },
-                    menu: vec![stop],
-                };
+                return guard_failure(path, visit, detail);
             }
 
             let ask_always = g.ask == Some(crate::config::AskPolicy::Always)
@@ -1981,6 +1990,47 @@ nodes:
         );
     }
 
+    /// Reached by: `crates/domain/src/expr.rs`
+    #[test]
+    fn runtime_errors_cannot_skip_approval_before_a_command() {
+        let workflow = parse_workflow(
+            r#"version: 1
+inputs: {severity: {type: text}}
+defaults: {on_failure: {"*": ask}}
+nodes:
+  approval:
+    kind: gate
+    ask: always
+    when: 'open(inputs.severity) == 0'
+    options: [{id: approve, label: Approve}]
+  publish:
+    kind: command
+    after: [approval]
+    script: "true"
+"#,
+        )
+        .unwrap();
+        let plan = check_workflow(workflow, &test_cfg(), &CheckContext::default()).unwrap();
+        let mut state = replay(&[mk_ev(1, base_created())]);
+        for severity in [None, Some("majro")] {
+            if let Some(value) = severity {
+                state.inputs.insert("severity".into(), value.into());
+            }
+            let steps = next(&state, &plan);
+            assert!(
+                matches!(steps.as_slice(), [Step::OpenFailureDecision { node, menu, .. }]
+                if node.as_str() == "approval" && menu.len() == 1 && menu[0].id.as_str() == "stop"
+                    && !menu[0].label.contains("majro")),
+                "{steps:?}"
+            );
+        }
+        state.inputs.insert("severity".into(), "major".into());
+        assert!(matches!(
+            next(&state, &plan).as_slice(),
+            [Step::OpenGate { .. }]
+        ));
+    }
+
     #[test]
     fn missing_output_never_activates_a_guarded_command() {
         for predicate in [
@@ -2051,6 +2101,7 @@ nodes:
     fn path_outputs_drive_branch_and_menu_predicates() {
         let wf = parse_workflow(
             r#"version: 1
+inputs: {pattern: {type: text, default: "src/*.rs"}}
 defaults: {on_failure: {"*": ask}}
 nodes:
   scan:
@@ -2059,7 +2110,7 @@ nodes:
     outputs: {files: paths}
   approval:
     kind: gate
-    when: 'matches(nodes.scan.files, "src/*.rs")'
+    when: 'matches(nodes.scan.files, inputs.pattern)'
     options: [{id: approve, label: Approve}]
   delivery:
     kind: gate
@@ -2077,6 +2128,9 @@ nodes:
             (serde_json::json!([]), false),
         ] {
             let mut state = replay(&[mk_ev(1, base_created())]);
+            assert!(
+                matches!(next(&state, &plan).as_slice(), [Step::RunCommand { node, .. }] if node.as_str() == "scan")
+            );
             state.nodes.insert(
                 NodePath::parse("scan").unwrap(),
                 crate::fold::NodeVisitState {
@@ -2087,6 +2141,11 @@ nodes:
                     ..Default::default()
                 },
             );
+            state.inputs.insert("pattern".into(), "[".into());
+            assert!(
+                matches!(next(&state, &plan).as_slice(), [Step::OpenFailureDecision { node, .. }] if node.as_str() == "approval")
+            );
+            state.inputs.remove("pattern");
             if matched {
                 assert!(
                     matches!(next(&state, &plan).as_slice(), [Step::OpenGate {node, ..}] if node.as_str() == "approval")
