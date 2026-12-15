@@ -3840,42 +3840,69 @@ impl Engine {
         out
     }
 
-    /// Lists provider status summaries for all built-in providers.
+    fn provider_binary_lookup(&self) -> impl Fn(&str) -> bool + '_ {
+        let search_override = self
+            .provider_search_path
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        move |binary: &str| match search_override.as_deref() {
+            Some(path) => which::which_in(binary, Some(path), &self.project_root).is_ok(),
+            None => which::which(binary).is_ok(),
+        }
+    }
+
+    /// Lists built-in CLI and configured ACP status summaries.
     pub fn provider_statuses(&self) -> Vec<ProviderStatusView> {
         self.provider_statuses_for(&self.load_config_report().effective)
     }
 
     /// Use the caller's scoped configuration so remote status omits personal runners.
     pub fn provider_statuses_for(&self, config: &Config) -> Vec<ProviderStatusView> {
-        let search_override = self
-            .provider_search_path
-            .lock()
-            .ok()
-            .and_then(|g| g.clone());
-        yunta_providers::declaration::builtin_declarations()
+        let available = self.provider_binary_lookup();
+        let mut providers: Vec<_> = yunta_providers::declaration::builtin_declarations()
             .into_iter()
-            .map(|d| {
-                let available = match search_override.as_deref() {
-                    Some(custom_path) => {
-                        which::which_in(&d.binary, Some(custom_path), &self.project_root).is_ok()
-                    }
-                    None => which::which(&d.binary).is_ok(),
-                };
-                ProviderStatusView {
-                    runner_models: config
-                        .runners
-                        .iter()
-                        .filter(|(_, runner)| runner.cli_name(config) == d.id)
-                        .map(|(name, runner)| (name.to_string(), runner.model_selection(config)))
-                        .collect(),
-                    id: d.id,
-                    binary: d.binary,
-                    available,
-                    hosts: d.hosts,
-                    loopback_ipc: d.loopback_ipc,
-                }
+            .map(|d| ProviderStatusView {
+                available: available(&d.binary),
+                id: d.id,
+                binary: d.binary,
+                hosts: d.hosts,
+                loopback_ipc: d.loopback_ipc,
+                runner_models: BTreeMap::new(),
             })
-            .collect()
+            .collect();
+        for (id, profile) in &config.providers {
+            if profile.acp.is_empty()
+                || yunta_providers::declaration::declaration_for(id.as_str()).is_some()
+            {
+                continue;
+            }
+            let Some(program) = profile.command.first().or_else(|| profile.acp.first()) else {
+                continue;
+            };
+            // Status is viewer-accessible. Do not expose executable paths, arguments or environment.
+            providers.push(ProviderStatusView {
+                id: id.to_string(),
+                available: available(program),
+                binary: program
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+                hosts: Vec::new(),
+                loopback_ipc: false,
+                runner_models: BTreeMap::new(),
+            });
+        }
+        for (name, runner) in &config.runners {
+            let cli = runner.cli_name(config);
+            if let Some(status) = providers.iter_mut().find(|p| p.id == cli) {
+                status
+                    .runner_models
+                    .insert(name.to_string(), runner.model_selection(config));
+            }
+        }
+        providers
     }
 
     /// Validates `req` without mutating state or starting any session.
@@ -4186,25 +4213,15 @@ impl Engine {
                 .custom_provider_factory
                 .load(std::sync::atomic::Ordering::Acquire)
         {
-            let any_builtin = self
-                .provider_statuses_for(&cfg)
-                .into_iter()
-                .any(|p| p.available);
-            let search_override = self
-                .provider_search_path
-                .lock()
-                .ok()
-                .and_then(|g| g.clone());
+            let available = self.provider_binary_lookup();
+            let any_builtin = yunta_providers::declaration::builtin_declarations()
+                .iter()
+                .any(|d| available(&d.binary));
             let any_custom = cfg.providers.values().any(|pcfg| {
                 pcfg.command
                     .first()
                     .or_else(|| pcfg.acp.first())
-                    .is_some_and(|cmd| match search_override.as_deref() {
-                        Some(custom_path) => {
-                            which::which_in(cmd, Some(custom_path), &self.project_root).is_ok()
-                        }
-                        None => which::which(cmd).is_ok(),
-                    })
+                    .is_some_and(|cmd| available(cmd))
             });
             if !any_builtin && !any_custom {
                 let msg = "no supported provider CLI (`claude`, `codex`, `agy`) was found on PATH"

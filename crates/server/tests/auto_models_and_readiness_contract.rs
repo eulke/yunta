@@ -1080,7 +1080,10 @@ async fn config_save_rbac_remote_viewer_provider_models_and_lossless_config_migr
 
     let project_yaml = r#"# Team config comment
 version: 1
+providers:
+  local: { acp: [/private/path/to/agent, private-argument] }
 runners:
+  specialist: { provider: local, model: custom-fixed }
   builder:
     # Starter pin to remove
     provider: claude
@@ -1203,6 +1206,24 @@ commands:
         .unwrap();
     assert!(!status.to_string().contains("personal"));
     assert!(status.to_string().contains("pinned-custom"));
+    let local = call_rpc(&disp, &local_admin(), "provider.status", json!({}))
+        .await
+        .unwrap();
+    for report in [local, status] {
+        let custom = report
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "local")
+            .unwrap();
+        assert_eq!(
+            custom["runner_models"]["specialist"]["model"],
+            "custom-fixed"
+        );
+        assert_eq!(custom["binary"], "agent");
+        assert!(!report.to_string().contains("private-argument"));
+        assert!(!report.to_string().contains("/private/path"));
+    }
     let preflight = call_rpc(
         &disp,
         &local_admin(),

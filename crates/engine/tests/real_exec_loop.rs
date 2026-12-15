@@ -6538,12 +6538,17 @@ nodes:
         }
         fn open<'a>(
             &'a self,
-            _spec: yunta_providers::port::SessionSpec,
+            spec: yunta_providers::port::SessionSpec,
         ) -> yunta_providers::port::BoxFuture<
             'a,
             Result<yunta_providers::port::Session, yunta_providers::port::ProviderError>,
         > {
             Box::pin(async move {
+                let proxy_url = &spec.confinement.env["HTTPS_PROXY"];
+                assert!(spec
+                    .redactor
+                    .redact(proxy_url)
+                    .contains("yunta:[REDACTED]@"));
                 struct Ctrl(tokio::sync::mpsc::Sender<yunta_providers::port::Turn>);
                 impl yunta_providers::port::SessionControl for Ctrl {
                     fn send(

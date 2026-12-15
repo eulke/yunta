@@ -1861,6 +1861,9 @@ pub(crate) async fn run_confined_session(
                     session_secret_vals.push(jwt.clone());
                 }
             }
+            // Both the loopback proxy and the Unix socket helper put this password in URLs.
+            let proxy_token = format!("px-{}-{runner_idx}", session_id.as_str());
+            session_secret_vals.push(proxy_token.clone());
             let session_redactor = yunta_sandbox::env::SecretRedactor::with_patterns(
                 session_secret_vals,
                 redaction_patterns,
@@ -1874,7 +1877,7 @@ pub(crate) async fn run_confined_session(
             }
             let proxy = bind_session_proxy_with_policy_and_extra_private(
                 &sess_dir,
-                format!("px-{}-{runner_idx}", session_id.as_str()),
+                proxy_token,
                 Some(&runner.declaration),
                 inv.network.as_ref(),
                 &proxy_config,

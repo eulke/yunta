@@ -150,7 +150,46 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
 
     let env = value_env_from_state(state, plan);
 
-    // 3. Evaluate `fits` on all standing gates before starting the next node.
+    // 3. Compute current active walk (excluding invariants, false `when`, inherited missing required reads).
+    let active_walk = active_walk_from_state(state, plan, &env);
+
+    // 3b. Route any failed node according to its declared `on_failure` (or `defaults.on_failure`),
+    // unless a retry backoff deadline is currently pending.
+    let retry_wait_pending = state
+        .deadlines
+        .values()
+        .any(|(kind, _)| *kind == DeadlineKind::RetryWait);
+    if !retry_wait_pending {
+        for (path, ns) in &state.nodes {
+            if ns.in_flight {
+                continue;
+            }
+            let Some(failure) = &ns.last_failed else {
+                continue;
+            };
+            let Ok(nid) = NodeId::parse(path.as_str()) else {
+                continue;
+            };
+            let Some(node) = plan.workflow.nodes.get(&nid) else {
+                continue;
+            };
+            if let Some(step) = route_failed_node(
+                &nid,
+                path,
+                node,
+                ns,
+                failure,
+                state,
+                plan,
+                &active_walk,
+                &env,
+            ) {
+                return vec![step];
+            }
+        }
+    }
+
+    // 4. Evaluate `fits` on all standing gates before starting the next node.
     for (gid, standing) in &state.gates {
         let Ok(nid) = NodeId::parse(gid.as_str()) else {
             continue;
@@ -251,45 +290,6 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
         }
     }
 
-    // 4. Compute current active walk (excluding invariants, false `when`, inherited missing required reads).
-    let active_walk = active_walk_from_state(state, plan, &env);
-
-    // 4b. Route any failed node according to its declared `on_failure` (or `defaults.on_failure`),
-    // unless a retry backoff deadline is currently pending.
-    let retry_wait_pending = state
-        .deadlines
-        .values()
-        .any(|(kind, _)| *kind == DeadlineKind::RetryWait);
-    if !retry_wait_pending {
-        for (path, ns) in &state.nodes {
-            if ns.in_flight {
-                continue;
-            }
-            let Some(failure) = &ns.last_failed else {
-                continue;
-            };
-            let Ok(nid) = NodeId::parse(path.as_str()) else {
-                continue;
-            };
-            let Some(node) = plan.workflow.nodes.get(&nid) else {
-                continue;
-            };
-            if let Some(step) = route_failed_node(
-                &nid,
-                path,
-                node,
-                ns,
-                failure,
-                state,
-                plan,
-                &active_walk,
-                &env,
-            ) {
-                return vec![step];
-            }
-        }
-    }
-
     // 5. Check standby nodes first when owed a visit by a route.
     for (nid, node) in &plan.workflow.nodes {
         if !node.common.standby {
@@ -342,9 +342,16 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
         }
         let mut dependencies = plan.forward_deps.get(nid).into_iter().flatten();
         if !active_walk.contains(nid) {
+            // Findings are mutable and have no named producer in the expression.
+            let reads_findings = node
+                .common
+                .when
+                .as_ref()
+                .is_some_and(|(_, expr, _)| crate::expr::expr_calls_open(expr));
             if crate::check::routing_dependencies(node).any(|dep| unsettled.contains(&dep))
-                || dependencies
-                    .any(|dep| unsettled.contains(dep) && plan.has_required_read(nid, dep))
+                || dependencies.any(|dep| {
+                    unsettled.contains(dep) && (reads_findings || plan.has_required_read(nid, dep))
+                })
             {
                 unsettled.insert(nid.clone());
             }
@@ -1389,6 +1396,75 @@ mod tests {
             },
         );
         cfg
+    }
+
+    #[test]
+    fn findings_route_waits_for_review_and_failure_precedes_reopening() {
+        let workflow = parse_workflow(
+            r#"
+version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  review:
+    kind: agent
+    prompt: Review
+  fix:
+    kind: gate
+    after: [review]
+    when: 'open("major") > 0'
+    message: Fix?
+    options: [{id: ok, label: OK}]
+  ship:
+    kind: gate
+    after: [fix]
+    message: Ship?
+    shows: [findings]
+    options:
+      - {id: ship, label: Ship, fits: 'open("major") == 0'}
+      - {id: revise, label: Revise}
+"#,
+        )
+        .unwrap();
+        let plan = check_workflow(workflow, &test_cfg(), &CheckContext::default()).unwrap();
+        let mut state = replay(&[mk_ev(1, base_created())]);
+        assert!(matches!(
+            next(&state, &plan).as_slice(),
+            [Step::RunAgent { .. }]
+        ));
+        let review = NodePath::parse("review").unwrap();
+        state.nodes.insert(
+            review.clone(),
+            crate::fold::NodeVisitState {
+                visits: 1,
+                last_started_seq: Some(2),
+                last_finished_seq: Some(3),
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(next(&state, &plan).as_slice(), [Step::OpenGate { node, .. }] if node.as_str() == "ship")
+        );
+        state.open_findings.insert(
+            crate::id::FindingId::example(),
+            crate::document::FindingSeverity::Major,
+        );
+        assert!(
+            matches!(next(&state, &plan).as_slice(), [Step::OpenGate { node, .. }] if node.as_str() == "fix")
+        );
+        state.gates.insert(
+            GateId::parse("ship").unwrap(),
+            OptionId::parse("ship").unwrap(),
+        );
+        assert!(matches!(
+            next(&state, &plan).as_slice(),
+            [Step::ReopenGate { .. }]
+        ));
+        state.nodes.get_mut(&review).unwrap().last_failed = Some(Failure::Session {
+            cause: SessionFailureCause::Died,
+        });
+        assert!(
+            matches!(next(&state, &plan).as_slice(), [Step::OpenFailureDecision { node, .. }] if node == &review)
+        );
     }
 
     #[test]

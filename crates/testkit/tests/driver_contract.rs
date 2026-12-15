@@ -894,7 +894,7 @@ fi
 for block in thinking text tool_use; do
     printf '{"type":"assistant","message":{"id":"m1","content":[{"type":"%s","id":"bash","name":"Bash"}],"usage":{"input_tokens":20859,"cache_creation_input_tokens":8000,"cache_read_input_tokens":40000,"output_tokens":1000}}}\n' "$block"
 done
-echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"bash","is_error":true,"content":[{"type":"text","text":"EPERM mkdir hidden-value"}]}]}}'
+echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"bash","is_error":true,"content":[{"type":"text","text":"EPERM mkdir http://yunta:hidden-value@127.0.0.1"}]}]}}'
 echo '{"type":"result","subtype":"success","usage":{"input_tokens":20859,"cache_creation_input_tokens":8000,"cache_read_input_tokens":40000,"output_tokens":1000}}'
 "#).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -930,7 +930,7 @@ echo '{"type":"result","subtype":"success","usage":{"input_tokens":20859,"cache_
         );
         assert_eq!(total.weighted_tokens, 39_859);
         assert!(events.iter().any(|e| matches!(e, SessionEvent::Notice {message, ..} if message == "private scratch writable")), "{events:?}");
-        assert!(events.iter().any(|e| matches!(e, SessionEvent::ToolActivity { phase: ToolPhase::Finished { is_error: true }, detail: Some(detail), .. } if detail == "EPERM mkdir [REDACTED]")), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, SessionEvent::ToolActivity { phase: ToolPhase::Finished { is_error: true }, detail: Some(detail), .. } if detail == "EPERM mkdir http://yunta:[REDACTED]@127.0.0.1")), "{events:?}");
     }
 
     #[tokio::test]
