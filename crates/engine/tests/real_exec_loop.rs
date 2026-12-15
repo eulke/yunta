@@ -7154,3 +7154,95 @@ nodes:
         "command node `run: check_env` must receive CommandSpec.secrets and CommandSpec.network proxy: {evs3:#?}"
     );
 }
+
+/// Reached by: `crates/engine/src/exec_loop/judge.rs`, `crates/sandbox/src/proxy.rs`
+#[tokio::test]
+async fn command_proxy_credentials_stay_out_of_blobs_and_events() {
+    use yunta_domain::event::Failure;
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let project = repo.join(".yunta");
+    let workflows = project.join("workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(project.join("config.yaml"), "version: 1\n").unwrap();
+    let script = r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  probe:
+    kind: command
+    network: [example.com]
+    script: |
+      set -eu
+      password=${HTTPS_PROXY#http://yunta:}
+      password=${password%%@*}
+      test -n "$password" && test "$password" != "$YUNTA_SESSION" || exit 4
+      basic=$(printf 'yunta:%s' "$password" | base64 | tr -d '\r\n')
+      printf 'URL %s\nBearer %s\n' "$HTTPS_PROXY" "$password"
+      printf 'Proxy-Authorization: Basic %s\n' "$basic" >&2
+"#;
+    std::fs::write(
+        workflows.join("logged.yaml"),
+        format!("{script}      exit 3\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        workflows.join("structured.yaml"),
+        format!(
+            r#"{script}      printf '{{"result":"%s"}}' "$basic" > "$YUNTA_OUTPUTS"
+    outputs: {{result: text}}
+"#
+        ),
+    )
+    .unwrap();
+    init_git_repo(&repo, tmp.path());
+    let engine = Engine::open(
+        repo,
+        tmp.path().join("person"),
+        tmp.path().join("data"),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+    )
+    .unwrap();
+    for workflow in ["logged", "structured"] {
+        let run = engine
+            .start_run(
+                &RunRequest {
+                    workflow: workflow.into(),
+                    ..Default::default()
+                },
+                Actor::person("alice", Surface::Cli),
+            )
+            .await
+            .unwrap();
+        let events = engine.events_for_run(&run.id).unwrap();
+        let failure = events
+            .iter()
+            .find_map(|ev| match &ev.body {
+                EventBody::NodeFailed { failure, .. } => Some(failure),
+                _ => None,
+            })
+            .expect("command must fail without publishing credentials");
+        if workflow == "logged" {
+            let Failure::Command {
+                output: Some(digest),
+                exit_code: Some(3),
+                ..
+            } = failure
+            else {
+                panic!("expected command output")
+            };
+            let log = String::from_utf8(engine.blobs().get(digest).unwrap()).unwrap();
+            assert_eq!(log.matches("[REDACTED]").count(), 3);
+            assert!(log.contains("URL http://yunta:[REDACTED]@"));
+            assert!(log.contains("Bearer [REDACTED]"));
+            assert!(log.contains("Proxy-Authorization: Basic [REDACTED]"));
+        } else {
+            assert!(matches!(failure, Failure::Document { problems, .. }
+                if problems.iter().any(|problem| problem.contains("proxy credential"))));
+            assert!(!walkdir::WalkDir::new(tmp.path().join("data"))
+                .into_iter()
+                .any(|entry| entry.unwrap().file_name() == "outputs.json"));
+        }
+    }
+}

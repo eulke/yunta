@@ -353,6 +353,12 @@ fn is_yunta_executable(path: &Path) -> bool {
         .is_some_and(|stem| stem == "yunta")
 }
 
+pub(super) fn proxy_password() -> Result<String, yunta_protocol::error::ProtocolError> {
+    use yunta_protocol::error::{ErrorCode, ProtocolError};
+    yunta_sandbox::proxy::random_proxy_token()
+        .map_err(|err| ProtocolError::new(ErrorCode::Internal, Some("proxy"), err))
+}
+
 /// Binds a live per-session [`EgressProxy`] (loopback TCP on macOS or when `external_sandbox`
 /// is active without `bwrap --unshare-net`, Unix socket on confined Linux) configured with the
 /// exact host allowlist computed for the node and provider.

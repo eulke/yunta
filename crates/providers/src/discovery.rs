@@ -51,9 +51,6 @@ const MAX_CODEX_CONFIG_BYTES: usize = 256 * 1024;
 /// 256-byte prefix matches typical kernel interpreter line limits so shebang inspection never scans full binaries.
 const MAX_SHEBANG_BYTES: usize = 256;
 
-/// 16 random bytes (128 bits of entropy) prevents local processes from guessing the per-probe loopback proxy credential.
-const DISCOVERY_PROXY_TOKEN_BYTES: usize = 16;
-
 /// Resolved provider binary preserving the `PATH` launch path for shim managers alongside
 /// its canonical target and tight `$HOME`-resident toolchain directories (never `$HOME` itself).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -669,7 +666,7 @@ pub async fn discover_codex_models_confined(
         };
     }
 
-    let token = match random_discovery_proxy_token() {
+    let token = match yunta_sandbox::proxy::random_proxy_token() {
         Ok(tok) => tok,
         Err(err) => {
             return DiscoveredProviderModels {
@@ -741,19 +738,6 @@ pub async fn discover_codex_models_confined(
             note: Some(err.into_message()),
         },
     }
-}
-
-fn random_discovery_proxy_token() -> Result<String, String> {
-    let mut bytes = [0u8; DISCOVERY_PROXY_TOKEN_BYTES];
-    getrandom::fill(&mut bytes)
-        .map_err(|e| format!("failed to generate discovery proxy token: {e}"))?;
-    let mut hex = String::with_capacity(DISCOVERY_PROXY_TOKEN_BYTES * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        // best-effort: formatting bytes into an in-memory String is infallible.
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    Ok(format!("codex-disc-{hex}"))
 }
 
 struct PreparedCodexDiscovery {
@@ -1800,17 +1784,5 @@ base_url = "https://meta.internal./api"
         assert!(!models.contains(&"custom-agent".to_string()));
         assert!(models.contains(&"gemini-pro-auto".to_string()));
         assert!(models.contains(&"gemini-pinned-special".to_string()));
-    }
-
-    #[test]
-    fn discovery_proxy_token_is_random_and_non_empty() {
-        let t1 = random_discovery_proxy_token().expect("token 1");
-        let t2 = random_discovery_proxy_token().expect("token 2");
-        assert!(t1.starts_with("codex-disc-"));
-        assert_eq!(
-            t1.len(),
-            "codex-disc-".len() + DISCOVERY_PROXY_TOKEN_BYTES * 2
-        );
-        assert_ne!(t1, t2);
     }
 }
