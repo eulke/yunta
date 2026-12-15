@@ -6371,6 +6371,64 @@ nodes:
 
 /// Reached by: `crates/domain/src/scheduler.rs`, `crates/engine/src/engine.rs`
 #[tokio::test]
+async fn preflight_and_start_reject_invalid_defaults_and_supplied_inputs() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let project = repo.join(".yunta");
+    std::fs::create_dir_all(project.join("workflows")).unwrap();
+    std::fs::write(project.join("config.yaml"), "version: 1\n").unwrap();
+    std::fs::write(
+        project.join("workflows/test.yaml"),
+        r#"version: 1
+inputs:
+  enabled: {type: bool, default: true}
+  mode: {type: enum, values: [hold, publish], default: holdd}
+nodes:
+  approval:
+    kind: gate
+    when: 'inputs.enabled && inputs.mode != "hold"'
+    options: [{id: approve, label: Approve}]
+"#,
+    )
+    .unwrap();
+    init_git_repo(&repo, tmp.path());
+    let engine = Engine::open(
+        repo,
+        tmp.path().join("person"),
+        tmp.path().join("data"),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+    )
+    .unwrap();
+    for (inputs, field) in [
+        (BTreeMap::new(), "mode"),
+        (BTreeMap::from([("mode".into(), "invalid".into())]), "mode"),
+        (
+            BTreeMap::from([
+                ("mode".into(), "publish".into()),
+                ("enabled".into(), "invalid".into()),
+            ]),
+            "enabled",
+        ),
+    ] {
+        let request = RunRequest {
+            workflow: "test".into(),
+            inputs,
+            ..Default::default()
+        };
+        assert!(!engine.preflight(&request).unwrap().ok);
+        let err = engine
+            .start_run(&request, Actor::person("alice", Surface::Cli))
+            .await
+            .unwrap_err();
+        assert_eq!(err.rule.as_deref(), Some("invalid_input"));
+        assert!(err.fix.contains(field), "{err:?}");
+    }
+}
+
+/// Reached by: `crates/domain/src/scheduler.rs`, `crates/engine/src/engine.rs`
+#[tokio::test]
 async fn exhausted_gate_menu_stops_without_granting_approval() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
@@ -6728,16 +6786,6 @@ nodes:
         }
     }
     engine1.set_provider_factory(Arc::new(|_| Box::new(CapThenDiedDouble)));
-    let invalid = RunRequest {
-        workflow: "cap-then-died".into(),
-        inputs: BTreeMap::from([("enabled".into(), "invalid".into())]),
-        ..Default::default()
-    };
-    assert!(!engine1.preflight(&invalid).unwrap().ok);
-    assert!(engine1
-        .start_run(&invalid, Actor::person("alice", Surface::Cli))
-        .await
-        .is_err());
     let run1 = engine1
         .start_run(
             &RunRequest {

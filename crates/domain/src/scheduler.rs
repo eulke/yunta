@@ -18,7 +18,7 @@ use crate::id::{
     DecisionId, Digest, GateId, NodeId, NodePath, OptionId, OutputName, RunId, Seq, StepId,
     StepKind, Timestamp,
 };
-use crate::workflow::{FailureRoute, InputType, NodeKind, OutputType, ReadKind};
+use crate::workflow::{FailureRoute, InputType, NodeKind, OutputType, ReadKind, WorkflowInput};
 
 /// Closed set of pure steps returned by [`next`] for the engine to execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -468,8 +468,8 @@ fn node_required_environment(
 }
 
 /// File inputs can include a trailing newline. Preserve whitespace in text.
-pub fn input_value(kind: InputType, raw: &str) -> Result<ExprValue, &'static str> {
-    match kind {
+pub fn input_value(input: &WorkflowInput, raw: &str) -> Result<ExprValue, &'static str> {
+    match input.kind {
         InputType::Bool => raw
             .trim()
             .parse()
@@ -490,6 +490,9 @@ pub fn input_value(kind: InputType, raw: &str) -> Result<ExprValue, &'static str
         >(raw)
         .map(|doc| ExprValue::DocumentCount(i64::try_from(doc.findings.len()).unwrap_or(i64::MAX)))
         .map_err(|_| "a findings document in JSON"),
+        InputType::Enum if !input.values.iter().any(|value| value == raw) => {
+            Err("one of the declared enum values")
+        }
         InputType::Text | InputType::Enum | InputType::Document(_) => {
             Ok(ExprValue::Text(raw.to_string()))
         }
@@ -504,7 +507,7 @@ pub fn value_env_from_state(state: &RunState, plan: &CheckedWorkflow) -> MapValu
         let Some(raw) = state.inputs.get(name.as_str()).or(input.default.as_ref()) else {
             continue;
         };
-        if let Ok(value) = input_value(input.kind, raw) {
+        if let Ok(value) = input_value(input, raw) {
             env.values.insert(format!("inputs.{name}"), value);
         }
     }
@@ -2107,6 +2110,39 @@ nodes:
                 matches!(steps.as_slice(), [Step::OpenGate {node, menu, ..}]
                 if node.as_str() == "delivery" && menu[0].offered == matched && menu[1].offered),
                 "{steps:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_enum_values_cannot_satisfy_a_negative_guard_on_replay() {
+        let workflow = parse_workflow(
+            r#"version: 1
+inputs: {mode: {type: enum, values: [hold, publish], default: holdd}}
+nodes:
+  approval:
+    kind: gate
+    when: 'inputs.mode != "hold"'
+    options: [{id: approve, label: Approve}]
+"#,
+        )
+        .unwrap();
+        let plan = check_workflow(workflow, &test_cfg(), &CheckContext::default()).unwrap();
+        for (mode, allowed) in [
+            (None, false),
+            (Some("invalid"), false),
+            (Some("hold"), false),
+            (Some("publish"), true),
+        ] {
+            let mut state = replay(&[mk_ev(1, base_created())]);
+            if let Some(mode) = mode {
+                state.inputs.insert("mode".into(), mode.into());
+            }
+            let steps = next(&state, &plan);
+            assert_eq!(
+                matches!(steps.as_slice(), [Step::OpenGate { .. }]),
+                allowed,
+                "{mode:?}: {steps:?}"
             );
         }
     }

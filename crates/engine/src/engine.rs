@@ -148,7 +148,7 @@ fn validate_input_values(
 ) -> Result<(), ProtocolError> {
     for (name, input) in &wf.inputs {
         if let Some(raw) = inputs.get(name.as_str()).or(input.default.as_ref()) {
-            if let Err(expected) = yunta_domain::scheduler::input_value(input.kind, raw) {
+            if let Err(expected) = yunta_domain::scheduler::input_value(input, raw) {
                 return Err(ProtocolError::invalid(
                     "invalid_input",
                     format!("input `{name}` expects {expected}"),
