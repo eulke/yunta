@@ -1113,7 +1113,7 @@ impl TuiApp {
                 KeyCode::Char('v') => {
                     if let Some(run) = self.selected_run().cloned() {
                         if matches!(run.status, RunStatus::Running | RunStatus::Waiting) {
-                            self.active_run = Some(run.clone());
+                            self.set_active_run(Some(run.clone()));
                             self.screen = ScreenId::LiveSession;
                             return UpdateOutcome::handled(vec![Effect::GetRun { run_id: run.id }]);
                         }
@@ -1898,6 +1898,16 @@ impl TuiApp {
             }
             _ => UpdateOutcome::ignored(),
         }
+    }
+
+    fn set_active_run(&mut self, run: Option<RunView>) {
+        if self.active_run.as_ref().map(|r| &r.id) != run.as_ref().map(|r| &r.id) {
+            self.voice.clear();
+            self.voice_scroll = 0;
+            self.voice_tailing = true;
+            self.voice_unread_below = 0;
+        }
+        self.active_run = run;
     }
 
     /// Join text before wrapping so a provider fragment never forces a line break.
@@ -2896,13 +2906,9 @@ impl TuiApp {
             News::RunStarted(run) => {
                 self.upsert_run(run.clone());
                 self.selected_run_id = Some(run.id.clone());
-                self.active_run = Some(run.clone());
+                self.set_active_run(Some(run.clone()));
                 self.screen = ScreenId::RunMap;
                 self.selected_node = 0;
-                self.voice.clear();
-                self.voice_scroll = 0;
-                self.voice_tailing = true;
-                self.voice_unread_below = 0;
                 if let Some(eff) = self.request_run_graph_if_idle(&run.workflow, &run.id) {
                     effects.push(eff);
                 }
@@ -2913,15 +2919,14 @@ impl TuiApp {
                 self.upsert_run(run.clone());
                 if self.pending_open_run.as_ref() == Some(&run_id) {
                     self.pending_open_run = None;
-                    self.active_run = Some(run.clone());
+                    self.set_active_run(Some(run.clone()));
                     self.screen = ScreenId::RunMap;
                     self.selected_node = 0;
-                    self.voice.clear();
                     if let Some(eff) = self.request_run_graph_if_idle(&run.workflow, &run_id) {
                         effects.push(eff);
                     }
                 } else if self.active_run.as_ref().is_some_and(|r| r.id == run_id) {
-                    self.active_run = Some(run.clone());
+                    self.set_active_run(Some(run.clone()));
                     self.clamp_selected_node();
                 }
 
@@ -2967,7 +2972,7 @@ impl TuiApp {
                 if self.upsert_run(run.clone()) {
                     let is_active = self.active_run.as_ref().is_some_and(|r| r.id == run_id);
                     if is_active {
-                        self.active_run = Some(run.clone());
+                        self.set_active_run(Some(run.clone()));
                         self.clamp_selected_node();
                     }
                     let is_selected = self.work_tab == WorkTab::Runs
@@ -3010,7 +3015,7 @@ impl TuiApp {
                 self.run_graph_revisions.remove(&run_id);
                 self.in_flight_run_graphs.remove(&run_id);
                 if self.active_run.as_ref().is_some_and(|r| r.id == run_id) {
-                    self.active_run = None;
+                    self.set_active_run(None);
                     if matches!(
                         self.screen,
                         ScreenId::RunMap | ScreenId::LiveSession | ScreenId::PlanReview
@@ -3131,7 +3136,7 @@ impl TuiApp {
                 }
                 if self.active_run.is_none() {
                     if let Some(found) = self.runs.iter().find(|r| r.id == dec.run).cloned() {
-                        self.active_run = Some(found);
+                        self.set_active_run(Some(found));
                     }
                 }
                 let run_id = dec.run.clone();
@@ -3255,7 +3260,7 @@ impl TuiApp {
             News::DecisionResolved(run) => {
                 self.last_error = None;
                 self.upsert_run(run.clone());
-                self.active_run = Some(run);
+                self.set_active_run(Some(run));
                 self.plan_review = None;
                 self.screen = ScreenId::RunMap;
                 self.notice = Some("Decision recorded.".to_string());
@@ -3958,15 +3963,11 @@ impl TuiApp {
         let Some(run) = self.selected_run().cloned() else {
             return UpdateOutcome::handled(Vec::new());
         };
-        self.active_run = Some(run.clone());
+        self.set_active_run(Some(run.clone()));
         self.pending_open_run = Some(run.id.clone());
         self.screen = ScreenId::RunMap;
         self.run_detail_tab = RunDetailTab::Dag;
         self.selected_node = 0;
-        self.voice.clear();
-        self.voice_scroll = 0;
-        self.voice_tailing = true;
-        self.voice_unread_below = 0;
         let mut effects = vec![Effect::GetRun {
             run_id: run.id.clone(),
         }];
@@ -3978,7 +3979,7 @@ impl TuiApp {
 
     fn open_decision_for_run(&mut self, run: &RunView) -> UpdateOutcome {
         if let Some(open_dec) = run.decisions.iter().find(|d| d.open) {
-            self.active_run = Some(run.clone());
+            self.set_active_run(Some(run.clone()));
             self.pending_open_decision = Some(open_dec.id.clone());
             return UpdateOutcome::handled(vec![Effect::GetDecision {
                 run_id: run.id.clone(),
@@ -5748,6 +5749,37 @@ mod in_flight_graph_tests {
 #[cfg(test)]
 mod voice_tests {
     use super::*;
+
+    #[test]
+    fn live_shortcut_keeps_only_the_selected_runs_voice() {
+        let mut app = seeded_app();
+        let first = app.runs[0].id.clone();
+        let second = app.runs[1].id.clone();
+        app.apply_news(News::VoiceReceived(VoiceMessage {
+            run_id: first,
+            session_id: yunta_domain::id::SessionId::example(),
+            seq: 1,
+            turn: Some(1),
+            kind: "voice".into(),
+            text: "First run".into(),
+        }));
+        assert_eq!(app.voice.len(), 1);
+        app.voice_tailing = false;
+        app.voice_scroll = 3;
+        app.voice_unread_below = 5;
+        app.apply_news(News::RunLoaded(app.runs[0].clone()));
+        assert_eq!(app.voice.len(), 1);
+        assert!(!app.voice_tailing);
+        app.selected_run_id = Some(second.clone());
+        app.handle_runs_key(KeyEvent::plain(KeyCode::Char(' ')));
+        app.handle_runs_key(KeyEvent::plain(KeyCode::Char('v')));
+        assert_eq!(app.screen, ScreenId::LiveSession);
+        assert_eq!(app.active_run.as_ref().unwrap().id, second);
+        assert!(app.voice.is_empty());
+        assert!(app.voice_tailing);
+        assert_eq!(app.voice_scroll, 0);
+        assert_eq!(app.voice_unread_below, 0);
+    }
 
     #[test]
     fn voice_joins_before_wrapping_and_scrolls_by_visible_line() {
