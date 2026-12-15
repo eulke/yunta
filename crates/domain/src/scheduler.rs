@@ -194,6 +194,9 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
         let Ok(nid) = NodeId::parse(gid.as_str()) else {
             continue;
         };
+        if !active_walk.contains(&nid) {
+            continue;
+        }
         let Some(node) = plan.workflow.nodes.get(&nid) else {
             continue;
         };
@@ -478,16 +481,6 @@ pub fn value_env_from_state(state: &RunState, plan: &CheckedWorkflow) -> MapValu
             ExprValue::Text(opt.as_str().to_string()),
         );
     }
-    for (nid, node) in &plan.workflow.nodes {
-        if is_recommender_skipped(nid, node, state, plan) {
-            for out_name in node.declared_outputs().keys() {
-                env.values.insert(
-                    format!("nodes.{}.{}", nid.as_str(), out_name.as_str()),
-                    ExprValue::Absent,
-                );
-            }
-        }
-    }
     for (path, ns) in &state.nodes {
         for (out_name, val) in &ns.outputs {
             let key = format!("nodes.{}.{}", path.as_str(), out_name.as_str());
@@ -502,6 +495,7 @@ pub fn value_env_from_state(state: &RunState, plan: &CheckedWorkflow) -> MapValu
     // definitively excluded node) as `ExprValue::Absent` in topological order so downstream
     // `present(nodes.X.out?)` resolves to `false` instead of staying `NotYetKnown` forever.
     let mut excluded: BTreeSet<NodeId> = BTreeSet::new();
+    let mut unresolved = BTreeSet::new();
     for nid in &plan.topo_order {
         let Some(node) = plan.workflow.nodes.get(nid) else {
             continue;
@@ -509,22 +503,40 @@ pub fn value_env_from_state(state: &RunState, plan: &CheckedWorkflow) -> MapValu
         if node.common.standby || node.is_invariant() {
             continue;
         }
-        let when_is_false = node.common.when.as_ref().is_some_and(|(_, expr, _)| {
-            matches!(eval_expr(expr, &env), Ok(Some(ExprValue::Bool(false))))
-        });
-        let req_dep_excluded = plan
+        let condition = node
+            .common
+            .when
+            .as_ref()
+            .map(|(_, expr, _)| eval_expr(expr, &env));
+        let when_is_false = matches!(condition, Some(Ok(Some(ExprValue::Bool(false)))));
+        let mut required = plan
             .forward_deps
             .get(nid)
             .into_iter()
-            .flat_map(|s| s.iter())
-            .any(|dep| plan.has_required_read(nid, dep) && excluded.contains(dep));
-        if when_is_false || req_dep_excluded {
+            .flatten()
+            .filter(|dep| plan.has_required_read(nid, dep));
+        let absent = when_is_false
+            || required.clone().any(|dep| excluded.contains(dep))
+            || is_recommender_skipped(nid, node, state, plan);
+        if absent {
             excluded.insert(nid.clone());
-            for out_name in node.declared_outputs().keys() {
-                env.values.insert(
-                    format!("nodes.{}.{}", nid.as_str(), out_name.as_str()),
-                    ExprValue::Absent,
-                );
+        } else if matches!(condition, Some(Ok(None)))
+            || required.any(|dep| unresolved.contains(dep))
+        {
+            unresolved.insert(nid.clone());
+        } else {
+            continue;
+        }
+        // Previous visits stay in the log, but cannot authorize a different branch.
+        if matches!(node.kind, NodeKind::Gate(_)) {
+            env.values.remove(&format!("gates.{nid}"));
+        }
+        for out_name in node.declared_outputs().keys() {
+            let key = format!("nodes.{nid}.{out_name}");
+            if absent {
+                env.values.insert(key, ExprValue::Absent);
+            } else {
+                env.values.remove(&key);
             }
         }
     }
@@ -928,6 +940,9 @@ fn step_for_node(
                 .map(|given| (given.clone(), DecisionResolutionHow::Start))
                 .or_else(|| {
                     g.recommended_by.as_ref().and_then(|(_, rec_nid)| {
+                        if !is_up_to_date(rec_nid, state, plan, active_walk) {
+                            return None;
+                        }
                         extract_recommended_option(state, rec_nid, nid.as_str())
                             .map(|opt| (opt, DecisionResolutionHow::Recommendation))
                     })
@@ -1862,6 +1877,75 @@ nodes:
                 .iter()
                 .any(|s| matches!(s, Step::RunAgent { node, .. } if *node == repair)),
             "retrying failed standby node must re-enter `repair`, got {steps:?}"
+        );
+    }
+
+    #[test]
+    fn changing_branches_discards_skipped_approvals_and_recommendations() {
+        let workflow = parse_workflow(
+            r#"
+version: 1
+defaults: {runner: builder, on_failure: {"*": ask}}
+nodes:
+  mode:
+    kind: gate
+    message: Mode?
+    options: [{id: assisted, label: Assisted}, {id: manual, label: Manual}]
+  suggest:
+    kind: agent
+    prompt: Suggest
+    when: 'gates.mode == "assisted"'
+    outputs: {rec: recommendation}
+  approve:
+    kind: gate
+    when: 'gates.mode == "assisted"'
+    message: Approve?
+    options: [{id: accept, label: Accept}]
+  publish:
+    kind: gate
+    when: 'gates.approve == "accept"'
+    message: Publish?
+    options: [{id: ok, label: OK}]
+  ship:
+    kind: gate
+    recommended_by: suggest
+    message: Ship?
+    options: [{id: ship, label: Ship}, {id: revise, label: Revise}]
+"#,
+        )
+        .unwrap();
+        let plan = check_workflow(workflow, &test_cfg(), &CheckContext::default()).unwrap();
+        let mut state = replay(&[mk_ev(1, base_created())]);
+        for (name, start) in [("approve", 4), ("suggest", 6), ("ship", 8), ("mode", 10)] {
+            state.nodes.insert(
+                NodePath::parse(name).unwrap(),
+                crate::fold::NodeVisitState {
+                    visits: 1,
+                    last_started_seq: Some(start),
+                    last_finished_seq: Some(start + 1),
+                    ..Default::default()
+                },
+            );
+        }
+        state
+            .nodes
+            .get_mut(&NodePath::parse("suggest").unwrap())
+            .unwrap()
+            .outputs
+            .insert(
+                OutputName::parse("rec").unwrap(),
+                serde_json::json!({"gates":{"ship":"ship"}}),
+            );
+        for (name, choice) in [("mode", "manual"), ("approve", "accept")] {
+            state.gates.insert(
+                GateId::parse(name).unwrap(),
+                OptionId::parse(choice).unwrap(),
+            );
+        }
+        let steps = next(&state, &plan);
+        assert!(
+            matches!(steps.as_slice(), [Step::OpenGate { node, visit: 2, auto_answer: None, .. }] if node.as_str() == "ship"),
+            "{steps:?}"
         );
     }
 

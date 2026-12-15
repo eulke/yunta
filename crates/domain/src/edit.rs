@@ -138,7 +138,8 @@ pub fn detect_prior_starter_pinned_models(source: &str) -> Vec<(String, String)>
     matches
 }
 
-/// Removes matching starter pins from the listed runners under `runners:` in `source` using
+/// Switches matching starter pins to automatic selection, keeping an explicit
+/// `auto` scalar when a comment belongs to the entry. Uses
 /// lossless `yaml-edit` CST mutation, preserving comments, blank lines, quote style,
 /// `effort`, `fallback`, `commands`, `permissions`, and key order.
 pub fn migrate_config_remove_pinned_models(
@@ -171,7 +172,14 @@ pub fn migrate_config_remove_pinned_models(
                 .and_then(|value| value.as_scalar().map(|s| s.as_string()))
                 .is_some_and(|model| starter_inherited_pin(&model))
             {
-                runner_map.remove("model");
+                if let Some(entry) = runner_map
+                    .find_entry_by_key("model")
+                    .filter(|entry| entry.to_string().contains('#'))
+                {
+                    entry.set_value("auto", false);
+                } else {
+                    runner_map.remove("model");
+                }
             }
         }
     }
@@ -1008,7 +1016,7 @@ runners:
     fallback: [reviewer]
   triage:
     provider: claude
-    model: claude-haiku-4-5
+    model: claude-haiku-4-5 # Keep the deployment note
     effort: low
   reviewer:
     provider: codex
@@ -1053,6 +1061,7 @@ runners:
     fallback: [reviewer]
   triage:
     provider: claude
+    model: auto # Keep the deployment note
     effort: low
   reviewer:
     provider: codex
