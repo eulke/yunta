@@ -188,6 +188,17 @@ pub(crate) fn merge_schedule_spec_on_upsert(
     Ok(serde_json::to_string(&val)?)
 }
 
+/// Outcome of reserving a deferred `schedule_queue` firing for exactly-once execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeferredScheduleReservation {
+    /// Durable `run_id` reserved for this `(schedule_name, fire_at_ms)` firing.
+    Reserved(String),
+    /// Run was already created and persisted; the queued slot has been atomically removed.
+    AlreadyStarted(String),
+    /// Queue slot was already removed, or schedule ownership/generation no longer matches.
+    Stale,
+}
+
 /// Durable hashed browser web session row persisted in `web_sessions` (never stores raw cookie secret).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedWebSessionRow {
@@ -822,22 +833,26 @@ impl SqliteStore {
     ) -> Result<Result<bool, String>, StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing_owner: Option<String> = tx
+            .prepare_cached("SELECT project_id FROM schedules WHERE id = ?1")?
+            .query_row([name], |r| r.get(0))
+            .optional()?;
         if let Some(allowed) = allowed_project {
-            let existing_owner: Option<String> = tx
-                .prepare_cached("SELECT project_id FROM schedules WHERE id = ?1")?
-                .query_row([name], |r| r.get(0))
-                .optional()?;
-            if let Some(owner) = existing_owner {
+            if let Some(ref owner) = existing_owner {
                 if owner != allowed {
-                    return Ok(Err(owner));
+                    return Ok(Err(owner.clone()));
                 }
             }
         }
-        tx.prepare_cached("DELETE FROM schedule_queue WHERE schedule_name = ?1")?
-            .execute([name])?;
         let changed = tx
-            .prepare_cached("DELETE FROM schedules WHERE id = ?1")?
-            .execute([name])?;
+            .prepare_cached(
+                "DELETE FROM schedules WHERE id = ?1 AND (?2 IS NULL OR project_id = ?2)",
+            )?
+            .execute(params![name, allowed_project])?;
+        if changed > 0 || (allowed_project.is_none() && existing_owner.is_none()) {
+            tx.prepare_cached("DELETE FROM schedule_queue WHERE schedule_name = ?1")?
+                .execute([name])?;
+        }
         tx.commit()?;
         Ok(Ok(changed > 0))
     }
@@ -917,7 +932,8 @@ impl SqliteStore {
         })
     }
 
-    /// Updates a claimed firing slot with its resulting `run_id` and `status`.
+    /// Updates a claimed firing slot with its resulting `run_id` and `status`, preserving any
+    /// previously reserved `run_id` when `run_id` is `None`.
     pub fn record_schedule_firing_run(
         &self,
         schedule_name: &str,
@@ -927,11 +943,145 @@ impl SqliteStore {
     ) -> Result<(), StoreError> {
         let conn = self.lock()?;
         conn.prepare_cached(
-            "UPDATE schedule_firings SET run_id = ?3, status = ?4
+            "UPDATE schedule_firings SET run_id = COALESCE(?3, run_id), status = ?4
              WHERE schedule_name = ?1 AND fire_at_ms = ?2",
         )?
         .execute(params![schedule_name, fire_at_ms, run_id, status])?;
         Ok(())
+    }
+
+    /// Durably binds a deterministic `run_id` to a claimed `(schedule_name, fire_at_ms)` firing
+    /// before starting the run, returning any previously bound `run_id` for idempotent recovery.
+    pub fn reserve_schedule_firing_run(
+        &self,
+        schedule_name: &str,
+        fire_at_ms: i64,
+        candidate_run_id: &str,
+    ) -> Result<String, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<Option<String>> = tx
+            .prepare_cached(
+                "SELECT run_id FROM schedule_firings WHERE schedule_name = ?1 AND fire_at_ms = ?2",
+            )?
+            .query_row(params![schedule_name, fire_at_ms], |r| r.get(0))
+            .optional()?;
+        if let Some(Some(rid)) = existing {
+            if !rid.trim().is_empty() {
+                tx.commit()?;
+                return Ok(rid);
+            }
+        }
+        tx.prepare_cached(
+            "INSERT INTO schedule_firings (schedule_name, fire_at_ms, run_id, status)
+             VALUES (?1, ?2, ?3, 'starting')
+             ON CONFLICT(schedule_name, fire_at_ms) DO UPDATE SET
+               run_id = COALESCE(schedule_firings.run_id, excluded.run_id),
+               status = CASE WHEN schedule_firings.status = 'started' THEN 'started' ELSE 'starting' END",
+        )?
+        .execute(params![schedule_name, fire_at_ms, candidate_run_id])?;
+        let final_rid: String = tx
+            .prepare_cached(
+                "SELECT run_id FROM schedule_firings WHERE schedule_name = ?1 AND fire_at_ms = ?2",
+            )?
+            .query_row(params![schedule_name, fire_at_ms], |r| r.get(0))?;
+        tx.commit()?;
+        Ok(final_rid)
+    }
+
+    /// Atomically verifies `schedule_queue` slot ownership and generation, checks whether a
+    /// previously reserved run already exists in `runs`, and either prunes the completed slot
+    /// (`AlreadyStarted`) or reserves one durable `run_id` (`Reserved`) for exactly-once start.
+    pub fn reserve_deferred_schedule_firing(
+        &self,
+        slot_id: i64,
+        schedule_name: &str,
+        expected_project: &str,
+        expected_generation: i64,
+        fire_at_ms: i64,
+        candidate_run_id: &str,
+    ) -> Result<DeferredScheduleReservation, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let slot_row: Option<(String, String, i64, i64)> = tx
+            .prepare_cached(
+                "SELECT schedule_name, project_id, schedule_generation, fire_at_ms
+                 FROM schedule_queue WHERE id = ?1",
+            )?
+            .query_row([slot_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()?;
+        let Some((s_name, s_proj, s_gen, s_fire)) = slot_row else {
+            return Ok(DeferredScheduleReservation::Stale);
+        };
+        if s_name != schedule_name
+            || s_proj != expected_project
+            || s_gen != expected_generation
+            || s_fire != fire_at_ms
+        {
+            return Ok(DeferredScheduleReservation::Stale);
+        }
+        let sched_matches: Option<i64> = tx
+            .prepare_cached(
+                "SELECT 1 FROM schedules WHERE id = ?1 AND project_id = ?2 AND generation = ?3",
+            )?
+            .query_row(
+                params![schedule_name, expected_project, expected_generation],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if sched_matches.is_none() {
+            tx.prepare_cached("DELETE FROM schedule_queue WHERE id = ?1")?
+                .execute([slot_id])?;
+            tx.commit()?;
+            return Ok(DeferredScheduleReservation::Stale);
+        }
+        let firing: Option<(Option<String>, String)> = tx
+            .prepare_cached(
+                "SELECT run_id, status FROM schedule_firings
+                 WHERE schedule_name = ?1 AND fire_at_ms = ?2",
+            )?
+            .query_row(params![schedule_name, fire_at_ms], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        if let Some((Some(existing_rid), status)) = firing {
+            if !existing_rid.trim().is_empty() {
+                let run_exists: Option<i64> = tx
+                    .prepare_cached("SELECT 1 FROM runs WHERE run_id = ?1")?
+                    .query_row([existing_rid.as_str()], |r| r.get(0))
+                    .optional()?;
+                if status == "started" || run_exists.is_some() {
+                    tx.prepare_cached(
+                        "UPDATE schedule_firings SET status = 'started'
+                         WHERE schedule_name = ?1 AND fire_at_ms = ?2",
+                    )?
+                    .execute(params![schedule_name, fire_at_ms])?;
+                    tx.prepare_cached("DELETE FROM schedule_queue WHERE id = ?1")?
+                        .execute([slot_id])?;
+                    tx.commit()?;
+                    return Ok(DeferredScheduleReservation::AlreadyStarted(existing_rid));
+                }
+                tx.commit()?;
+                return Ok(DeferredScheduleReservation::Reserved(existing_rid));
+            }
+        }
+        tx.prepare_cached(
+            "INSERT INTO schedule_firings (schedule_name, fire_at_ms, run_id, status)
+             VALUES (?1, ?2, ?3, 'starting')
+             ON CONFLICT(schedule_name, fire_at_ms) DO UPDATE SET
+               run_id = COALESCE(schedule_firings.run_id, excluded.run_id),
+               status = 'starting'",
+        )?
+        .execute(params![schedule_name, fire_at_ms, candidate_run_id])?;
+        let reserved_rid: String = tx
+            .prepare_cached(
+                "SELECT run_id FROM schedule_firings WHERE schedule_name = ?1 AND fire_at_ms = ?2",
+            )?
+            .query_row(params![schedule_name, fire_at_ms], |r| r.get(0))?;
+        tx.commit()?;
+        Ok(DeferredScheduleReservation::Reserved(reserved_rid))
     }
 
     /// Enqueues a deferred `overlap: queue` firing slot in `schedule_queue`, verifying inside

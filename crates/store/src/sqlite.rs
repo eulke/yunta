@@ -44,9 +44,27 @@ pub enum IncidentCheck {
 /// Outcome for one item committed inside [`SqliteStore::ingest_incident_and_create_run_batch`].
 pub type IngestItemOutcome = Result<(IncidentCheck, Vec<Event>), StoreError>;
 
+/// Normalizes blank or zero-ULID sentinel project identifiers to `"default"`.
+pub(crate) fn normalize_incident_project(project_id: &str) -> &str {
+    let trimmed = project_id.trim();
+    if trimmed.is_empty() || trimmed == "01J00000000000000000000000" {
+        "default"
+    } else {
+        trimmed
+    }
+}
+
+/// Computes the project-scoped `incidents` primary key so identical fingerprints across
+/// distinct repositories never suppress each other or disclose cross-project run identity.
+pub(crate) fn scoped_incident_key(project_id: &str, fingerprint: &str) -> String {
+    let proj = normalize_incident_project(project_id);
+    format!("proj:{proj}:{fingerprint}")
+}
+
 /// Pre-serialized payload for one work item participating in a group-committed
 /// [`SqliteStore::ingest_incident_and_create_run_batch`] transaction.
 pub struct PreparedIngestItem {
+    pub(crate) project_id: String,
     pub(crate) fingerprint: String,
     pub(crate) now_ms: i64,
     pub(crate) cooldown_ms: i64,
@@ -68,6 +86,7 @@ impl PreparedIngestItem {
         follow_up: &[(Actor, EventBody)],
         starter_project_id: String,
     ) -> Result<Self, StoreError> {
+        let project_id = normalize_incident_project(&starter_project_id).to_string();
         if let EventBody::RunCreated {
             ref mut spend_project,
             ..
@@ -103,6 +122,7 @@ impl PreparedIngestItem {
             next_seq = next_seq.saturating_add(1);
         }
         Ok(Self {
+            project_id,
             fingerprint,
             now_ms,
             cooldown_ms,
@@ -580,6 +600,7 @@ impl SqliteStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let res = check_or_record_incident_in_tx(
             &tx,
+            "default",
             fingerprint,
             candidate_run_id,
             now_ms,
@@ -2137,6 +2158,331 @@ impl SqliteStore {
         }))
     }
 
+    /// Atomically removes an explicitly requested `run_id` from `worker_queue` (if queued) and
+    /// claims its lease in `worker_leases` inside one immediate SQLite transaction, enforcing
+    /// active lease exclusivity and optional per-project `max_concurrent_runs_per_repo`.
+    pub fn claim_explicit_queued_run_atomic(
+        &self,
+        run_id: &str,
+        worker_id: &str,
+        leased_at_ms: i64,
+        allow_steal_active: bool,
+        max_concurrent_for_project: Option<u32>,
+    ) -> Result<crate::traits::ExplicitClaimOutcome, StoreError> {
+        struct ExistingLeaseRow {
+            active: i64,
+            lease_epoch: i64,
+            source_bundle_digest: Option<String>,
+            base_sha: Option<String>,
+            work_spec_json: Option<String>,
+        }
+        struct QueuedMetaRow {
+            project_id: String,
+            source_bundle_digest: Option<String>,
+            base_sha: Option<String>,
+            work_spec_json: Option<String>,
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<ExistingLeaseRow> = tx
+            .prepare_cached(
+                "SELECT active, lease_epoch, source_bundle_digest, base_sha, work_spec_json
+                 FROM worker_leases WHERE run_id = ?1",
+            )?
+            .query_row([run_id], |r| {
+                Ok(ExistingLeaseRow {
+                    active: r.get(0)?,
+                    lease_epoch: r.get(1)?,
+                    source_bundle_digest: r.get(2)?,
+                    base_sha: r.get(3)?,
+                    work_spec_json: r.get(4)?,
+                })
+            })
+            .optional()?;
+        let was_active = existing.as_ref().is_some_and(|row| row.active != 0);
+        if !allow_steal_active && was_active {
+            return Ok(crate::traits::ExplicitClaimOutcome::AlreadyLeased);
+        }
+        let queued: Option<QueuedMetaRow> = tx
+            .prepare_cached(
+                "SELECT project_id, source_bundle_digest, base_sha, work_spec_json
+                 FROM worker_queue WHERE run_id = ?1",
+            )?
+            .query_row([run_id], |r| {
+                Ok(QueuedMetaRow {
+                    project_id: r.get(0)?,
+                    source_bundle_digest: r.get(1)?,
+                    base_sha: r.get(2)?,
+                    work_spec_json: r.get(3)?,
+                })
+            })
+            .optional()?;
+        let starter_project: Option<String> = tx
+            .prepare_cached("SELECT project_id FROM run_starters WHERE run_id = ?1")?
+            .query_row([run_id], |r| r.get(0))
+            .optional()?;
+        let project_id = starter_project
+            .as_deref()
+            .or_else(|| queued.as_ref().map(|q| q.project_id.as_str()))
+            .map(normalize_incident_project)
+            .unwrap_or("default")
+            .to_string();
+        if let Some(limit) = max_concurrent_for_project {
+            if !was_active {
+                let active_i64: i64 = tx
+                    .prepare_cached(
+                        "SELECT COUNT(*)
+                         FROM worker_leases wl
+                         LEFT JOIN run_starters rs ON rs.run_id = wl.run_id
+                         WHERE wl.active = 1
+                           AND COALESCE(NULLIF(NULLIF(rs.project_id, ''), '01J00000000000000000000000'), 'default') = ?1",
+                    )?
+                    .query_row([project_id.as_str()], |r| r.get(0))?;
+                let active = u32::try_from(active_i64).unwrap_or(u32::MAX);
+                if active >= limit.max(1) {
+                    return Ok(
+                        crate::traits::ExplicitClaimOutcome::ProjectConcurrencyLimitReached {
+                            project_id,
+                            active,
+                            limit: limit.max(1),
+                        },
+                    );
+                }
+            }
+        }
+        if queued.is_some() {
+            tx.prepare_cached("DELETE FROM worker_queue WHERE run_id = ?1")?
+                .execute([run_id])?;
+        }
+        let bundle_s = queued
+            .as_ref()
+            .and_then(|q| q.source_bundle_digest.clone())
+            .or_else(|| {
+                existing
+                    .as_ref()
+                    .and_then(|e| e.source_bundle_digest.clone())
+            });
+        let base_sha = queued
+            .as_ref()
+            .and_then(|q| q.base_sha.clone())
+            .or_else(|| existing.as_ref().and_then(|e| e.base_sha.clone()));
+        let work_spec_json = queued
+            .as_ref()
+            .and_then(|q| q.work_spec_json.clone())
+            .or_else(|| existing.as_ref().and_then(|e| e.work_spec_json.clone()));
+        let source_bundle_digest = match bundle_s {
+            Some(s) => Some(Digest::parse(s)?),
+            None => None,
+        };
+        let next_epoch = u64::try_from(existing.map_or(0, |e| e.lease_epoch))
+            .unwrap_or(0)
+            .saturating_add(1);
+        tx.prepare_cached(
+            "INSERT INTO worker_leases
+             (run_id, worker_id, lease_epoch, active, source_bundle_digest, base_sha, work_spec_json, leased_at_ms, last_heartbeat_ms)
+             VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?7)
+             ON CONFLICT(run_id) DO UPDATE SET
+               worker_id = excluded.worker_id,
+               lease_epoch = excluded.lease_epoch,
+               active = 1,
+               source_bundle_digest = COALESCE(excluded.source_bundle_digest, worker_leases.source_bundle_digest),
+               base_sha = COALESCE(excluded.base_sha, worker_leases.base_sha),
+               work_spec_json = COALESCE(excluded.work_spec_json, worker_leases.work_spec_json),
+               leased_at_ms = excluded.leased_at_ms,
+               last_heartbeat_ms = excluded.last_heartbeat_ms",
+        )?
+        .execute(params![
+            run_id,
+            worker_id,
+            i64::try_from(next_epoch).unwrap_or(i64::MAX),
+            source_bundle_digest.as_ref().map(Digest::as_str),
+            base_sha.as_deref(),
+            work_spec_json.as_deref(),
+            leased_at_ms,
+        ])?;
+        tx.commit()?;
+        Ok(crate::traits::ExplicitClaimOutcome::Claimed(
+            crate::traits::ClaimedQueuedRun {
+                run_id: run_id.to_string(),
+                project_id,
+                lease: yunta_domain::cluster::WorkerLeaseRecord {
+                    run_id: run_id.to_string(),
+                    worker_id: worker_id.to_string(),
+                    lease_epoch: next_epoch,
+                },
+                source_bundle_digest,
+                base_sha,
+                work_spec_json,
+            },
+        ))
+    }
+
+    /// Atomically evaluates per-project concurrency limits + WFQ selection, removes the selected
+    /// run from `worker_queue`, and inserts its active lease in `worker_leases` inside a single
+    /// immediate SQLite transaction so concurrent workers cannot exceed per-repo limits or strand
+    /// dequeued runs on crash.
+    pub fn claim_next_queued_run_atomic(
+        &self,
+        pool: &str,
+        project_scope: Option<&str>,
+        worker_id: &str,
+        leased_at_ms: i64,
+        per_project_limits: &std::collections::BTreeMap<String, u32>,
+        default_max_concurrent: u32,
+    ) -> Result<Option<crate::traits::ClaimedQueuedRun>, StoreError> {
+        struct CandidateQueueRow {
+            run_id: String,
+            project_id: String,
+            pool: String,
+            priority_json: String,
+            enqueued_at_ms: i64,
+            is_merge_repair: i64,
+            q_bundle: Option<String>,
+            q_base: Option<String>,
+            q_spec: Option<String>,
+            lease_epoch: i64,
+            e_bundle: Option<String>,
+            e_base: Option<String>,
+            e_spec: Option<String>,
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let raw_queue: Vec<CandidateQueueRow> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT wq.run_id, wq.project_id, wq.pool, wq.priority, wq.enqueued_at_ms,
+                        wq.is_merge_repair, wq.source_bundle_digest, wq.base_sha, wq.work_spec_json,
+                        COALESCE(wl.lease_epoch, 0), wl.source_bundle_digest, wl.base_sha, wl.work_spec_json
+                 FROM worker_queue wq
+                 LEFT JOIN worker_leases wl ON wl.run_id = wq.run_id
+                 WHERE wq.pool = ?1 AND COALESCE(wl.active, 0) = 0
+                 ORDER BY wq.enqueued_at_ms ASC",
+            )?;
+            let rows = stmt.query_map([pool], |r| {
+                Ok(CandidateQueueRow {
+                    run_id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    pool: r.get(2)?,
+                    priority_json: r.get(3)?,
+                    enqueued_at_ms: r.get(4)?,
+                    is_merge_repair: r.get(5)?,
+                    q_bundle: r.get(6)?,
+                    q_base: r.get(7)?,
+                    q_spec: r.get(8)?,
+                    lease_epoch: r.get(9)?,
+                    e_bundle: r.get(10)?,
+                    e_base: r.get(11)?,
+                    e_spec: r.get(12)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut candidates = Vec::new();
+        for row in raw_queue {
+            let norm_proj = normalize_incident_project(&row.project_id).to_string();
+            if let Some(scoped) = project_scope {
+                if norm_proj != scoped {
+                    continue;
+                }
+            }
+            let priority: yunta_domain::cluster::QueuePriority =
+                serde_json::from_str(&row.priority_json)?;
+            candidates.push((norm_proj, priority, row));
+        }
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+
+        let mut active_per_project: std::collections::BTreeMap<String, u32> =
+            std::collections::BTreeMap::new();
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT COALESCE(NULLIF(NULLIF(rs.project_id, ''), '01J00000000000000000000000'), 'default'), COUNT(*)
+                 FROM worker_leases wl
+                 LEFT JOIN run_starters rs ON rs.run_id = wl.run_id
+                 WHERE wl.active = 1
+                 GROUP BY 1",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            for pair in rows {
+                let (proj, cnt) = pair?;
+                active_per_project.insert(proj, u32::try_from(cnt).unwrap_or(u32::MAX));
+            }
+        }
+
+        let entries: Vec<yunta_domain::cluster::PoolQueueEntry> = candidates
+            .iter()
+            .map(|(proj, prio, row)| yunta_domain::cluster::PoolQueueEntry {
+                run_id: row.run_id.clone(),
+                project_id: proj.clone(),
+                pool: row.pool.clone(),
+                priority: *prio,
+                enqueued_at_ms: row.enqueued_at_ms,
+                is_merge_repair: row.is_merge_repair != 0,
+            })
+            .collect();
+        let Some(best_idx) = yunta_domain::cluster::select_next_wfq_with_limits(
+            &entries,
+            &active_per_project,
+            per_project_limits,
+            default_max_concurrent,
+        ) else {
+            return Ok(None);
+        };
+        let Some((chosen_proj, _, chosen)) = candidates.into_iter().nth(best_idx) else {
+            return Ok(None);
+        };
+
+        tx.prepare_cached("DELETE FROM worker_queue WHERE run_id = ?1")?
+            .execute([chosen.run_id.as_str()])?;
+        let bundle_s = chosen.q_bundle.or(chosen.e_bundle);
+        let base_sha = chosen.q_base.or(chosen.e_base);
+        let work_spec_json = chosen.q_spec.or(chosen.e_spec);
+        let source_bundle_digest = match bundle_s {
+            Some(s) => Some(Digest::parse(s)?),
+            None => None,
+        };
+        let next_epoch = u64::try_from(chosen.lease_epoch)
+            .unwrap_or(0)
+            .saturating_add(1);
+        tx.prepare_cached(
+            "INSERT INTO worker_leases
+             (run_id, worker_id, lease_epoch, active, source_bundle_digest, base_sha, work_spec_json, leased_at_ms, last_heartbeat_ms)
+             VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?7)
+             ON CONFLICT(run_id) DO UPDATE SET
+               worker_id = excluded.worker_id,
+               lease_epoch = excluded.lease_epoch,
+               active = 1,
+               source_bundle_digest = COALESCE(excluded.source_bundle_digest, worker_leases.source_bundle_digest),
+               base_sha = COALESCE(excluded.base_sha, worker_leases.base_sha),
+               work_spec_json = COALESCE(excluded.work_spec_json, worker_leases.work_spec_json),
+               leased_at_ms = excluded.leased_at_ms,
+               last_heartbeat_ms = excluded.last_heartbeat_ms",
+        )?
+        .execute(params![
+            chosen.run_id.as_str(),
+            worker_id,
+            i64::try_from(next_epoch).unwrap_or(i64::MAX),
+            source_bundle_digest.as_ref().map(Digest::as_str),
+            base_sha.as_deref(),
+            work_spec_json.as_deref(),
+            leased_at_ms,
+        ])?;
+        tx.commit()?;
+        Ok(Some(crate::traits::ClaimedQueuedRun {
+            run_id: chosen.run_id.clone(),
+            project_id: chosen_proj,
+            lease: yunta_domain::cluster::WorkerLeaseRecord {
+                run_id: chosen.run_id,
+                worker_id: worker_id.to_string(),
+                lease_epoch: next_epoch,
+            },
+            source_bundle_digest,
+            base_sha,
+            work_spec_json,
+        }))
+    }
+
     /// Returns the active [`yunta_domain::cluster::WorkerLeaseRecord`] for `run_id`, if any.
     pub fn get_worker_lease(
         &self,
@@ -3159,6 +3505,7 @@ fn apply_prepared_ingest_in_tx(
 ) -> Result<(IncidentCheck, Vec<Event>), StoreError> {
     let res = check_or_record_incident_in_tx(
         tx,
+        &item.project_id,
         &item.fingerprint,
         &item.created.run,
         item.now_ms,
@@ -3191,38 +3538,56 @@ fn apply_prepared_ingest_in_tx(
 
 fn check_or_record_incident_in_tx(
     tx: &Connection,
+    project_id: &str,
     fingerprint: &str,
     candidate_run_id: &RunId,
     now_ms: i64,
     cooldown_ms: i64,
 ) -> Result<IncidentCheck, StoreError> {
+    let norm_proj = normalize_incident_project(project_id);
+    let scoped_fp = scoped_incident_key(norm_proj, fingerprint);
     let existing: Option<(Option<String>, i64, Option<i64>)> = tx
         .prepare_cached(
             "SELECT active_run_id, occurrence_count, cooldown_until_ms
              FROM incidents WHERE fingerprint = ?1",
         )?
-        .query_row([fingerprint], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .query_row([scoped_fp.as_str()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
         .optional()?;
 
     if let Some((active_run, count, cooldown_until)) = existing {
-        let run_still_active = if let Some(ref rid) = active_run {
-            let status: Option<String> = tx
-                .prepare_cached("SELECT status FROM runs WHERE run_id = ?1")?
-                .query_row([rid.as_str()], |r| r.get(0))
+        let (run_still_active, active_belongs_to_project) = if let Some(ref rid) = active_run {
+            let row: Option<(String, String)> = tx
+                .prepare_cached(
+                    "SELECT r.status, COALESCE(NULLIF(NULLIF(rs.project_id, ''), '01J00000000000000000000000'), 'default')
+                     FROM runs r
+                     LEFT JOIN run_starters rs ON rs.run_id = r.run_id
+                     WHERE r.run_id = ?1",
+                )?
+                .query_row([rid.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()?;
-            matches!(
-                status.as_deref(),
-                Some("running" | "waiting" | "stopped") | None
-            )
+            match row {
+                Some((status, run_proj)) => (
+                    run_proj == norm_proj
+                        && matches!(status.as_str(), "running" | "waiting" | "stopped"),
+                    run_proj == norm_proj,
+                ),
+                None => (true, true),
+            }
         } else {
-            false
+            (false, false)
         };
         let within_cooldown = cooldown_until.is_some_and(|until| now_ms < until);
         if run_still_active || within_cooldown {
             let next_count = count.saturating_add(1);
             tx.prepare_cached("UPDATE incidents SET occurrence_count = ?2 WHERE fingerprint = ?1")?
-                .execute(params![fingerprint, next_count])?;
-            let active_id = active_run.and_then(|s| RunId::parse(s).ok());
+                .execute(params![scoped_fp.as_str(), next_count])?;
+            let active_id = if active_belongs_to_project {
+                active_run.and_then(|s| RunId::parse(s).ok())
+            } else {
+                None
+            };
             return Ok(IncidentCheck::Deduplicated {
                 active_run_id: active_id,
                 occurrence_count: u64::try_from(next_count).unwrap_or(1),
@@ -3234,14 +3599,22 @@ fn check_or_record_incident_in_tx(
              SET active_run_id = ?2, occurrence_count = occurrence_count + 1, cooldown_until_ms = ?3
              WHERE fingerprint = ?1",
         )?
-        .execute(params![fingerprint, candidate_run_id.as_str(), next_until])?;
+        .execute(params![
+            scoped_fp.as_str(),
+            candidate_run_id.as_str(),
+            next_until
+        ])?;
     } else {
         let next_until = now_ms.saturating_add(cooldown_ms);
         tx.prepare_cached(
             "INSERT INTO incidents (fingerprint, active_run_id, active_pr_number, occurrence_count, cooldown_until_ms)
              VALUES (?1, ?2, NULL, 1, ?3)",
         )?
-        .execute(params![fingerprint, candidate_run_id.as_str(), next_until])?;
+        .execute(params![
+            scoped_fp.as_str(),
+            candidate_run_id.as_str(),
+            next_until
+        ])?;
     }
     Ok(IncidentCheck::Accepted)
 }

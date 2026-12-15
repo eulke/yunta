@@ -207,8 +207,8 @@ fn handle_req(
                 "state": "open",
                 "merged": false,
                 "draft": draft,
-                "head": { "ref": head, "sha": g.pr_head_sha },
-                "base": { "ref": base, "sha": "base000" }
+                "head": { "ref": head, "sha": g.pr_head_sha, "repo": { "full_name": "eulke/yunta" } },
+                "base": { "ref": base, "sha": "base000", "repo": { "full_name": "eulke/yunta" } }
             });
             (
                 "201 Created".to_string(),
@@ -233,8 +233,8 @@ fn handle_req(
                 "state": g.pr_state,
                 "merged": g.pr_merged,
                 "draft": false,
-                "head": { "ref": "yunta/fix", "sha": g.pr_head_sha },
-                "base": { "ref": "main", "sha": "base000" }
+                "head": { "ref": "yunta/fix", "sha": g.pr_head_sha, "repo": { "full_name": "eulke/yunta" } },
+                "base": { "ref": "main", "sha": "base000", "repo": { "full_name": "eulke/yunta" } }
             });
             (
                 "200 OK".to_string(),
@@ -271,8 +271,8 @@ fn handle_req(
                 "state": g.pr_state,
                 "merged": g.pr_merged,
                 "draft": g.pr_draft,
-                "head": { "ref": "yunta/fix", "sha": g.pr_head_sha },
-                "base": { "ref": "main", "sha": "base000" }
+                "head": { "ref": "yunta/fix", "sha": g.pr_head_sha, "repo": { "full_name": "eulke/yunta" } },
+                "base": { "ref": "main", "sha": "base000", "repo": { "full_name": "eulke/yunta" } }
             });
             (
                 "200 OK".to_string(),
@@ -710,13 +710,21 @@ async fn github_forge_hardening_redirects_merge_method_cold_sync_draft_paginatio
             .with_retries(0, 5),
     )
     .unwrap();
+    // Base branch mismatch must fail closed before calling PUT /update-branch.
+    let mismatch_err = cold_forge
+        .sync_pr_branch(42, "trunk")
+        .expect_err("sync_pr_branch must refuse mismatched target branch");
+    assert!(
+        mismatch_err.to_string().contains("expected `trunk`"),
+        "expected base branch mismatch conflict: {mismatch_err}"
+    );
     {
         let mut g = state.lock().unwrap();
         // 1st GET (pre-sync prior_sha) + 2nd GET (post-PUT still stale) + 3rd GET (advances SHA)
         g.delayed_sync_polls_remaining = 3;
         g.delayed_sync_target_sha = Some("sha-after-delayed-202".to_string());
     }
-    let synced = cold_forge.sync_pr_branch(42, "trunk").unwrap();
+    let synced = cold_forge.sync_pr_branch(42, "main").unwrap();
     assert_eq!(
         synced, "sha-after-delayed-202",
         "cold-cache sync_pr_branch must poll after 202 Accepted until head SHA advances"
@@ -735,7 +743,7 @@ async fn github_forge_hardening_redirects_merge_method_cold_sync_draft_paginatio
         g.delayed_sync_polls_remaining = 3;
         g.delayed_sync_target_sha = Some("sha-warm-synced".to_string());
     }
-    let warm_synced = forge.sync_pr_branch(42, "trunk").unwrap();
+    let warm_synced = forge.sync_pr_branch(42, "main").unwrap();
     assert_eq!(
         warm_synced, "sha-warm-synced",
         "warm-cache sync_pr_branch must revalidate stale prior SHA before polling 202 Accepted"

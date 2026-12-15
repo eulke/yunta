@@ -2257,15 +2257,15 @@ impl Dispatcher {
             }
             "workflow.graph" => {
                 let p: WorkflowGraphParams = parse_params(params)?;
-                let (eng, run_opt) = match &p.run_id {
+                let (eng, run_opt, repo_available) = match &p.run_id {
                     Some(run_id) => {
-                        let eng = self.engine_for_run_store_backed_authorized(
+                        let (eng, avail) = self.engine_for_run_with_availability_authorized(
                             auth,
                             run_id,
                             "read workflow graph for run",
                         )?;
                         let run = eng.get_run(run_id)?;
-                        (eng, Some(run))
+                        (eng, Some(run), avail)
                     }
                     None => {
                         let (_, eng) = self.resolve_project_override_engine(
@@ -2275,7 +2275,7 @@ impl Dispatcher {
                             false,
                             "read workflow graph for project",
                         )?;
-                        (eng, None)
+                        (eng, None, true)
                     }
                 };
                 if let (Some(name), Some(run)) = (p.workflow.as_deref(), run_opt.as_ref()) {
@@ -2303,10 +2303,18 @@ impl Dispatcher {
                 let wf = if let Some(run) = run_opt.as_ref() {
                     if let Some(recorded) = eng.workflow_for_run(&run.id) {
                         recorded
-                    } else {
+                    } else if repo_available {
                         eng.workflows()
                             .get_scoped(&workflow_name, None, !auth.remote)?
                             .1
+                    } else {
+                        return Err(ProtocolError::not_found(
+                            "workflow",
+                            &format!(
+                                "recorded workflow blob for run `{}` is unavailable and owning repository is unregistered",
+                                run.id.as_str()
+                            ),
+                        ));
                     }
                 } else {
                     eng.workflows()
@@ -3340,14 +3348,11 @@ impl Dispatcher {
                     )?;
                     if !repo_available {
                         return to_val(AckResult {
-                            ok: true,
-                            detail: Some(
-                                serde_json::json!([format!(
-                                    "unresolved pack provenance for run `{}`: owning project repository is no longer registered or accessible",
-                                    run_id.as_str()
-                                )])
-                                .to_string(),
-                            ),
+                            ok: false,
+                            detail: Some(format!(
+                                "unresolved pack provenance for run `{}`: owning project repository is no longer registered or accessible",
+                                run_id.as_str()
+                            )),
                         });
                     }
                     let run = eng.get_run(run_id)?;
@@ -4679,14 +4684,34 @@ impl Dispatcher {
             }
             "schedule.remove" => {
                 let p: ScheduleNameParams = parse_params(params)?;
-                let target_proj = self
-                    .schedules
-                    .get_owner(&p.name)?
-                    .or(p.project)
-                    .unwrap_or_else(|| "default".to_string());
-                require_project_access(auth, &target_proj, "remove schedule for project")?;
-                self.schedules
-                    .remove_scoped(&p.name, auth.project.as_deref())?;
+                let explicit_proj = p
+                    .project
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(req_proj) = explicit_proj {
+                    require_project_access(auth, req_proj, "remove schedule for project")?;
+                }
+                let owner_opt = self.schedules.get_owner(&p.name)?;
+                let target_proj = owner_opt.as_deref().or(explicit_proj).unwrap_or("default");
+                require_project_access(auth, target_proj, "remove schedule for project")?;
+                if let (Some(req_proj), Some(owner)) = (explicit_proj, owner_opt.as_deref()) {
+                    if owner != req_proj {
+                        return Err(ProtocolError::conflict(
+                            "schedule_project_mismatch",
+                            json!({
+                                "schedule": p.name,
+                                "requested_project": req_proj,
+                            }),
+                            format!(
+                                "schedule `{}` does not belong to project `{req_proj}`",
+                                p.name
+                            ),
+                        ));
+                    }
+                }
+                let scope_constraint = auth.project.as_deref().or(explicit_proj);
+                self.schedules.remove_scoped(&p.name, scope_constraint)?;
                 to_val(AckResult {
                     ok: true,
                     detail: Some(p.name),
@@ -4694,17 +4719,37 @@ impl Dispatcher {
             }
             "schedule.fire" => {
                 let p: ScheduleFireParams = parse_params(params)?;
+                let explicit_proj = p
+                    .project
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(req_proj) = explicit_proj {
+                    require_project_access(auth, req_proj, "fire schedule for project")?;
+                }
                 let owner_opt = self.schedules.get_owner(&p.name)?;
-                let target_proj = owner_opt
-                    .clone()
-                    .or(p.project.clone())
-                    .unwrap_or_else(|| "default".to_string());
-                require_project_access(auth, &target_proj, "fire schedule for project")?;
+                let target_proj = owner_opt.as_deref().or(explicit_proj).unwrap_or("default");
+                require_project_access(auth, target_proj, "fire schedule for project")?;
+                if let (Some(req_proj), Some(owner)) = (explicit_proj, owner_opt.as_deref()) {
+                    if owner != req_proj {
+                        return Err(ProtocolError::conflict(
+                            "schedule_project_mismatch",
+                            json!({
+                                "schedule": p.name,
+                                "requested_project": req_proj,
+                            }),
+                            format!(
+                                "schedule `{}` does not belong to project `{req_proj}`",
+                                p.name
+                            ),
+                        ));
+                    }
+                }
                 let allowed_project = auth
                     .project
                     .as_deref()
-                    .or(owner_opt.as_deref())
-                    .or(p.project.as_deref());
+                    .or(explicit_proj)
+                    .or(owner_opt.as_deref());
                 let fire_at_ms = p.fire_at_ms.unwrap_or_else(now_epoch_ms);
                 let res = self
                     .fire_schedule_slot_scoped(
@@ -5284,10 +5329,58 @@ impl Dispatcher {
                 if let Some(ref rid) = p.run_id {
                     self.require_run_project_access(auth, rid, "claim worker lease for run")?;
                 }
-                to_val(
-                    self.engine
-                        .worker_claim_scoped(&p, auth.project.as_deref())?,
-                )
+                let mut per_project_limits: BTreeMap<String, u32> = BTreeMap::new();
+                if let Some(ref rid) = p.run_id {
+                    let raw_proj = self
+                        .engine
+                        .store_arc()
+                        .get_run_project(rid.as_str())
+                        .ok()
+                        .flatten();
+                    let owner = match raw_proj.as_deref() {
+                        Some(proj)
+                            if !proj.trim().is_empty() && proj != "01J00000000000000000000000" =>
+                        {
+                            proj.to_string()
+                        }
+                        _ => "default".to_string(),
+                    };
+                    if let Ok(eng) = self.engine_for_project(&owner) {
+                        let limit = eng.load_config().limits.max_concurrent_runs_per_repo.max(1);
+                        per_project_limits.insert(owner, limit);
+                    }
+                } else {
+                    let queued = self
+                        .engine
+                        .store_arc()
+                        .list_worker_queue(p.pool.as_deref())
+                        .unwrap_or_default();
+                    let mut candidate_projects: BTreeSet<String> = BTreeSet::new();
+                    for row in queued {
+                        let norm = if row.project_id.trim().is_empty()
+                            || row.project_id == "01J00000000000000000000000"
+                        {
+                            "default".to_string()
+                        } else {
+                            row.project_id
+                        };
+                        if auth.project.as_deref().is_none_or(|scoped| scoped == norm) {
+                            candidate_projects.insert(norm);
+                        }
+                    }
+                    for proj in candidate_projects {
+                        if let Ok(eng) = self.engine_for_project(&proj) {
+                            let limit =
+                                eng.load_config().limits.max_concurrent_runs_per_repo.max(1);
+                            per_project_limits.insert(proj, limit);
+                        }
+                    }
+                }
+                to_val(self.engine.worker_claim_scoped_with_limits(
+                    &p,
+                    auth.project.as_deref(),
+                    &per_project_limits,
+                )?)
             }
             "worker.heartbeat" => {
                 let p: WorkerHeartbeatParams = parse_params(params)?;
@@ -6703,14 +6796,29 @@ impl Dispatcher {
                 ScheduleOverlap::Allow => {}
             }
         }
-        self.start_scheduled_run(&entry, fire_at_ms, actor, remote)
-            .await
+        let candidate_id = self.engine.allocate_run_id();
+        let reserved_raw =
+            self.schedules
+                .reserve_firing_run(name, fire_at_ms, candidate_id.as_str())?;
+        let reserved_run_id = RunId::parse(&reserved_raw)
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("run_id"), e.to_string()))?;
+        self.start_scheduled_run(
+            &entry,
+            schedule_generation,
+            fire_at_ms,
+            reserved_run_id,
+            actor,
+            remote,
+        )
+        .await
     }
 
     async fn start_scheduled_run(
         &self,
         entry: &yunta_protocol::methods::ScheduleEntry,
+        schedule_generation: i64,
         fire_at_ms: i64,
+        reserved_run_id: RunId,
         actor: Actor,
         remote: bool,
     ) -> Result<ScheduleFireResult, ProtocolError> {
@@ -6743,11 +6851,21 @@ impl Dispatcher {
             base: None,
             with_changes: false,
             runners: BTreeMap::new(),
-            idempotency_key: Some(format!("schedule:{}@{fire_at_ms}", entry.name)),
+            idempotency_key: Some(format!(
+                "{}schedule:{}:g{schedule_generation}@{fire_at_ms}",
+                yunta_engine::engine::INTERNAL_IDEMPOTENCY_PREFIX,
+                entry.name
+            )),
             project: Some(project_id.to_string()),
         };
         match target_eng
-            .start_run_for_project_scoped(&req, Some(project_id), actor, !remote)
+            .start_scheduled_run_with_reserved_id(
+                &req,
+                Some(project_id),
+                actor,
+                !remote,
+                reserved_run_id,
+            )
             .await
         {
             Ok(run) => {
@@ -6784,7 +6902,8 @@ impl Dispatcher {
         let is_remote = self.is_remote_server.load(Ordering::Acquire);
 
         // 1. Drain any deferred `overlap: queue` slots whose workflow is now idle, verifying
-        //    authoritative project ownership and schedule generation before starting any run.
+        //    authoritative project ownership and schedule generation and durably reserving an
+        //    exactly-once `RunId` in `schedule_firings` before starting any run.
         if let Ok(queued) = self.schedules.list_queued_slots() {
             for slot in queued {
                 let Ok(maybe_entry) = self.schedules.get_with_generation(&slot.schedule_name)
@@ -6828,10 +6947,33 @@ impl Dispatcher {
                 if has_live {
                     continue;
                 }
+                let candidate_id = self.engine.allocate_run_id();
+                let reserved_id = match self.schedules.reserve_deferred_firing(
+                    slot.id,
+                    &slot.schedule_name,
+                    &owner_project,
+                    current_generation,
+                    slot.fire_at_ms,
+                    candidate_id.as_str(),
+                ) {
+                    Ok(yunta_store::server_state::DeferredScheduleReservation::Reserved(rid)) => {
+                        match RunId::parse(&rid) {
+                            Ok(parsed) => parsed,
+                            Err(_) => continue,
+                        }
+                    }
+                    Ok(
+                        yunta_store::server_state::DeferredScheduleReservation::AlreadyStarted(_)
+                        | yunta_store::server_state::DeferredScheduleReservation::Stale,
+                    )
+                    | Err(_) => continue,
+                };
                 match self
                     .start_scheduled_run(
                         &entry,
+                        current_generation,
                         slot.fire_at_ms,
+                        reserved_id,
                         Actor::schedule(&entry.name),
                         is_remote,
                     )
@@ -6849,7 +6991,8 @@ impl Dispatcher {
                         let _ = self.schedules.delete_queued_slot(slot.id);
                     }
                     Err(_) => {
-                        // Retain queued slot so transient policy/capacity failures retry on a later tick.
+                        // Retain queued slot and reserved `run_id` so transient failures retry
+                        // cleanly without creating a duplicate run.
                     }
                 }
             }
@@ -7149,6 +7292,8 @@ impl Dispatcher {
             if matches!(
                 item.state,
                 yunta_domain::merge_queue::MergeQueueItemState::Queued
+                    | yunta_domain::merge_queue::MergeQueueItemState::Syncing
+                    | yunta_domain::merge_queue::MergeQueueItemState::Rejudging
                     | yunta_domain::merge_queue::MergeQueueItemState::Repairing
                     | yunta_domain::merge_queue::MergeQueueItemState::AwaitingReapproval
             ) {
@@ -7189,6 +7334,7 @@ impl Dispatcher {
                 }
                 Ok(None) => {
                     if watcher_changed {
+                        self.outbox.notify_deliveries();
                         self.publish_merge_queue_change(Some(proj.as_str()));
                     }
                     // This project's queue is waiting (e.g. Repairing or AwaitingReapproval) or locked;
@@ -7357,6 +7503,7 @@ impl Dispatcher {
                 } else {
                     Some(run_state.head_commit.clone())
                 };
+                let recorded_pr_num = pr_opened.as_ref().map(|(num, _)| *num);
                 let tracked_merge = self
                     .engine
                     .store_arc()
@@ -7364,7 +7511,11 @@ impl Dispatcher {
                     .ok()
                     .and_then(|prs| {
                         prs.into_iter()
-                            .find(|p| p.run_id == *run_id_raw && p.merge_sha.is_some())
+                            .find(|p| {
+                                p.run_id == *run_id_raw
+                                    && p.merge_sha.is_some()
+                                    && recorded_pr_num.is_none_or(|num| p.pr_number == num)
+                            })
                             .and_then(|p| p.merge_sha)
                     })
                     .or_else(|| {
@@ -7375,7 +7526,13 @@ impl Dispatcher {
                             .and_then(|items| {
                                 items
                                     .into_iter()
-                                    .find(|i| i.run_id == *run_id_raw && i.merge_sha.is_some())
+                                    .find(|i| {
+                                        i.run_id == *run_id_raw
+                                            && i.state
+                                                == yunta_domain::merge_queue::MergeQueueItemState::Merged
+                                            && i.merge_sha.is_some()
+                                            && recorded_pr_num.is_none_or(|num| i.pr_number == num)
+                                    })
                                     .and_then(|i| i.merge_sha)
                             })
                     });
@@ -8577,8 +8734,23 @@ fn check_draft_lease_sync(spec: &WorkflowDraftCommitSpec) -> Result<(), Protocol
 fn publish_workflow_draft_branch_commit_sync(
     spec: &WorkflowDraftCommitSpec,
 ) -> Result<Option<String>, ProtocolError> {
-    if !spec.repo_root.join(".git").exists() || spec.git.rev_parse(&spec.repo_root, "HEAD").is_err()
+    let tracked_commit_present = spec
+        .existing_draft
+        .as_ref()
+        .is_some_and(|d| !d.head_sha.trim().is_empty() || !d.pending_head_sha.trim().is_empty());
+    if !spec.repo_root.join(".git").exists()
+        || spec
+            .git
+            .rev_parse(&spec.repo_root, "HEAD^{commit}")
+            .is_err()
     {
+        if tracked_commit_present {
+            return Err(ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("git_unavailable"),
+                "cannot update commit-tracked workflow draft while Git metadata or HEAD commit is unavailable",
+            ));
+        }
         return Ok(None);
     }
     let has_remote = spec

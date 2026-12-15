@@ -662,6 +662,21 @@ nodes:
         ..yunta_domain::merge_queue::MergeQueueConfig::default()
     };
     let _ = engine.set_merge_queue_config(mq_cfg);
+    forge.seed_pull_request(yunta_forge::port::PullRequestRecord {
+        number: 42,
+        url: "https://example.invalid/org/repo/pull/42".into(),
+        head_branch: "nonexistent-mq-policy-branch".into(),
+        base_branch: "main".into(),
+        head_sha: head_sha.clone(),
+        title: "Merge repair policy test PR".into(),
+        body: "seed".into(),
+        state: yunta_forge::port::PullRequestState::Open,
+        draft: false,
+        approved_head_sha: None,
+        approved_by: None,
+        is_fork: false,
+        merge_commit_sha: None,
+    });
     let _enqueued = call_rpc(
         &disp,
         &local_admin(),

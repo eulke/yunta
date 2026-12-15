@@ -101,17 +101,39 @@ pub fn select_next_wfq(
     active_per_project: &BTreeMap<String, u32>,
     max_concurrent_per_repo: u32,
 ) -> Option<usize> {
+    select_next_wfq_with_limits(
+        queue,
+        active_per_project,
+        &BTreeMap::new(),
+        max_concurrent_per_repo,
+    )
+}
+
+/// Variant of [`select_next_wfq`] supporting per-project effective concurrency limits
+/// (`per_project_limits`), falling back to `default_max_concurrent_per_repo` when a project
+/// has no override entry.
+pub fn select_next_wfq_with_limits(
+    queue: &[PoolQueueEntry],
+    active_per_project: &BTreeMap<String, u32>,
+    per_project_limits: &BTreeMap<String, u32>,
+    default_max_concurrent_per_repo: u32,
+) -> Option<usize> {
     let mut best: Option<(usize, (u32, QueuePriority, i64))> = None;
     for (idx, entry) in queue.iter().enumerate() {
         let active = active_per_project
             .get(&entry.project_id)
             .copied()
             .unwrap_or(0);
+        let base_cap = per_project_limits
+            .get(&entry.project_id)
+            .copied()
+            .unwrap_or(default_max_concurrent_per_repo)
+            .max(1);
         let burst = u32::from(
             entry.priority == QueuePriority::Urgent
                 || (entry.priority == QueuePriority::High && entry.is_merge_repair),
         );
-        let cap = max_concurrent_per_repo.saturating_add(burst);
+        let cap = base_cap.saturating_add(burst);
         if active >= cap {
             continue;
         }

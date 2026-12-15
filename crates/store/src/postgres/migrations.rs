@@ -557,6 +557,22 @@ WHERE schedule_generation = 0
       WHERE schedules.id = schedule_queue.schedule_name
         AND schedules.project_id = 'default'
   );
+
+UPDATE incidents
+SET fingerprint = 'proj:' || COALESCE(
+    NULLIF(NULLIF((SELECT rs.project_id FROM run_starters rs WHERE rs.run_id = incidents.active_run_id), ''), '01J00000000000000000000000'),
+    'default'
+) || ':' || fingerprint
+WHERE fingerprint NOT LIKE 'proj:%'
+  AND active_run_id IS NOT NULL
+  AND EXISTS (SELECT 1 FROM run_starters rs WHERE rs.run_id = incidents.active_run_id)
+  AND NOT EXISTS (
+      SELECT 1 FROM incidents i2
+      WHERE i2.fingerprint = 'proj:' || COALESCE(
+          NULLIF(NULLIF((SELECT rs.project_id FROM run_starters rs WHERE rs.run_id = incidents.active_run_id), ''), '01J00000000000000000000000'),
+          'default'
+      ) || ':' || incidents.fingerprint
+  );
 "#;
 
 const POSTGRES_MIGRATIONS: &[(u32, &str)] = &[
@@ -997,7 +1013,7 @@ mod tests {
             ),
             (
                 5u32,
-                "9a5e4fc979296db2cf6cfcbf5550a0e9d747c19478f057264bf01861aff4b598",
+                "01ebe1059c6e45b46b57119a77a613143bf1425dd84780418db714f57bfb302c",
             ),
         ];
         assert_eq!(POSTGRES_MIGRATIONS.len(), expected.len());

@@ -317,6 +317,12 @@ impl PostgresStore {
             let mut client = get_client(&pool).await?;
             let tx = client.transaction().await.map_err(pg_err)?;
             tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('yunta_worker_claim'), 0)",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+            tx.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended($1, 2))",
                 &[&rid],
             )
@@ -360,6 +366,317 @@ impl PostgresStore {
                 run_id: rid,
                 worker_id: wid,
                 lease_epoch: u64::try_from(epoch_i).unwrap_or(1),
+            }))
+        })
+    }
+
+    /// Atomically removes an explicitly requested `run_id` from `worker_queue` (if queued) and
+    /// claims its lease in `worker_leases` inside one PostgreSQL transaction.
+    pub fn claim_explicit_queued_run_atomic(
+        &self,
+        run_id: &str,
+        worker_id: &str,
+        leased_at_ms: i64,
+        allow_steal_active: bool,
+        max_concurrent_for_project: Option<u32>,
+    ) -> Result<crate::traits::ExplicitClaimOutcome, StoreError> {
+        let pool = self.pool();
+        let rid = run_id.to_string();
+        let wid = worker_id.to_string();
+        self.block_on(async move {
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('yunta_worker_claim'), 0)",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 2))",
+                &[&rid],
+            )
+            .await
+            .map_err(pg_err)?;
+            let existing = tx
+                .query_opt(
+                    "SELECT active, source_bundle_digest, base_sha, work_spec_json
+                     FROM worker_leases WHERE run_id = $1 FOR UPDATE",
+                    &[&rid],
+                )
+                .await
+                .map_err(pg_err)?;
+            let was_active = existing.as_ref().is_some_and(|row| row.get::<_, bool>(0));
+            if !allow_steal_active && was_active {
+                return Ok(crate::traits::ExplicitClaimOutcome::AlreadyLeased);
+            }
+            let queued_peek = tx
+                .query_opt(
+                    "SELECT project_id, source_bundle_digest, base_sha, work_spec_json
+                     FROM worker_queue WHERE run_id = $1",
+                    &[&rid],
+                )
+                .await
+                .map_err(pg_err)?;
+            let starter_row = tx
+                .query_opt(
+                    "SELECT project_id FROM run_starters WHERE run_id = $1",
+                    &[&rid],
+                )
+                .await
+                .map_err(pg_err)?;
+            let starter_proj: Option<String> = starter_row.map(|r| r.get(0));
+            let queued_proj: Option<String> = queued_peek.as_ref().map(|r| r.get(0));
+            let project_id = starter_proj
+                .as_deref()
+                .or(queued_proj.as_deref())
+                .map(crate::sqlite::normalize_incident_project)
+                .unwrap_or("default")
+                .to_string();
+            if let Some(limit) = max_concurrent_for_project {
+                if !was_active {
+                    let active_row = tx
+                        .query_one(
+                            "SELECT COUNT(*)
+                             FROM worker_leases wl
+                             LEFT JOIN run_starters rs ON rs.run_id = wl.run_id
+                             WHERE wl.active = TRUE
+                               AND COALESCE(NULLIF(NULLIF(rs.project_id, ''), '01J00000000000000000000000'), 'default') = $1",
+                            &[&project_id],
+                        )
+                        .await
+                        .map_err(pg_err)?;
+                    let active_i64: i64 = active_row.get(0);
+                    let active = u32::try_from(active_i64).unwrap_or(u32::MAX);
+                    if active >= limit.max(1) {
+                        return Ok(
+                            crate::traits::ExplicitClaimOutcome::ProjectConcurrencyLimitReached {
+                                project_id,
+                                active,
+                                limit: limit.max(1),
+                            },
+                        );
+                    }
+                }
+            }
+            if queued_peek.is_some() {
+                tx.execute("DELETE FROM worker_queue WHERE run_id = $1", &[&rid])
+                    .await
+                    .map_err(pg_err)?;
+            }
+            let q_bundle: Option<String> = queued_peek.as_ref().and_then(|r| r.get(1));
+            let q_base: Option<String> = queued_peek.as_ref().and_then(|r| r.get(2));
+            let q_spec: Option<String> = queued_peek.as_ref().and_then(|r| r.get(3));
+            let e_bundle: Option<String> = existing.as_ref().and_then(|r| r.get(1));
+            let e_base: Option<String> = existing.as_ref().and_then(|r| r.get(2));
+            let e_spec: Option<String> = existing.as_ref().and_then(|r| r.get(3));
+            let bundle_s = q_bundle.or(e_bundle);
+            let base_sha = q_base.or(e_base);
+            let work_spec_json = q_spec.or(e_spec);
+            let source_bundle_digest = match bundle_s.as_deref() {
+                Some(s) => Some(Digest::parse(s)?),
+                None => None,
+            };
+            let row = tx
+                .query_one(
+                    "INSERT INTO worker_leases
+                     (run_id, worker_id, lease_epoch, active, source_bundle_digest, base_sha, work_spec_json, leased_at_ms, last_heartbeat_ms)
+                     VALUES ($1, $2, 1, TRUE, $3, $4, $5, $6, $6)
+                     ON CONFLICT (run_id) DO UPDATE SET
+                       worker_id = EXCLUDED.worker_id,
+                       lease_epoch = worker_leases.lease_epoch + 1,
+                       active = TRUE,
+                       source_bundle_digest = COALESCE(EXCLUDED.source_bundle_digest, worker_leases.source_bundle_digest),
+                       base_sha = COALESCE(EXCLUDED.base_sha, worker_leases.base_sha),
+                       work_spec_json = COALESCE(EXCLUDED.work_spec_json, worker_leases.work_spec_json),
+                       leased_at_ms = EXCLUDED.leased_at_ms,
+                       last_heartbeat_ms = EXCLUDED.last_heartbeat_ms
+                     RETURNING lease_epoch",
+                    &[&rid, &wid, &bundle_s, &base_sha, &work_spec_json, &leased_at_ms],
+                )
+                .await
+                .map_err(pg_err)?;
+            tx.commit().await.map_err(pg_err)?;
+            let epoch_i: i64 = row.get(0);
+            Ok(crate::traits::ExplicitClaimOutcome::Claimed(
+                crate::traits::ClaimedQueuedRun {
+                    run_id: rid.clone(),
+                    project_id,
+                    lease: WorkerLeaseRecord {
+                        run_id: rid,
+                        worker_id: wid,
+                        lease_epoch: u64::try_from(epoch_i).unwrap_or(1),
+                    },
+                    source_bundle_digest,
+                    base_sha,
+                    work_spec_json,
+                },
+            ))
+        })
+    }
+
+    /// Atomically evaluates per-project concurrency limits + WFQ selection, removes the selected
+    /// run from `worker_queue`, and inserts its active lease in `worker_leases` inside one
+    /// PostgreSQL transaction serialized per pool via advisory transaction lock.
+    pub fn claim_next_queued_run_atomic(
+        &self,
+        pool_name: &str,
+        project_scope: Option<&str>,
+        worker_id: &str,
+        leased_at_ms: i64,
+        per_project_limits: &std::collections::BTreeMap<String, u32>,
+        default_max_concurrent: u32,
+    ) -> Result<Option<crate::traits::ClaimedQueuedRun>, StoreError> {
+        let pool = self.pool();
+        let p_name = pool_name.to_string();
+        let scope = project_scope.map(String::from);
+        let wid = worker_id.to_string();
+        let limits = per_project_limits.clone();
+        self.block_on(async move {
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('yunta_worker_claim'), 0)",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+            let rows = tx
+                .query(
+                    "SELECT wq.run_id, wq.project_id, wq.pool, wq.priority, wq.enqueued_at_ms,
+                            wq.is_merge_repair, wq.source_bundle_digest, wq.base_sha, wq.work_spec_json,
+                            wl.source_bundle_digest, wl.base_sha, wl.work_spec_json
+                     FROM worker_queue wq
+                     LEFT JOIN worker_leases wl ON wl.run_id = wq.run_id
+                     WHERE wq.pool = $1 AND COALESCE(wl.active, FALSE) = FALSE
+                     ORDER BY wq.enqueued_at_ms ASC",
+                    &[&p_name],
+                )
+                .await
+                .map_err(pg_err)?;
+            let mut candidates = Vec::new();
+            for r in rows {
+                let raw_proj: String = r.get(1);
+                let norm_proj = crate::sqlite::normalize_incident_project(&raw_proj).to_string();
+                if let Some(ref sc) = scope {
+                    if &norm_proj != sc {
+                        continue;
+                    }
+                }
+                let prio_s: String = r.get(3);
+                let priority: yunta_domain::cluster::QueuePriority = serde_json::from_str(&prio_s)?;
+                let run_id: String = r.get(0);
+                let pool_col: String = r.get(2);
+                let enqueued_at_ms: i64 = r.get(4);
+                let is_merge_repair: bool = r.get(5);
+                let q_bundle: Option<String> = r.get(6);
+                let q_base: Option<String> = r.get(7);
+                let q_spec: Option<String> = r.get(8);
+                let e_bundle: Option<String> = r.get(9);
+                let e_base: Option<String> = r.get(10);
+                let e_spec: Option<String> = r.get(11);
+                candidates.push((
+                    norm_proj,
+                    priority,
+                    run_id,
+                    pool_col,
+                    enqueued_at_ms,
+                    is_merge_repair,
+                    q_bundle.or(e_bundle),
+                    q_base.or(e_base),
+                    q_spec.or(e_spec),
+                ));
+            }
+            if candidates.is_empty() {
+                return Ok(None);
+            }
+            let active_rows = tx
+                .query(
+                    "SELECT COALESCE(NULLIF(NULLIF(rs.project_id, ''), '01J00000000000000000000000'), 'default'), COUNT(*)
+                     FROM worker_leases wl
+                     LEFT JOIN run_starters rs ON rs.run_id = wl.run_id
+                     WHERE wl.active = TRUE
+                     GROUP BY 1",
+                    &[],
+                )
+                .await
+                .map_err(pg_err)?;
+            let mut active_per_project: std::collections::BTreeMap<String, u32> =
+                std::collections::BTreeMap::new();
+            for ar in active_rows {
+                let proj: String = ar.get(0);
+                let cnt: i64 = ar.get(1);
+                active_per_project.insert(proj, u32::try_from(cnt).unwrap_or(u32::MAX));
+            }
+            let entries: Vec<yunta_domain::cluster::PoolQueueEntry> = candidates
+                .iter()
+                .map(|c| yunta_domain::cluster::PoolQueueEntry {
+                    run_id: c.2.clone(),
+                    project_id: c.0.clone(),
+                    pool: c.3.clone(),
+                    priority: c.1,
+                    enqueued_at_ms: c.4,
+                    is_merge_repair: c.5,
+                })
+                .collect();
+            let Some(best_idx) = yunta_domain::cluster::select_next_wfq_with_limits(
+                &entries,
+                &active_per_project,
+                &limits,
+                default_max_concurrent,
+            ) else {
+                return Ok(None);
+            };
+            let Some((chosen_proj, _, rid, _, _, _, bundle_s, base_sha, work_spec_json)) =
+                candidates.into_iter().nth(best_idx)
+            else {
+                return Ok(None);
+            };
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 2))",
+                &[&rid],
+            )
+            .await
+            .map_err(pg_err)?;
+            tx.execute("DELETE FROM worker_queue WHERE run_id = $1", &[&rid])
+                .await
+                .map_err(pg_err)?;
+            let source_bundle_digest = match bundle_s.as_deref() {
+                Some(s) => Some(Digest::parse(s)?),
+                None => None,
+            };
+            let row = tx
+                .query_one(
+                    "INSERT INTO worker_leases
+                     (run_id, worker_id, lease_epoch, active, source_bundle_digest, base_sha, work_spec_json, leased_at_ms, last_heartbeat_ms)
+                     VALUES ($1, $2, 1, TRUE, $3, $4, $5, $6, $6)
+                     ON CONFLICT (run_id) DO UPDATE SET
+                       worker_id = EXCLUDED.worker_id,
+                       lease_epoch = worker_leases.lease_epoch + 1,
+                       active = TRUE,
+                       source_bundle_digest = COALESCE(EXCLUDED.source_bundle_digest, worker_leases.source_bundle_digest),
+                       base_sha = COALESCE(EXCLUDED.base_sha, worker_leases.base_sha),
+                       work_spec_json = COALESCE(EXCLUDED.work_spec_json, worker_leases.work_spec_json),
+                       leased_at_ms = EXCLUDED.leased_at_ms,
+                       last_heartbeat_ms = EXCLUDED.last_heartbeat_ms
+                     RETURNING lease_epoch",
+                    &[&rid, &wid, &bundle_s, &base_sha, &work_spec_json, &leased_at_ms],
+                )
+                .await
+                .map_err(pg_err)?;
+            tx.commit().await.map_err(pg_err)?;
+            let epoch_i: i64 = row.get(0);
+            Ok(Some(crate::traits::ClaimedQueuedRun {
+                run_id: rid.clone(),
+                project_id: chosen_proj,
+                lease: WorkerLeaseRecord {
+                    run_id: rid,
+                    worker_id: wid,
+                    lease_epoch: u64::try_from(epoch_i).unwrap_or(1),
+                },
+                source_bundle_digest,
+                base_sha,
+                work_spec_json,
             }))
         })
     }

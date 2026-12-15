@@ -133,6 +133,14 @@ impl PostgresStore {
         self.block_on(async move {
             let mut client = get_client(&pool).await?;
             let tx = client.transaction().await.map_err(pg_err)?;
+            // Serialize concurrent creation, reassignment, deletion, and slot claims per schedule
+            // name even when the row does not yet exist (`SELECT ... FOR UPDATE` cannot lock absent rows).
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('yunta_schedule'), hashtext($1))",
+                &[&n],
+            )
+            .await
+            .map_err(pg_err)?;
             let existing = tx
                 .query_opt(
                     "SELECT project_id, spec_json, generation FROM schedules WHERE id = $1 FOR UPDATE",
@@ -192,6 +200,12 @@ impl PostgresStore {
         self.block_on(async move {
             let mut client = get_client(&pool).await?;
             let tx = client.transaction().await.map_err(pg_err)?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('yunta_schedule'), hashtext($1))",
+                &[&n],
+            )
+            .await
+            .map_err(pg_err)?;
             tx.execute("DELETE FROM schedule_queue WHERE schedule_name = $1", &[&n])
                 .await
                 .map_err(pg_err)?;
@@ -217,24 +231,27 @@ impl PostgresStore {
         self.block_on(async move {
             let mut client = get_client(&pool).await?;
             let tx = client.transaction().await.map_err(pg_err)?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('yunta_schedule'), hashtext($1))",
+                &[&n],
+            )
+            .await
+            .map_err(pg_err)?;
+            let existing_owner: Option<String> = tx
+                .query_opt(
+                    "SELECT project_id FROM schedules WHERE id = $1 FOR UPDATE",
+                    &[&n],
+                )
+                .await
+                .map_err(pg_err)?
+                .map(|r| r.get(0));
             if let Some(ref req_proj) = allowed {
-                let row = tx
-                    .query_opt(
-                        "SELECT project_id FROM schedules WHERE id = $1 FOR UPDATE",
-                        &[&n],
-                    )
-                    .await
-                    .map_err(pg_err)?;
-                if let Some(r) = row {
-                    let owner: String = r.get(0);
-                    if &owner != req_proj {
-                        return Ok(Err(owner));
+                if let Some(ref owner) = existing_owner {
+                    if owner != req_proj {
+                        return Ok(Err(owner.clone()));
                     }
                 }
             }
-            tx.execute("DELETE FROM schedule_queue WHERE schedule_name = $1", &[&n])
-                .await
-                .map_err(pg_err)?;
             let changed = tx
                 .execute(
                     "DELETE FROM schedules WHERE id = $1 AND ($2::TEXT IS NULL OR project_id = $2)",
@@ -242,6 +259,11 @@ impl PostgresStore {
                 )
                 .await
                 .map_err(pg_err)?;
+            if changed > 0 || (allowed.is_none() && existing_owner.is_none()) {
+                tx.execute("DELETE FROM schedule_queue WHERE schedule_name = $1", &[&n])
+                    .await
+                    .map_err(pg_err)?;
+            }
             tx.commit().await.map_err(pg_err)?;
             Ok(Ok(changed > 0))
         })
@@ -290,6 +312,12 @@ impl PostgresStore {
         self.block_on(async move {
             let mut client = get_client(&pool).await?;
             let tx = client.transaction().await.map_err(pg_err)?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('yunta_schedule'), hashtext($1))",
+                &[&n],
+            )
+            .await
+            .map_err(pg_err)?;
             let row = tx
                 .query_opt(
                     "SELECT project_id, spec_json, generation FROM schedules WHERE id = $1 FOR UPDATE",
@@ -345,7 +373,8 @@ impl PostgresStore {
         })
     }
 
-    /// Records the created `run_id` and status for a claimed firing slot.
+    /// Records the created `run_id` and status for a claimed firing slot, preserving any
+    /// previously reserved `run_id` when `run_id` is `None`.
     pub fn record_schedule_firing_run(
         &self,
         schedule_name: &str,
@@ -361,7 +390,7 @@ impl PostgresStore {
             let client = get_client(&pool).await?;
             let stmt = client
                 .prepare_cached(
-                    "UPDATE schedule_firings SET run_id = $1, status = $2
+                    "UPDATE schedule_firings SET run_id = COALESCE($1, run_id), status = $2
                      WHERE schedule_name = $3 AND fire_at_ms = $4",
                 )
                 .await
@@ -371,6 +400,176 @@ impl PostgresStore {
                 .await
                 .map_err(pg_err)?;
             Ok(())
+        })
+    }
+
+    /// Durably binds a deterministic `run_id` to a claimed `(schedule_name, fire_at_ms)` firing
+    /// before starting the run, returning any previously bound `run_id` for idempotent recovery.
+    pub fn reserve_schedule_firing_run(
+        &self,
+        schedule_name: &str,
+        fire_at_ms: i64,
+        candidate_run_id: &str,
+    ) -> Result<String, StoreError> {
+        let pool = self.pool();
+        let n = schedule_name.to_string();
+        let cand = candidate_run_id.to_string();
+        self.block_on(async move {
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('yunta_schedule'), hashtext($1))",
+                &[&n],
+            )
+            .await
+            .map_err(pg_err)?;
+            let existing = tx
+                .query_opt(
+                    "SELECT run_id FROM schedule_firings WHERE schedule_name = $1 AND fire_at_ms = $2::BIGINT FOR UPDATE",
+                    &[&n, &fire_at_ms],
+                )
+                .await
+                .map_err(pg_err)?;
+            if let Some(row) = existing {
+                let rid: Option<String> = row.get(0);
+                if let Some(rid) = rid.filter(|s| !s.trim().is_empty()) {
+                    tx.commit().await.map_err(pg_err)?;
+                    return Ok(rid);
+                }
+            }
+            let row = tx
+                .query_one(
+                    "INSERT INTO schedule_firings (schedule_name, fire_at_ms, run_id, status)
+                     VALUES ($1, $2::BIGINT, $3, 'starting')
+                     ON CONFLICT (schedule_name, fire_at_ms) DO UPDATE SET
+                       run_id = COALESCE(schedule_firings.run_id, EXCLUDED.run_id),
+                       status = CASE WHEN schedule_firings.status = 'started' THEN 'started' ELSE 'starting' END
+                     RETURNING run_id",
+                    &[&n, &fire_at_ms, &cand],
+                )
+                .await
+                .map_err(pg_err)?;
+            let final_rid: String = row.get(0);
+            tx.commit().await.map_err(pg_err)?;
+            Ok(final_rid)
+        })
+    }
+
+    /// Atomically verifies `schedule_queue` slot ownership and generation, checks whether a
+    /// previously reserved run already exists in `runs`, and either prunes the completed slot
+    /// (`AlreadyStarted`) or reserves one durable `run_id` (`Reserved`) for exactly-once start.
+    pub fn reserve_deferred_schedule_firing(
+        &self,
+        slot_id: i64,
+        schedule_name: &str,
+        expected_project: &str,
+        expected_generation: i64,
+        fire_at_ms: i64,
+        candidate_run_id: &str,
+    ) -> Result<crate::server_state::DeferredScheduleReservation, StoreError> {
+        let pool = self.pool();
+        let n = schedule_name.to_string();
+        let proj = expected_project.to_string();
+        let cand = candidate_run_id.to_string();
+        self.block_on(async move {
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('yunta_schedule'), hashtext($1))",
+                &[&n],
+            )
+            .await
+            .map_err(pg_err)?;
+            let slot_row = tx
+                .query_opt(
+                    "SELECT schedule_name, project_id, schedule_generation, fire_at_ms
+                     FROM schedule_queue WHERE id = $1::BIGINT FOR UPDATE",
+                    &[&slot_id],
+                )
+                .await
+                .map_err(pg_err)?;
+            let Some(sr) = slot_row else {
+                return Ok(crate::server_state::DeferredScheduleReservation::Stale);
+            };
+            let s_name: String = sr.get(0);
+            let s_proj: String = sr.get(1);
+            let s_gen: i64 = sr.get(2);
+            let s_fire: i64 = sr.get(3);
+            if s_name != n || s_proj != proj || s_gen != expected_generation || s_fire != fire_at_ms
+            {
+                return Ok(crate::server_state::DeferredScheduleReservation::Stale);
+            }
+            let sched_matches = tx
+                .query_opt(
+                    "SELECT 1 FROM schedules WHERE id = $1 AND project_id = $2 AND generation = $3::BIGINT FOR SHARE",
+                    &[&n, &proj, &expected_generation],
+                )
+                .await
+                .map_err(pg_err)?;
+            if sched_matches.is_none() {
+                tx.execute("DELETE FROM schedule_queue WHERE id = $1::BIGINT", &[&slot_id])
+                    .await
+                    .map_err(pg_err)?;
+                tx.commit().await.map_err(pg_err)?;
+                return Ok(crate::server_state::DeferredScheduleReservation::Stale);
+            }
+            let firing = tx
+                .query_opt(
+                    "SELECT run_id, status FROM schedule_firings
+                     WHERE schedule_name = $1 AND fire_at_ms = $2::BIGINT FOR UPDATE",
+                    &[&n, &fire_at_ms],
+                )
+                .await
+                .map_err(pg_err)?;
+            if let Some(fr) = firing {
+                let existing_rid: Option<String> = fr.get(0);
+                let status: String = fr.get(1);
+                if let Some(existing_rid) = existing_rid.filter(|s| !s.trim().is_empty()) {
+                    let run_exists = tx
+                        .query_opt("SELECT 1 FROM runs WHERE run_id = $1", &[&existing_rid])
+                        .await
+                        .map_err(pg_err)?;
+                    if status == "started" || run_exists.is_some() {
+                        tx.execute(
+                            "UPDATE schedule_firings SET status = 'started'
+                             WHERE schedule_name = $1 AND fire_at_ms = $2::BIGINT",
+                            &[&n, &fire_at_ms],
+                        )
+                        .await
+                        .map_err(pg_err)?;
+                        tx.execute("DELETE FROM schedule_queue WHERE id = $1::BIGINT", &[&slot_id])
+                            .await
+                            .map_err(pg_err)?;
+                        tx.commit().await.map_err(pg_err)?;
+                        return Ok(
+                            crate::server_state::DeferredScheduleReservation::AlreadyStarted(
+                                existing_rid,
+                            ),
+                        );
+                    }
+                    tx.commit().await.map_err(pg_err)?;
+                    return Ok(crate::server_state::DeferredScheduleReservation::Reserved(
+                        existing_rid,
+                    ));
+                }
+            }
+            let row = tx
+                .query_one(
+                    "INSERT INTO schedule_firings (schedule_name, fire_at_ms, run_id, status)
+                     VALUES ($1, $2::BIGINT, $3, 'starting')
+                     ON CONFLICT (schedule_name, fire_at_ms) DO UPDATE SET
+                       run_id = COALESCE(schedule_firings.run_id, EXCLUDED.run_id),
+                       status = 'starting'
+                     RETURNING run_id",
+                    &[&n, &fire_at_ms, &cand],
+                )
+                .await
+                .map_err(pg_err)?;
+            let reserved_rid: String = row.get(0);
+            tx.commit().await.map_err(pg_err)?;
+            Ok(crate::server_state::DeferredScheduleReservation::Reserved(
+                reserved_rid,
+            ))
         })
     }
 
@@ -390,6 +589,12 @@ impl PostgresStore {
         self.block_on(async move {
             let mut client = get_client(&pool).await?;
             let tx = client.transaction().await.map_err(pg_err)?;
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('yunta_schedule'), hashtext($1))",
+                &[&n],
+            )
+            .await
+            .map_err(pg_err)?;
             let matches = tx
                 .query_opt(
                     "SELECT 1 FROM schedules WHERE id = $1 AND project_id = $2 AND generation = $3::BIGINT FOR SHARE",

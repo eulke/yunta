@@ -78,16 +78,27 @@ pub fn enqueue_item(
                 ));
             }
             MergeQueueItemState::Evicted => {
-                // Always preserve outstanding mandatory reapproval and prior approved SHA across
-                // re-enqueue independently of the caller-supplied SHA. A matching supplied SHA
-                // only determines the initial state; sync still re-verifies against the live forge
-                // head before rejudgment and merge.
-                if existing.requires_human_reapproval {
-                    inherited_requires_reapproval = true;
-                    inherited_approved_sha = existing.human_approved_sha;
-                }
+                // Always preserve both outstanding mandatory reapproval and prior approved SHA
+                // across re-enqueue independently of the caller-supplied SHA. A matching supplied
+                // SHA only determines the initial state; sync still re-verifies against the live
+                // forge head before rejudgment and merge.
+                inherited_requires_reapproval = existing.requires_human_reapproval;
+                inherited_approved_sha = existing.human_approved_sha;
             }
-            MergeQueueItemState::Merged => {}
+            MergeQueueItemState::Merged => {
+                return Err(ProtocolError::conflict(
+                    "merge_queue_invalid_state",
+                    serde_json::json!({
+                        "item_id": existing.item_id,
+                        "state": existing.state,
+                        "merge_sha": existing.merge_sha,
+                    }),
+                    format!(
+                        "PR #{} merge queue item `{}` is already merged and cannot be re-enqueued",
+                        params.pr_number, existing.item_id
+                    ),
+                ));
+            }
         }
     }
     let initial_state = if inherited_requires_reapproval
@@ -819,6 +830,141 @@ pub(crate) enum SyncOutcome {
     FencedOut,
 }
 
+/// Verifies authoritative forge pull request identity before enqueue, branch sync, repair
+/// publication, or strict merge so fork PRs, closed/merged PRs, retargeted bases, or missing
+/// forge lookups fail closed.
+pub(crate) fn verify_live_pr_for_queue_item(
+    forge: &dyn ForgePort,
+    pr_number: u64,
+    branch_name: &str,
+    target_branch: &str,
+    expected_head_sha: Option<&str>,
+) -> Result<yunta_forge::port::PullRequestRecord, ProtocolError> {
+    let live_pr = forge.get_pull_request(pr_number).map_err(|e| {
+        let (code, rule) = match e {
+            yunta_forge::port::ForgeError::NotFound { .. } => {
+                (ErrorCode::NotFound, "forge_pr_not_found")
+            }
+            yunta_forge::port::ForgeError::AuthRefused(_) => {
+                (ErrorCode::Refused, "forge_auth_refused")
+            }
+            yunta_forge::port::ForgeError::Conflict(_) => (ErrorCode::Conflict, "forge_pr_lookup"),
+            yunta_forge::port::ForgeError::Transport(_) => {
+                (ErrorCode::Unavailable, "forge_pr_lookup")
+            }
+        };
+        ProtocolError::new(code, Some(rule), e.to_string())
+    })?;
+    if live_pr.is_fork {
+        return Err(ProtocolError::refused(
+            "fork_pr_unsupported",
+            format!(
+                "PR #{pr_number} originates from a fork or unverifiable repository and is not supported by automated merge-queue operations"
+            ),
+        ));
+    }
+    if matches!(
+        live_pr.state,
+        yunta_forge::port::PullRequestState::Merged | yunta_forge::port::PullRequestState::Closed
+    ) {
+        let state_str = match live_pr.state {
+            yunta_forge::port::PullRequestState::Merged => "merged",
+            _ => "closed",
+        };
+        return Err(ProtocolError::refused(
+            "pr_not_open",
+            format!("PR #{pr_number} is already `{state_str}`"),
+        ));
+    }
+    if live_pr.head_branch != branch_name || live_pr.base_branch != target_branch {
+        return Err(ProtocolError::refused(
+            "pr_branch_mismatch",
+            format!(
+                "PR #{pr_number} is `{}` -> `{}` on forge, not `{branch_name}` -> `{target_branch}`",
+                live_pr.head_branch, live_pr.base_branch
+            ),
+        ));
+    }
+    if let Some(exp) = expected_head_sha {
+        if live_pr.head_sha != exp {
+            return Err(ProtocolError::new(
+                ErrorCode::Conflict,
+                Some("pr_head_mismatch"),
+                format!(
+                    "PR #{pr_number} head `{}` moved away from expected `{exp}`",
+                    live_pr.head_sha
+                ),
+            ));
+        }
+    }
+    Ok(live_pr)
+}
+
+/// Persists terminal merge evidence (`tracked_prs`, `Merged` audit entry, and `MergeQueueMerged`
+/// public event) before atomically transitioning `Rejudging -> Merged` so crashes between any
+/// step remain idempotently recoverable on the next watcher tick without duplicating events.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_merged_evidence_and_state(
+    store: &ControlStore,
+    item: &mut MergeQueueItem,
+    expected_rejudging_rev: i64,
+    synced_sha: &str,
+    merge_sha: &str,
+    receipt_digest: Option<&Digest>,
+    audit_detail: &str,
+    now: Timestamp,
+) -> Result<bool, ProtocolError> {
+    store
+        .upsert_tracked_pr(&TrackedPrRecord {
+            project_id: item.project_id.clone(),
+            pr_number: item.pr_number,
+            run_id: item.run_id.clone(),
+            branch_name: item.branch_name.clone(),
+            head_sha: synced_sha.to_string(),
+            merge_sha: Some(merge_sha.to_string()),
+            merged_at_ms: Some(now.as_millis()),
+        })
+        .map_err(store_err)?;
+    let already_recorded = store
+        .list_merge_queue_events(&item.item_id)
+        .map_err(store_err)?
+        .into_iter()
+        .any(|ev| ev.kind == MergeQueueEventKind::Merged && ev.sha.as_deref() == Some(merge_sha));
+    if !already_recorded {
+        store
+            .append_merge_queue_event(
+                &item.item_id,
+                now.as_millis(),
+                MergeQueueEventKind::Merged,
+                audit_detail,
+                Some(merge_sha),
+                receipt_digest,
+            )
+            .map_err(store_err)?;
+        store
+            .publish_public_event(
+                now.as_millis(),
+                &item.run_id,
+                &PublicEvent::MergeQueueMerged {
+                    item_id: item.item_id.clone(),
+                    pr_number: item.pr_number,
+                    merge_sha: merge_sha.to_string(),
+                },
+            )
+            .map_err(store_err)?;
+    }
+    item.state = MergeQueueItemState::Merged;
+    item.merge_sha = Some(merge_sha.to_string());
+    item.updated_at_ms = next_updated_at_ms(expected_rejudging_rev, now);
+    store
+        .cas_upsert_merge_queue_item(
+            item,
+            expected_rejudging_rev,
+            Some(MergeQueueItemState::Rejudging),
+        )
+        .map_err(store_err)
+}
+
 /// Syncs `item`'s PR branch against `target_branch` strictly through the forge API
 /// (never executing a direct `git push` to a protected target branch), enforcing
 /// lease ownership, persisted revision checks, mandatory repair reapproval against the
@@ -848,10 +994,26 @@ where
         return Ok(SyncOutcome::FencedOut);
     }
 
+    verify_live_pr_for_queue_item(
+        forge,
+        item.pr_number,
+        &item.branch_name,
+        &item.target_branch,
+        None,
+    )?;
+
     let prev_sha = item.pr_head_sha.clone();
     let synced_sha = forge
         .sync_pr_branch(item.pr_number, &item.target_branch)
-        .map_err(|e| ProtocolError::new(ErrorCode::Conflict, Some("forge_sync"), e.to_string()))?;
+        .map_err(|e| {
+            let code = match e {
+                yunta_forge::port::ForgeError::Transport(_) => ErrorCode::Unavailable,
+                yunta_forge::port::ForgeError::AuthRefused(_) => ErrorCode::Refused,
+                yunta_forge::port::ForgeError::NotFound { .. } => ErrorCode::NotFound,
+                yunta_forge::port::ForgeError::Conflict(_) => ErrorCode::Conflict,
+            };
+            ProtocolError::new(code, Some("forge_sync"), e.to_string())
+        })?;
     item.pr_head_sha = synced_sha.clone();
     store
         .append_merge_queue_event(
@@ -1064,10 +1226,22 @@ where
             if !still_owned_and_current()? {
                 return Ok(None);
             }
-            // Persist a recoverable merge-in-progress state (`Rejudging`) BEFORE executing the
-            // irreversible forge merge API so concurrent pause/evict RPCs cannot race and clobber
-            // a merged PR, and crash recovery can reconcile against live forge PR state.
+            verify_live_pr_for_queue_item(
+                forge,
+                item.pr_number,
+                &item.branch_name,
+                &item.target_branch,
+                Some(synced_sha),
+            )?;
+            if !still_owned_and_current()? {
+                return Ok(None);
+            }
+            // Persist a recoverable merge-in-progress state (`Rejudging`) bound to the judged
+            // `synced_sha` and `receipt_digest` BEFORE executing the irreversible forge merge API
+            // so concurrent pause/evict RPCs cannot race and crash/transport recovery reconciles
+            // against live forge PR state.
             let merging_rev = next_updated_at_ms(expected_updated_at_ms, now);
+            item.pr_head_sha = synced_sha.to_string();
             item.state = MergeQueueItemState::Rejudging;
             item.updated_at_ms = merging_rev;
             let locked_in = store
@@ -1082,68 +1256,48 @@ where
             }
             let merge_sha = match forge.merge_pull_request_strict(item.pr_number, synced_sha) {
                 Ok(sha) => sha,
+                Err(yunta_forge::port::ForgeError::Transport(msg)) => {
+                    // Ambiguous outcome (timeout, connection reset, or response parse error after
+                    // GitHub may have merged): retain `Rejudging` so the recovery watcher reconciles
+                    // against live forge PR state instead of re-syncing or evicting a merged PR.
+                    return Err(ProtocolError::new(
+                        ErrorCode::Unavailable,
+                        Some("forge_merge_ambiguous"),
+                        msg,
+                    ));
+                }
                 Err(e) => {
                     let mut rolled_back = item.clone();
                     rolled_back.state = MergeQueueItemState::Queued;
                     rolled_back.updated_at_ms = next_updated_at_ms(merging_rev, now);
-                    // best-effort: restore `Queued` state after a rejected forge merge attempt.
+                    // best-effort: restore `Queued` state after a definitive pre-merge rejection.
                     let _ = store.cas_upsert_merge_queue_item(
                         &rolled_back,
                         merging_rev,
                         Some(MergeQueueItemState::Rejudging),
                     );
-                    return Err(ProtocolError::new(
-                        ErrorCode::Conflict,
-                        Some("forge_merge"),
-                        e.to_string(),
-                    ));
+                    let code = match e {
+                        yunta_forge::port::ForgeError::AuthRefused(_) => ErrorCode::Refused,
+                        yunta_forge::port::ForgeError::NotFound { .. } => ErrorCode::NotFound,
+                        _ => ErrorCode::Conflict,
+                    };
+                    return Err(ProtocolError::new(code, Some("forge_merge"), e.to_string()));
                 }
             };
-            item.state = MergeQueueItemState::Merged;
-            item.merge_sha = Some(merge_sha.clone());
-            item.updated_at_ms = next_updated_at_ms(merging_rev, now);
-            let ok = store
-                .cas_upsert_merge_queue_item(
-                    &item,
-                    merging_rev,
-                    Some(MergeQueueItemState::Rejudging),
-                )
-                .map_err(store_err)?;
+            let audit_detail = format!("merged PR #{} via pr_api_strict", item.pr_number);
+            let ok = finalize_merged_evidence_and_state(
+                store,
+                &mut item,
+                merging_rev,
+                synced_sha,
+                &merge_sha,
+                Some(&receipt_digest),
+                &audit_detail,
+                now,
+            )?;
             if !ok {
                 return Ok(None);
             }
-            store
-                .append_merge_queue_event(
-                    &item.item_id,
-                    now.as_millis(),
-                    MergeQueueEventKind::Merged,
-                    &format!("merged PR #{} via pr_api_strict", item.pr_number),
-                    Some(&merge_sha),
-                    Some(&receipt_digest),
-                )
-                .map_err(store_err)?;
-            store
-                .upsert_tracked_pr(&TrackedPrRecord {
-                    project_id: item.project_id.clone(),
-                    pr_number: item.pr_number,
-                    run_id: item.run_id.clone(),
-                    branch_name: item.branch_name.clone(),
-                    head_sha: synced_sha.to_string(),
-                    merge_sha: Some(merge_sha.clone()),
-                    merged_at_ms: Some(now.as_millis()),
-                })
-                .map_err(store_err)?;
-            store
-                .publish_public_event(
-                    now.as_millis(),
-                    &item.run_id,
-                    &PublicEvent::MergeQueueMerged {
-                        item_id: item.item_id.clone(),
-                        pr_number: item.pr_number,
-                        merge_sha,
-                    },
-                )
-                .map_err(store_err)?;
         }
         MergeQueueMode::External | MergeQueueMode::ManualPrMerge => {
             item.state = MergeQueueItemState::ReadyToMerge;

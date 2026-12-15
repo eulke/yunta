@@ -1147,7 +1147,9 @@ impl PostgresStore {
         self.block_on(async move {
             let mut client = get_client(&pool).await?;
             let tx = client.transaction().await.map_err(pg_err)?;
-            let res = check_or_record_incident_pg(&tx, &fp, &run_id, now_ms, cooldown_ms).await?;
+            let res =
+                check_or_record_incident_pg(&tx, "default", &fp, &run_id, now_ms, cooldown_ms)
+                    .await?;
             tx.commit().await.map_err(pg_err)?;
             Ok(res)
         })
@@ -2445,6 +2447,7 @@ async fn apply_prepared_ingest_pg(
 ) -> Result<(IncidentCheck, Vec<Event>), StoreError> {
     let check = check_or_record_incident_pg(
         tx,
+        &item.project_id,
         &item.fingerprint,
         &item.created.run,
         item.now_ms,
@@ -2496,16 +2499,20 @@ async fn apply_prepared_ingest_pg(
 
 async fn check_or_record_incident_pg(
     tx: &deadpool_postgres::Transaction<'_>,
+    project_id: &str,
     fingerprint: &str,
     candidate_run_id: &RunId,
     now_ms: i64,
     cooldown_ms: i64,
 ) -> Result<IncidentCheck, StoreError> {
-    // Serialize concurrent first-time inserts on the same fingerprint so two
-    // simultaneous webhooks cleanly deduplicate rather than colliding on PK.
+    let norm_proj = crate::sqlite::normalize_incident_project(project_id);
+    let scoped_fp = crate::sqlite::scoped_incident_key(norm_proj, fingerprint);
+    // Serialize concurrent first-time inserts on the project-scoped fingerprint so two
+    // simultaneous webhooks for the same repository deduplicate cleanly while distinct
+    // repositories never contend or suppress each other.
     tx.execute(
         "SELECT pg_advisory_xact_lock(hashtextextended($1, 1))",
-        &[&fingerprint],
+        &[&scoped_fp],
     )
     .await
     .map_err(pg_err)?;
@@ -2513,7 +2520,7 @@ async fn check_or_record_incident_pg(
         .query_opt(
             "SELECT active_run_id, occurrence_count, cooldown_until_ms
              FROM incidents WHERE fingerprint = $1 FOR UPDATE",
-            &[&fingerprint],
+            &[&scoped_fp],
         )
         .await
         .map_err(pg_err)?;
@@ -2522,30 +2529,48 @@ async fn check_or_record_incident_pg(
         let active_run: Option<String> = row.get(0);
         let count_i: i64 = row.get(1);
         let cooldown_until: Option<i64> = row.get(2);
-        let active_is_live = if let Some(ref rid) = active_run {
-            let st: Option<String> = tx
-                .query_opt("SELECT status FROM runs WHERE run_id = $1", &[&rid])
+        let (active_is_live, active_belongs_to_project) = if let Some(ref rid) = active_run {
+            let run_row = tx
+                .query_opt(
+                    "SELECT r.status, COALESCE(NULLIF(NULLIF(rs.project_id, ''), '01J00000000000000000000000'), 'default')
+                     FROM runs r
+                     LEFT JOIN run_starters rs ON rs.run_id = r.run_id
+                     WHERE r.run_id = $1",
+                    &[&rid],
+                )
                 .await
-                .map_err(pg_err)?
-                .map(|r| r.get(0));
-            matches!(
-                st.as_deref(),
-                Some("running" | "waiting" | "stopped") | None
-            )
+                .map_err(pg_err)?;
+            match run_row {
+                Some(r) => {
+                    let st: String = r.get(0);
+                    let run_proj: String = r.get(1);
+                    (
+                        run_proj == norm_proj
+                            && matches!(st.as_str(), "running" | "waiting" | "stopped"),
+                        run_proj == norm_proj,
+                    )
+                }
+                None => (true, true),
+            }
         } else {
-            false
+            (false, false)
         };
         let in_cooldown = cooldown_until.is_some_and(|until| now_ms < until);
         if active_is_live || in_cooldown {
             let next_count = count_i.saturating_add(1);
             tx.execute(
                 "UPDATE incidents SET occurrence_count = $2 WHERE fingerprint = $1",
-                &[&fingerprint, &next_count],
+                &[&scoped_fp, &next_count],
             )
             .await
             .map_err(pg_err)?;
+            let active_id = if active_belongs_to_project {
+                active_run.and_then(|s| RunId::parse(s).ok())
+            } else {
+                None
+            };
             return Ok(IncidentCheck::Deduplicated {
-                active_run_id: active_run.and_then(|s| RunId::parse(s).ok()),
+                active_run_id: active_id,
                 occurrence_count: u64::try_from(next_count).unwrap_or(1),
             });
         }
@@ -2553,7 +2578,7 @@ async fn check_or_record_incident_pg(
             "UPDATE incidents
              SET active_run_id = $2, occurrence_count = occurrence_count + 1, cooldown_until_ms = $3
              WHERE fingerprint = $1",
-            &[&fingerprint, &candidate_run_id.as_str(), &next_cooldown],
+            &[&scoped_fp, &candidate_run_id.as_str(), &next_cooldown],
         )
         .await
         .map_err(pg_err)?;
@@ -2563,7 +2588,7 @@ async fn check_or_record_incident_pg(
     tx.execute(
         "INSERT INTO incidents (fingerprint, active_run_id, occurrence_count, cooldown_until_ms)
          VALUES ($1, $2, 1, $3)",
-        &[&fingerprint, &candidate_run_id.as_str(), &next_cooldown],
+        &[&scoped_fp, &candidate_run_id.as_str(), &next_cooldown],
     )
     .await
     .map_err(pg_err)?;

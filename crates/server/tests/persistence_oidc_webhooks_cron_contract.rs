@@ -164,6 +164,16 @@ fn open_dispatcher(
     sock: &Path,
     actor: &str,
 ) -> Arc<Dispatcher> {
+    open_dispatcher_with_forge(project, person, data, sock, actor).0
+}
+
+fn open_dispatcher_with_forge(
+    project: &Path,
+    person: &Path,
+    data: &Path,
+    sock: &Path,
+    actor: &str,
+) -> (Arc<Dispatcher>, Arc<InMemoryForge>) {
     let forge = Arc::new(InMemoryForge::new());
     let clock: yunta_engine::engine::Clock = Arc::new(|| {
         let ms = std::time::SystemTime::now()
@@ -177,13 +187,18 @@ fn open_dispatcher(
             project.to_path_buf(),
             person.to_path_buf(),
             data.to_path_buf(),
-            forge,
+            forge.clone(),
             clock,
             true,
         )
         .expect("open engine"),
     );
-    Arc::new(Dispatcher::new(engine, sock.to_path_buf(), actor.into()).expect("open dispatcher"))
+    (
+        Arc::new(
+            Dispatcher::new(engine, sock.to_path_buf(), actor.into()).expect("open dispatcher"),
+        ),
+        forge,
+    )
 }
 
 async fn rpc_ok<T: serde::de::DeserializeOwned>(
@@ -1682,7 +1697,7 @@ runners:
         assert!(status.success());
     }
 
-    let disp = open_dispatcher(&project, &person, &data, &sock, "alice");
+    let (disp, forge) = open_dispatcher_with_forge(&project, &person, &data, &sock, "alice");
     let admin = AuthContext::local_admin("alice".to_string());
 
     // 1. Tampered policy signature must be rejected BEFORE expiry checks, even when
@@ -1917,6 +1932,21 @@ runners:
     assert!(!delivered_body.contains(&wh_secret));
 
     // Merge-queue eviction publishes a public event AND enqueues an outbox delivery atomically.
+    forge.seed_pull_request(yunta_forge::port::PullRequestRecord {
+        number: 77,
+        url: "https://example.invalid/org/repo/pull/77".into(),
+        head_branch: "yunta/run-77".into(),
+        base_branch: "main".into(),
+        head_sha: "abc1234".into(),
+        title: "Merge queue outbox test PR".into(),
+        body: "seed".into(),
+        state: yunta_forge::port::PullRequestState::Open,
+        draft: false,
+        approved_head_sha: None,
+        approved_by: None,
+        is_fork: false,
+        merge_commit_sha: None,
+    });
     let enq: Value = rpc_ok(
         &disp,
         &admin,

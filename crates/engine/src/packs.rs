@@ -861,7 +861,207 @@ impl PackManager {
         })
     }
 
-    fn read_lock(&self, global: bool) -> Result<PacksLock, ProtocolError> {
+    /// Verifies that an installed or historical pack `(pack_name, expected_digest)` satisfies
+    /// `packs.require_signature` and `packs.publishers.allow` against `packs.lock` (when locked)
+    /// and/or on-disk manifest without following symlinks.
+    pub(crate) fn verify_installed_pack_policy(
+        &self,
+        global: bool,
+        pack_name: &str,
+        expected_digest: Option<&yunta_domain::id::Digest>,
+        org: &yunta_domain::policy::OrgPolicy,
+    ) -> Result<(), ProtocolError> {
+        let scope_label = if global { "person" } else { "project" };
+        let lock = self.read_lock(global)?;
+        if let Some(rec_digest) = expected_digest {
+            // Historical/resume provenance check: verify against the exact recorded pack digest
+            // so removing or replacing an unsigned or disallowed pack on disk cannot bypass policy.
+            let matched_locked = lock.packs.iter().find(|(pref, entry)| {
+                pref.parts().1 == pack_name && entry.content_hash.as_str() == rec_digest.as_str()
+            });
+            if let Some((pref, locked)) = matched_locked {
+                let (locked_pub, _) = pref.parts();
+                if !org.packs_publishers_allow.is_empty()
+                    && !org
+                        .packs_publishers_allow
+                        .iter()
+                        .any(|allowed| allowed == locked_pub)
+                {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Forbidden,
+                        Some("packs_publisher_denied"),
+                        format!(
+                            "{scope_label} pack `{pack_name}` publisher `{locked_pub}` is not permitted by `packs.publishers.allow`"
+                        ),
+                    ));
+                }
+                if org.packs_require_signature {
+                    yunta_domain::ingestion::verify_locked_pack_signature(
+                        pref,
+                        locked,
+                        &org.packs_publisher_keys,
+                    )
+                    .map_err(|sig_err| {
+                        ProtocolError::new(
+                            ErrorCode::Forbidden,
+                            Some("packs_require_signature"),
+                            format!("{scope_label} pack `{pack_name}`: {sig_err}"),
+                        )
+                    })?;
+                }
+                return Ok(());
+            }
+            if org.packs_require_signature {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("packs_require_signature"),
+                    format!(
+                        "{scope_label} pack `{pack_name}` recorded digest `{}` is not backed by a signed packs.lock entry",
+                        rec_digest.as_str()
+                    ),
+                ));
+            }
+            // Signature not required, only publisher allowlist active: verify on-disk pack matches
+            // the recorded digest so swapping directories cannot launder publisher provenance.
+            let Some(pack_dir) = self.resolve_safe_path(global, &["packs", pack_name], false)?
+            else {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("packs_publisher_denied"),
+                    format!(
+                        "cannot verify publisher provenance for {scope_label} pack `{pack_name}`"
+                    ),
+                ));
+            };
+            if std::fs::symlink_metadata(&pack_dir).is_ok_and(|m| m.file_type().is_symlink())
+                || !pack_dir.is_dir()
+            {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("packs_publisher_denied"),
+                    format!(
+                        "{scope_label} pack `{pack_name}` directory is missing or symlinked and cannot verify recorded digest"
+                    ),
+                ));
+            }
+            let disk_digest = format!("sha256:{}", hash_directory(&pack_dir)?);
+            if disk_digest != rec_digest.as_str() {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("packs_publisher_denied"),
+                    format!(
+                        "{scope_label} pack `{pack_name}` on-disk digest `{disk_digest}` does not match recorded digest `{}`",
+                        rec_digest.as_str()
+                    ),
+                ));
+            }
+        }
+
+        // Fresh resolution or publisher verification on disk (never following symlinks).
+        let Some(pack_dir) = self.resolve_safe_path(global, &["packs", pack_name], false)? else {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("packs_publisher_denied"),
+                format!("cannot resolve {scope_label} pack `{pack_name}` directory"),
+            ));
+        };
+        if std::fs::symlink_metadata(&pack_dir).is_ok_and(|m| m.file_type().is_symlink())
+            || !pack_dir.is_dir()
+        {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("packs_publisher_denied"),
+                format!("{scope_label} pack `{pack_name}` must be a regular directory"),
+            ));
+        }
+        let manifest_path = pack_dir.join("pack.yaml");
+        if std::fs::symlink_metadata(&manifest_path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("packs_publisher_denied"),
+                format!("{scope_label} pack `{pack_name}` pack.yaml must not be a symlink"),
+            ));
+        }
+        let manifest = load_manifest(&manifest_path).map_err(|err| {
+            ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("packs_publisher_denied"),
+                format!(
+                    "{scope_label} pack `{pack_name}` has invalid pack.yaml: {}",
+                    err.fix
+                ),
+            )
+        })?;
+        if manifest.name != pack_name {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("packs_publisher_denied"),
+                format!(
+                    "{scope_label} pack directory `{pack_name}` does not match manifest name `{}`",
+                    manifest.name
+                ),
+            ));
+        }
+        let pref = manifest.pack_ref().map_err(|err| {
+            ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("packs_publisher_denied"),
+                format!("{scope_label} pack `{pack_name}` has invalid pack reference: {err}"),
+            )
+        })?;
+        if !org.packs_publishers_allow.is_empty()
+            && !org
+                .packs_publishers_allow
+                .iter()
+                .any(|allowed| allowed == &manifest.publisher)
+        {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("packs_publisher_denied"),
+                format!(
+                    "{scope_label} pack `{pack_name}` publisher `{}` is not permitted by `packs.publishers.allow`",
+                    manifest.publisher
+                ),
+            ));
+        }
+        if org.packs_require_signature {
+            let Some(locked) = lock.packs.get(&pref) else {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("packs_require_signature"),
+                    format!(
+                        "{scope_label} pack `{pack_name}` is missing from packs.lock while signature verification is required"
+                    ),
+                ));
+            };
+            let actual = format!("sha256:{}", hash_directory(&pack_dir)?);
+            if locked.content_hash.as_str() != actual {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("packs_require_signature"),
+                    format!(
+                        "{scope_label} pack `{pack_name}` digest mismatch (lock {}, disk {actual})",
+                        locked.content_hash
+                    ),
+                ));
+            }
+            yunta_domain::ingestion::verify_locked_pack_signature(
+                &pref,
+                locked,
+                &org.packs_publisher_keys,
+            )
+            .map_err(|sig_err| {
+                ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("packs_require_signature"),
+                    format!("{scope_label} pack `{pack_name}`: {sig_err}"),
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_lock(&self, global: bool) -> Result<PacksLock, ProtocolError> {
         let Some(lock_path) = self.resolve_safe_path(global, &["packs.lock"], false)? else {
             return Ok(PacksLock {
                 packs: BTreeMap::new(),

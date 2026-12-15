@@ -1211,6 +1211,9 @@ impl WorkflowStore {
                 let Ok(raw_manifest) = std::fs::read_to_string(&manifest) else {
                     continue;
                 };
+                if yunta_domain::yaml::parse_yaml(&raw_manifest).is_err() {
+                    continue;
+                }
                 let Ok(parsed_manifest) =
                     serde_saphyr::from_str::<yunta_domain::document::PackManifest>(&raw_manifest)
                 else {
@@ -1219,10 +1222,8 @@ impl WorkflowStore {
                 if parsed_manifest.pack_ref().is_err() {
                     continue;
                 }
-                if pack_dir
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|dir_name| dir_name != parsed_manifest.name)
+                if pack_dir.file_name().and_then(|n| n.to_str())
+                    != Some(parsed_manifest.name.as_str())
                 {
                     continue;
                 }

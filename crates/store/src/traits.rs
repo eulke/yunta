@@ -157,6 +157,33 @@ pub struct WorkerQueueRow {
     pub work_spec_json: Option<String>,
 }
 
+/// Result of atomically dequeuing a run from `worker_queue` and claiming its lease in
+/// `worker_leases` within a single store transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedQueuedRun {
+    pub run_id: String,
+    pub project_id: String,
+    pub lease: yunta_domain::cluster::WorkerLeaseRecord,
+    pub source_bundle_digest: Option<Digest>,
+    pub base_sha: Option<String>,
+    pub work_spec_json: Option<String>,
+}
+
+/// Outcome of an atomic explicit-run worker claim (`worker.claim` with explicit `run_id`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExplicitClaimOutcome {
+    /// Run was claimed and removed from `worker_queue` inside the transaction.
+    Claimed(ClaimedQueuedRun),
+    /// Run already holds an active lease and stealing is disallowed.
+    AlreadyLeased,
+    /// Owning project already reached its `max_concurrent_runs_per_repo` lease limit.
+    ProjectConcurrencyLimitReached {
+        project_id: String,
+        active: u32,
+        limit: u32,
+    },
+}
+
 /// Active worker lease record including optional source bundle and work metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveWorkerLeaseRow {

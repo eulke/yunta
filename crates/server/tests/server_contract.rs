@@ -901,7 +901,7 @@ async fn unix_socket_lines_codec_rejects_oversized_frame_with_null_id_and_stays_
 
 #[tokio::test]
 async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_routes_exist() {
-    let (_tmp, _forge, disp) = setup_server_fixture();
+    let (_tmp, forge, disp) = setup_server_fixture();
     let viewer_tok = disp
         .tokens()
         .create(&TokenCreateParams {
@@ -1256,6 +1256,21 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
             .is_err(),
         "remote-mode merge-repair lookup must exclude host personal merge-repair.yaml"
     );
+    forge.seed_pull_request(yunta_forge::port::PullRequestRecord {
+        number: 77,
+        url: "https://example.invalid/org/repo/pull/77".into(),
+        head_branch: "nonexistent-repair-branch".into(),
+        base_branch: "main".into(),
+        head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+        title: "Remote merge repair PR".into(),
+        body: "seed".into(),
+        state: yunta_forge::port::PullRequestState::Open,
+        draft: false,
+        approved_head_sha: None,
+        approved_by: None,
+        is_fork: false,
+        merge_commit_sha: None,
+    });
     let mq_item: yunta_domain::merge_queue::MergeQueueItem = runner_client
         .call(
             "merge_queue.enqueue",

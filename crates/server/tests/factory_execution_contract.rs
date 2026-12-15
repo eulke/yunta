@@ -918,6 +918,16 @@ commands:
         .status()
         .unwrap();
 
+    let parent_run_2 = engine
+        .start_run(
+            &RunRequest {
+                workflow: "default".into(),
+                ..RunRequest::default()
+            },
+            Actor::engine(),
+        )
+        .await
+        .unwrap();
     let pr2 = forge
         .open_pull_request(
             &PullRequestSpec {
@@ -933,7 +943,7 @@ commands:
     engine
         .merge_queue_enqueue(&MergeQueueEnqueueParams {
             project_id: Some("default".into()),
-            run_id: parent_run.id.clone(),
+            run_id: parent_run_2.id.clone(),
             pr_number: pr2.number,
             branch_name: "broken-pr".into(),
             target_branch: "main".into(),
@@ -978,6 +988,16 @@ nodes:
 "#,
     )
     .unwrap();
+    let parent_run_3 = engine
+        .start_run(
+            &RunRequest {
+                workflow: "default".into(),
+                ..RunRequest::default()
+            },
+            Actor::engine(),
+        )
+        .await
+        .unwrap();
     let pr3 = forge
         .open_pull_request(
             &PullRequestSpec {
@@ -993,7 +1013,7 @@ nodes:
     engine
         .merge_queue_enqueue(&MergeQueueEnqueueParams {
             project_id: Some("default".into()),
-            run_id: parent_run.id.clone(),
+            run_id: parent_run_3.id.clone(),
             pr_number: pr3.number,
             branch_name: "broken-pr".into(),
             target_branch: "main".into(),

@@ -81,7 +81,23 @@ struct MemoryForgeFactory;
 
 impl ForgeFactory for MemoryForgeFactory {
     fn build_for_project(&self, _project_root: &Path) -> Arc<dyn ForgePort> {
-        Arc::new(InMemoryForge::new())
+        let forge = InMemoryForge::new();
+        forge.seed_pull_request(yunta_forge::port::PullRequestRecord {
+            number: 99,
+            url: "https://example.invalid/org/repo/pull/99".into(),
+            head_branch: "feat/b".into(),
+            base_branch: "main".into(),
+            head_sha: "deadbeef".into(),
+            title: "Tenant B PR #99".into(),
+            body: "seed".into(),
+            state: yunta_forge::port::PullRequestState::Open,
+            draft: false,
+            approved_head_sha: None,
+            approved_by: None,
+            is_fork: false,
+            merge_commit_sha: None,
+        });
+        Arc::new(forge)
     }
 }
 

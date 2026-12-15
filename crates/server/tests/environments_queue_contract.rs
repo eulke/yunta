@@ -590,6 +590,39 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
     assert!(verify1.rejudgment_receipt.is_some());
 
     // Verify `yunta/merge-repair` modifying code CANNOT auto-merge without fresh human approval!
+    let run3: RunView = client
+        .call(
+            "run.start",
+            &RunRequest {
+                workflow: "gate".into(),
+                ..RunRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let run3_dec = run3
+        .decisions
+        .first()
+        .expect("gate workflow opens a decision")
+        .id
+        .clone();
+    let run3: RunView = client
+        .call(
+            "decision.resolve",
+            &DecisionResolveParams {
+                run_id: run3.id.clone(),
+                decision_id: run3_dec,
+                option: OptionId::parse("go").unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(run3.status, RunStatus::Finished);
+
     let pr3 = forge
         .open_pull_request(
             &PullRequestSpec {
@@ -608,7 +641,7 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
             &MergeQueueEnqueueParams {
                 project_id: Some("default".into()),
                 pr_number: pr3.number,
-                run_id: run1.id.clone(),
+                run_id: run3.id.clone(),
                 branch_name: pr3.head_branch.clone(),
                 target_branch: "main".into(),
                 pr_head_sha: pr3.head_sha.clone(),
@@ -618,7 +651,7 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
         .unwrap();
 
     let repair_spec = MergeRepairSpec {
-        parent_run_id: run1.id.as_str().to_string(),
+        parent_run_id: run3.id.as_str().to_string(),
         pr_number: pr3.number,
         branch_name: pr3.head_branch.clone(),
         guard_baseline_sha: forge.branch_head("main"),
@@ -705,6 +738,38 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
             ..Default::default()
         })
         .unwrap();
+    let run4: RunView = client
+        .call(
+            "run.start",
+            &RunRequest {
+                workflow: "gate".into(),
+                ..RunRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let run4_dec = run4
+        .decisions
+        .first()
+        .expect("gate workflow opens a decision")
+        .id
+        .clone();
+    let run4: RunView = client
+        .call(
+            "decision.resolve",
+            &DecisionResolveParams {
+                run_id: run4.id.clone(),
+                decision_id: run4_dec,
+                option: OptionId::parse("go").unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+                expected_revision: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(run4.status, RunStatus::Finished);
     let pr4 = forge
         .open_pull_request(
             &PullRequestSpec {
@@ -723,7 +788,7 @@ async fn merge_queue_contract_serializes_pr_only_verifies_rejudgment_and_enforce
             &MergeQueueEnqueueParams {
                 project_id: Some("default".into()),
                 pr_number: pr4.number,
-                run_id: run2.id.clone(),
+                run_id: run4.id.clone(),
                 branch_name: pr4.head_branch.clone(),
                 target_branch: "main".into(),
                 pr_head_sha: pr4.head_sha.clone(),

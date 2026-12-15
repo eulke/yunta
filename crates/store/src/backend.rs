@@ -589,6 +589,48 @@ impl ControlStore {
         )
     }
 
+    pub fn claim_explicit_queued_run_atomic(
+        &self,
+        run_id: &str,
+        worker_id: &str,
+        leased_at_ms: i64,
+        allow_steal_active: bool,
+        max_concurrent_for_project: Option<u32>,
+    ) -> Result<crate::traits::ExplicitClaimOutcome, StoreError> {
+        dispatch_store!(
+            self,
+            claim_explicit_queued_run_atomic(
+                run_id,
+                worker_id,
+                leased_at_ms,
+                allow_steal_active,
+                max_concurrent_for_project
+            )
+        )
+    }
+
+    pub fn claim_next_queued_run_atomic(
+        &self,
+        pool: &str,
+        project_scope: Option<&str>,
+        worker_id: &str,
+        leased_at_ms: i64,
+        per_project_limits: &std::collections::BTreeMap<String, u32>,
+        default_max_concurrent: u32,
+    ) -> Result<Option<crate::traits::ClaimedQueuedRun>, StoreError> {
+        dispatch_store!(
+            self,
+            claim_next_queued_run_atomic(
+                pool,
+                project_scope,
+                worker_id,
+                leased_at_ms,
+                per_project_limits,
+                default_max_concurrent
+            )
+        )
+    }
+
     pub fn get_worker_lease(&self, run_id: &str) -> Result<Option<WorkerLeaseRecord>, StoreError> {
         dispatch_store!(self, get_worker_lease(run_id))
     }
@@ -902,6 +944,40 @@ impl ControlStore {
         dispatch_store!(
             self,
             record_schedule_firing_run(schedule_name, fire_at_ms, run_id, status)
+        )
+    }
+
+    pub fn reserve_schedule_firing_run(
+        &self,
+        schedule_name: &str,
+        fire_at_ms: i64,
+        candidate_run_id: &str,
+    ) -> Result<String, StoreError> {
+        dispatch_store!(
+            self,
+            reserve_schedule_firing_run(schedule_name, fire_at_ms, candidate_run_id)
+        )
+    }
+
+    pub fn reserve_deferred_schedule_firing(
+        &self,
+        slot_id: i64,
+        schedule_name: &str,
+        expected_project: &str,
+        expected_generation: i64,
+        fire_at_ms: i64,
+        candidate_run_id: &str,
+    ) -> Result<crate::server_state::DeferredScheduleReservation, StoreError> {
+        dispatch_store!(
+            self,
+            reserve_deferred_schedule_firing(
+                slot_id,
+                schedule_name,
+                expected_project,
+                expected_generation,
+                fire_at_ms,
+                candidate_run_id
+            )
         )
     }
 

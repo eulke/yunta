@@ -348,6 +348,41 @@ impl ScheduleStore {
         Ok(())
     }
 
+    /// Durably reserves a deterministic `run_id` for a claimed `(name, fire_at_ms)` firing.
+    pub fn reserve_firing_run(
+        &self,
+        name: &str,
+        fire_at_ms: i64,
+        candidate_run_id: &str,
+    ) -> Result<String, ProtocolError> {
+        self.store
+            .reserve_schedule_firing_run(name, fire_at_ms, candidate_run_id)
+            .map_err(store_err)
+    }
+
+    /// Atomically verifies queued slot ownership/generation and reserves a durable `run_id`
+    /// (or prunes an already-started slot) for exactly-once deferred schedule execution.
+    pub fn reserve_deferred_firing(
+        &self,
+        slot_id: i64,
+        schedule_name: &str,
+        expected_project: &str,
+        expected_generation: i64,
+        fire_at_ms: i64,
+        candidate_run_id: &str,
+    ) -> Result<yunta_store::server_state::DeferredScheduleReservation, ProtocolError> {
+        self.store
+            .reserve_deferred_schedule_firing(
+                slot_id,
+                schedule_name,
+                expected_project,
+                expected_generation,
+                fire_at_ms,
+                candidate_run_id,
+            )
+            .map_err(store_err)
+    }
+
     /// Persists an `overlap: queue` firing slot bound to `(project_id, schedule_generation)`.
     pub fn enqueue_slot(
         &self,

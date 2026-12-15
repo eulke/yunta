@@ -1274,7 +1274,7 @@ impl PostgresStore {
                     "INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms)
                      VALUES ($1, GREATEST(0::BIGINT, $3::BIGINT - $2::BIGINT), $4::BIGINT)
                      ON CONFLICT (run_id) DO UPDATE SET
-                       weighted_tokens = GREATEST(0::BIGINT, gateway_run_usage.weighted_tokens - $2::BIGINT + $3::BIGINT),
+                       weighted_tokens = GREATEST(0::BIGINT, gateway_run_usage.weighted_tokens - $2::BIGINT) + $3::BIGINT,
                        updated_at_ms = EXCLUDED.updated_at_ms
                      RETURNING weighted_tokens",
                 )

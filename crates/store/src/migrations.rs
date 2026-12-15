@@ -535,6 +535,23 @@ WHERE schedule_generation = 0
         AND schedules.project_id = 'default'
   );
 "#;
+const MIGRATION_9_INCIDENTS_BACKFILL_SQL: &str = r#"
+UPDATE incidents
+SET fingerprint = 'proj:' || COALESCE(
+    NULLIF(NULLIF((SELECT rs.project_id FROM run_starters rs WHERE rs.run_id = incidents.active_run_id), ''), '01J00000000000000000000000'),
+    'default'
+) || ':' || fingerprint
+WHERE fingerprint NOT LIKE 'proj:%'
+  AND active_run_id IS NOT NULL
+  AND EXISTS (SELECT 1 FROM run_starters rs WHERE rs.run_id = incidents.active_run_id)
+  AND NOT EXISTS (
+      SELECT 1 FROM incidents i2
+      WHERE i2.fingerprint = 'proj:' || COALESCE(
+          NULLIF(NULLIF((SELECT rs.project_id FROM run_starters rs WHERE rs.run_id = incidents.active_run_id), ''), '01J00000000000000000000000'),
+          'default'
+      ) || ':' || incidents.fingerprint
+  );
+"#;
 
 const MIGRATION_SQL_PARTS: &[&[&str]] = &[
     &[MIGRATION_1_SQL],
@@ -557,6 +574,8 @@ const MIGRATION_SQL_PARTS: &[&[&str]] = &[
         MIGRATION_9_SCHEDULE_QUEUE_GENERATION_ALTER_SQL,
         "\n",
         MIGRATION_9_SCHEDULE_QUEUE_BACKFILL_SQL,
+        "\n",
+        MIGRATION_9_INCIDENTS_BACKFILL_SQL,
     ],
 ];
 
@@ -595,6 +614,7 @@ fn schema_9_add_worker_lease_heartbeat_hook(
         tx.execute_batch(MIGRATION_9_SCHEDULE_QUEUE_GENERATION_ALTER_SQL)?;
         tx.execute_batch(MIGRATION_9_SCHEDULE_QUEUE_BACKFILL_SQL)?;
     }
+    tx.execute_batch(MIGRATION_9_INCIDENTS_BACKFILL_SQL)?;
     Ok(())
 }
 
@@ -1923,7 +1943,7 @@ mod tests {
             "ef8977ccb03e278bf22c23462d2471ef9738d42f8495005f927a0e3d2d94b520",
             "b49269899efcf8abdeb045804ae20f77847bcc60f1c9cf252a2059d36472f372",
             "a682707c13074d9b2790f042c81bad6ad88b85455948a127bc43785217896d0c",
-            "fcbcc7749272d646b12d10082d5534d0360e63596366fc560c58f1bd786f4de8",
+            "c521da1705ec2ac35bb9735aafede16a36819263a1d18cf906e27ad7df132a00",
         ];
         assert_eq!(MIGRATION_SQL_PARTS.len(), expected.len());
         assert_eq!(expected.len(), usize::try_from(SCHEMA_VERSION).unwrap());
@@ -2593,6 +2613,46 @@ mod tests {
             assert_eq!(
                 sched_gen, 0,
                 "multi-project pre-upgrade schedule_queue rows must stay unverified (generation 0)"
+            );
+        }
+
+        // Case 3: Pre-migration un-namespaced `incidents` rows backed by `run_starters` are scoped to
+        // `proj:<project_id>:<fingerprint>`, while orphaned rows without a starter stay isolated.
+        let tmp_inc = tempfile::tempdir().unwrap();
+        let db_inc = tmp_inc.path().join("incidents.db");
+        {
+            let mut conn = Connection::open(&db_inc).unwrap();
+            sqlite_migrations().to_version(&mut conn, 8).unwrap();
+            conn.execute(
+                "INSERT INTO run_starters (run_id, actor_id, project_id, created_at_ms)
+                 VALUES ('01HF7YAT000000000000000001', 'alice', 'proj-a', 1000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO incidents (fingerprint, active_run_id, occurrence_count, cooldown_until_ms)
+                 VALUES ('fp-owned', '01HF7YAT000000000000000001', 2, 999999),
+                        ('fp-orphan', '01HF7YAT000000000000000099', 1, 999999)",
+                [],
+            )
+            .unwrap();
+            sqlite_migrations().to_latest(&mut conn).unwrap();
+            let fps: Vec<String> = {
+                let mut stmt = conn
+                    .prepare("SELECT fingerprint FROM incidents ORDER BY fingerprint ASC")
+                    .unwrap();
+                stmt.query_map([], |r| r.get(0))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+            };
+            assert!(
+                fps.contains(&"proj:proj-a:fp-owned".to_string()),
+                "owned pre-migration incident must be backfilled under its project namespace: {fps:?}"
+            );
+            assert!(
+                fps.contains(&"fp-orphan".to_string()),
+                "unowned pre-migration incident must stay unmatchable by scoped lookups: {fps:?}"
             );
         }
     }
