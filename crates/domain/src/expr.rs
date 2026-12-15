@@ -1265,6 +1265,14 @@ pub fn eval_expr(expr: &Expr, env: &dyn ValueEnv) -> Result<Option<ExprValue>, E
             let Some(val) = eval_expr(left, env)? else {
                 return Ok(None);
             };
+            if !matches!(
+                val,
+                ExprValue::Text(_) | ExprValue::Int(_) | ExprValue::Bool(_)
+            ) {
+                return Err(ExprError::Eval(
+                    "membership requires a present scalar".to_string(),
+                ));
+            }
             let found = items.iter().any(|item| match (&val, item) {
                 (ExprValue::Text(s), Literal::Str(t)) => s == t,
                 (ExprValue::Int(a), Literal::Int(b)) => a == b,

@@ -1946,7 +1946,11 @@ nodes:
 
     #[test]
     fn missing_output_never_activates_a_guarded_command() {
-        for predicate in ["nodes.prepare.allow", "nodes.prepare.allow == true"] {
+        for predicate in [
+            "nodes.prepare.allow",
+            "nodes.prepare.allow == true",
+            "!(nodes.prepare.allow in [false])",
+        ] {
             let wf = parse_workflow(&format!(
                 r#"
 version: 1

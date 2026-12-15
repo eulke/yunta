@@ -301,11 +301,25 @@ pub(crate) fn render_prompt_templates(
         if let Some(before) = raw.get(cursor..open_start) {
             out.push_str(before);
         }
-        let replacement = eval_expr(&expr, &env)
-            .ok()
-            .flatten()
-            .map(format_expr_val)
-            .unwrap_or_default();
+        // A direct input reference renders the supplied text. Expressions such
+        // as count(inputs.issues) use the typed value from the scheduler.
+        let replacement = match &expr {
+            yunta_domain::expr::Expr::Ref(path)
+                if path.root == "inputs" && path.segments.len() == 1 =>
+            {
+                path.segments
+                    .first()
+                    .and_then(|name| {
+                        state.inputs.get(name).or_else(|| {
+                            let key = yunta_domain::id::InputName::parse(name).ok()?;
+                            checked.workflow.inputs.get(&key)?.default.as_ref()
+                        })
+                    })
+                    .cloned()
+            }
+            _ => eval_expr(&expr, &env).ok().flatten().map(format_expr_val),
+        }
+        .unwrap_or_default();
         out.push_str(&replacement);
         cursor = close_end;
     }
@@ -1678,6 +1692,36 @@ pub(crate) fn collect_note_answers_from_log(
 mod tests {
     use super::*;
     use yunta_domain::config::ProviderConfig;
+
+    #[test]
+    fn prompt_preserves_document_input_and_evaluates_its_count() {
+        use yunta_domain::check::{check_workflow, CheckContext};
+        let wf = yunta_domain::workflow::parse_workflow(
+            r#"
+version: 1
+inputs:
+  issues: {type: findings}
+nodes:
+  confirm:
+    kind: gate
+    options: [{id: ok, label: OK}]
+"#,
+        )
+        .expect("workflow");
+        let mut state = RunState::default();
+        let checked = check_workflow(wf, &state.config, &CheckContext::default()).expect("checked");
+        let raw = r#"{"findings": []}"#;
+        state.inputs.insert("issues".into(), raw.into());
+        assert_eq!(
+            render_prompt_templates(
+                "Resolve ${inputs.issues} (${count(inputs.issues)})",
+                &state,
+                &checked,
+                None
+            ),
+            format!("Resolve {raw} (0)")
+        );
+    }
 
     #[test]
     fn custom_acp_provider_uses_clean_generic_declaration_without_antigravity_leak() {
