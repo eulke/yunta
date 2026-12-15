@@ -1,50 +1,72 @@
-# Public Events, Webhooks, and External Bridges
+# Start work where the request lives
 
-Yunta bridges sit outside the daemon and communicate strictly over the public JSON-RPC 2.0 protocol with `Surface::Bridge` using a `bridge_relay` service token.
+The bug report already lives in a GitHub issue. The reproduction steps sit in a Jira ticket. Or the person who can clarify the edge case is in Slack. A **bridge** lets you start a workflow there and continue the conversation when Yunta needs a decision.
 
-## Outward public event stream and webhooks
+![GitHub, Jira and Slack send a request and identity through a bridge. Yunta routes work and returns updates to the source.](../assets/bridge.svg)
 
-External consumers read outward run lifecycle events (`run_started`, `decision_opened`, `decision_resolved`, `pull_request_opened`, `pull_request_changed`, `run_stopped`, `run_finished`, `run_closed`, `merge_queue_merged`, `merge_queue_evicted`, `RunsPruned`) using named cursors:
+## Try it on an issue
 
-```bash
-yunta events --public --reader github-bridge
-yunta events ack github-bridge 42
+Assume the team connects the project, installs the starter pack and authorizes your account. GitHub issue #42 is titled “Shipping costs $5 at the free shipping threshold.” Its body contains the steps to reproduce the problem.
+
+1. Comment `/yunta run yunta/fix` on the issue. You can leave the description where it is.
+2. The bridge submits the title, body, labels, issue identity and a return address. Yunta checks the source, user and project policy. An untrusted report can require human approval before the agent starts.
+3. When a decision arrives, open the review link to inspect the change. If the team enables delegated actions, you can answer an available choice from the issue. For example, at the starter's shipping gate, use `/yunta decide revise Check the order at exactly $50`.
+4. The linked run keeps its history. Its updates and receipt can return to the issue even when a teammate reviews the diff in the [browser](web.md).
+
+## What travels with a request?
+
+| Start here | Example | Context the bridge sends |
+| --- | --- | --- |
+| GitHub issue | `/yunta run yunta/fix` | Repository and issue number, title, body, issue type and labels. The issue identifies the reply destination. |
+| Jira ticket | `/yunta run yunta/fix` | Site and issue key, summary, description, issue type and labels. Updates go back to that ticket. |
+| Slack channel | `/yunta run yunta/fix Check free shipping at $50` | The command supplies the brief. The channel and associated thread tell the bridge where to continue. |
+
+On GitHub and Jira, an explicit prompt **replaces** the body or description for this request. Omit it to reuse the original. The default workflow request combines title and body. Labels can guide routing. The bridges do not copy the entire comment history.
+
+In Slack, put the essential request in the slash command. Yunta does not fetch the channel backlog. An authorized reply in the linked thread can steer a live session. Use a decision card or the slash command's confirmation dialog for a decision. A plain thread message cannot approve a change.
+
+## Continue a run
+
+- Add a live instruction with `/yunta say Keep the existing currency rounding`. If several sessions are active, identify one with `--session`.
+- Use `/yunta note <address> <text>` for a review note. A note stays attached to the selected passage. If several decisions are open, use `--decision` with the ID the bridge lists.
+- Read the available options before using `/yunta decide <option>`. The same workflow checks apply to every client. A bridge cannot accept a change while the engine offers only retry and stop.
+
+## Connect a bridge to a team server
+
+Run the bridge as a separate process. It needs a reachable [server](server.md), a `bridge_relay` service token, credentials for the host platform and a route to a project with the chosen workflow. The commands below bind a local listener. Expose its callback paths through your HTTPS ingress and probe `GET /healthz` before sending an event.
+
+On the server, an administrator can create a scoped token for the relay. Store the result securely as `YUNTA_TOKEN` in the bridge environment. Use a separate token for each bridge and substitute the registered project ID for `default`.
+
+```sh
+yunta token create issue-bridge --role bridge_relay --project default
 ```
 
-Signed outbound webhooks are managed with `yunta webhook set <name> <url> <secret>`, `webhook list`, and `webhook remove <name>`. Every delivery signs `"{timestamp_ms}.{body}"` with RFC 2104 HMAC-SHA256, retries up to 3 attempts, and reports exhausted deliveries in `GET /healthz` and `GET /metrics`.
+The default bridge workflow is `yunta/bugfix-repro`. [Install its pack](writing-packs.md) or choose an installed workflow with `--workflow`. The examples below use the starter fix. Check `--project` if the repository uses a different project ID.
 
-## Shared `/yunta` bridge commands and delegated identity
+The relay identifies the service. Human actions also need a verified mapping to the person. With trusted identity mapping, the daemon checks delegated actions for replay and enforces approval policy. Otherwise configure `--public-url` for single-use review links. A viewer link gives access to inspect the decision. Answering still requires the appropriate permissions.
 
-All three runnable bridges parse `/yunta` commands through one shared command parser:
+[GitHub setup](#connect-github) · [Jira setup](#connect-jira) · [Slack setup](#connect-slack) · [Trust and deduplication](ingestion-and-adoption.md)
 
-- `/yunta run [workflow] [prompt]` starts a new work item via `ingestion.submit`.
-- `/yunta note [--decision <id>] <address> <text>` appends a structured `decision.note` event identical to `yunta decide --note` (recording `actor.via: bridge`).
-- `/yunta decide [--decision <id>] <option> [text]` resolves the open decision via `decision.resolve` on GitHub and Jira; on Slack, 1-step `/yunta decide` resolution in threads is refused (`confirmation_modal_required`) and slash `/yunta decide` opens the 2-step Block Kit confirmation modal before committing.
-- `/yunta say [--interrupt] [--session <node>] <message>` steers or interrupts the live session via `session.steer` / `session.interrupt`.
-- `/yunta stop`, `/yunta resume [--runner <name>]`, `/yunta close`, and `/yunta grant <amount> [--cap <cap>]` control the correlated run.
+## Connect GitHub
 
-When multiple decisions are open or multiple sessions are live, the bridge refuses ambiguous commands and lists the valid `--decision` or `--session` targets.
-
-Every human-triggered mutation sent with a `bridge_relay` service token must carry `delegated_actor`. The server refuses self-acting `bridge_relay` mutations, verifies `policy.trusted_identity_mapping`, rejects replayed `webhook_event_id` values via `delegated_approvals`, resolves the human identity through `identity_mappings`, and records the bridge service account in `actor.relayed_by`. Without `trusted_identity_mapping`, bridge comments include single-use `gate_link` URLs (`token.create` with `purpose: gate_link`, 15-minute lifetime, `viewer` role) when `--public-url` is configured, preserving optional `place` and `lines` deep-link query parameters across the `303 See Other` handoff while stripping the token.
-
-## Running the GitHub bridge
-
-`yunta bridge github` runs an HTTP webhook listener (`POST /webhook`, `GET /healthz`) verifying `X-Hub-Signature-256` fail-closed with constant-time HMAC-SHA256, deduplicating `X-GitHub-Delivery` replays, classifying `ContentTrust` from `author_association` and fork state, ignoring bot accounts and the bridge anti-loop marker, translating pull request reviews into `run.sync`, and polling `events.since`/`events.ack` to post compact host-native decision comments (pull request state, required checks summary, `/yunta note` hints, optional anchored `gate_link` links) and receipts through `yunta-forge`:
+Send issue and issue-comment webhooks to `POST /webhook`. The listener verifies `X-Hub-Signature-256`, tracks delivery IDs and ignores bot or marked replies. Enable the issue label trigger if you want to start from a label. Pull request reviews can request a forge sync.
 
 ```bash
 yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge github \
+  --workflow yunta/fix \
   --listen 127.0.0.1:8781 \
   --webhook-secret "$YUNTA_GITHUB_WEBHOOK_SECRET" \
   --repo owner/repo \
   --github-token "$GITHUB_TOKEN"
 ```
 
-## Running the Jira bridge
+## Connect Jira
 
-`yunta bridge jira` runs an HTTP webhook listener (`POST /webhook`, `GET /healthz`) verifying either HMAC-SHA256 (`X-Hub-Signature`) or Atlassian Connect HS256 JWTs (`alg`, `exp`, `nbf`, `iss`, `aud`, canonical `qsh`, and `sub` actor identity binding) fail-closed, accepts native Jira Cloud issue/comment webhooks, ignores bot accounts and comments carrying the hidden `yunta.bridge` property, converts stacked Markdown summaries into Atlassian Document Format (ADF) without exposing raw HTML comments, and polls `events.since`/`events.ack` to post ADF comments, anchored `gate_link` handoffs, pull request remote links, and configured workflow transitions:
+Send Jira issue and comment events to `POST /webhook`. Use a shared webhook secret or the supported Connect JWT verification. Configure the organization groups that can supply trusted content. The bridge can post formatted comments, PR links and configured issue transitions.
 
 ```bash
 yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge jira \
+  --workflow yunta/fix \
   --listen 127.0.0.1:8782 \
   --webhook-secret "$YUNTA_JIRA_WEBHOOK_SECRET" \
   --jira-url https://acme.atlassian.net \
@@ -53,14 +75,31 @@ yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge jira \
   --allowed-org-group engineering
 ```
 
-## Running the Slack bridge
+## Connect Slack
 
-`yunta bridge slack` runs an HTTP receiver (`POST /slack/events`, `POST /slack/commands`, `POST /slack/interactions`, `GET /healthz`) verifying `X-Slack-Signature` and enforcing a 5-minute `X-Slack-Request-Timestamp` replay window fail-closed, responds to `url_verification` challenges, ignores bot messages, enforces `--allowed-user` allowlists, relays plain thread replies as `session.steer`, opens 2-step Block Kit confirmation modals via `views.open` (24-character title and label ceiling, 400 ms duplicate-click and confirm lock, shared `openedPlaces` progress, and live `reviewRev` staleness checks before committing on `view_submission`), and polls `events.since`/`events.ack` to post Block Kit decision cards (with plain-text fallback, option buttons, and optional anchored `gate_link` button) and receipts via `chat.postMessage`:
+Configure the slash command at `/slack/commands`, event subscriptions at `/slack/events` and interactions at `/slack/interactions`. The receiver checks Slack signatures and timestamps. Configure allowed users before treating commands as internal. Give the bot access to the channel where it posts decisions.
 
 ```bash
 yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge slack \
+  --workflow yunta/fix \
   --listen 127.0.0.1:8783 \
   --signing-secret "$YUNTA_SLACK_SIGNING_SECRET" \
   --bot-token "$YUNTA_SLACK_BOT_TOKEN" \
+  --allowed-user U0123456789 \
   --channel C0123456789
 ```
+
+## Check the round trip
+
+Use a test issue on a connected project, inspect the run ID and wait for a decision. If it never appears, check webhook delivery and signatures, then inspect routing and trust. If a comment fails to resolve a decision, check the actor mapping, decision ID and allowed choices. A repeated delivery can refer to an existing run.
+
+For a custom consumer, read public events with a named cursor. Acknowledge only the last position your consumer processes successfully. Replace `42` with that position.
+
+```sh
+yunta events --public --reader github-bridge
+yunta events ack github-bridge 42
+```
+
+For push delivery, use `yunta webhook set <name> <url> <secret>`. Verify the HMAC-SHA256 signature over `{timestamp_ms}.{body}`. Check `/healthz` and `/metrics` for exhausted deliveries.
+
+[Route a custom work item](ingestion-and-adoption.md) · [Follow a run through the protocol](../reference/protocol.md)

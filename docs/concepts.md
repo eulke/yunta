@@ -1,49 +1,42 @@
-# Core Concepts
+# Why the engine owns the workflow
 
-Yunta turns multi-step coding work into explicit, repeatable workflows where agents draft and implement changes, the engine verifies proof, and people make decisions at declared gates.
+Suppose a prompt asks an agent to plan a change, wait for approval, edit two files, run tests and open a pull request. Each step depends on the model remembering the instructions and interpreting them correctly. A sentence like “all tests pass” gives the reviewer a claim to investigate.
 
-## Workflows and packs
+With Yunta, the team writes those obligations into a **workflow**. The model sees its assigned task. The engine decides which step is ready, runs the checks and exposes only the choices the workflow allows.
 
-A **workflow** is a YAML file checked into the repository or installed from a **pack**. It declares:
+![The engine assigns a scoped edit, tests the result and routes failure to recovery or success to review.](assets/flow.svg)
 
-- **Nodes:** agent sessions, task fan-outs, shell commands, guards, and human gates.
-- **Routes:** deterministic transitions based on typed expressions over artifacts, criteria outcomes, and gate answers.
-- **Criteria:** machine-checked proofs (tests, linters, builds, custom commands) evaluated by the engine outside the agent's write scope.
+## What stays the same when the model changes?
 
-Static checking (`check`) validates syntax, types, expressions, routes, and permissions before any session launches.
+The repository holds the workflow in YAML. A **node** is a unit of work, such as an edit or a command. A **gate** is a decision with named options. A **run** is one execution of that workflow against a particular request and starting commit.
 
-## Runs and event-sourced replay
+| The team declares | The engine enforces | What can vary |
+| --- | --- | --- |
+| Which step depends on which | A step waits for its prerequisites | The route changes with evidence and choices |
+| Which files an agent can edit | The session runs with a defined scope | The agent chooses a patch within that scope |
+| What proves the change works | The engine evaluates the declared checks | The patch, test results and external systems can differ |
+| Where a person must decide | A gate with `ask: always` waits for a choice | The reviewer can accept or request a revision |
 
-A **run** executes one workflow against a repository request. Every transition, tool call, gate decision, criterion verdict, and commit appends a structured event to an append-only log.
+A fresh run can produce different code. Given the same checked workflow and recorded history, the engine derives the same state and next steps. **Replay** reads that history. It does not ask a model to recreate its answer or run a test again.
 
-Folding the event log produces the complete run state. Because replay is deterministic, stopping a daemon, recovering from a crash, or opening a run from another client yields the exact same view.
+## From conversation to evidence
 
-## Evidence and judgments
+1. **Start where you work.** A [bridge](guides/bridges.md) carries a request and a reply destination. A CLI, web, desktop or MCP client can start the same workflow directly.
+2. **Check the definition.** Yunta checks references, routes, types and permissions before launching a model. The daemon manages a Git worktree for the run.
+3. **Give the agent context.** The task can include a plan, findings, selected documents and [authorized knowledge](guides/knowledge-sources.md). Filesystem and network access depend on the [session policy](explanation/security-and-sessions.md).
+4. **Judge the change.** A step can have its own criteria. A delivery check can also require the combined change to pass before a reviewer sees a shipping decision.
+5. **Record the outcome.** The event log keeps decisions and verdicts. A finished run has a receipt you can verify. A pull request requires an explicit delivery step.
 
-Yunta separates authoring from verification:
+## One history across clients
 
-- **Protected proof:** Tests, specifications, workflow definitions, and `.git` stay read-only to agent sessions where declared.
-- **Closing judgment:** Before a node closes, the engine evaluates its declared criteria against the session's changes.
-- **Delivery judgment:** Before shipping a pull request, the engine evaluates delivery criteria cleanly so poisoned build caches or modified fixtures cannot pass silently.
+![Clients and bridges connect to one daemon. The daemon connects execution, stored evidence and the forge.](assets/architecture.svg)
 
-## Gates and notes
+The daemon keeps the run. You can start in an issue, open the diff in a browser, leave an inline note and check its progress from a terminal. Each client shows the state it reads through the [same protocol](reference/protocol.md). Authentication and permissions still apply when you switch clients.
 
-A **gate** pauses a run for a human choice (such as approving a plan, choosing depth, or requesting revisions). People can leave targeted notes on specific artifacts or tasks; the engine tracks each note until an agent answers it explicitly.
+A workstation can run a local daemon. A [team server](guides/server.md) adds shared access and organization policy. [Workers](guides/cluster-and-initiatives.md) let a team spread execution across hosts.
 
-## Confinement and workspaces
+## What happens after delivery?
 
-Every agent session runs in an isolated git worktree inside an operating-system sandbox:
+Teams can compare later outcomes with the original request. If the same kind of rework keeps appearing, a [learning check](guides/learning.md) can propose a rule for review. A team can turn a useful rule into an instruction for an agent or an executable test for the engine.
 
-- **Filesystem confinement:** Only declared writable paths (such as the session tree and provider runtime state) accept writes; protected paths remain read-only; the user's home directory is unreadable by default (`private-home`) except for declared toolchains and provider credentials.
-- **Network confinement:** Direct network access is denied; outbound traffic passes through a per-session egress proxy restricted to an explicit host allowlist.
-- **Fresh environment:** Child processes never inherit the ambient environment of the daemon or caller.
-
-See [SECURITY.md](../SECURITY.md) for the exact threat model and measured boundaries.
-
-## Deployment profiles
-
-Yunta scales across three operational profiles using the same workflow language and JSON-RPC protocol:
-
-1. **Local workstation:** A single daemon manages local worktrees and confined sessions for CLI, terminal UI, web UI, desktop app, and MCP clients.
-2. **Team server:** A shared Unix server exposes authenticated HTTPS/WebSocket APIs, Postgres/S3-backed storage, organization policies, and GitHub, Jira, and Slack bridges.
-3. **Distributed cluster:** Control plane instances schedule confined execution onto standalone `yunta-worker` nodes with isolated ephemeral test environments and PR-only merge queues.
+[See why a one-character change matters](example.md) · [Build a first workflow](tutorial.md)

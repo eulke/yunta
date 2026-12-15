@@ -315,6 +315,21 @@ pub(crate) const JOBS: &[Job] = &[
                 env: &[],
                 portable: false,
             },
+            Step::Shell {
+                name: "verify manual examples with the CLI and workflow simulator",
+                run: "./scripts/check-manual.sh",
+                env: &[],
+                portable: false,
+            },
+            Step::Action {
+                uses: "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+                with: &[
+                    ("name", "yunta-manual"),
+                    ("path", "target/manual/"),
+                    ("if-no-files-found", "error"),
+                ],
+                local_cmd: None,
+            },
         ],
     },
     Job {

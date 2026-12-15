@@ -1,6 +1,10 @@
-# Ephemeral Environments, JUnit Flakiness Diagnosis, and PR-Only Merge Queue
+# Test and queue a pull request
 
-Yunta provisions egress-blocked ephemeral test environments, distinguishes preexisting base flakiness from real regressions using JUnit XML reports, and serializes pull request merges through a protected-branch-safe merge queue with verifiable `RejudgmentReceipt` records.
+A change passes on its own branch. Another PR lands before it merges. The queue checks whether the change still meets the requirements on the integration baseline.
+
+**Queue path** · Enqueue the PR → Recheck the candidate → Merge through the forge or request repair → Verify the queue receipt
+
+If a test fails, first compare it with the base. If a repair changes code, inspect the repaired commit and give fresh approval.
 
 ## Ephemeral test environments (Compose)
 
@@ -38,3 +42,5 @@ yunta merge-queue resume <item-id>
 yunta merge-queue evict <item-id> --reason "superseded"
 yunta verify --queue-item <item-id>
 ```
+
+[Compare test and repair workflows](../gallery.md) · [Look for recurring rework](learning.md) · [Coordinate related releases](cluster-and-initiatives.md)

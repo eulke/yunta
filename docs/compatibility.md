@@ -1,6 +1,6 @@
 # Compatibility Guarantees and Version Matrix
 
-Yunta treats persisted event logs, workflow documents, protocol contracts, database schemas, and command-line interfaces as durable contracts across releases.
+Before upgrading, compare the client and daemon protocol, check the provider CLI on the execution host and [back up the store](guides/recovery.md). Use the platform matrix to choose a [release artifact](https://github.com/eulke/yunta/releases).
 
 ## Compatibility promises
 
@@ -39,7 +39,7 @@ Preflight checks verify the installed provider CLI version before opening a conf
 | `yunta` | macOS (arm64, x64), Linux musl (arm64, x64) | Full CLI, local Unix daemon, remote HTTP server, TUI, embedded web assets, MCP server, and bridges |
 | `yunta` (Windows client) | Windows (x64) | CLI, TUI, and MCP server connected over HTTPS to a remote Unix team server (no local daemon or engine) |
 | `yunta-worker` | macOS (arm64, x64), Linux musl (arm64, x64) | Standalone execution worker over `yunta-exec`, fenced by `lease_epoch`, with zero database, forge, or engine links |
-| `yunta-desktop` | macOS (arm64, x64), Linux (x64), Windows (x64) | Native hardware-accelerated desktop application over `surco-desktop` |
+| `yunta-desktop` | macOS (arm64, x64), Linux (x64), Windows (x64) | Native desktop app built with GPUI |
 | Container images (`ghcr.io/eulke/yunta`, `ghcr.io/eulke/yunta-worker`) | Linux (`amd64`, `arm64`) | Rootless images with `bubblewrap` for team server and cluster worker deployments |
 | Protocol schemas & CycloneDX SBOM | Platform-independent | `schemas/` archive, `methods.json`, and CycloneDX SBOM attached to every GitHub Release |
 
@@ -47,3 +47,5 @@ Preflight checks verify the installed provider CLI version before opening a conf
 
 - Incompatible workflow, protocol, or CLI changes only occur on a major version increment and include an explicit migration path in [CHANGELOG.md](../CHANGELOG.md).
 - Security advisories are audited daily in CI and before every release publication via `cargo deny check advisories`.
+
+[Install Yunta](guides/configure.md) · [Inspect a protocol response](reference/protocol.md)

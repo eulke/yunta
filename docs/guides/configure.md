@@ -1,0 +1,93 @@
+# Set up a repository for real changes
+
+Start with a Git repository that has a base commit. Decide which agent can edit it, what test proves a change works and who can publish a pull request.
+
+## Install Yunta
+
+On macOS or Linux, choose Homebrew or the installer. The installer verifies the downloaded archive against its SHA-256 checksum.
+
+```sh
+brew install eulke/tap/yunta
+```
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/eulke/yunta/main/install.sh | sh
+```
+
+Set `YUNTA_INSTALL_WORKER=1` on the installer process to include the standalone worker. For Windows clients, desktop archives, checksums and schemas, see the [release downloads](https://github.com/eulke/yunta/releases) and [compatibility guide](../compatibility.md). Windows clients connect to a [Unix team server](server.md).
+
+To inspect the container binaries, run the following commands. To run sessions in a container, check the [runtime requirements](organizations.md#rootless-container-deployment).
+
+```sh
+docker run --rm ghcr.io/eulke/yunta:latest --version
+docker run --rm ghcr.io/eulke/yunta-worker:latest --version
+```
+
+## Initialize the project
+
+From the repository root, preview the files before writing them. Skip initialization if the project already has a configuration.
+
+```sh
+yunta init --dry-run
+yunta init
+yunta list
+```
+
+Look for the starter workflows. If you just want to try a local decision, use the [command-only tutorial](../tutorial.md).
+
+## Connect a provider and a real test
+
+Install and authenticate a [supported provider CLI](../compatibility.md) on the machine that runs the session. Open `.yunta/config.yaml` or **Settings → Project** in the browser. Keep the generated roles you use. Merge the relevant keys into your existing configuration.
+
+This minimal example uses Codex for the starter roles and the [shipping exercise](writing-workflows.md). For another project, replace the shell command with the suite you actually run, such as `cargo test`.
+
+```yaml config=project
+version: 1
+runners:
+  builder: { provider: codex }
+  reviewer: { provider: codex }
+commands:
+  test: { cmd: "sh tests/shipping.sh" }
+```
+
+A **runner** names a job so a workflow can ask for `builder` without naming a particular model. Omitting `model` lets the provider select its default. [Runner configuration](../reference/language.md#runner-configuration-model-and-effort) covers model pins, effort and fallback.
+
+**Check the generated test command.** In a repository without a recognized build manifest, setup can select `true`. That command always succeeds. Replace it and confirm your test fails on a known bad change before trusting the result.
+
+## Check readiness
+
+```sh
+yunta check --config
+yunta doctor
+yunta provider status
+yunta provider models
+yunta check yunta/fix
+```
+
+| What you see | What to do |
+| --- | --- |
+| Project not initialized | Run setup in the repository that owns the workflow. |
+| No provider available | Check the daemon's executable path and provider login. `doctor` can exit 1 even when the command-only tutorial works. |
+| Sandbox unavailable | Check the [platform requirements](../explanation/security-and-sessions.md) before launching an agent. |
+| Unknown runner or command | Match the workflow's role and `run` names to the project configuration. |
+| The wrong base or files | Inspect the configured base and Git status. Use `--base` for another ref or `--with-changes` to include local edits deliberately. |
+
+## Take a fix to a pull request
+
+Use a project with a real test suite. For GitHub delivery, check the Git remote, push access and the daemon's GitHub credentials. Yunta can infer the repository from `origin` or use `forge.repo`. Keep tokens out of project YAML. A daemon using `GITHUB_TOKEN` or `GH_TOKEN` needs the credential in its own environment.
+
+```sh
+yunta run yunta/fix "Apply free shipping to orders of $50 or more" --ask always
+```
+
+Inspect the waiting decision before choosing an option. A failure asks for recovery. At the starter workflow's `ship` gate, `revise` routes the work back and `ship` authorizes a push and a pull request. Use the next commands only when you intend to publish the change.
+
+```sh
+yunta decide <run-id> --json
+yunta decide <run-id> ship
+yunta status <run-id> --json
+```
+
+Check the pull request URL and verify the receipt when the run finishes. Workflows that wait on an external forge gate can use `yunta sync <run-id>` to refresh that state. The starter's shipping choice is a local gate.
+
+[Choose a different workflow](../gallery.md) · [Start from an issue](bridges.md) · [Recover a stopped run](recovery.md)

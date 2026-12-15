@@ -193,4 +193,4 @@ if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && [ -d "$REAL_HOME/Library/Caches/ms-
 fi
 
 cd "$ROOT/web"
-npx playwright test --project=chromium-desktop --project=chromium-tablet --project=chromium-mobile "$@"
+npm run test:e2e -- --project=chromium-desktop --project=chromium-tablet --project=chromium-mobile "$@"

@@ -1,6 +1,10 @@
-# Cluster Scaling, Standalone Workers, Kubernetes Environments, and Initiatives
+# Coordinate workers and repositories
 
-Yunta scales horizontally across a pool of isolated execution workers coordinated by an Active-Passive Control Plane, with Kubernetes ephemeral environments, multi-repository Initiative DAGs, and Adoption Level 3 gating.
+A checkout change may need an API update before the storefront can use it. Define an **initiative** to express that dependency across repositories. A worker pool handles a different concern, where each step runs.
+
+**Example rollout** · API run → API delivery and deployment report → Dependent storefront run
+
+Start with a [team server](server.md) and [shared storage](metrics-rag-and-learning.md). For an existing cluster, go straight to [defining an initiative](#multi-repository-initiatives-and-adoption-level-3).
 
 ## Active-Passive Control Plane and WFQ scheduling
 
@@ -51,3 +55,5 @@ yunta initiative resume oidc-rollout
 yunta initiative abort oidc-rollout
 yunta deployment status --env production --sha <merge-sha> --outcome deployed
 ```
+
+[Review a queued PR](environments-and-merge-queue.md) · [Recover an interrupted run](recovery.md)

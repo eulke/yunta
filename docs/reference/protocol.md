@@ -2,33 +2,25 @@
 
 Every Yunta interface (CLI, control MCP, and interactive hosts) talks to the daemon over the same versioned JSON-RPC 2.0 protocol (`protocol_version: 1`). The machine-readable method catalog lives in [methods.json](../../crates/protocol/schemas/methods.json) and is kept synchronized by `cargo xtask schema --check`.
 
+![Workspace clients, integrations and bridges talk to one daemon through JSON-RPC.](../assets/architecture.svg)
+
 ## Handshake and surfaces
 
 Connections open with `initialize`, supplying `protocol_version`, `client_name`, `client_version`, `surface` (`cli`, `tui`, `mcp`, `web`, `desktop`, `bridge`), and optional absolute `project_root` on local Unix-socket connections. Incompatible protocol versions fail immediately with `incompatible`. On remote HTTP and WebSocket transports, supplying `project_root` fails closed with `forbidden` (`remote_project_root_forbidden`). On local Unix connections from an unregistered non-git directory, project-scoped methods refuse with `refused` (`unregistered_project_root`) until initialized as a git repository or registered with `project.add`.
 
-Every event recorded by the daemon carries the originating `surface` in `actor.via`. Running the same workflow sequence through CLI and through MCP yields identical event logs apart from `actor.via`.
+For an integration that follows a review, keep the run ID and decision ID together. The event actor records the originating surface. Different clients can inspect the same run.
 
-## Method groups
+## Follow a run
 
-| Group | Methods |
-|---|---|
-| Transport (internal) | `initialize`, `subscribe`, `unsubscribe`, `worker.register`, `worker.claim`, `worker.heartbeat`, `worker.append_events`, `worker.voice_stream`, `worker.control_stream`, `worker.release`, `blob.presign_put`, `blob.presign_get` |
-| Project | `project.init`, `project.list`, `project.add`, `project.remove`, `project.get` |
-| Workflows & Schemas | `workflow.list`, `workflow.get`, `workflow.check`, `workflow.graph`, `workflow.save`, `document.shape` |
-| Runs | `run.preflight`, `run.start`, `run.get`, `run.list`, `run.stop`, `run.resume`, `run.close`, `run.delete`, `run.prune`, `run.grant`, `run.sync`, `run.events`, `run.receipt`, `run.stats`, `run.verify` |
-| Decisions & Notes | `decision.list`, `decision.get`, `decision.note`, `decision.resolve` |
-| Sessions | `session.steer`, `session.interrupt` |
-| Packs | `pack.add`, `pack.update`, `pack.remove`, `pack.list`, `pack.audit`, `pack.new` |
-| Providers & Config | `provider.list`, `provider.models`, `provider.status`, `config.get`, `config.check`, `config.save` |
-| Daemon & Sandbox | `daemon.status`, `daemon.restart`, `daemon.stop`, `daemon.gc`, `daemon.rebuild`, `daemon.backup`, `daemon.diagnose`, `migration.plan`, `migration.apply`, `box.run` |
-| Auth & Schedules | `token.create`, `token.list`, `token.revoke`, `schedule.list`, `schedule.set`, `schedule.remove`, `schedule.fire` |
-| Public Events & Webhooks | `events.since`, `events.ack`, `webhook.list`, `webhook.set`, `webhook.remove` |
-| Organization Policy & Audit | `policy.status`, `policy.save`, `audit.export` |
-| Workspace & Knowledge | `workspace.preview`, `knowledge.sources`, `knowledge.resolve`, `knowledge.search`, `knowledge.get`, `knowledge.sync` |
-| Ingestion & Adoption | `ingestion.submit`, `adoption.status`, `adoption.promote` |
-| Metrics & Learning | `metrics.summary`, `metrics.flaky`, `metrics.export`, `learning.signals`, `learning.proposals`, `learning.dismiss`, `learning.trigger`, `learning.purge_run`, `learning.purge_actor` |
-| PR-Only Merge Queue | `merge_queue.enqueue`, `merge_queue.status`, `merge_queue.pause`, `merge_queue.resume`, `merge_queue.evict`, `merge_queue.verify` |
-| Initiatives & Deployment | `initiative.define`, `initiative.check`, `initiative.start`, `initiative.get`, `initiative.list`, `initiative.pause`, `initiative.resume`, `initiative.abort`, `deployment.status` |
+| Intent | Call | Keep for the next step |
+| --- | --- | --- |
+| Check readiness | `run.preflight` | Any blocking diagnostic and suggested action |
+| Submit work | `run.start` or [`ingestion.submit`](../guides/ingestion-and-adoption.md) | The run ID |
+| Follow progress | `run.get` and `run.events` | The next cursor and open decision IDs |
+| Inspect and answer | `decision.get`, optionally `decision.note`, then `decision.resolve` | A current revision and a choice the gate offers |
+| Inspect the result | `run.receipt` and `run.verify` | The evidence and verification result |
+
+Use the [generated method catalog](../../crates/protocol/schemas/methods.json) for request and response shapes. [Bridge consumers](../guides/bridges.md#check-the-round-trip) use a separate cursor for public events.
 
 ### Readiness, initialization, and provider model catalogs
 
@@ -49,7 +41,7 @@ Every event recorded by the daemon carries the originating `surface` in `actor.v
 
 Errors never carry free-form prose from the daemon; `yunta-render` turns structured `ProtocolError` values (`code`, `rule`, `data`, `fix`) into human-readable output across every surface.
 
-Closed error codes: `invalid`, `not_found`, `conflict`, `refused`, `forbidden`, `unauthenticated`, `incompatible`, `unavailable`, `internal`.
+Use the [protocol error type](../../crates/protocol/src/error.rs) to distinguish an invalid request from a policy refusal or a stale revision.
 
 ## Live subscriptions
 
@@ -69,6 +61,8 @@ Public subscription topics:
 `cargo xtask sdk` generates the strict TypeScript client definitions at [generated.ts](../../web/src/protocol/generated.ts) directly from [methods.json](../../crates/protocol/schemas/methods.json), including `PROTOCOL_METHODS`, `PROTOCOL_ERROR_CODES`, `ConfigGetResult`, `SubscriptionTopic`, and `SubscriptionEvent`. `cargo xtask sdk --check` verifies byte-for-byte freshness in CI.
 
 ## Control MCP parity
+
+To give an MCP host access to the same workflows, configure a standard input/output server with `yunta` as the command and `mcp` as the argument. Start the host in the repository or configure a remote server. Ask it to list workflows and inspect a definition before you start a run. The control server manages runs. An agent inside a run receives a separate set of [session tools](../explanation/security-and-sessions.md).
 
 `yunta mcp` exposes every non-internal method in the catalog as an MCP tool named `<group>_<action>` (for example `run_start`, `decision_note`, `decision_resolve`, `workflow_graph`). Every tool advertises its generated JSON Schema parameter contract in `tools/list`, validates argument types strictly without coercion, and shares a single persistent daemon connection across invocations. Each successful call returns:
 
@@ -94,3 +88,5 @@ The CLI supports four deterministic output modes: TTY ANSI (with shortest unique
 - `2` — invalid arguments, validation failure, ambiguous run ID, unknown workflow/file, or non-interactive `prune` without `--dry-run`/`--apply`.
 - `3` — attached run or `status --follow` settled on a waiting gate.
 - `130` — interrupted by `SIGINT`.
+
+[Connect a server](../guides/server.md) · [Understand replay](language.md)
