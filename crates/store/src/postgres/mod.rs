@@ -531,8 +531,6 @@ impl PostgresStore {
         })
     }
 
-    /// Returns the set of all object digests that remain referenced in `object_refs` if
-    /// run-owned rows (`owner_kind IN ('run', 'worker_upload')`) for `excluded_runs` were removed.
     /// Returns `true` when `digest` is currently referenced by any row in `object_refs`.
     pub fn is_object_referenced(&self, digest: &Digest) -> Result<bool, StoreError> {
         let pool = self.pool.clone();
@@ -548,6 +546,8 @@ impl PostgresStore {
         })
     }
 
+    /// Returns the set of all object digests that remain referenced in `object_refs` if
+    /// run-owned rows (`owner_kind IN ('run', 'worker_upload')`) for `excluded_runs` were removed.
     pub fn referenced_objects_excluding_runs(
         &self,
         excluded_runs: &[RunId],

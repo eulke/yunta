@@ -1502,7 +1502,7 @@ fi
 
         std::fs::write(
             pack_dir.join("pack.yaml"),
-            "name: demo\nversion: 0.1.0\ndescription: Cold-launch test pack\nworkflows:\n  - workflows/pack-check.yaml\n",
+            "name: demo\npublisher: demo\nversion: 0.1.0\ndescription: Cold-launch test pack\nlicense: Apache-2.0\ncontents:\n  workflows:\n    - workflows/pack-check.yaml\n",
         )
         .unwrap();
         std::fs::write(pack_dir.join("workflows/pack-check.yaml"), PACK_CHECK_WF).unwrap();

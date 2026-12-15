@@ -263,16 +263,17 @@ impl PackManager {
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
         copy_dir_recursive_strict(source_dir, stage_dir.path())?;
         let staged_manifest = load_manifest(&stage_dir.path().join("pack.yaml"))?;
-        if staged_manifest.name != manifest.name || staged_manifest.publisher != manifest.publisher
-        {
+        if staged_manifest != manifest {
             return Err(ProtocolError::refused(
                 "pack_source_mutated",
                 format!(
-                    "pack manifest changed during staging (expected `{}/{}`, staged `{}/{}`)",
+                    "pack manifest changed during staging (expected `{}/{}@{}`, staged `{}/{}@{}`)",
                     manifest.publisher,
                     manifest.name,
+                    manifest.version,
                     staged_manifest.publisher,
-                    staged_manifest.name
+                    staged_manifest.name,
+                    staged_manifest.version
                 ),
             ));
         }
@@ -400,6 +401,13 @@ impl PackManager {
                                 "{dir_name}: invalid or unreadable pack.yaml ({})",
                                 err.fix
                             ));
+                        } else if let Ok(manifest) = load_manifest(&manifest_path) {
+                            if manifest.name != dir_name {
+                                findings.push(format!(
+                                    "{dir_name}: pack directory name does not match manifest name `{}`",
+                                    manifest.name
+                                ));
+                            }
                         }
                     }
                 }
@@ -426,29 +434,41 @@ impl PackManager {
                     findings.push(format!("{}: {}", p.name, issue.message));
                 }
             }
-            if let Ok(pref) = p.manifest.pack_ref() {
-                if let Some(locked) = lock.packs.get(&pref) {
-                    let actual = format!("sha256:{}", hash_directory(&dir)?);
-                    if locked.content_hash.as_str() != actual {
+            match p.manifest.pack_ref() {
+                Ok(pref) => {
+                    if let Some(locked) = lock.packs.get(&pref) {
+                        let actual = format!("sha256:{}", hash_directory(&dir)?);
+                        if locked.content_hash.as_str() != actual {
+                            findings.push(format!(
+                                "{}: digest mismatch (lock {}, disk {actual})",
+                                p.name, locked.content_hash
+                            ));
+                        }
+                        if let Some(org) = policy.filter(|pol| pol.packs_require_signature) {
+                            if let Err(sig_err) =
+                                yunta_domain::ingestion::verify_locked_pack_signature(
+                                    &pref,
+                                    locked,
+                                    &org.packs_publisher_keys,
+                                )
+                            {
+                                findings.push(format!("{}: {sig_err}", p.name));
+                            }
+                        }
+                    } else if policy.is_some_and(|pol| pol.packs_require_signature) {
                         findings.push(format!(
-                            "{}: digest mismatch (lock {}, disk {actual})",
-                            p.name, locked.content_hash
+                            "{}: missing packs.lock entry while signature verification is required",
+                            p.name
+                        ));
+                    } else {
+                        findings.push(format!(
+                            "{}: installed pack is missing from packs.lock",
+                            p.name
                         ));
                     }
-                    if let Some(org) = policy.filter(|pol| pol.packs_require_signature) {
-                        if let Err(sig_err) = yunta_domain::ingestion::verify_locked_pack_signature(
-                            &pref,
-                            locked,
-                            &org.packs_publisher_keys,
-                        ) {
-                            findings.push(format!("{}: {sig_err}", p.name));
-                        }
-                    }
-                } else if policy.is_some_and(|pol| pol.packs_require_signature) {
-                    findings.push(format!(
-                        "{}: missing packs.lock entry while signature verification is required",
-                        p.name
-                    ));
+                }
+                Err(err) => {
+                    findings.push(format!("{}: invalid pack reference ({err})", p.name));
                 }
             }
         }
@@ -747,24 +767,41 @@ impl PackManager {
                 "pack install lock poisoned",
             )
         })?;
-        if std::fs::symlink_metadata(&dst).is_ok() && !force {
-            if dst.join("pack.yaml").is_file() {
-                if let Ok(manifest) = load_manifest(&dst.join("pack.yaml")) {
-                    return Ok(PackSummary {
-                        name: manifest.name.clone(),
-                        publisher: manifest.publisher.clone(),
-                        version: manifest.version.clone(),
-                        source: dst.to_string_lossy().into_owned(),
-                        manifest,
-                    });
-                }
+        if let Ok(dst_meta) = std::fs::symlink_metadata(&dst) {
+            if dst_meta.file_type().is_symlink() {
+                return Err(ProtocolError::refused(
+                    "pack_symlink",
+                    format!("refusing to use symlinked pack destination `{slug}`"),
+                ));
             }
-            return Err(ProtocolError::refused(
-                "pack_confirmation_required",
-                format!(
-                    "pack `{slug}` destination already exists; pass `--yes` (`yes: true`) to confirm replacing it"
-                ),
-            ));
+            if !force {
+                let manifest_path = dst.join("pack.yaml");
+                if std::fs::symlink_metadata(&manifest_path)
+                    .is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    return Err(ProtocolError::refused(
+                        "pack_symlink",
+                        format!("refusing to read symlinked pack.yaml in `{slug}`"),
+                    ));
+                }
+                if manifest_path.is_file() {
+                    if let Ok(manifest) = load_manifest(&manifest_path) {
+                        return Ok(PackSummary {
+                            name: manifest.name.clone(),
+                            publisher: manifest.publisher.clone(),
+                            version: manifest.version.clone(),
+                            source: dst.to_string_lossy().into_owned(),
+                            manifest,
+                        });
+                    }
+                }
+                return Err(ProtocolError::refused(
+                    "pack_confirmation_required",
+                    format!(
+                        "pack `{slug}` destination already exists; pass `--yes` (`yes: true`) to confirm replacing it"
+                    ),
+                ));
+            }
         }
         let stage_dir = tempfile::Builder::new()
             .prefix(&format!(".pack-stage-{slug}-"))

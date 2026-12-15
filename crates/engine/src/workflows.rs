@@ -1208,13 +1208,25 @@ impl WorkflowStore {
                 if !manifest.is_file() {
                     continue;
                 }
-                let fallback_ns = pack_dir
+                let Ok(raw_manifest) = std::fs::read_to_string(&manifest) else {
+                    continue;
+                };
+                let Ok(parsed_manifest) =
+                    serde_saphyr::from_str::<yunta_domain::document::PackManifest>(&raw_manifest)
+                else {
+                    continue;
+                };
+                if parsed_manifest.pack_ref().is_err() {
+                    continue;
+                }
+                if pack_dir
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or("pack")
-                    .to_string();
-                let publisher = read_pack_publisher(&pack_dir).unwrap_or(fallback_ns);
-                out.push((place.clone(), pack_dir, publisher));
+                    .is_some_and(|dir_name| dir_name != parsed_manifest.name)
+                {
+                    continue;
+                }
+                out.push((place.clone(), pack_dir, parsed_manifest.publisher));
             }
         }
         out
@@ -1263,17 +1275,6 @@ impl WorkflowStore {
         }
         None
     }
-}
-
-fn read_pack_publisher(pack_dir: &Path) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct PackPublisherDoc {
-        publisher: Option<String>,
-    }
-    let raw = std::fs::read_to_string(pack_dir.join("pack.yaml")).ok()?;
-    serde_saphyr::from_str::<PackPublisherDoc>(&raw)
-        .ok()
-        .and_then(|doc| doc.publisher)
 }
 
 fn probe_installed_providers(provider_search_path: Option<&str>, cwd: &Path) -> Vec<String> {
@@ -1724,7 +1725,7 @@ mod tests {
         std::fs::create_dir_all(decoy.join("workflows")).unwrap();
         std::fs::write(
             decoy.join("pack.yaml"),
-            "name: decoy\npublisher: acme\nversion: 1.0.0\n",
+            "name: yunta\npublisher: acme\nversion: 1.0.0\ndescription: Decoy pack\nlicense: Apache-2.0\ncontents:\n  workflows:\n    - workflows/fix.yaml\n",
         )
         .unwrap();
         std::fs::write(
@@ -1737,7 +1738,7 @@ mod tests {
         std::fs::create_dir_all(real_pack.join("workflows")).unwrap();
         std::fs::write(
             real_pack.join("pack.yaml"),
-            "name: starter\npublisher: yunta\nversion: 1.0.0\n",
+            "name: starter\npublisher: yunta\nversion: 1.0.0\ndescription: Starter pack\nlicense: Apache-2.0\ncontents:\n  workflows:\n    - workflows/fix.yaml\n",
         )
         .unwrap();
         std::fs::write(

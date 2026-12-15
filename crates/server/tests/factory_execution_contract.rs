@@ -802,11 +802,18 @@ commands:
     .trim()
     .to_string();
 
+    let st = std::process::Command::new("git")
+        .current_dir(&project)
+        .args(["branch", "feat/pr-1"])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
     let forge = Arc::new(InMemoryForge::new());
     let pr1 = forge
         .open_pull_request(
             &PullRequestSpec {
-                head_branch: "main".into(),
+                head_branch: "feat/pr-1".into(),
                 base_branch: "main".into(),
                 title: "PR 1".into(),
                 body: "passes guard".into(),
@@ -854,7 +861,7 @@ commands:
             project_id: Some("default".into()),
             run_id: parent_run.id.clone(),
             pr_number: pr1.number,
-            branch_name: "main".into(),
+            branch_name: "feat/pr-1".into(),
             target_branch: "main".into(),
             pr_head_sha: head_sha.clone(),
         })

@@ -926,6 +926,8 @@ async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_p
         state: PullRequestState::Open,
         draft: false,
         approved_head_sha: None,
+        approved_by: None,
+        is_fork: false,
     });
     let existing_events = disp.engine().events_for_run(&run_id).unwrap();
     let next_seq = existing_events

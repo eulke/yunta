@@ -96,6 +96,8 @@ pub enum ClaimScheduleSlotResult {
     NotFound,
     /// Schedule exists but belongs to a different project than the authorized scope.
     ForbiddenOwner(String),
+    /// Schedule generation advanced concurrently (for example due to ownership reassignment).
+    StaleGeneration,
     /// `(schedule_name, fire_at_ms)` was already claimed.
     AlreadyClaimed,
     /// Slot newly claimed inside the same transaction as ownership verification.
@@ -143,6 +145,49 @@ pub(crate) fn advance_schedule_spec_last_fired(
     Ok(Some(serde_json::to_string(&val)?))
 }
 
+/// Normalizes schedule JSON inside an upsert transaction so concurrent claims can never regress
+/// `last_fired_ms` on same-project edits, while project reassignment explicitly resets
+/// `last_fired_ms` so the new owning project starts cleanly.
+pub(crate) fn merge_schedule_spec_on_upsert(
+    existing_spec_json: Option<&str>,
+    same_project: bool,
+    incoming_spec_json: &str,
+    project_id: &str,
+) -> Result<String, StoreError> {
+    let mut val: serde_json::Value = serde_json::from_str(incoming_spec_json)?;
+    let Some(obj) = val.as_object_mut() else {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "schedule specification JSON must be an object",
+        )));
+    };
+    obj.insert(
+        "project".to_string(),
+        serde_json::Value::String(project_id.to_string()),
+    );
+    if same_project {
+        let existing_last = existing_spec_json
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|v| v.get("last_fired_ms").and_then(serde_json::Value::as_i64));
+        let incoming_last = obj.get("last_fired_ms").and_then(serde_json::Value::as_i64);
+        match (existing_last, incoming_last) {
+            (Some(a), Some(b)) => {
+                obj.insert("last_fired_ms".to_string(), serde_json::json!(a.max(b)));
+            }
+            (Some(a), None) => {
+                obj.insert("last_fired_ms".to_string(), serde_json::json!(a));
+            }
+            (None, Some(b)) => {
+                obj.insert("last_fired_ms".to_string(), serde_json::json!(b));
+            }
+            (None, None) => {}
+        }
+    } else if existing_spec_json.is_some() {
+        obj.insert("last_fired_ms".to_string(), serde_json::Value::Null);
+    }
+    Ok(serde_json::to_string(&val)?)
+}
+
 /// Durable hashed browser web session row persisted in `web_sessions` (never stores raw cookie secret).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedWebSessionRow {
@@ -163,6 +208,8 @@ pub struct PersistedWorkflowDraftPr {
     pub revision: String,
     #[serde(default)]
     pub head_sha: String,
+    #[serde(default)]
+    pub pending_head_sha: String,
     pub updated_at_ms: i64,
 }
 
@@ -644,6 +691,26 @@ impl SqliteStore {
             .map_err(StoreError::from)
     }
 
+    /// Lists all persisted `(schedule_name, project_id, spec_json, generation)` rows ordered by `id ASC`.
+    pub fn list_schedules_with_project_and_generation(
+        &self,
+    ) -> Result<Vec<(String, String, String, i64)>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, project_id, spec_json, generation FROM schedules ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     /// Returns the stored owning `project_id` for schedule `name` without decoding `spec_json`,
     /// so unreadable rows never disappear from authorization checks.
     pub fn get_schedule_owner(&self, name: &str) -> Result<Option<String>, StoreError> {
@@ -682,39 +749,44 @@ impl SqliteStore {
             .map(|_| ())
     }
 
-    /// Atomically upserts schedule `name`, refusing with `Ok(false)` if an existing row is owned
-    /// by a project other than `allowed_project` (when `allowed_project` is `Some`). Whenever
-    /// an existing schedule changes owning project, advances `generation` and deletes pending
-    /// `schedule_queue` slots inside the same transaction.
+    /// Atomically upserts schedule `name`, refusing with `Ok(None)` if an existing row is owned
+    /// by a project other than `allowed_project` (when `allowed_project` is `Some`). Inside the
+    /// same transaction, preserves the highest `last_fired_ms` on same-project edits, and advances
+    /// `generation`, resets `last_fired_ms`, and deletes pending `schedule_queue` slots whenever
+    /// ownership changes projects. Returns `Ok(Some(persisted_spec_json))` on success.
     pub fn upsert_schedule_scoped(
         &self,
         name: &str,
         project_id: &str,
         allowed_project: Option<&str>,
         spec_json: &str,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<Option<String>, StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing: Option<(String, i64)> = tx
-            .prepare_cached("SELECT project_id, generation FROM schedules WHERE id = ?1")?
-            .query_row([name], |r| Ok((r.get(0)?, r.get(1)?)))
+        let existing: Option<(String, String, i64)> = tx
+            .prepare_cached(
+                "SELECT project_id, spec_json, generation FROM schedules WHERE id = ?1",
+            )?
+            .query_row([name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()?;
         if let Some(allowed) = allowed_project {
-            if let Some((ref owner, _)) = existing {
+            if let Some((ref owner, _, _)) = existing {
                 if owner != allowed {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
         }
-        let next_generation = match existing {
-            Some((ref owner, cur_gen)) if owner != project_id => {
+        let (same_project, next_generation, existing_spec) = match existing {
+            Some((ref owner, ref prev_spec, cur_gen)) if owner != project_id => {
                 tx.prepare_cached("DELETE FROM schedule_queue WHERE schedule_name = ?1")?
                     .execute([name])?;
-                cur_gen.saturating_add(1)
+                (false, cur_gen.saturating_add(1), Some(prev_spec.as_str()))
             }
-            Some((_, cur_gen)) => cur_gen,
-            None => 1,
+            Some((_, ref prev_spec, cur_gen)) => (true, cur_gen, Some(prev_spec.as_str())),
+            None => (true, 1, None),
         };
+        let merged_spec =
+            merge_schedule_spec_on_upsert(existing_spec, same_project, spec_json, project_id)?;
         tx.prepare_cached(
             "INSERT INTO schedules (id, project_id, spec_json, generation)
              VALUES (?1, ?2, ?3, ?4)
@@ -723,9 +795,9 @@ impl SqliteStore {
                spec_json = excluded.spec_json,
                generation = excluded.generation",
         )?
-        .execute(params![name, project_id, spec_json, next_generation])?;
+        .execute(params![name, project_id, &merged_spec, next_generation])?;
         tx.commit()?;
-        Ok(true)
+        Ok(Some(merged_spec))
     }
 
     /// Removes a schedule and any pending queued slots for it; returns `false` if absent.
@@ -787,14 +859,16 @@ impl SqliteStore {
         Ok(changed > 0)
     }
 
-    /// Atomically verifies schedule existence and project ownership (when `allowed_project` is
-    /// `Some`), claims `(schedule_name, fire_at_ms)`, and updates `last_fired_ms` inside a single
-    /// write transaction so concurrent deletions or edits can never be overwritten or resurrected.
+    /// Atomically verifies schedule existence, project ownership (when `allowed_project` is
+    /// `Some`), and generation (when `expected_generation` is `Some`), claims
+    /// `(schedule_name, fire_at_ms)`, and updates `last_fired_ms` inside a single write
+    /// transaction so concurrent deletions, edits, or ownership changes can never be crossed.
     pub fn claim_schedule_slot_scoped(
         &self,
         schedule_name: &str,
         fire_at_ms: i64,
         allowed_project: Option<&str>,
+        expected_generation: Option<i64>,
     ) -> Result<ClaimScheduleSlotResult, StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -810,6 +884,11 @@ impl SqliteStore {
         if let Some(allowed) = allowed_project {
             if project_id != allowed {
                 return Ok(ClaimScheduleSlotResult::ForbiddenOwner(project_id));
+            }
+        }
+        if let Some(exp_gen) = expected_generation {
+            if generation != exp_gen {
+                return Ok(ClaimScheduleSlotResult::StaleGeneration);
             }
         }
         let Some(updated_spec_json) =
@@ -1671,7 +1750,7 @@ impl SqliteStore {
         let conn = self.lock()?;
         let row = conn
             .prepare_cached(
-                "SELECT project_id, workflow_name, branch_name, pr_number, revision, head_sha, updated_at_ms
+                "SELECT project_id, workflow_name, branch_name, pr_number, revision, head_sha, pending_head_sha, updated_at_ms
                  FROM workflow_draft_prs WHERE project_id = ?1 AND workflow_name = ?2",
             )?
             .query_row(params![project_id, workflow_name], |r| {
@@ -1682,7 +1761,8 @@ impl SqliteStore {
                     pr_number: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
                     revision: r.get(4)?,
                     head_sha: r.get(5)?,
-                    updated_at_ms: r.get(6)?,
+                    pending_head_sha: r.get(6)?,
+                    updated_at_ms: r.get(7)?,
                 })
             })
             .optional()?;
@@ -1704,13 +1784,14 @@ impl SqliteStore {
         let conn = self.lock()?;
         conn.prepare_cached(
             "INSERT INTO workflow_draft_prs
-             (project_id, workflow_name, branch_name, pr_number, revision, head_sha, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             (project_id, workflow_name, branch_name, pr_number, revision, head_sha, pending_head_sha, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', ?7)
              ON CONFLICT(project_id, workflow_name) DO UPDATE SET
                branch_name = excluded.branch_name,
                pr_number = excluded.pr_number,
                revision = excluded.revision,
                head_sha = excluded.head_sha,
+               pending_head_sha = '',
                updated_at_ms = excluded.updated_at_ms",
         )?
         .execute(params![
@@ -1745,8 +1826,8 @@ impl SqliteStore {
             (None, None) => {
                 tx.prepare_cached(
                     "INSERT INTO workflow_draft_prs
-                     (project_id, workflow_name, branch_name, pr_number, revision, head_sha, updated_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                     (project_id, workflow_name, branch_name, pr_number, revision, head_sha, pending_head_sha, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 )?
                 .execute(params![
                     &draft.project_id,
@@ -1755,14 +1836,15 @@ impl SqliteStore {
                     pr_i,
                     &draft.revision,
                     &draft.head_sha,
+                    &draft.pending_head_sha,
                     draft.updated_at_ms,
                 ])?;
             }
             (Some(exp), Some(cur)) if exp == cur => {
                 tx.prepare_cached(
                     "UPDATE workflow_draft_prs
-                     SET branch_name = ?3, pr_number = ?4, revision = ?5, head_sha = ?6, updated_at_ms = ?7
-                     WHERE project_id = ?1 AND workflow_name = ?2 AND revision = ?8",
+                     SET branch_name = ?3, pr_number = ?4, revision = ?5, head_sha = ?6, pending_head_sha = ?7, updated_at_ms = ?8
+                     WHERE project_id = ?1 AND workflow_name = ?2 AND revision = ?9",
                 )?
                 .execute(params![
                     &draft.project_id,
@@ -1771,6 +1853,7 @@ impl SqliteStore {
                     pr_i,
                     &draft.revision,
                     &draft.head_sha,
+                    &draft.pending_head_sha,
                     draft.updated_at_ms,
                     exp,
                 ])?;

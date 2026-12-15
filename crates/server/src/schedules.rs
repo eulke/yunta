@@ -37,9 +37,7 @@ impl ScheduleStore {
         for (name, project_id, raw_json) in rows {
             match serde_json::from_str::<ScheduleEntry>(&raw_json) {
                 Ok(mut entry) => {
-                    if entry.project.is_none() {
-                        entry.project = Some(project_id);
-                    }
+                    entry.project = Some(project_id);
                     entries.push(entry);
                 }
                 Err(err) => {
@@ -47,6 +45,33 @@ impl ScheduleStore {
                         schedule = %name,
                         error = %err,
                         "skipping unreadable schedule row during list"
+                    );
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Lists all configured schedules alongside their authoritative owning `project_id` and
+    /// monotonic `generation` so automatic cron ticks can fence claims against concurrent
+    /// ownership reassignment.
+    pub fn list_with_generation(&self) -> Result<Vec<(ScheduleEntry, String, i64)>, ProtocolError> {
+        let rows = self
+            .store
+            .list_schedules_with_project_and_generation()
+            .map_err(store_err)?;
+        let mut entries = Vec::with_capacity(rows.len());
+        for (name, project_id, raw_json, generation) in rows {
+            match serde_json::from_str::<ScheduleEntry>(&raw_json) {
+                Ok(mut entry) => {
+                    entry.project = Some(project_id.clone());
+                    entries.push((entry, project_id, generation));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        schedule = %name,
+                        error = %err,
+                        "skipping unreadable schedule row during list_with_generation"
                     );
                 }
             }
@@ -168,24 +193,22 @@ impl ScheduleStore {
                 ));
             }
         }
-        let existing = self.get(&params.name)?;
-        let last_fired_ms = existing.and_then(|e| e.last_fired_ms);
         let entry = ScheduleEntry {
             name: params.name.clone(),
             workflow: params.workflow.clone(),
             cron: params.cron.clone(),
             overlap: params.overlap,
             catchup: params.catchup,
-            last_fired_ms,
+            last_fired_ms: None,
             project: Some(resolved_project.to_string()),
         };
         let spec_json = serde_json::to_string(&entry)
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
-        let updated = self
+        let Some(persisted_json) = self
             .store
             .upsert_schedule_scoped(&entry.name, resolved_project, allowed_project, &spec_json)
-            .map_err(store_err)?;
-        if !updated {
+            .map_err(store_err)?
+        else {
             let owner = self
                 .store
                 .get_schedule_owner(&entry.name)
@@ -199,8 +222,11 @@ impl ScheduleStore {
                     entry.name
                 ),
             ));
-        }
-        Ok(entry)
+        };
+        let mut persisted: ScheduleEntry = serde_json::from_str(&persisted_json)
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
+        persisted.project = Some(resolved_project.to_string());
+        Ok(persisted)
     }
 
     /// Removes a schedule and any queued overlap slots for it.
@@ -263,9 +289,22 @@ impl ScheduleStore {
         fire_at_ms: i64,
         allowed_project: Option<&str>,
     ) -> Result<Option<(ScheduleEntry, i64)>, ProtocolError> {
+        self.claim_slot_fenced(name, fire_at_ms, allowed_project, None)
+    }
+
+    /// Atomically verifies `allowed_project` and optional `expected_generation` inside the
+    /// database claim transaction, returning `Ok(None)` when the slot was already claimed or
+    /// the schedule generation advanced concurrently.
+    pub fn claim_slot_fenced(
+        &self,
+        name: &str,
+        fire_at_ms: i64,
+        allowed_project: Option<&str>,
+        expected_generation: Option<i64>,
+    ) -> Result<Option<(ScheduleEntry, i64)>, ProtocolError> {
         let (project_id, raw_json, generation) = match self
             .store
-            .claim_schedule_slot_scoped(name, fire_at_ms, allowed_project)
+            .claim_schedule_slot_scoped(name, fire_at_ms, allowed_project, expected_generation)
             .map_err(store_err)?
         {
             yunta_store::server_state::ClaimScheduleSlotResult::NotFound => {
@@ -278,7 +317,8 @@ impl ScheduleStore {
                     format!("schedule `{name}` belongs to project `{owner}`"),
                 ));
             }
-            yunta_store::server_state::ClaimScheduleSlotResult::AlreadyClaimed => {
+            yunta_store::server_state::ClaimScheduleSlotResult::StaleGeneration
+            | yunta_store::server_state::ClaimScheduleSlotResult::AlreadyClaimed => {
                 return Ok(None);
             }
             yunta_store::server_state::ClaimScheduleSlotResult::Claimed {

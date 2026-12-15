@@ -500,6 +500,7 @@ CREATE TABLE IF NOT EXISTS workflow_draft_prs (
     pr_number INTEGER NOT NULL,
     revision TEXT NOT NULL DEFAULT '',
     head_sha TEXT NOT NULL DEFAULT '',
+    pending_head_sha TEXT NOT NULL DEFAULT '',
     updated_at_ms INTEGER NOT NULL,
     PRIMARY KEY (project_id, workflow_name)
 );
@@ -521,7 +522,19 @@ const MIGRATION_9_SCHEDULE_GENERATION_ALTER_SQL: &str =
 const MIGRATION_9_SCHEDULE_QUEUE_PROJECT_ALTER_SQL: &str =
     "ALTER TABLE schedule_queue ADD COLUMN project_id TEXT NOT NULL DEFAULT 'default';";
 const MIGRATION_9_SCHEDULE_QUEUE_GENERATION_ALTER_SQL: &str =
-    "ALTER TABLE schedule_queue ADD COLUMN schedule_generation INTEGER NOT NULL DEFAULT 1;";
+    "ALTER TABLE schedule_queue ADD COLUMN schedule_generation INTEGER NOT NULL DEFAULT 0;";
+const MIGRATION_9_SCHEDULE_QUEUE_BACKFILL_SQL: &str = r#"
+UPDATE schedule_queue
+SET project_id = 'default', schedule_generation = 1
+WHERE schedule_generation = 0
+  AND NOT EXISTS (SELECT 1 FROM projects WHERE project_id != 'default')
+  AND NOT EXISTS (SELECT 1 FROM schedules WHERE project_id != 'default')
+  AND EXISTS (
+      SELECT 1 FROM schedules
+      WHERE schedules.id = schedule_queue.schedule_name
+        AND schedules.project_id = 'default'
+  );
+"#;
 
 const MIGRATION_SQL_PARTS: &[&[&str]] = &[
     &[MIGRATION_1_SQL],
@@ -542,6 +555,8 @@ const MIGRATION_SQL_PARTS: &[&[&str]] = &[
         MIGRATION_9_SCHEDULE_QUEUE_PROJECT_ALTER_SQL,
         "\n",
         MIGRATION_9_SCHEDULE_QUEUE_GENERATION_ALTER_SQL,
+        "\n",
+        MIGRATION_9_SCHEDULE_QUEUE_BACKFILL_SQL,
     ],
 ];
 
@@ -578,6 +593,7 @@ fn schema_9_add_worker_lease_heartbeat_hook(
     }
     if !table_has_column(tx, "schedule_queue", "schedule_generation")? {
         tx.execute_batch(MIGRATION_9_SCHEDULE_QUEUE_GENERATION_ALTER_SQL)?;
+        tx.execute_batch(MIGRATION_9_SCHEDULE_QUEUE_BACKFILL_SQL)?;
     }
     Ok(())
 }
@@ -1907,7 +1923,7 @@ mod tests {
             "ef8977ccb03e278bf22c23462d2471ef9738d42f8495005f927a0e3d2d94b520",
             "b49269899efcf8abdeb045804ae20f77847bcc60f1c9cf252a2059d36472f372",
             "a682707c13074d9b2790f042c81bad6ad88b85455948a127bc43785217896d0c",
-            "0ffefd379be56030fafebf0f0cccc87ff3e4b7183b4081887767508bae6ee994",
+            "fcbcc7749272d646b12d10082d5534d0360e63596366fc560c58f1bd786f4de8",
         ];
         assert_eq!(MIGRATION_SQL_PARTS.len(), expected.len());
         assert_eq!(expected.len(), usize::try_from(SCHEMA_VERSION).unwrap());
@@ -2509,5 +2525,75 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, StoreError::Migration(_)));
+    }
+
+    #[test]
+    fn migration_9_schedule_queue_backfill_preserves_single_project_and_quarantines_multi_project()
+    {
+        // Case 1: Single-project schema-8 database (`default` only) provably attributes pre-upgrade
+        // deferred `schedule_queue` slots to `('default', 1)`.
+        let tmp_single = tempfile::tempdir().unwrap();
+        let db_single = tmp_single.path().join("single.db");
+        {
+            let mut conn = Connection::open(&db_single).unwrap();
+            sqlite_migrations().to_version(&mut conn, 8).unwrap();
+            conn.execute(
+                "INSERT INTO schedules (id, project_id, spec_json) VALUES ('nightly', 'default', '{\"name\":\"nightly\"}')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO schedule_queue (schedule_name, fire_at_ms, queued_at_ms) VALUES ('nightly', 1000, 1005)",
+                [],
+            )
+            .unwrap();
+            sqlite_migrations().to_latest(&mut conn).unwrap();
+            let (proj, sched_gen): (String, i64) = conn
+                .query_row(
+                    "SELECT project_id, schedule_generation FROM schedule_queue WHERE schedule_name = 'nightly'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(proj, "default");
+            assert_eq!(sched_gen, 1);
+        }
+
+        // Case 2: Multi-project schema-8 database leaves pre-upgrade `schedule_queue` rows at
+        // `schedule_generation = 0` so drain discards ambiguously owned slots instead of firing
+        // under the wrong project.
+        let tmp_multi = tempfile::tempdir().unwrap();
+        let db_multi = tmp_multi.path().join("multi.db");
+        {
+            let mut conn = Connection::open(&db_multi).unwrap();
+            sqlite_migrations().to_version(&mut conn, 8).unwrap();
+            conn.execute(
+                "INSERT INTO projects (project_id, slug, origin) VALUES ('proj-a', 'proj-a', '/tmp/proj-a')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO schedules (id, project_id, spec_json) VALUES ('nightly', 'default', '{\"name\":\"nightly\"}')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO schedule_queue (schedule_name, fire_at_ms, queued_at_ms) VALUES ('nightly', 2000, 2005)",
+                [],
+            )
+            .unwrap();
+            sqlite_migrations().to_latest(&mut conn).unwrap();
+            let sched_gen: i64 = conn
+                .query_row(
+                    "SELECT schedule_generation FROM schedule_queue WHERE schedule_name = 'nightly'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                sched_gen, 0,
+                "multi-project pre-upgrade schedule_queue rows must stay unverified (generation 0)"
+            );
+        }
     }
 }

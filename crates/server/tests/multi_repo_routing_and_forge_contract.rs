@@ -2606,8 +2606,8 @@ server:
                     json!({
                         "pr_number": pr_b.number,
                         "run_id": proj_b_run.id,
-                        "branch_name": "feat-b-inferred",
-                        "target_branch": "main",
+                        "branch_name": pr_b.head_branch,
+                        "target_branch": pr_b.base_branch,
                         "pr_head_sha": "beefcafe"
                     }),
                 ),
@@ -2917,8 +2917,8 @@ server:
                     "project_id": "proj-a",
                     "pr_number": pr_a.number,
                     "run_id": proj_a_run.id.to_string(),
-                    "branch_name": "feat-a-scoped",
-                    "target_branch": "main",
+                    "branch_name": pr_a.head_branch,
+                    "target_branch": pr_a.base_branch,
                     "pr_head_sha": "aaaabbbb"
                 }),
             ),

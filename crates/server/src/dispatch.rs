@@ -3333,11 +3333,23 @@ impl Dispatcher {
                 }
                 let active_policy = self.policy.active_policy();
                 let (target_engine, run_audit_ctx) = if let Some(ref run_id) = p.run_id {
-                    let eng = self.engine_for_run_store_backed_authorized(
+                    let (eng, repo_available) = self.engine_for_run_with_availability_authorized(
                         auth,
                         run_id,
                         "audit packs for run",
                     )?;
+                    if !repo_available {
+                        return to_val(AckResult {
+                            ok: true,
+                            detail: Some(
+                                serde_json::json!([format!(
+                                    "unresolved pack provenance for run `{}`: owning project repository is no longer registered or accessible",
+                                    run_id.as_str()
+                                )])
+                                .to_string(),
+                            ),
+                        });
+                    }
                     let run = eng.get_run(run_id)?;
                     let events = eng.events_for_run(run_id)?;
                     let created_meta = events.iter().find_map(|ev| match &ev.body {
@@ -3410,6 +3422,10 @@ impl Dispatcher {
                                                 ));
                                             }
                                         }
+                                    } else {
+                                        scope_findings.push(format!(
+                                            "{pack_name}: run record is missing pack content digest for provenance verification"
+                                        ));
                                     }
                                 } else if scope_findings.is_empty() {
                                     scope_findings.push(format!(
@@ -3527,6 +3543,25 @@ impl Dispatcher {
                                     project_findings.retain(|f| {
                                         names.iter().any(|n| f.starts_with(&format!("{n}: ")))
                                     });
+                                    let wf_digest_ok = match wf_digest.as_ref() {
+                                        Some(want) => tokio::fs::read(&canon_wf)
+                                            .await
+                                            .ok()
+                                            .is_some_and(|bytes| {
+                                                yunta_domain::id::Digest::of_bytes(&bytes) == *want
+                                            }),
+                                        None => false,
+                                    };
+                                    if !wf_digest_ok {
+                                        let label = names
+                                            .iter()
+                                            .next()
+                                            .cloned()
+                                            .unwrap_or_else(|| wf_name.clone());
+                                        project_findings.push(format!(
+                                            "{label}: on-disk pack workflow `{wf_name}` does not match recorded run workflow digest"
+                                        ));
+                                    }
                                     project_findings
                                 } else if !auth.remote && canon_wf.starts_with(&canon_person_packs)
                                 {
@@ -3553,6 +3588,25 @@ impl Dispatcher {
                                     person_findings.retain(|f| {
                                         names.iter().any(|n| f.starts_with(&format!("{n}: ")))
                                     });
+                                    let wf_digest_ok = match wf_digest.as_ref() {
+                                        Some(want) => tokio::fs::read(&canon_wf)
+                                            .await
+                                            .ok()
+                                            .is_some_and(|bytes| {
+                                                yunta_domain::id::Digest::of_bytes(&bytes) == *want
+                                            }),
+                                        None => false,
+                                    };
+                                    if !wf_digest_ok {
+                                        let label = names
+                                            .iter()
+                                            .next()
+                                            .cloned()
+                                            .unwrap_or_else(|| wf_name.clone());
+                                        person_findings.push(format!(
+                                            "{label}: on-disk pack workflow `{wf_name}` does not match recorded run workflow digest"
+                                        ));
+                                    }
                                     person_findings
                                 } else {
                                     vec![format!(
@@ -5859,6 +5913,10 @@ impl Dispatcher {
             .as_ref()
             .map(|d| d.head_sha.trim().to_string())
             .filter(|s| !s.is_empty());
+        let pending_draft_head_sha = existing_draft
+            .as_ref()
+            .map(|d| d.pending_head_sha.trim().to_string())
+            .filter(|s| !s.is_empty());
         let base_branch = target_engine.resolve_default_base_branch_async(None).await;
         let commit_spec = WorkflowDraftCommitSpec {
             git: target_engine.workspace().git().clone(),
@@ -5869,7 +5927,13 @@ impl Dispatcher {
             branch: branch.clone(),
             base_branch: base_branch.clone(),
             expected_draft_head_sha,
+            pending_draft_head_sha,
             source: source.to_string(),
+            store: Arc::clone(&store),
+            lock_key: durable_lock_key.clone(),
+            lock_holder: lock_holder.clone(),
+            lease_lost: Arc::clone(&lease_lost),
+            existing_draft: existing_draft.clone(),
         };
         let published_commit_sha = tokio::task::spawn_blocking(move || {
             publish_workflow_draft_branch_commit_sync(&commit_spec)
@@ -5934,6 +5998,7 @@ impl Dispatcher {
             pr_number: pr.number,
             revision: rev.clone(),
             head_sha: persisted_head_sha,
+            pending_head_sha: String::new(),
             updated_at_ms: now_epoch_ms(),
         };
         let saved = store
@@ -6069,7 +6134,10 @@ impl Dispatcher {
             .map_err(|e| {
                 ProtocolError::new(ErrorCode::Internal, Some("runtime"), e.to_string())
             })??;
-            if active_policy.is_some() {
+            let live_policy = target_engine
+                .active_policy()
+                .or_else(|| self.policy.active_policy());
+            if live_policy.is_some() {
                 let cfg = (*target_validated.0).clone();
                 let wf_name = resolved_wf.trim();
                 let runners = if wf_name.is_empty() {
@@ -6099,7 +6167,7 @@ impl Dispatcher {
             target_engine
                 .ingest_work_item_with_resolved_route(
                     &p,
-                    active_policy.as_ref(),
+                    live_policy.as_ref(),
                     ingest_actor,
                     preloaded,
                     Some(resolved_route),
@@ -6564,9 +6632,25 @@ impl Dispatcher {
         remote: bool,
         allowed_project: Option<&str>,
     ) -> Result<ScheduleFireResult, ProtocolError> {
-        let Some((entry, schedule_generation)) =
-            self.schedules
-                .claim_slot_scoped_with_generation(name, fire_at_ms, allowed_project)?
+        self.fire_schedule_slot_fenced(name, fire_at_ms, actor, remote, allowed_project, None)
+            .await
+    }
+
+    async fn fire_schedule_slot_fenced(
+        &self,
+        name: &str,
+        fire_at_ms: i64,
+        actor: Actor,
+        remote: bool,
+        allowed_project: Option<&str>,
+        expected_generation: Option<i64>,
+    ) -> Result<ScheduleFireResult, ProtocolError> {
+        let Some((entry, schedule_generation)) = self.schedules.claim_slot_fenced(
+            name,
+            fire_at_ms,
+            allowed_project,
+            expected_generation,
+        )?
         else {
             return Ok(ScheduleFireResult {
                 fired: false,
@@ -6715,7 +6799,17 @@ impl Dispatcher {
                 if owner_project != slot.project_id
                     || current_generation != slot.schedule_generation
                 {
-                    // best-effort: discard stale deferred slot whose schedule changed project or generation.
+                    tracing::warn!(
+                        schedule = %slot.schedule_name,
+                        slot_id = slot.id,
+                        fire_at_ms = slot.fire_at_ms,
+                        slot_project = %slot.project_id,
+                        owner_project = %owner_project,
+                        slot_generation = slot.schedule_generation,
+                        current_generation = current_generation,
+                        "discarding deferred schedule queue slot with mismatched or unverified pre-migration ownership"
+                    );
+                    // best-effort: discard stale or unverified deferred slot.
                     let _ = self.schedules.delete_queued_slot(slot.id);
                     continue;
                 }
@@ -6761,13 +6855,15 @@ impl Dispatcher {
             }
         }
 
-        // 2. Evaluate all registered cron schedules at `now_ms`.
-        let Ok(entries) = self.schedules.list() else {
+        // 2. Evaluate all registered cron schedules at `now_ms`, passing the listed owning
+        //    project and generation into the transactional claim so concurrent project
+        //    reassignment can never start the new project's workflow on the prior owner's slot.
+        let Ok(entries) = self.schedules.list_with_generation() else {
             return started;
         };
         let current_minute_start = now_ms.div_euclid(MILLIS_PER_MINUTE) * MILLIS_PER_MINUTE;
         let current_minute_before = current_minute_start.saturating_sub(1);
-        for entry in entries {
+        for (entry, owner_project, generation) in entries {
             let Ok(cron) = CronSchedule::parse(&entry.cron) else {
                 continue;
             };
@@ -6786,11 +6882,13 @@ impl Dispatcher {
             };
             if let Some(slot_ms) = due_slot {
                 if let Ok(res) = self
-                    .fire_schedule_slot(
+                    .fire_schedule_slot_fenced(
                         &entry.name,
                         slot_ms,
                         Actor::schedule(&entry.name),
                         is_remote,
+                        Some(owner_project.as_str()),
+                        Some(generation),
                     )
                     .await
                 {
@@ -7079,17 +7177,17 @@ impl Dispatcher {
                     continue;
                 }
             };
-            match target_engine
-                .merge_queue_reconcile_next_with_activity(Some(proj.as_str()))
-                .await
-            {
-                Ok((Some(item), _)) => {
+            let (tick_res, watcher_changed) = target_engine
+                .merge_queue_reconcile_next_report(Some(proj.as_str()))
+                .await;
+            match tick_res {
+                Ok(Some(item)) => {
                     self.merge_queue_rr_cursor
                         .store((idx + 1) % len, Ordering::Relaxed);
                     self.publish_merge_queue_change(Some(&item.project_id));
                     return Some(item);
                 }
-                Ok((None, watcher_changed)) => {
+                Ok(None) => {
                     if watcher_changed {
                         self.publish_merge_queue_change(Some(proj.as_str()));
                     }
@@ -7098,6 +7196,9 @@ impl Dispatcher {
                     continue;
                 }
                 Err(_) => {
+                    if watcher_changed {
+                        self.publish_merge_queue_change(Some(proj.as_str()));
+                    }
                     // Wake outbox deliveries in case reconciliation recorded an eviction public event before returning an error.
                     self.outbox.notify_deliveries();
                     continue;
@@ -8448,7 +8549,29 @@ struct WorkflowDraftCommitSpec {
     branch: String,
     base_branch: String,
     expected_draft_head_sha: Option<String>,
+    pending_draft_head_sha: Option<String>,
     source: String,
+    store: Arc<yunta_store::backend::ControlStore>,
+    lock_key: String,
+    lock_holder: String,
+    lease_lost: Arc<std::sync::atomic::AtomicBool>,
+    existing_draft: Option<yunta_store::server_state::PersistedWorkflowDraftPr>,
+}
+
+fn check_draft_lease_sync(spec: &WorkflowDraftCommitSpec) -> Result<(), ProtocolError> {
+    let still_held = !spec.lease_lost.load(std::sync::atomic::Ordering::Acquire)
+        && spec
+            .store
+            .is_merge_queue_reconcile_lock_held(&spec.lock_key, &spec.lock_holder, now_epoch_ms())
+            .map_err(store_err)?;
+    if !still_held {
+        return Err(ProtocolError::conflict(
+            "workflow_draft_busy",
+            json!({ "workflow": spec.workflow_name }),
+            "workflow draft mutation lease expired before git push; reload and retry save",
+        ));
+    }
+    Ok(())
 }
 
 fn publish_workflow_draft_branch_commit_sync(
@@ -8482,7 +8605,11 @@ fn publish_workflow_draft_branch_commit_sync(
                 )
             })?;
         if let (Some(ref exp), Some(ref live)) = (&spec.expected_draft_head_sha, &remote_sha) {
-            if exp != live {
+            let matches_pending = spec
+                .pending_draft_head_sha
+                .as_deref()
+                .is_some_and(|p| p == live);
+            if exp != live && !matches_pending {
                 return Err(ProtocolError::conflict(
                     "stale_revision",
                     json!({ "found": live }),
@@ -8511,13 +8638,17 @@ fn publish_workflow_draft_branch_commit_sync(
                         ),
                     )
                 })?;
-            spec.git.rev_parse(&spec.repo_root, rsha).map_err(|e| {
-                ProtocolError::new(
-                    ErrorCode::Unavailable,
-                    Some("forge_workflow_fetch"),
-                    format!("fetched remote workflow draft commit `{rsha}` missing locally: {e}"),
-                )
-            })?
+            spec.git
+                .rev_parse(&spec.repo_root, &format!("{rsha}^{{commit}}"))
+                .map_err(|e| {
+                    ProtocolError::new(
+                        ErrorCode::Unavailable,
+                        Some("forge_workflow_fetch"),
+                        format!(
+                            "fetched remote workflow draft commit `{rsha}` missing locally: {e}"
+                        ),
+                    )
+                })?
         } else {
             // best-effort: refresh remote base branch before branching a new workflow draft.
             let _ = spec.git.fetch_with_auth(
@@ -8543,7 +8674,11 @@ fn publish_workflow_draft_branch_commit_sync(
         let start = spec
             .expected_draft_head_sha
             .as_deref()
-            .and_then(|sha| spec.git.rev_parse(&spec.repo_root, sha).ok())
+            .and_then(|sha| {
+                spec.git
+                    .rev_parse(&spec.repo_root, &format!("{sha}^{{commit}}"))
+                    .ok()
+            })
             .or_else(|| {
                 spec.git
                     .rev_parse(&spec.repo_root, &format!("refs/heads/{}", spec.branch))
@@ -8659,6 +8794,29 @@ fn publish_workflow_draft_branch_commit_sync(
         .git
         .rev_parse(&wt_path, "HEAD")
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))?;
+    // Re-check durable lease ownership RIGHT BEFORE persisting pending_head_sha and executing
+    // `git push`, and record `pending_head_sha` via CAS so an interrupted forge update after a
+    // successful push recovers cleanly on the next save without stranding the draft branch.
+    check_draft_lease_sync(spec)?;
+    if let Some(ref existing) = spec.existing_draft {
+        if existing.pending_head_sha != commit_sha {
+            let mut pending_row = existing.clone();
+            pending_row.pending_head_sha = commit_sha.clone();
+            pending_row.updated_at_ms = now_epoch_ms();
+            let marked = spec
+                .store
+                .cas_upsert_workflow_draft_pr(&pending_row, Some(existing.revision.as_str()))
+                .map_err(store_err)?;
+            if !marked {
+                return Err(ProtocolError::conflict(
+                    "stale_revision",
+                    json!({ "workflow": spec.workflow_name }),
+                    "workflow draft changed concurrently before git push; reload and retry save",
+                ));
+            }
+        }
+    }
+    check_draft_lease_sync(spec)?;
     if has_remote {
         spec.git
             .push_commit_with_auth(
@@ -8741,24 +8899,29 @@ fn load_remote_workflow_draft_view_sync(
     let mut git_source: Option<String> = None;
     if has_git {
         if let Some(sha) = target_sha {
-            if git.rev_parse(repo_root, sha).is_err() && has_remote {
+            let commit_spec = format!("{sha}^{{commit}}");
+            if git.rev_parse(repo_root, &commit_spec).is_err() && has_remote {
                 // best-effort: fetch remote draft branch when another pod published a newer commit.
                 let _ = git.fetch_with_auth(repo_root, remote, &draft.branch_name, remote_auth);
+                if git.rev_parse(repo_root, &commit_spec).is_err() {
+                    // best-effort: fallback direct commit-SHA fetch for non-tip tracked revisions.
+                    let _ = git.fetch_with_auth(repo_root, remote, sha, remote_auth);
+                }
             }
-            if git.rev_parse(repo_root, sha).is_ok() {
+            if git.rev_parse(repo_root, &commit_spec).is_ok() {
                 git_source = git.show_file_at_rev(repo_root, sha, &rel_path).ok();
             }
         }
     }
     let source = if let Some(src) = git_source {
         Some(src)
-    } else if persisted_sha.is_some() && has_git && live_pr.head_sha.trim() != draft.head_sha.trim()
-    {
+    } else if persisted_sha.is_some() {
+        // Never fall back to mutable PR body YAML when a tracked git commit SHA is persisted.
         return Err(ProtocolError::new(
             ErrorCode::Unavailable,
             Some("stale_workflow_draft"),
             format!(
-                "workflow draft commit `{}` is not available locally and differs from forge PR #{} head `{}`",
+                "tracked workflow draft commit `{}` is unavailable in git object store for PR #{} (live head `{}`); refusing unverified PR body fallback",
                 draft.head_sha, draft.pr_number, live_pr.head_sha
             ),
         ));

@@ -1501,6 +1501,31 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Inserts a new merge queue item row only if `item.item_id` does not already exist.
+    /// Returns `true` when inserted or `false` when another row already owns `item_id`.
+    pub fn insert_merge_queue_item_if_absent(
+        &self,
+        item: &yunta_domain::merge_queue::MergeQueueItem,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let body_json = serde_json::to_string(item)?;
+        let affected = conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO merge_queue_items
+                 (item_id, project_id, pr_number, state, updated_at_ms, body_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?
+            .execute(params![
+                item.item_id,
+                item.project_id,
+                i64::try_from(item.pr_number).unwrap_or(0),
+                item.state.as_str(),
+                item.updated_at_ms,
+                body_json,
+            ])?;
+        Ok(affected > 0)
+    }
+
     /// Conditionally updates an existing `merge_queue_items` row only when its persisted
     /// `updated_at_ms` equals `expected_updated_at_ms` (and optional `expected_state` matches).
     pub fn cas_upsert_merge_queue_item(

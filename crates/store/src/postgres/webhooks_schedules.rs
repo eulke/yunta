@@ -7,8 +7,8 @@ use std::sync::Arc;
 use crate::postgres::server_state::append_public_event_in_pg_tx;
 use crate::postgres::{get_client, pg_err, PostgresStore};
 use crate::server_state::{
-    advance_schedule_spec_last_fired, ClaimScheduleSlotResult, PersistedOutboxDelivery,
-    PersistedPublicEventRow, PersistedWebhookRow, QueuedScheduleSlot,
+    advance_schedule_spec_last_fired, merge_schedule_spec_on_upsert, ClaimScheduleSlotResult,
+    PersistedOutboxDelivery, PersistedPublicEventRow, PersistedWebhookRow, QueuedScheduleSlot,
 };
 use crate::traits::StoreError;
 
@@ -40,6 +40,27 @@ impl PostgresStore {
             Ok(rows
                 .into_iter()
                 .map(|r| (r.get(0), r.get(1), r.get(2)))
+                .collect())
+        })
+    }
+
+    /// Lists all persisted schedule rows `(name, project_id, spec_json, generation)`.
+    pub fn list_schedules_with_project_and_generation(
+        &self,
+    ) -> Result<Vec<(String, String, String, i64)>, StoreError> {
+        let pool = self.pool();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "SELECT id, project_id, spec_json, generation FROM schedules ORDER BY id ASC",
+                )
+                .await
+                .map_err(pg_err)?;
+            let rows = client.query(&stmt, &[]).await.map_err(pg_err)?;
+            Ok(rows
+                .into_iter()
+                .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
                 .collect())
         })
     }
@@ -92,17 +113,18 @@ impl PostgresStore {
             .map(|_| ())
     }
 
-    /// Atomically upserts schedule `name`, refusing with `Ok(false)` if an existing row is owned
-    /// by a project other than `allowed_project` (when `allowed_project` is `Some`). Whenever
-    /// an existing schedule changes owning project, advances `generation` and deletes pending
-    /// `schedule_queue` slots inside the same transaction.
+    /// Atomically upserts schedule `name`, refusing with `Ok(None)` if an existing row is owned
+    /// by a project other than `allowed_project` (when `allowed_project` is `Some`). Inside the
+    /// same transaction, preserves the highest `last_fired_ms` on same-project edits, and advances
+    /// `generation`, resets `last_fired_ms`, and deletes pending `schedule_queue` slots whenever
+    /// ownership changes projects. Returns `Ok(Some(persisted_spec_json))` on success.
     pub fn upsert_schedule_scoped(
         &self,
         name: &str,
         project_id: &str,
         allowed_project: Option<&str>,
         spec_json: &str,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<Option<String>, StoreError> {
         let pool = self.pool();
         let n = name.to_string();
         let p = project_id.to_string();
@@ -113,29 +135,32 @@ impl PostgresStore {
             let tx = client.transaction().await.map_err(pg_err)?;
             let existing = tx
                 .query_opt(
-                    "SELECT project_id, generation FROM schedules WHERE id = $1 FOR UPDATE",
+                    "SELECT project_id, spec_json, generation FROM schedules WHERE id = $1 FOR UPDATE",
                     &[&n],
                 )
                 .await
                 .map_err(pg_err)?;
-            let existing_info: Option<(String, i64)> = existing.map(|r| (r.get(0), r.get(1)));
+            let existing_info: Option<(String, String, i64)> =
+                existing.map(|r| (r.get(0), r.get(1), r.get(2)));
             if let Some(ref req_proj) = allowed {
-                if let Some((ref owner, _)) = existing_info {
+                if let Some((ref owner, _, _)) = existing_info {
                     if owner != req_proj {
-                        return Ok(false);
+                        return Ok(None);
                     }
                 }
             }
-            let next_generation = match existing_info {
-                Some((ref owner, cur_gen)) if owner != &p => {
+            let (same_project, next_generation, existing_spec) = match existing_info {
+                Some((ref owner, ref prev_spec, cur_gen)) if owner != &p => {
                     tx.execute("DELETE FROM schedule_queue WHERE schedule_name = $1", &[&n])
                         .await
                         .map_err(pg_err)?;
-                    cur_gen.saturating_add(1)
+                    (false, cur_gen.saturating_add(1), Some(prev_spec.as_str()))
                 }
-                Some((_, cur_gen)) => cur_gen,
-                None => 1,
+                Some((_, ref prev_spec, cur_gen)) => (true, cur_gen, Some(prev_spec.as_str())),
+                None => (true, 1, None),
             };
+            let merged_spec =
+                merge_schedule_spec_on_upsert(existing_spec, same_project, &s, &p)?;
             let ok = tx
                 .query_opt(
                     "INSERT INTO schedules (id, project_id, spec_json, generation)
@@ -146,15 +171,17 @@ impl PostgresStore {
                        generation = EXCLUDED.generation
                      WHERE $5::TEXT IS NULL OR schedules.project_id = $5
                      RETURNING id",
-                    &[&n, &p, &s, &next_generation, &allowed],
+                    &[&n, &p, &merged_spec, &next_generation, &allowed],
                 )
                 .await
                 .map_err(pg_err)?
                 .is_some();
             if ok {
                 tx.commit().await.map_err(pg_err)?;
+                Ok(Some(merged_spec))
+            } else {
+                Ok(None)
             }
-            Ok(ok)
         })
     }
 
@@ -247,14 +274,15 @@ impl PostgresStore {
     }
 
     /// Atomically locks the schedule row (`FOR UPDATE`), verifies ownership against
-    /// `allowed_project` (when `Some`), claims `(schedule_name, fire_at_ms)`, and updates
-    /// `last_fired_ms` inside the same PostgreSQL transaction so concurrent edits or deletions
-    /// can never be overwritten or resurrected.
+    /// `allowed_project` (when `Some`) and generation against `expected_generation` (when `Some`),
+    /// claims `(schedule_name, fire_at_ms)`, and updates `last_fired_ms` inside the same
+    /// PostgreSQL transaction so concurrent edits, deletions, or ownership changes never cross.
     pub fn claim_schedule_slot_scoped(
         &self,
         schedule_name: &str,
         fire_at_ms: i64,
         allowed_project: Option<&str>,
+        expected_generation: Option<i64>,
     ) -> Result<ClaimScheduleSlotResult, StoreError> {
         let pool = self.pool();
         let n = schedule_name.to_string();
@@ -278,6 +306,11 @@ impl PostgresStore {
             if let Some(ref req_proj) = allowed {
                 if &project_id != req_proj {
                     return Ok(ClaimScheduleSlotResult::ForbiddenOwner(project_id));
+                }
+            }
+            if let Some(exp_gen) = expected_generation {
+                if generation != exp_gen {
+                    return Ok(ClaimScheduleSlotResult::StaleGeneration);
                 }
             }
             let Some(updated_spec_json) =

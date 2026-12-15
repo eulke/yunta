@@ -66,9 +66,15 @@ pub struct PullRequestRecord {
     pub body: String,
     pub state: PullRequestState,
     pub draft: bool,
-    /// Commit SHA explicitly approved by the latest qualifying review, when known.
+    /// Commit SHA explicitly approved by the latest qualifying human review, when known.
     #[serde(default)]
     pub approved_head_sha: Option<String>,
+    /// Login of the human reviewer who approved `approved_head_sha`, when known.
+    #[serde(default)]
+    pub approved_by: Option<String>,
+    /// True when the PR head branch lives in a fork repository distinct from the base repository.
+    #[serde(default)]
+    pub is_fork: bool,
 }
 
 /// Signed commit verification status published by a Yunta team server (for example `yunta/verified`).
@@ -303,9 +309,48 @@ impl InMemoryForge {
         pr.state = state;
         if state == PullRequestState::Approved {
             pr.approved_head_sha = Some(pr.head_sha.clone());
+            if pr.approved_by.is_none() {
+                pr.approved_by = Some("in-memory-reviewer".to_string());
+            }
         } else if state == PullRequestState::ChangesRequested {
             pr.approved_head_sha = None;
+            pr.approved_by = None;
         }
+        Ok(())
+    }
+
+    /// Transitions pull request `#number` to `Approved` with an explicit reviewer login (or `None`
+    /// to test unidentified/bot approvals failing closed).
+    pub fn approve_with_reviewer(
+        &self,
+        number: u64,
+        approved_by: Option<String>,
+    ) -> Result<(), ForgeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ForgeError::Transport("poisoned lock".to_string()))?;
+        let pr = guard
+            .prs
+            .get_mut(&number)
+            .ok_or(ForgeError::NotFound { number })?;
+        pr.state = PullRequestState::Approved;
+        pr.approved_head_sha = Some(pr.head_sha.clone());
+        pr.approved_by = approved_by;
+        Ok(())
+    }
+
+    /// Marks whether pull request `#number` originates from a cross-repository fork.
+    pub fn set_is_fork(&self, number: u64, is_fork: bool) -> Result<(), ForgeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ForgeError::Transport("poisoned lock".to_string()))?;
+        let pr = guard
+            .prs
+            .get_mut(&number)
+            .ok_or(ForgeError::NotFound { number })?;
+        pr.is_fork = is_fork;
         Ok(())
     }
 
@@ -383,6 +428,8 @@ impl ForgePort for InMemoryForge {
             state: PullRequestState::Open,
             draft: spec.draft,
             approved_head_sha: None,
+            approved_by: None,
+            is_fork: false,
         };
         guard.prs.insert(number, rec.clone());
         Ok(rec)

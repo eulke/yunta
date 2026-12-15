@@ -44,9 +44,9 @@ pub fn enqueue_item(
     let item_id = format!("mq-{}-pr{}", project_id, params.pr_number);
     let mut inherited_requires_reapproval = false;
     let mut inherited_approved_sha: Option<String> = None;
-    let mut prev_updated_at_ms: Option<i64> = None;
+    let mut prev_state_and_rev: Option<(MergeQueueItemState, i64)> = None;
     if let Some(existing) = store.get_merge_queue_item(&item_id).map_err(store_err)? {
-        prev_updated_at_ms = Some(existing.updated_at_ms);
+        prev_state_and_rev = Some((existing.state, existing.updated_at_ms));
         match existing.state {
             MergeQueueItemState::Queued
             | MergeQueueItemState::Syncing
@@ -78,12 +78,11 @@ pub fn enqueue_item(
                 ));
             }
             MergeQueueItemState::Evicted => {
-                // Preserve outstanding mandatory reapproval across re-enqueue regardless of the
-                // caller-supplied SHA so evict + re-enqueue with a different SHA cannot bypass
-                // human sign-off once sync resolves the real forge head.
-                if existing.requires_human_reapproval
-                    && existing.human_approved_sha.as_deref() != Some(params.pr_head_sha.as_str())
-                {
+                // Always preserve outstanding mandatory reapproval and prior approved SHA across
+                // re-enqueue independently of the caller-supplied SHA. A matching supplied SHA
+                // only determines the initial state; sync still re-verifies against the live forge
+                // head before rejudgment and merge.
+                if existing.requires_human_reapproval {
                     inherited_requires_reapproval = true;
                     inherited_approved_sha = existing.human_approved_sha;
                 }
@@ -91,13 +90,17 @@ pub fn enqueue_item(
             MergeQueueItemState::Merged => {}
         }
     }
-    let initial_state = if inherited_requires_reapproval {
+    let initial_state = if inherited_requires_reapproval
+        && inherited_approved_sha.as_deref() != Some(params.pr_head_sha.as_str())
+    {
         MergeQueueItemState::AwaitingReapproval
     } else {
         MergeQueueItemState::Queued
     };
-    let updated_at_ms =
-        prev_updated_at_ms.map_or_else(|| now.as_millis(), |prev| next_updated_at_ms(prev, now));
+    let updated_at_ms = prev_state_and_rev.map_or_else(
+        || now.as_millis(),
+        |(_, prev)| next_updated_at_ms(prev, now),
+    );
     let item = MergeQueueItem {
         item_id: item_id.clone(),
         project_id: project_id.clone(),
@@ -118,7 +121,24 @@ pub fn enqueue_item(
         repair_expected_sha: None,
         updated_at_ms,
     };
-    store.upsert_merge_queue_item(&item).map_err(store_err)?;
+    let persisted = match prev_state_and_rev {
+        None => store
+            .insert_merge_queue_item_if_absent(&item)
+            .map_err(store_err)?,
+        Some((prev_state, prev_rev)) => store
+            .cas_upsert_merge_queue_item(&item, prev_rev, Some(prev_state))
+            .map_err(store_err)?,
+    };
+    if !persisted {
+        return Err(ProtocolError::conflict(
+            "merge_queue_concurrent_update",
+            serde_json::json!({ "item_id": item.item_id }),
+            format!(
+                "merge queue item `{}` changed concurrently during enqueue; retry",
+                item.item_id
+            ),
+        ));
+    }
     store
         .append_merge_queue_event(
             &item_id,
@@ -193,9 +213,36 @@ pub fn pause_item(
             ),
         ));
     }
+    if matches!(
+        item.state,
+        MergeQueueItemState::Syncing | MergeQueueItemState::Rejudging
+    ) {
+        return Err(ProtocolError::conflict(
+            "merge_queue_merge_in_progress",
+            serde_json::json!({ "item_id": item.item_id, "state": item.state }),
+            format!(
+                "cannot pause merge queue item `{}` while forge merge is in progress",
+                item.item_id
+            ),
+        ));
+    }
+    let prev_rev = item.updated_at_ms;
+    let prev_state = item.state;
     item.state = MergeQueueItemState::Paused;
-    item.updated_at_ms = next_updated_at_ms(item.updated_at_ms, now);
-    store.upsert_merge_queue_item(&item).map_err(store_err)?;
+    item.updated_at_ms = next_updated_at_ms(prev_rev, now);
+    let updated = store
+        .cas_upsert_merge_queue_item(&item, prev_rev, Some(prev_state))
+        .map_err(store_err)?;
+    if !updated {
+        return Err(ProtocolError::conflict(
+            "merge_queue_concurrent_update",
+            serde_json::json!({ "item_id": item.item_id }),
+            format!(
+                "merge queue item `{}` changed concurrently while pausing; retry",
+                item.item_id
+            ),
+        ));
+    }
     store
         .append_merge_queue_event(
             item_id,
@@ -228,6 +275,7 @@ pub fn resume_item(
             ),
         ));
     }
+    let prev_rev = item.updated_at_ms;
     item.state = if item.repair_run_id.is_some() {
         MergeQueueItemState::Repairing
     } else if item.requires_human_reapproval
@@ -237,8 +285,20 @@ pub fn resume_item(
     } else {
         MergeQueueItemState::Queued
     };
-    item.updated_at_ms = next_updated_at_ms(item.updated_at_ms, now);
-    store.upsert_merge_queue_item(&item).map_err(store_err)?;
+    item.updated_at_ms = next_updated_at_ms(prev_rev, now);
+    let updated = store
+        .cas_upsert_merge_queue_item(&item, prev_rev, Some(MergeQueueItemState::Paused))
+        .map_err(store_err)?;
+    if !updated {
+        return Err(ProtocolError::conflict(
+            "merge_queue_concurrent_update",
+            serde_json::json!({ "item_id": item.item_id }),
+            format!(
+                "merge queue item `{}` changed concurrently while resuming; retry",
+                item.item_id
+            ),
+        ));
+    }
     store
         .append_merge_queue_event(
             item_id,
@@ -261,12 +321,49 @@ pub fn evict_item(
     now: Timestamp,
 ) -> Result<MergeQueueItem, ProtocolError> {
     let mut item = load_item(store, &params.item_id)?;
+    if item.state == MergeQueueItemState::Merged {
+        return Err(ProtocolError::conflict(
+            "merge_queue_invalid_state",
+            serde_json::json!({ "item_id": item.item_id, "state": item.state }),
+            format!(
+                "cannot evict already-merged merge queue item `{}`",
+                item.item_id
+            ),
+        ));
+    }
+    if matches!(
+        item.state,
+        MergeQueueItemState::Syncing | MergeQueueItemState::Rejudging
+    ) {
+        return Err(ProtocolError::conflict(
+            "merge_queue_merge_in_progress",
+            serde_json::json!({ "item_id": item.item_id, "state": item.state }),
+            format!(
+                "cannot evict merge queue item `{}` while forge merge is in progress",
+                item.item_id
+            ),
+        ));
+    }
+    let prev_rev = item.updated_at_ms;
+    let prev_state = item.state;
     item.state = MergeQueueItemState::Evicted;
     item.eviction_reason = Some(params.reason.clone());
     item.repair_run_id = None;
     item.repair_expected_sha = None;
-    item.updated_at_ms = next_updated_at_ms(item.updated_at_ms, now);
-    store.upsert_merge_queue_item(&item).map_err(store_err)?;
+    item.updated_at_ms = next_updated_at_ms(prev_rev, now);
+    let updated = store
+        .cas_upsert_merge_queue_item(&item, prev_rev, Some(prev_state))
+        .map_err(store_err)?;
+    if !updated {
+        return Err(ProtocolError::conflict(
+            "merge_queue_concurrent_update",
+            serde_json::json!({ "item_id": item.item_id }),
+            format!(
+                "merge queue item `{}` changed concurrently during eviction; retry",
+                item.item_id
+            ),
+        ));
+    }
     finalize_evict_side_effects(store, forge, &item, &params.reason, now)?;
     Ok(item)
 }
@@ -525,12 +622,43 @@ pub fn record_human_reapproval(
     now: Timestamp,
 ) -> Result<MergeQueueItem, ProtocolError> {
     let mut item = load_item(store, item_id)?;
+    if matches!(
+        item.state,
+        MergeQueueItemState::Merged
+            | MergeQueueItemState::Evicted
+            | MergeQueueItemState::Syncing
+            | MergeQueueItemState::Rejudging
+    ) {
+        return Err(ProtocolError::conflict(
+            "merge_queue_invalid_state",
+            serde_json::json!({ "item_id": item.item_id, "state": item.state }),
+            format!(
+                "cannot record human reapproval for merge queue item `{}` in state `{}`",
+                item.item_id,
+                item.state.as_str()
+            ),
+        ));
+    }
+    let prev_rev = item.updated_at_ms;
+    let prev_state = item.state;
     item.human_approved_sha = Some(approved_sha.to_string());
     if approved_sha == item.pr_head_sha && item.state == MergeQueueItemState::AwaitingReapproval {
         item.state = MergeQueueItemState::Queued;
     }
-    item.updated_at_ms = next_updated_at_ms(item.updated_at_ms, now);
-    store.upsert_merge_queue_item(&item).map_err(store_err)?;
+    item.updated_at_ms = next_updated_at_ms(prev_rev, now);
+    let updated = store
+        .cas_upsert_merge_queue_item(&item, prev_rev, Some(prev_state))
+        .map_err(store_err)?;
+    if !updated {
+        return Err(ProtocolError::conflict(
+            "merge_queue_concurrent_update",
+            serde_json::json!({ "item_id": item.item_id }),
+            format!(
+                "merge queue item `{}` changed concurrently while recording human approval; retry",
+                item.item_id
+            ),
+        ));
+    }
     store
         .append_merge_queue_event(
             item_id,
@@ -936,19 +1064,49 @@ where
             if !still_owned_and_current()? {
                 return Ok(None);
             }
-            let merge_sha = forge
-                .merge_pull_request_strict(item.pr_number, synced_sha)
-                .map_err(|e| {
-                    ProtocolError::new(ErrorCode::Conflict, Some("forge_merge"), e.to_string())
-                })?;
-            item.state = MergeQueueItemState::Merged;
-            item.merge_sha = Some(merge_sha.clone());
-            item.updated_at_ms = next_updated_at_ms(expected_updated_at_ms, now);
-            let ok = store
+            // Persist a recoverable merge-in-progress state (`Rejudging`) BEFORE executing the
+            // irreversible forge merge API so concurrent pause/evict RPCs cannot race and clobber
+            // a merged PR, and crash recovery can reconcile against live forge PR state.
+            let merging_rev = next_updated_at_ms(expected_updated_at_ms, now);
+            item.state = MergeQueueItemState::Rejudging;
+            item.updated_at_ms = merging_rev;
+            let locked_in = store
                 .cas_upsert_merge_queue_item(
                     &item,
                     expected_updated_at_ms,
                     Some(MergeQueueItemState::Queued),
+                )
+                .map_err(store_err)?;
+            if !locked_in {
+                return Ok(None);
+            }
+            let merge_sha = match forge.merge_pull_request_strict(item.pr_number, synced_sha) {
+                Ok(sha) => sha,
+                Err(e) => {
+                    let mut rolled_back = item.clone();
+                    rolled_back.state = MergeQueueItemState::Queued;
+                    rolled_back.updated_at_ms = next_updated_at_ms(merging_rev, now);
+                    // best-effort: restore `Queued` state after a rejected forge merge attempt.
+                    let _ = store.cas_upsert_merge_queue_item(
+                        &rolled_back,
+                        merging_rev,
+                        Some(MergeQueueItemState::Rejudging),
+                    );
+                    return Err(ProtocolError::new(
+                        ErrorCode::Conflict,
+                        Some("forge_merge"),
+                        e.to_string(),
+                    ));
+                }
+            };
+            item.state = MergeQueueItemState::Merged;
+            item.merge_sha = Some(merge_sha.clone());
+            item.updated_at_ms = next_updated_at_ms(merging_rev, now);
+            let ok = store
+                .cas_upsert_merge_queue_item(
+                    &item,
+                    merging_rev,
+                    Some(MergeQueueItemState::Rejudging),
                 )
                 .map_err(store_err)?;
             if !ok {

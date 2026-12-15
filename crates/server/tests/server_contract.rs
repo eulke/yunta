@@ -1043,7 +1043,7 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
     std::fs::create_dir_all(person_pack_dir.join("workflows")).unwrap();
     std::fs::write(
         person_pack_dir.join("pack.yaml"),
-        "name: personal-pack\nversion: 0.1.0\npublisher: personal-pack\nworkflows: [secret-pack-wf]\n",
+        "name: personal-pack\npublisher: personal-pack\nversion: 0.1.0\ndescription: Host person pack\nlicense: Apache-2.0\ncontents:\n  workflows:\n    - workflows/secret-pack-wf.yaml\n",
     )
     .unwrap();
     std::fs::write(
@@ -1053,6 +1053,15 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
         "version: 1\ndescription: Host person pack workflow\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  ok:\n    kind: command\n    script: \"true\"\n",
     )
     .unwrap();
+    assert!(
+        disp.engine()
+            .workflows()
+            .list()
+            .unwrap()
+            .iter()
+            .any(|w| w.name == "personal-pack/secret-pack-wf"),
+        "positive control: host person pack must be discoverable locally"
+    );
 
     let wf_page: yunta_protocol::views::Page<yunta_protocol::views::WorkflowSummaryView> =
         client.call("workflow.list", &json!({})).await.unwrap();

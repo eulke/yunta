@@ -528,6 +528,7 @@ CREATE TABLE IF NOT EXISTS workflow_draft_prs (
     pr_number BIGINT NOT NULL,
     revision TEXT NOT NULL DEFAULT '',
     head_sha TEXT NOT NULL DEFAULT '',
+    pending_head_sha TEXT NOT NULL DEFAULT '',
     updated_at_ms BIGINT NOT NULL,
     PRIMARY KEY (project_id, workflow_name)
 );
@@ -544,7 +545,18 @@ CREATE INDEX IF NOT EXISTS idx_object_refs_digest
 ALTER TABLE worker_leases ADD COLUMN IF NOT EXISTS last_heartbeat_ms BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE schedules ADD COLUMN IF NOT EXISTS generation BIGINT NOT NULL DEFAULT 1;
 ALTER TABLE schedule_queue ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'default';
-ALTER TABLE schedule_queue ADD COLUMN IF NOT EXISTS schedule_generation BIGINT NOT NULL DEFAULT 1;
+ALTER TABLE schedule_queue ADD COLUMN IF NOT EXISTS schedule_generation BIGINT NOT NULL DEFAULT 0;
+
+UPDATE schedule_queue
+SET project_id = 'default', schedule_generation = 1
+WHERE schedule_generation = 0
+  AND NOT EXISTS (SELECT 1 FROM projects WHERE project_id != 'default')
+  AND NOT EXISTS (SELECT 1 FROM schedules WHERE project_id != 'default')
+  AND EXISTS (
+      SELECT 1 FROM schedules
+      WHERE schedules.id = schedule_queue.schedule_name
+        AND schedules.project_id = 'default'
+  );
 "#;
 
 const POSTGRES_MIGRATIONS: &[(u32, &str)] = &[
@@ -985,7 +997,7 @@ mod tests {
             ),
             (
                 5u32,
-                "54541cb5dcdc31824bf3dccdabc7d8432cc50fb03f816d049063e945bfb347cd",
+                "9a5e4fc979296db2cf6cfcbf5550a0e9d747c19478f057264bf01861aff4b598",
             ),
         ];
         assert_eq!(POSTGRES_MIGRATIONS.len(), expected.len());

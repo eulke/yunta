@@ -72,6 +72,46 @@ impl PostgresStore {
         })
     }
 
+    /// Inserts a new [`MergeQueueItem`] row only if `item.item_id` does not already exist.
+    /// Returns `true` when inserted or `false` when another row already owns `item_id`.
+    pub fn insert_merge_queue_item_if_absent(
+        &self,
+        item: &MergeQueueItem,
+    ) -> Result<bool, StoreError> {
+        let pool = self.pool();
+        let it = item.clone();
+        let state = it.state.as_str().to_string();
+        let body = serde_json::to_string(&it)?;
+        let pr_i = i64::try_from(it.pr_number).unwrap_or(0);
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "INSERT INTO merge_queue_items
+                     (item_id, project_id, pr_number, state, updated_at_ms, body_json)
+                     VALUES ($1, $2, $3, $4, $5, $6)
+                     ON CONFLICT (item_id) DO NOTHING",
+                )
+                .await
+                .map_err(pg_err)?;
+            let affected = client
+                .execute(
+                    &stmt,
+                    &[
+                        &it.item_id,
+                        &it.project_id,
+                        &pr_i,
+                        &state,
+                        &it.updated_at_ms,
+                        &body,
+                    ],
+                )
+                .await
+                .map_err(pg_err)?;
+            Ok(affected > 0)
+        })
+    }
+
     /// Conditionally updates an existing `merge_queue_items` row only when its persisted
     /// `updated_at_ms` equals `expected_updated_at_ms` (and optional `expected_state` matches).
     pub fn cas_upsert_merge_queue_item(

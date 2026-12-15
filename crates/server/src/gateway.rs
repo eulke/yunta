@@ -498,7 +498,7 @@ impl SseUsageStream {
             match parser.as_mut().poll_next(&mut cx) {
                 Poll::Ready(Some(Ok(event))) => {
                     self.bytes_since_event = 0;
-                    self.record_event_data(&event.data);
+                    self.record_event_data(&event.event, &event.data);
                 }
                 Poll::Ready(Some(Err(_))) => {
                     self.inspection_aborted = true;
@@ -516,7 +516,7 @@ impl SseUsageStream {
         }
     }
 
-    fn record_event_data(&mut self, data: &str) {
+    fn record_event_data(&mut self, event_name: &str, data: &str) {
         let payload = data.trim();
         if payload.is_empty() || payload == "[DONE]" {
             return;
@@ -524,7 +524,7 @@ impl SseUsageStream {
         let Ok(val) = serde_json::from_str::<Value>(payload) else {
             return;
         };
-        let Some(frame) = classify_sse_usage(&val) else {
+        let Some(frame) = classify_sse_usage(event_name, &val) else {
             return;
         };
         match frame {
@@ -1257,8 +1257,11 @@ enum SseUsageFrame {
     },
 }
 
-fn classify_sse_usage(val: &Value) -> Option<SseUsageFrame> {
-    let ev_type = val.get("type").and_then(Value::as_str);
+fn classify_sse_usage(event_name: &str, val: &Value) -> Option<SseUsageFrame> {
+    let ev_type = val.get("type").and_then(Value::as_str).or_else(|| {
+        let trimmed = event_name.trim();
+        (!trimmed.is_empty() && trimmed != "message").then_some(trimmed)
+    });
     if ev_type == Some("message_start") {
         let obj = val
             .get("message")
@@ -1827,6 +1830,44 @@ mod tests {
         assert_eq!(
             settled_cum.used, 30,
             "duplicate cumulative usage frames must not be summed"
+        );
+
+        // Case 6: Provisional frame identified solely via SSE `event: message_start` (without
+        // JSON `type`) with positive provisional output tokens must NOT mark terminal usage;
+        // early EOF must still fail closed to the reserved floor (`observed.max(reserved)`).
+        let guard_ev_only = RunTokenBudgetGuard {
+            tracker: Arc::clone(&tracker),
+            store: None,
+            run_id: "run-sse-event-name-only".into(),
+            reserved: 200,
+            observed: 0,
+            durable_reserved: false,
+            settled: false,
+        };
+        tracker.lock().unwrap().insert(
+            "run-sse-event-name-only".into(),
+            RunTokenBudget {
+                used: 0,
+                in_flight: 200,
+            },
+        );
+        let upstream_ev_only = futures_util::stream::iter(vec![Ok::<Bytes, reqwest::Error>(
+            Bytes::from(
+                "event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":18,\"output_tokens\":2}}}\n\n",
+            ),
+        )]);
+        let mut s_ev_only = SseUsageStream::new(Box::pin(upstream_ev_only), guard_ev_only);
+        while s_ev_only.next().await.is_some() {}
+        let settled_ev_only = tracker
+            .lock()
+            .unwrap()
+            .get("run-sse-event-name-only")
+            .copied()
+            .unwrap();
+        assert_eq!(settled_ev_only.in_flight, 0);
+        assert_eq!(
+            settled_ev_only.used, 200,
+            "SSE event-name-only provisional message_start must not mark terminal usage"
         );
     }
 }

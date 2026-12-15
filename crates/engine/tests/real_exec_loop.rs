@@ -4691,7 +4691,7 @@ async fn daemon_restart_rehydrates_worktree_branch_pr_and_pack_prompt() {
     .unwrap();
     std::fs::write(
         proj.join(".yunta/packs/custom/pack.yaml"),
-        "publisher: acme\nname: custom\nversion: 1.0.0\ndescription: Custom restart pack\nworkflows:\n  - workflows/restart.yaml\n",
+        "publisher: acme\nname: custom\nversion: 1.0.0\ndescription: Custom restart pack\nlicense: Apache-2.0\ncontents:\n  workflows:\n    - workflows/restart.yaml\n  prompts:\n    - prompts/fix.md\n",
     )
     .unwrap();
     std::fs::write(

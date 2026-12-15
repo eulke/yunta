@@ -428,6 +428,13 @@ impl ControlStore {
         dispatch_store!(self, upsert_merge_queue_item(item))
     }
 
+    pub fn insert_merge_queue_item_if_absent(
+        &self,
+        item: &MergeQueueItem,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(self, insert_merge_queue_item_if_absent(item))
+    }
+
     pub fn cas_upsert_merge_queue_item(
         &self,
         item: &MergeQueueItem,
@@ -808,6 +815,12 @@ impl ControlStore {
         dispatch_store!(self, list_schedules_with_project())
     }
 
+    pub fn list_schedules_with_project_and_generation(
+        &self,
+    ) -> Result<Vec<(String, String, String, i64)>, StoreError> {
+        dispatch_store!(self, list_schedules_with_project_and_generation())
+    }
+
     pub fn get_schedule_owner(&self, name: &str) -> Result<Option<String>, StoreError> {
         dispatch_store!(self, get_schedule_owner(name))
     }
@@ -834,7 +847,7 @@ impl ControlStore {
         project_id: &str,
         allowed_project: Option<&str>,
         spec_json: &str,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<Option<String>, StoreError> {
         dispatch_store!(
             self,
             upsert_schedule_scoped(name, project_id, allowed_project, spec_json)
@@ -866,10 +879,16 @@ impl ControlStore {
         schedule_name: &str,
         fire_at_ms: i64,
         allowed_project: Option<&str>,
+        expected_generation: Option<i64>,
     ) -> Result<ClaimScheduleSlotResult, StoreError> {
         dispatch_store!(
             self,
-            claim_schedule_slot_scoped(schedule_name, fire_at_ms, allowed_project)
+            claim_schedule_slot_scoped(
+                schedule_name,
+                fire_at_ms,
+                allowed_project,
+                expected_generation
+            )
         )
     }
 

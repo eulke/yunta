@@ -828,14 +828,15 @@ fn postgres_projection_version_and_snapshot_fallback_contract() {
             Some("proj-a"),
             "{\"name\":\"pg-sched\"}"
         )
-        .unwrap());
+        .unwrap()
+        .is_some());
     assert_eq!(
-        pg.claim_schedule_slot_scoped("pg-sched", 1_700_000_000_300, Some("proj-b"))
+        pg.claim_schedule_slot_scoped("pg-sched", 1_700_000_000_300, Some("proj-b"), None)
             .unwrap(),
         yunta_store::server_state::ClaimScheduleSlotResult::ForbiddenOwner("proj-a".to_string())
     );
     assert!(matches!(
-        pg.claim_schedule_slot_scoped("pg-sched", 1_700_000_000_300, Some("proj-a"))
+        pg.claim_schedule_slot_scoped("pg-sched", 1_700_000_000_300, Some("proj-a"), Some(1))
             .unwrap(),
         yunta_store::server_state::ClaimScheduleSlotResult::Claimed {
             ref project_id,
@@ -844,9 +845,23 @@ fn postgres_projection_version_and_snapshot_fallback_contract() {
         } if project_id == "proj-a"
     ));
     assert_eq!(
-        pg.claim_schedule_slot_scoped("pg-sched", 1_700_000_000_300, Some("proj-a"))
+        pg.claim_schedule_slot_scoped("pg-sched", 1_700_000_000_300, Some("proj-a"), Some(1))
             .unwrap(),
         yunta_store::server_state::ClaimScheduleSlotResult::AlreadyClaimed
+    );
+    // Same-project edit preserves higher last_fired_ms inside the write transaction.
+    let edited_json = pg
+        .upsert_schedule_scoped(
+            "pg-sched",
+            "proj-a",
+            Some("proj-a"),
+            "{\"name\":\"pg-sched\",\"last_fired_ms\":100}",
+        )
+        .unwrap()
+        .expect("same-project edit must succeed");
+    assert!(
+        edited_json.contains("1700000000300"),
+        "same-project upsert must preserve higher last_fired_ms: {edited_json}"
     );
     assert!(pg
         .enqueue_schedule_slot(
@@ -866,14 +881,20 @@ fn postgres_projection_version_and_snapshot_fallback_contract() {
             None,
             "{\"name\":\"pg-sched\",\"project\":\"proj-b\"}"
         )
-        .unwrap());
+        .unwrap()
+        .is_some());
     assert!(pg.list_queued_schedule_slots().unwrap().is_empty());
     let (_, _, new_gen) = pg
         .get_schedule_with_generation("pg-sched")
         .unwrap()
         .unwrap();
     assert_eq!(new_gen, 2);
-    // Stale generation enqueue is rejected cleanly.
+    // Stale generation claim and enqueue are rejected cleanly.
+    assert_eq!(
+        pg.claim_schedule_slot_scoped("pg-sched", 1_700_000_000_301, Some("proj-b"), Some(1))
+            .unwrap(),
+        yunta_store::server_state::ClaimScheduleSlotResult::StaleGeneration
+    );
     assert!(!pg
         .enqueue_schedule_slot(
             "pg-sched",
@@ -891,6 +912,7 @@ fn postgres_projection_version_and_snapshot_fallback_contract() {
         pr_number: 42,
         revision: "draft-pr#42:abc".to_string(),
         head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        pending_head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
         updated_at_ms: 1_700_000_000_400,
     };
     assert!(pg.cas_upsert_workflow_draft_pr(&draft, None).unwrap());
@@ -898,6 +920,10 @@ fn postgres_projection_version_and_snapshot_fallback_contract() {
     assert_eq!(
         loaded_draft.head_sha,
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    );
+    assert_eq!(
+        loaded_draft.pending_head_sha,
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     );
     assert!(!pg
         .delete_workflow_draft_pr_if_revision("proj-a", "fix", "draft-pr#42:wrong")

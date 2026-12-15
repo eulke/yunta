@@ -1396,7 +1396,7 @@ impl PostgresStore {
             let client = get_client(&pool).await?;
             let stmt = client
                 .prepare_cached(
-                    "SELECT project_id, workflow_name, branch_name, pr_number, revision, head_sha, updated_at_ms
+                    "SELECT project_id, workflow_name, branch_name, pr_number, revision, head_sha, pending_head_sha, updated_at_ms
                      FROM workflow_draft_prs WHERE project_id = $1 AND workflow_name = $2",
                 )
                 .await
@@ -1412,7 +1412,8 @@ impl PostgresStore {
                 pr_number: u64::try_from(r.get::<_, i64>(3)).unwrap_or(0),
                 revision: r.get(4),
                 head_sha: r.get(5),
-                updated_at_ms: r.get(6),
+                pending_head_sha: r.get(6),
+                updated_at_ms: r.get(7),
             }))
         })
     }
@@ -1441,13 +1442,14 @@ impl PostgresStore {
             let stmt = client
                 .prepare_cached(
                     "INSERT INTO workflow_draft_prs
-                     (project_id, workflow_name, branch_name, pr_number, revision, head_sha, updated_at_ms)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7)
+                     (project_id, workflow_name, branch_name, pr_number, revision, head_sha, pending_head_sha, updated_at_ms)
+                     VALUES ($1, $2, $3, $4, $5, $6, '', $7)
                      ON CONFLICT (project_id, workflow_name) DO UPDATE SET
                        branch_name = EXCLUDED.branch_name,
                        pr_number = EXCLUDED.pr_number,
                        revision = EXCLUDED.revision,
                        head_sha = EXCLUDED.head_sha,
+                       pending_head_sha = '',
                        updated_at_ms = EXCLUDED.updated_at_ms",
                 )
                 .await
@@ -1477,6 +1479,7 @@ impl PostgresStore {
         let br = draft.branch_name.clone();
         let new_rev = draft.revision.clone();
         let hsha = draft.head_sha.clone();
+        let psha = draft.pending_head_sha.clone();
         let updated_at_ms = draft.updated_at_ms;
         let pr_i = i64::try_from(draft.pr_number).unwrap_or(i64::MAX);
         self.block_on(async move {
@@ -1486,8 +1489,8 @@ impl PostgresStore {
                     let stmt = client
                         .prepare_cached(
                             "INSERT INTO workflow_draft_prs
-                             (project_id, workflow_name, branch_name, pr_number, revision, head_sha, updated_at_ms)
-                             VALUES ($1, $2, $3, $4, $5, $6, $7)
+                             (project_id, workflow_name, branch_name, pr_number, revision, head_sha, pending_head_sha, updated_at_ms)
+                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                              ON CONFLICT (project_id, workflow_name) DO NOTHING
                              RETURNING project_id",
                         )
@@ -1496,7 +1499,7 @@ impl PostgresStore {
                     let inserted = client
                         .query_opt(
                             &stmt,
-                            &[&pid, &wfn, &br, &pr_i, &new_rev, &hsha, &updated_at_ms],
+                            &[&pid, &wfn, &br, &pr_i, &new_rev, &hsha, &psha, &updated_at_ms],
                         )
                         .await
                         .map_err(pg_err)?
@@ -1507,8 +1510,8 @@ impl PostgresStore {
                     let stmt = client
                         .prepare_cached(
                             "UPDATE workflow_draft_prs
-                             SET branch_name = $3, pr_number = $4, revision = $5, head_sha = $6, updated_at_ms = $7
-                             WHERE project_id = $1 AND workflow_name = $2 AND revision = $8",
+                             SET branch_name = $3, pr_number = $4, revision = $5, head_sha = $6, pending_head_sha = $7, updated_at_ms = $8
+                             WHERE project_id = $1 AND workflow_name = $2 AND revision = $9",
                         )
                         .await
                         .map_err(pg_err)?;
@@ -1522,6 +1525,7 @@ impl PostgresStore {
                                 &pr_i,
                                 &new_rev,
                                 &hsha,
+                                &psha,
                                 &updated_at_ms,
                                 &exp_rev,
                             ],

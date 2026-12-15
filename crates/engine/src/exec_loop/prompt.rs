@@ -2541,7 +2541,7 @@ nodes:
         // 4. Pack workflow symlink inside a REAL registered project pack (with pack.yaml + safe workflow positive control).
         std::fs::write(
             project.join(".yunta/packs/evil-pack/pack.yaml"),
-            "name: evil-pack\nversion: 0.1.0\n",
+            "name: evil-pack\npublisher: evil-pack\nversion: 0.1.0\ndescription: Evil test pack\nlicense: Apache-2.0\ncontents:\n  workflows:\n    - workflows/safe.yaml\n",
         )
         .unwrap();
         std::fs::write(
