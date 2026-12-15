@@ -17,7 +17,7 @@ use yunta::commands::{
 #[cfg(unix)]
 use yunta::commands::{
     daemon_install_manifest_with_spec, resolve_stable_service_binary, DaemonServiceSpec,
-    DAEMON_SERVICE_LABEL, FALLBACK_SERVICE_PATH,
+    DAEMON_SERVICE_LABEL, DAEMON_SUPERVISED_ENV, FALLBACK_SERVICE_PATH,
 };
 use yunta::help::parse_cli;
 #[cfg(unix)]
@@ -1798,8 +1798,26 @@ async fn run_daemon_install(
     }
 
     // Reconcile any idle local daemon already holding `<socket>.lock` so launchd/systemd does
-    // not enter a restart loop competing for the socket lock, and so re-applying cleanly
-    // reloads an already-installed user service.
+    // not enter a restart loop competing for the socket lock, and unload/stop any pre-existing
+    // `DAEMON_SERVICE_LABEL` supervisor job before re-installing so `RestartSec=1` / macOS
+    // `ThrottleInterval` never races the lock check or leaves a stale loaded manifest active.
+    let unload_existing_service = || {
+        #[cfg(target_os = "macos")]
+        {
+            // best-effort: unload existing launchd agent before writing updated plist.
+            let _ = manager.uninstall(service_manager::ServiceUninstallCtx {
+                label: label.clone(),
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // best-effort: stop existing systemd user unit so armed RestartSec timers cancel cleanly.
+            let _ = manager.stop(service_manager::ServiceStopCtx {
+                label: label.clone(),
+            });
+        }
+    };
+
     let mut reconciled_running_daemon = false;
     if let Ok(client) = yunta_client::socket::UnixSocketClient::connect(
         &socket,
@@ -1827,25 +1845,32 @@ async fn run_daemon_install(
                 .await
                 {
                     yunta_client::socket::DaemonStopWait::Stopped => {
+                        unload_existing_service();
+                        if yunta_client::socket::is_local_daemon_lock_held(&socket) {
+                            let respawned_pid =
+                                yunta_client::socket::read_local_daemon_lock_pid(&socket);
+                            if yunta_client::socket::wait_for_local_daemon_stop(
+                                &socket,
+                                respawned_pid,
+                                || false,
+                            )
+                            .await
+                                != yunta_client::socket::DaemonStopWait::Stopped
+                            {
+                                return emit_err(ProtocolError::new(
+                                    ErrorCode::Conflict,
+                                    Some("daemon_stop_timeout"),
+                                    format!(
+                                        "existing supervised daemon on `{}` did not release its lock before re-installing user service",
+                                        socket.display()
+                                    ),
+                                ));
+                            }
+                        }
                         reconciled_running_daemon = true;
                     }
                     yunta_client::socket::DaemonStopWait::RespawnedBySupervisor { new_pid } => {
-                        // An existing user service is already installed and immediately respawned;
-                        // unload/stop it before re-installing so the updated manifest takes effect.
-                        #[cfg(target_os = "macos")]
-                        {
-                            // best-effort: unload existing launchd agent before writing updated plist.
-                            let _ = manager.uninstall(service_manager::ServiceUninstallCtx {
-                                label: label.clone(),
-                            });
-                        }
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            // best-effort: stop existing systemd user unit before reloading updated unit.
-                            let _ = manager.stop(service_manager::ServiceStopCtx {
-                                label: label.clone(),
-                            });
-                        }
+                        unload_existing_service();
                         if yunta_client::socket::wait_for_local_daemon_stop(
                             &socket,
                             Some(new_pid),
@@ -1898,6 +1923,10 @@ async fn run_daemon_install(
                 ));
             }
         }
+    } else if !yunta_client::socket::is_local_daemon_lock_held(&socket) {
+        // No daemon holds the lock, though an older throttled/stopped user service job may
+        // still be registered with launchd/systemd; unload/stop it before installing.
+        unload_existing_service();
     }
 
     if yunta_client::socket::is_local_daemon_lock_held(&socket) {
@@ -1926,6 +1955,7 @@ async fn run_daemon_install(
         environment: Some(vec![
             ("HOME".to_string(), home.display().to_string()),
             ("PATH".to_string(), path_env),
+            (DAEMON_SUPERVISED_ENV.to_string(), "1".to_string()),
         ]),
         autostart: true,
         restart_policy: service_manager::RestartPolicy::Always {
@@ -2291,7 +2321,8 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     let mut sigterm = unix_signal(SignalKind::terminate()).ok();
     let mut sigint = unix_signal(SignalKind::interrupt()).ok();
 
-    let under_supervisor = std::env::var_os("INVOCATION_ID").is_some_and(|v| !v.is_empty())
+    let under_supervisor = std::env::var_os(DAEMON_SUPERVISED_ENV)
+        .is_some_and(|v| v == std::ffi::OsStr::new("1"))
         || std::env::var_os("XPC_SERVICE_NAME")
             .is_some_and(|v| v == std::ffi::OsStr::new(DAEMON_SERVICE_LABEL));
     let requires_exclusive_server = remote_listen

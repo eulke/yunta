@@ -291,8 +291,8 @@ pub struct Dispatcher {
     cluster_status: Mutex<Option<Arc<std::sync::RwLock<ClusterStatusSnapshot>>>>,
     public_base_url: Mutex<Option<String>>,
     other_project_stores: Mutex<BTreeMap<String, Arc<yunta_engine::workflows::WorkflowStore>>>,
-    project_engines: Mutex<BTreeMap<String, Arc<yunta_engine::engine::Engine>>>,
-    local_root_engines: Mutex<BTreeMap<PathBuf, Arc<yunta_engine::engine::Engine>>>,
+    project_engines: Arc<Mutex<BTreeMap<String, Arc<yunta_engine::engine::Engine>>>>,
+    local_root_engines: Arc<Mutex<BTreeMap<PathBuf, Arc<yunta_engine::engine::Engine>>>>,
     project_register_lock: Mutex<()>,
     has_non_default_projects: AtomicBool,
     default_engine_stale: AtomicBool,
@@ -396,6 +396,10 @@ impl Dispatcher {
             }
         }
 
+        let project_engines: Arc<Mutex<BTreeMap<String, Arc<yunta_engine::engine::Engine>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let local_root_engines: Arc<Mutex<BTreeMap<PathBuf, Arc<yunta_engine::engine::Engine>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
         let secrets = Arc::new(Mutex::new(SecretRedactorCache::new(
             initial_webhook_secrets,
         )));
@@ -403,6 +407,14 @@ impl Dispatcher {
             let redactor_secrets = Arc::clone(&secrets);
             let redactor_policy = Arc::clone(&policy);
             let redactor_engine = Arc::downgrade(&engine);
+            let redactor_project_engines = Arc::clone(&project_engines);
+            let redactor_local_engines = Arc::clone(&local_root_engines);
+            struct OutboxRedactorCache {
+                patterns: Vec<String>,
+                values: Vec<String>,
+                redactor: Arc<SecretRedactor>,
+            }
+            let compiled_cache: Mutex<Option<OutboxRedactorCache>> = Mutex::new(None);
             outbox.set_redactor_fn(Arc::new(move || {
                 let patterns = redactor_policy
                     .active_policy()
@@ -412,8 +424,44 @@ impl Dispatcher {
                     .lock()
                     .map(|mut cache| cache.snapshot_values(now_epoch_ms()))
                     .unwrap_or_default();
+                // Snapshot engine `Arc`s out of the dispatcher maps before collecting each
+                // engine's config/cached secrets so no dispatcher map lock nests with engine locks.
+                let mut engines: Vec<Arc<yunta_engine::engine::Engine>> = Vec::new();
                 if let Some(eng) = redactor_engine.upgrade() {
+                    engines.push(eng);
+                }
+                if let Ok(guard) = redactor_project_engines.lock() {
+                    for eng in guard.values() {
+                        if !engines.iter().any(|existing| Arc::ptr_eq(existing, eng)) {
+                            engines.push(Arc::clone(eng));
+                        }
+                    }
+                }
+                if let Ok(guard) = redactor_local_engines.lock() {
+                    for eng in guard.values() {
+                        if !engines.iter().any(|existing| Arc::ptr_eq(existing, eng)) {
+                            engines.push(Arc::clone(eng));
+                        }
+                    }
+                }
+                for eng in engines {
                     vals.extend(eng.collect_config_and_cached_secrets());
+                }
+                vals.sort();
+                vals.dedup();
+                if let Ok(mut guard) = compiled_cache.lock() {
+                    if let Some(ref entry) = *guard {
+                        if entry.patterns == patterns && entry.values == vals {
+                            return Arc::clone(&entry.redactor);
+                        }
+                    }
+                    let compiled = Arc::new(SecretRedactor::with_patterns(vals.clone(), &patterns));
+                    *guard = Some(OutboxRedactorCache {
+                        patterns,
+                        values: vals,
+                        redactor: Arc::clone(&compiled),
+                    });
+                    return compiled;
                 }
                 Arc::new(SecretRedactor::with_patterns(vals, &patterns))
             }));
@@ -489,6 +537,10 @@ impl Dispatcher {
                 }
             }
         }));
+        // Sweep any stale Linux `bwrap` absent-path marker manifests left under `<data_dir>/r`
+        // by an earlier crashed daemon before opening new sessions.
+        // best-effort: stale crash-recovery sweep ignores unreadable entries.
+        let _ = yunta_sandbox::bwrap::sweep_stale_markers(engine.data_dir());
         // Warm the process-wide sandbox backend probe once at dispatcher startup so the
         // first `daemon.status` RPC never blocks an async worker spawning OS probe commands.
         // best-effort: report unavailability lazily on preflight/status if the host cannot sandbox.
@@ -513,8 +565,8 @@ impl Dispatcher {
             cluster_status: Mutex::new(None),
             public_base_url: Mutex::new(None),
             other_project_stores: Mutex::new(BTreeMap::new()),
-            project_engines: Mutex::new(BTreeMap::new()),
-            local_root_engines: Mutex::new(BTreeMap::new()),
+            project_engines,
+            local_root_engines,
             project_register_lock: Mutex::new(()),
             has_non_default_projects: AtomicBool::new(has_non_default_projects),
             default_engine_stale: AtomicBool::new(false),

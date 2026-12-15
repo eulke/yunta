@@ -1185,6 +1185,12 @@ pub fn draw_doc(
 #[cfg(unix)]
 pub const DAEMON_SERVICE_LABEL: &str = "dev.yunta.daemon";
 
+/// Environment variable injected by Yunta's generated launchd plist and systemd user
+/// service unit so `yunta daemon start` detects supervisor launches without false
+/// positives from inherited `INVOCATION_ID` or GUI `XPC_SERVICE_NAME` values.
+#[cfg(unix)]
+pub const DAEMON_SUPERVISED_ENV: &str = "YUNTA_SUPERVISED";
+
 /// Fallback `PATH` embedded into user service manifests when the installer's `PATH` is empty.
 #[cfg(unix)]
 pub const FALLBACK_SERVICE_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
@@ -1288,6 +1294,10 @@ pub fn daemon_launchd_plist_with_spec(spec: &DaemonServiceSpec<'_>) -> Result<St
     let mut env_dict = plist::Dictionary::new();
     env_dict.insert("HOME".to_string(), plist::Value::String(home_s));
     env_dict.insert("PATH".to_string(), plist::Value::String(path_s.to_string()));
+    env_dict.insert(
+        DAEMON_SUPERVISED_ENV.to_string(),
+        plist::Value::String("1".to_string()),
+    );
 
     let mut dict = plist::Dictionary::new();
     dict.insert(
@@ -1387,9 +1397,10 @@ pub fn daemon_systemd_unit_with_spec(spec: &DaemonServiceSpec<'_>) -> Result<Str
     let wd_arg = escape_systemd_unit_path(&wd_s);
     let home_env = escape_systemd_env_pair("HOME", &home_s);
     let path_env = escape_systemd_env_pair("PATH", path_s);
+    let supervised_env = escape_systemd_env_pair(DAEMON_SUPERVISED_ENV, "1");
     let log_arg = escape_systemd_unit_path(&log_s);
     Ok(format!(
-        "[Unit]\nDescription=Yunta local daemon\nStartLimitIntervalSec=30\nStartLimitBurst=5\n\n[Service]\nExecStart={bin_arg} daemon start --socket {socket_arg}\nWorkingDirectory={wd_arg}\nEnvironment={home_env}\nEnvironment={path_env}\nStandardOutput=append:{log_arg}\nStandardError=append:{log_arg}\nRestart=always\nRestartSec=1\n\n[Install]\nWantedBy=default.target\n"
+        "[Unit]\nDescription=Yunta local daemon\nStartLimitIntervalSec=30\nStartLimitBurst=5\n\n[Service]\nExecStart={bin_arg} daemon start --socket {socket_arg}\nWorkingDirectory={wd_arg}\nEnvironment={home_env}\nEnvironment={path_env}\nEnvironment={supervised_env}\nStandardOutput=append:{log_arg}\nStandardError=append:{log_arg}\nRestart=always\nRestartSec=1\n\n[Install]\nWantedBy=default.target\n"
     ))
 }
 

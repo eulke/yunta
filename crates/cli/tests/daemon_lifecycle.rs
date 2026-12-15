@@ -1167,28 +1167,44 @@ fn daemon_install_json_server_refusal_and_listen_lock_conflict_contract() {
 
     let out_local = Command::new(&bin)
         .env("HOME", &home)
-        .env_remove("INVOCATION_ID")
-        .env_remove("XPC_SERVICE_NAME")
+        .env_remove("YUNTA_SUPERVISED")
+        .env("INVOCATION_ID", "inherited-terminal-unit")
+        .env("XPC_SERVICE_NAME", "0")
         .args(["--socket", &sock.to_string_lossy(), "daemon", "start"])
         .output()
         .expect("run plain daemon start on locked socket");
     assert!(
         out_local.status.success(),
-        "plain local daemon start on held lock must remain idempotent exit 0: stderr={}",
+        "plain local daemon start (even with inherited INVOCATION_ID or XPC_SERVICE_NAME=0) must remain idempotent exit 0: stderr={}",
         String::from_utf8_lossy(&out_local.stderr)
     );
 
     let out_supervised = Command::new(&bin)
         .env("HOME", &home)
-        .env("INVOCATION_ID", "unit-invocation-1")
+        .env("YUNTA_SUPERVISED", "1")
+        .env_remove("XPC_SERVICE_NAME")
         .args(["--socket", &sock.to_string_lossy(), "daemon", "start"])
         .output()
         .expect("run supervised daemon start on locked socket");
     assert_eq!(
         out_supervised.status.code(),
         Some(1),
-        "supervised daemon start on held lock must exit 1: stderr={}",
+        "YUNTA_SUPERVISED=1 daemon start on held lock must exit 1: stderr={}",
         String::from_utf8_lossy(&out_supervised.stderr)
+    );
+
+    let out_launchd = Command::new(&bin)
+        .env("HOME", &home)
+        .env_remove("YUNTA_SUPERVISED")
+        .env("XPC_SERVICE_NAME", "dev.yunta.daemon")
+        .args(["--socket", &sock.to_string_lossy(), "daemon", "start"])
+        .output()
+        .expect("run launchd-labeled daemon start on locked socket");
+    assert_eq!(
+        out_launchd.status.code(),
+        Some(1),
+        "launchd-labeled daemon start on held lock must exit 1: stderr={}",
+        String::from_utf8_lossy(&out_launchd.stderr)
     );
 
     let out_listen = Command::new(&bin)

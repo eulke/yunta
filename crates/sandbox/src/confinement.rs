@@ -142,6 +142,8 @@ pub enum SandboxError {
     },
     #[error("protected path `{path}` has {nlink} hard links; remove aliases before running")]
     HardlinkAlias { path: PathBuf, nlink: u64 },
+    #[error("protected path `{path}` traverses or targets an unsafe symlink: {detail}")]
+    ProtectedSymlinkEscape { path: PathBuf, detail: String },
     #[error("proxy error: {0}")]
     Proxy(String),
     #[error("process error: {0}")]
@@ -204,6 +206,135 @@ pub fn intermediate_ancestors(root: &Path, target: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Canonicalizes `path`'s parent directory while keeping the final path component literal
+/// so symlinked protected entries can be denied at their lexical location too.
+pub(crate) fn canonicalize_parent_preserving_leaf(path: &Path) -> PathBuf {
+    let norm = normalize_lexical(path);
+    match (norm.parent(), norm.file_name()) {
+        (Some(parent), Some(leaf)) if !parent.as_os_str().is_empty() => {
+            canonicalize_best_effort(parent).join(leaf)
+        }
+        _ => canonicalize_best_effort(&norm),
+    }
+}
+
+fn relative_path_within_root(root: &Path, canon_root: &Path, target: &Path) -> Option<PathBuf> {
+    let norm_target = normalize_lexical(target);
+    let norm_root = normalize_lexical(root);
+    if let Ok(rel) = norm_target.strip_prefix(&norm_root) {
+        return (!rel.as_os_str().is_empty()).then(|| rel.to_path_buf());
+    }
+    if let Ok(rel) = norm_target.strip_prefix(canon_root) {
+        return (!rel.as_os_str().is_empty()).then(|| rel.to_path_buf());
+    }
+    // Resolve symlinked host ancestors (such as `/var` -> `/private/var` on macOS)
+    // without following any symlink inside `root`.
+    let mut prefix = PathBuf::new();
+    let comps: Vec<_> = norm_target.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        prefix.push(comp.as_os_str());
+        if std::fs::canonicalize(&prefix).ok().as_deref() == Some(canon_root) {
+            let mut rel = PathBuf::new();
+            for tail in comps.iter().skip(idx + 1) {
+                rel.push(tail.as_os_str());
+            }
+            return (!rel.as_os_str().is_empty()).then_some(rel);
+        }
+    }
+    None
+}
+
+/// Verifies that no protected path inside `confinement.tree` or any `confinement.writable`
+/// root traverses a symlinked intermediate ancestor, is a dangling symlink, or resolves via
+/// a symlink to a target outside its enclosing root.
+pub fn verify_no_protected_symlink_escapes(confinement: &Confinement) -> Result<(), SandboxError> {
+    let mut roots: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut push_root = |raw: &Path| {
+        if raw.to_string_lossy().contains('*') {
+            return;
+        }
+        if let Ok(canon) = std::fs::canonicalize(raw) {
+            if canon.is_dir() && !roots.iter().any(|(_, existing)| existing == &canon) {
+                roots.push((raw.to_path_buf(), canon));
+            }
+        }
+    };
+    push_root(&confinement.tree);
+    for w in &confinement.writable {
+        push_root(w);
+    }
+
+    for p in &confinement.protected {
+        let mut best: Option<(&Path, PathBuf)> = None;
+        for (raw_root, canon_root) in &roots {
+            if let Some(rel) = relative_path_within_root(raw_root, canon_root, p) {
+                let replace = match &best {
+                    None => true,
+                    Some((prev_root, _)) => {
+                        canon_root.components().count() > prev_root.components().count()
+                    }
+                };
+                if replace {
+                    best = Some((canon_root.as_path(), rel));
+                }
+            }
+        }
+        let Some((canon_root, rel)) = best else {
+            continue;
+        };
+
+        let comps: Vec<_> = rel.components().collect();
+        let mut cur = canon_root.to_path_buf();
+        for (idx, comp) in comps.iter().enumerate() {
+            match comp {
+                std::path::Component::Normal(part) => cur.push(part),
+                std::path::Component::CurDir => continue,
+                _ => {
+                    return Err(SandboxError::ProtectedSymlinkEscape {
+                        path: p.clone(),
+                        detail: "protected path contains parent-dir or root traversal".to_string(),
+                    });
+                }
+            }
+            let is_last = idx + 1 == comps.len();
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        if !is_last {
+                            return Err(SandboxError::ProtectedSymlinkEscape {
+                                path: p.clone(),
+                                detail: format!(
+                                    "intermediate ancestor `{}` is a symlink",
+                                    cur.display()
+                                ),
+                            });
+                        }
+                        let target = std::fs::canonicalize(&cur).map_err(|err| {
+                            SandboxError::ProtectedSymlinkEscape {
+                                path: p.clone(),
+                                detail: format!("dangling or unreadable symlink: {err}"),
+                            }
+                        })?;
+                        if !target.starts_with(canon_root) {
+                            return Err(SandboxError::ProtectedSymlinkEscape {
+                                path: p.clone(),
+                                detail: format!(
+                                    "symlink target `{}` escapes root `{}`",
+                                    target.display(),
+                                    canon_root.display()
+                                ),
+                            });
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(SandboxError::Io(e)),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Wraps `(program, args)` in the active operating-system sandbox for `confinement`.
 pub fn wrap_command(
     confinement: &Confinement,
@@ -211,6 +342,7 @@ pub fn wrap_command(
     args: &[String],
 ) -> Result<WrappedCommand, SandboxError> {
     crate::hardlink::verify_no_hardlink_aliases(&confinement.protected)?;
+    verify_no_protected_symlink_escapes(confinement)?;
 
     if confinement.external {
         return Ok(WrappedCommand {

@@ -8,8 +8,9 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::confinement::{
-    canonicalize_best_effort, intermediate_ancestors, Confinement, Network, ProxyEndpoint,
-    SandboxBackend, SandboxError, WrappedCommand,
+    canonicalize_best_effort, canonicalize_parent_preserving_leaf, intermediate_ancestors,
+    verify_no_protected_symlink_escapes, Confinement, Network, ProxyEndpoint, SandboxBackend,
+    SandboxError, WrappedCommand,
 };
 
 /// Path to the macOS Seatbelt launcher binary.
@@ -122,17 +123,32 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
     }
 
     for p in &confinement.protected {
+        let lexical = canonicalize_parent_preserving_leaf(p);
         let canon = canonicalize_best_effort(p);
         lines.push(format!(
             "(deny file-write* (subpath \"{}\"))",
-            escape_scheme(&canon)
+            escape_scheme(&lexical)
         ));
         for w in &canon_writable {
-            for ancestor in intermediate_ancestors(w, &canon) {
+            for ancestor in intermediate_ancestors(w, &lexical) {
                 lines.push(format!(
                     "(deny file-write* (literal \"{}\"))",
                     escape_scheme(&ancestor)
                 ));
+            }
+        }
+        if canon != lexical {
+            lines.push(format!(
+                "(deny file-write* (subpath \"{}\"))",
+                escape_scheme(&canon)
+            ));
+            for w in &canon_writable {
+                for ancestor in intermediate_ancestors(w, &canon) {
+                    lines.push(format!(
+                        "(deny file-write* (literal \"{}\"))",
+                        escape_scheme(&ancestor)
+                    ));
+                }
             }
         }
     }
@@ -328,6 +344,7 @@ pub fn wrap(
     program: &Path,
     args: &[String],
 ) -> Result<WrappedCommand, SandboxError> {
+    verify_no_protected_symlink_escapes(confinement)?;
     let bin = PathBuf::from(SANDBOX_EXEC_BIN);
     if !bin.is_file() {
         return Err(SandboxError::Unavailable {
@@ -660,5 +677,71 @@ mod tests {
         let escaped = escape_scheme(&evil);
         assert!(!escaped.contains('\n') && !escaped.contains('\r'));
         assert!(escaped.contains("\\n") && escaped.contains("\\r") && escaped.contains("\\\""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_protected_path_denies_lexical_location_and_wrap_refuses_escape() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tree = tmp.path().join("tree");
+        let ssh = tmp.path().join("home/.ssh");
+        std::fs::create_dir_all(&tree).expect("tree");
+        std::fs::create_dir_all(&ssh).expect("ssh");
+        let secret = ssh.join("id_ed25519");
+        std::fs::write(&secret, "SSH_SECRET").expect("secret");
+        let agents_link = tree.join("AGENTS.md");
+        std::os::unix::fs::symlink(&secret, &agents_link).expect("symlink");
+
+        // In-tree symlink (`CLAUDE.md -> notes.md`) must deny both lexical and canonical locations.
+        let in_tree_target = tree.join("notes.md");
+        std::fs::write(&in_tree_target, "notes").expect("notes");
+        let in_tree_link = tree.join("CLAUDE.md");
+        std::os::unix::fs::symlink(&in_tree_target, &in_tree_link).expect("in-tree symlink");
+
+        let conf = Confinement {
+            tree: tree.clone(),
+            writable: vec![tree.clone()],
+            protected: vec![agents_link.clone(), in_tree_link.clone()],
+            unreadable: vec![tmp.path().join("home")],
+            readable: vec![tree.clone()],
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env: BTreeMap::new(),
+            limits: Default::default(),
+            loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            external: false,
+            helper_binary: None,
+            session_dir: None,
+        };
+        let profile = render_profile(&conf);
+        let lexical_agents = canonicalize_parent_preserving_leaf(&agents_link);
+        let lexical_claude = canonicalize_parent_preserving_leaf(&in_tree_link);
+        let canon_notes = canonicalize_best_effort(&in_tree_target);
+        assert!(
+            profile.contains(&format!(
+                "(deny file-write* (subpath \"{}\"))",
+                escape_scheme(&lexical_agents)
+            )),
+            "lexical symlink path must be write-denied:\n{profile}"
+        );
+        assert!(
+            profile.contains(&format!(
+                "(deny file-write* (subpath \"{}\"))",
+                escape_scheme(&lexical_claude)
+            )),
+            "in-tree symlink lexical path must be write-denied:\n{profile}"
+        );
+        assert!(
+            profile.contains(&format!(
+                "(deny file-write* (subpath \"{}\"))",
+                escape_scheme(&canon_notes)
+            )),
+            "in-tree symlink canonical target must be write-denied:\n{profile}"
+        );
+        let err = wrap(&conf, Path::new("/bin/sh"), &[])
+            .expect_err("escaping symlink in protected must fail closed");
+        assert!(matches!(err, SandboxError::ProtectedSymlinkEscape { .. }));
     }
 }

@@ -1239,6 +1239,12 @@ fn daemon_install_manifests_escape_special_characters_safely() {
         env_dict.get("PATH").and_then(plist::Value::as_string),
         Some(path_env)
     );
+    assert_eq!(
+        env_dict
+            .get(DAEMON_SUPERVISED_ENV)
+            .and_then(plist::Value::as_string),
+        Some("1")
+    );
     let args: Vec<&str> = dict
         .get("ProgramArguments")
         .and_then(plist::Value::as_array)
@@ -1277,6 +1283,10 @@ fn daemon_install_manifests_escape_special_characters_safely() {
     assert!(
         unit.contains(&format!("Environment=\"PATH={path_env}\"\n")),
         "systemd unit must export PATH: {unit}"
+    );
+    assert!(
+        unit.contains(&format!("Environment=\"{DAEMON_SUPERVISED_ENV}=1\"\n")),
+        "systemd unit must export YUNTA_SUPERVISED=1: {unit}"
     );
     assert!(
         unit.contains("StandardOutput=append:/Users/alice %%home/.yunta/data/logs/service.log\n"),

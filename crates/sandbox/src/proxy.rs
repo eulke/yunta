@@ -105,7 +105,7 @@ pub struct ProxyConfig {
     pub max_concurrent_connections: Option<usize>,
     /// Optional override for upstream connect timeout (defaults to 15 seconds).
     pub connect_timeout: Option<Duration>,
-    /// Optional override for tunnel/request idle timeout (defaults to 120 seconds).
+    /// Optional override for tunnel/request idle timeout (defaults to 600 seconds).
     pub idle_timeout: Option<Duration>,
 }
 

@@ -1000,6 +1000,39 @@ mod unix_contract {
             "leaf glob allow must never override equal-depth credential deny: out={out_creds:?}"
         );
 
+        // 5. Escaping symlink in `protected` (`tree/AGENTS.md -> <unreadable_home>/.ssh/id_ed25519`)
+        //    must fail closed during `wrap_command` before launching any sandboxed child.
+        let ssh_dir = fake_home.join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        let ssh_key = ssh_dir.join("id_ed25519");
+        std::fs::write(&ssh_key, "SSH_SECRET").unwrap();
+        let bad_agents = tree.join("AGENTS.md");
+        std::os::unix::fs::symlink(&ssh_key, &bad_agents).unwrap();
+        let symlink_conf = base_confinement(
+            &tree,
+            vec![tree.clone(), sess.clone()],
+            vec![bad_agents.clone()],
+            vec![fake_home.clone(), ssh_dir.clone()],
+            vec![tree.clone(), sess.clone()],
+            Network::None,
+            Vec::new(),
+            "contract-protected-symlink-escape",
+            &sess,
+        );
+        let wrap_err = yunta_sandbox::confinement::wrap_command(
+            &symlink_conf,
+            Path::new("/bin/sh"),
+            &["-c".to_string(), "true".to_string()],
+        )
+        .expect_err("escaping symlink in protected path must fail closed");
+        assert!(
+            matches!(
+                wrap_err,
+                yunta_sandbox::confinement::SandboxError::ProtectedSymlinkEscape { .. }
+            ),
+            "expected ProtectedSymlinkEscape, got {wrap_err:?}"
+        );
+
         drop(blocked_listener);
         let _ = accept_allowed.await;
     }

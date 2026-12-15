@@ -371,78 +371,85 @@ pub async fn execute_run_command(
     .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("proxy"), e))?;
     let proxy_ep = proxy.as_ref().map(|p| p.endpoint().clone());
 
-    let run_changed_before = if writable && tree.join(".git").exists() {
-        let git = engine.workspace().git().clone();
-        let tree_for_git = tree.clone();
-        let base_for_git = state.base_sha.clone();
-        tokio::task::spawn_blocking(move || {
-            compute_run_changed_paths_with_git(&git, &tree_for_git, &base_for_git)
-        })
-        .await
-        .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let helper = super::confinement::resolve_helper_binary();
-    let mut conf = build_command_confinement(&CommandConfinementInput {
-        tree: &tree,
-        project_root: engine.project_root(),
-        data_dir: engine.data_dir(),
-        session_dir: &sess_dir,
-        session_mark: &format!("cmd-{run_id}-{visit}"),
-        step_id: Some(node.as_str()),
-        writable_tree: writable,
-        config: &state.config,
-        secrets: &secrets,
-        proxy: proxy_ep.as_ref(),
-        external_sandbox: engine.is_external_sandbox(),
-        helper_binary: helper,
-    })
-    .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
-    let (run_env_eps, run_env_vars) = engine.active_run_env_bindings(run_id);
-    super::confinement::apply_env_endpoints(&mut conf, &run_env_eps, &run_env_vars);
-
-    if !context_sections.is_empty() {
-        let ctx_path = sess_dir.join("context.md");
-        tokio::fs::write(&ctx_path, context_sections.as_bytes())
+    let run_res: Result<_, ProtocolError> = async {
+        let run_changed_before = if writable && tree.join(".git").exists() {
+            let git = engine.workspace().git().clone();
+            let tree_for_git = tree.clone();
+            let base_for_git = state.base_sha.clone();
+            tokio::task::spawn_blocking(move || {
+                compute_run_changed_paths_with_git(&git, &tree_for_git, &base_for_git)
+            })
             .await
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
-        #[cfg(unix)]
-        {
-            use std::fs::Permissions;
-            use std::os::unix::fs::PermissionsExt;
-            // best-effort: mark materialized command context file read-only inside session dir.
-            let _ = tokio::fs::set_permissions(&ctx_path, Permissions::from_mode(0o444)).await;
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let helper = super::confinement::resolve_helper_binary();
+        let mut conf = build_command_confinement(&CommandConfinementInput {
+            tree: &tree,
+            project_root: engine.project_root(),
+            data_dir: engine.data_dir(),
+            session_dir: &sess_dir,
+            session_mark: &format!("cmd-{run_id}-{visit}"),
+            step_id: Some(node.as_str()),
+            writable_tree: writable,
+            config: &state.config,
+            secrets: &secrets,
+            proxy: proxy_ep.as_ref(),
+            external_sandbox: engine.is_external_sandbox(),
+            helper_binary: helper,
+        })
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
+        let (run_env_eps, run_env_vars) = engine.active_run_env_bindings(run_id);
+        super::confinement::apply_env_endpoints(&mut conf, &run_env_eps, &run_env_vars);
+
+        if !context_sections.is_empty() {
+            let ctx_path = sess_dir.join("context.md");
+            tokio::fs::write(&ctx_path, context_sections.as_bytes())
+                .await
+                .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+            #[cfg(unix)]
+            {
+                use std::fs::Permissions;
+                use std::os::unix::fs::PermissionsExt;
+                // best-effort: mark materialized command context file read-only inside session dir.
+                let _ = tokio::fs::set_permissions(&ctx_path, Permissions::from_mode(0o444)).await;
+            }
+            conf.protected.push(ctx_path.clone());
+            conf.env
+                .insert("YUNTA_CONTEXT".to_string(), ctx_path.display().to_string());
         }
-        conf.protected.push(ctx_path.clone());
-        conf.env
-            .insert("YUNTA_CONTEXT".to_string(), ctx_path.display().to_string());
+
+        let declared_outputs: BTreeMap<OutputName, OutputType> = cmd_node
+            .map(|c| c.outputs.iter().map(|(k, v)| (k.clone(), *v)).collect())
+            .unwrap_or_default();
+        let outputs_path = (!declared_outputs.is_empty()).then(|| {
+            let p = sess_dir.join("outputs.json");
+            conf.env
+                .insert("YUNTA_OUTPUTS".to_string(), p.display().to_string());
+            p
+        });
+
+        let outcome = run_confined_command(
+            &conf,
+            &cmd_str,
+            &format!("cmd-{run_id}-{visit}"),
+            timeout,
+            effective_inline_limit(&state.config),
+            &redactor,
+        )
+        .await
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("exec"), e.to_string()))?;
+
+        Ok((run_changed_before, declared_outputs, outputs_path, outcome))
     }
-
-    let declared_outputs: BTreeMap<OutputName, OutputType> = cmd_node
-        .map(|c| c.outputs.iter().map(|(k, v)| (k.clone(), *v)).collect())
-        .unwrap_or_default();
-    let outputs_path = (!declared_outputs.is_empty()).then(|| {
-        let p = sess_dir.join("outputs.json");
-        conf.env
-            .insert("YUNTA_OUTPUTS".to_string(), p.display().to_string());
-        p
-    });
-
-    let outcome = run_confined_command(
-        &conf,
-        &cmd_str,
-        &format!("cmd-{run_id}-{visit}"),
-        timeout,
-        effective_inline_limit(&state.config),
-        &redactor,
-    )
-    .await
-    .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("exec"), e.to_string()))?;
+    .await;
 
     if let Some(p) = proxy {
         p.close().await;
     }
+
+    let (run_changed_before, declared_outputs, outputs_path, outcome) = run_res?;
 
     let combined = format!("{}\n{}", outcome.stdout, outcome.stderr);
     let put_res = engine
