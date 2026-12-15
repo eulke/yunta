@@ -33,26 +33,44 @@ impl PackManager {
         &self,
         global: bool,
         rel_components: &[&str],
-        create_person_root: bool,
+        create_root: bool,
     ) -> Result<Option<PathBuf>, ProtocolError> {
-        if global {
-            if let Ok(meta) = std::fs::symlink_metadata(&self.person_root) {
+        let (root, label) = if global {
+            (&self.person_root, "person")
+        } else {
+            (&self.project_root, "project")
+        };
+        match std::fs::symlink_metadata(root) {
+            Ok(meta) => {
                 if meta.file_type().is_symlink() {
                     return Err(ProtocolError::refused(
                         "pack_symlink",
-                        format!(
-                            "person root `{}` must not be a symlink",
-                            self.person_root.display()
-                        ),
+                        format!("{label} root `{}` must not be a symlink", root.display()),
                     ));
                 }
-            } else if create_person_root {
-                std::fs::create_dir_all(&self.person_root).map_err(|e| {
-                    ProtocolError::new(ErrorCode::Internal, Some("io"), format!("person dir: {e}"))
-                })?;
-            } else {
-                return Ok(None);
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if create_root {
+                    std::fs::create_dir_all(root).map_err(|err| {
+                        ProtocolError::new(
+                            ErrorCode::Internal,
+                            Some("io"),
+                            format!("{label} dir: {err}"),
+                        )
+                    })?;
+                } else {
+                    return Ok(None);
+                }
+            }
+            Err(e) => {
+                return Err(ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("io"),
+                    format!("inspect {label} root `{}`: {e}", root.display()),
+                ));
+            }
+        }
+        if global {
             ensure_no_symlink_escape_under(&self.person_root, rel_components).map(Some)
         } else {
             let mut full = Vec::with_capacity(rel_components.len() + 1);
@@ -807,5 +825,33 @@ mod tests {
             .expect_err("traversal scaffold_new must be rejected");
         assert_eq!(scaf_err.rule.as_deref(), Some("invalid_pack_name"));
         assert!(!project_root.join(".yunta/escaped").exists());
+
+        // An uncreated project_root must behave like an uncreated person_root:
+        // read-only operations return empty / not_found without creating the directory,
+        // and installing a valid pack creates it cleanly while still rejecting symlink roots.
+        let fresh_project = tmp.path().join("uncreated-project");
+        let fresh_person = tmp.path().join("uncreated-person");
+        let fresh_mgr = PackManager::new(fresh_project.clone(), fresh_person);
+        assert!(fresh_mgr.list(false).unwrap().is_empty());
+        assert!(fresh_mgr.audit(false).unwrap().is_empty());
+        let missing_rem = fresh_mgr
+            .remove("demo", false)
+            .expect_err("remove on uncreated project_root must return not_found");
+        assert_eq!(missing_rem.code, ErrorCode::NotFound);
+        assert!(!fresh_project.exists());
+
+        let installed = fresh_mgr.add_from_dir(&src, false).unwrap();
+        assert_eq!(installed.name, "demo");
+        assert!(fresh_project.join(".yunta/packs/demo/pack.yaml").is_file());
+        assert!(fresh_mgr.audit(false).unwrap().is_empty());
+
+        let symlink_project = tmp.path().join("symlink-project");
+        std::os::unix::fs::symlink(&fresh_project, &symlink_project).unwrap();
+        let symlink_mgr = PackManager::new(symlink_project, tmp.path().join("p2"));
+        let sym_err = symlink_mgr
+            .add_from_dir(&src, false)
+            .expect_err("symlinked project_root must be refused");
+        assert_eq!(sym_err.code, ErrorCode::Refused);
+        assert_eq!(sym_err.rule.as_deref(), Some("pack_symlink"));
     }
 }
