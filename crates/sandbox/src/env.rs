@@ -208,12 +208,19 @@ pub fn write_session_git_config(session_dir: &Path) -> Result<std::path::PathBuf
     Ok(config)
 }
 
+/// Minimum overlap tail in bytes retained by [`StreamingRedactor`] when regex patterns are active.
+const STREAMING_REGEX_OVERLAP_BYTES: usize = 256;
+
+/// Upper bound in bytes on a single open-ended streaming regex match before flushing `[REDACTED]`.
+const MAX_STREAMING_REDACT_HOLD_BYTES: usize = 4096;
+
 /// Redacts known secret values (longest first in a single Aho-Corasick pass)
 /// and policy regex patterns (`RegexSet` + fail-closed compilation) from any
 /// text leaving a session or daemon.
 #[derive(Debug, Clone, Default)]
 pub struct SecretRedactor {
     matcher: Option<AhoCorasick>,
+    max_secret_len: usize,
     pattern_set: Option<RegexSet>,
     patterns: Vec<Regex>,
     pattern_compile_failed: bool,
@@ -240,6 +247,7 @@ impl SecretRedactor {
             .collect();
         let mut secrets: Vec<String> = unique.into_iter().collect();
         secrets.sort_by_key(|a| std::cmp::Reverse(a.len()));
+        let max_secret_len = secrets.first().map_or(0, String::len);
         let matcher = if secrets.is_empty() {
             None
         } else {
@@ -267,6 +275,7 @@ impl SecretRedactor {
 
         Ok(Self {
             matcher,
+            max_secret_len,
             pattern_set,
             patterns,
             pattern_compile_failed: false,
@@ -283,10 +292,74 @@ impl SecretRedactor {
     ) -> Self {
         Self::try_with_patterns(values, raw_patterns).unwrap_or(Self {
             matcher: None,
+            max_secret_len: 0,
             pattern_set: None,
             patterns: Vec::new(),
             pattern_compile_failed: true,
         })
+    }
+
+    /// Returns `true` when this redactor failed to compile a policy regex and must fail closed.
+    #[must_use]
+    pub fn is_fail_closed(&self) -> bool {
+        self.pattern_compile_failed
+    }
+
+    /// Returns `true` when this redactor carries at least one literal secret, regex pattern,
+    /// or fail-closed error state.
+    #[must_use]
+    pub fn has_rules(&self) -> bool {
+        self.pattern_compile_failed || self.matcher.is_some() || self.pattern_set.is_some()
+    }
+
+    /// Creates a sliding-window [`StreamingRedactor`] backed by this redactor so secrets split
+    /// across streaming chunks cannot leak before their trailing bytes arrive.
+    #[must_use]
+    pub fn streaming(&self) -> StreamingRedactor {
+        StreamingRedactor {
+            redactor: self.clone(),
+            pending: String::new(),
+            emitted_fail_closed: false,
+        }
+    }
+
+    fn find_merged_match_spans(&self, text: &str) -> Vec<(usize, usize)> {
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        if let Some(ref ac) = self.matcher {
+            for m in ac.find_iter(text) {
+                if m.start() < m.end() {
+                    spans.push((m.start(), m.end()));
+                }
+            }
+        }
+        if let Some(ref set) = self.pattern_set {
+            for idx in set.matches(text) {
+                if let Some(re) = self.patterns.get(idx) {
+                    for m in re.find_iter(text) {
+                        if m.start() < m.end() {
+                            spans.push((m.start(), m.end()));
+                        }
+                    }
+                }
+            }
+        }
+        if spans.len() <= 1 {
+            return spans;
+        }
+        spans.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+        for (start, end) in spans {
+            if let Some(last) = merged.last_mut() {
+                if start <= last.1 {
+                    if end > last.1 {
+                        last.1 = end;
+                    }
+                    continue;
+                }
+            }
+            merged.push((start, end));
+        }
+        merged
     }
 
     /// Replaces every occurrence of a known secret value or policy pattern in `text` with `[REDACTED]`.
@@ -315,6 +388,121 @@ impl SecretRedactor {
         }
         out
     }
+}
+
+/// Sliding-window streaming secret redactor that holds back an overlap window equal to the
+/// longest configured secret (and a regex overlap window when policy regexes are active) so
+/// chunk-split secrets are never emitted before their trailing characters arrive.
+#[derive(Debug, Clone)]
+pub struct StreamingRedactor {
+    redactor: SecretRedactor,
+    pending: String,
+    emitted_fail_closed: bool,
+}
+
+impl StreamingRedactor {
+    fn hold_back_bytes(&self) -> usize {
+        let mut hold = self.redactor.max_secret_len.saturating_sub(1);
+        if self.redactor.pattern_set.is_some() {
+            hold = hold.max(STREAMING_REGEX_OVERLAP_BYTES);
+        }
+        hold
+    }
+
+    /// Feeds one incoming text chunk and returns the prefix that is provably safe to emit now.
+    pub fn push(&mut self, chunk: &str) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        if self.redactor.pattern_compile_failed {
+            if !self.emitted_fail_closed {
+                self.emitted_fail_closed = true;
+                return "[REDACTED]".to_string();
+            }
+            return String::new();
+        }
+        if !self.redactor.has_rules() {
+            return chunk.to_string();
+        }
+
+        self.pending.push_str(chunk);
+        let hold_back = self.hold_back_bytes();
+        if self.pending.len() <= hold_back {
+            return String::new();
+        }
+        let safe_split = floor_char_boundary(&self.pending, self.pending.len() - hold_back);
+        if safe_split == 0 {
+            return String::new();
+        }
+
+        let spans = self.redactor.find_merged_match_spans(&self.pending);
+        let mut emitted = String::new();
+        let mut cursor = 0usize;
+
+        for (start, end) in spans {
+            if start >= safe_split {
+                break;
+            }
+            if end == self.pending.len() && self.pending.len() < MAX_STREAMING_REDACT_HOLD_BYTES {
+                // Match reaches the very end of the buffer and could still extend in the next chunk.
+                if let Some(prefix) = self.pending.get(cursor..start) {
+                    emitted.push_str(prefix);
+                }
+                cursor = start;
+                self.pending.drain(..cursor);
+                return emitted;
+            }
+            if let Some(prefix) = self.pending.get(cursor..start) {
+                emitted.push_str(prefix);
+            }
+            emitted.push_str("[REDACTED]");
+            cursor = end;
+        }
+
+        if cursor < safe_split {
+            if let Some(rest) = self.pending.get(cursor..safe_split) {
+                emitted.push_str(rest);
+            }
+            cursor = safe_split;
+        }
+        self.pending.drain(..cursor);
+        emitted
+    }
+
+    /// Flushes and redacts all remaining buffered text at turn end or stream EOF,
+    /// resetting state cleanly for subsequent turns.
+    pub fn finish(&mut self) -> String {
+        if self.redactor.pattern_compile_failed {
+            self.pending.clear();
+            let was_emitted = self.emitted_fail_closed;
+            self.emitted_fail_closed = false;
+            return if was_emitted {
+                String::new()
+            } else {
+                "[REDACTED]".to_string()
+            };
+        }
+        let tail = std::mem::take(&mut self.pending);
+        if tail.is_empty() {
+            String::new()
+        } else {
+            self.redactor.redact(&tail)
+        }
+    }
+
+    /// Drops buffered state when starting a fresh turn without emitting stale bytes.
+    pub fn clear(&mut self) {
+        self.pending.clear();
+        self.emitted_fail_closed = false;
+    }
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
 }
 
 /// Resolves a declared [`SecretSource`] (`env`, `file`, or `exec`) outside the box.
@@ -435,6 +623,57 @@ mod tests {
         let fail_closed =
             SecretRedactor::with_patterns(Vec::<String>::new(), &["[unclosed".into()]);
         assert_eq!(fail_closed.redact("sensitive output"), "[REDACTED]");
+    }
+
+    #[test]
+    fn streaming_redactor_catches_chunk_split_literals_regexes_and_multibyte_utf8() {
+        let redactor = SecretRedactor::with_patterns(
+            vec![
+                "SECRET_TOKEN_XYZ987".to_string(),
+                "SECRET_TOKEN_XYZ987_LONG".to_string(),
+            ],
+            &["sk-[A-Za-z0-9]{8,}".to_string()],
+        );
+
+        // 1. Single-byte / multi-byte char splits across literal and longer overlapping literal.
+        let mut sr = redactor.streaming();
+        let input =
+            "héllo SECRET_TOKEN_XYZ987_LONG and SECRET_TOKEN_XYZ987 and sk-AbCdEf123456 end";
+        let mut streamed = String::new();
+        for ch in input.chars() {
+            let s = ch.to_string();
+            let piece = sr.push(&s);
+            assert!(
+                !piece.contains("SECRET_TOKEN")
+                    && !piece.contains("XYZ987")
+                    && !piece.contains("sk-AbCd"),
+                "leaked secret fragment in piece: `{piece}`"
+            );
+            streamed.push_str(&piece);
+        }
+        streamed.push_str(&sr.finish());
+        assert_eq!(
+            streamed,
+            "héllo [REDACTED] and [REDACTED] and [REDACTED] end"
+        );
+
+        // 2. Two-chunk split right in the middle of a literal secret.
+        let mut sr2 = redactor.streaming();
+        let p1 = sr2.push("prefix SECRET_TOK");
+        assert!(!p1.contains("SECRET_TOK"), "chunk 1 leaked: `{p1}`");
+        let p2 = sr2.push("EN_XYZ987 suffix");
+        let p3 = sr2.finish();
+        let total = format!("{p1}{p2}{p3}");
+        assert_eq!(total, "prefix [REDACTED] suffix");
+
+        // 3. Fail-closed streaming redactor emits `[REDACTED]` once and never leaks.
+        let broken =
+            SecretRedactor::with_patterns(Vec::<String>::new(), &["[unclosed".to_string()]);
+        assert!(broken.is_fail_closed());
+        let mut sr3 = broken.streaming();
+        assert_eq!(sr3.push("secret A"), "[REDACTED]");
+        assert_eq!(sr3.push("secret B"), "");
+        assert_eq!(sr3.finish(), "");
     }
 
     #[test]

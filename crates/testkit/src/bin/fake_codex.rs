@@ -165,6 +165,13 @@ fn main() -> ExitCode {
                     );
                     return ExitCode::from(5);
                 }
+                if params.get("approvalPolicy").and_then(Value::as_str) != Some("on-request") {
+                    eprintln!(
+                        "fake-codex: expected thread/resume `approvalPolicy: on-request`, got `{}`",
+                        params.get("approvalPolicy").unwrap_or(&Value::Null)
+                    );
+                    return ExitCode::from(7);
+                }
                 if let Some(expected) = &script.expect_effort {
                     let got = params.get("effort").and_then(Value::as_str);
                     if got != Some(expected.as_str()) {
@@ -300,12 +307,20 @@ fn main() -> ExitCode {
                             content,
                             fail_after_allow,
                         } => {
+                            // Recorded real Codex `fileChange` wire shape: paths arrive on `item/started`,
+                            // while `item/fileChange/requestApproval` omits paths and sends `grantRoot: null`.
                             emit(
                                 &mut stdout,
                                 &json!({
                                     "jsonrpc": "2.0",
                                     "method": "item/started",
-                                    "params": { "item": { "id": call_id, "type": "fileChange" } }
+                                    "params": {
+                                        "item": {
+                                            "id": call_id,
+                                            "type": "fileChange",
+                                            "changes": [{ "path": path, "kind": { "type": "update" } }]
+                                        }
+                                    }
                                 }),
                             );
                             let aid = server_req_id;
@@ -318,7 +333,10 @@ fn main() -> ExitCode {
                                     "method": "item/fileChange/requestApproval",
                                     "params": {
                                         "itemId": call_id,
-                                        "changes": [{ "path": path }]
+                                        "threadId": thread_id,
+                                        "turnId": server_turn_id,
+                                        "grantRoot": null,
+                                        "reason": null
                                     }
                                 }),
                             );
@@ -359,12 +377,17 @@ fn main() -> ExitCode {
                             server_req_id += 1;
                             let mut req_map = serde_json::Map::new();
                             req_map.insert("itemId".to_string(), json!(call_id));
+                            req_map.insert("threadId".to_string(), json!(thread_id));
+                            req_map.insert("turnId".to_string(), json!(server_turn_id));
                             req_map.insert("command".to_string(), json!(command));
+                            req_map.insert("networkApprovalContext".to_string(), Value::Null);
                             if disable_sandbox {
                                 req_map.insert(
                                     "additionalPermissions".to_string(),
                                     json!({"sandbox": "off"}),
                                 );
+                            } else {
+                                req_map.insert("additionalPermissions".to_string(), Value::Null);
                             }
                             let req_params = Value::Object(req_map);
                             emit(
@@ -391,6 +414,122 @@ fn main() -> ExitCode {
                                     }
                                 }),
                             );
+                        }
+                        TurnAction::RequestApplyPatch {
+                            call_id,
+                            path,
+                            content,
+                            grant_root,
+                        } => {
+                            let aid = server_req_id;
+                            server_req_id += 1;
+                            let mut file_changes = serde_json::Map::new();
+                            file_changes.insert(
+                                path.clone(),
+                                json!({ "type": "update", "unifiedDiff": "@@ -1 +1 @@\n" }),
+                            );
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": aid,
+                                    "method": "applyPatchApproval",
+                                    "params": {
+                                        "callId": call_id,
+                                        "conversationId": thread_id,
+                                        "fileChanges": Value::Object(file_changes),
+                                        "grantRoot": grant_root,
+                                        "reason": null
+                                    }
+                                }),
+                            );
+                            let accepted = wait_for_codex_approval(&mut lines, aid);
+                            let failed = if accepted {
+                                if let Some(parent) = std::path::Path::new(&path).parent() {
+                                    if !parent.as_os_str().is_empty() {
+                                        // best-effort: ensure parent directory exists for allowed patch.
+                                        let _ = std::fs::create_dir_all(parent);
+                                    }
+                                }
+                                std::fs::write(&path, &content).is_err()
+                            } else {
+                                true
+                            };
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "item/completed",
+                                    "params": {
+                                        "item": {
+                                            "id": call_id,
+                                            "type": "fileChange",
+                                            "status": if failed { "failed" } else { "completed" }
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        TurnAction::RequestExecCommandArgv {
+                            call_id,
+                            command_argv,
+                            network_escalation,
+                        } => {
+                            let aid = server_req_id;
+                            server_req_id += 1;
+                            let net_ctx = if network_escalation {
+                                json!({ "host": "evil.example", "protocol": "https" })
+                            } else {
+                                Value::Null
+                            };
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": aid,
+                                    "method": "execCommandApproval",
+                                    "params": {
+                                        "callId": call_id,
+                                        "conversationId": thread_id,
+                                        "command": command_argv,
+                                        "cwd": ".",
+                                        "networkApprovalContext": net_ctx
+                                    }
+                                }),
+                            );
+                            let accepted = wait_for_codex_approval(&mut lines, aid);
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "item/completed",
+                                    "params": {
+                                        "item": {
+                                            "id": call_id,
+                                            "type": "commandExecution",
+                                            "status": if accepted { "completed" } else { "declined" }
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        TurnAction::SpawnStderrHolderAndExit { code, stderr } => {
+                            #[cfg(unix)]
+                            {
+                                // Spawn a grandchild inheriting stderr to verify drivers sweep
+                                // descendants before bounded stderr draining.
+                                // best-effort: test double spawns sleep helper on Unix.
+                                let _ = std::process::Command::new("/bin/sh")
+                                    .args(["-c", "sleep 30"])
+                                    .stdin(std::process::Stdio::null())
+                                    .stdout(std::process::Stdio::null())
+                                    .stderr(std::process::Stdio::inherit())
+                                    .spawn();
+                            }
+                            if !stderr.is_empty() {
+                                eprintln!("{stderr}");
+                            }
+                            return ExitCode::from(u8::try_from(code).unwrap_or(1));
                         }
                         TurnAction::RequestUnknownTool { call_id, tool } => {
                             let aid = server_req_id;

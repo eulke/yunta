@@ -16,7 +16,8 @@ use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use tokio_util::codec::{FramedRead, LinesCodec};
 use yunta_sandbox::confinement::ResourceLimits;
 use yunta_sandbox::process::{
-    spawn_watchdog, ActivityTracker, ConfinedChild, WatchdogHandle, WATCHDOG_SAMPLE_INTERVAL_MS,
+    spawn_watchdog, ActivityTracker, ConfinedChild, ProcessGroupKiller, WatchdogHandle,
+    WATCHDOG_SAMPLE_INTERVAL_MS,
 };
 
 use crate::port::{watchdog_violation_to_cause, ProviderError, SessionEnd, SessionEvent};
@@ -32,6 +33,12 @@ pub(crate) const MAX_PROVIDER_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// Chunk size in bytes used when draining provider stderr into the bounded tail buffer.
 const STDERR_READ_CHUNK_BYTES: usize = 4096;
+
+/// 2 s post-stdout exit grace allows a cleanly exiting CLI to flush its exit code before force-terminating.
+const POST_STDOUT_EXIT_GRACE_MS: u64 = 2_000;
+
+/// 1 s stderr drain cap prevents an inherited grandchild FD from hanging session teardown indefinitely.
+const STDERR_DRAIN_TIMEOUT_MS: u64 = 1_000;
 
 /// JSON-RPC 2.0 request/response identifier supporting `null`, signed integers, and strings.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -351,36 +358,98 @@ impl JsonRpcClient {
     }
 }
 
+/// Bounded background `stderr` tail capture handle that returns whatever bytes were
+/// already collected if the pipe fails to close within the drain timeout.
+pub(crate) struct StderrTailHandle {
+    buf: Arc<Mutex<Vec<u8>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl StderrTailHandle {
+    /// Awaits clean `stderr` EOF up to `timeout`; on timeout, aborts the reader task and
+    /// returns the rolling tail captured so far so inherited grandchild FDs never hang exit.
+    pub(crate) async fn drain_bounded(mut self, timeout: Duration) -> String {
+        if tokio::time::timeout(timeout, &mut self.task).await.is_err() {
+            self.task.abort();
+        }
+        let bytes = self.buf.lock().map(|g| g.clone()).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
 /// Drains `stderr` asynchronously while keeping peak memory bounded to the final
 /// [`STDERR_TAIL_BYTES`] bytes.
-pub(crate) fn spawn_stderr_tail_task(mut stderr: ChildStderr) -> tokio::task::JoinHandle<String> {
-    tokio::spawn(async move {
-        let mut tail = Vec::new();
+pub(crate) fn spawn_stderr_tail_task(mut stderr: ChildStderr) -> StderrTailHandle {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let buf_bg = Arc::clone(&buf);
+    let task = tokio::spawn(async move {
         let mut chunk = [0u8; STDERR_READ_CHUNK_BYTES];
         loop {
             match stderr.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     let slice = chunk.get(..n).unwrap_or(&[]);
-                    tail.extend_from_slice(slice);
-                    if tail.len() > STDERR_TAIL_BYTES.saturating_mul(2) {
-                        let keep_from = tail.len().saturating_sub(STDERR_TAIL_BYTES);
-                        tail.drain(..keep_from);
+                    if let Ok(mut tail) = buf_bg.lock() {
+                        tail.extend_from_slice(slice);
+                        if tail.len() > STDERR_TAIL_BYTES.saturating_mul(2) {
+                            let keep_from = tail.len().saturating_sub(STDERR_TAIL_BYTES);
+                            tail.drain(..keep_from);
+                        }
                     }
                 }
             }
         }
-        if tail.len() > STDERR_TAIL_BYTES {
-            let keep_from = tail.len().saturating_sub(STDERR_TAIL_BYTES);
-            tail.drain(..keep_from);
+        if let Ok(mut tail) = buf_bg.lock() {
+            if tail.len() > STDERR_TAIL_BYTES {
+                let keep_from = tail.len().saturating_sub(STDERR_TAIL_BYTES);
+                tail.drain(..keep_from);
+            }
         }
-        String::from_utf8_lossy(&tail).into_owned()
-    })
+    });
+    StderrTailHandle { buf, task }
+}
+
+/// Reaps the confined provider child without holding any shared mutex, terminates and
+/// sweeps the entire process group before draining `stderr` with a bounded timeout,
+/// and returns `(exit_code, raw_stderr_tail)`.
+pub(crate) async fn finalize_session_process(
+    mut child: ConfinedChild,
+    killer: &ProcessGroupKiller,
+    stderr_handle: StderrTailHandle,
+    force_terminate: bool,
+) -> (Option<i32>, String) {
+    let exit_code = if force_terminate {
+        child.terminate_and_sweep().await;
+        None
+    } else {
+        match tokio::time::timeout(
+            Duration::from_millis(POST_STDOUT_EXIT_GRACE_MS),
+            child.wait_exit_code(),
+        )
+        .await
+        {
+            Ok(code) => {
+                // Sweep any orphaned descendants (which may still hold the stderr pipe open)
+                // BEFORE draining stderr so inherited FDs never stall teardown.
+                killer.sweep_descendants().await;
+                code
+            }
+            Err(_) => {
+                child.terminate_and_sweep().await;
+                None
+            }
+        }
+    };
+    drop(child);
+    let stderr_tail = stderr_handle
+        .drain_bounded(Duration::from_millis(STDERR_DRAIN_TIMEOUT_MS))
+        .await;
+    (exit_code, stderr_tail)
 }
 
 /// Spawns the sandbox resource/idle watchdog and hooks its termination callback
-/// to close stdin, optionally fire a shutdown signal, sweep the confined child,
-/// and emit a single terminal failure event.
+/// to close stdin, optionally fire a shutdown signal, sweep the confined process group
+/// via [`ProcessGroupKiller`], and emit a single terminal failure event.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_session_watchdog(
     session_id: String,
@@ -388,7 +457,7 @@ pub(crate) fn spawn_session_watchdog(
     activity: ActivityTracker,
     writer: StdioWriter,
     shutdown_signal: Option<Arc<Mutex<Option<oneshot::Sender<()>>>>>,
-    child: Arc<AsyncMutex<Option<ConfinedChild>>>,
+    killer: ProcessGroupKiller,
     terminal_emitted: Arc<AtomicBool>,
     events_tx: mpsc::Sender<SessionEvent>,
 ) -> WatchdogHandle {
@@ -411,12 +480,7 @@ pub(crate) fn spawn_session_watchdog(
                     }
                 }
                 writer.close().await;
-                {
-                    let mut child_guard = child.lock().await;
-                    if let Some(mut c) = child_guard.take() {
-                        c.terminate_and_sweep().await;
-                    }
-                }
+                killer.terminate_and_sweep().await;
                 // best-effort: emit watchdog termination failure.
                 let _ = events_tx
                     .send(SessionEvent::Ended(SessionEnd::Failed(cause)))

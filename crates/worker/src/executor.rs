@@ -17,7 +17,8 @@ use yunta_protocol::methods::WorkerClaimResult;
 use yunta_protocol::views::VoiceMessage;
 use yunta_sandbox::confinement::{Confinement, Network, ResourceLimits};
 use yunta_sandbox::env::{
-    build_session_env, write_session_git_config, SecretRedactor, SessionEnvSpec,
+    build_session_env, is_secret_shaped_var, write_session_git_config, SecretRedactor,
+    SessionEnvSpec,
 };
 use yunta_workspace::git::HermeticGit;
 
@@ -217,7 +218,7 @@ pub async fn execute_claimed_run(
     );
     let session_mark = format!("yunta-worker-{}-e{lease_epoch}", run_id.as_str());
     let timeout = Duration::from_secs(timeout_secs);
-    let redactor = SecretRedactor::default();
+    let redactor = build_worker_redactor(runner.worker_token(), &[]);
 
     let (exit_code, passed, distilled, parked, interrupted_non_repeatable) = tokio::select! {
         biased;
@@ -234,11 +235,11 @@ pub async fn execute_claimed_run(
             &redactor,
         ) => {
             match exec_res {
-                Ok(out) => (out.exit_code, out.passed, out.distilled, false, false),
+                Ok(out) => (out.exit_code, out.passed, redactor.redact(&out.distilled), false, false),
                 Err(err) => (
                     None,
                     false,
-                    format!("confined execution error: {err}"),
+                    redactor.redact(&format!("confined execution error: {err}")),
                     false,
                     false,
                 ),
@@ -247,7 +248,10 @@ pub async fn execute_claimed_run(
     };
 
     if !distilled.is_empty() {
-        let preview = WorkerRunner::distill_step_output(&distilled, WORKER_VOICE_INLINE_BYTES);
+        let preview = redactor.redact(&WorkerRunner::distill_step_output(
+            &distilled,
+            WORKER_VOICE_INLINE_BYTES,
+        ));
         let session_id = derive_worker_session_id(&run_id, lease_epoch);
         // best-effort: stream distilled step output to subscribed clients across pods.
         let _ = runner
@@ -513,9 +517,31 @@ fn build_worker_confinement(
             processes: Some(proc_limit),
         },
         loopback_ipc: false,
+        denied_loopback_ports: Vec::new(),
+        session_dir: Some(session_tmp.to_path_buf()),
         external: external_sandbox,
         helper_binary: None,
     }
+}
+
+/// Builds a [`SecretRedactor`] for standalone worker execution carrying the worker's
+/// bearer token, any non-empty secret-shaped host environment values, and `patterns`.
+#[must_use]
+pub fn build_worker_redactor(worker_token: &str, patterns: &[String]) -> SecretRedactor {
+    let mut secrets: Vec<String> = Vec::new();
+    let trimmed_tok = worker_token.trim();
+    if !trimmed_tok.is_empty() {
+        secrets.push(trimmed_tok.to_string());
+    }
+    for (k, v) in std::env::vars() {
+        if is_secret_shaped_var(&k) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                secrets.push(trimmed.to_string());
+            }
+        }
+    }
+    SecretRedactor::with_patterns(secrets, patterns)
 }
 
 fn ws_err(err: yunta_workspace::git::WorkspaceError) -> ProtocolError {
@@ -563,5 +589,12 @@ mod tests {
         assert!(conf.protected.contains(&ws.join("CLAUDE.md")));
         assert!(conf.protected.contains(&ws.join("tests/invariants")));
         assert!(conf.protected.contains(&ws.join("secrets/prod.env")));
+    }
+
+    #[test]
+    fn worker_redactor_masks_worker_token_and_regex_patterns() {
+        let redactor = build_worker_redactor("wkr-secret-token-42", &["sk-[a-z0-9]+".to_string()]);
+        let clean = redactor.redact("auth=wkr-secret-token-42 api=sk-abc123 ok");
+        assert_eq!(clean, "auth=[REDACTED] api=[REDACTED] ok");
     }
 }

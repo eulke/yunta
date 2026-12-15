@@ -213,6 +213,17 @@ impl SecretRedactorCache {
         removed
     }
 
+    fn snapshot_values(&mut self, now_ms: i64) -> Vec<String> {
+        self.prune_expired(now_ms);
+        let mut vals = Vec::with_capacity(
+            self.persistent.len() + self.webhook_secrets.len() + self.ephemeral.len(),
+        );
+        vals.extend(self.persistent.iter().cloned());
+        vals.extend(self.webhook_secrets.values().cloned());
+        vals.extend(self.ephemeral.iter().map(|(s, _)| s.clone()));
+        vals
+    }
+
     fn get_or_compile(&mut self, patterns: &[String], now_ms: i64) -> Arc<SecretRedactor> {
         self.prune_expired(now_ms);
         if let Some(ref existing) = self.cached {
@@ -220,12 +231,7 @@ impl SecretRedactorCache {
                 return Arc::clone(existing);
             }
         }
-        let mut vals = Vec::with_capacity(
-            self.persistent.len() + self.webhook_secrets.len() + self.ephemeral.len(),
-        );
-        vals.extend(self.persistent.iter().cloned());
-        vals.extend(self.webhook_secrets.values().cloned());
-        vals.extend(self.ephemeral.iter().map(|(s, _)| s.clone()));
+        let vals = self.snapshot_values(now_ms);
         let compiled = Arc::new(SecretRedactor::with_patterns(vals, patterns));
         self.cached_patterns = patterns.to_vec();
         self.cached = Some(Arc::clone(&compiled));
@@ -409,6 +415,15 @@ impl Dispatcher {
             }));
         }
         {
+            let engine_secrets = Arc::clone(&secrets);
+            engine.set_extra_redaction_secrets_hook(Arc::new(move || {
+                engine_secrets
+                    .lock()
+                    .map(|mut cache| cache.snapshot_values(now_epoch_ms()))
+                    .unwrap_or_default()
+            }));
+        }
+        {
             let spend_policy = Arc::clone(&policy);
             engine.set_spend_hook(Arc::new(move |project_id, delta_weighted_tokens| {
                 let bucket = canonical_spend_project(project_id);
@@ -427,8 +442,19 @@ impl Dispatcher {
         let voice = VoiceRing::new();
         let voice_cb = voice.clone();
         let events_cb = shared.events_tx.clone();
+        let voice_secrets = Arc::clone(&secrets);
+        let voice_policy = Arc::clone(&policy);
         engine.set_voice_sink(Arc::new(move |msg| {
-            publish_voice_frame(&voice_cb, &events_cb, msg);
+            let patterns = voice_policy
+                .active_policy()
+                .map(|p| p.redaction_patterns)
+                .unwrap_or_default();
+            let redactor = if let Ok(mut cache) = voice_secrets.lock() {
+                cache.get_or_compile(&patterns, now_epoch_ms())
+            } else {
+                Arc::new(SecretRedactor::with_patterns(Vec::new(), &patterns))
+            };
+            publish_voice_frame(&voice_cb, &events_cb, &redactor, msg);
         }));
         let engine_weak = Arc::downgrade(&engine);
         let run_events_tx = shared.events_tx.clone();
@@ -832,7 +858,8 @@ impl Dispatcher {
     /// Stores an ephemeral voice frame locally without emitting a cross-pod `NOTIFY`
     /// (used by the PostgreSQL `LISTEN` fan-out loop to prevent broadcast loops).
     pub fn publish_voice_local(&self, msg: VoiceMessage) {
-        publish_voice_frame(&self.voice, &self.shared.events_tx, msg);
+        let redactor = self.redactor();
+        publish_voice_frame(&self.voice, &self.shared.events_tx, &redactor, msg);
     }
 
     /// Records that `actor_id` opened canonical decision review `place` (e.g. `overview`,
@@ -972,14 +999,16 @@ impl Dispatcher {
 
     /// Stores an ephemeral voice frame in the ring buffer, broadcasts it to local
     /// `run:<id>/voice` subscribers, and forwards it across PostgreSQL pods via `NOTIFY`.
-    pub fn publish_voice(&self, msg: VoiceMessage) {
+    pub fn publish_voice(&self, mut msg: VoiceMessage) {
+        let redactor = self.redactor();
+        msg.text = redactor.redact(&msg.text);
         if let Some(pg) = self.engine.store_arc().as_postgres() {
             if let Some(payload) = serialize_bounded_voice_notify(&self.instance_id, msg.clone()) {
                 // best-effort: fan out ephemeral voice frames across stateless API pods.
                 let _ = pg.notify(PG_CHANNEL_VOICE, &payload);
             }
         }
-        publish_voice_frame(&self.voice, &self.shared.events_tx, msg);
+        publish_voice_frame(&self.voice, &self.shared.events_tx, &redactor, msg);
     }
 
     /// Returns the SHA-256 hashed bearer token store.
@@ -6539,8 +6568,10 @@ fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
 fn publish_voice_frame(
     voice: &VoiceRing,
     events_tx: &broadcast::Sender<RpcNotification>,
-    msg: VoiceMessage,
+    redactor: &SecretRedactor,
+    mut msg: VoiceMessage,
 ) {
+    msg.text = redactor.redact(&msg.text);
     let run_id = msg.run_id.clone();
     let topic = format!("run:{run_id}/voice");
     let notif = yunta_protocol::views::SubscriptionEvent::RunVoice {

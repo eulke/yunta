@@ -76,10 +76,17 @@ pub struct Confinement {
     /// Allows `localhost:*` bind/inbound/outbound on macOS Seatbelt when a CLI spawns
     /// an internal loopback language server (for example Antigravity ACP).
     pub loopback_ipc: bool,
+    /// Loopback TCP ports explicitly denied even when [`Self::loopback_ipc`] is enabled
+    /// (for example the daemon's own local web server and other runs' Compose forwarders).
+    #[serde(default)]
+    pub denied_loopback_ports: Vec<u16>,
     /// Explicit machine-layer declaration that an outer VM/container confines Yunta.
     pub external: bool,
     /// Optional path to `yunta` binary for Linux `sandbox-helper` wrapping.
     pub helper_binary: Option<PathBuf>,
+    /// Optional per-session scratch directory guaranteed readable even beneath an unreadable `data_dir`.
+    #[serde(default)]
+    pub session_dir: Option<PathBuf>,
 }
 
 /// Active OS confinement backend recorded in `session_opened` and receipts.

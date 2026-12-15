@@ -88,6 +88,26 @@ pub enum TurnAction {
         #[serde(default)]
         disable_sandbox: bool,
     },
+    /// Exercises Codex `applyPatchApproval` wire payloads (`fileChanges` map + `grantRoot`).
+    RequestApplyPatch {
+        call_id: String,
+        path: String,
+        content: String,
+        #[serde(default)]
+        grant_root: Option<String>,
+    },
+    /// Exercises Codex `execCommandApproval` wire payloads (`command` argv array + `networkApprovalContext`).
+    RequestExecCommandArgv {
+        call_id: String,
+        command_argv: Vec<String>,
+        #[serde(default)]
+        network_escalation: bool,
+    },
+    /// Spawns a background grandchild inheriting stderr, prints `stderr`, and exits with `code`.
+    SpawnStderrHolderAndExit {
+        code: i32,
+        stderr: String,
+    },
     RequestUnknownTool {
         call_id: String,
         tool: String,

@@ -331,8 +331,13 @@ pub async fn execute_run_command(
     let redaction_patterns = active_policy
         .as_ref()
         .map_or(&[][..], |p| p.redaction_patterns.as_slice());
-    let (secrets, redactor) =
+    let (secrets, _) =
         resolve_declared_secrets_with_patterns(&state.config, &merged_secrets, redaction_patterns);
+    engine.remember_redaction_secrets(secrets.values().cloned());
+    let mut redaction_vals = engine.collect_redaction_secrets();
+    redaction_vals.extend(secrets.values().cloned());
+    let redactor =
+        yunta_sandbox::env::SecretRedactor::with_patterns(redaction_vals, redaction_patterns);
 
     let timeout = wf_node
         .and_then(|n| n.common.timeout)

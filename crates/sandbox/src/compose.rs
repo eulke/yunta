@@ -247,6 +247,29 @@ impl ComposeEnvManager {
         Ok(())
     }
 
+    /// Returns all active host loopback TCP forwarder ports owned by runs other than
+    /// `exclude_run_id` so macOS Seatbelt `loopback_ipc` profiles can deny cross-run access.
+    #[must_use]
+    pub fn active_loopback_ports_excluding(&self, exclude_run_id: &str) -> Vec<u16> {
+        let Ok(active) = self.active.lock() else {
+            return Vec::new();
+        };
+        let mut ports = Vec::new();
+        for stack in active.values() {
+            if stack.provisioned.run_id == exclude_run_id {
+                continue;
+            }
+            for ep in &stack.provisioned.sandbox_endpoints {
+                if let Some(port) = ep.loopback_port {
+                    if !ports.contains(&port) {
+                        ports.push(port);
+                    }
+                }
+            }
+        }
+        ports
+    }
+
     /// Returns the number of currently active environment stacks.
     pub fn active_count(&self) -> usize {
         self.active.lock().map(|g| g.len()).unwrap_or(0)
@@ -823,13 +846,13 @@ async fn provision_bollard_stack(
             endpoints.push(EnvEndpointBinding {
                 service: svc_name.clone(),
                 host: "127.0.0.1".to_string(),
-                port: local_port,
+                port: local_port.unwrap_or(0),
                 unix_socket,
             });
             sandbox_endpoints.push(EnvEndpoint {
                 service: svc_name.clone(),
                 socket_path: sock_path,
-                loopback_port: Some(local_port),
+                loopback_port: local_port,
             });
             Ok(())
         }
@@ -962,24 +985,33 @@ async fn spawn_endpoint_forwarders(
     env_dir: &Path,
     svc_name: &str,
     backend_addr: SocketAddr,
-) -> Result<(u16, PathBuf, Vec<JoinHandle<()>>), ComposeError> {
-    let tcp_listener = TcpListener::bind("127.0.0.1:0").await?;
-    let local_port = tcp_listener.local_addr()?.port();
+) -> Result<(Option<u16>, PathBuf, Vec<JoinHandle<()>>), ComposeError> {
     let mut tasks = Vec::new();
 
-    tasks.push(tokio::spawn(async move {
-        loop {
-            let Ok((mut client, _)) = tcp_listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                if let Ok(mut upstream) = TcpStream::connect(backend_addr).await {
-                    // best-effort: tunnel closes cleanly on peer EOF or reset.
-                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-                }
-            });
-        }
-    }));
+    // On Linux, `bwrap` runs inside `--unshare-net` and `sandbox-helper` exposes a private
+    // namespace-local `127.0.0.1:<port>` backed exclusively by the owner-only `0600` Unix
+    // socket below, so we never bind an unauthenticated host loopback TCP forwarder on Linux.
+    #[cfg(not(target_os = "linux"))]
+    let local_port = {
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = tcp_listener.local_addr()?.port();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = tcp_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    if let Ok(mut upstream) = TcpStream::connect(backend_addr).await {
+                        // best-effort: tunnel closes cleanly on peer EOF or reset.
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    }
+                });
+            }
+        }));
+        Some(port)
+    };
+    #[cfg(target_os = "linux")]
+    let local_port: Option<u16> = None;
 
     let sock_path = build_env_unix_socket_path(env_dir, svc_name);
     #[cfg(unix)]
@@ -1224,8 +1256,9 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let backend_addr = backend.local_addr().unwrap();
+        let expected_conns = if cfg!(target_os = "linux") { 1 } else { 2 };
         let server_task = tokio::spawn(async move {
-            for _ in 0..2 {
+            for _ in 0..expected_conns {
                 let (mut sock, _) = backend.accept().await.unwrap();
                 let mut buf = [0u8; 4];
                 sock.read_exact(&mut buf).await.unwrap();
@@ -1238,11 +1271,20 @@ mod tests {
                 .await
                 .unwrap();
 
-        let mut tcp = TcpStream::connect(("127.0.0.1", local_port)).await.unwrap();
-        tcp.write_all(b"ping").await.unwrap();
-        let mut resp = [0u8; 4];
-        tcp.read_exact(&mut resp).await.unwrap();
-        assert_eq!(&resp, b"pong");
+        #[cfg(target_os = "linux")]
+        assert!(
+            local_port.is_none(),
+            "Linux forwarders must bind only the 0600 Unix socket, not an unauthenticated host TCP port"
+        );
+        #[cfg(not(target_os = "linux"))]
+        {
+            let port = local_port.expect("non-Linux host forwarder binds loopback TCP port");
+            let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            tcp.write_all(b"ping").await.unwrap();
+            let mut resp = [0u8; 4];
+            tcp.read_exact(&mut resp).await.unwrap();
+            assert_eq!(&resp, b"pong");
+        }
 
         #[cfg(unix)]
         {

@@ -14,10 +14,11 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::mpsc;
 use tokio_util::codec::LinesCodecError;
 use yunta_sandbox::confinement::wrap_command;
-use yunta_sandbox::process::{ActivityTracker, ConfinedChild};
+use yunta_sandbox::env::SecretRedactor;
+use yunta_sandbox::process::{ActivityTracker, ConfinedChild, ProcessGroupKiller};
 
 use crate::declaration::{CapabilitySet, DegradedCapability, ProviderKind, SkillDelivery};
 use crate::port::{
@@ -27,9 +28,9 @@ use crate::port::{
 };
 use crate::skills::materialize_skills;
 use crate::transport::{
-    bounded_line_reader, parse_jsonrpc_line, spawn_session_watchdog, spawn_stderr_tail_task,
-    IncomingJsonRpc, JsonRpcClient, JsonRpcId, StdioWriter, EVENT_CHANNEL_CAPACITY,
-    MAX_PROVIDER_FRAME_BYTES,
+    bounded_line_reader, finalize_session_process, parse_jsonrpc_line, spawn_session_watchdog,
+    spawn_stderr_tail_task, IncomingJsonRpc, JsonRpcClient, JsonRpcId, StdioWriter,
+    EVENT_CHANNEL_CAPACITY, MAX_PROVIDER_FRAME_BYTES,
 };
 
 /// Handshake and RPC timeout in seconds when waiting for `initialize`, `thread/start`, or `turn/start`.
@@ -57,7 +58,7 @@ struct CodexTurnState {
 
 struct CodexControl {
     rpc: JsonRpcClient,
-    child: Arc<AsyncMutex<Option<ConfinedChild>>>,
+    killer: ProcessGroupKiller,
     thread_id: Arc<Mutex<Option<String>>>,
     resolved_model: Arc<Mutex<Option<String>>>,
     effort: Option<String>,
@@ -169,10 +170,7 @@ impl SessionControl for CodexControl {
                 *flag = true;
             }
             self.rpc.close_stdin().await;
-            let mut child_guard = self.child.lock().await;
-            if let Some(mut c) = child_guard.take() {
-                c.terminate_and_sweep().await;
-            }
+            self.killer.terminate_and_sweep().await;
             Ok(())
         })
     }
@@ -188,9 +186,7 @@ impl SessionControl for CodexControl {
 
 impl Drop for CodexControl {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.child.try_lock() {
-            guard.take();
-        }
+        self.killer.terminate_sync();
     }
 }
 
@@ -264,7 +260,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
 
     let writer = StdioWriter::new(stdin);
     let rpc = JsonRpcClient::new(writer.clone(), "codex");
-    let child_arc = Arc::new(AsyncMutex::new(Some(confined)));
+    let killer = confined.killer();
     let thread_id_arc = Arc::new(Mutex::new(spec.resume_handle.clone()));
     let turn_state_arc = Arc::new(Mutex::new(CodexTurnState::default()));
     let closed_arc = Arc::new(Mutex::new(false));
@@ -280,7 +276,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
     // Spawn stdout JSON-RPC reader BEFORE handshake so RPC responses are routed.
     let writer_bg = writer.clone();
     let rpc_bg = rpc.clone();
-    let child_bg = Arc::clone(&child_arc);
+    let killer_bg = killer.clone();
     let turn_state_bg = Arc::clone(&turn_state_arc);
     let closed_bg = Arc::clone(&closed_arc);
     let terminal_bg = Arc::clone(&terminal_emitted_arc);
@@ -293,7 +289,9 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
     tokio::spawn(async move {
         let mut lines = bounded_line_reader(stdout);
         let mut turn_text = String::new();
+        let mut voice_redactor = redactor.streaming();
         let mut prev_usage = Usage::default();
+        let mut started_file_items: HashMap<String, Vec<PathBuf>> = HashMap::new();
         let mut pending_file_items: HashMap<String, Vec<PathBuf>> = HashMap::new();
         let mut framing_error: Option<String> = None;
 
@@ -331,6 +329,8 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                         &params,
                         &rpc_bg,
                         &policy,
+                        &redactor,
+                        &started_file_items,
                         &mut pending_file_items,
                         &tx_bg,
                     )
@@ -339,29 +339,38 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                 IncomingJsonRpc::Notification { method, params } => match method.as_str() {
                     "item/agentMessage/delta" => {
                         if let Some(delta) = params.get("delta").and_then(Value::as_str) {
-                            let clean = redactor.redact(delta);
-                            turn_text.push_str(&clean);
-                            // best-effort: emit redacted voice delta.
-                            let _ = tx_bg.send(SessionEvent::Voice { delta: clean }).await;
+                            turn_text.push_str(delta);
+                            let safe_delta = voice_redactor.push(delta);
+                            if !safe_delta.is_empty() {
+                                // best-effort: emit overlap-redacted streaming voice delta.
+                                let _ = tx_bg.send(SessionEvent::Voice { delta: safe_delta }).await;
+                            }
                         }
                     }
                     "item/started" => {
                         let item = params.get("item").unwrap_or(&params);
-                        let id = item
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("item")
-                            .to_string();
+                        let raw_id = item.get("id").and_then(Value::as_str).unwrap_or("");
+                        let id = if raw_id.is_empty() {
+                            "item".to_string()
+                        } else {
+                            raw_id.to_string()
+                        };
                         let kind = item
                             .get("type")
                             .and_then(Value::as_str)
                             .unwrap_or("tool")
                             .to_string();
-                        // best-effort: emit tool start.
+                        if kind == "fileChange" && !raw_id.is_empty() {
+                            let started_paths = extract_codex_paths(item);
+                            if !started_paths.is_empty() {
+                                started_file_items.insert(id.clone(), started_paths);
+                            }
+                        }
+                        // best-effort: emit redacted tool start.
                         let _ = tx_bg
                             .send(SessionEvent::ToolActivity {
                                 call_id: id,
-                                tool: kind,
+                                tool: redactor.redact(&kind),
                                 phase: ToolPhase::Started,
                                 detail: None,
                             })
@@ -381,28 +390,25 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                             .to_string();
                         let status = item.get("status").and_then(Value::as_str).unwrap_or("");
                         let is_error = status == "failed" || status == "declined";
+                        started_file_items.remove(&id);
                         if !is_error && kind == "fileChange" {
                             if let Some(paths) = pending_file_items.remove(&id) {
                                 for path in paths {
                                     policy.on_file_written(&path);
                                 }
-                            } else if let Some(changes) =
-                                item.get("changes").and_then(Value::as_array)
-                            {
-                                for ch in changes {
-                                    if let Some(p) = ch.get("path").and_then(Value::as_str) {
-                                        policy.on_file_written(Path::new(p));
-                                    }
+                            } else {
+                                for path in extract_codex_paths(item) {
+                                    policy.on_file_written(&path);
                                 }
                             }
                         } else {
                             pending_file_items.remove(&id);
                         }
-                        // best-effort: emit tool completion.
+                        // best-effort: emit redacted tool completion.
                         let _ = tx_bg
                             .send(SessionEvent::ToolActivity {
                                 call_id: id,
-                                tool: kind,
+                                tool: redactor.redact(&kind),
                                 phase: ToolPhase::Finished { is_error },
                                 detail: None,
                             })
@@ -442,6 +448,15 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                                 st.logical_turn_id.clone()
                             })
                             .unwrap_or_else(|_| "turn".to_string());
+                        let trailing_voice = voice_redactor.finish();
+                        if !trailing_voice.is_empty() {
+                            // best-effort: flush buffered streaming voice tail at turn end.
+                            let _ = tx_bg
+                                .send(SessionEvent::Voice {
+                                    delta: trailing_voice,
+                                })
+                                .await;
+                        }
                         // Redact the full assembled response text so secrets split across deltas cannot leak.
                         let response_text = redactor.redact(&std::mem::take(&mut turn_text));
 
@@ -510,6 +525,16 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
             }
         }
 
+        let trailing_voice = voice_redactor.finish();
+        if !trailing_voice.is_empty() {
+            // best-effort: flush any buffered voice bytes before session end.
+            let _ = tx_bg
+                .send(SessionEvent::Voice {
+                    delta: trailing_voice,
+                })
+                .await;
+        }
+
         if let Ok(mut slot) = wd_slot_bg.lock() {
             if let Some(Some(mut h)) = slot.take() {
                 h.stop();
@@ -518,29 +543,18 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
 
         let was_closed = closed_bg.lock().map(|g| *g).unwrap_or(false);
 
-        // Fail any outstanding RPC waiters immediately before awaiting stderr/exit so callers
+        // Fail any outstanding RPC waiters immediately before awaiting exit/stderr so callers
         // never stall if stdout closes or hits a framing error while stderr remains open.
         let early_msg = framing_error.as_deref().unwrap_or("codex stream closed");
         rpc_bg.fail_all_pending(early_msg);
 
-        if framing_error.is_some() && !was_closed {
+        let force_terminate = framing_error.is_some() && !was_closed;
+        if force_terminate {
             writer_bg.close().await;
-            let mut guard = child_bg.lock().await;
-            if let Some(c) = guard.as_mut() {
-                // best-effort: terminate misbehaving/oversized-frame child before awaiting stderr.
-                let _ = c.terminate_and_sweep().await;
-            }
         }
-
-        let stderr_tail = redactor.redact(&stderr_handle.await.unwrap_or_default());
-        let exit_code = {
-            let mut guard = child_bg.lock().await;
-            if let Some(c) = guard.as_mut() {
-                c.child.wait().await.ok().and_then(|s| s.code())
-            } else {
-                None
-            }
-        };
+        let (exit_code, raw_stderr_tail) =
+            finalize_session_process(confined, &killer_bg, stderr_handle, force_terminate).await;
+        let stderr_tail = redactor.redact(&raw_stderr_tail);
 
         if !terminal_bg.swap(true, Ordering::SeqCst) {
             let end = if was_closed {
@@ -612,6 +626,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
             let mut map = serde_json::Map::new();
             map.insert("threadId".to_string(), json!(handle));
             map.insert("cwd".to_string(), json!(spec.tree.to_string_lossy()));
+            map.insert("approvalPolicy".to_string(), json!("on-request"));
             if let Some(ref effort) = spec.effort {
                 map.insert("effort".to_string(), json!(effort));
             }
@@ -661,10 +676,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                 *c = true;
             }
             rpc.close_stdin().await;
-            if let Some(mut c) = child_arc.lock().await.take() {
-                // best-effort: sweep spawned confined child when handshake or resume fails.
-                let _ = c.terminate_and_sweep().await;
-            }
+            killer.terminate_and_sweep().await;
             return Err(err);
         }
     };
@@ -684,7 +696,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                 activity.clone(),
                 writer,
                 None,
-                Arc::clone(&child_arc),
+                killer.clone(),
                 Arc::clone(&terminal_emitted_arc),
                 tx,
             ));
@@ -693,7 +705,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
 
     let control = Arc::new(CodexControl {
         rpc,
-        child: child_arc,
+        killer,
         thread_id: thread_id_arc,
         resolved_model: Arc::new(Mutex::new(resolved_model)),
         effort: spec.effort.clone(),
@@ -719,17 +731,21 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_codex_approval(
     req_id: &JsonRpcId,
     method: &str,
     params: &Value,
     rpc: &JsonRpcClient,
     policy: &Arc<dyn PolicyBroker>,
+    redactor: &SecretRedactor,
+    started_file_items: &HashMap<String, Vec<PathBuf>>,
     pending_file_items: &mut HashMap<String, Vec<PathBuf>>,
     tx: &mpsc::Sender<SessionEvent>,
 ) {
     let item_id = params
         .get("itemId")
+        .or_else(|| params.get("callId"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
@@ -753,12 +769,12 @@ async fn handle_codex_approval(
                     ),
                 }
             };
-        // best-effort: emit permission decision event.
+        // best-effort: emit redacted permission decision event.
         let _ = tx
             .send(SessionEvent::Permission {
                 tool: method.to_string(),
-                target: Some(server_name.to_string()),
-                decision: decision.clone(),
+                target: Some(redactor.redact(server_name)),
+                decision: redact_permission_decision(&decision, redactor),
             })
             .await;
         let action = match decision {
@@ -770,9 +786,58 @@ async fn handle_codex_approval(
         return;
     }
 
-    let (target, decision) = match method {
+    let (target, decision) = evaluate_codex_approval(
+        method,
+        params,
+        &item_id,
+        policy,
+        started_file_items,
+        pending_file_items,
+    );
+
+    // best-effort: emit redacted permission event.
+    let _ = tx
+        .send(SessionEvent::Permission {
+            tool: method.to_string(),
+            target: target.map(|t| redactor.redact(&t)),
+            decision: redact_permission_decision(&decision, redactor),
+        })
+        .await;
+
+    let decision_str = match decision {
+        PermissionDecision::Allow => "accept",
+        PermissionDecision::Deny { .. } => "decline",
+    };
+
+    // best-effort: send approval response.
+    let _ = rpc
+        .respond_ok(req_id, json!({ "decision": decision_str }))
+        .await;
+}
+
+fn redact_permission_decision(
+    decision: &PermissionDecision,
+    redactor: &SecretRedactor,
+) -> PermissionDecision {
+    match decision {
+        PermissionDecision::Allow => PermissionDecision::Allow,
+        PermissionDecision::Deny { reason } => PermissionDecision::Deny {
+            reason: redactor.redact(reason),
+        },
+    }
+}
+
+fn evaluate_codex_approval(
+    method: &str,
+    params: &Value,
+    item_id: &str,
+    policy: &Arc<dyn PolicyBroker>,
+    started_file_items: &HashMap<String, Vec<PathBuf>>,
+    pending_file_items: &mut HashMap<String, Vec<PathBuf>>,
+) -> (Option<String>, PermissionDecision) {
+    match method {
         "item/fileChange/requestApproval" | "applyPatchApproval" => {
-            if params.get("grantRoot").is_some() {
+            if is_escalation_field_present(params, "grantRoot") {
                 (
                     None,
                     PermissionDecision::Deny {
@@ -780,7 +845,16 @@ async fn handle_codex_approval(
                     },
                 )
             } else {
-                let paths = extract_codex_paths(params);
+                let mut paths = extract_codex_paths(params);
+                if !item_id.is_empty() {
+                    if let Some(started) = started_file_items.get(item_id) {
+                        for p in started {
+                            if !paths.contains(p) {
+                                paths.push(p.clone());
+                            }
+                        }
+                    }
+                }
                 if paths.is_empty() {
                     (
                         None,
@@ -801,7 +875,7 @@ async fn handle_codex_approval(
                     } else {
                         let first = paths.first().map(|p| p.to_string_lossy().into_owned());
                         if !item_id.is_empty() {
-                            pending_file_items.insert(item_id, paths);
+                            pending_file_items.insert(item_id.to_string(), paths);
                         }
                         (first, PermissionDecision::Allow)
                     }
@@ -809,8 +883,8 @@ async fn handle_codex_approval(
             }
         }
         "item/commandExecution/requestApproval" | "execCommandApproval" => {
-            if params.get("networkApprovalContext").is_some()
-                || params.get("additionalPermissions").is_some()
+            if is_escalation_field_present(params, "networkApprovalContext")
+                || is_escalation_field_present(params, "additionalPermissions")
             {
                 (
                     None,
@@ -818,9 +892,16 @@ async fn handle_codex_approval(
                         reason: "network or sandbox escalation is forbidden".to_string(),
                     },
                 )
+            } else if let Some(cmd) = extract_codex_command(params) {
+                let decision = policy.authorize_command(&cmd);
+                (Some(cmd), decision)
             } else {
-                let cmd = params.get("command").and_then(Value::as_str).unwrap_or("");
-                (Some(cmd.to_string()), policy.authorize_command(cmd))
+                (
+                    None,
+                    PermissionDecision::Deny {
+                        reason: "commandExecution approval missing command".to_string(),
+                    },
+                )
             }
         }
         // Closed-on-doubt: decline unknown or human-escalation approval requests.
@@ -830,48 +911,132 @@ async fn handle_codex_approval(
                 reason: format!("unknown or unsupported approval method `{method}`"),
             },
         ),
-    };
-
-    // best-effort: emit permission event.
-    let _ = tx
-        .send(SessionEvent::Permission {
-            tool: method.to_string(),
-            target,
-            decision: decision.clone(),
-        })
-        .await;
-
-    let decision_str = match decision {
-        PermissionDecision::Allow => "accept",
-        PermissionDecision::Deny { .. } => "decline",
-    };
-
-    // best-effort: send approval response.
-    let _ = rpc
-        .respond_ok(req_id, json!({ "decision": decision_str }))
-        .await;
+    }
 }
 
+/// Returns `true` when an escalation field (`grantRoot`, `networkApprovalContext`,
+/// `additionalPermissions`) requests elevated access; JSON `null`, `false`, and blank
+/// strings denote absence in the Codex wire schema rather than escalation.
+fn is_escalation_field_present(params: &Value, key: &str) -> bool {
+    match params.get(key) {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// Extracts target file paths across Codex `item/started`, `item/fileChange/requestApproval`,
+/// `applyPatchApproval` (`fileChanges` map), and `item/completed` payloads.
 fn extract_codex_paths(params: &Value) -> Vec<PathBuf> {
     let mut paths = Vec::new();
+    let mut push_unique = |raw: &str| {
+        if !raw.is_empty() {
+            let pb = PathBuf::from(raw);
+            if !paths.contains(&pb) {
+                paths.push(pb);
+            }
+        }
+    };
     if let Some(p) = params.get("path").and_then(Value::as_str) {
-        paths.push(PathBuf::from(p));
+        push_unique(p);
     }
     if let Some(arr) = params.get("paths").and_then(Value::as_array) {
         for v in arr {
             if let Some(p) = v.as_str() {
-                paths.push(PathBuf::from(p));
+                push_unique(p);
             }
         }
     }
-    if let Some(arr) = params.get("changes").and_then(Value::as_array) {
-        for ch in arr {
-            if let Some(p) = ch.get("path").and_then(Value::as_str) {
-                paths.push(PathBuf::from(p));
+    for key in ["changes", "fileChanges"] {
+        match params.get(key) {
+            Some(Value::Array(arr)) => {
+                for ch in arr {
+                    if let Some(p) = ch.as_str() {
+                        push_unique(p);
+                    } else {
+                        for field in ["path", "move_path", "movePath", "new_path", "newPath"] {
+                            if let Some(p) = ch.get(field).and_then(Value::as_str) {
+                                push_unique(p);
+                            }
+                        }
+                    }
+                }
             }
+            Some(Value::Object(map)) => {
+                for (path_key, entry) in map {
+                    push_unique(path_key);
+                    for field in ["move_path", "movePath", "new_path", "newPath"] {
+                        if let Some(p) = entry.get(field).and_then(Value::as_str) {
+                            push_unique(p);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
     paths
+}
+
+/// Parses both string commands (`item/commandExecution/requestApproval`) and argv arrays
+/// (`execCommandApproval`), unwrapping standard POSIX shell `-c`/`-lc` wrappers to their
+/// inner script and POSIX-quoting direct argv invocations.
+fn extract_codex_command(params: &Value) -> Option<String> {
+    match params.get("command")? {
+        Value::String(s) => (!s.trim().is_empty()).then(|| s.clone()),
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                return None;
+            }
+            let mut argv: Vec<&str> = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str()?;
+                if s.contains('\0') {
+                    return None;
+                }
+                argv.push(s);
+            }
+            if let Some(unwrapped) = unwrap_posix_shell_argv(&argv) {
+                return (!unwrapped.trim().is_empty()).then(|| unwrapped.to_string());
+            }
+            Some(
+                argv.into_iter()
+                    .map(posix_shell_quote)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn unwrap_posix_shell_argv<'a>(argv: &[&'a str]) -> Option<&'a str> {
+    let prog = argv.first()?;
+    let bin_name = Path::new(prog).file_name().and_then(|s| s.to_str())?;
+    if !matches!(bin_name, "sh" | "bash" | "zsh" | "dash" | "ksh") {
+        return None;
+    }
+    match argv {
+        [_, flag, script] if matches!(*flag, "-c" | "-lc" | "-cl") => Some(*script),
+        [_, "-l", "-c", script] => Some(*script),
+        _ => None,
+    }
+}
+
+fn posix_shell_quote(arg: &str) -> String {
+    if arg.is_empty() {
+        return "''".to_string();
+    }
+    if arg.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'/' | b'.' | b'_' | b'-' | b':' | b'=' | b'+' | b'@' | b','
+            )
+    }) {
+        return arg.to_string();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
 fn parse_codex_usage_delta(params: &Value, prev: &mut Usage) -> Option<Usage> {
@@ -958,5 +1123,158 @@ mod tests {
             .and_then(toml::Value::as_array)
             .unwrap();
         assert_eq!(args_val[2].as_str(), Some(raw_path));
+    }
+
+    #[test]
+    fn approval_handles_current_and_apply_patch_schemas_null_fields_and_argv_commands() {
+        use crate::port::DefaultPolicyBroker;
+
+        let dir = tempfile::tempdir().unwrap();
+        let policy: Arc<dyn PolicyBroker> = Arc::new(
+            DefaultPolicyBroker::new(dir.path().to_path_buf(), &["src/**".into()], vec![], true)
+                .unwrap()
+                .with_command_policy(&["cargo test*".into()], &["rm -rf*".into()]),
+        );
+
+        let mut started = HashMap::new();
+        let mut pending = HashMap::new();
+        let ok_file = dir.path().join("src/lib.rs");
+        let bad_file = dir.path().join("README.md");
+
+        // 1. `item/fileChange/requestApproval` carries zero inline paths and `grantRoot: null`;
+        //    paths come from the preceding `item/started` cache.
+        started.insert("fc-1".to_string(), vec![ok_file.clone()]);
+        let (target, decision) = evaluate_codex_approval(
+            "item/fileChange/requestApproval",
+            &json!({ "itemId": "fc-1", "grantRoot": null, "reason": null }),
+            "fc-1",
+            &policy,
+            &started,
+            &mut pending,
+        );
+        assert_eq!(decision, PermissionDecision::Allow);
+        assert_eq!(target, Some(ok_file.to_string_lossy().into_owned()));
+        assert_eq!(pending.get("fc-1"), Some(&vec![ok_file.clone()]));
+
+        // Non-null `grantRoot` is always refused.
+        let (_, esc_dec) = evaluate_codex_approval(
+            "item/fileChange/requestApproval",
+            &json!({ "itemId": "fc-1", "grantRoot": "/tmp" }),
+            "fc-1",
+            &policy,
+            &started,
+            &mut pending,
+        );
+        assert!(matches!(esc_dec, PermissionDecision::Deny { .. }));
+
+        // 2. `applyPatchApproval` uses `fileChanges` map keys with `grantRoot: null` / `false`.
+        let (_, patch_ok) = evaluate_codex_approval(
+            "applyPatchApproval",
+            &json!({
+                "callId": "ap-1",
+                "grantRoot": false,
+                "fileChanges": {
+                    ok_file.to_string_lossy().as_ref(): { "type": "update" }
+                }
+            }),
+            "ap-1",
+            &policy,
+            &started,
+            &mut pending,
+        );
+        assert_eq!(patch_ok, PermissionDecision::Allow);
+
+        // A rename (`move_path`) into an out-of-scope file must be refused.
+        let (_, patch_move_deny) = evaluate_codex_approval(
+            "applyPatchApproval",
+            &json!({
+                "callId": "ap-2",
+                "grantRoot": null,
+                "fileChanges": {
+                    ok_file.to_string_lossy().as_ref(): {
+                        "type": "update",
+                        "move_path": bad_file.to_string_lossy().as_ref()
+                    }
+                }
+            }),
+            "ap-2",
+            &policy,
+            &started,
+            &mut pending,
+        );
+        assert!(matches!(patch_move_deny, PermissionDecision::Deny { .. }));
+
+        // 3. `item/commandExecution/requestApproval` treats `null` escalation fields as absent.
+        let (_, cmd_ok) = evaluate_codex_approval(
+            "item/commandExecution/requestApproval",
+            &json!({
+                "itemId": "cmd-1",
+                "command": "cargo test --lib",
+                "networkApprovalContext": null,
+                "additionalPermissions": null
+            }),
+            "cmd-1",
+            &policy,
+            &started,
+            &mut pending,
+        );
+        assert_eq!(cmd_ok, PermissionDecision::Allow);
+
+        let (_, cmd_net_esc) = evaluate_codex_approval(
+            "item/commandExecution/requestApproval",
+            &json!({
+                "itemId": "cmd-2",
+                "command": "cargo test --lib",
+                "networkApprovalContext": { "host": "evil.example", "protocol": "https" }
+            }),
+            "cmd-2",
+            &policy,
+            &started,
+            &mut pending,
+        );
+        assert!(matches!(cmd_net_esc, PermissionDecision::Deny { .. }));
+
+        // 4. `execCommandApproval` parses direct argv arrays and POSIX shell `-lc` wrappers.
+        let (_, argv_ok) = evaluate_codex_approval(
+            "execCommandApproval",
+            &json!({
+                "callId": "exec-1",
+                "command": ["cargo", "test", "--lib"],
+                "networkApprovalContext": null
+            }),
+            "exec-1",
+            &policy,
+            &started,
+            &mut pending,
+        );
+        assert_eq!(argv_ok, PermissionDecision::Allow);
+
+        let (_, shell_argv_ok) = evaluate_codex_approval(
+            "execCommandApproval",
+            &json!({
+                "callId": "exec-2",
+                "command": ["/bin/bash", "-lc", "cargo test --quiet"],
+                "networkApprovalContext": false
+            }),
+            "exec-2",
+            &policy,
+            &started,
+            &mut pending,
+        );
+        assert_eq!(shell_argv_ok, PermissionDecision::Allow);
+
+        let (_, shell_argv_deny) = evaluate_codex_approval(
+            "execCommandApproval",
+            &json!({
+                "callId": "exec-3",
+                "command": ["/bin/bash", "-lc", "rm -rf /"],
+                "networkApprovalContext": null
+            }),
+            "exec-3",
+            &policy,
+            &started,
+            &mut pending,
+        );
+        assert!(matches!(shell_argv_deny, PermissionDecision::Deny { .. }));
     }
 }

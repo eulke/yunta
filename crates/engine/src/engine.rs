@@ -100,6 +100,10 @@ pub type GatewayTokenHook = Arc<
         + Sync,
 >;
 
+/// Optional hook returning extra live daemon secrets (such as gateway provider API keys,
+/// webhook signing secrets, and active service tokens) to include in engine redactors.
+pub type ExtraSecretsHook = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+
 /// Resolves the configured git remote URL for `project_root` via [`yunta_workspace::git::HermeticGit`],
 /// cleaning up its temporary scratch directory before returning.
 pub fn resolve_git_remote_url(project_root: &Path, remote: &str) -> Option<String> {
@@ -653,6 +657,7 @@ pub struct Engine {
     knowledge: Arc<KnowledgeRegistry>,
     rag: Arc<RagBroker>,
     compose_envs: ComposeEnvManager,
+    denied_loopback_ports: Arc<Mutex<Vec<u16>>>,
     k8s_envs: crate::cluster::K8sEnvManager,
     run_environments:
         Arc<Mutex<BTreeMap<(RunId, yunta_domain::id::EnvName), ProvisionedEnvironment>>>,
@@ -677,6 +682,8 @@ pub struct Engine {
     run_event_sink: Arc<Mutex<Option<RunEventSink>>>,
     receipt_renderer: Arc<Mutex<Option<ReceiptBodyRenderer>>>,
     gateway_token_hook: Arc<Mutex<Option<GatewayTokenHook>>>,
+    cached_resolved_secrets: Arc<Mutex<BTreeSet<String>>>,
+    extra_redaction_secrets: Arc<Mutex<Option<ExtraSecretsHook>>>,
     run_prs: Arc<Mutex<BTreeMap<RunId, u64>>>,
     worker_control_signals:
         Arc<Mutex<BTreeMap<RunId, Vec<yunta_domain::cluster::WorkerControlSignal>>>>,
@@ -776,6 +783,7 @@ impl Engine {
             knowledge,
             rag,
             compose_envs,
+            denied_loopback_ports: Arc::new(Mutex::new(Vec::new())),
             k8s_envs,
             run_environments: Arc::new(Mutex::new(BTreeMap::new())),
             merge_queue_config: Arc::new(Mutex::new(None)),
@@ -799,6 +807,8 @@ impl Engine {
             run_event_sink: Arc::new(Mutex::new(None)),
             receipt_renderer: Arc::new(Mutex::new(None)),
             gateway_token_hook: Arc::new(Mutex::new(None)),
+            cached_resolved_secrets: Arc::new(Mutex::new(BTreeSet::new())),
+            extra_redaction_secrets: Arc::new(Mutex::new(None)),
             run_prs: Arc::new(Mutex::new(BTreeMap::new())),
             worker_control_signals: Arc::new(Mutex::new(BTreeMap::new())),
             external_sandbox,
@@ -860,6 +870,7 @@ impl Engine {
             knowledge,
             rag: Arc::clone(&self.rag),
             compose_envs: self.compose_envs.clone(),
+            denied_loopback_ports: Arc::clone(&self.denied_loopback_ports),
             k8s_envs: self.k8s_envs.clone(),
             run_environments: Arc::clone(&self.run_environments),
             merge_queue_config: Arc::clone(&self.merge_queue_config),
@@ -883,6 +894,8 @@ impl Engine {
             run_event_sink: Arc::clone(&self.run_event_sink),
             receipt_renderer: Arc::clone(&self.receipt_renderer),
             gateway_token_hook: Arc::clone(&self.gateway_token_hook),
+            cached_resolved_secrets: Arc::clone(&self.cached_resolved_secrets),
+            extra_redaction_secrets: Arc::clone(&self.extra_redaction_secrets),
             run_prs: Arc::clone(&self.run_prs),
             worker_control_signals: Arc::clone(&self.worker_control_signals),
             external_sandbox: self.external_sandbox,
@@ -1050,14 +1063,48 @@ impl Engine {
         }
     }
 
-    /// Builds a [`yunta_sandbox::env::SecretRedactor`] incorporating active organization redaction patterns.
+    /// Registers a hook returning live daemon-level secrets (gateway API keys, webhook secrets,
+    /// minted bearer tokens) so engine redactors mask them alongside config and forge secrets.
+    pub fn set_extra_redaction_secrets_hook(&self, hook: ExtraSecretsHook) {
+        if let Ok(mut guard) = self.extra_redaction_secrets.lock() {
+            *guard = Some(hook);
+        }
+    }
+
+    /// Remembers already-resolved secret values (including `exec:` sources) for subsequent redaction
+    /// without re-invoking external secret helpers.
+    pub(crate) fn remember_redaction_secrets(&self, secrets: impl IntoIterator<Item = String>) {
+        if let Ok(mut guard) = self.cached_resolved_secrets.lock() {
+            for val in secrets {
+                if !val.is_empty() {
+                    guard.insert(val);
+                }
+            }
+        }
+    }
+
+    /// Collects all known literal secrets for this project's active configuration, forge token,
+    /// cached `exec:` secrets, and registered daemon/gateway secrets.
+    #[must_use]
+    pub(crate) fn collect_redaction_secrets(&self) -> Vec<String> {
+        let cfg = self.load_config();
+        collect_redaction_secrets_for_config(
+            &cfg,
+            &self.cached_resolved_secrets,
+            &self.extra_redaction_secrets,
+        )
+    }
+
+    /// Builds a [`yunta_sandbox::env::SecretRedactor`] incorporating configured project/person
+    /// secrets, forge token, daemon/gateway secrets, and active organization redaction patterns.
     #[must_use]
     pub fn active_redactor(&self) -> yunta_sandbox::env::SecretRedactor {
         let patterns = self
             .active_policy()
             .map(|p| p.redaction_patterns)
             .unwrap_or_default();
-        yunta_sandbox::env::SecretRedactor::with_patterns(Vec::new(), &patterns)
+        let secrets = self.collect_redaction_secrets();
+        yunta_sandbox::env::SecretRedactor::with_patterns(secrets, &patterns)
     }
 
     fn emit_run_event(&self, run_id: &RunId) {
@@ -1087,10 +1134,13 @@ impl Engine {
     pub(crate) fn runtime_handle(&self) -> EngineRuntimeHandle {
         EngineRuntimeHandle {
             project_root: self.project_root.clone(),
+            person_root: self.person_root.clone(),
             data_dir: self.data_dir.clone(),
             store: Arc::clone(&self.store),
             blobs: Arc::clone(&self.blobs),
             active_policy: Arc::clone(&self.active_policy),
+            cached_resolved_secrets: Arc::clone(&self.cached_resolved_secrets),
+            extra_redaction_secrets: Arc::clone(&self.extra_redaction_secrets),
             workspace: self.workspace.clone(),
             clock: Arc::clone(&self.clock),
             id_counter: Arc::clone(&self.id_counter),
@@ -4337,10 +4387,7 @@ impl Engine {
             },
         )
         .map_err(io_err)?;
-        let redaction_patterns = active_policy
-            .map(|p| p.redaction_patterns)
-            .unwrap_or_default();
-        let redactor = SecretRedactor::with_patterns(std::iter::empty(), &redaction_patterns);
+        let redactor = self.active_redactor();
         let out = run_confined_command(
             &conf,
             &shell_cmd,
@@ -6714,6 +6761,35 @@ impl Engine {
     /// Returns a reference to the engine's Compose (`bollard`) environment manager.
     pub fn compose_envs(&self) -> &ComposeEnvManager {
         &self.compose_envs
+    }
+
+    /// Registers a daemon-owned loopback TCP port (such as `--listen`) that macOS Seatbelt
+    /// `loopback_ipc` sessions must deny direct outbound access to unless explicitly authorized.
+    pub fn register_denied_loopback_port(&self, port: u16) {
+        if let Ok(mut guard) = self.denied_loopback_ports.lock() {
+            if !guard.contains(&port) {
+                guard.push(port);
+            }
+        }
+    }
+
+    /// Returns loopback TCP ports (daemon listeners + other runs' active Compose forwarders)
+    /// that `exclude_run_id` must not reach directly over `loopback_ipc`.
+    pub(crate) fn denied_loopback_ports_for_run(&self, exclude_run_id: &RunId) -> Vec<u16> {
+        let mut ports = self
+            .denied_loopback_ports
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        for port in self
+            .compose_envs
+            .active_loopback_ports_excluding(exclude_run_id.as_str())
+        {
+            if !ports.contains(&port) {
+                ports.push(port);
+            }
+        }
+        ports
     }
 
     /// Returns a reference to the engine's Kubernetes (`kube`) environment manager.
@@ -10044,6 +10120,62 @@ fn is_worker_allowed_event(body: &EventBody) -> bool {
     )
 }
 
+/// Collects literal secret values from `cfg` (`secrets:` `env:`/`file:` entries, `forge.token`,
+/// and any `upstream_proxy` password), cached `exec:` secrets, and daemon-level
+/// secrets (such as gateway API keys, webhook signing secrets, and active service tokens).
+///
+/// Avoids invoking `SecretSource::Exec` subprocesses on the hot redactor path; `exec:` values
+/// are remembered automatically whenever session or command secret resolution executes them.
+pub(crate) fn collect_redaction_secrets_for_config(
+    cfg: &Config,
+    cached_resolved: &Mutex<BTreeSet<String>>,
+    extra_hook: &Mutex<Option<ExtraSecretsHook>>,
+) -> Vec<String> {
+    let mut vals: BTreeSet<String> = BTreeSet::new();
+    let mut push_source = |src: &yunta_domain::config::SecretSource| match src {
+        yunta_domain::config::SecretSource::Env(_)
+        | yunta_domain::config::SecretSource::File(_) => {
+            if let Ok(resolved) = yunta_sandbox::env::resolve_secret_source(src) {
+                if !resolved.is_empty() {
+                    vals.insert(resolved);
+                }
+            }
+        }
+        yunta_domain::config::SecretSource::Exec(_) => {}
+    };
+
+    for src in cfg.secrets.values() {
+        push_source(src);
+    }
+    if let Some(ref forge_tok) = cfg.forge.token {
+        push_source(forge_tok);
+    }
+    if let Some(ref proxy_raw) = cfg.upstream_proxy {
+        if let Ok(parsed) = url::Url::parse(proxy_raw) {
+            if let Some(pass) = parsed.password() {
+                if !pass.is_empty() {
+                    vals.insert(pass.to_string());
+                }
+            }
+        }
+    }
+    if let Ok(guard) = cached_resolved.lock() {
+        for v in guard.iter() {
+            if !v.is_empty() {
+                vals.insert(v.clone());
+            }
+        }
+    }
+    if let Some(hook) = extra_hook.lock().ok().and_then(|g| g.clone()) {
+        for v in hook() {
+            if !v.is_empty() {
+                vals.insert(v);
+            }
+        }
+    }
+    vals.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10517,5 +10649,54 @@ nodes:
             engine.checked_wf_cache.lock().unwrap().entries.is_empty(),
             "workflows with external call references must never populate checked_wf_cache"
         );
+    }
+
+    #[test]
+    fn active_redactor_includes_config_secrets_forge_token_cached_exec_and_extra_hook() {
+        let tmp = TempDir::new().unwrap();
+        let proj = tmp.path().join("repo");
+        let person = tmp.path().join("person");
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(proj.join(".yunta")).unwrap();
+        std::fs::create_dir_all(&person).unwrap();
+
+        let sec_file = tmp.path().join("api-secret.txt");
+        let forge_file = tmp.path().join("forge-token.txt");
+        std::fs::write(&sec_file, "cfg-secret-999\n").unwrap();
+        std::fs::write(&forge_file, "ghp_forgeSecret777\n").unwrap();
+
+        std::fs::write(
+            person.join("config.yaml"),
+            format!(
+                "version: 1\nsecrets:\n  API_KEY:\n    file: \"{}\"\nforge:\n  token:\n    file: \"{}\"\n",
+                sec_file.display(),
+                forge_file.display()
+            ),
+        )
+        .unwrap();
+
+        let engine = Engine::open(
+            proj,
+            person,
+            data,
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            true,
+        )
+        .unwrap();
+        engine.remember_redaction_secrets(["exec-helper-secret-555".to_string()]);
+        engine.set_extra_redaction_secrets_hook(Arc::new(|| {
+            vec!["gateway-provider-key-333".to_string()]
+        }));
+
+        let sample = "a=cfg-secret-999 b=ghp_forgeSecret777 c=exec-helper-secret-555 d=gateway-provider-key-333 ok=1";
+        let clean = engine.active_redactor().redact(sample);
+        assert_eq!(
+            clean,
+            "a=[REDACTED] b=[REDACTED] c=[REDACTED] d=[REDACTED] ok=1"
+        );
+
+        let handle_clean = engine.runtime_handle().active_redactor().redact(sample);
+        assert_eq!(handle_clean, clean);
     }
 }

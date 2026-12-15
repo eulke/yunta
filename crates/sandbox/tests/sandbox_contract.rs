@@ -71,6 +71,8 @@ mod unix_contract {
             env,
             limits: ResourceLimits::default(),
             loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            session_dir: Some(session_dir.to_path_buf()),
             external: false,
             helper_binary: None,
         }
@@ -356,6 +358,7 @@ mod unix_contract {
             private_endpoints: BTreeSet::new(),
             host_overrides,
             upstream_proxy: None,
+            ..ProxyConfig::default()
         })
         .await
         .expect("bind proxy");
@@ -744,6 +747,8 @@ mod unix_contract {
             env,
             limits: ResourceLimits::default(),
             loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            session_dir: Some(sess.clone()),
             external: false,
             helper_binary: None,
         };
@@ -859,5 +864,114 @@ mod unix_contract {
             !out_skill.contains("CODEX_PERSON_SKILL_HIDDEN"),
             "nested unreadable dir overlapping protected must be hidden (ok={ok_skill}, out={out_skill:?})"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn seatbelt_blocks_home_metadata_probing_allows_leaf_glob_and_denies_scoped_loopback_port(
+    ) {
+        let root = TempDir::new().unwrap();
+        let fake_home = root.path().join("home");
+        let data_dir = fake_home.join(".yunta/data");
+        let tree = data_dir.join("worktrees/run-1");
+        let sess = data_dir.join("r/run-1/s/1");
+        let ssh_dir = fake_home.join(".ssh");
+        let ssh_key = ssh_dir.join("id_ed25519");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&sess).unwrap();
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::write(&ssh_key, "PRIVATE-KEY").unwrap();
+
+        // Bind a local listener on an ephemeral port and deny it explicitly via `denied_loopback_ports`.
+        let blocked_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let blocked_port = blocked_listener.local_addr().unwrap().port();
+        let allowed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let allowed_port = allowed_listener.local_addr().unwrap().port();
+        let accept_allowed = tokio::spawn(async move {
+            let _ = allowed_listener.accept().await;
+        });
+
+        let mut conf = base_confinement(
+            &tree,
+            vec![
+                tree.clone(),
+                sess.clone(),
+                fake_home.join(".claude.json.tmp.*"),
+            ],
+            Vec::new(),
+            vec![
+                fake_home.clone(),
+                fake_home.join(".yunta"),
+                data_dir.clone(),
+                ssh_dir.clone(),
+            ],
+            vec![tree.clone(), sess.clone()],
+            Network::None,
+            Vec::new(),
+            "contract-seatbelt-hardening",
+            &sess,
+        );
+        conf.loopback_ipc = true;
+        conf.denied_loopback_ports = vec![blocked_port];
+
+        // 1. Metadata probing (`test -e` / `stat`) of `$HOME/.ssh/id_ed25519` must fail.
+        let (ok_stat, _, _) = run_sh(
+            &conf,
+            &format!("test -e '{}'", ssh_key.display()),
+            "contract-seatbelt-hardening",
+        )
+        .await;
+        assert!(
+            !ok_stat,
+            "file-read-metadata under unreadable $HOME/.ssh must be denied"
+        );
+
+        // 2. Writing to leaf-glob `.claude.json.tmp.*` must succeed while sibling `.bashrc` fails.
+        let tmp_target = fake_home.join(".claude.json.tmp.12345");
+        let (ok_glob, _, err_glob) = run_sh(
+            &conf,
+            &format!("printf OK > '{}'", tmp_target.display()),
+            "contract-seatbelt-hardening",
+        )
+        .await;
+        assert!(ok_glob, "leaf glob write must succeed: {err_glob}");
+        let (ok_sibling, _, _) = run_sh(
+            &conf,
+            &format!("printf BAD > '{}'", fake_home.join(".bashrc").display()),
+            "contract-seatbelt-hardening",
+        )
+        .await;
+        assert!(
+            !ok_sibling,
+            "non-matching sibling write under $HOME must fail"
+        );
+
+        // 3. `loopback_ipc` allows unblocked ephemeral ports while denying `denied_loopback_ports`.
+        let (ok_blocked, _, _) = run_sh(
+            &conf,
+            &format!(
+                "python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", {blocked_port}), timeout=2)'"
+            ),
+            "contract-seatbelt-hardening",
+        )
+        .await;
+        assert!(
+            !ok_blocked,
+            "denied_loopback_ports must block outbound loopback connect to port {blocked_port}"
+        );
+        let (ok_allowed, _, err_allowed) = run_sh(
+            &conf,
+            &format!(
+                "python3 -c 'import socket; s = socket.create_connection((\"127.0.0.1\", {allowed_port}), timeout=2); s.close()'"
+            ),
+            "contract-seatbelt-hardening",
+        )
+        .await;
+        assert!(
+            ok_allowed,
+            "unblocked loopback IPC port {allowed_port} must stay reachable: {err_allowed}"
+        );
+        drop(blocked_listener);
+        let _ = accept_allowed.await;
     }
 }

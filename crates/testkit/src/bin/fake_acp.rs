@@ -390,6 +390,24 @@ fn main() -> ExitCode {
                                 }),
                             );
                         }
+                        TurnAction::RequestApplyPatch { .. }
+                        | TurnAction::RequestExecCommandArgv { .. } => {}
+                        TurnAction::SpawnStderrHolderAndExit { code, stderr } => {
+                            #[cfg(unix)]
+                            {
+                                // best-effort: test double spawns grandchild inheriting stderr on Unix.
+                                let _ = std::process::Command::new("/bin/sh")
+                                    .args(["-c", "sleep 30"])
+                                    .stdin(std::process::Stdio::null())
+                                    .stdout(std::process::Stdio::null())
+                                    .stderr(std::process::Stdio::inherit())
+                                    .spawn();
+                            }
+                            if !stderr.is_empty() {
+                                eprintln!("{stderr}");
+                            }
+                            return ExitCode::from(u8::try_from(code).unwrap_or(1));
+                        }
                         TurnAction::CallBridgeTool { tool, arg } => {
                             let text = match &bridge_cfg {
                                 Some((bin, sock)) => {

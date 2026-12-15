@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -215,12 +215,105 @@ pub fn spawn_watchdog(
     )
 }
 
+/// Lock-free handle for terminating a [`ConfinedChild`]'s process group and sweeping
+/// `YUNTA_SESSION`-marked descendants without acquiring the child wait mutex.
+#[derive(Clone)]
+pub struct ProcessGroupKiller {
+    live_pid: Arc<AtomicU32>,
+    session_mark: Arc<String>,
+    swept: Arc<AtomicBool>,
+}
+
+impl ProcessGroupKiller {
+    /// Signals the live process group with `SIGTERM`, waits up to the kill grace window
+    /// for the root child to be reaped, escalates to `SIGKILL` if still alive, and sweeps
+    /// any surviving `YUNTA_SESSION`-marked descendants.
+    pub async fn terminate_and_sweep(&self) {
+        let initial_pid = self.live_pid.load(Ordering::SeqCst);
+        #[cfg(unix)]
+        if initial_pid > 0 {
+            send_group_signal(initial_pid, nix::sys::signal::Signal::SIGTERM);
+        }
+
+        if initial_pid > 0 {
+            let deadline = Instant::now() + Duration::from_millis(KILL_GRACE_MS);
+            while Instant::now() < deadline {
+                if self.live_pid.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(SWEEP_SETTLE_INTERVAL_MS)).await;
+            }
+            let remaining_pid = self.live_pid.load(Ordering::SeqCst);
+            #[cfg(unix)]
+            if remaining_pid > 0 {
+                send_group_signal(remaining_pid, nix::sys::signal::Signal::SIGKILL);
+            }
+        }
+
+        self.sweep_descendants().await;
+    }
+
+    /// Sweeps any surviving host processes carrying `YUNTA_SESSION=<session_mark>`.
+    pub async fn sweep_descendants(&self) {
+        if !self.session_mark.is_empty() {
+            for _ in 0..SWEEP_SETTLE_PASSES {
+                let mark = (*self.session_mark).clone();
+                let killed = tokio::task::spawn_blocking(move || sweep_marked_processes(&mark))
+                    .await
+                    .unwrap_or(0);
+                if killed == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(SWEEP_SETTLE_INTERVAL_MS)).await;
+            }
+        }
+        if self.live_pid.load(Ordering::SeqCst) == 0 {
+            self.swept.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Synchronously force-kills the live process group and sweeps `YUNTA_SESSION`-marked
+    /// descendants (safe to invoke from [`Drop`] even while another task awaits child exit).
+    pub fn terminate_sync(&self) {
+        let pid = self.live_pid.load(Ordering::SeqCst);
+        #[cfg(unix)]
+        if pid > 0 {
+            send_group_signal(pid, nix::sys::signal::Signal::SIGKILL);
+        }
+        if pid == 0 && self.swept.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.session_mark.is_empty() {
+            return;
+        }
+        let mark = (*self.session_mark).clone();
+        let sweep = move || {
+            sweep_marked_processes(&mark);
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(sweep);
+            } else {
+                sweep();
+            }
+        } else {
+            sweep();
+        }
+        if self.live_pid.load(Ordering::SeqCst) == 0 {
+            self.swept.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Live process spawned inside an OS sandbox with its own process group.
 pub struct ConfinedChild {
     pub child: Child,
     pub pid: u32,
     pub session_mark: String,
     pub backend: SandboxBackend,
+    live_pid: Arc<AtomicU32>,
+    live_mark: Arc<String>,
+    swept: Arc<AtomicBool>,
     cleanup_markers: Vec<PathBuf>,
 }
 
@@ -262,38 +355,66 @@ impl ConfinedChild {
             }
         };
         let pid = child.id().unwrap_or(0);
+        let live_pid = Arc::new(AtomicU32::new(pid));
+        let live_mark = Arc::new(session_mark.clone());
+        let swept = Arc::new(AtomicBool::new(false));
 
         Ok(Self {
             child,
             pid,
             session_mark,
             backend: wrapped.backend,
+            live_pid,
+            live_mark,
+            swept,
             cleanup_markers: wrapped.cleanup_markers,
         })
+    }
+
+    /// Returns a lock-free [`ProcessGroupKiller`] sharing this child's live PID and session mark.
+    #[must_use]
+    pub fn killer(&self) -> ProcessGroupKiller {
+        ProcessGroupKiller {
+            live_pid: Arc::clone(&self.live_pid),
+            session_mark: Arc::clone(&self.live_mark),
+            swept: Arc::clone(&self.swept),
+        }
+    }
+
+    /// Waits for the root child process to exit, atomically clearing its live PID once reaped
+    /// so neither [`ProcessGroupKiller`] nor [`Drop`] can signal a recycled PID.
+    pub async fn wait_exit_code(&mut self) -> Option<i32> {
+        let code = self.child.wait().await.ok().and_then(|s| s.code());
+        self.pid = 0;
+        self.live_pid.store(0, Ordering::SeqCst);
+        code
     }
 
     /// Terminates the process group (`SIGTERM` -> grace -> `SIGKILL`) and sweeps any
     /// surviving descendants still carrying `YUNTA_SESSION=<session_mark>`.
     pub async fn terminate_and_sweep(&mut self) {
+        let live_pid = self.live_pid.load(Ordering::SeqCst);
         #[cfg(unix)]
-        if self.pid > 0 {
-            send_group_signal(self.pid, nix::sys::signal::Signal::SIGTERM);
+        if live_pid > 0 {
+            send_group_signal(live_pid, nix::sys::signal::Signal::SIGTERM);
         }
 
         let grace = Duration::from_millis(KILL_GRACE_MS);
         let exited = tokio::time::timeout(grace, self.child.wait()).await;
         if exited.is_err() {
+            let still_pid = self.live_pid.load(Ordering::SeqCst);
             #[cfg(unix)]
-            if self.pid > 0 {
-                send_group_signal(self.pid, nix::sys::signal::Signal::SIGKILL);
+            if still_pid > 0 {
+                send_group_signal(still_pid, nix::sys::signal::Signal::SIGKILL);
             }
             // best-effort: force-kill root child if still alive.
             let _ = self.child.kill().await;
             // best-effort: reap zombie child.
             let _ = self.child.wait().await;
         }
-        // Clear root PID once reaped so `Drop` never signals a recycled PID.
+        // Clear root PID once reaped so `Drop` and `ProcessGroupKiller` never signal a recycled PID.
         self.pid = 0;
+        self.live_pid.store(0, Ordering::SeqCst);
 
         for _ in 0..SWEEP_SETTLE_PASSES {
             let mark = self.session_mark.clone();
@@ -305,6 +426,7 @@ impl ConfinedChild {
             }
             tokio::time::sleep(Duration::from_millis(SWEEP_SETTLE_INTERVAL_MS)).await;
         }
+        self.swept.store(true, Ordering::SeqCst);
         self.remove_markers();
     }
 
@@ -317,11 +439,18 @@ impl ConfinedChild {
 
 impl Drop for ConfinedChild {
     fn drop(&mut self) {
+        let pid = self.live_pid.swap(0, Ordering::SeqCst);
+        self.pid = 0;
         #[cfg(unix)]
-        if self.pid > 0 {
-            send_group_signal(self.pid, nix::sys::signal::Signal::SIGKILL);
+        if pid > 0 {
+            send_group_signal(pid, nix::sys::signal::Signal::SIGKILL);
         }
-        let mark = std::mem::take(&mut self.session_mark);
+        let already_swept = pid == 0 && self.swept.load(Ordering::SeqCst);
+        let mark = if already_swept {
+            String::new()
+        } else {
+            std::mem::take(&mut self.session_mark)
+        };
         let markers = std::mem::take(&mut self.cleanup_markers);
         if mark.is_empty() && markers.is_empty() {
             return;

@@ -720,8 +720,8 @@ pub async fn discover_codex_models_confined(
         allow_open_public: false,
         private_hosts: BTreeSet::new(),
         private_endpoints: BTreeSet::new(),
-        host_overrides: BTreeMap::new(),
         upstream_proxy: input.upstream_proxy.clone(),
+        ..ProxyConfig::default()
     };
     let proxy = match bind_discovery_proxy(temp_dir.path(), input.external_sandbox, proxy_cfg).await
     {
@@ -1091,6 +1091,8 @@ async fn probe_codex_model_list_once(
         env,
         limits: ResourceLimits::default(),
         loopback_ipc: false,
+        denied_loopback_ports: Vec::new(),
+        session_dir: Some(temp_dir.to_path_buf()),
         external: external_sandbox,
         helper_binary,
     };

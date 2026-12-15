@@ -1184,14 +1184,60 @@ fn daemon_install_manifests_escape_special_characters_safely() {
 
     let bin = Path::new("/opt/My Apps/yunta & <bin> \"%HOME\"");
     let sock = Path::new("/tmp/a b/c$d%e/daemon.sock");
+    let home = Path::new("/Users/alice %home");
+    let log_file = Path::new("/Users/alice %home/.yunta/data/logs/service.log");
+    let path_env = "/opt/homebrew/bin:/Users/alice/.local/bin:/usr/bin:/bin";
+    let spec = DaemonServiceSpec {
+        bin,
+        socket: sock,
+        working_dir: home,
+        home,
+        path_env,
+        log_file,
+    };
 
-    let xml = daemon_launchd_plist(bin, sock).expect("valid launchd plist");
+    let xml = daemon_launchd_plist_with_spec(&spec).expect("valid launchd plist");
     let parsed: plist::Value =
         plist::from_bytes(xml.as_bytes()).expect("launchd plist must be valid XML");
     let dict = parsed.as_dictionary().expect("plist root dict");
     assert_eq!(
         dict.get("Label").and_then(plist::Value::as_string),
         Some(DAEMON_SERVICE_LABEL)
+    );
+    assert_eq!(
+        dict.get("WorkingDirectory")
+            .and_then(plist::Value::as_string),
+        Some(home.to_str().unwrap())
+    );
+    assert_eq!(
+        dict.get("StandardOutPath")
+            .and_then(plist::Value::as_string),
+        Some(log_file.to_str().unwrap())
+    );
+    assert_eq!(
+        dict.get("StandardErrorPath")
+            .and_then(plist::Value::as_string),
+        Some(log_file.to_str().unwrap())
+    );
+    assert_eq!(
+        dict.get("KeepAlive").and_then(plist::Value::as_boolean),
+        Some(true)
+    );
+    assert_eq!(
+        dict.get("RunAtLoad").and_then(plist::Value::as_boolean),
+        Some(true)
+    );
+    let env_dict = dict
+        .get("EnvironmentVariables")
+        .and_then(plist::Value::as_dictionary)
+        .expect("EnvironmentVariables dict");
+    assert_eq!(
+        env_dict.get("HOME").and_then(plist::Value::as_string),
+        Some(home.to_str().unwrap())
+    );
+    assert_eq!(
+        env_dict.get("PATH").and_then(plist::Value::as_string),
+        Some(path_env)
     );
     let args: Vec<&str> = dict
         .get("ProgramArguments")
@@ -1211,7 +1257,7 @@ fn daemon_install_manifests_escape_special_characters_safely() {
         ]
     );
 
-    let unit = daemon_systemd_unit(bin, sock).expect("valid systemd unit");
+    let unit = daemon_systemd_unit_with_spec(&spec).expect("valid systemd unit");
     assert!(
         unit.contains("\"/opt/My Apps/yunta & <bin> \\\"%%HOME\\\"\""),
         "unexpected systemd ExecStart bin quoting: {unit}"
@@ -1220,11 +1266,60 @@ fn daemon_install_manifests_escape_special_characters_safely() {
         unit.contains("\"/tmp/a b/c$$d%%e/daemon.sock\""),
         "unexpected systemd ExecStart socket quoting: {unit}"
     );
+    assert!(
+        unit.contains("WorkingDirectory=/Users/alice %%home\n"),
+        "systemd unit must set escaped WorkingDirectory: {unit}"
+    );
+    assert!(
+        unit.contains("Environment=\"HOME=/Users/alice %%home\"\n"),
+        "systemd unit must export HOME: {unit}"
+    );
+    assert!(
+        unit.contains(&format!("Environment=\"PATH={path_env}\"\n")),
+        "systemd unit must export PATH: {unit}"
+    );
+    assert!(
+        unit.contains("StandardOutput=append:/Users/alice %%home/.yunta/data/logs/service.log\n"),
+        "systemd unit must route StandardOutput to service.log: {unit}"
+    );
+    assert!(
+        unit.contains("StandardError=append:/Users/alice %%home/.yunta/data/logs/service.log\n"),
+        "systemd unit must route StandardError to service.log: {unit}"
+    );
+    assert!(
+        unit.contains("Restart=always\nRestartSec=1\n"),
+        "systemd unit must align Restart=always with supervisor-aware handoff: {unit}"
+    );
 
     // XML-invalid ASCII control bytes (e.g. BEL 0x07) must be rejected cleanly.
     let bad_sock = Path::new("/tmp/a\x07b.sock");
-    assert!(daemon_launchd_plist(bin, bad_sock).is_err());
-    assert!(daemon_systemd_unit(bin, bad_sock).is_err());
+    let bad_spec = DaemonServiceSpec {
+        socket: bad_sock,
+        ..spec
+    };
+    assert!(daemon_launchd_plist_with_spec(&bad_spec).is_err());
+    assert!(daemon_systemd_unit_with_spec(&bad_spec).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_stable_service_binary_prefers_symlink_over_cellar_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cellar_bin = tmp.path().join("Cellar/yunta/0.1.0/bin/yunta");
+    let stable_dir = tmp.path().join("bin");
+    let stable_link = stable_dir.join("yunta");
+    std::fs::create_dir_all(cellar_bin.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&stable_dir).unwrap();
+    std::fs::write(&cellar_bin, "#!/bin/sh\n").unwrap();
+    std::os::unix::fs::symlink(&cellar_bin, &stable_link).unwrap();
+
+    let path_env = stable_dir.to_string_lossy().into_owned();
+    let resolved = resolve_stable_service_binary(
+        &cellar_bin,
+        Some(std::ffi::OsStr::new("yunta")),
+        Some(&path_env),
+    );
+    assert_eq!(resolved, stable_link);
 }
 
 #[tokio::test]

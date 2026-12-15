@@ -550,8 +550,8 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
         allow_open_public,
         private_hosts,
         private_endpoints,
-        host_overrides: BTreeMap::new(),
         upstream_proxy: config.upstream_proxy.clone(),
+        ..ProxyConfig::default()
     };
 
     #[cfg(target_os = "linux")]
@@ -692,6 +692,8 @@ fn build_command_confinement_with_home(
             processes: input.config.limits.session_processes,
         },
         loopback_ipc: false,
+        denied_loopback_ports: Vec::new(),
+        session_dir: Some(input.session_dir.to_path_buf()),
         external: input.external_sandbox,
         helper_binary: input.helper_binary.clone(),
     })
@@ -886,9 +888,35 @@ fn build_session_confinement_with_home(
             processes: input.config.limits.session_processes,
         },
         loopback_ipc: input.declaration.loopback_ipc,
+        denied_loopback_ports: Vec::new(),
+        session_dir: Some(input.session_dir.to_path_buf()),
         external: input.external_sandbox,
         helper_binary: input.helper_binary.clone(),
     })
+}
+
+/// Pre-creates declared `$HOME`-relative provider state directories under `host_home`
+/// before Linux `bwrap` launch so writable bind mounts exist on the host rather than
+/// vanishing into ephemeral `--tmpfs $HOME`. Refuses `..`, absolute paths, and symlink escapes.
+pub fn ensure_provider_state_dirs_under(host_home: &Path, declaration: &ProviderDeclaration) {
+    if !host_home.is_dir() {
+        return;
+    }
+    for rel in declaration.precreate_state_dirs() {
+        let Ok(target) = crate::workflows::ensure_no_symlink_escape_relpath(host_home, &rel) else {
+            continue;
+        };
+        if !target.exists() {
+            // best-effort: pre-create declared provider state dir for bwrap bind-mount.
+            let _ = std::fs::create_dir_all(&target);
+        }
+    }
+}
+
+/// Pre-creates declared provider state directories under the live host `$HOME`.
+pub fn ensure_provider_state_dirs(declaration: &ProviderDeclaration) {
+    let home = host_home_dir();
+    ensure_provider_state_dirs_under(&home, declaration);
 }
 
 /// Attaches provisioned ephemeral environment forwarder endpoints and their `YUNTA_ENV_*`
@@ -2066,16 +2094,56 @@ mod tests {
             "explicit read.deny must keep Keychains denied even for declaring provider:\n{prof_deny}"
         );
 
-        // 3. Gateway-stripped declaration (and Codex) keep Keychains strictly denied even in Open mode.
-        let mut gw_decl = kc_decl.clone();
-        gw_decl.readable.retain(|p| p != "Library/Keychains");
+        // 3. Gateway-stripped declarations (both Claude and Codex) and non-Keychain providers
+        //    keep Keychains strictly denied even in Open mode.
+        let mut gw_claude = kc_decl.clone();
+        gw_claude.readable.retain(|p| p != "Library/Keychains");
+        let mut gw_codex = codex_declaration();
+        gw_codex.readable.retain(|p| p != "Library/Keychains");
+        let mut non_kc_provider = yunta_providers::declaration::antigravity_declaration();
+        non_kc_provider
+            .readable
+            .retain(|p| p != "Library/Keychains");
         let mut cfg_open = Config::default();
         cfg_open.permissions.read_mode = ReadMode::Open;
-        for (label, decl) in [("gateway", &gw_decl), ("codex", &codex_declaration())] {
+        for (label, decl) in [
+            ("gateway-claude", &gw_claude),
+            ("gateway-codex", &gw_codex),
+            ("non-keychain-provider", &non_kc_provider),
+        ] {
             let prof = render_for(&cfg_open, decl);
             assert!(
                 prof.contains(&deny_rule) && !prof.contains(&allow_rule),
                 "{label} must keep Keychains denied even under ReadMode::Open:\n{prof}"
+            );
+        }
+    }
+
+    #[test]
+    fn precreate_state_dirs_creates_declared_dirs_and_rejects_symlinks() {
+        let td = tempfile::tempdir().unwrap();
+        let fake_home = td.path().join("home");
+        let outside = td.path().join("outside");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let decl = claude_declaration();
+        ensure_provider_state_dirs_under(&fake_home, &decl);
+        assert!(fake_home.join(".claude/projects").is_dir());
+        assert!(fake_home.join(".claude/debug").is_dir());
+        assert!(fake_home.join(".claude/todos").is_dir());
+        assert!(fake_home.join(".claude/session-env").is_dir());
+        assert!(!fake_home.join(".claude.json.tmp.*").exists());
+
+        #[cfg(unix)]
+        {
+            let linked_home = td.path().join("linked-home");
+            std::fs::create_dir_all(&linked_home).unwrap();
+            std::os::unix::fs::symlink(&outside, linked_home.join(".claude")).unwrap();
+            ensure_provider_state_dirs_under(&linked_home, &decl);
+            assert!(
+                !outside.join("debug").exists(),
+                "precreate_state_dirs must refuse symlink escape out of host_home"
             );
         }
     }

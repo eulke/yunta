@@ -47,6 +47,48 @@ pub async fn run_sandbox_helper(
     child_program: String,
     child_args: Vec<String>,
 ) -> Result<ExitCode, String> {
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+
+    let wait_term = async move {
+        if let Some(ref mut s) = sigterm {
+            s.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    let wait_int = async move {
+        if let Some(ref mut s) = sigint {
+            s.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    run_sandbox_helper_with_signals(
+        proxy,
+        env_endpoints,
+        child_program,
+        child_args,
+        wait_term,
+        wait_int,
+    )
+    .await
+}
+
+#[cfg(unix)]
+async fn run_sandbox_helper_with_signals<FT, FI>(
+    proxy: Option<(PathBuf, String)>,
+    env_endpoints: Vec<HelperEnvEndpoint>,
+    child_program: String,
+    child_args: Vec<String>,
+    on_sigterm: FT,
+    on_sigint: FI,
+) -> Result<ExitCode, String>
+where
+    FT: std::future::Future<Output = ()>,
+    FI: std::future::Future<Output = ()>,
+{
     use tokio::net::{TcpListener, UnixStream};
     use tokio::process::Command;
 
@@ -143,10 +185,42 @@ pub async fn run_sandbox_helper(
         );
     }
 
-    let status = cmd
-        .status()
-        .await
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("sandbox-helper cannot spawn `{child_program}`: {e}"))?;
+    let child_pid = child.id().and_then(|p| i32::try_from(p).ok());
+
+    let status = tokio::select! {
+        res = child.wait() => {
+            res.map_err(|e| format!("sandbox-helper failed waiting on `{child_program}`: {e}"))?
+        }
+        () = on_sigterm => {
+            if let Some(pid) = child_pid {
+                // best-effort: forward SIGTERM so the confined child can flush and exit cleanly.
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid),
+                    nix::sys::signal::Signal::SIGTERM,
+                );
+            }
+            child
+                .wait()
+                .await
+                .map_err(|e| format!("sandbox-helper failed waiting on `{child_program}` after SIGTERM: {e}"))?
+        }
+        () = on_sigint => {
+            if let Some(pid) = child_pid {
+                // best-effort: forward SIGINT to confined child.
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid),
+                    nix::sys::signal::Signal::SIGINT,
+                );
+            }
+            child
+                .wait()
+                .await
+                .map_err(|e| format!("sandbox-helper failed waiting on `{child_program}` after SIGINT: {e}"))?
+        }
+    };
     for forwarder in forwarders {
         forwarder.abort();
     }
@@ -193,5 +267,46 @@ assert s.recv(2) == b"OK"
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sandbox_helper_forwards_sigterm_to_child() {
+        let tmp = TempDir::new().unwrap();
+        let ready_sock = tmp.path().join("ready.sock");
+        let term_marker = tmp.path().join("got-term.txt");
+        let ready_listener = UnixListener::bind(&ready_sock).unwrap();
+
+        let (term_tx, term_rx) = tokio::sync::oneshot::channel::<()>();
+        let trigger = tokio::spawn(async move {
+            let (_stream, _) = ready_listener.accept().await.unwrap();
+            let _ = term_tx.send(());
+        });
+
+        let py_code = format!(
+            "import signal, socket, sys\n\
+             def on_term(_sig, _frame):\n    open({marker:?}, \"w\").write(\"TERM\")\n    sys.exit(42)\n\
+             signal.signal(signal.SIGTERM, on_term)\n\
+             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n\
+             s.connect({sock:?})\n\
+             s.close()\n\
+             signal.pause()",
+            marker = term_marker.to_string_lossy(),
+            sock = ready_sock.to_string_lossy(),
+        );
+        let code = run_sandbox_helper_with_signals(
+            None,
+            Vec::new(),
+            "python3".to_string(),
+            vec!["-c".to_string(), py_code],
+            async move {
+                let _ = term_rx.await;
+            },
+            std::future::pending::<()>(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, ExitCode::from(42));
+        trigger.await.unwrap();
+        assert_eq!(std::fs::read_to_string(&term_marker).unwrap(), "TERM");
     }
 }

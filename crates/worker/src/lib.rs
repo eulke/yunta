@@ -106,6 +106,12 @@ impl WorkerRunner {
         &self.config.worker_id
     }
 
+    /// Returns this worker's bearer authentication token (for output redaction only).
+    #[must_use]
+    pub fn worker_token(&self) -> &str {
+        &self.config.worker_token
+    }
+
     /// Claims an explicit `run_id` lease and receives the newly incremented `lease_epoch` fencing token.
     pub async fn claim_run(
         &mut self,

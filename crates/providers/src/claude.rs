@@ -14,10 +14,11 @@ use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::mpsc;
 use tokio_util::codec::LinesCodecError;
 use yunta_sandbox::confinement::wrap_command;
-use yunta_sandbox::process::{ActivityTracker, ConfinedChild};
+use yunta_sandbox::env::SecretRedactor;
+use yunta_sandbox::process::{ActivityTracker, ConfinedChild, ProcessGroupKiller};
 
 use crate::declaration::{CapabilitySet, ProviderKind};
 use crate::port::{
@@ -27,9 +28,13 @@ use crate::port::{
 };
 use crate::skills::materialize_skills;
 use crate::transport::{
-    bounded_line_reader, spawn_session_watchdog, spawn_stderr_tail_task, StdioWriter,
-    EVENT_CHANNEL_CAPACITY, MAX_PROVIDER_FRAME_BYTES,
+    bounded_line_reader, finalize_session_process, spawn_session_watchdog, spawn_stderr_tail_task,
+    StdioWriter, EVENT_CHANNEL_CAPACITY, MAX_PROVIDER_FRAME_BYTES,
 };
+
+/// 64 KiB threshold stays safely below Linux's 128 KiB per-argument `MAX_ARG_STRLEN` ceiling
+/// while keeping short prompts inline on argv.
+const CLAUDE_INLINE_SYSTEM_PROMPT_MAX_BYTES: usize = 64 * 1024;
 
 /// Persistent bidirectional Claude Code driver.
 pub struct ClaudeControlDriver;
@@ -46,7 +51,7 @@ impl ProviderRuntime for ClaudeControlDriver {
 
 struct ClaudeControl {
     writer: StdioWriter,
-    child: Arc<AsyncMutex<Option<ConfinedChild>>>,
+    killer: ProcessGroupKiller,
     resume_handle: Arc<Mutex<Option<String>>>,
     resolved_model: Arc<Mutex<Option<String>>>,
     current_turn_id: Arc<Mutex<String>>,
@@ -94,10 +99,7 @@ impl SessionControl for ClaudeControl {
                 *flag = true;
             }
             self.writer.close().await;
-            let mut child_guard = self.child.lock().await;
-            if let Some(mut c) = child_guard.take() {
-                c.terminate_and_sweep().await;
-            }
+            self.killer.terminate_and_sweep().await;
             Ok(())
         })
     }
@@ -113,10 +115,7 @@ impl SessionControl for ClaudeControl {
 
 impl Drop for ClaudeControl {
     fn drop(&mut self) {
-        // ConfinedChild::drop kills the process group and sweeps YUNTA_SESSION marks.
-        if let Ok(mut guard) = self.child.try_lock() {
-            guard.take();
-        }
+        self.killer.terminate_sync();
     }
 }
 
@@ -188,10 +187,7 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
     if let Some(extra) = &materialized.prompt_appendix {
         sys_prompt.push_str(extra);
     }
-    if !sys_prompt.is_empty() {
-        args.push("--append-system-prompt".to_string());
-        args.push(sys_prompt);
-    }
+    append_claude_system_prompt_args(&spec.session_dir, &sys_prompt, &mut args).await?;
 
     args.extend(spec.extra_args.iter().cloned());
 
@@ -221,7 +217,7 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
         .ok_or_else(|| ProviderError::Protocol("missing child stderr".to_string()))?;
 
     let writer = StdioWriter::new(stdin);
-    let child_arc = Arc::new(AsyncMutex::new(Some(confined)));
+    let killer = confined.killer();
     let resume_arc = Arc::new(Mutex::new(spec.resume_handle.clone()));
     let resolved_model_arc = Arc::new(Mutex::new(None::<String>));
     let turn_id_arc = Arc::new(Mutex::new(String::from("turn-0")));
@@ -238,7 +234,7 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
         activity.clone(),
         writer.clone(),
         None,
-        Arc::clone(&child_arc),
+        killer.clone(),
         Arc::clone(&terminal_emitted_arc),
         tx.clone(),
     );
@@ -246,7 +242,7 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
     let stderr_handle = spawn_stderr_tail_task(stderr);
 
     let writer_bg = writer.clone();
-    let child_bg = Arc::clone(&child_arc);
+    let killer_bg = killer.clone();
     let resume_bg = Arc::clone(&resume_arc);
     let resolved_model_bg = Arc::clone(&resolved_model_arc);
     let turn_id_bg = Arc::clone(&turn_id_arc);
@@ -260,6 +256,7 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
         let mut lines = bounded_line_reader(stdout);
         let mut pending_writes: HashMap<String, PathBuf> = HashMap::new();
         let mut turn_text = String::new();
+        let mut voice_redactor = redactor.streaming();
         let mut streamed_in_message = false;
         let mut turn_usage_emitted = Usage::default();
         let mut framing_error: Option<String> = None;
@@ -359,6 +356,7 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
                         &val,
                         &writer_bg,
                         &policy,
+                        &redactor,
                         &mut pending_writes,
                         &tx,
                     )
@@ -405,11 +403,14 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
                                     if !streamed_in_message {
                                         if let Some(text) = item.get("text").and_then(Value::as_str)
                                         {
-                                            let clean = redactor.redact(text);
-                                            turn_text.push_str(&clean);
-                                            // best-effort: deliver redacted voice delta.
-                                            let _ =
-                                                tx.send(SessionEvent::Voice { delta: clean }).await;
+                                            turn_text.push_str(text);
+                                            let safe_delta = voice_redactor.push(text);
+                                            if !safe_delta.is_empty() {
+                                                // best-effort: deliver overlap-redacted voice delta.
+                                                let _ = tx
+                                                    .send(SessionEvent::Voice { delta: safe_delta })
+                                                    .await;
+                                            }
                                         }
                                     }
                                 }
@@ -429,11 +430,11 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
                                             pending_writes.insert(call_id.clone(), path);
                                         }
                                     }
-                                    // best-effort: deliver tool activity.
+                                    // best-effort: deliver redacted tool activity.
                                     let _ = tx
                                         .send(SessionEvent::ToolActivity {
                                             call_id,
-                                            tool: name,
+                                            tool: redactor.redact(&name),
                                             phase: ToolPhase::Started,
                                             detail: None,
                                         })
@@ -470,10 +471,12 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
                         .and_then(Value::as_str)
                     {
                         streamed_in_message = true;
-                        let clean = redactor.redact(text);
-                        turn_text.push_str(&clean);
-                        // best-effort: deliver redacted streaming voice delta.
-                        let _ = tx.send(SessionEvent::Voice { delta: clean }).await;
+                        turn_text.push_str(text);
+                        let safe_delta = voice_redactor.push(text);
+                        if !safe_delta.is_empty() {
+                            // best-effort: deliver overlap-redacted streaming voice delta.
+                            let _ = tx.send(SessionEvent::Voice { delta: safe_delta }).await;
+                        }
                     }
                 }
                 "user" => {
@@ -533,6 +536,15 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
                         .or_else(|| (!turn_usage_emitted.is_zero()).then_some(turn_usage_emitted));
                     turn_usage_emitted = Usage::default();
 
+                    let trailing_voice = voice_redactor.finish();
+                    if !trailing_voice.is_empty() {
+                        // best-effort: flush buffered streaming voice tail at turn end.
+                        let _ = tx
+                            .send(SessionEvent::Voice {
+                                delta: trailing_voice,
+                            })
+                            .await;
+                    }
                     let result_str = val
                         .get("result")
                         .and_then(Value::as_str)
@@ -600,28 +612,28 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
             }
         }
 
+        let trailing_voice = voice_redactor.finish();
+        if !trailing_voice.is_empty() {
+            // best-effort: flush any buffered voice bytes before session end.
+            let _ = tx
+                .send(SessionEvent::Voice {
+                    delta: trailing_voice,
+                })
+                .await;
+        }
+
         wd_handle.stop();
 
         let was_closed = closed_bg.lock().map(|g| *g).unwrap_or(false);
-        if framing_error.is_some() && !was_closed {
+        let force_terminate = framing_error.is_some() && !was_closed;
+        if force_terminate {
             writer_bg.close().await;
-            let mut guard = child_bg.lock().await;
-            if let Some(c) = guard.as_mut() {
-                // best-effort: terminate misbehaving/oversized-frame child before awaiting stderr.
-                let _ = c.terminate_and_sweep().await;
-            }
         }
 
-        // Wait for process exit and emit terminal SessionEvent::Ended if not already sent.
-        let exit_code = {
-            let mut guard = child_bg.lock().await;
-            if let Some(c) = guard.as_mut() {
-                c.child.wait().await.ok().and_then(|s| s.code())
-            } else {
-                None
-            }
-        };
-        let stderr_tail = redactor.redact(&stderr_handle.await.unwrap_or_default());
+        // Wait for process exit and sweep descendants BEFORE bounded stderr drain.
+        let (exit_code, raw_stderr_tail) =
+            finalize_session_process(confined, &killer_bg, stderr_handle, force_terminate).await;
+        let stderr_tail = redactor.redact(&raw_stderr_tail);
 
         if !terminal_bg.swap(true, Ordering::SeqCst) {
             let end = if was_closed {
@@ -640,7 +652,7 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
 
     let control = Arc::new(ClaudeControl {
         writer,
-        child: child_arc,
+        killer,
         resume_handle: resume_arc,
         resolved_model: resolved_model_arc,
         current_turn_id: turn_id_arc,
@@ -666,10 +678,31 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
     })
 }
 
+async fn append_claude_system_prompt_args(
+    session_dir: &std::path::Path,
+    sys_prompt: &str,
+    args: &mut Vec<String>,
+) -> Result<(), ProviderError> {
+    if sys_prompt.is_empty() {
+        return Ok(());
+    }
+    if sys_prompt.len() > CLAUDE_INLINE_SYSTEM_PROMPT_MAX_BYTES {
+        let prompt_path = session_dir.join("claude-system-prompt.md");
+        tokio::fs::write(&prompt_path, sys_prompt).await?;
+        args.push("--append-system-prompt-file".to_string());
+        args.push(prompt_path.to_string_lossy().into_owned());
+    } else {
+        args.push("--append-system-prompt".to_string());
+        args.push(sys_prompt.to_string());
+    }
+    Ok(())
+}
+
 async fn handle_claude_control_request(
     val: &Value,
     writer: &StdioWriter,
     policy: &Arc<dyn PolicyBroker>,
+    redactor: &SecretRedactor,
     pending_writes: &mut HashMap<String, PathBuf>,
     tx: &mpsc::Sender<SessionEvent>,
 ) {
@@ -718,12 +751,18 @@ async fn handle_claude_control_request(
         }
     }
 
-    // best-effort: emit permission decision event.
+    let redacted_decision = match &decision {
+        PermissionDecision::Allow => PermissionDecision::Allow,
+        PermissionDecision::Deny { reason } => PermissionDecision::Deny {
+            reason: redactor.redact(reason),
+        },
+    };
+    // best-effort: emit redacted permission decision event.
     let _ = tx
         .send(SessionEvent::Permission {
-            tool: tool_name.to_string(),
-            target,
-            decision: decision.clone(),
+            tool: redactor.redact(tool_name),
+            target: target.map(|t| redactor.redact(&t)),
+            decision: redacted_decision,
         })
         .await;
 
@@ -872,5 +911,25 @@ mod tests {
 
         let mcp = check_claude_tool_policy("mcp__yunta__ping", &json!({}), &policy);
         assert_eq!(mcp, PermissionDecision::Allow);
+    }
+
+    #[tokio::test]
+    async fn large_system_prompt_uses_file_flag_to_avoid_linux_argv_limit() {
+        let dir = TempDir::new().unwrap();
+        let mut small_args = Vec::new();
+        append_claude_system_prompt_args(dir.path(), "short prompt", &mut small_args)
+            .await
+            .unwrap();
+        assert_eq!(small_args, vec!["--append-system-prompt", "short prompt"]);
+
+        let big_prompt = "x".repeat(CLAUDE_INLINE_SYSTEM_PROMPT_MAX_BYTES + 1024);
+        let mut big_args = Vec::new();
+        append_claude_system_prompt_args(dir.path(), &big_prompt, &mut big_args)
+            .await
+            .unwrap();
+        assert_eq!(big_args.len(), 2);
+        assert_eq!(big_args[0], "--append-system-prompt-file");
+        let saved = std::fs::read_to_string(&big_args[1]).unwrap();
+        assert_eq!(saved.len(), big_prompt.len());
     }
 }
