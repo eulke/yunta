@@ -603,6 +603,20 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
             seq: Seq::new(3).unwrap(),
             at: Timestamp::from_millis(1_750_000_000_002),
             actor: Actor::engine(),
+            body: EventBody::DeliveryJudged {
+                step: StepId::derive(&node_path, 1, None, StepKind::Judge, 1),
+                commit: base_sha.into(),
+                delivery_point: "base-check".into(),
+                results: Vec::new(),
+            },
+        })
+        .unwrap();
+    store
+        .append(&Event {
+            run: lease_run_id.clone(),
+            seq: Seq::new(4).unwrap(),
+            at: Timestamp::from_millis(1_750_000_000_002),
+            actor: Actor::engine(),
             body: EventBody::CommitRecorded {
                 sha: authored_sha.into(),
                 node: node_path.clone(),
@@ -655,7 +669,7 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
     store2
         .append(&Event {
             run: lease_run_id.clone(),
-            seq: Seq::new(4).unwrap(),
+            seq: Seq::new(5).unwrap(),
             at: Timestamp::from_millis(1_750_000_000_003),
             actor: Actor::engine(),
             body: EventBody::PullRequestOpened {
@@ -683,13 +697,16 @@ async fn solo_capabilities_lazy_signing_key_dynamic_pr_base_shutdown_reaper_and_
         Some(authored_sha),
         "event-log fallback without sidecar must recover last pushed SHA on the matching bound branch"
     );
-    // Rebind branch after `PullRequestOpened` and drop sidecar: old branch SHA must NOT bleed over.
-    let _ = std::fs::remove_file(&sidecar_file);
+    assert!(
+        !sidecar_file.exists(),
+        "reading last_pushed_sha_for_run from event-log fallback must not write sidecar files to disk"
+    );
+    // Rebind branch after `PullRequestOpened`: old branch SHA must NOT bleed over.
     lease_eng_3
         .store_arc()
         .append(&Event {
             run: lease_run_id.clone(),
-            seq: Seq::new(5).unwrap(),
+            seq: Seq::new(6).unwrap(),
             at: Timestamp::from_millis(1_750_000_000_004),
             actor: Actor::engine(),
             body: EventBody::BranchRebound {
@@ -1040,13 +1057,44 @@ async fn pr_push_recovers_lease_before_pr_opened_and_refuses_foreign_tip() {
         Some(pushed_c1.as_str()),
         "pushed SHA must be recorded before PullRequestOpened"
     );
-    // Rewrite commit in worktree so retry requires `--force-with-lease=<branch>:<pushed_c1>`.
-    std::fs::write(tree1.join("change.txt"), "amended commit before PR open\n").unwrap();
+    // Simulate an engine-recorded rollback + revised judged commit (`rewritten_c1`,
+    // non-fast-forward vs `pushed_c1`), PLUS an unjudged extra manual commit sitting at worktree
+    // `HEAD` (`unjudged_head`). Retry must push strictly the judged `rewritten_c1` using the
+    // persisted `pushed_c1` lease — NEVER pushing the unjudged `unjudged_head`!
+    std::fs::write(
+        tree1.join("change.txt"),
+        "engine-revised judged commit c1\n",
+    )
+    .unwrap();
     git.run(&tree1, &["add", "change.txt"]).unwrap();
-    git.run(&tree1, &["commit", "--amend", "-m", "amended c1"])
+    git.run(&tree1, &["commit", "--amend", "-m", "revised judged c1"])
         .unwrap();
-    let amended_c1 = git.rev_parse(&tree1, "HEAD").unwrap();
-    assert_ne!(amended_c1, pushed_c1);
+    let rewritten_c1 = git.rev_parse(&tree1, "HEAD").unwrap();
+    assert_ne!(rewritten_c1, pushed_c1);
+    let edit_node = NodePath::parse("edit").unwrap();
+    engine
+        .store_arc()
+        .append_next_batch(
+            &run1.id,
+            Timestamp::from_millis(1_750_000_001_000),
+            vec![(
+                Actor::engine(),
+                EventBody::CommitRecorded {
+                    sha: rewritten_c1.clone(),
+                    node: edit_node.clone(),
+                    task: None,
+                    step: StepId::derive(&edit_node, 2, None, StepKind::Commit, 1),
+                },
+            )],
+        )
+        .unwrap();
+    // Plant an unjudged manual commit on top of `rewritten_c1` in the worktree.
+    std::fs::write(tree1.join("unjudged.txt"), "must not be pushed\n").unwrap();
+    let unjudged_head = git
+        .commit_all(&tree1, "unjudged manual commit")
+        .unwrap()
+        .unwrap();
+    assert_ne!(unjudged_head, rewritten_c1);
 
     forge.set_fail_open(false);
     let open_dec1 = engine
@@ -1080,8 +1128,15 @@ async fn pr_push_recovers_lease_before_pr_opened_and_refuses_foreign_tip() {
     assert_eq!(
         git.rev_parse(&bare_remote, &format!("refs/heads/{branch1}"))
             .unwrap(),
-        amended_c1,
-        "remote branch must hold the amended commit after pinned force-with-lease push"
+        rewritten_c1,
+        "remote branch must hold strictly the judged commit, never the unjudged worktree HEAD"
+    );
+    assert_eq!(
+        engine
+            .last_pushed_sha_for_run(&run1.id, &branch1)
+            .as_deref(),
+        Some(rewritten_c1.as_str()),
+        "pushed-refs.json must advance to the newly pushed judged commit SHA"
     );
 
     // Case 2: Simulated crash right between git push and sidecar persistence (`pushed-refs.json`
@@ -1119,13 +1174,29 @@ async fn pr_push_recovers_lease_before_pr_opened_and_refuses_foreign_tip() {
     engine_restarted.set_provider_factory(Arc::new(|_| Box::new(CommitOnceProvider)));
     std::fs::write(
         tree2.join("change.txt"),
-        "amended after simulated sidecar crash\n",
+        "engine-revised commit after simulated sidecar crash\n",
     )
     .unwrap();
     git.run(&tree2, &["add", "change.txt"]).unwrap();
-    git.run(&tree2, &["commit", "--amend", "-m", "amended c2"])
+    git.run(&tree2, &["commit", "--amend", "-m", "revised judged c2"])
         .unwrap();
-    let amended_c2 = git.rev_parse(&tree2, "HEAD").unwrap();
+    let rewritten_c2 = git.rev_parse(&tree2, "HEAD").unwrap();
+    engine_restarted
+        .store_arc()
+        .append_next_batch(
+            &run2.id,
+            Timestamp::from_millis(1_750_000_002_000),
+            vec![(
+                Actor::engine(),
+                EventBody::CommitRecorded {
+                    sha: rewritten_c2.clone(),
+                    node: edit_node.clone(),
+                    task: None,
+                    step: StepId::derive(&edit_node, 2, None, StepKind::Commit, 1),
+                },
+            )],
+        )
+        .unwrap();
     forge.set_fail_open(false);
     let open_dec2 = engine_restarted
         .fold_run_state(&run2.id)
@@ -1158,7 +1229,13 @@ async fn pr_push_recovers_lease_before_pr_opened_and_refuses_foreign_tip() {
     assert_eq!(
         git.rev_parse(&bare_remote, &format!("refs/heads/{branch2}"))
             .unwrap(),
-        amended_c2
+        rewritten_c2
+    );
+    assert_eq!(
+        engine_restarted
+            .last_pushed_sha_for_run(&run2.id, &branch2)
+            .as_deref(),
+        Some(rewritten_c2.as_str())
     );
 
     // Case 3: Foreign reviewer commit pushed to remote branch -> retry MUST FAIL CLOSED and
@@ -1197,10 +1274,27 @@ async fn pr_push_recovers_lease_before_pr_opened_and_refuses_foreign_tip() {
     git.run(&reviewer_clone, &["push", "origin", &branch3])
         .unwrap();
 
-    // Amend run3's worktree commit and retry: BOTH pinned lease AND ls-remote check must refuse.
+    // Record a revised judged commit on run3 and retry: BOTH pinned lease AND ls-remote check must refuse.
     std::fs::write(tree3.join("change.txt"), "rewritten local commit\n").unwrap();
     git.run(&tree3, &["add", "change.txt"]).unwrap();
-    git.run(&tree3, &["commit", "--amend", "-m", "amended c3"])
+    git.run(&tree3, &["commit", "--amend", "-m", "revised judged c3"])
+        .unwrap();
+    let rewritten_c3 = git.rev_parse(&tree3, "HEAD").unwrap();
+    engine_restarted
+        .store_arc()
+        .append_next_batch(
+            &run3.id,
+            Timestamp::from_millis(1_750_000_003_000),
+            vec![(
+                Actor::engine(),
+                EventBody::CommitRecorded {
+                    sha: rewritten_c3,
+                    node: edit_node.clone(),
+                    task: None,
+                    step: StepId::derive(&edit_node, 2, None, StepKind::Commit, 1),
+                },
+            )],
+        )
         .unwrap();
     forge.set_fail_open(false);
     let open_dec3 = engine_restarted

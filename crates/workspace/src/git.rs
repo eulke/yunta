@@ -753,10 +753,28 @@ impl HermeticGit {
         expected_remote_sha: Option<&str>,
         auth: &RemoteGitAuth,
     ) -> Result<(), WorkspaceError> {
+        self.push_commit_with_auth(repo, remote, "HEAD", branch, expected_remote_sha, auth)
+    }
+
+    /// Pushes an exact validated `commit_ref` (such as a judged commit SHA or `"HEAD"`) to
+    /// `refs/heads/<branch>` on `remote` using hook-free authenticated remote git.
+    ///
+    /// Pushing an explicit judged commit SHA ensures an unjudged manual commit or amend in the
+    /// worktree can never be pushed in place of the verified commit named in the run receipt.
+    pub fn push_commit_with_auth(
+        &self,
+        repo: &Path,
+        remote: &str,
+        commit_ref: &str,
+        branch: &str,
+        expected_remote_sha: Option<&str>,
+        auth: &RemoteGitAuth,
+    ) -> Result<(), WorkspaceError> {
+        validate_git_rev_arg(commit_ref)?;
         validate_branch_name(branch)?;
         validate_remote_name(remote)?;
         let effective_auth = self.filter_auth_for_remote(repo, remote, true, auth);
-        let refspec = format!("HEAD:refs/heads/{branch}");
+        let refspec = format!("{commit_ref}:refs/heads/{branch}");
         if let Some(expected_sha) = expected_remote_sha.map(str::trim).filter(|s| !s.is_empty()) {
             validate_git_rev_arg(expected_sha)?;
             let lease_arg = format!("--force-with-lease=refs/heads/{branch}:{expected_sha}");
@@ -1476,6 +1494,32 @@ mod tests {
         let file = filter_auth_for_url("/tmp/bare.git", &auth);
         assert!(file.https_token.is_none());
         assert!(file.ssh_auth_sock.is_none());
+
+        // IPv6 host matching normalizes optional brackets across bare and bracketed allowlists,
+        // allowing loopback HTTP and HTTPS while still rejecting plaintext non-loopback HTTP.
+        let ipv6_bare_auth = RemoteGitAuth {
+            https_token: Some("ghp_v6_tok".to_string()),
+            ssh_auth_sock: None,
+            git_ssh_command: None,
+            token_hosts: vec!["::1".to_string(), "2001:db8::1".to_string()],
+        };
+        let ipv6_bracketed_auth = RemoteGitAuth {
+            https_token: Some("ghp_v6_tok".to_string()),
+            ssh_auth_sock: None,
+            git_ssh_command: None,
+            token_hosts: vec!["[::1]".to_string(), "[2001:db8::1]".to_string()],
+        };
+        for v6_auth in [&ipv6_bare_auth, &ipv6_bracketed_auth] {
+            let lo = filter_auth_for_url("http://[::1]:8080/repo.git", v6_auth);
+            assert_eq!(lo.https_token.as_deref(), Some("ghp_v6_tok"));
+            let https_v6 = filter_auth_for_url("https://[2001:db8::1]/org/repo.git", v6_auth);
+            assert_eq!(https_v6.https_token.as_deref(), Some("ghp_v6_tok"));
+            let plain_v6 = filter_auth_for_url("http://[2001:db8::1]/org/repo.git", v6_auth);
+            assert!(
+                plain_v6.https_token.is_none(),
+                "plaintext non-loopback IPv6 HTTP must never receive token"
+            );
+        }
 
         // Verify initial push + amended re-push via `--force-with-lease` against a local bare remote.
         let tmp = tempfile::tempdir().unwrap();

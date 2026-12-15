@@ -1505,7 +1505,9 @@ impl Engine {
                 }
                 _ => None,
             })?;
-        self.record_run_pushed_sha(run_id, branch, &sha);
+        if let Ok(mut m) = self.run_pushed_shas.lock() {
+            m.insert((run_id.clone(), branch.to_string()), sha.clone());
+        }
         Some(sha)
     }
 

@@ -1379,33 +1379,29 @@ pub async fn execute_open_pull_request(
             // on a never-pushed branch this returns `None` (strict fast-forward push), while
             // after a prior push followed by a forge failure or daemon restart before
             // `PullRequestOpened` it recovers the exact persisted lease from `pushed-refs.json`.
+            // Push strictly the judged `head_commit` SHA (never ambient worktree `HEAD`) so
+            // an unjudged manual amend can never reach the remote under a verified receipt.
             let expected_remote_sha = engine.last_pushed_sha_for_run(run_id, &head_branch);
             let remote_auth = engine.remote_git_auth();
             let git_push = engine.workspace().git().clone();
             let tree_push = tree.clone();
             let remote_push = remote.clone();
+            let commit_push = head_commit.clone();
             let branch_push = head_branch.clone();
             let expected_push = expected_remote_sha.clone();
             let auth_push = remote_auth.clone();
-            let (mut push_res, actual_head_sha) = tokio::task::spawn_blocking(move || {
-                let res = git_push.push_branch_with_auth(
+            let mut push_res = tokio::task::spawn_blocking(move || {
+                git_push.push_commit_with_auth(
                     &tree_push,
                     &remote_push,
+                    &commit_push,
                     &branch_push,
                     expected_push.as_deref(),
                     &auth_push,
-                );
-                let pushed_head = if res.is_ok() {
-                    git_push.rev_parse(&tree_push, "HEAD").ok()
-                } else {
-                    None
-                };
-                (res, pushed_head)
+                )
             })
             .await
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))?;
-
-            let mut pushed_sha = actual_head_sha;
 
             // Crash-recovery fallback: if a push hit a stale-lease or non-fast-forward refusal
             // and the remote branch tip is an exact commit authored by THIS run (meaning a prior
@@ -1433,30 +1429,24 @@ pub async fn execute_open_pull_request(
                         let git_retry = engine.workspace().git().clone();
                         let tree_retry = tree.clone();
                         let remote_retry = remote.clone();
+                        let commit_retry = head_commit.clone();
                         let branch_retry = head_branch.clone();
                         let tip_for_retry = tip_sha.clone();
                         let auth_retry = remote_auth;
-                        let (retry_res, retry_head) = tokio::task::spawn_blocking(move || {
-                            let res = git_retry.push_branch_with_auth(
+                        push_res = tokio::task::spawn_blocking(move || {
+                            git_retry.push_commit_with_auth(
                                 &tree_retry,
                                 &remote_retry,
+                                &commit_retry,
                                 &branch_retry,
                                 Some(&tip_for_retry),
                                 &auth_retry,
-                            );
-                            let head = if res.is_ok() {
-                                git_retry.rev_parse(&tree_retry, "HEAD").ok()
-                            } else {
-                                None
-                            };
-                            (res, head)
+                            )
                         })
                         .await
                         .map_err(|e| {
                             ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string())
                         })?;
-                        push_res = retry_res;
-                        pushed_sha = retry_head;
                     }
                 }
             }
@@ -1478,8 +1468,7 @@ pub async fn execute_open_pull_request(
                 )?;
                 return Ok(());
             }
-            let recorded_sha = pushed_sha.as_deref().unwrap_or(head_commit.as_str());
-            engine.record_run_pushed_sha(run_id, &head_branch, recorded_sha);
+            engine.record_run_pushed_sha(run_id, &head_branch, &head_commit);
         }
     }
 
