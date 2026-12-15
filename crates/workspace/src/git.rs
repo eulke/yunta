@@ -660,10 +660,34 @@ impl HermeticGit {
             &RemoteGitAuth::default(),
             Some(2),
         )?;
-        Ok(check
+        if check
             .stdout
             .lines()
-            .any(|line| line.ends_with(": leftover conflict marker")))
+            .any(|line| line.ends_with(": leftover conflict marker"))
+        {
+            return Ok(true);
+        }
+        // A rename can change the marker width that Git checks. Inspect
+        // newly added blocks with the original merge label as well.
+        let patch = self.run(
+            tree,
+            &[
+                "diff",
+                "--cached",
+                "--no-renames",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "-U0",
+                "-G^<+ HEAD",
+                "HEAD",
+                "--",
+            ],
+        )?;
+        Ok(patch
+            .stdout
+            .split("\ndiff --git ")
+            .any(|file| Self::added_merge_block(file, "+")))
     }
 
     /// Only a marker block added against both regular-file parents can
@@ -701,19 +725,20 @@ impl HermeticGit {
                 path,
             ],
         )?;
-        let mut added = diff
-            .stdout
-            .lines()
-            .filter_map(|line| line.strip_prefix("++"));
-        let Some(open) = added
-            .find(|line| line.starts_with('<') && line.trim_start_matches('<').starts_with(' '))
-        else {
-            return Ok(false);
+        Ok(Self::added_merge_block(&diff.stdout, "++"))
+    }
+
+    fn added_merge_block(patch: &str, prefix: &str) -> bool {
+        let mut added = patch.lines().filter_map(|line| line.strip_prefix(prefix));
+        let Some(open) = added.find(|line| {
+            line.starts_with('<') && line.trim_start_matches('<').starts_with(" HEAD")
+        }) else {
+            return false;
         };
         let width = open.bytes().take_while(|b| *b == b'<').count();
         let divider = "=".repeat(width);
         let close = format!("{} ", ">".repeat(width));
-        Ok(added.any(|line| line == divider) && added.any(|line| line.starts_with(&close)))
+        added.any(|line| line == divider) && added.any(|line| line.starts_with(&close))
     }
 
     /// Cherry-picks `commit` onto `tree`. On conflict, aborts cleanly and returns `MergeConflict`.

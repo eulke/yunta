@@ -1476,12 +1476,10 @@ mod tests {
             );
             assert_eq!(wm.git.rev_parse(&tree, "HEAD").unwrap(), base);
         }
-        for name in ["hello.txt", "shared.txt"] {
-            std::fs::write(tree.join(name), "resolved  \n").unwrap();
-        }
-        // A mixed reset can leave a renamed conflict file untracked until staging.
+        // Renaming the actual block changes the applicable marker width from ten to seven.
         let renamed = tree.join("renamed.txt");
-        std::fs::write(&renamed, "<<<<<<< HEAD\nA\n=======\nB\n>>>>>>> sibling\n").unwrap();
+        std::fs::rename(tree.join("shared.txt"), &renamed).unwrap();
+        std::fs::write(tree.join("hello.txt"), "resolved  \n").unwrap();
         assert!(matches!(
             wm.engine_commit_excluding(&tree, "run", "task", "Renamed", &BTreeSet::new(), true),
             Err(WorkspaceError::ConflictMarkers)
