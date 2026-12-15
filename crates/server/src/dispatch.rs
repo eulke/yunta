@@ -3192,15 +3192,10 @@ impl Dispatcher {
                         // layer, including fallback-only runners).
                         for (runner_name, runner) in &report.effective.runners {
                             if let Some(ref effort) = runner.effort {
-                                let known_cli = report
-                                    .effective
-                                    .providers
-                                    .get(&runner.provider)
-                                    .and_then(|p| p.cli);
                                 if let Err((message, fix)) =
                                     yunta_domain::config::validate_runner_effort(
                                         runner.provider.as_str(),
-                                        known_cli,
+                                        report.effective.providers.get(&runner.provider),
                                         effort,
                                     )
                                 {
@@ -5352,7 +5347,12 @@ impl Dispatcher {
                 .as_ref()
                 .map(|r| r.as_str().to_string())
                 .or_else(|| cfg.runners.keys().next().map(|r| r.as_str().to_string()))
-                .unwrap_or_else(|| "claude".to_string());
+                .unwrap_or_else(|| {
+                    yunta_domain::config::KnownCli::DEFAULT
+                        .profile()
+                        .id
+                        .to_string()
+                });
 
             for node in wf.nodes.values() {
                 match &node.kind {

@@ -10,7 +10,7 @@
 //!   [`OrgPolicy::network_hosts_deny`].
 //! - Antigravity / ACP never spawns unrequested `session/new` probes; it reports models
 //!   passively from real confined sessions.
-//! - Claude reports its rolling aliases (`sonnet`, `opus`, `haiku`) with zero subprocess
+//! - Providers with rolling aliases report their declared families with zero subprocess
 //!   spawns plus any concrete default model observed from live sessions.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::StreamExt;
 use serde_json::{json, Value};
+use yunta_domain::config::KnownCli;
 use yunta_domain::policy::{NetworkCeiling, OrgPolicy};
 use yunta_sandbox::confinement::{
     canonicalize_best_effort, wrap_command, Confinement, Network, ResourceLimits,
@@ -43,13 +44,6 @@ pub const MODEL_DISCOVERY_CACHE_TTL_SECS: u64 = 300;
 
 /// 30 s negative cache TTL dampens spawn storms after a failed probe while recovering promptly once a user installs or logs into Codex.
 pub const MODEL_DISCOVERY_NEG_CACHE_TTL_SECS: u64 = 30;
-
-/// Built-in Codex API and OAuth hostnames permitted when confined discovery needs network egress.
-pub const CODEX_BUILTIN_DISCOVERY_HOSTS: &[&str] =
-    &["chatgpt.com", "api.openai.com", "auth.openai.com"];
-
-/// Built-in rolling model aliases supported by Claude Code without probing the host binary.
-pub use yunta_domain::config::CLAUDE_ROLLING_ALIASES;
 
 /// 256 KiB read cap bounds host config parsing during discovery while remaining well above real `~/.codex/config.toml` files.
 const MAX_CODEX_CONFIG_BYTES: usize = 256 * 1024;
@@ -104,9 +98,7 @@ pub enum DiscoverySource {
 /// Discovered model capabilities and catalog for one provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredProviderModels {
-    pub provider: String,
     pub source: DiscoverySource,
-    pub supports_auto: bool,
     pub default_model: Option<String>,
     pub models: Vec<String>,
     pub note: Option<String>,
@@ -512,7 +504,9 @@ pub fn allowed_codex_discovery_hosts(
     policy: Option<&OrgPolicy>,
     gateway_host: Option<&str>,
 ) -> Vec<String> {
-    let mut allowed: BTreeSet<String> = CODEX_BUILTIN_DISCOVERY_HOSTS
+    let mut allowed: BTreeSet<String> = KnownCli::Codex
+        .profile()
+        .hosts
         .iter()
         .map(|h| normalize_hostname(h))
         .collect();
@@ -546,59 +540,44 @@ pub fn allowed_codex_discovery_hosts(
     allowed.into_iter().collect()
 }
 
-/// Builds the static rolling-alias model catalog for Claude Code (zero subprocess spawns),
-/// attaching `observed_default` when a live session has reported its concrete resolved model.
-#[must_use]
-pub fn claude_model_catalog(observed_default: Option<String>) -> DiscoveredProviderModels {
-    claude_model_catalog_for("claude", observed_default)
+/// The live probe runs only for its registered executable under its canonical name.
+pub fn codex_probe_profile(
+    provider: &str,
+    cli: Option<KnownCli>,
+) -> Option<&'static yunta_provider_catalog::CliProfile> {
+    let profile = cli?.profile();
+    (profile.id == provider
+        && profile.discovery == yunta_provider_catalog::Discovery::CodexAppServer)
+        .then_some(profile)
 }
 
-/// Builds the static rolling-alias model catalog for a Claude-backed provider ID (zero subprocess spawns).
-#[must_use]
-pub fn claude_model_catalog_for(
-    provider: &str,
-    observed_default: Option<String>,
+/// Passive discovery never launches a configured command. Family names come
+/// from the same profile that classifies runner selections.
+pub fn passive_catalog(
+    cli: Option<KnownCli>,
+    (default_model, mut models): (Option<String>, Vec<String>),
 ) -> DiscoveredProviderModels {
-    DiscoveredProviderModels {
-        provider: provider.to_string(),
-        source: DiscoverySource::RollingAliases,
-        supports_auto: true,
-        default_model: observed_default,
-        models: CLAUDE_ROLLING_ALIASES
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect(),
-        note: None,
-    }
-}
-
-/// Builds the passive model catalog for an ACP provider (such as Antigravity), reporting
-/// [`DiscoverySource::Observed`] once a real confined session has reported models or
-/// [`DiscoverySource::Unavailable`] with an explanatory note beforehand.
-#[must_use]
-pub fn acp_model_catalog(
-    provider: &str,
-    observed_default: Option<String>,
-    observed_models: Vec<String>,
-) -> DiscoveredProviderModels {
-    if !observed_models.is_empty() || observed_default.is_some() {
-        DiscoveredProviderModels {
-            provider: provider.to_string(),
-            source: DiscoverySource::Observed,
-            supports_auto: true,
-            default_model: observed_default,
-            models: observed_models,
-            note: None,
-        }
+    let families = cli.map_or(&[][..], |c| c.profile().families());
+    let (source, note) = if !families.is_empty() {
+        models = families.iter().map(|s| (*s).to_string()).collect();
+        (DiscoverySource::RollingAliases, None)
+    } else if default_model.is_some() || !models.is_empty() {
+        (DiscoverySource::Observed, None)
     } else {
-        DiscoveredProviderModels {
-            provider: provider.to_string(),
-            source: DiscoverySource::Unavailable,
-            supports_auto: true,
-            default_model: None,
-            models: Vec::new(),
-            note: Some("models are observed automatically when an ACP session opens".to_string()),
-        }
+        let note = if cli.is_some_and(|c| {
+            c.profile().discovery == yunta_provider_catalog::Discovery::CodexAppServer
+        }) {
+            "models are observed automatically when a Codex session opens"
+        } else {
+            "models are observed automatically when an ACP session opens"
+        };
+        (DiscoverySource::Unavailable, Some(note.to_string()))
+    };
+    DiscoveredProviderModels {
+        source,
+        default_model,
+        models,
+        note,
     }
 }
 
@@ -627,9 +606,7 @@ pub async fn discover_codex_models_confined(
             Ok(Ok(_)) => unreachable!(),
         };
         return DiscoveredProviderModels {
-            provider: "codex".to_string(),
             source: DiscoverySource::Unavailable,
-            supports_auto: true,
             default_model: None,
             models: Vec::new(),
             note: Some(note),
@@ -654,9 +631,7 @@ pub async fn discover_codex_models_confined(
     match offline_res {
         Ok((models, default_model)) if !models.is_empty() => {
             return DiscoveredProviderModels {
-                provider: "codex".to_string(),
                 source: DiscoverySource::Live,
-                supports_auto: true,
                 default_model,
                 models,
                 note: None,
@@ -665,9 +640,7 @@ pub async fn discover_codex_models_confined(
         Ok(_) => {}
         Err(CodexProbeError::ConfinementUnavailable(offline_err)) => {
             return DiscoveredProviderModels {
-                provider: "codex".to_string(),
                 source: DiscoverySource::Unavailable,
-                supports_auto: true,
                 default_model: None,
                 models: Vec::new(),
                 note: Some(offline_err),
@@ -675,9 +648,7 @@ pub async fn discover_codex_models_confined(
         }
         Err(CodexProbeError::ProbeFailed(offline_err)) if allowed_hosts.is_empty() => {
             return DiscoveredProviderModels {
-                provider: "codex".to_string(),
                 source: DiscoverySource::Unavailable,
-                supports_auto: true,
                 default_model: None,
                 models: Vec::new(),
                 note: Some(offline_err),
@@ -689,9 +660,7 @@ pub async fn discover_codex_models_confined(
     // 2. Confined EgressProxy fallback restricted strictly to policy-filtered Codex hosts.
     if allowed_hosts.is_empty() {
         return DiscoveredProviderModels {
-            provider: "codex".to_string(),
             source: DiscoverySource::Unavailable,
-            supports_auto: true,
             default_model: None,
             models: Vec::new(),
             note: Some(
@@ -704,9 +673,7 @@ pub async fn discover_codex_models_confined(
         Ok(tok) => tok,
         Err(err) => {
             return DiscoveredProviderModels {
-                provider: "codex".to_string(),
                 source: DiscoverySource::Unavailable,
-                supports_auto: true,
                 default_model: None,
                 models: Vec::new(),
                 note: Some(err),
@@ -728,9 +695,7 @@ pub async fn discover_codex_models_confined(
         Ok(p) => p,
         Err(err) => {
             return DiscoveredProviderModels {
-                provider: "codex".to_string(),
                 source: DiscoverySource::Unavailable,
-                supports_auto: true,
                 default_model: None,
                 models: Vec::new(),
                 note: Some(format!(
@@ -758,25 +723,19 @@ pub async fn discover_codex_models_confined(
 
     match online_res {
         Ok((models, default_model)) if !models.is_empty() => DiscoveredProviderModels {
-            provider: "codex".to_string(),
             source: DiscoverySource::Live,
-            supports_auto: true,
             default_model,
             models,
             note: None,
         },
         Ok(_) => DiscoveredProviderModels {
-            provider: "codex".to_string(),
             source: DiscoverySource::Unavailable,
-            supports_auto: true,
             default_model: None,
             models: Vec::new(),
             note: Some("codex returned an empty model list".to_string()),
         },
         Err(err) => DiscoveredProviderModels {
-            provider: "codex".to_string(),
             source: DiscoverySource::Unavailable,
-            supports_auto: true,
             default_model: None,
             models: Vec::new(),
             note: Some(err.into_message()),
@@ -950,8 +909,12 @@ fn prepare_codex_discovery(input: &CodexDiscoveryInput) -> Result<PreparedCodexD
         }
         override_prog.clone()
     } else {
-        let resolved = resolve_provider_binary(Path::new("codex"), &input.path_var, &input.home)
-            .ok_or_else(|| "codex CLI binary not found on PATH".to_string())?;
+        let resolved = resolve_provider_binary(
+            Path::new(KnownCli::Codex.profile().binary),
+            &input.path_var,
+            &input.home,
+        )
+        .ok_or_else(|| "codex CLI binary not found on PATH".to_string())?;
         readable.push(resolved.launch_path.clone());
         readable.push(resolved.canonical_path.clone());
         readable
@@ -1249,14 +1212,8 @@ struct ObservedProviderModels {
     models: BTreeSet<String>,
 }
 
-fn canonical_provider_id(provider: &str) -> &str {
-    match provider {
-        "agy" => "antigravity",
-        other => other,
-    }
-}
-
-/// Process-wide in-memory TTL cache for confined discovery and passive live-session model observation.
+/// Cache keyed by the effective profile name. The caller resolves bare aliases
+/// with the session configuration so a named ACP profile stays independent.
 #[derive(Debug, Default)]
 pub struct ModelDiscoveryCache {
     live_cache: Mutex<BTreeMap<String, CachedDiscoveryEntry>>,
@@ -1284,7 +1241,7 @@ impl ModelDiscoveryCache {
         let Ok(mut guard) = self.observed.lock() else {
             return;
         };
-        let key = canonical_provider_id(provider).to_string();
+        let key = provider.to_string();
         let entry = guard.entry(key).or_default();
         if let Some(m) = resolved_model.map(str::trim).filter(|s| !s.is_empty()) {
             if is_auto {
@@ -1303,12 +1260,11 @@ impl ModelDiscoveryCache {
     /// Returns passively observed `(default_model, sorted_models)` for `provider`.
     #[must_use]
     pub fn observed_for(&self, provider: &str) -> (Option<String>, Vec<String>) {
-        let key = canonical_provider_id(provider);
         self.observed
             .lock()
             .ok()
             .and_then(|g| {
-                g.get(key)
+                g.get(provider)
                     .map(|o| (o.default_model.clone(), o.models.iter().cloned().collect()))
             })
             .unwrap_or_else(|| (None, Vec::new()))
@@ -1333,9 +1289,8 @@ impl ModelDiscoveryCache {
         current_fp: Option<&BinaryFingerprint>,
         now: Instant,
     ) -> Option<DiscoveredProviderModels> {
-        let key = canonical_provider_id(provider);
         let guard = self.live_cache.lock().ok()?;
-        let entry = guard.get(key)?;
+        let entry = guard.get(provider)?;
         if entry.fingerprint.as_ref() != current_fp {
             return None;
         }
@@ -1353,11 +1308,10 @@ impl ModelDiscoveryCache {
     /// Returns any previously cached live-discovery entry (even if expired) without spawning a probe.
     #[must_use]
     pub fn get_cached_any(&self, provider: &str) -> Option<DiscoveredProviderModels> {
-        let key = canonical_provider_id(provider);
         self.live_cache
             .lock()
             .ok()
-            .and_then(|g| g.get(key).map(|e| e.catalog.clone()))
+            .and_then(|g| g.get(provider).map(|e| e.catalog.clone()))
     }
 
     /// Stores a live-discovery result (positive or negative) keyed by `provider` and `fingerprint`.
@@ -1378,7 +1332,7 @@ impl ModelDiscoveryCache {
         catalog: DiscoveredProviderModels,
         now: Instant,
     ) {
-        let key = canonical_provider_id(provider).to_string();
+        let key = provider.to_string();
         let is_negative = catalog.source == DiscoverySource::Unavailable;
         if let Ok(mut guard) = self.live_cache.lock() {
             guard.insert(
@@ -1790,9 +1744,7 @@ base_url = "https://meta.internal./api"
         };
 
         let live = DiscoveredProviderModels {
-            provider: "codex".to_string(),
             source: DiscoverySource::Live,
-            supports_auto: true,
             default_model: Some("gpt-5.4-codex".to_string()),
             models: vec!["gpt-5.4-codex".to_string()],
             note: None,
@@ -1818,9 +1770,7 @@ base_url = "https://meta.internal./api"
         );
 
         let neg = DiscoveredProviderModels {
-            provider: "codex".to_string(),
             source: DiscoverySource::Unavailable,
-            supports_auto: true,
             default_model: None,
             models: Vec::new(),
             note: Some("failed".to_string()),
@@ -1842,10 +1792,12 @@ base_url = "https://meta.internal./api"
             .is_none());
 
         // Pinned sessions add to observed models without overwriting observed automatic default.
-        cache.record_observed("agy", Some("gemini-pro-auto"), true, &[]);
+        cache.record_observed("agy", Some("custom-agent"), true, &[]);
+        cache.record_observed("antigravity", Some("gemini-pro-auto"), true, &[]);
         cache.record_observed("antigravity", Some("gemini-pinned-special"), false, &[]);
         let (def, models) = cache.observed_for("antigravity");
         assert_eq!(def.as_deref(), Some("gemini-pro-auto"));
+        assert!(!models.contains(&"custom-agent".to_string()));
         assert!(models.contains(&"gemini-pro-auto".to_string()));
         assert!(models.contains(&"gemini-pinned-special".to_string()));
     }

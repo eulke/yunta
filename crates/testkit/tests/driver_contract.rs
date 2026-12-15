@@ -17,10 +17,7 @@ mod unix_driver_contract {
     use std::sync::{Arc, OnceLock};
 
     use tempfile::TempDir;
-    use yunta_providers::declaration::{
-        antigravity_declaration, claude_declaration, codex_declaration, ProviderDeclaration,
-        ProviderKind,
-    };
+    use yunta_providers::declaration::{builtin_declarations, ProviderDeclaration, ProviderKind};
     use yunta_providers::driver_for_kind;
     use yunta_providers::port::{
         DefaultPolicyBroker, PermissionDecision, Session, SessionEnd, SessionEvent,
@@ -70,11 +67,10 @@ mod unix_driver_contract {
     }
 
     fn declaration_for_kind(kind: ProviderKind) -> ProviderDeclaration {
-        match kind {
-            ProviderKind::Claude => claude_declaration(),
-            ProviderKind::Codex => codex_declaration(),
-            ProviderKind::Acp => antigravity_declaration(),
-        }
+        builtin_declarations()
+            .into_iter()
+            .find(|decl| decl.kind == kind)
+            .expect("driver has a registered provider")
     }
 
     struct Harness {

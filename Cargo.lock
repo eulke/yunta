@@ -7166,6 +7166,7 @@ dependencies = [
  "ulid",
  "url",
  "yaml-edit",
+ "yunta-provider-catalog",
 ]
 
 [[package]]
@@ -7286,6 +7287,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "yunta-provider-catalog"
+version = "0.1.0"
+dependencies = [
+ "schemars 1.2.3",
+ "serde",
+]
+
+[[package]]
 name = "yunta-providers"
 version = "0.1.0"
 dependencies = [
@@ -7305,6 +7314,7 @@ dependencies = [
  "toml",
  "url",
  "yunta-domain",
+ "yunta-provider-catalog",
  "yunta-sandbox",
 ]
 

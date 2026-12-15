@@ -55,9 +55,10 @@ use yunta_protocol::views::{
     ProjectInitView, ProviderModelCatalogView, ProviderStatusView, RemediationAction, RunView,
     StatsView, VerifyReport, VoiceMessage,
 };
+use yunta_providers::declaration::ProviderDeclaration;
 use yunta_providers::discovery::{
-    acp_model_catalog, binary_fingerprint, claude_model_catalog, claude_model_catalog_for,
-    discover_codex_models_confined, CodexDiscoveryInput, DiscoverySource, ModelDiscoveryCache,
+    binary_fingerprint, discover_codex_models_confined, passive_catalog, CodexDiscoveryInput,
+    DiscoverySource, ModelDiscoveryCache,
 };
 use yunta_sandbox::compose::{
     ComposeBackend, ComposeEnvManager, ProvisionedEnvironment, TeardownReport,
@@ -153,7 +154,12 @@ fn validated_run_inputs(
 /// Shared project advisory for preflight and migration previews.
 #[must_use]
 pub fn starter_pin_warning(runners: &str) -> String {
-    format!("Fixed pins in .yunta/config.yaml match a starter template: {runners}. Keep intentional pins. Claude aliases haiku, sonnet and opus follow the latest in each family. Review with yunta migrate. To switch all matching project pins to auto (provider default), run yunta migrate --apply --id config.project.auto_models or use Settings > Apply migration.")
+    let families = KnownCli::ALL
+        .iter()
+        .flat_map(|cli| cli.profile().families().iter().copied())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("Fixed pins in .yunta/config.yaml match a starter template: {runners}. Keep intentional pins. Model aliases {families} follow the latest in each family. Review with yunta migrate. To switch all matching project pins to auto (provider default), run yunta migrate --apply --id config.project.auto_models or use Settings > Apply migration.")
 }
 
 /// Load outcome for one configuration layer (`machine`, `person`, or `project`).
@@ -3660,15 +3666,16 @@ impl Engine {
 
     /// Records a concrete resolved model and optional available model list observed passively
     /// from a live confined provider session.
-    pub fn record_observed_provider_models(
+    pub(crate) fn record_observed_provider_models(
         &self,
-        provider: &str,
+        config: &Config,
+        provider: &yunta_domain::id::ProviderId,
         resolved_model: Option<&str>,
         is_auto: bool,
         available_models: &[String],
     ) {
         self.model_discovery_cache.record_observed(
-            provider,
+            provider_key(config, provider),
             resolved_model,
             is_auto,
             available_models,
@@ -3704,158 +3711,93 @@ impl Engine {
                 .ok()
         });
 
-        let mut provider_ids: Vec<String> = yunta_providers::declaration::builtin_declarations()
-            .into_iter()
-            .map(|d| d.id)
-            .collect();
-        for custom in cfg.providers.keys() {
-            if !provider_ids.iter().any(|id| id == custom.as_str()) {
-                provider_ids.push(custom.as_str().to_string());
-            }
-        }
-
-        let mut out = Vec::with_capacity(provider_ids.len());
-        for provider_id in provider_ids {
-            let discovered = match provider_id.as_str() {
-                "claude" => {
-                    let (obs_default, _) = self.model_discovery_cache.observed_for("claude");
-                    claude_model_catalog(obs_default)
-                }
-                "codex" => {
-                    let fp = binary_fingerprint(Path::new("codex"), &path_var);
-                    if let Some(cached) = self.model_discovery_cache.get_live("codex", fp.as_ref())
+        let mut out = Vec::new();
+        for binding in provider_bindings(&cfg) {
+            let provider_id = binding.id;
+            let passive = || {
+                passive_catalog(
+                    binding.cli,
+                    self.model_discovery_cache.observed_for(provider_id),
+                )
+            };
+            let codex = yunta_providers::discovery::codex_probe_profile(provider_id, binding.cli);
+            // Never run a profile override as a live discovery probe.
+            let discovered = if let Some(codex) = codex.filter(|_| {
+                binding
+                    .configured
+                    .is_none_or(|p| p.launch_command().is_empty())
+            }) {
+                let fp = binary_fingerprint(Path::new(codex.binary), &path_var);
+                if let Some(cached) = self
+                    .model_discovery_cache
+                    .get_live(provider_id, fp.as_ref())
+                {
+                    cached
+                } else if !allow_live_probe {
+                    self.model_discovery_cache.get_cached_any(provider_id).unwrap_or_else(|| {
+                        let mut catalog = passive();
+                        if catalog.source == DiscoverySource::Unavailable {
+                            catalog.note = Some("live Codex discovery is cached on demand by local or admin callers".to_string());
+                        }
+                        catalog
+                    })
+                } else {
+                    // Serialize concurrent live Codex probes so cold-cache bursts share one spawn.
+                    let _probe_guard = self.codex_discovery_lock.lock().await;
+                    let fresh_fp = binary_fingerprint(Path::new(codex.binary), &path_var);
+                    if let Some(cached) = self
+                        .model_discovery_cache
+                        .get_live(provider_id, fresh_fp.as_ref())
                     {
                         cached
-                    } else if !allow_live_probe {
-                        if let Some(any_cached) = self.model_discovery_cache.get_cached_any("codex")
-                        {
-                            any_cached
-                        } else {
-                            let (obs_default, obs_models) =
-                                self.model_discovery_cache.observed_for("codex");
-                            if obs_default.is_some() || !obs_models.is_empty() {
-                                yunta_providers::discovery::DiscoveredProviderModels {
-                                    provider: "codex".to_string(),
-                                    source: DiscoverySource::Observed,
-                                    supports_auto: true,
-                                    default_model: obs_default,
-                                    models: obs_models,
-                                    note: None,
-                                }
-                            } else {
-                                yunta_providers::discovery::DiscoveredProviderModels {
-                                    provider: "codex".to_string(),
-                                    source: DiscoverySource::Unavailable,
-                                    supports_auto: true,
-                                    default_model: None,
-                                    models: Vec::new(),
-                                    note: Some(
-                                        "live Codex discovery is cached on demand by local or admin callers"
-                                            .to_string(),
-                                    ),
-                                }
-                            }
-                        }
+                    } else if fresh_fp.is_none() {
+                        let unavailable = yunta_providers::discovery::DiscoveredProviderModels {
+                            source: DiscoverySource::Unavailable,
+                            default_model: None,
+                            models: Vec::new(),
+                            note: Some("codex CLI binary not found on PATH".to_string()),
+                        };
+                        self.model_discovery_cache.insert_live(
+                            provider_id,
+                            None,
+                            unavailable.clone(),
+                        );
+                        unavailable
                     } else {
-                        // Serialize concurrent live Codex probes so cold-cache bursts share one spawn.
-                        let _probe_guard = self.codex_discovery_lock.lock().await;
-                        let fresh_fp = binary_fingerprint(Path::new("codex"), &path_var);
-                        if let Some(cached) = self
-                            .model_discovery_cache
-                            .get_live("codex", fresh_fp.as_ref())
-                        {
-                            cached
-                        } else if fresh_fp.is_none() {
-                            let unavailable =
-                                yunta_providers::discovery::DiscoveredProviderModels {
-                                    provider: "codex".to_string(),
-                                    source: DiscoverySource::Unavailable,
-                                    supports_auto: true,
-                                    default_model: None,
-                                    models: Vec::new(),
-                                    note: Some("codex CLI binary not found on PATH".to_string()),
-                                };
-                            self.model_discovery_cache.insert_live(
-                                "codex",
-                                None,
-                                unavailable.clone(),
-                            );
-                            unavailable
-                        } else {
-                            let mut extra_unreadable: Vec<PathBuf> = vec![self.data_dir.clone()];
-                            for d in &cfg.permissions.read_deny {
-                                extra_unreadable.push(
-                                    crate::exec_loop::confinement::expand_home_path(d, &home),
-                                );
-                            }
-                            let extra_readable: Vec<PathBuf> = cfg
-                                .permissions
-                                .read_allow
-                                .iter()
-                                .filter(|a| !a.split(['/', '\\']).any(|seg| seg == ".."))
-                                .map(|a| crate::exec_loop::confinement::expand_home_path(a, &home))
-                                .filter(|p| p.is_absolute())
-                                .collect();
-                            let res = discover_codex_models_confined(CodexDiscoveryInput {
-                                home: home.clone(),
-                                path_var: path_var.clone(),
-                                program_override: None,
-                                extra_args: Vec::new(),
-                                extra_readable,
-                                extra_unreadable,
-                                helper_binary: crate::exec_loop::confinement::resolve_helper_binary(
-                                ),
-                                external_sandbox: self.external_sandbox,
-                                policy: self.active_policy(),
-                                gateway_host: gateway_host.clone(),
-                                upstream_proxy: upstream_proxy.clone(),
-                            })
-                            .await;
-                            self.model_discovery_cache
-                                .insert_live("codex", fresh_fp, res.clone());
-                            res
+                        let mut extra_unreadable: Vec<PathBuf> = vec![self.data_dir.clone()];
+                        for d in &cfg.permissions.read_deny {
+                            extra_unreadable
+                                .push(crate::exec_loop::confinement::expand_home_path(d, &home));
                         }
+                        let extra_readable: Vec<PathBuf> = cfg
+                            .permissions
+                            .read_allow
+                            .iter()
+                            .filter(|a| !a.split(['/', '\\']).any(|seg| seg == ".."))
+                            .map(|a| crate::exec_loop::confinement::expand_home_path(a, &home))
+                            .filter(|p| p.is_absolute())
+                            .collect();
+                        let res = discover_codex_models_confined(CodexDiscoveryInput {
+                            home: home.clone(),
+                            path_var: path_var.clone(),
+                            program_override: None,
+                            extra_args: Vec::new(),
+                            extra_readable,
+                            extra_unreadable,
+                            helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
+                            external_sandbox: self.external_sandbox,
+                            policy: self.active_policy(),
+                            gateway_host: gateway_host.clone(),
+                            upstream_proxy: upstream_proxy.clone(),
+                        })
+                        .await;
+                        self.model_discovery_cache
+                            .insert_live(provider_id, fresh_fp, res.clone());
+                        res
                     }
                 }
-                _ => {
-                    let custom_cli = cfg
-                        .providers
-                        .iter()
-                        .find(|(k, _)| k.as_str() == provider_id)
-                        .and_then(|(_, p)| p.cli);
-                    let (obs_default, obs_models) =
-                        self.model_discovery_cache.observed_for(&provider_id);
-                    match custom_cli {
-                        Some(KnownCli::Claude) => {
-                            claude_model_catalog_for(&provider_id, obs_default)
-                        }
-                        Some(KnownCli::Codex) => {
-                            if obs_default.is_some() || !obs_models.is_empty() {
-                                yunta_providers::discovery::DiscoveredProviderModels {
-                                    provider: provider_id.clone(),
-                                    source: DiscoverySource::Observed,
-                                    supports_auto: true,
-                                    default_model: obs_default,
-                                    models: obs_models,
-                                    note: None,
-                                }
-                            } else {
-                                yunta_providers::discovery::DiscoveredProviderModels {
-                                    provider: provider_id.clone(),
-                                    source: DiscoverySource::Unavailable,
-                                    supports_auto: true,
-                                    default_model: None,
-                                    models: Vec::new(),
-                                    note: Some(
-                                        "models are observed automatically when a Codex session opens"
-                                            .to_string(),
-                                    ),
-                                }
-                            }
-                        }
-                        _ => acp_model_catalog(&provider_id, obs_default, obs_models),
-                    }
-                }
+            } else {
+                passive()
             };
             let note = if is_remote {
                 sanitize_remote_discovery_note(discovered.note)
@@ -3863,14 +3805,14 @@ impl Engine {
                 discovered.note
             };
             out.push(ProviderModelCatalogView {
-                provider: discovered.provider,
+                provider: provider_id.to_string(),
                 source: match discovered.source {
                     DiscoverySource::Live => ModelDiscoverySource::Live,
                     DiscoverySource::Observed => ModelDiscoverySource::Observed,
                     DiscoverySource::RollingAliases => ModelDiscoverySource::RollingAliases,
                     DiscoverySource::Unavailable => ModelDiscoverySource::Unavailable,
                 },
-                supports_auto: discovered.supports_auto,
+                supports_auto: binding.cli.is_none_or(|cli| cli.profile().supports_auto),
                 default_model: discovered.default_model,
                 models: discovered.models,
                 note,
@@ -3891,7 +3833,7 @@ impl Engine {
         }
     }
 
-    /// Lists built-in CLI and configured ACP status summaries.
+    /// Lists built-in CLIs and configured profiles under their effective names.
     pub fn provider_statuses(&self) -> Vec<ProviderStatusView> {
         self.provider_statuses_for(&self.load_config_report().effective)
     }
@@ -3899,41 +3841,40 @@ impl Engine {
     /// Use the caller's scoped configuration so remote status omits personal runners.
     pub fn provider_statuses_for(&self, config: &Config) -> Vec<ProviderStatusView> {
         let available = self.provider_binary_lookup();
-        let mut providers: Vec<_> = yunta_providers::declaration::builtin_declarations()
-            .into_iter()
-            .map(|d| ProviderStatusView {
-                available: available(&d.binary),
-                id: d.id,
-                binary: d.binary,
-                hosts: d.hosts,
-                loopback_ipc: d.loopback_ipc,
-                runner_models: BTreeMap::new(),
+        let mut providers: Vec<_> = provider_bindings(config)
+            .map(|binding| {
+                let decl = ProviderDeclaration::resolve(binding.id, binding.configured);
+                let program = &decl.binary;
+                // Status is viewer-accessible. Keep paths, arguments and environment private.
+                ProviderStatusView {
+                    id: binding.id.to_string(),
+                    available: available(program),
+                    binary: program
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or_default()
+                        .to_string(),
+                    hosts: decl
+                        .hosts
+                        .into_iter()
+                        .map(|host| {
+                            if host
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || ".-_*:[]".contains(c))
+                            {
+                                host
+                            } else {
+                                "invalid host hidden".to_string()
+                            }
+                        })
+                        .collect(),
+                    loopback_ipc: decl.loopback_ipc,
+                    runner_models: BTreeMap::new(),
+                }
             })
             .collect();
-        for (id, profile) in &config.providers {
-            if profile.acp.is_empty() || matches!(id.as_str(), "codex" | "antigravity" | "agy") {
-                continue;
-            }
-            let Some(program) = profile.command.first().or_else(|| profile.acp.first()) else {
-                continue;
-            };
-            // Status is viewer-accessible. Do not expose executable paths, arguments or environment.
-            providers.retain(|p| p.id != id.as_str());
-            providers.push(ProviderStatusView {
-                id: id.to_string(),
-                available: available(program),
-                binary: program
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or_default()
-                    .to_string(),
-                hosts: Vec::new(),
-                loopback_ipc: false,
-                runner_models: BTreeMap::new(),
-            });
-        }
         for (name, runner) in &config.runners {
-            let cli = runner.cli_name(config);
+            let cli = provider_key(config, &runner.provider);
             if let Some(status) = providers.iter_mut().find(|p| p.id == cli) {
                 status
                     .runner_models
@@ -4261,30 +4202,23 @@ impl Engine {
             && !self
                 .custom_provider_factory
                 .load(std::sync::atomic::Ordering::Acquire)
+            && !self.provider_statuses_for(&cfg).iter().any(|p| p.available)
         {
-            let available = self.provider_binary_lookup();
-            let any_builtin = yunta_providers::declaration::builtin_declarations()
+            let binaries = KnownCli::ALL
                 .iter()
-                .any(|d| available(&d.binary));
-            let any_custom = cfg.providers.values().any(|pcfg| {
-                pcfg.command
-                    .first()
-                    .or_else(|| pcfg.acp.first())
-                    .is_some_and(|cmd| available(cmd))
+                .map(|cli| format!("`{}`", cli.profile().binary))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let msg = format!("no supported provider CLI ({binaries}) was found on PATH");
+            let fix = "install a supported CLI on PATH or configure a custom `providers:` entry"
+                .to_string();
+            errors.push(format!("[no_providers_available] {msg}: {fix}"));
+            issues.push(PreflightIssue {
+                kind: PreflightIssueKind::NoProvidersAvailable,
+                message: msg,
+                fix,
+                remediation: Some(RemediationAction::CheckProviders),
             });
-            if !any_builtin && !any_custom {
-                let msg = "no supported provider CLI (`claude`, `codex`, `agy`) was found on PATH"
-                    .to_string();
-                let fix = "install `claude`, `codex`, or `agy` and ensure it is on PATH, or configure a custom `providers:` entry"
-                    .to_string();
-                errors.push(format!("[no_providers_available] {msg}: {fix}"));
-                issues.push(PreflightIssue {
-                    kind: PreflightIssueKind::NoProvidersAvailable,
-                    message: msg,
-                    fix,
-                    remediation: Some(RemediationAction::CheckProviders),
-                });
-            }
         }
 
         let base_sha = match self.workspace.resolve_base(req.base.as_deref()) {
@@ -9966,6 +9900,45 @@ fn apply_policy_to_config(cfg: &mut Config, policy: &OrgPolicy) {
     }
 }
 
+/// Built-ins and named profiles share one effective identity across status and discovery.
+struct ProviderBinding<'a> {
+    id: &'a str,
+    cli: Option<KnownCli>,
+    configured: Option<&'a yunta_domain::config::ProviderConfig>,
+}
+
+/// Keep the executable alias separate when a profile takes the canonical name.
+fn builtin_key(config: &Config, cli: KnownCli) -> Option<&'static str> {
+    let profile = cli.profile();
+    [profile.id, profile.binary]
+        .into_iter()
+        .find(|name| !config.providers.keys().any(|key| key.as_str() == *name))
+}
+
+fn provider_bindings(cfg: &Config) -> impl Iterator<Item = ProviderBinding<'_>> {
+    let builtins = KnownCli::ALL.iter().filter_map(|&cli| {
+        Some(ProviderBinding {
+            id: builtin_key(cfg, cli)?,
+            cli: Some(cli),
+            configured: None,
+        })
+    });
+    builtins.chain(cfg.providers.iter().map(|(id, profile)| ProviderBinding {
+        id: id.as_str(),
+        cli: profile.cli,
+        configured: Some(profile),
+    }))
+}
+
+fn provider_key<'a>(config: &Config, provider: &'a yunta_domain::id::ProviderId) -> &'a str {
+    if config.providers.contains_key(provider) {
+        return provider.as_str();
+    }
+    KnownCli::lookup(provider.as_str())
+        .and_then(|cli| builtin_key(config, cli))
+        .unwrap_or(provider.as_str())
+}
+
 fn sanitize_remote_discovery_note(note: Option<String>) -> Option<String> {
     let raw = note?;
     let safe_static = matches!(
@@ -10072,7 +10045,7 @@ fn validate_policy_for_run(
                         } else if let Some(first) = cfg.runners.keys().next() {
                             runner_queue.push_back(first.to_string());
                         } else {
-                            runner_queue.push_back("claude".to_string());
+                            runner_queue.push_back(KnownCli::DEFAULT.profile().id.to_string());
                         }
                     }
                     NodeKind::Tasks(t) => {
@@ -10081,7 +10054,7 @@ fn validate_policy_for_run(
                         } else if let Some(first) = cfg.runners.keys().next() {
                             runner_queue.push_back(first.to_string());
                         } else {
-                            runner_queue.push_back("claude".to_string());
+                            runner_queue.push_back(KnownCli::DEFAULT.profile().id.to_string());
                         }
                     }
                     NodeKind::Call(_)
@@ -10163,7 +10136,7 @@ fn validate_policy_for_run(
     }
 
     for (prov_id, pcfg) in &cfg.providers {
-        let builtin = builtin_hosts_for_provider_config(prov_id.as_str(), pcfg.cli);
+        let builtin = builtin_hosts(pcfg.cli);
         for host in &pcfg.hosts {
             let norm = normalize_dns_host(host).to_ascii_lowercase();
             if norm.is_empty() {
@@ -10261,24 +10234,12 @@ fn validate_policy_for_run(
     Ok(())
 }
 
-fn builtin_hosts_for_provider_config(provider_id: &str, cli: Option<KnownCli>) -> BTreeSet<String> {
-    let decl = match cli {
-        Some(KnownCli::Claude) => Some(yunta_providers::declaration::claude_declaration()),
-        Some(KnownCli::Codex) => Some(yunta_providers::declaration::codex_declaration()),
-        Some(KnownCli::Antigravity) => {
-            Some(yunta_providers::declaration::antigravity_declaration())
-        }
-        None => match provider_id {
-            "claude" => Some(yunta_providers::declaration::claude_declaration()),
-            "codex" => Some(yunta_providers::declaration::codex_declaration()),
-            "antigravity" | "agy" => Some(yunta_providers::declaration::antigravity_declaration()),
-            _ => None,
-        },
-    };
-    decl.map(|d| {
-        d.hosts
-            .into_iter()
-            .map(|h| normalize_dns_host(&h).to_ascii_lowercase())
+pub(crate) fn builtin_hosts(cli: Option<KnownCli>) -> BTreeSet<String> {
+    cli.map(|cli| {
+        cli.profile()
+            .hosts
+            .iter()
+            .map(|h| normalize_dns_host(h).to_ascii_lowercase())
             .filter(|h| !h.is_empty())
             .collect()
     })
@@ -10781,6 +10742,25 @@ mod tests {
 
     fn fixed_clock() -> Clock {
         Arc::new(Timestamp::example)
+    }
+
+    #[test]
+    fn provider_keys_separate_custom_commands_from_builtin_aliases() {
+        let bare_alias = yunta_domain::id::ProviderId::parse("agy").unwrap();
+        assert_eq!(provider_key(&Config::default(), &bare_alias), "antigravity");
+        for shadow in ["agy", "antigravity"] {
+            let yaml = format!("version: 1\nproviders: {{{shadow}: {{acp: [custom]}}}}\n");
+            let cfg = parse_config(&yaml, ConfigScope::Project).unwrap().config;
+            let bindings: BTreeMap<_, _> = provider_bindings(&cfg).map(|b| (b.id, b.cli)).collect();
+            for id in ["agy", "antigravity"] {
+                let provider = yunta_domain::id::ProviderId::parse(id).unwrap();
+                assert_eq!(provider_key(&cfg, &provider), id);
+                assert_eq!(
+                    bindings[id],
+                    (id != shadow).then_some(KnownCli::Antigravity)
+                );
+            }
+        }
     }
 
     #[tokio::test]

@@ -1081,7 +1081,7 @@ async fn config_save_rbac_remote_viewer_provider_models_and_lossless_config_migr
     let project_yaml = r#"# Team config comment
 version: 1
 providers:
-  local: { acp: [/private/path/to/agent, private-argument] }
+  local: { acp: [/private/path/to/agent, private-argument], hosts: [api.example.com, "https://secret@private.invalid"] }
 runners:
   specialist: { provider: local, model: custom-fixed }
   builder:
@@ -1115,9 +1115,18 @@ commands:
     )
     .unwrap();
     let shadow = yunta_domain::config::parse_config(
-        "version: 1\nproviders: {claude: {acp: [/private/agent, private-argument]}}\nrunners: {custom: {provider: claude, model: haiku}}\n",
+        r#"version: 1
+providers:
+  claude: {acp: [/private/agent, private-argument], hosts: [api.example.com]}
+  team: {cli: claude, command: [/private/wrapper, private-argument], hosts: [api.example.com, api.anthropic.com]}
+runners:
+  custom: {provider: claude, model: haiku}
+  fast: {provider: team, model: haiku}
+"#,
         ConfigScope::Project,
-    ).unwrap().config;
+    )
+    .unwrap()
+    .config;
     let statuses = engine.provider_statuses_for(&shadow);
     let custom = statuses.iter().find(|p| p.id == "claude").unwrap();
     assert_eq!(custom.binary, "agent");
@@ -1125,6 +1134,21 @@ commands:
         custom.runner_models["custom"],
         yunta_domain::config::ModelSelection::ExplicitPin { .. }
     ));
+    let team = statuses.iter().find(|p| p.id == "team").unwrap();
+    assert_eq!(team.binary, "wrapper");
+    assert!(matches!(
+        team.runner_models["fast"],
+        yunta_domain::config::ModelSelection::FamilyAlias { .. }
+    ));
+    assert_eq!(custom.hosts, ["api.example.com"]);
+    assert!(team.hosts.iter().any(|h| h == "api.example.com"));
+    assert_eq!(
+        team.hosts
+            .iter()
+            .filter(|h| *h == "api.anthropic.com")
+            .count(),
+        1
+    );
     let disp = Dispatcher::new(
         Arc::new(engine),
         tmp.path().join("yunta.sock"),
@@ -1216,6 +1240,8 @@ commands:
         .await
         .unwrap();
     assert!(!status.to_string().contains("personal"));
+    assert!(!status.to_string().contains("secret@private"));
+    assert!(status.to_string().contains("api.example.com"));
     assert!(status.to_string().contains("pinned-custom"));
     let local = call_rpc(&disp, &local_admin(), "provider.status", json!({}))
         .await

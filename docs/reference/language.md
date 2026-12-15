@@ -31,7 +31,9 @@ Each entry under `runners:` in `.yunta/config.yaml` declares a `provider`, an op
 - With Claude, `model: haiku`, `model: sonnet` and `model: opus` follow the provider's latest recommendation in that family.
 - Use a full model ID to keep a fixed version until you choose to change it.
 
-`yunta provider status` shows each runner's selection. If project pins match an earlier starter template, `yunta doctor`, preflight and `yunta run` show a warning. A match can also be intentional. Review the affected runners with `yunta migrate`. To switch **all matching project pins** to automatic selection, run `yunta migrate --apply --id config.project.auto_models` or choose **Apply migration** in Settings. To keep some matches, edit only the runners you want to change instead. Starting a run leaves the file untouched.
+A named profile in `providers:` takes precedence over a built-in name. A profile with `cli: claude` uses Claude's model families and effort levels. A profile with `acp:` uses the specified agent's command and permissions, even if you call it `claude`. Only the built-in Codex command runs a live model probe.
+
+`yunta provider status` shows each runner's selection under its provider profile. If project pins match an earlier starter template, `yunta doctor`, preflight and `yunta run` show a warning. A match can also be intentional. Review the affected runners with `yunta migrate`. To switch **all matching project pins** to automatic selection, run `yunta migrate --apply --id config.project.auto_models` or choose **Apply migration** in Settings. To keep some matches, edit only the runners you want to change instead. Starting a run leaves the file untouched.
 
 Sessions record the concrete resolved model reported by the provider in the event log (`SessionOpened` and `SessionModelResolved`), `RunView`, and `Receipt`. When an organization policy sets a non-empty `models_allow` list, automatic runners fail closed (`policy_model_pin_required`) until an explicit allowed `model:` is pinned across all reachable runners, fallback chains, and called workflows.
 

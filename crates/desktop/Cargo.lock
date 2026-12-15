@@ -8666,6 +8666,7 @@ dependencies = [
  "ulid",
  "url",
  "yaml-edit",
+ "yunta-provider-catalog",
 ]
 
 [[package]]
@@ -8678,6 +8679,14 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "yunta-domain",
+]
+
+[[package]]
+name = "yunta-provider-catalog"
+version = "0.1.0"
+dependencies = [
+ "schemars 1.2.3",
+ "serde",
 ]
 
 [[package]]

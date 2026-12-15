@@ -3,11 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+use yunta_domain::config::KnownCli;
 use yunta_domain::config::{Config, ReadMode, KNOWN_CREDENTIAL_DIRS, KNOWN_CREDENTIAL_FILES};
 use yunta_domain::workflow::NetworkSpec;
 use yunta_providers::declaration::{
-    antigravity_declaration, claude_declaration, codex_declaration,
-    expand_home_path as expand_provider_home_path, ProviderDeclaration, ProviderKind,
+    expand_home_path as expand_provider_home_path, ProviderDeclaration,
 };
 use yunta_sandbox::confinement::{Confinement, Network, ProxyEndpoint, ResourceLimits};
 use yunta_sandbox::env::{
@@ -451,7 +452,7 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
             );
         }
         if let Some(decl) = declaration {
-            let builtin = builtin_hosts_for_declaration(decl);
+            let builtin = crate::engine::builtin_hosts(decl.builtin);
             for h in &decl.hosts {
                 let norm = normalize_proxy_host(h);
                 if norm.is_empty() {
@@ -599,24 +600,6 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
     };
 
     Ok(Some(proxy))
-}
-
-fn builtin_hosts_for_declaration(decl: &ProviderDeclaration) -> BTreeSet<String> {
-    let builtin = match decl.id.as_str() {
-        "claude" => Some(claude_declaration()),
-        "codex" => Some(codex_declaration()),
-        "antigravity" | "agy" => Some(antigravity_declaration()),
-        _ => None,
-    };
-    builtin
-        .map(|d| {
-            d.hosts
-                .into_iter()
-                .map(|h| normalize_proxy_host(&h))
-                .filter(|h| !h.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// Parameters for building a confined command or delivery-judgment [`Confinement`].
@@ -846,15 +829,8 @@ fn build_session_confinement_with_home(
     // Under `loads: run` (`load_person_config == false`), hide personal config/skills/hooks
     // inside provider state/readable directories via OS `unreadable` confinement.
     if !input.load_person_config {
-        if input.declaration.kind == ProviderKind::Codex {
-            for prot in &input.declaration.protected {
-                unreadable.push(expand_provider_home_path(&host_home, prot));
-            }
-        } else if input.declaration.id == "antigravity" {
-            unreadable.push(expand_provider_home_path(
-                &host_home,
-                ".gemini/antigravity-cli/skills",
-            ));
+        for path in input.declaration.personal_paths() {
+            unreadable.push(expand_provider_home_path(&host_home, path));
         }
     }
     if let Some(helper) = &input.helper_binary {
@@ -1241,7 +1217,7 @@ mod tests {
         // Scoped JudgeChange approval lifts ONLY the approved judge files (`judge.sh` and
         // `tests/golden/a.snap`) while keeping unapproved sibling files (`tests/golden/b.snap`),
         // unrelated judge globs (`.github`), `.git`, `.yunta`, and `paths_deny` protected.
-        let decl = yunta_providers::declaration::codex_declaration();
+        let decl = ProviderDeclaration::from(KnownCli::Codex);
         let partial_approved =
             BTreeSet::from(["judge.sh".to_string(), "tests/golden/a.snap".to_string()]);
         let approved = build_session_confinement(&SessionConfinementInput {
@@ -1375,7 +1351,7 @@ mod tests {
         cfg.permissions
             .read_allow
             .push("~/.cargo/registry".to_string());
-        let decl = yunta_providers::declaration::codex_declaration();
+        let decl = ProviderDeclaration::from(KnownCli::Codex);
         let empty = BTreeSet::new();
 
         let conf_run = build_session_confinement(&SessionConfinementInput {
@@ -1443,7 +1419,7 @@ mod tests {
             .contains(&host_home.join(".codex/config.toml")));
 
         // Antigravity under `loads: run` also hides `~/.gemini/antigravity-cli/skills`.
-        let agy_decl = yunta_providers::declaration::antigravity_declaration();
+        let agy_decl = ProviderDeclaration::from(KnownCli::Antigravity);
         let conf_agy_run = build_session_confinement(&SessionConfinementInput {
             tree: &tree,
             project_root: &tree,
@@ -1680,7 +1656,7 @@ mod tests {
         std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(mise_cfg_dir.join("config.toml"), "").unwrap();
 
-        let decl = yunta_providers::declaration::codex_declaration();
+        let decl = ProviderDeclaration::from(KnownCli::Codex);
         let empty = BTreeSet::new();
         let empty_env = BTreeMap::new();
         let empty_secrets = BTreeMap::new();
@@ -1846,7 +1822,7 @@ mod tests {
         std::fs::write(&cargo_creds, "token = 'secret'").unwrap();
         std::fs::write(yunta_dir.join("config.yaml"), "secret: true\n").unwrap();
 
-        let decl = codex_declaration();
+        let decl = ProviderDeclaration::from(KnownCli::Codex);
         let empty = BTreeSet::new();
         let empty_env = BTreeMap::new();
         let empty_secrets = BTreeMap::new();
@@ -2162,7 +2138,7 @@ mod tests {
 
         // 1. Provider explicitly declaring `Library/Keychains` (non-gateway subscription login):
         //    allowed and NOT re-denied last.
-        let mut kc_decl = claude_declaration();
+        let mut kc_decl = ProviderDeclaration::from(KnownCli::Claude);
         if !kc_decl.readable.iter().any(|p| p == "Library/Keychains") {
             kc_decl.readable.push("Library/Keychains".to_string());
         }
@@ -2191,9 +2167,9 @@ mod tests {
         //    keep Keychains strictly denied even in Open mode.
         let mut gw_claude = kc_decl.clone();
         gw_claude.readable.retain(|p| p != "Library/Keychains");
-        let mut gw_codex = codex_declaration();
+        let mut gw_codex = ProviderDeclaration::from(KnownCli::Codex);
         gw_codex.readable.retain(|p| p != "Library/Keychains");
-        let mut non_kc_provider = yunta_providers::declaration::antigravity_declaration();
+        let mut non_kc_provider = ProviderDeclaration::from(KnownCli::Antigravity);
         non_kc_provider
             .readable
             .retain(|p| p != "Library/Keychains");
@@ -2220,7 +2196,7 @@ mod tests {
         std::fs::create_dir_all(&fake_home).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
 
-        let decl = claude_declaration();
+        let decl = ProviderDeclaration::from(KnownCli::Claude);
         ensure_provider_state_dirs_under(&fake_home, &decl);
         assert!(fake_home.join(".claude/projects").is_dir());
         assert!(fake_home.join(".claude/debug").is_dir());

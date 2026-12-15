@@ -817,10 +817,9 @@ fn check_known_names(
                     queue.push_back(fb.clone());
                 }
                 if let Some(ref effort) = runner.effort {
-                    let known_cli = config.providers.get(&runner.provider).and_then(|p| p.cli);
                     if let Err((message, fix)) = crate::config::validate_runner_effort(
                         runner.provider.as_str(),
-                        known_cli,
+                        config.providers.get(&runner.provider),
                         effort,
                     ) {
                         d.push(CheckDiagnostic {

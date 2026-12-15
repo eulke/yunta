@@ -765,7 +765,8 @@ impl OpenTaskSession {
                         let trimmed = model.trim();
                         if !trimmed.is_empty() {
                             engine.record_observed_provider_models(
-                                self.provider_id.as_str(),
+                                &self.inv.state.config,
+                                &self.provider_id,
                                 Some(trimmed),
                                 self.is_auto_model,
                                 &[],
@@ -2111,7 +2112,8 @@ pub(crate) async fn run_confined_session(
                 .filter(|m| !m.is_empty());
             let observed_available_models = session.control.observed_available_models();
             engine.record_observed_provider_models(
-                runner.provider_id.as_str(),
+                &inv.state.config,
+                &runner.provider_id,
                 initial_resolved_model.as_deref(),
                 runner.model.is_none(),
                 &observed_available_models,
