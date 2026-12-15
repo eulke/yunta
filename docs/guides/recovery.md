@@ -6,6 +6,7 @@ Keep the run ID. Check `yunta status <run-id> --json` before you change anything
 | --- | --- |
 | Cannot connect locally | Check `yunta daemon status` and read the startup error. |
 | A schema blocks work | Preview migrations and back up the store before applying changes. |
+| A session fails on a symlinked protected path | Replace symlinked protected files or provider dotfiles (such as `~/.codex/config.toml` or `CLAUDE.md`) with a regular copy, or move the link outside the writable root. |
 | The provider runs out of quota | Restore access or select an allowed runner, then resume. |
 | A gate waits on a reviewer | Open `yunta decide <run-id>`. Resuming does not answer a gate. |
 | Old runs occupy disk space | Preview cleanup and check what must remain available for audit. |
@@ -25,7 +26,7 @@ yunta daemon install --apply
 yunta daemon install --uninstall
 ```
 
-`yunta daemon restart` stops the previous daemon gracefully without emitting `run_stopped` events, waits for `<socket>.lock` to clear, and starts the current binary, which automatically resumes each interrupted running run on its owning project engine and forge. `yunta daemon install` prints an XML-escaped launchd plist on macOS or a systemd-escaped user unit on Linux (with idle-exit disabled); pass `--apply` to register it with the native user service manager or `--uninstall` to remove it.
+`yunta daemon restart` stops the running daemon gracefully without emitting `run_stopped` events, waits for `<socket>.lock` to clear, and starts the current binary, which automatically resumes each interrupted running run on its owning project engine and forge. `yunta daemon install` prints an XML-escaped launchd plist on macOS or a systemd-escaped user unit on Linux (capturing your `HOME` and `PATH`, exporting `YUNTA_SUPERVISED=1`, setting `WorkingDirectory` to `$HOME`, logging stdout and stderr to `<data_dir>/logs/service.log`, preferring a stable symlinked binary path such as `/opt/homebrew/bin/yunta`, and aligning `KeepAlive` / `Restart=always` with supervisor-aware upgrades). It honors `--json` and refuses `--server`. Pass `--apply` to stop any idle local daemon on the socket, unload any existing user service registration cleanly, register the updated service with the native user service manager, and start the unit immediately; pass `--uninstall` to stop and remove it. Starting a supervised, remote, or shared-storage server (`YUNTA_SUPERVISED=1`, `--listen ...`, `--postgres-url ...`, or `--s3-bucket ...`) while another daemon holds `<socket>.lock` exits non-zero (`1`) instead of silently succeeding, whereas plain local `yunta daemon start` stays idempotent.
 
 ## Storage evolution, local Maintenance Mode, and `yunta migrate`
 

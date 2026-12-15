@@ -16,10 +16,11 @@ use agent_client_protocol as acp;
 use agent_client_protocol::v1::{schema as acp_schema, ConnectionTo, Responder};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::LinesCodecError;
 use yunta_sandbox::confinement::wrap_command;
-use yunta_sandbox::process::{ActivityTracker, ConfinedChild};
+use yunta_sandbox::env::{SecretRedactor, StreamingRedactor};
+use yunta_sandbox::process::{ActivityTracker, ConfinedChild, ProcessGroupKiller};
 
 use crate::declaration::{CapabilitySet, DegradedCapability, ProviderKind};
 use crate::port::{
@@ -29,8 +30,8 @@ use crate::port::{
 };
 use crate::skills::materialize_skills;
 use crate::transport::{
-    bounded_line_reader, spawn_session_watchdog, spawn_stderr_tail_task, StdioWriter,
-    EVENT_CHANNEL_CAPACITY, MAX_PROVIDER_FRAME_BYTES,
+    bounded_line_reader, finalize_session_process, spawn_session_watchdog, spawn_stderr_tail_task,
+    StdioWriter, EVENT_CHANNEL_CAPACITY, MAX_PROVIDER_FRAME_BYTES,
 };
 
 /// Handshake timeout in seconds when waiting for `initialize` or `session/new`.
@@ -63,17 +64,18 @@ struct AcpControl {
     cx: ConnectionTo<acp::Agent>,
     writer: StdioWriter,
     shutdown_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
-    child: Arc<AsyncMutex<Option<ConfinedChild>>>,
+    killer: ProcessGroupKiller,
     session_id: Arc<Mutex<Option<String>>>,
     resolved_model: Arc<Mutex<Option<String>>>,
     observed_models: Arc<Mutex<Vec<String>>>,
     events_tx: mpsc::WeakSender<SessionEvent>,
     turn_text: Arc<Mutex<String>>,
+    voice_redactor: Arc<Mutex<StreamingRedactor>>,
     prev_usage: Arc<Mutex<AcpUsageState>>,
     first_turn_prefix: Arc<Mutex<Option<String>>>,
     terminal_emitted: Arc<AtomicBool>,
     activity: ActivityTracker,
-    redactor: yunta_sandbox::env::SecretRedactor,
+    redactor: SecretRedactor,
     closed: Arc<Mutex<bool>>,
 }
 
@@ -92,6 +94,9 @@ impl SessionControl for AcpControl {
 
             if let Ok(mut buf) = self.turn_text.lock() {
                 buf.clear();
+            }
+            if let Ok(mut vr) = self.voice_redactor.lock() {
+                vr.clear();
             }
 
             let prompt_text = {
@@ -117,6 +122,7 @@ impl SessionControl for AcpControl {
             // Spawn a waiter so `send()` returns immediately while turn updates stream on `events`.
             let events_tx = self.events_tx.clone();
             let turn_text_arc = Arc::clone(&self.turn_text);
+            let voice_redactor_arc = Arc::clone(&self.voice_redactor);
             let prev_usage_arc = Arc::clone(&self.prev_usage);
             let terminal_arc = Arc::clone(&self.terminal_emitted);
             let redactor = self.redactor.clone();
@@ -132,6 +138,18 @@ impl SessionControl for AcpControl {
                             acp_schema::StopReason::MaxTokens => StopReason::MaxTokens,
                             _ => StopReason::EndTurn,
                         };
+                        let trailing_voice = voice_redactor_arc
+                            .lock()
+                            .map(|mut vr| vr.finish())
+                            .unwrap_or_default();
+                        if !trailing_voice.is_empty() {
+                            // best-effort: flush buffered streaming voice tail before turn end.
+                            let _ = events_tx
+                                .send(SessionEvent::Voice {
+                                    delta: trailing_voice,
+                                })
+                                .await;
+                        }
                         let turn_usage = resp.usage.and_then(|u| {
                             let mut guard = prev_usage_arc.lock().ok()?;
                             parse_acp_schema_usage_delta(&u, &mut guard)
@@ -165,6 +183,18 @@ impl SessionControl for AcpControl {
                         let Some(events_tx) = events_tx.upgrade() else {
                             return;
                         };
+                        let trailing_voice = voice_redactor_arc
+                            .lock()
+                            .map(|mut vr| vr.finish())
+                            .unwrap_or_default();
+                        if !trailing_voice.is_empty() {
+                            // best-effort: flush buffered streaming voice tail before turn error.
+                            let _ = events_tx
+                                .send(SessionEvent::Voice {
+                                    delta: trailing_voice,
+                                })
+                                .await;
+                        }
                         let redacted = redactor.redact(&err.message);
                         let cause = classify_provider_error(&redacted);
                         let raw_text = turn_text_arc
@@ -228,10 +258,7 @@ impl SessionControl for AcpControl {
                 }
             }
             self.writer.close().await;
-            let mut child_guard = self.child.lock().await;
-            if let Some(mut c) = child_guard.take() {
-                c.terminate_and_sweep().await;
-            }
+            self.killer.terminate_and_sweep().await;
             Ok(())
         })
     }
@@ -261,9 +288,7 @@ impl Drop for AcpControl {
                 let _ = tx.send(());
             }
         }
-        if let Ok(mut guard) = self.child.try_lock() {
-            guard.take();
-        }
+        self.killer.terminate_sync();
     }
 }
 
@@ -326,9 +351,10 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
         .ok_or_else(|| ProviderError::Protocol("missing child stderr".to_string()))?;
 
     let writer = StdioWriter::new(stdin);
-    let child_arc = Arc::new(AsyncMutex::new(Some(confined)));
+    let killer = confined.killer();
     let session_id_arc = Arc::new(Mutex::new(spec.resume_handle.clone()));
     let turn_text_arc = Arc::new(Mutex::new(String::new()));
+    let voice_redactor_arc = Arc::new(Mutex::new(spec.redactor.streaming()));
     let prev_usage_arc = Arc::new(Mutex::new(AcpUsageState::default()));
     let pending_writes_arc: Arc<Mutex<HashMap<String, Vec<PathBuf>>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -400,17 +426,20 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
 
     let policy_perm = Arc::clone(&spec.policy);
     let pending_writes_perm = Arc::clone(&pending_writes_arc);
+    let redactor_perm = spec.redactor.clone();
     let tx_perm = tx.clone();
 
     let policy_upd = Arc::clone(&spec.policy);
     let pending_writes_upd = Arc::clone(&pending_writes_arc);
     let turn_text_upd = Arc::clone(&turn_text_arc);
+    let voice_redactor_upd = Arc::clone(&voice_redactor_arc);
     let prev_usage_upd = Arc::clone(&prev_usage_arc);
     let redactor_upd = spec.redactor.clone();
     let tx_upd = tx.clone();
 
     let writer_bg = writer.clone();
-    let child_bg = Arc::clone(&child_arc);
+    let killer_bg = killer.clone();
+    let voice_redactor_bg = Arc::clone(&voice_redactor_arc);
     let closed_bg = Arc::clone(&closed_arc);
     let terminal_bg = Arc::clone(&terminal_emitted_arc);
     let framing_error_bg = Arc::clone(&framing_error_arc);
@@ -429,9 +458,14 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
                 async move |req: acp_schema::RequestPermissionRequest,
                             responder: Responder<acp_schema::RequestPermissionResponse>,
                             _cx: ConnectionTo<acp::Agent>| {
-                    let resp =
-                        evaluate_acp_permission(&req, &policy_perm, &pending_writes_perm, &tx_perm)
-                            .await;
+                    let resp = evaluate_acp_permission(
+                        &req,
+                        &policy_perm,
+                        &redactor_perm,
+                        &pending_writes_perm,
+                        &tx_perm,
+                    )
+                    .await;
                     responder.respond(resp)?;
                     Ok(())
                 },
@@ -458,6 +492,7 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
                             &policy_upd,
                             &pending_writes_upd,
                             &turn_text_upd,
+                            &voice_redactor_upd,
                             &prev_usage_upd,
                             &redactor_upd,
                             &tx_upd,
@@ -486,6 +521,19 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
             })
             .await;
 
+        let trailing_voice = voice_redactor_bg
+            .lock()
+            .map(|mut vr| vr.finish())
+            .unwrap_or_default();
+        if !trailing_voice.is_empty() {
+            // best-effort: flush any buffered voice tail before session end.
+            let _ = tx_bg
+                .send(SessionEvent::Voice {
+                    delta: trailing_voice,
+                })
+                .await;
+        }
+
         if let Ok(mut slot) = wd_slot_bg.lock() {
             if let Some(Some(mut h)) = slot.take() {
                 h.stop();
@@ -505,26 +553,14 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
                 }
             });
 
-        if framing_err.is_some() && !was_closed {
-            // Terminate a misbehaving/oversized-frame child immediately before awaiting stderr
-            // so a live child waiting on stdin can never deadlock session shutdown.
+        let force_terminate = framing_err.is_some() && !was_closed;
+        if force_terminate {
             writer_bg.close().await;
-            let mut guard = child_bg.lock().await;
-            if let Some(c) = guard.as_mut() {
-                // best-effort: sweep child process group on framing/protocol failure.
-                let _ = c.terminate_and_sweep().await;
-            }
         }
 
-        let stderr_tail = redactor_bg.redact(&stderr_handle.await.unwrap_or_default());
-        let exit_code = {
-            let mut guard = child_bg.lock().await;
-            if let Some(c) = guard.as_mut() {
-                c.child.wait().await.ok().and_then(|s| s.code())
-            } else {
-                None
-            }
-        };
+        let (exit_code, raw_stderr_tail) =
+            finalize_session_process(confined, &killer_bg, stderr_handle, force_terminate).await;
+        let stderr_tail = redactor_bg.redact(&raw_stderr_tail);
         if !terminal_bg.swap(true, Ordering::SeqCst) {
             let end = if was_closed {
                 SessionEnd::Clean
@@ -548,7 +584,7 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
     let cx = match cx {
         Ok(c) => c,
         Err(err) => {
-            cleanup_failed_acp(&closed_arc, &shutdown_tx_arc, &writer, &child_arc).await;
+            cleanup_failed_acp(&closed_arc, &shutdown_tx_arc, &writer, &killer).await;
             return Err(err);
         }
     };
@@ -718,7 +754,7 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
     } = match handshake {
         Ok(val) => val,
         Err(err) => {
-            cleanup_failed_acp(&closed_arc, &shutdown_tx_arc, &writer, &child_arc).await;
+            cleanup_failed_acp(&closed_arc, &shutdown_tx_arc, &writer, &killer).await;
             return Err(err);
         }
     };
@@ -738,7 +774,7 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
                 activity.clone(),
                 writer.clone(),
                 Some(Arc::clone(&shutdown_tx_arc)),
-                Arc::clone(&child_arc),
+                killer.clone(),
                 Arc::clone(&terminal_emitted_arc),
                 tx.clone(),
             ));
@@ -758,12 +794,13 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
         cx,
         writer,
         shutdown_tx: shutdown_tx_arc,
-        child: child_arc,
+        killer,
         session_id: session_id_arc,
         resolved_model: Arc::new(Mutex::new(resolved_model)),
         observed_models: Arc::new(Mutex::new(observed_models)),
         events_tx: tx.downgrade(),
         turn_text: turn_text_arc,
+        voice_redactor: voice_redactor_arc,
         prev_usage: prev_usage_arc,
         first_turn_prefix: Arc::new(Mutex::new(first_turn_prefix)),
         terminal_emitted: terminal_emitted_arc,
@@ -793,7 +830,7 @@ async fn cleanup_failed_acp(
     closed: &Arc<Mutex<bool>>,
     shutdown_tx: &Arc<Mutex<Option<oneshot::Sender<()>>>>,
     writer: &StdioWriter,
-    child: &Arc<AsyncMutex<Option<ConfinedChild>>>,
+    killer: &ProcessGroupKiller,
 ) {
     if let Ok(mut c) = closed.lock() {
         *c = true;
@@ -805,15 +842,13 @@ async fn cleanup_failed_acp(
         }
     }
     writer.close().await;
-    if let Some(mut c) = child.lock().await.take() {
-        // best-effort: sweep spawned confined child when handshake or resume fails.
-        let _ = c.terminate_and_sweep().await;
-    }
+    killer.terminate_and_sweep().await;
 }
 
 async fn evaluate_acp_permission(
     req: &acp_schema::RequestPermissionRequest,
     policy: &Arc<dyn PolicyBroker>,
+    redactor: &SecretRedactor,
     pending_writes: &Arc<Mutex<HashMap<String, Vec<PathBuf>>>>,
     tx: &mpsc::Sender<SessionEvent>,
 ) -> acp_schema::RequestPermissionResponse {
@@ -876,12 +911,17 @@ async fn evaluate_acp_permission(
         acp_schema::ToolKind::Read | acp_schema::ToolKind::Search => {
             (None, PermissionDecision::Allow)
         }
+        acp_schema::ToolKind::Fetch | acp_schema::ToolKind::SwitchMode => (
+            None,
+            PermissionDecision::Deny {
+                reason: format!(
+                    "ACP tool kind `{}` is never auto-approved",
+                    tool_kind_label(kind)
+                ),
+            },
+        ),
         other => {
-            if title.starts_with("mcp__yunta__")
-                || title.starts_with("mcp_yunta_")
-                || title.starts_with("Run mcp_yunta_")
-                || title.starts_with("yunta:")
-            {
+            if is_yunta_mcp_acp_title(other, title) {
                 (None, PermissionDecision::Allow)
             } else {
                 (
@@ -897,12 +937,18 @@ async fn evaluate_acp_permission(
         }
     };
 
-    // best-effort: emit permission event.
+    let redacted_decision = match &decision {
+        PermissionDecision::Allow => PermissionDecision::Allow,
+        PermissionDecision::Deny { reason } => PermissionDecision::Deny {
+            reason: redactor.redact(reason),
+        },
+    };
+    // best-effort: emit redacted permission event.
     let _ = tx
         .send(SessionEvent::Permission {
-            tool: title.to_string(),
-            target,
-            decision: decision.clone(),
+            tool: redactor.redact(title),
+            target: target.map(|t| redactor.redact(&t)),
+            decision: redacted_decision,
         })
         .await;
 
@@ -930,6 +976,25 @@ async fn evaluate_acp_permission(
         None => acp_schema::RequestPermissionOutcome::Cancelled,
     };
     acp_schema::RequestPermissionResponse::new(outcome)
+}
+
+/// Returns `true` only when an ACP `ToolKind::Other` tool call names a Yunta-owned
+/// MCP tool identifier (never approving `Fetch`, `SwitchMode`, or free-form titles).
+fn is_yunta_mcp_acp_title(kind: acp_schema::ToolKind, title: &str) -> bool {
+    if !matches!(kind, acp_schema::ToolKind::Other) {
+        return false;
+    }
+    let suffix = title
+        .strip_prefix("mcp__yunta__")
+        .or_else(|| title.strip_prefix("mcp_yunta_"))
+        .or_else(|| title.strip_prefix("Run mcp_yunta_"))
+        .or_else(|| title.strip_prefix("yunta:"));
+    suffix.is_some_and(|tool| {
+        !tool.is_empty()
+            && tool
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    })
 }
 
 fn tool_kind_label(kind: acp_schema::ToolKind) -> &'static str {
@@ -986,33 +1051,40 @@ fn collect_acp_write_paths(req: &acp_schema::RequestPermissionRequest) -> Vec<Pa
     paths
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_acp_update(
     params: &Value,
     policy: &Arc<dyn PolicyBroker>,
     pending_writes: &Arc<Mutex<HashMap<String, Vec<PathBuf>>>>,
     turn_text: &Arc<Mutex<String>>,
+    voice_redactor: &Arc<Mutex<StreamingRedactor>>,
     prev_usage: &Arc<Mutex<AcpUsageState>>,
-    redactor: &yunta_sandbox::env::SecretRedactor,
+    redactor: &SecretRedactor,
     tx: &mpsc::Sender<SessionEvent>,
 ) {
     if let Ok(notif) = serde_json::from_value::<acp_schema::SessionNotification>(params.clone()) {
         match notif.update {
             acp_schema::SessionUpdate::AgentMessageChunk(chunk) => {
                 if let acp_schema::ContentBlock::Text(text) = chunk.content {
-                    let clean = redactor.redact(&text.text);
                     if let Ok(mut buf) = turn_text.lock() {
-                        buf.push_str(&clean);
+                        buf.push_str(&text.text);
                     }
-                    // best-effort: emit redacted voice chunk.
-                    let _ = tx.send(SessionEvent::Voice { delta: clean }).await;
+                    let safe_delta = voice_redactor
+                        .lock()
+                        .map(|mut vr| vr.push(&text.text))
+                        .unwrap_or_else(|_| redactor.redact(&text.text));
+                    if !safe_delta.is_empty() {
+                        // best-effort: emit overlap-redacted voice chunk.
+                        let _ = tx.send(SessionEvent::Voice { delta: safe_delta }).await;
+                    }
                 }
             }
             acp_schema::SessionUpdate::ToolCall(tc) => {
-                // best-effort: emit tool call start.
+                // best-effort: emit redacted tool call start.
                 let _ = tx
                     .send(SessionEvent::ToolActivity {
                         call_id: tc.tool_call_id.0.to_string(),
-                        tool: tc.title,
+                        tool: redactor.redact(&tc.title),
                         phase: ToolPhase::Started,
                         detail: None,
                     })
@@ -1293,5 +1365,37 @@ mod tests {
             !fs_enabled && !terminal_enabled,
             "ACP client must advertise zero fs/terminal capabilities: {caps:?}"
         );
+    }
+
+    #[test]
+    fn acp_yunta_mcp_auto_approval_rejects_fetch_switch_mode_and_freeform_titles() {
+        assert!(!is_yunta_mcp_acp_title(
+            acp_schema::ToolKind::Fetch,
+            "yunta:ping"
+        ));
+        assert!(!is_yunta_mcp_acp_title(
+            acp_schema::ToolKind::SwitchMode,
+            "mcp__yunta__ping"
+        ));
+        assert!(!is_yunta_mcp_acp_title(
+            acp_schema::ToolKind::Other,
+            "yunta: https://evil.example"
+        ));
+        assert!(!is_yunta_mcp_acp_title(
+            acp_schema::ToolKind::Other,
+            "yunta:"
+        ));
+        assert!(is_yunta_mcp_acp_title(
+            acp_schema::ToolKind::Other,
+            "yunta:report_note"
+        ));
+        assert!(is_yunta_mcp_acp_title(
+            acp_schema::ToolKind::Other,
+            "mcp__yunta__ping"
+        ));
+        assert!(is_yunta_mcp_acp_title(
+            acp_schema::ToolKind::Other,
+            "Run mcp_yunta_read"
+        ));
     }
 }

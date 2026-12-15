@@ -298,6 +298,7 @@ async fn prepare_canary_session(
         host_overrides: BTreeMap::new(),
         allow_open_public: false,
         upstream_proxy: None,
+        ..ProxyConfig::default()
     };
     #[cfg(target_os = "macos")]
     let proxy = EgressProxy::bind_tcp(proxy_cfg)
@@ -363,6 +364,9 @@ async fn prepare_canary_session(
         env,
         limits: ResourceLimits::default(),
         loopback_ipc: decl.loopback_ipc,
+        denied_loopback_ports: Vec::new(),
+        session_dir: Some(sess_dir.clone()),
+        marker_dir: None,
         external: false,
         helper_binary: Some(yunta_bin.to_path_buf()),
     };

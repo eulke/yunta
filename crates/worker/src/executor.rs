@@ -17,7 +17,8 @@ use yunta_protocol::methods::WorkerClaimResult;
 use yunta_protocol::views::VoiceMessage;
 use yunta_sandbox::confinement::{Confinement, Network, ResourceLimits};
 use yunta_sandbox::env::{
-    build_session_env, write_session_git_config, SecretRedactor, SessionEnvSpec,
+    build_session_env, is_secret_shaped_var, write_session_git_config, SecretRedactor,
+    SessionEnvSpec,
 };
 use yunta_workspace::git::HermeticGit;
 
@@ -217,7 +218,7 @@ pub async fn execute_claimed_run(
     );
     let session_mark = format!("yunta-worker-{}-e{lease_epoch}", run_id.as_str());
     let timeout = Duration::from_secs(timeout_secs);
-    let redactor = SecretRedactor::default();
+    let redactor = build_worker_redactor(runner.worker_token(), &[]);
 
     let (exit_code, passed, distilled, parked, interrupted_non_repeatable) = tokio::select! {
         biased;
@@ -234,11 +235,11 @@ pub async fn execute_claimed_run(
             &redactor,
         ) => {
             match exec_res {
-                Ok(out) => (out.exit_code, out.passed, out.distilled, false, false),
+                Ok(out) => (out.exit_code, out.passed, redactor.redact(&out.distilled), false, false),
                 Err(err) => (
                     None,
                     false,
-                    format!("confined execution error: {err}"),
+                    redactor.redact(&format!("confined execution error: {err}")),
                     false,
                     false,
                 ),
@@ -247,7 +248,10 @@ pub async fn execute_claimed_run(
     };
 
     if !distilled.is_empty() {
-        let preview = WorkerRunner::distill_step_output(&distilled, WORKER_VOICE_INLINE_BYTES);
+        let preview = redactor.redact(&WorkerRunner::distill_step_output(
+            &distilled,
+            WORKER_VOICE_INLINE_BYTES,
+        ));
         let session_id = derive_worker_session_id(&run_id, lease_epoch);
         // best-effort: stream distilled step output to subscribed clients across pods.
         let _ = runner
@@ -432,9 +436,16 @@ fn build_worker_confinement(
         None
     };
 
+    let insert_protected = |set: &mut BTreeSet<PathBuf>, path: PathBuf| {
+        if path.to_string_lossy().ends_with('/') {
+            set.replace(path);
+        } else {
+            set.insert(path);
+        }
+    };
     let mut protected_set: BTreeSet<PathBuf> = BTreeSet::new();
     for fixed in [".yunta", ".git", "AGENTS.md", "CLAUDE.md"] {
-        protected_set.insert(workspace_dir.join(fixed));
+        insert_protected(&mut protected_set, workspace_dir.join(fixed));
     }
     let mut mem_limit = ByteSize(DEFAULT_WORKER_MEMORY_BYTES);
     let mut proc_limit = DEFAULT_WORKER_MAX_PROCESSES;
@@ -443,7 +454,9 @@ fn build_worker_confinement(
 
     if let Some(ref cfg) = project_cfg {
         for raw in cfg.judges.iter().chain(cfg.permissions.paths_deny.iter()) {
-            let trimmed = raw.trim().trim_start_matches("./").trim_end_matches('/');
+            let raw_trimmed = raw.trim();
+            let explicit_dir = raw_trimmed.ends_with('/');
+            let trimmed = raw_trimmed.trim_start_matches("./").trim_end_matches('/');
             if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.contains("..") {
                 continue;
             }
@@ -453,7 +466,14 @@ fn build_worker_confinement(
                 && !trimmed.contains('{')
                 && !trimmed.contains('}')
             {
-                protected_set.insert(workspace_dir.join(trimmed));
+                if explicit_dir {
+                    insert_protected(
+                        &mut protected_set,
+                        workspace_dir.join(format!("{trimmed}/")),
+                    );
+                } else {
+                    insert_protected(&mut protected_set, workspace_dir.join(trimmed));
+                }
             } else {
                 let mut prefix_parts = Vec::new();
                 for part in trimmed.split('/') {
@@ -468,7 +488,10 @@ fn build_worker_confinement(
                     prefix_parts.push(part);
                 }
                 if !prefix_parts.is_empty() {
-                    protected_set.insert(workspace_dir.join(prefix_parts.join("/")));
+                    let joined = prefix_parts.join("/");
+                    // Any static prefix before a wildcard segment is a directory prefix; retain
+                    // the trailing `/` so Linux `bwrap` allocates a directory placeholder when absent.
+                    insert_protected(&mut protected_set, workspace_dir.join(format!("{joined}/")));
                 }
             }
         }
@@ -492,6 +515,14 @@ fn build_worker_confinement(
         .filter(|h| h != session_home && h != workspace_dir)
         .into_iter()
         .collect();
+    let worker_marker_dir = session_tmp
+        .parent()
+        .map(|parent| parent.join(yunta_sandbox::bwrap::BWRAP_MARKERS_DIR_NAME))
+        .filter(|dir| {
+            !dir.starts_with(workspace_dir)
+                && !dir.starts_with(session_home)
+                && !dir.starts_with(session_tmp)
+        });
     Confinement {
         tree: workspace_dir.to_path_buf(),
         writable: vec![
@@ -513,9 +544,32 @@ fn build_worker_confinement(
             processes: Some(proc_limit),
         },
         loopback_ipc: false,
+        denied_loopback_ports: Vec::new(),
+        session_dir: Some(session_tmp.to_path_buf()),
+        marker_dir: worker_marker_dir,
         external: external_sandbox,
         helper_binary: None,
     }
+}
+
+/// Builds a [`SecretRedactor`] for standalone worker execution carrying the worker's
+/// bearer token, any non-empty secret-shaped host environment values, and `patterns`.
+#[must_use]
+pub fn build_worker_redactor(worker_token: &str, patterns: &[String]) -> SecretRedactor {
+    let mut secrets: Vec<String> = Vec::new();
+    let trimmed_tok = worker_token.trim();
+    if !trimmed_tok.is_empty() {
+        secrets.push(trimmed_tok.to_string());
+    }
+    for (k, v) in std::env::vars() {
+        if is_secret_shaped_var(&k) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                secrets.push(trimmed.to_string());
+            }
+        }
+    }
+    SecretRedactor::with_patterns(secrets, patterns)
 }
 
 fn ws_err(err: yunta_workspace::git::WorkspaceError) -> ProtocolError {
@@ -537,7 +591,7 @@ mod tests {
         std::fs::create_dir_all(&tmpdir).unwrap();
         std::fs::write(
             ws.join(".yunta/config.yaml"),
-            "version: 1\njudges:\n  - tests/invariants/**\npermissions:\n  paths:\n    deny:\n      - secrets/prod.env\nlimits:\n  session_memory: 512MiB\n  session_processes: 64\n  session_wall: 90s\n  session_idle: 30s\n",
+            "version: 1\njudges:\n  - tests/invariants/**\n  - specs/**/*.md\npermissions:\n  paths:\n    deny:\n      - docs\n      - docs/\n      - secrets/prod.env\nlimits:\n  session_memory: 512MiB\n  session_processes: 64\n  session_wall: 90s\n  session_idle: 30s\n",
         )
         .unwrap();
 
@@ -561,7 +615,44 @@ mod tests {
         assert!(conf.protected.contains(&ws.join(".git")));
         assert!(conf.protected.contains(&ws.join("AGENTS.md")));
         assert!(conf.protected.contains(&ws.join("CLAUDE.md")));
-        assert!(conf.protected.contains(&ws.join("tests/invariants")));
+        assert!(
+            conf.protected
+                .iter()
+                .any(|p| p.to_string_lossy().ends_with("tests/invariants/")),
+            "tests/invariants/** must preserve trailing slash dir marker: {:?}",
+            conf.protected
+        );
+        assert!(
+            conf.protected
+                .iter()
+                .any(|p| p.to_string_lossy().ends_with("specs/")),
+            "specs/**/*.md static prefix must preserve trailing slash dir marker: {:?}",
+            conf.protected
+        );
+        assert!(
+            conf.protected
+                .iter()
+                .any(|p| p.to_string_lossy().ends_with("docs/")),
+            "trailing-slash directory marker must win over equal bare path: {:?}",
+            conf.protected
+        );
         assert!(conf.protected.contains(&ws.join("secrets/prod.env")));
+        let marker_dir = conf
+            .marker_dir
+            .as_ref()
+            .expect("worker confinement must set private marker_dir");
+        assert!(
+            !conf.writable.iter().any(|w| marker_dir.starts_with(w)),
+            "worker marker_dir {} must sit outside every writable root {:?}",
+            marker_dir.display(),
+            conf.writable
+        );
+    }
+
+    #[test]
+    fn worker_redactor_masks_worker_token_and_regex_patterns() {
+        let redactor = build_worker_redactor("wkr-secret-token-42", &["sk-[a-z0-9]+".to_string()]);
+        let clean = redactor.redact("auth=wkr-secret-token-42 api=sk-abc123 ok");
+        assert_eq!(clean, "auth=[REDACTED] api=[REDACTED] ok");
     }
 }

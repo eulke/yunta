@@ -236,10 +236,13 @@ pub fn default_provider_factory() -> ProviderFactory {
 #[derive(Clone)]
 pub struct EngineRuntimeHandle {
     pub project_root: PathBuf,
+    pub person_root: PathBuf,
     pub data_dir: PathBuf,
     pub store: Arc<ControlStore>,
     pub blobs: Arc<BlobBackend>,
     pub active_policy: Arc<Mutex<Option<yunta_domain::policy::OrgPolicy>>>,
+    pub cached_resolved_secrets: Arc<Mutex<std::collections::VecDeque<String>>>,
+    pub extra_redaction_secrets: Arc<Mutex<Option<crate::engine::ExtraSecretsHook>>>,
     pub workspace: WorkspaceManager,
     pub clock: Clock,
     pub id_counter: Arc<Mutex<u128>>,
@@ -281,7 +284,8 @@ impl EngineRuntimeHandle {
         }
         (endpoints, env_vars)
     }
-    /// Builds a [`yunta_sandbox::env::SecretRedactor`] carrying active organization redaction patterns.
+    /// Builds a [`yunta_sandbox::env::SecretRedactor`] carrying configured secrets,
+    /// forge token, daemon/gateway secrets, and active organization redaction patterns.
     #[must_use]
     pub fn active_redactor(&self) -> yunta_sandbox::env::SecretRedactor {
         let patterns = self
@@ -290,7 +294,13 @@ impl EngineRuntimeHandle {
             .ok()
             .and_then(|g| g.as_ref().map(|p| p.redaction_patterns.clone()))
             .unwrap_or_default();
-        yunta_sandbox::env::SecretRedactor::with_patterns(Vec::new(), &patterns)
+        let cfg = crate::engine::load_effective_config(&self.project_root, &self.person_root);
+        let secrets = crate::engine::collect_redaction_secrets_for_config(
+            &cfg,
+            &self.cached_resolved_secrets,
+            &self.extra_redaction_secrets,
+        );
+        yunta_sandbox::env::SecretRedactor::with_patterns(secrets, &patterns)
     }
 
     /// Allocates the next monotonic decision identifier.

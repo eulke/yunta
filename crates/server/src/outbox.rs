@@ -171,7 +171,7 @@ impl OutboxHub {
         }
     }
 
-    fn active_redactor(&self) -> Arc<SecretRedactor> {
+    pub(crate) fn active_redactor(&self) -> Arc<SecretRedactor> {
         self.redactor_fn
             .lock()
             .ok()
@@ -265,6 +265,7 @@ impl OutboxHub {
         } else {
             0
         };
+        let redactor = self.active_redactor();
         let mut items = Vec::new();
         let mut cursor = start_after;
         let mut scanned: usize = 0;
@@ -295,9 +296,15 @@ impl OutboxHub {
                 if !allowed {
                     continue;
                 }
-                let mut payload: serde_json::Value =
-                    serde_json::from_str(&row.body_json).unwrap_or_else(|_| serde_json::json!({}));
-                mirror_decision_id_field(&mut payload);
+                let payload = if redactor.is_fail_closed() {
+                    serde_json::Value::String("[REDACTED]".to_string())
+                } else {
+                    let mut value: serde_json::Value = serde_json::from_str(&row.body_json)
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    mirror_decision_id_field(&mut value);
+                    redact_json_value(&mut value, &redactor);
+                    value
+                };
                 items.push(PublicEventRecord {
                     position: row.position,
                     kind: row.kind,
@@ -469,7 +476,7 @@ impl OutboxHub {
             }
 
             let redactor = self.active_redactor();
-            let clean_payload = redactor.redact(&row.payload);
+            let clean_payload = redact_json_payload(&row.payload, &redactor);
             let secret = Zeroizing::new(wh.secret);
             let timestamp_ms = now_ms;
             let body_bytes = clean_payload.as_bytes();
@@ -695,6 +702,44 @@ fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
     yunta_engine::engine::store_error_to_protocol(err)
 }
 
+/// Redacts a webhook JSON payload while guaranteeing the returned body remains valid JSON,
+/// including when `redactor` is in fail-closed regex-error mode (returning `"\"[REDACTED]\""`).
+pub(crate) fn redact_json_payload(payload: &str, redactor: &SecretRedactor) -> String {
+    if redactor.is_fail_closed() {
+        return "\"[REDACTED]\"".to_string();
+    }
+    if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(payload) {
+        redact_json_value(&mut value, redactor);
+        if let Ok(serialized) = serde_json::to_string(&value) {
+            return serialized;
+        }
+    }
+    serde_json::to_string(&redactor.redact(payload))
+        .unwrap_or_else(|_| "\"[REDACTED]\"".to_string())
+}
+
+fn redact_json_value(value: &mut serde_json::Value, redactor: &SecretRedactor) {
+    match value {
+        serde_json::Value::String(s) => {
+            *s = redactor.redact(s);
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_json_value(item, redactor);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let old = std::mem::take(map);
+            for (k, mut v) in old {
+                let clean_k = redactor.redact(&k);
+                redact_json_value(&mut v, redactor);
+                map.insert(clean_k, v);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -755,5 +800,60 @@ mod tests {
             1
         );
         assert_eq!(hub.total_failed_deliveries(), 1);
+    }
+
+    #[test]
+    fn redact_json_payload_preserves_valid_json_for_literals_and_fail_closed_redactor() {
+        let lit = SecretRedactor::new(["tok\"quote\\val".to_string()]);
+        let raw =
+            r#"{"run_id":"r1","detail":"seen tok\"quote\\val here","nested":["tok\"quote\\val"]}"#;
+        let clean = redact_json_payload(raw, &lit);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&clean).expect("redacted webhook payload must remain valid JSON");
+        assert_eq!(parsed["detail"], "seen [REDACTED] here");
+        assert_eq!(parsed["nested"][0], "[REDACTED]");
+
+        let fail_closed = SecretRedactor::with_patterns(Vec::new(), &["[unclosed".to_string()]);
+        assert!(fail_closed.is_fail_closed());
+        let closed_body = redact_json_payload(raw, &fail_closed);
+        let closed_parsed: serde_json::Value = serde_json::from_str(&closed_body)
+            .expect("fail-closed webhook payload must remain valid JSON");
+        assert_eq!(
+            closed_parsed,
+            serde_json::Value::String("[REDACTED]".into())
+        );
+
+        // `events.since` must apply the active redactor (both literals and fail-closed regexes).
+        let td = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(ControlStore::open_sqlite(td.path().join("since-redact.db")).unwrap());
+        let hub = OutboxHub::with_store(store);
+        hub.record(
+            "run_note",
+            RunId::example(),
+            serde_json::json!({ "note": "secret tok\"quote\\val exposed" }),
+        );
+        hub.set_redactor_fn(Arc::new(move || Arc::new(lit.clone())));
+        let page = hub
+            .since(&EventsSinceParams {
+                since: Some(0),
+                reader: None,
+                limit: Some(10),
+            })
+            .unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].payload["note"], "secret [REDACTED] exposed");
+
+        hub.set_redactor_fn(Arc::new(move || Arc::new(fail_closed.clone())));
+        let closed_page = hub
+            .since(&EventsSinceParams {
+                since: Some(0),
+                reader: None,
+                limit: Some(10),
+            })
+            .unwrap();
+        assert_eq!(
+            closed_page.events[0].payload,
+            serde_json::Value::String("[REDACTED]".into())
+        );
     }
 }

@@ -29,6 +29,9 @@ pub enum JudgmentPhase {
 /// Maximum automatic infrastructure retries for repeatable checks returning `NoResult`.
 pub const MAX_INFRA_FLAKE_RETRIES: u32 = 2;
 
+/// 2 MiB upper bound on JUnit XML `$YUNTA_REPORT` files prevents oversized reports from exhausting daemon memory.
+pub const MAX_JUNIT_REPORT_BYTES: u64 = 2 * 1024 * 1024;
+
 /// One declared check (criterion, guard, or invariant) evaluated by the judge.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckSpec {
@@ -189,7 +192,7 @@ pub async fn judge_phase(
             .await;
 
             let report_xml = match report_path.as_ref() {
-                Some(p) => tokio::fs::read_to_string(p).await.ok(),
+                Some(p) => read_bounded_redacted_report(p, opts.redactor).await,
                 None => None,
             };
             if let Some(ref p) = report_path {
@@ -316,6 +319,34 @@ pub async fn judge_phase(
     })
 }
 
+async fn read_bounded_redacted_report(
+    path: &std::path::Path,
+    redactor: &SecretRedactor,
+) -> Option<String> {
+    use tokio::io::AsyncReadExt as _;
+
+    let path_owned = path.to_path_buf();
+    let std_file = tokio::task::spawn_blocking(move || {
+        yunta_sandbox::confinement::open_nofollow_regular_file(&path_owned)
+    })
+    .await
+    .ok()?
+    .ok()?;
+    let file = tokio::fs::File::from_std(std_file);
+    let meta = file.metadata().await.ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_JUNIT_REPORT_BYTES {
+        return None;
+    }
+    let mut buf = Vec::new();
+    let cap = MAX_JUNIT_REPORT_BYTES.saturating_add(1);
+    file.take(cap).read_to_end(&mut buf).await.ok()?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_JUNIT_REPORT_BYTES {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&buf);
+    Some(redactor.redact(&raw))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,6 +390,9 @@ mod tests {
             env,
             limits: ResourceLimits::default(),
             loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            session_dir: None,
+            marker_dir: None,
             external: false,
             helper_binary: None,
         };
@@ -405,5 +439,44 @@ mod tests {
         assert_eq!(report.verdicts[0].status, CheckStatus::Red);
         assert_eq!(report.verdicts[1].id, "slow-test");
         assert_eq!(report.verdicts[1].status, CheckStatus::Skipped);
+    }
+
+    #[tokio::test]
+    async fn junit_report_reader_redacts_secrets_and_rejects_oversized_or_symlinked_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ok_xml = tmp.path().join("ok.xml");
+        std::fs::write(
+            &ok_xml,
+            "<testsuite><testcase name=\"t\"><failure>tok=SECRET_JUNIT_VAL</failure></testcase></testsuite>",
+        )
+        .unwrap();
+        let redactor = SecretRedactor::new(["SECRET_JUNIT_VAL".to_string()]);
+        let clean = read_bounded_redacted_report(&ok_xml, &redactor)
+            .await
+            .expect("valid report must load");
+        assert!(clean.contains("[REDACTED]"));
+        assert!(!clean.contains("SECRET_JUNIT_VAL"));
+
+        let oversized = tmp.path().join("huge.xml");
+        let huge_bytes = vec![b'x'; usize::try_from(MAX_JUNIT_REPORT_BYTES).unwrap() + 16];
+        std::fs::write(&oversized, huge_bytes).unwrap();
+        assert!(
+            read_bounded_redacted_report(&oversized, &redactor)
+                .await
+                .is_none(),
+            "oversized JUnit report exceeding MAX_JUNIT_REPORT_BYTES must be rejected"
+        );
+
+        #[cfg(unix)]
+        {
+            let link_xml = tmp.path().join("link.xml");
+            std::os::unix::fs::symlink(&ok_xml, &link_xml).unwrap();
+            assert!(
+                read_bounded_redacted_report(&link_xml, &redactor)
+                    .await
+                    .is_none(),
+                "symlinked JUnit report must be rejected"
+            );
+        }
     }
 }

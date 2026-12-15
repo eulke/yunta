@@ -236,8 +236,10 @@ pub fn env_vars_for_endpoints(endpoints: &[EnvEndpointBinding]) -> BTreeMap<Stri
                 }
             })
             .collect();
-        vars.insert(format!("YUNTA_ENV_{key}_HOST"), ep.host.clone());
-        vars.insert(format!("YUNTA_ENV_{key}_PORT"), ep.port.to_string());
+        if ep.port > 0 {
+            vars.insert(format!("YUNTA_ENV_{key}_HOST"), ep.host.clone());
+            vars.insert(format!("YUNTA_ENV_{key}_PORT"), ep.port.to_string());
+        }
         if let Some(ref sock) = ep.unix_socket {
             vars.insert(format!("YUNTA_ENV_{key}_SOCK"), sock.clone());
         }

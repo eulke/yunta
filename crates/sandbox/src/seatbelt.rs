@@ -4,15 +4,23 @@
 //! `sandbox-exec` requires `"localhost:<port>"` (not `"127.0.0.1:<port>"`) for
 //! loopback port allowlist rules.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::confinement::{
-    canonicalize_best_effort, intermediate_ancestors, Confinement, Network, ProxyEndpoint,
-    SandboxBackend, SandboxError, WrappedCommand,
+    canonicalize_best_effort, canonicalize_parent_preserving_leaf, intermediate_ancestors,
+    intermediate_ancestors_preserving_leaf, verify_no_protected_symlink_escapes, Confinement,
+    Network, ProxyEndpoint, SandboxBackend, SandboxError, WrappedCommand,
 };
 
 /// Path to the macOS Seatbelt launcher binary.
 pub const SANDBOX_EXEC_BIN: &str = "/usr/bin/sandbox-exec";
+
+/// Well-known host loopback service ports denied even when `loopback_ipc` is enabled
+/// unless explicitly owned by the session's own egress proxy or ephemeral environments.
+const DENIED_HOST_LOOPBACK_PORTS: &[u16] = &[
+    22, 80, 443, 2375, 2376, 3306, 5432, 6379, 8000, 8080, 8443, 9200, 11434, 27017,
+];
 
 /// Renders the exact Seatbelt Scheme profile for `confinement`.
 pub fn render_profile(confinement: &Confinement) -> String {
@@ -23,21 +31,47 @@ pub fn render_profile(confinement: &Confinement) -> String {
 /// to an absolute `program` binary (so binaries built inside `$HOME` still execute under
 /// private-home confinement without exposing `$HOME`).
 pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> String {
-    let mut lines = vec![
-        "(version 1)".to_string(),
-        "(allow default)".to_string(),
-        // Network: deny all by default, then allow only proxy port, env endpoints, and allowed Unix sockets.
-        "(deny network*)".to_string(),
-    ];
+    let mut lines = vec!["(version 1)".to_string(), "(allow default)".to_string()];
+
+    let mut own_loopback_ports: BTreeSet<u16> = BTreeSet::new();
+    if let Network::Proxy(ProxyEndpoint::LoopbackTcp { port, .. }) = &confinement.network {
+        own_loopback_ports.insert(*port);
+    }
+    for ep in &confinement.env_endpoints {
+        if let Some(port) = ep.loopback_port {
+            own_loopback_ports.insert(port);
+        }
+    }
 
     if confinement.loopback_ipc {
+        // macOS Seatbelt ignores per-port `(deny network-outbound (remote ip "localhost:<port>"))`
+        // rules if preceded by a blanket `(deny network*)` + `(allow ... "localhost:*")`; scoping
+        // each operation explicitly keeps external IPv4/IPv6/UDP, undeclared Unix sockets, AND
+        // denied loopback ports kernel-enforced with `EPERM`.
+        lines.push("(deny network-bind)".to_string());
+        lines.push("(deny network-inbound)".to_string());
         lines.push("(allow network-bind (local ip \"localhost:*\"))".to_string());
         lines.push("(allow network-inbound (local ip \"localhost:*\"))".to_string());
+        lines.push("(deny network-outbound (remote unix-socket))".to_string());
+        lines.push("(deny network-outbound (remote ip \"*:*\"))".to_string());
         lines.push("(allow network-outbound (remote ip \"localhost:*\"))".to_string());
-    } else if let Network::Proxy(ProxyEndpoint::LoopbackTcp { port, .. }) = &confinement.network {
-        lines.push(format!(
-            "(allow network-outbound (remote ip \"localhost:{port}\"))"
-        ));
+        let mut denied_ports: BTreeSet<u16> = DENIED_HOST_LOOPBACK_PORTS.iter().copied().collect();
+        denied_ports.extend(confinement.denied_loopback_ports.iter().copied());
+        for port in denied_ports {
+            if !own_loopback_ports.contains(&port) {
+                lines.push(format!(
+                    "(deny network-outbound (remote ip \"localhost:{port}\"))"
+                ));
+            }
+        }
+    } else {
+        // Network: deny all by default, then allow only proxy port, env endpoints, and allowed Unix sockets.
+        lines.push("(deny network*)".to_string());
+        if let Network::Proxy(ProxyEndpoint::LoopbackTcp { port, .. }) = &confinement.network {
+            lines.push(format!(
+                "(allow network-outbound (remote ip \"localhost:{port}\"))"
+            ));
+        }
     }
 
     for ep in &confinement.env_endpoints {
@@ -70,101 +104,234 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
     lines.push("(allow file-write* (literal \"/dev/dtracehelper\"))".to_string());
     lines.push("(allow file-write* (regex #\"^/dev/fd/\"))".to_string());
 
+    let mut writable_globs: Vec<PathBuf> = Vec::new();
+    let mut canon_writable: Vec<PathBuf> = Vec::new();
     for w in &confinement.writable {
-        let canon = canonicalize_best_effort(w);
-        lines.push(format!(
-            "(allow file-write* (subpath \"{}\"))",
-            escape_scheme(&canon)
-        ));
+        if is_leaf_glob_pattern(w) {
+            writable_globs.push(w.clone());
+            if let Some(rx) = leaf_glob_seatbelt_regex(w) {
+                lines.push(format!("(allow file-write* (regex #\"{rx}\"))"));
+            }
+        } else {
+            let canon = canonicalize_best_effort(w);
+            lines.push(format!(
+                "(allow file-write* (subpath \"{}\"))",
+                escape_scheme(&canon)
+            ));
+            canon_writable.push(canon);
+        }
     }
 
     for p in &confinement.protected {
+        let lexical = canonicalize_parent_preserving_leaf(p);
         let canon = canonicalize_best_effort(p);
         lines.push(format!(
             "(deny file-write* (subpath \"{}\"))",
-            escape_scheme(&canon)
+            escape_scheme(&lexical)
         ));
-        for w in &confinement.writable {
-            for ancestor in intermediate_ancestors(w, &canon) {
+        for w in &canon_writable {
+            for ancestor in intermediate_ancestors_preserving_leaf(w, &lexical) {
                 lines.push(format!(
                     "(deny file-write* (literal \"{}\"))",
                     escape_scheme(&ancestor)
                 ));
             }
         }
-    }
-
-    // Reads: emit broad unreadable roots first, then allow `tree`, `readable`, `writable`,
-    // and executable binaries, and finally re-emit any `unreadable` path nested inside an
-    // allowed root so deeper `read.deny` / `loads: run` denies always win under last-match-wins.
-    let canon_tree = canonicalize_best_effort(&confinement.tree);
-    let canon_readable: Vec<PathBuf> = confinement
-        .readable
-        .iter()
-        .map(|p| canonicalize_best_effort(p))
-        .collect();
-    let canon_writable: Vec<PathBuf> = confinement
-        .writable
-        .iter()
-        .map(|p| canonicalize_best_effort(p))
-        .collect();
-    let canon_unreadable: Vec<PathBuf> = confinement
-        .unreadable
-        .iter()
-        .map(|p| canonicalize_best_effort(p))
-        .collect();
-
-    let is_nested_in_allowed = |u: &Path| {
-        u.starts_with(&canon_tree)
-            || canon_readable.iter().any(|a| u.starts_with(a))
-            || canon_writable.iter().any(|a| u.starts_with(a))
-    };
-
-    for u in &canon_unreadable {
-        if !is_nested_in_allowed(u) {
+        if canon != lexical {
             lines.push(format!(
-                "(deny file-read-data (subpath \"{}\"))",
-                escape_scheme(u)
+                "(deny file-write* (subpath \"{}\"))",
+                escape_scheme(&canon)
             ));
+            for w in &canon_writable {
+                for ancestor in intermediate_ancestors(w, &canon) {
+                    lines.push(format!(
+                        "(deny file-write* (literal \"{}\"))",
+                        escape_scheme(&ancestor)
+                    ));
+                }
+            }
         }
     }
-    lines.push(format!(
-        "(allow file-read-data (subpath \"{}\"))",
-        escape_scheme(&canon_tree)
-    ));
+
+    // Reads and metadata: order rules strictly by canonical path depth (shallowest first,
+    // deny winning equal-depth ties) so deeper allows (`tree`, `session_dir`, `knowledge_ro`)
+    // remain accessible beneath an unreadable `data_dir` (even when `read.allow` opens `~`)
+    // while deeper denies (`read.deny`, credential files, `loads: run`) still override enclosing
+    // allowed directories.
+    let canon_tree = canonicalize_best_effort(&confinement.tree);
+    let mut readable_globs: Vec<PathBuf> = writable_globs;
+    let mut canon_readable: Vec<PathBuf> = Vec::new();
+    for r in &confinement.readable {
+        if is_leaf_glob_pattern(r) {
+            if !readable_globs.contains(r) {
+                readable_globs.push(r.clone());
+            }
+        } else {
+            canon_readable.push(canonicalize_best_effort(r));
+        }
+    }
+    let canon_session_dir = confinement
+        .session_dir
+        .as_deref()
+        .map(canonicalize_best_effort);
+    let mut unreadable_globs: Vec<PathBuf> = Vec::new();
+    let mut canon_unreadable: Vec<PathBuf> = Vec::new();
+    for u in &confinement.unreadable {
+        if is_leaf_glob_pattern(u) {
+            if !unreadable_globs.contains(u) {
+                unreadable_globs.push(u.clone());
+            }
+        } else {
+            canon_unreadable.push(canonicalize_best_effort(u));
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum ReadRuleKind {
+        Allow = 0,
+        Deny = 1,
+    }
+
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    enum ReadRuleTarget {
+        Subpath(PathBuf),
+        Regex(String),
+    }
+
+    let mut read_rules: Vec<(usize, ReadRuleKind, ReadRuleTarget)> = Vec::new();
+    let push_subpath = |rules: &mut Vec<(usize, ReadRuleKind, ReadRuleTarget)>,
+                        kind: ReadRuleKind,
+                        path: PathBuf| {
+        let depth = path.components().count();
+        rules.push((depth, kind, ReadRuleTarget::Subpath(path)));
+    };
+    let push_glob = |rules: &mut Vec<(usize, ReadRuleKind, ReadRuleTarget)>,
+                     kind: ReadRuleKind,
+                     glob: &Path| {
+        if let (Some(parent), Some(rx)) = (glob.parent(), leaf_glob_seatbelt_regex(glob)) {
+            let depth = canonicalize_best_effort(parent)
+                .components()
+                .count()
+                .saturating_add(1);
+            rules.push((depth, kind, ReadRuleTarget::Regex(rx)));
+        }
+    };
+
+    push_subpath(&mut read_rules, ReadRuleKind::Allow, canon_tree.clone());
+    if let Some(ref sd) = canon_session_dir {
+        push_subpath(&mut read_rules, ReadRuleKind::Allow, sd.clone());
+    }
     for r in &canon_readable {
-        lines.push(format!(
-            "(allow file-read-data (subpath \"{}\"))",
-            escape_scheme(r)
-        ));
+        push_subpath(&mut read_rules, ReadRuleKind::Allow, r.clone());
     }
     for w in &canon_writable {
-        lines.push(format!(
-            "(allow file-read-data (subpath \"{}\"))",
-            escape_scheme(w)
-        ));
+        push_subpath(&mut read_rules, ReadRuleKind::Allow, w.clone());
     }
+    for glob in &readable_globs {
+        push_glob(&mut read_rules, ReadRuleKind::Allow, glob);
+    }
+    for u in &canon_unreadable {
+        push_subpath(&mut read_rules, ReadRuleKind::Deny, u.clone());
+    }
+    for glob in &unreadable_globs {
+        push_glob(&mut read_rules, ReadRuleKind::Deny, glob);
+    }
+    read_rules.sort();
+    read_rules.dedup();
+
+    for (_, kind, target) in &read_rules {
+        let verb = match kind {
+            ReadRuleKind::Allow => "allow",
+            ReadRuleKind::Deny => "deny",
+        };
+        match target {
+            ReadRuleTarget::Subpath(path) => {
+                let escaped = escape_scheme(path);
+                lines.push(format!("({verb} file-read-data (subpath \"{escaped}\"))"));
+                lines.push(format!(
+                    "({verb} file-read-metadata (subpath \"{escaped}\"))"
+                ));
+            }
+            ReadRuleTarget::Regex(rx) => {
+                lines.push(format!("({verb} file-read-data (regex #\"{rx}\"))"));
+                lines.push(format!("({verb} file-read-metadata (regex #\"{rx}\"))"));
+            }
+        }
+    }
+
+    // Collect literal paths for allowed binaries and sockets so they remain readable and
+    // stat-able even under an unreadable `$HOME`, `/tmp`, or `data_dir`.
+    let mut literal_allows: Vec<PathBuf> = Vec::new();
     for extra_bin in [program, confinement.helper_binary.as_deref()]
         .into_iter()
         .flatten()
     {
         if extra_bin.is_absolute() {
             let canon = canonicalize_best_effort(extra_bin);
-            lines.push(format!(
-                "(allow file-read-data (literal \"{}\"))",
-                escape_scheme(&canon)
-            ));
+            literal_allows.push(canon);
+            if extra_bin
+                != literal_allows
+                    .last()
+                    .map(PathBuf::as_path)
+                    .unwrap_or(extra_bin)
+            {
+                literal_allows.push(extra_bin.to_path_buf());
+            }
         }
     }
-    let mut nested_unreadable: Vec<&PathBuf> = canon_unreadable
-        .iter()
-        .filter(|u| is_nested_in_allowed(u))
-        .collect();
-    nested_unreadable.sort_by_key(|p| p.components().count());
-    for u in nested_unreadable {
+    for sock in &confinement.sockets {
+        literal_allows.push(canonicalize_best_effort(sock));
+    }
+    for ep in &confinement.env_endpoints {
+        literal_allows.push(canonicalize_best_effort(&ep.socket_path));
+    }
+
+    // Allow `file-read-metadata` on exact (`literal`) ancestor directories of every allowed
+    // path so `getcwd`, `realpath`, and directory traversal succeed without exposing sibling
+    // files or directory listings under `$HOME` (`file-read-data` stays denied).
+    let mut traversal_ancestors: BTreeSet<PathBuf> = BTreeSet::new();
+    let collect_ancestors = |target: &Path, out: &mut BTreeSet<PathBuf>| {
+        let mut cur = target.parent();
+        while let Some(anc) = cur {
+            if anc.as_os_str().is_empty() || anc == Path::new("/") {
+                break;
+            }
+            out.insert(anc.to_path_buf());
+            cur = anc.parent();
+        }
+    };
+    collect_ancestors(&canon_tree, &mut traversal_ancestors);
+    if let Some(ref sd) = canon_session_dir {
+        collect_ancestors(sd, &mut traversal_ancestors);
+    }
+    for r in &canon_readable {
+        collect_ancestors(r, &mut traversal_ancestors);
+    }
+    for w in &canon_writable {
+        collect_ancestors(w, &mut traversal_ancestors);
+    }
+    for lit in &literal_allows {
+        collect_ancestors(lit, &mut traversal_ancestors);
+    }
+    for glob in &readable_globs {
+        if let Some(parent) = glob.parent() {
+            let canon_parent = canonicalize_best_effort(parent);
+            traversal_ancestors.insert(canon_parent.clone());
+            collect_ancestors(&canon_parent, &mut traversal_ancestors);
+        }
+    }
+    for anc in traversal_ancestors {
         lines.push(format!(
-            "(deny file-read-data (subpath \"{}\"))",
-            escape_scheme(u)
+            "(allow file-read-metadata (literal \"{}\"))",
+            escape_scheme(&anc)
+        ));
+    }
+
+    for lit in literal_allows {
+        let escaped = escape_scheme(&lit);
+        lines.push(format!("(allow file-read-data (literal \"{escaped}\"))"));
+        lines.push(format!(
+            "(allow file-read-metadata (literal \"{escaped}\"))"
         ));
     }
 
@@ -177,6 +344,7 @@ pub fn wrap(
     program: &Path,
     args: &[String],
 ) -> Result<WrappedCommand, SandboxError> {
+    verify_no_protected_symlink_escapes(confinement)?;
     let bin = PathBuf::from(SANDBOX_EXEC_BIN);
     if !bin.is_file() {
         return Err(SandboxError::Unavailable {
@@ -203,9 +371,73 @@ pub fn wrap(
 }
 
 fn escape_scheme(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn is_leaf_glob_pattern(path: &Path) -> bool {
+    let leaf_has_glob = path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|name| name.contains('*'));
+    let parent_has_glob = path
+        .parent()
+        .is_some_and(|p| p.to_string_lossy().contains('*'));
+    leaf_has_glob && !parent_has_glob
+}
+
+fn leaf_glob_seatbelt_regex(path: &Path) -> Option<String> {
+    let parent = path.parent()?;
+    let leaf = path.file_name()?.to_str()?;
+    if !leaf.contains('*') {
+        return None;
+    }
+    let canon_parent = canonicalize_best_effort(parent);
+    let mut out = String::from("^");
+    push_scheme_regex_escaped(&canon_parent.to_string_lossy(), &mut out);
+    if !out.ends_with('/') {
+        out.push('/');
+    }
+    for ch in leaf.chars() {
+        if ch == '*' {
+            out.push_str("[^/]*");
+        } else {
+            let mut buf = [0u8; 4];
+            push_scheme_regex_escaped(ch.encode_utf8(&mut buf), &mut out);
+        }
+    }
+    out.push('$');
+    Some(out)
+}
+
+fn push_scheme_regex_escaped(raw: &str, out: &mut String) {
+    for ch in raw.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => {}
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            c => out.push(c),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -230,8 +462,11 @@ mod tests {
             env: BTreeMap::new(),
             limits: Default::default(),
             loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
             external: false,
             helper_binary: None,
+            session_dir: None,
+            marker_dir: None,
         };
         let profile = render_profile(&conf);
         assert!(profile.contains("(allow network-outbound (remote ip \"localhost:43210\"))"));
@@ -274,8 +509,11 @@ mod tests {
             env: BTreeMap::new(),
             limits: Default::default(),
             loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
             external: false,
             helper_binary: None,
+            session_dir: None,
+            marker_dir: None,
         };
         let profile = render_profile(&conf);
         let deny_yunta = profile
@@ -309,5 +547,338 @@ mod tests {
             deny_cargo_creds > allow_cargo,
             "nested credential file inside readable toolchain dir must be denied last"
         );
+    }
+
+    #[test]
+    fn read_allow_home_keeps_tree_session_knowledge_and_sockets_readable_while_hiding_credentials()
+    {
+        let home = PathBuf::from("/Users/alice");
+        let yunta_dir = home.join(".yunta");
+        let data_dir = yunta_dir.join("data");
+        let ssh_dir = home.join(".ssh");
+        let tree = data_dir.join("worktrees/proj/run-1");
+        let session = data_dir.join("r/run-1/s/1");
+        let knowledge_ro = data_dir.join("runs/run-1/ro");
+        let sock = session.join("yunta.sock");
+        let conf = Confinement {
+            tree: tree.clone(),
+            writable: vec![
+                tree.clone(),
+                session.clone(),
+                home.join(".claude.json.tmp.*"),
+            ],
+            protected: Vec::new(),
+            unreadable: vec![yunta_dir.clone(), data_dir.clone(), ssh_dir.clone()],
+            readable: vec![
+                home.clone(),
+                tree.clone(),
+                session.clone(),
+                knowledge_ro.clone(),
+            ],
+            network: Network::None,
+            sockets: vec![sock.clone()],
+            env_endpoints: Vec::new(),
+            env: BTreeMap::new(),
+            limits: Default::default(),
+            loopback_ipc: true,
+            denied_loopback_ports: vec![19001, 54321],
+            external: false,
+            helper_binary: None,
+            session_dir: Some(session.clone()),
+            marker_dir: None,
+        };
+        let profile = render_profile(&conf);
+        let deny_data = profile
+            .rfind("(deny file-read-data (subpath \"/Users/alice/.yunta/data\"))")
+            .expect("data deny");
+        let allow_tree = profile
+            .rfind(
+                "(allow file-read-data (subpath \"/Users/alice/.yunta/data/worktrees/proj/run-1\"))",
+            )
+            .expect("tree allow");
+        let allow_session = profile
+            .rfind("(allow file-read-data (subpath \"/Users/alice/.yunta/data/r/run-1/s/1\"))")
+            .expect("session allow");
+        let allow_ro = profile
+            .rfind("(allow file-read-data (subpath \"/Users/alice/.yunta/data/runs/run-1/ro\"))")
+            .expect("knowledge allow");
+        let allow_sock = profile
+            .rfind("(allow file-read-data (literal \"/Users/alice/.yunta/data/r/run-1/s/1/yunta.sock\"))")
+            .expect("socket allow");
+        assert!(allow_tree > deny_data);
+        assert!(allow_session > deny_data);
+        assert!(allow_ro > deny_data);
+        assert!(allow_sock > deny_data);
+        assert!(profile.contains("(deny file-read-metadata (subpath \"/Users/alice/.ssh\"))"));
+        assert!(profile.contains("(deny network-outbound (remote ip \"localhost:22\"))"));
+        assert!(profile.contains("(deny network-outbound (remote ip \"localhost:19001\"))"));
+        assert!(profile.contains("(deny network-outbound (remote ip \"localhost:54321\"))"));
+        assert!(profile.contains(
+            "(allow file-write* (regex #\"^/Users/alice/\\.claude\\.json\\.tmp\\.[^/]*$\"))"
+        ));
+    }
+
+    #[test]
+    fn leaf_glob_allow_never_overrides_equal_depth_or_deeper_credential_deny() {
+        let home = PathBuf::from("/Users/alice");
+        let cargo_glob = home.join(".cargo/*");
+        let cargo_creds = home.join(".cargo/credentials.toml");
+        let key_glob = home.join(".config/*.key");
+        let claude_glob = home.join(".claude.json.tmp.*");
+        let claude_deny = home.join(".claude.json.tmp.secret");
+        let conf = Confinement {
+            tree: PathBuf::from("/tmp/tree"),
+            writable: vec![PathBuf::from("/tmp/tree"), claude_glob],
+            protected: Vec::new(),
+            unreadable: vec![home.clone(), cargo_creds, key_glob, claude_deny],
+            readable: vec![cargo_glob, home.join(".config")],
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env: BTreeMap::new(),
+            limits: Default::default(),
+            loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            external: false,
+            helper_binary: None,
+            session_dir: None,
+            marker_dir: None,
+        };
+        let profile = render_profile(&conf);
+        let allow_cargo_glob = profile
+            .find("(allow file-read-data (regex #\"^/Users/alice/\\.cargo/[^/]*$\"))")
+            .expect("cargo glob allow");
+        let deny_cargo_creds = profile
+            .rfind("(deny file-read-data (subpath \"/Users/alice/.cargo/credentials.toml\"))")
+            .expect("cargo creds deny");
+        assert!(
+            deny_cargo_creds > allow_cargo_glob,
+            "equal-depth credential deny must follow leaf-glob allow:\n{profile}"
+        );
+        let allow_claude_glob = profile
+            .find(
+                "(allow file-read-data (regex #\"^/Users/alice/\\.claude\\.json\\.tmp\\.[^/]*$\"))",
+            )
+            .expect("claude glob allow");
+        let deny_claude_file = profile
+            .rfind("(deny file-read-data (subpath \"/Users/alice/.claude.json.tmp.secret\"))")
+            .expect("claude explicit deny");
+        assert!(
+            deny_claude_file > allow_claude_glob,
+            "explicit read.deny must follow equal-depth writable_glob read allow:\n{profile}"
+        );
+        assert!(
+            profile.contains(
+                "(deny file-read-data (regex #\"^/Users/alice/\\.config/[^/]*\\.key$\"))"
+            ),
+            "unreadable leaf glob must render as a Seatbelt regex deny:\n{profile}"
+        );
+    }
+
+    #[test]
+    fn escape_scheme_neutralizes_newlines_and_carriage_returns() {
+        let evil = PathBuf::from("/tmp/ok\"))\n(allow default)\r(deny \"x");
+        let escaped = escape_scheme(&evil);
+        assert!(!escaped.contains('\n') && !escaped.contains('\r'));
+        assert!(escaped.contains("\\n") && escaped.contains("\\r") && escaped.contains("\\\""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_protected_path_denies_lexical_location_and_wrap_refuses_escape() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tree = tmp.path().join("tree");
+        let ssh = tmp.path().join("home/.ssh");
+        std::fs::create_dir_all(&tree).expect("tree");
+        std::fs::create_dir_all(&ssh).expect("ssh");
+        let secret = ssh.join("id_ed25519");
+        std::fs::write(&secret, "SSH_SECRET").expect("secret");
+        let agents_link = tree.join("AGENTS.md");
+        std::os::unix::fs::symlink(&secret, &agents_link).expect("symlink");
+
+        // Nested in-tree symlink (`sub/CLAUDE.md -> ../notes.md`) must deny both lexical and
+        // canonical locations AND pin its lexical intermediate ancestor `tree/sub` against rename.
+        let in_tree_target = tree.join("notes.md");
+        std::fs::write(&in_tree_target, "notes").expect("notes");
+        let sub_dir = tree.join("sub");
+        std::fs::create_dir_all(&sub_dir).expect("sub");
+        let in_tree_link = sub_dir.join("CLAUDE.md");
+        std::os::unix::fs::symlink(Path::new("../notes.md"), &in_tree_link)
+            .expect("in-tree symlink");
+
+        let conf = Confinement {
+            tree: tree.clone(),
+            writable: vec![tree.clone()],
+            protected: vec![agents_link.clone(), in_tree_link.clone()],
+            unreadable: vec![tmp.path().join("home")],
+            readable: vec![tree.clone()],
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env: BTreeMap::new(),
+            limits: Default::default(),
+            loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            external: false,
+            helper_binary: None,
+            session_dir: None,
+            marker_dir: None,
+        };
+        let profile = render_profile(&conf);
+        let lexical_agents = canonicalize_parent_preserving_leaf(&agents_link);
+        let lexical_claude = canonicalize_parent_preserving_leaf(&in_tree_link);
+        let canon_sub = canonicalize_best_effort(&sub_dir);
+        let canon_notes = canonicalize_best_effort(&in_tree_target);
+        assert!(
+            profile.contains(&format!(
+                "(deny file-write* (subpath \"{}\"))",
+                escape_scheme(&lexical_agents)
+            )),
+            "lexical symlink path must be write-denied:\n{profile}"
+        );
+        assert!(
+            profile.contains(&format!(
+                "(deny file-write* (subpath \"{}\"))",
+                escape_scheme(&lexical_claude)
+            )),
+            "in-tree symlink lexical path must be write-denied:\n{profile}"
+        );
+        assert!(
+            profile.contains(&format!(
+                "(deny file-write* (literal \"{}\"))",
+                escape_scheme(&canon_sub)
+            )),
+            "nested in-tree symlink parent dir must be pinned against rename:\n{profile}"
+        );
+        assert!(
+            profile.contains(&format!(
+                "(deny file-write* (subpath \"{}\"))",
+                escape_scheme(&canon_notes)
+            )),
+            "in-tree symlink canonical target must be write-denied:\n{profile}"
+        );
+        let err = wrap(&conf, Path::new("/bin/sh"), &[])
+            .expect_err("escaping symlink in protected must fail closed");
+        assert!(matches!(err, SandboxError::ProtectedSymlinkEscape { .. }));
+
+        // Multi-hop in-tree symlink chain (`chain.md -> hop.md -> notes.md`) and bounce-out
+        // symlink (`bounce.md -> ../outside/back -> tree/notes.md`) must both fail closed.
+        let hop_link = tree.join("hop.md");
+        let chain_link = tree.join("chain.md");
+        std::os::unix::fs::symlink(Path::new("notes.md"), &hop_link).expect("hop");
+        std::os::unix::fs::symlink(Path::new("hop.md"), &chain_link).expect("chain");
+        let multi_hop_conf = Confinement {
+            protected: vec![chain_link],
+            ..conf.clone()
+        };
+        assert!(matches!(
+            wrap(&multi_hop_conf, Path::new("/bin/sh"), &[]),
+            Err(SandboxError::ProtectedSymlinkEscape { .. })
+        ));
+
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let outside_back = outside.join("back");
+        std::os::unix::fs::symlink(&in_tree_target, &outside_back).expect("back");
+        let bounce_link = tree.join("bounce.md");
+        std::os::unix::fs::symlink(&outside_back, &bounce_link).expect("bounce");
+        let bounce_conf = Confinement {
+            protected: vec![bounce_link],
+            ..conf.clone()
+        };
+        assert!(matches!(
+            wrap(&bounce_conf, Path::new("/bin/sh"), &[]),
+            Err(SandboxError::ProtectedSymlinkEscape { .. })
+        ));
+
+        // Lexical `..` collapse hijacks (`escape/../notes.md` where `escape -> dir_a/sub` is
+        // a writable symlink, and transient exit `../tree/notes.md`) must both fail closed.
+        let dir_a_sub = tree.join("dir_a/sub");
+        std::fs::create_dir_all(&dir_a_sub).expect("dir_a/sub");
+        std::fs::write(tree.join("dir_a/notes.md"), "real-target").expect("dir_a/notes");
+        let escape_dir_link = tree.join("escape");
+        std::os::unix::fs::symlink(Path::new("dir_a/sub"), &escape_dir_link).expect("escape");
+        let dotdot_hijack = tree.join("hijack.md");
+        std::os::unix::fs::symlink(Path::new("escape/../notes.md"), &dotdot_hijack)
+            .expect("dotdot hijack");
+        let dotdot_conf = Confinement {
+            protected: vec![dotdot_hijack],
+            ..conf.clone()
+        };
+        assert!(matches!(
+            wrap(&dotdot_conf, Path::new("/bin/sh"), &[]),
+            Err(SandboxError::ProtectedSymlinkEscape { .. })
+        ));
+
+        let transient_exit = tree.join("transient.md");
+        std::os::unix::fs::symlink(Path::new("../tree/notes.md"), &transient_exit)
+            .expect("transient exit");
+        let transient_conf = Confinement {
+            protected: vec![transient_exit],
+            ..conf.clone()
+        };
+        assert!(matches!(
+            wrap(&transient_conf, Path::new("/bin/sh"), &[]),
+            Err(SandboxError::ProtectedSymlinkEscape { .. })
+        ));
+
+        // Real unpinned intermediate directory with trailing `..` (`dir_a/../notes.md` and
+        // absolute `<canon_tree>/dir_a/../notes.md`) must also fail closed so the confined
+        // process cannot rename `dir_a` and replace it with a symlink at runtime.
+        let real_dir_dotdot = tree.join("real-dir-dotdot.md");
+        std::os::unix::fs::symlink(Path::new("dir_a/../notes.md"), &real_dir_dotdot)
+            .expect("real_dir_dotdot");
+        let real_dir_conf = Confinement {
+            protected: vec![real_dir_dotdot],
+            ..conf.clone()
+        };
+        assert!(matches!(
+            wrap(&real_dir_conf, Path::new("/bin/sh"), &[]),
+            Err(SandboxError::ProtectedSymlinkEscape { .. })
+        ));
+
+        let canon_tree = std::fs::canonicalize(&tree).expect("canon tree");
+        let abs_dir_dotdot = tree.join("abs-dir-dotdot.md");
+        std::os::unix::fs::symlink(canon_tree.join("dir_a/../notes.md"), &abs_dir_dotdot)
+            .expect("abs_dir_dotdot");
+        let abs_dir_conf = Confinement {
+            protected: vec![abs_dir_dotdot],
+            ..conf.clone()
+        };
+        assert!(matches!(
+            wrap(&abs_dir_conf, Path::new("/bin/sh"), &[]),
+            Err(SandboxError::ProtectedSymlinkEscape { .. })
+        ));
+
+        // Raw `..` in `confinement.protected` must fail closed even when spelled through a
+        // host symlink alias to `tree` (before `relative_path_within_root` normalizes `..`).
+        let tree_alias = tmp.path().join("tree-alias");
+        std::os::unix::fs::symlink(&canon_tree, &tree_alias).expect("tree_alias");
+        let alias_dotdot_conf = Confinement {
+            tree: canon_tree.clone(),
+            writable: vec![canon_tree.clone()],
+            protected: vec![tree_alias.join("escape/../notes.md")],
+            ..conf.clone()
+        };
+        assert!(matches!(
+            wrap(&alias_dotdot_conf, Path::new("/bin/sh"), &[]),
+            Err(SandboxError::ProtectedSymlinkEscape { .. })
+        ));
+
+        // On case-insensitive macOS APFS, a direct single-hop in-tree symlink whose target
+        // differs only by case (`Notes.md` -> `notes.md`) must stay accepted via inode match.
+        let probe_upper = tree.join("NOTES.MD");
+        if std::fs::symlink_metadata(&probe_upper).is_ok() {
+            let case_link = tree.join("case-alias.md");
+            std::os::unix::fs::symlink(Path::new("Notes.md"), &case_link).expect("case link");
+            let case_conf = Confinement {
+                protected: vec![case_link],
+                ..conf
+            };
+            assert!(
+                wrap(&case_conf, Path::new("/bin/sh"), &[]).is_ok(),
+                "case-only in-tree single-hop symlink must stay permitted on case-insensitive APFS"
+            );
+        }
     }
 }

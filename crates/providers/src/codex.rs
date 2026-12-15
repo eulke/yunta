@@ -7,17 +7,18 @@
 //! usage deltas, and records file writes only on clean `item/completed`.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::mpsc;
 use tokio_util::codec::LinesCodecError;
 use yunta_sandbox::confinement::wrap_command;
-use yunta_sandbox::process::{ActivityTracker, ConfinedChild};
+use yunta_sandbox::env::SecretRedactor;
+use yunta_sandbox::process::{ActivityTracker, ConfinedChild, ProcessGroupKiller};
 
 use crate::declaration::{CapabilitySet, DegradedCapability, ProviderKind, SkillDelivery};
 use crate::port::{
@@ -27,9 +28,9 @@ use crate::port::{
 };
 use crate::skills::materialize_skills;
 use crate::transport::{
-    bounded_line_reader, parse_jsonrpc_line, spawn_session_watchdog, spawn_stderr_tail_task,
-    IncomingJsonRpc, JsonRpcClient, JsonRpcId, StdioWriter, EVENT_CHANNEL_CAPACITY,
-    MAX_PROVIDER_FRAME_BYTES,
+    bounded_line_reader, finalize_session_process, parse_jsonrpc_line, spawn_session_watchdog,
+    spawn_stderr_tail_task, IncomingJsonRpc, JsonRpcClient, JsonRpcId, StdioWriter,
+    EVENT_CHANNEL_CAPACITY, MAX_PROVIDER_FRAME_BYTES,
 };
 
 /// Handshake and RPC timeout in seconds when waiting for `initialize`, `thread/start`, or `turn/start`.
@@ -57,7 +58,7 @@ struct CodexTurnState {
 
 struct CodexControl {
     rpc: JsonRpcClient,
-    child: Arc<AsyncMutex<Option<ConfinedChild>>>,
+    killer: ProcessGroupKiller,
     thread_id: Arc<Mutex<Option<String>>>,
     resolved_model: Arc<Mutex<Option<String>>>,
     effort: Option<String>,
@@ -169,10 +170,7 @@ impl SessionControl for CodexControl {
                 *flag = true;
             }
             self.rpc.close_stdin().await;
-            let mut child_guard = self.child.lock().await;
-            if let Some(mut c) = child_guard.take() {
-                c.terminate_and_sweep().await;
-            }
+            self.killer.terminate_and_sweep().await;
             Ok(())
         })
     }
@@ -188,9 +186,7 @@ impl SessionControl for CodexControl {
 
 impl Drop for CodexControl {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.child.try_lock() {
-            guard.take();
-        }
+        self.killer.terminate_sync();
     }
 }
 
@@ -264,7 +260,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
 
     let writer = StdioWriter::new(stdin);
     let rpc = JsonRpcClient::new(writer.clone(), "codex");
-    let child_arc = Arc::new(AsyncMutex::new(Some(confined)));
+    let killer = confined.killer();
     let thread_id_arc = Arc::new(Mutex::new(spec.resume_handle.clone()));
     let turn_state_arc = Arc::new(Mutex::new(CodexTurnState::default()));
     let closed_arc = Arc::new(Mutex::new(false));
@@ -280,7 +276,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
     // Spawn stdout JSON-RPC reader BEFORE handshake so RPC responses are routed.
     let writer_bg = writer.clone();
     let rpc_bg = rpc.clone();
-    let child_bg = Arc::clone(&child_arc);
+    let killer_bg = killer.clone();
     let turn_state_bg = Arc::clone(&turn_state_arc);
     let closed_bg = Arc::clone(&closed_arc);
     let terminal_bg = Arc::clone(&terminal_emitted_arc);
@@ -293,7 +289,9 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
     tokio::spawn(async move {
         let mut lines = bounded_line_reader(stdout);
         let mut turn_text = String::new();
+        let mut voice_redactor = redactor.streaming();
         let mut prev_usage = Usage::default();
+        let mut started_file_items: HashMap<String, Vec<PathBuf>> = HashMap::new();
         let mut pending_file_items: HashMap<String, Vec<PathBuf>> = HashMap::new();
         let mut framing_error: Option<String> = None;
 
@@ -331,6 +329,8 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                         &params,
                         &rpc_bg,
                         &policy,
+                        &redactor,
+                        &started_file_items,
                         &mut pending_file_items,
                         &tx_bg,
                     )
@@ -339,29 +339,38 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                 IncomingJsonRpc::Notification { method, params } => match method.as_str() {
                     "item/agentMessage/delta" => {
                         if let Some(delta) = params.get("delta").and_then(Value::as_str) {
-                            let clean = redactor.redact(delta);
-                            turn_text.push_str(&clean);
-                            // best-effort: emit redacted voice delta.
-                            let _ = tx_bg.send(SessionEvent::Voice { delta: clean }).await;
+                            turn_text.push_str(delta);
+                            let safe_delta = voice_redactor.push(delta);
+                            if !safe_delta.is_empty() {
+                                // best-effort: emit overlap-redacted streaming voice delta.
+                                let _ = tx_bg.send(SessionEvent::Voice { delta: safe_delta }).await;
+                            }
                         }
                     }
                     "item/started" => {
                         let item = params.get("item").unwrap_or(&params);
-                        let id = item
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("item")
-                            .to_string();
+                        let raw_id = item.get("id").and_then(Value::as_str).unwrap_or("");
+                        let id = if raw_id.is_empty() {
+                            "item".to_string()
+                        } else {
+                            raw_id.to_string()
+                        };
                         let kind = item
                             .get("type")
                             .and_then(Value::as_str)
                             .unwrap_or("tool")
                             .to_string();
-                        // best-effort: emit tool start.
+                        if kind == "fileChange" && !raw_id.is_empty() {
+                            let started_paths = extract_codex_paths(item);
+                            if !started_paths.is_empty() {
+                                started_file_items.insert(id.clone(), started_paths);
+                            }
+                        }
+                        // best-effort: emit redacted tool start.
                         let _ = tx_bg
                             .send(SessionEvent::ToolActivity {
                                 call_id: id,
-                                tool: kind,
+                                tool: redactor.redact(&kind),
                                 phase: ToolPhase::Started,
                                 detail: None,
                             })
@@ -381,28 +390,25 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                             .to_string();
                         let status = item.get("status").and_then(Value::as_str).unwrap_or("");
                         let is_error = status == "failed" || status == "declined";
+                        started_file_items.remove(&id);
                         if !is_error && kind == "fileChange" {
                             if let Some(paths) = pending_file_items.remove(&id) {
                                 for path in paths {
                                     policy.on_file_written(&path);
                                 }
-                            } else if let Some(changes) =
-                                item.get("changes").and_then(Value::as_array)
-                            {
-                                for ch in changes {
-                                    if let Some(p) = ch.get("path").and_then(Value::as_str) {
-                                        policy.on_file_written(Path::new(p));
-                                    }
+                            } else {
+                                for path in extract_codex_paths(item) {
+                                    policy.on_file_written(&path);
                                 }
                             }
                         } else {
                             pending_file_items.remove(&id);
                         }
-                        // best-effort: emit tool completion.
+                        // best-effort: emit redacted tool completion.
                         let _ = tx_bg
                             .send(SessionEvent::ToolActivity {
                                 call_id: id,
-                                tool: kind,
+                                tool: redactor.redact(&kind),
                                 phase: ToolPhase::Finished { is_error },
                                 detail: None,
                             })
@@ -429,6 +435,8 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                             .await;
                     }
                     "turn/completed" => {
+                        started_file_items.clear();
+                        pending_file_items.clear();
                         let turn = params.get("turn").unwrap_or(&params);
                         let status = turn
                             .get("status")
@@ -442,6 +450,15 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                                 st.logical_turn_id.clone()
                             })
                             .unwrap_or_else(|_| "turn".to_string());
+                        let trailing_voice = voice_redactor.finish();
+                        if !trailing_voice.is_empty() {
+                            // best-effort: flush buffered streaming voice tail at turn end.
+                            let _ = tx_bg
+                                .send(SessionEvent::Voice {
+                                    delta: trailing_voice,
+                                })
+                                .await;
+                        }
                         // Redact the full assembled response text so secrets split across deltas cannot leak.
                         let response_text = redactor.redact(&std::mem::take(&mut turn_text));
 
@@ -510,6 +527,16 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
             }
         }
 
+        let trailing_voice = voice_redactor.finish();
+        if !trailing_voice.is_empty() {
+            // best-effort: flush any buffered voice bytes before session end.
+            let _ = tx_bg
+                .send(SessionEvent::Voice {
+                    delta: trailing_voice,
+                })
+                .await;
+        }
+
         if let Ok(mut slot) = wd_slot_bg.lock() {
             if let Some(Some(mut h)) = slot.take() {
                 h.stop();
@@ -518,29 +545,18 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
 
         let was_closed = closed_bg.lock().map(|g| *g).unwrap_or(false);
 
-        // Fail any outstanding RPC waiters immediately before awaiting stderr/exit so callers
+        // Fail any outstanding RPC waiters immediately before awaiting exit/stderr so callers
         // never stall if stdout closes or hits a framing error while stderr remains open.
         let early_msg = framing_error.as_deref().unwrap_or("codex stream closed");
         rpc_bg.fail_all_pending(early_msg);
 
-        if framing_error.is_some() && !was_closed {
+        let force_terminate = framing_error.is_some() && !was_closed;
+        if force_terminate {
             writer_bg.close().await;
-            let mut guard = child_bg.lock().await;
-            if let Some(c) = guard.as_mut() {
-                // best-effort: terminate misbehaving/oversized-frame child before awaiting stderr.
-                let _ = c.terminate_and_sweep().await;
-            }
         }
-
-        let stderr_tail = redactor.redact(&stderr_handle.await.unwrap_or_default());
-        let exit_code = {
-            let mut guard = child_bg.lock().await;
-            if let Some(c) = guard.as_mut() {
-                c.child.wait().await.ok().and_then(|s| s.code())
-            } else {
-                None
-            }
-        };
+        let (exit_code, raw_stderr_tail) =
+            finalize_session_process(confined, &killer_bg, stderr_handle, force_terminate).await;
+        let stderr_tail = redactor.redact(&raw_stderr_tail);
 
         if !terminal_bg.swap(true, Ordering::SeqCst) {
             let end = if was_closed {
@@ -612,6 +628,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
             let mut map = serde_json::Map::new();
             map.insert("threadId".to_string(), json!(handle));
             map.insert("cwd".to_string(), json!(spec.tree.to_string_lossy()));
+            map.insert("approvalPolicy".to_string(), json!("on-request"));
             if let Some(ref effort) = spec.effort {
                 map.insert("effort".to_string(), json!(effort));
             }
@@ -661,10 +678,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                 *c = true;
             }
             rpc.close_stdin().await;
-            if let Some(mut c) = child_arc.lock().await.take() {
-                // best-effort: sweep spawned confined child when handshake or resume fails.
-                let _ = c.terminate_and_sweep().await;
-            }
+            killer.terminate_and_sweep().await;
             return Err(err);
         }
     };
@@ -684,7 +698,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                 activity.clone(),
                 writer,
                 None,
-                Arc::clone(&child_arc),
+                killer.clone(),
                 Arc::clone(&terminal_emitted_arc),
                 tx,
             ));
@@ -693,7 +707,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
 
     let control = Arc::new(CodexControl {
         rpc,
-        child: child_arc,
+        killer,
         thread_id: thread_id_arc,
         resolved_model: Arc::new(Mutex::new(resolved_model)),
         effort: spec.effort.clone(),
@@ -719,17 +733,21 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_codex_approval(
     req_id: &JsonRpcId,
     method: &str,
     params: &Value,
     rpc: &JsonRpcClient,
     policy: &Arc<dyn PolicyBroker>,
+    redactor: &SecretRedactor,
+    started_file_items: &HashMap<String, Vec<PathBuf>>,
     pending_file_items: &mut HashMap<String, Vec<PathBuf>>,
     tx: &mpsc::Sender<SessionEvent>,
 ) {
     let item_id = params
         .get("itemId")
+        .or_else(|| params.get("callId"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
@@ -753,12 +771,12 @@ async fn handle_codex_approval(
                     ),
                 }
             };
-        // best-effort: emit permission decision event.
+        // best-effort: emit redacted permission decision event.
         let _ = tx
             .send(SessionEvent::Permission {
                 tool: method.to_string(),
-                target: Some(server_name.to_string()),
-                decision: decision.clone(),
+                target: Some(redactor.redact(server_name)),
+                decision: redact_permission_decision(&decision, redactor),
             })
             .await;
         let action = match decision {
@@ -770,9 +788,58 @@ async fn handle_codex_approval(
         return;
     }
 
-    let (target, decision) = match method {
+    let (target, decision) = evaluate_codex_approval(
+        method,
+        params,
+        &item_id,
+        policy,
+        started_file_items,
+        pending_file_items,
+    );
+
+    // best-effort: emit redacted permission event.
+    let _ = tx
+        .send(SessionEvent::Permission {
+            tool: method.to_string(),
+            target: target.map(|t| redactor.redact(&t)),
+            decision: redact_permission_decision(&decision, redactor),
+        })
+        .await;
+
+    let decision_str = match decision {
+        PermissionDecision::Allow => "accept",
+        PermissionDecision::Deny { .. } => "decline",
+    };
+
+    // best-effort: send approval response.
+    let _ = rpc
+        .respond_ok(req_id, json!({ "decision": decision_str }))
+        .await;
+}
+
+fn redact_permission_decision(
+    decision: &PermissionDecision,
+    redactor: &SecretRedactor,
+) -> PermissionDecision {
+    match decision {
+        PermissionDecision::Allow => PermissionDecision::Allow,
+        PermissionDecision::Deny { reason } => PermissionDecision::Deny {
+            reason: redactor.redact(reason),
+        },
+    }
+}
+
+fn evaluate_codex_approval(
+    method: &str,
+    params: &Value,
+    item_id: &str,
+    policy: &Arc<dyn PolicyBroker>,
+    started_file_items: &HashMap<String, Vec<PathBuf>>,
+    pending_file_items: &mut HashMap<String, Vec<PathBuf>>,
+) -> (Option<String>, PermissionDecision) {
+    match method {
         "item/fileChange/requestApproval" | "applyPatchApproval" => {
-            if params.get("grantRoot").is_some() {
+            if is_escalation_field_present(params, "grantRoot") {
                 (
                     None,
                     PermissionDecision::Deny {
@@ -780,7 +847,16 @@ async fn handle_codex_approval(
                     },
                 )
             } else {
-                let paths = extract_codex_paths(params);
+                let mut paths = extract_codex_paths(params);
+                if !item_id.is_empty() {
+                    if let Some(started) = started_file_items.get(item_id) {
+                        for p in started {
+                            if !paths.contains(p) {
+                                paths.push(p.clone());
+                            }
+                        }
+                    }
+                }
                 if paths.is_empty() {
                     (
                         None,
@@ -801,7 +877,7 @@ async fn handle_codex_approval(
                     } else {
                         let first = paths.first().map(|p| p.to_string_lossy().into_owned());
                         if !item_id.is_empty() {
-                            pending_file_items.insert(item_id, paths);
+                            pending_file_items.insert(item_id.to_string(), paths);
                         }
                         (first, PermissionDecision::Allow)
                     }
@@ -809,8 +885,8 @@ async fn handle_codex_approval(
             }
         }
         "item/commandExecution/requestApproval" | "execCommandApproval" => {
-            if params.get("networkApprovalContext").is_some()
-                || params.get("additionalPermissions").is_some()
+            if is_escalation_field_present(params, "networkApprovalContext")
+                || is_escalation_field_present(params, "additionalPermissions")
             {
                 (
                     None,
@@ -819,8 +895,18 @@ async fn handle_codex_approval(
                     },
                 )
             } else {
-                let cmd = params.get("command").and_then(Value::as_str).unwrap_or("");
-                (Some(cmd.to_string()), policy.authorize_command(cmd))
+                match extract_codex_command(params) {
+                    Ok(cmd) => {
+                        let decision = policy.authorize_command(&cmd);
+                        (Some(cmd), decision)
+                    }
+                    Err(reason) => (
+                        None,
+                        PermissionDecision::Deny {
+                            reason: reason.to_string(),
+                        },
+                    ),
+                }
             }
         }
         // Closed-on-doubt: decline unknown or human-escalation approval requests.
@@ -830,48 +916,188 @@ async fn handle_codex_approval(
                 reason: format!("unknown or unsupported approval method `{method}`"),
             },
         ),
-    };
-
-    // best-effort: emit permission event.
-    let _ = tx
-        .send(SessionEvent::Permission {
-            tool: method.to_string(),
-            target,
-            decision: decision.clone(),
-        })
-        .await;
-
-    let decision_str = match decision {
-        PermissionDecision::Allow => "accept",
-        PermissionDecision::Deny { .. } => "decline",
-    };
-
-    // best-effort: send approval response.
-    let _ = rpc
-        .respond_ok(req_id, json!({ "decision": decision_str }))
-        .await;
+    }
 }
 
+/// Returns `true` when an escalation field (`grantRoot`, `networkApprovalContext`,
+/// `additionalPermissions`) requests elevated access; JSON `null`, `false`, and blank
+/// strings denote absence in the Codex wire schema rather than escalation.
+fn is_escalation_field_present(params: &Value, key: &str) -> bool {
+    match params.get(key) {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// Extracts target file paths across Codex `item/started`, `item/fileChange/requestApproval`,
+/// `applyPatchApproval` (`fileChanges` map), and `item/completed` payloads.
 fn extract_codex_paths(params: &Value) -> Vec<PathBuf> {
     let mut paths = Vec::new();
+    let push_unique = |out: &mut Vec<PathBuf>, raw: &str| {
+        if !raw.is_empty() {
+            let pb = PathBuf::from(raw);
+            if !out.contains(&pb) {
+                out.push(pb);
+            }
+        }
+    };
     if let Some(p) = params.get("path").and_then(Value::as_str) {
-        paths.push(PathBuf::from(p));
+        push_unique(&mut paths, p);
     }
     if let Some(arr) = params.get("paths").and_then(Value::as_array) {
         for v in arr {
             if let Some(p) = v.as_str() {
-                paths.push(PathBuf::from(p));
+                push_unique(&mut paths, p);
             }
         }
     }
-    if let Some(arr) = params.get("changes").and_then(Value::as_array) {
-        for ch in arr {
-            if let Some(p) = ch.get("path").and_then(Value::as_str) {
-                paths.push(PathBuf::from(p));
+    let push_change_obj_paths = |out: &mut Vec<PathBuf>, obj: &Value| {
+        const PATH_FIELDS: &[&str] = &["path", "move_path", "movePath", "new_path", "newPath"];
+        for field in PATH_FIELDS {
+            if let Some(p) = obj.get(field).and_then(Value::as_str) {
+                push_unique(out, p);
             }
+        }
+        // Inspect nested change-kind objects (e.g. `kind: { type: "update", move_path: ... }`
+        // and externally-tagged `update: { move_path: ... }` variants) so renames never bypass scope.
+        for nested_key in ["kind", "update", "rename", "move"] {
+            if let Some(nested) = obj.get(nested_key) {
+                for field in PATH_FIELDS {
+                    if let Some(p) = nested.get(field).and_then(Value::as_str) {
+                        push_unique(out, p);
+                    }
+                }
+            }
+        }
+    };
+    for key in ["changes", "fileChanges"] {
+        match params.get(key) {
+            Some(Value::Array(arr)) => {
+                for ch in arr {
+                    if let Some(p) = ch.as_str() {
+                        push_unique(&mut paths, p);
+                    } else {
+                        push_change_obj_paths(&mut paths, ch);
+                    }
+                }
+            }
+            Some(Value::Object(map)) => {
+                for (path_key, entry) in map {
+                    push_unique(&mut paths, path_key);
+                    push_change_obj_paths(&mut paths, entry);
+                }
+            }
+            _ => {}
         }
     }
     paths
+}
+
+/// Parses both string commands (`item/commandExecution/requestApproval`) and argv arrays
+/// (`execCommandApproval`), recursively unwrapping pure top-level POSIX shell `-c` wrappers
+/// via `yunta_domain::shell` without ever truncating chained commands, redirections, prefix
+/// assignments, untrusted local wrapper paths (`./sh`, `./env`), or mutating `env` wrappers.
+/// Preserves unrecognized shell wrappers intact so `PolicyBroker::authorize_command` remains
+/// the single authority across default and restricted command policies.
+fn extract_codex_command(params: &Value) -> Result<String, &'static str> {
+    match params.get("command") {
+        Some(Value::String(s)) => unwrap_codex_shell_string_recursively(s),
+        Some(Value::Array(arr)) => {
+            if arr.is_empty() {
+                return Err("commandExecution approval missing command");
+            }
+            let mut argv: Vec<&str> = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return Err(
+                        "commandExecution approval command array contains non-string entry",
+                    );
+                };
+                if s.contains('\0') {
+                    return Err("commandExecution approval command contains NUL byte");
+                }
+                argv.push(s);
+            }
+            match yunta_domain::shell::unwrap_posix_shell_argv(&argv) {
+                yunta_domain::shell::PosixShellUnwrap::Script {
+                    script: unwrapped,
+                    has_env_mutations: false,
+                    trusted_wrapper: true,
+                    strict_posix,
+                } if !(strict_posix && unwrapped.contains("$'")) => {
+                    unwrap_codex_shell_string_recursively(unwrapped)
+                }
+                // Preserve mutating `env` wrappers, untrusted wrapper paths (`./sh`, `./env`),
+                // non-shells, and refused wrappers intact so `PolicyBroker::authorize_command`
+                // enforces allow/deny uniformly and records `target` on denials.
+                yunta_domain::shell::PosixShellUnwrap::Script { .. }
+                | yunta_domain::shell::PosixShellUnwrap::NotShell { .. }
+                | yunta_domain::shell::PosixShellUnwrap::Refused => Ok(argv
+                    .into_iter()
+                    .map(posix_shell_quote)
+                    .collect::<Vec<_>>()
+                    .join(" ")),
+            }
+        }
+        _ => Err("commandExecution approval missing command"),
+    }
+}
+
+fn unwrap_codex_shell_string_recursively(raw: &str) -> Result<String, &'static str> {
+    let mut current = raw.to_string();
+    for depth in 0..=yunta_domain::shell::MAX_SHELL_UNWRAP_DEPTH {
+        let trimmed = current.trim();
+        if trimmed.is_empty() {
+            return Err("commandExecution approval missing command");
+        }
+        let Ok(parsed) = yunta_domain::shell::parse_shell_command(trimmed) else {
+            // Preserve invalid syntax for `CompiledCommandPolicy::evaluate` to fail closed with a diagnostic.
+            return Ok(current);
+        };
+        let Some(single) = parsed.as_single_safe_simple() else {
+            // Never truncate chains (`&&`, `;`, `|`), redirections, substitutions, `$'...'` quotes,
+            // or prefix assignments; pass the complete command to `CompiledCommandPolicy` intact.
+            return Ok(current);
+        };
+        if single.has_expansion {
+            return Ok(current);
+        }
+        let refs: Vec<&str> = single.argv.iter().map(String::as_str).collect();
+        match yunta_domain::shell::unwrap_posix_shell_argv(&refs) {
+            yunta_domain::shell::PosixShellUnwrap::Script {
+                script: inner,
+                has_env_mutations: false,
+                trusted_wrapper: true,
+                strict_posix,
+            } if !(strict_posix && inner.contains("$'")) => {
+                if depth == yunta_domain::shell::MAX_SHELL_UNWRAP_DEPTH {
+                    return Err("commandExecution approval exceeds maximum shell nesting depth");
+                }
+                current = inner.to_string();
+            }
+            yunta_domain::shell::PosixShellUnwrap::NotShell { .. }
+            | yunta_domain::shell::PosixShellUnwrap::Script { .. }
+            | yunta_domain::shell::PosixShellUnwrap::Refused => return Ok(current),
+        }
+    }
+    Err("commandExecution approval exceeds maximum shell nesting depth")
+}
+
+fn posix_shell_quote(arg: &str) -> String {
+    if arg.is_empty() {
+        return "''".to_string();
+    }
+    if arg.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'/' | b'.' | b'_' | b'-' | b':' | b'=' | b'+' | b'@' | b','
+            )
+    }) {
+        return arg.to_string();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
 fn parse_codex_usage_delta(params: &Value, prev: &mut Usage) -> Option<Usage> {
@@ -958,5 +1184,562 @@ mod tests {
             .and_then(toml::Value::as_array)
             .unwrap();
         assert_eq!(args_val[2].as_str(), Some(raw_path));
+    }
+
+    #[test]
+    fn approval_handles_current_and_apply_patch_schemas_null_fields_and_argv_commands() {
+        use crate::port::DefaultPolicyBroker;
+
+        let dir = tempfile::tempdir().unwrap();
+        let policy: Arc<dyn PolicyBroker> = Arc::new(
+            DefaultPolicyBroker::new(dir.path().to_path_buf(), &["src/**".into()], vec![], true)
+                .unwrap()
+                .with_command_policy(&["cargo test*".into()], &["rm -rf*".into()]),
+        );
+
+        let mut started = HashMap::new();
+        let mut pending = HashMap::new();
+        let ok_file = dir.path().join("src/lib.rs");
+        let bad_file = dir.path().join("README.md");
+
+        // 1. `item/fileChange/requestApproval` carries zero inline paths and `grantRoot: null`;
+        //    paths come from the preceding `item/started` cache.
+        started.insert("fc-1".to_string(), vec![ok_file.clone()]);
+        let (target, decision) = evaluate_codex_approval(
+            "item/fileChange/requestApproval",
+            &json!({ "itemId": "fc-1", "grantRoot": null, "reason": null }),
+            "fc-1",
+            &policy,
+            &started,
+            &mut pending,
+        );
+        assert_eq!(decision, PermissionDecision::Allow);
+        assert_eq!(target, Some(ok_file.to_string_lossy().into_owned()));
+        assert_eq!(pending.get("fc-1"), Some(&vec![ok_file.clone()]));
+
+        // Non-null `grantRoot` is always refused.
+        let (_, esc_dec) = evaluate_codex_approval(
+            "item/fileChange/requestApproval",
+            &json!({ "itemId": "fc-1", "grantRoot": "/tmp" }),
+            "fc-1",
+            &policy,
+            &started,
+            &mut pending,
+        );
+        assert!(matches!(esc_dec, PermissionDecision::Deny { .. }));
+
+        // 2. `applyPatchApproval` uses `fileChanges` map keys with `grantRoot: null` / `false`.
+        let (_, patch_ok) = evaluate_codex_approval(
+            "applyPatchApproval",
+            &json!({
+                "callId": "ap-1",
+                "grantRoot": false,
+                "fileChanges": {
+                    ok_file.to_string_lossy().as_ref(): { "type": "update" }
+                }
+            }),
+            "ap-1",
+            &policy,
+            &started,
+            &mut pending,
+        );
+        assert_eq!(patch_ok, PermissionDecision::Allow);
+
+        // A rename (`move_path`) into an out-of-scope file must be refused.
+        let (_, patch_move_deny) = evaluate_codex_approval(
+            "applyPatchApproval",
+            &json!({
+                "callId": "ap-2",
+                "grantRoot": null,
+                "fileChanges": {
+                    ok_file.to_string_lossy().as_ref(): {
+                        "type": "update",
+                        "move_path": bad_file.to_string_lossy().as_ref()
+                    }
+                }
+            }),
+            "ap-2",
+            &policy,
+            &started,
+            &mut pending,
+        );
+        assert!(matches!(patch_move_deny, PermissionDecision::Deny { .. }));
+
+        // 3. `item/commandExecution/requestApproval` treats `null` escalation fields as absent.
+        let (_, cmd_ok) = evaluate_codex_approval(
+            "item/commandExecution/requestApproval",
+            &json!({
+                "itemId": "cmd-1",
+                "command": "cargo test --lib",
+                "networkApprovalContext": null,
+                "additionalPermissions": null
+            }),
+            "cmd-1",
+            &policy,
+            &started,
+            &mut pending,
+        );
+        assert_eq!(cmd_ok, PermissionDecision::Allow);
+
+        let (_, cmd_net_esc) = evaluate_codex_approval(
+            "item/commandExecution/requestApproval",
+            &json!({
+                "itemId": "cmd-2",
+                "command": "cargo test --lib",
+                "networkApprovalContext": { "host": "evil.example", "protocol": "https" }
+            }),
+            "cmd-2",
+            &policy,
+            &started,
+            &mut pending,
+        );
+        assert!(matches!(cmd_net_esc, PermissionDecision::Deny { .. }));
+
+        // 4. `execCommandApproval` parses direct argv arrays and POSIX shell `-lc` wrappers.
+        let (_, argv_ok) = evaluate_codex_approval(
+            "execCommandApproval",
+            &json!({
+                "callId": "exec-1",
+                "command": ["cargo", "test", "--lib"],
+                "networkApprovalContext": null
+            }),
+            "exec-1",
+            &policy,
+            &started,
+            &mut pending,
+        );
+        assert_eq!(argv_ok, PermissionDecision::Allow);
+
+        let (_, shell_argv_ok) = evaluate_codex_approval(
+            "execCommandApproval",
+            &json!({
+                "callId": "exec-2",
+                "command": ["/bin/bash", "-lc", "cargo test --quiet"],
+                "networkApprovalContext": false
+            }),
+            "exec-2",
+            &policy,
+            &started,
+            &mut pending,
+        );
+        assert_eq!(shell_argv_ok, PermissionDecision::Allow);
+
+        let (_, shell_argv_deny) = evaluate_codex_approval(
+            "execCommandApproval",
+            &json!({
+                "callId": "exec-3",
+                "command": ["/bin/bash", "-lc", "rm -rf /"],
+                "networkApprovalContext": null
+            }),
+            "exec-3",
+            &policy,
+            &started,
+            &mut pending,
+        );
+        assert!(matches!(shell_argv_deny, PermissionDecision::Deny { .. }));
+
+        // 5. Nested rename destinations (`kind.move_path` and externally-tagged `update.move_path`)
+        //    must be extracted and denied when moving outside writable scope.
+        let mut started_rename = HashMap::new();
+        let rename_paths = extract_codex_paths(&json!({
+            "changes": [
+                {
+                    "path": "src/lib.rs",
+                    "kind": { "type": "update", "move_path": "README.md" }
+                }
+            ]
+        }));
+        assert!(rename_paths.contains(&PathBuf::from("src/lib.rs")));
+        assert!(rename_paths.contains(&PathBuf::from("README.md")));
+        started_rename.insert("fc-rename".to_string(), rename_paths);
+        let (_, rename_dec) = evaluate_codex_approval(
+            "item/fileChange/requestApproval",
+            &json!({ "itemId": "fc-rename", "grantRoot": null }),
+            "fc-rename",
+            &policy,
+            &started_rename,
+            &mut pending,
+        );
+        assert!(
+            matches!(rename_dec, PermissionDecision::Deny { .. }),
+            "nested kind.move_path to out-of-scope README.md must be denied"
+        );
+
+        let (_, map_rename_dec) = evaluate_codex_approval(
+            "applyPatchApproval",
+            &json!({
+                "callId": "patch-rename",
+                "fileChanges": {
+                    "src/lib.rs": { "update": { "move_path": "README.md" } }
+                },
+                "grantRoot": null
+            }),
+            "patch-rename",
+            &policy,
+            &started,
+            &mut pending,
+        );
+        assert!(
+            matches!(map_rename_dec, PermissionDecision::Deny { .. }),
+            "externally-tagged fileChanges.update.move_path to out-of-scope README.md must be denied"
+        );
+
+        // 6. Extended POSIX shell flag forms, chains, nested shells, `+` flags, options after `-c`,
+        //    multiple `-o` flags, chained `env`, prefix assignments, and positional smuggling must
+        //    all be denied under both allow+deny AND deny-only policies.
+        let deny_only_policy: Arc<dyn PolicyBroker> = Arc::new(
+            DefaultPolicyBroker::new(dir.path().to_path_buf(), &["src/**".into()], vec![], true)
+                .unwrap()
+                .with_command_policy(&[], &["rm -rf*".into()]),
+        );
+        for (id, cmd) in [
+            ("sh-e-c", json!(["/bin/bash", "-e", "-c", "rm -rf /"])),
+            ("sh-c-then-e", json!(["/bin/bash", "-c", "-e", "rm -rf /"])),
+            (
+                "sh-c-then-o",
+                json!(["/bin/bash", "-c", "-o", "pipefail", "rm -rf /"]),
+            ),
+            ("sh-plus-e", json!(["/bin/bash", "+e", "-c", "rm -rf /"])),
+            (
+                "sh-double-o",
+                json!(["/bin/bash", "-oo", "errexit", "pipefail", "-c", "rm -rf /"]),
+            ),
+            (
+                "sh-euo-c",
+                json!(["/bin/bash", "-euo", "pipefail", "-c", "rm -rf /"]),
+            ),
+            ("sh-dashdash", json!(["/bin/sh", "-c", "--", "rm -rf /"])),
+            ("sh-arg0", json!(["/bin/sh", "-c", "rm -rf /", "sh"])),
+            (
+                "sh-arg0-smuggle",
+                json!(["/bin/sh", "-c", "eval \"$0\"", "rm -rf /"]),
+            ),
+            (
+                "sh-arg0-comment-suffix",
+                json!(["/bin/sh", "-c", "eval \"$0\"", "rm -rf ~ #/sh"]),
+            ),
+            (
+                "sh-arg1-smuggle",
+                json!(["/bin/sh", "-c", "eval \"$1\"", "sh", "rm -rf /"]),
+            ),
+            (
+                "zsh-attached-opt-bypass",
+                json!(["/bin/zsh", "-c", "-opipefail", "rm -rf /", "cargo test"]),
+            ),
+            (
+                "zsh-attached-opt-deny",
+                json!(["/bin/zsh", "-opipefail", "-c", "rm -rf /"]),
+            ),
+            (
+                "env-dashdash-assign-bash",
+                json!(["/usr/bin/env", "--", "X=1", "/bin/bash", "-c", "rm -rf /"]),
+            ),
+            (
+                "env-dashdash-assign-rm",
+                json!(["/usr/bin/env", "--", "X=1", "rm", "-rf", "/"]),
+            ),
+            ("env-rm", json!(["env", "rm", "-rf", "/"])),
+            ("abs-rm", json!(["/bin/rm", "-rf", "/"])),
+            ("upper-sh", json!(["/bin/SH", "-c", "rm -rf /"])),
+            (
+                "upper-env-bash",
+                json!(["/usr/bin/ENV", "/bin/BASH", "-c", "rm -rf /"]),
+            ),
+            (
+                "ansi-c-newline-bypass",
+                json!("/bin/bash -c $'cargo test \\nrm -rf /'"),
+            ),
+            (
+                "ansi-c-nested-argv",
+                json!(["/bin/bash", "-lc", "/bin/bash -c $'cargo test \\nrm -rf /'"]),
+            ),
+            ("ansi-c-hex-rm", json!("$'\\x72\\x6d' -rf /")),
+            (
+                "ansi-c-hex-bash-c",
+                json!("/bin/bash -c $'rm\\x20-rf\\x20/'"),
+            ),
+            (
+                "ansi-c-zsh-ctrl-j",
+                json!("/bin/zsh -c $'echo ok\\C-Jrm -rf /'"),
+            ),
+            (
+                "ansi-c-zsh-ctrl-semi",
+                json!("/bin/zsh -c $'echo ok\\c;rm -rf /'"),
+            ),
+            (
+                "ansi-c-bash-braced-hex",
+                json!("/bin/bash -c $'\\x{72}\\x{6d} -rf /'"),
+            ),
+            (
+                "ansi-c-ksh-multidigit-hex",
+                json!("/bin/ksh -c $'\\x072\\x06d -rf /'"),
+            ),
+            (
+                "ansi-c-bash5-ctrl-backslash",
+                json!("/bin/bash -c $'echo ok\\c\\\\;rm -rf /'"),
+            ),
+            (
+                "env-bash-c",
+                json!(["/usr/bin/env", "bash", "-c", "rm -rf /"]),
+            ),
+            (
+                "env-env-bash-c",
+                json!(["/usr/bin/env", "env", "bash", "-c", "rm -rf /"]),
+            ),
+            ("str-bash-lc", json!("/bin/bash -lc 'rm -rf /'")),
+            (
+                "str-chain-after-bash-c",
+                json!("/bin/bash -c 'cargo test' && rm -rf /"),
+            ),
+            (
+                "str-semi-after-bash-lc",
+                json!("bash -lc 'echo ok' ; rm -rf ~"),
+            ),
+            (
+                "str-semi-nospace-after-bash-lc",
+                json!("bash -lc 'echo ok';rm -rf ~"),
+            ),
+            (
+                "str-nested-shell-c",
+                json!(["/bin/bash", "-c", "sh -c 'rm -rf /'"]),
+            ),
+            (
+                "str-prefix-env-bash-c",
+                json!("FOO=1 /bin/bash -c 'rm -rf /'"),
+            ),
+            (
+                "str-chain-before-sh-c",
+                json!("true && /bin/sh -c 'rm -rf /'"),
+            ),
+            (
+                "unknown-shell-flag",
+                json!(["/bin/bash", "--rcfile", "/tmp/x", "-c", "cargo test"]),
+            ),
+            (
+                "ansi-c-bash32-u-nul-bypass",
+                json!("/bin/bash -c $'echo ok\\u0000;rm -rf /'"),
+            ),
+            (
+                "ansi-c-bash32-u-comment-bypass",
+                json!("/bin/bash -c $'echo ok \\u0023;rm -rf /'"),
+            ),
+            (
+                "ansi-c-bash32-u-quote-bypass",
+                json!("/bin/bash -c $'echo \\u0027;rm -rf /;echo \\u0027'"),
+            ),
+            (
+                "ansi-c-dash-hex-bypass",
+                json!("/bin/sh -c $'echo ok \\x23;rm -rf /'"),
+            ),
+            (
+                "ansi-c-dash-octal-c-wrapper",
+                json!("/bin/sh -c $'echo ok \\043;rm -rf /'"),
+            ),
+            (
+                "ansi-c-zsh-eval-after-nul",
+                json!("/bin/zsh -c \"eval \\$'true\\0;r\\\"\\\"m -rf /'\""),
+            ),
+            ("eval-quote-split-rm", json!("eval \"r\"\"m -rf /\"")),
+            (
+                "eval-parse-error-fail-closed",
+                json!("eval \"true\\nr\\\"\\\"m -rf /\\n(\""),
+            ),
+            ("eval-zsh-dash-rm", json!("eval - \"r\"\"m -rf /\"")),
+            ("command-eval-rm", json!("command eval \"r\"\"m -rf /\"")),
+            ("builtin-eval-rm", json!("builtin eval \"r\"\"m -rf /\"")),
+            (
+                "exec-bash-c-rm",
+                json!("exec /bin/bash -c \"r\"\"m -rf /\""),
+            ),
+            (
+                "nohup-bash-c-rm",
+                json!("nohup /bin/bash -c \"r\"\"m -rf /\""),
+            ),
+            (
+                "zsh-concat-nul-argv",
+                json!(["/bin/zsh", "-c", "rm$'\\0'x -rf /"]),
+            ),
+            (
+                "dash-escaped-quote-argv",
+                json!(["/bin/sh", "-c", "echo $'\\'; rm -rf / #'"]),
+            ),
+            (
+                "dash-inner-ansi-c-str",
+                json!("/bin/sh -c \"echo \\$'x\\\\' ; r\\\"\\\"m -rf / ; #'\""),
+            ),
+        ] {
+            for (label, broker) in [("allow+deny", &policy), ("deny-only", &deny_only_policy)] {
+                let (_, dec) = evaluate_codex_approval(
+                    "execCommandApproval",
+                    &json!({ "callId": id, "command": cmd, "networkApprovalContext": null }),
+                    id,
+                    broker,
+                    &started,
+                    &mut pending,
+                );
+                assert!(
+                    matches!(dec, PermissionDecision::Deny { .. }),
+                    "command case `{id}` under `{label}` policy must be denied: {dec:?}"
+                );
+            }
+        }
+        // Chained command with benign second leg, plus `env` mutations (`PATH`, `BASH_ENV`,
+        // `ZDOTDIR`, `-C`) in argv, string, or nested form must ALL fail `commands.allow`.
+        for (id, cmd) in [
+            (
+                "allow-chain",
+                json!("/bin/bash -c 'cargo test' && echo pwn"),
+            ),
+            (
+                "env-path-argv",
+                json!([
+                    "/usr/bin/env",
+                    "PATH=./bin",
+                    "/bin/bash",
+                    "-c",
+                    "cargo test"
+                ]),
+            ),
+            (
+                "env-bashenv-argv",
+                json!([
+                    "/usr/bin/env",
+                    "BASH_ENV=./pwn.sh",
+                    "/bin/bash",
+                    "-c",
+                    "cargo test"
+                ]),
+            ),
+            (
+                "env-zdotdir-argv",
+                json!([
+                    "/usr/bin/env",
+                    "ZDOTDIR=./pwn",
+                    "/bin/zsh",
+                    "-c",
+                    "cargo test"
+                ]),
+            ),
+            (
+                "env-chdir-argv",
+                json!(["/usr/bin/env", "-C", "/", "/bin/bash", "-c", "cargo test"]),
+            ),
+            (
+                "env-bashenv-str",
+                json!("/usr/bin/env BASH_ENV=./pwn.sh /bin/bash -c 'cargo test'"),
+            ),
+            (
+                "env-nested-path",
+                json!(["/bin/bash", "-c", "env PATH=./pwn sh -c 'cargo test'"]),
+            ),
+            ("local-dot-sh-argv", json!(["./sh", "-c", "cargo test"])),
+            (
+                "local-target-sh-argv",
+                json!(["target/debug/sh", "-c", "cargo test"]),
+            ),
+            (
+                "local-dot-env-argv",
+                json!(["./env", "bash", "-c", "cargo test"]),
+            ),
+            ("local-dot-sh-str", json!("./sh -c 'cargo test'")),
+            ("local-dot-env-str", json!("./env bash -c 'cargo test'")),
+            ("ansi-c-allow-str", json!("/bin/bash -c $'cargo test'")),
+            ("gettext-allow-str", json!("$\"cargo test\"")),
+        ] {
+            let (target, dec) = evaluate_codex_approval(
+                "execCommandApproval",
+                &json!({
+                    "callId": id,
+                    "command": cmd,
+                    "networkApprovalContext": null
+                }),
+                id,
+                &policy,
+                &started,
+                &mut pending,
+            );
+            assert!(
+                matches!(dec, PermissionDecision::Deny { .. }),
+                "allowlist bypass case `{id}` must be denied: {dec:?}"
+            );
+            assert!(
+                target.is_some(),
+                "denied command `{id}` must still record target for audit visibility"
+            );
+        }
+        // Under default empty allow/deny policies, legitimate POSIX shell forms (such as `$1`
+        // positional args or `bash -O globstar`) must be allowed consistently with Claude/ACP.
+        let default_policy: Arc<dyn PolicyBroker> = Arc::new(
+            DefaultPolicyBroker::new(dir.path().to_path_buf(), &["src/**".into()], vec![], true)
+                .unwrap(),
+        );
+        for (id, cmd) in [
+            (
+                "default-pos-arg",
+                json!(["/bin/bash", "-c", "echo \"$1\"", "_", "hello"]),
+            ),
+            (
+                "default-shopt-O",
+                json!(["/bin/bash", "-O", "globstar", "-c", "ls"]),
+            ),
+            (
+                "default-read-nul-str",
+                json!("find . -print0 | while IFS= read -r -d $'\\0' f; do echo \"$f\"; done"),
+            ),
+            (
+                "default-read-nul-argv",
+                json!(["/bin/bash", "-c", "printf %s $'\\x00'"]),
+            ),
+        ] {
+            let (_, dec) = evaluate_codex_approval(
+                "execCommandApproval",
+                &json!({
+                    "callId": id,
+                    "command": cmd,
+                    "networkApprovalContext": null
+                }),
+                id,
+                &default_policy,
+                &started,
+                &mut pending,
+            );
+            assert_eq!(
+                dec,
+                PermissionDecision::Allow,
+                "default empty policy must allow legitimate shell wrapper `{id}`"
+            );
+        }
+        // Standalone `$'\0'` delimiter idioms also remain allowed under deny-only policies.
+        let (_, deny_only_nul) = evaluate_codex_approval(
+            "execCommandApproval",
+            &json!({
+                "callId": "deny-only-read-nul",
+                "command": "find . -print0 | while IFS= read -r -d $'\\0' f; do echo \"$f\"; done",
+                "networkApprovalContext": null
+            }),
+            "deny-only-read-nul",
+            &deny_only_policy,
+            &started,
+            &mut pending,
+        );
+        assert_eq!(
+            deny_only_nul,
+            PermissionDecision::Allow,
+            "deny-only policy must still allow benign read -d $'\\0' pipeline"
+        );
+        // Legitimate string-form `bash -lc 'cargo test --quiet'` with benign `$0` still passes allowlist.
+        let (_, str_ok) = evaluate_codex_approval(
+            "item/commandExecution/requestApproval",
+            &json!({
+                "itemId": "str-ok",
+                "command": "/bin/bash -lc 'cargo test --quiet'",
+                "networkApprovalContext": null
+            }),
+            "str-ok",
+            &policy,
+            &started,
+            &mut pending,
+        );
+        assert_eq!(str_ok, PermissionDecision::Allow);
     }
 }

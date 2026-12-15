@@ -1100,3 +1100,148 @@ async fn handoff_handles_fingerprint_rebuild_pre_build_id_unlinked_exe_and_in_pr
     );
     mock_old.await.unwrap();
 }
+
+#[test]
+fn daemon_install_json_server_refusal_and_listen_lock_conflict_contract() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let sock = tmp.path().join("conflict.sock");
+    let bin = yunta_bin();
+
+    // 1. `yunta daemon install --json` emits structured manifest metadata with WorkingDirectory, PATH, HOME, and service.log.
+    let out_json = Command::new(&bin)
+        .env("HOME", &home)
+        .args([
+            "--json",
+            "--socket",
+            &sock.to_string_lossy(),
+            "daemon",
+            "install",
+        ])
+        .output()
+        .expect("run daemon install --json");
+    assert!(
+        out_json.status.success(),
+        "daemon install --json failed: {}",
+        String::from_utf8_lossy(&out_json.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&out_json.stdout).expect("valid JSON manifest output");
+    assert_eq!(parsed["action"], "print");
+    assert_eq!(parsed["working_directory"], home.display().to_string());
+    assert!(parsed["log_path"]
+        .as_str()
+        .is_some_and(|p| p.ends_with("logs/service.log")));
+    assert!(parsed["manifest"]
+        .as_str()
+        .is_some_and(|m| m.contains("service.log") && m.contains("HOME")));
+
+    // 2. `yunta daemon install --server ...` is refused cleanly with exit code 2.
+    let out_remote = Command::new(&bin)
+        .env("HOME", &home)
+        .args([
+            "--json",
+            "--server",
+            "http://127.0.0.1:8443",
+            "daemon",
+            "install",
+        ])
+        .output()
+        .expect("run daemon install --server");
+    assert_eq!(
+        out_remote.status.code(),
+        Some(2),
+        "daemon install --server must exit 2: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_remote.stdout),
+        String::from_utf8_lossy(&out_remote.stderr)
+    );
+
+    // 3. When `<socket>.lock` is held, plain `daemon start` stays idempotent (exit 0),
+    //    whereas `--listen` / `--postgres-url` / `--s3-bucket` exit non-zero (1).
+    let _held_lock = yunta_server::socket::DaemonLock::try_acquire(
+        &sock,
+        &yunta_server::socket::DaemonLockMetadata::current(None, None, None),
+    )
+    .expect("acquire test daemon lock");
+
+    let out_local = Command::new(&bin)
+        .env("HOME", &home)
+        .env_remove("YUNTA_SUPERVISED")
+        .env("INVOCATION_ID", "inherited-terminal-unit")
+        .env("XPC_SERVICE_NAME", "0")
+        .args(["--socket", &sock.to_string_lossy(), "daemon", "start"])
+        .output()
+        .expect("run plain daemon start on locked socket");
+    assert!(
+        out_local.status.success(),
+        "plain local daemon start (even with inherited INVOCATION_ID or XPC_SERVICE_NAME=0) must remain idempotent exit 0: stderr={}",
+        String::from_utf8_lossy(&out_local.stderr)
+    );
+
+    let out_supervised = Command::new(&bin)
+        .env("HOME", &home)
+        .env("YUNTA_SUPERVISED", "1")
+        .env_remove("XPC_SERVICE_NAME")
+        .args(["--socket", &sock.to_string_lossy(), "daemon", "start"])
+        .output()
+        .expect("run supervised daemon start on locked socket");
+    assert_eq!(
+        out_supervised.status.code(),
+        Some(1),
+        "YUNTA_SUPERVISED=1 daemon start on held lock must exit 1: stderr={}",
+        String::from_utf8_lossy(&out_supervised.stderr)
+    );
+
+    let out_launchd = Command::new(&bin)
+        .env("HOME", &home)
+        .env_remove("YUNTA_SUPERVISED")
+        .env("XPC_SERVICE_NAME", "dev.yunta.daemon")
+        .args(["--socket", &sock.to_string_lossy(), "daemon", "start"])
+        .output()
+        .expect("run launchd-labeled daemon start on locked socket");
+    assert_eq!(
+        out_launchd.status.code(),
+        Some(1),
+        "launchd-labeled daemon start on held lock must exit 1: stderr={}",
+        String::from_utf8_lossy(&out_launchd.stderr)
+    );
+
+    let out_listen = Command::new(&bin)
+        .env("HOME", &home)
+        .args([
+            "--socket",
+            &sock.to_string_lossy(),
+            "daemon",
+            "start",
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .output()
+        .expect("run daemon start --listen on locked socket");
+    assert_eq!(
+        out_listen.status.code(),
+        Some(1),
+        "daemon start --listen on held lock must exit 1: stderr={}",
+        String::from_utf8_lossy(&out_listen.stderr)
+    );
+
+    let out_pg = Command::new(&bin)
+        .env("HOME", &home)
+        .args([
+            "--socket",
+            &sock.to_string_lossy(),
+            "daemon",
+            "start",
+            "--postgres-url",
+            "postgres://user:pass@127.0.0.1:5432/yunta",
+        ])
+        .output()
+        .expect("run daemon start --postgres-url on locked socket");
+    assert_eq!(
+        out_pg.status.code(),
+        Some(1),
+        "daemon start --postgres-url on held lock must exit 1: stderr={}",
+        String::from_utf8_lossy(&out_pg.stderr)
+    );
+}

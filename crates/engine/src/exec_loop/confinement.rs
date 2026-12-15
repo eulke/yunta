@@ -86,6 +86,17 @@ pub(crate) fn unconditional_protected_patterns(config: &Config) -> Vec<String> {
     patterns
 }
 
+/// Inserts a protected path into `out`, preferring trailing-slash directory markers over
+/// equal bare paths (because `Path::eq` ignores trailing slashes, `BTreeSet::insert` would
+/// otherwise discard `foo/` when `foo` is already present).
+fn insert_protected_path(out: &mut BTreeSet<PathBuf>, path: PathBuf) {
+    if path.to_string_lossy().ends_with('/') {
+        out.replace(path);
+    } else {
+        out.insert(path);
+    }
+}
+
 /// Expands unconditional protected paths plus `config.judges` inside `tree`, omitting only
 /// judge paths explicitly matched by `approved_judge_paths` (never exempting `.git`,
 /// `.yunta`, `AGENTS.md`, `CLAUDE.md`, or `permissions.paths.deny`).
@@ -94,15 +105,17 @@ pub(crate) fn expand_protected_paths_with_judges(
     config: &Config,
     approved_judge_paths: &BTreeSet<String>,
 ) -> Vec<PathBuf> {
-    let mut out: BTreeSet<PathBuf> =
-        expand_protected_paths(tree, &unconditional_protected_patterns(config))
-            .into_iter()
-            .collect();
+    let mut out: BTreeSet<PathBuf> = BTreeSet::new();
+    for p in expand_protected_paths(tree, &unconditional_protected_patterns(config)) {
+        insert_protected_path(&mut out, p);
+    }
     if config.judges.is_empty() {
         return out.into_iter().collect();
     }
     if approved_judge_paths.is_empty() {
-        out.extend(expand_protected_paths(tree, &config.judges));
+        for p in expand_protected_paths(tree, &config.judges) {
+            insert_protected_path(&mut out, p);
+        }
         return out.into_iter().collect();
     }
 
@@ -111,7 +124,9 @@ pub(crate) fn expand_protected_paths_with_judges(
     let mut has_globs = false;
 
     for raw in &config.judges {
-        let trimmed = raw.trim().trim_start_matches("./").trim_end_matches('/');
+        let raw_trimmed = raw.trim();
+        let explicit_dir = raw_trimmed.ends_with('/');
+        let trimmed = raw_trimmed.trim_start_matches("./").trim_end_matches('/');
         if trimmed.is_empty() || trimmed.contains("..") {
             continue;
         }
@@ -122,7 +137,11 @@ pub(crate) fn expand_protected_paths_with_judges(
             && !trimmed.contains('}')
         {
             if !crate::tools::validate::path_matches_pattern_list(trimmed, &approved_list) {
-                out.insert(tree.join(trimmed));
+                if explicit_dir {
+                    insert_protected_path(&mut out, tree.join(format!("{trimmed}/")));
+                } else {
+                    insert_protected_path(&mut out, tree.join(trimmed));
+                }
             }
             continue;
         }
@@ -148,7 +167,7 @@ pub(crate) fn expand_protected_paths_with_judges(
             if !exempt_inside_dir
                 && (trimmed == format!("{joined}/**") || trimmed == format!("{joined}/*"))
             {
-                out.insert(tree.join(&joined));
+                insert_protected_path(&mut out, tree.join(format!("{joined}/")));
             }
         }
         if let Ok(g) = globset::GlobBuilder::new(trimmed)
@@ -179,7 +198,7 @@ pub(crate) fn expand_protected_paths_with_judges(
                             &approved_list,
                         )
                     {
-                        out.insert(path);
+                        insert_protected_path(&mut out, path);
                     }
                 }
             }
@@ -209,7 +228,9 @@ pub fn expand_protected_paths(tree: &Path, patterns: &[String]) -> Vec<PathBuf> 
     let mut has_globs = false;
 
     for raw in patterns {
-        let trimmed = raw.trim().trim_start_matches("./").trim_end_matches('/');
+        let raw_trimmed = raw.trim();
+        let explicit_dir = raw_trimmed.ends_with('/');
+        let trimmed = raw_trimmed.trim_start_matches("./").trim_end_matches('/');
         if trimmed.is_empty() || trimmed.contains("..") {
             continue;
         }
@@ -219,7 +240,11 @@ pub fn expand_protected_paths(tree: &Path, patterns: &[String]) -> Vec<PathBuf> 
             && !trimmed.contains('{')
             && !trimmed.contains('}')
         {
-            out.insert(tree.join(trimmed));
+            if explicit_dir {
+                insert_protected_path(&mut out, tree.join(format!("{trimmed}/")));
+            } else {
+                insert_protected_path(&mut out, tree.join(trimmed));
+            }
             continue;
         }
         let mut static_prefix = Vec::new();
@@ -237,7 +262,7 @@ pub fn expand_protected_paths(tree: &Path, patterns: &[String]) -> Vec<PathBuf> 
         if !static_prefix.is_empty() {
             let joined = static_prefix.join("/");
             if trimmed == format!("{joined}/**") || trimmed == format!("{joined}/*") {
-                out.insert(tree.join(&joined));
+                insert_protected_path(&mut out, tree.join(format!("{joined}/")));
             }
         }
         if let Ok(g) = globset::GlobBuilder::new(trimmed)
@@ -281,7 +306,7 @@ fn collect_matching_paths(root: &Path, globs: &globset::GlobSet, out: &mut BTree
         if let Ok(rel) = path.strip_prefix(root) {
             let rel_s = rel.to_string_lossy().replace('\\', "/");
             if globs.is_match(&rel_s) {
-                out.insert(path.to_path_buf());
+                insert_protected_path(out, path.to_path_buf());
             }
         }
     }
@@ -550,8 +575,8 @@ pub async fn bind_session_proxy_with_policy_and_extra_private(
         allow_open_public,
         private_hosts,
         private_endpoints,
-        host_overrides: BTreeMap::new(),
         upstream_proxy: config.upstream_proxy.clone(),
+        ..ProxyConfig::default()
     };
 
     #[cfg(target_os = "linux")]
@@ -692,6 +717,13 @@ fn build_command_confinement_with_home(
             processes: input.config.limits.session_processes,
         },
         loopback_ipc: false,
+        denied_loopback_ports: Vec::new(),
+        session_dir: Some(input.session_dir.to_path_buf()),
+        marker_dir: Some(
+            input
+                .data_dir
+                .join(yunta_sandbox::bwrap::BWRAP_MARKERS_DIR_NAME),
+        ),
         external: input.external_sandbox,
         helper_binary: input.helper_binary.clone(),
     })
@@ -886,9 +918,40 @@ fn build_session_confinement_with_home(
             processes: input.config.limits.session_processes,
         },
         loopback_ipc: input.declaration.loopback_ipc,
+        denied_loopback_ports: Vec::new(),
+        session_dir: Some(input.session_dir.to_path_buf()),
+        marker_dir: Some(
+            input
+                .data_dir
+                .join(yunta_sandbox::bwrap::BWRAP_MARKERS_DIR_NAME),
+        ),
         external: input.external_sandbox,
         helper_binary: input.helper_binary.clone(),
     })
+}
+
+/// Pre-creates declared `$HOME`-relative provider state directories under `host_home`
+/// before Linux `bwrap` launch so writable bind mounts exist on the host rather than
+/// vanishing into ephemeral `--tmpfs $HOME`. Refuses `..`, absolute paths, and symlink escapes.
+pub fn ensure_provider_state_dirs_under(host_home: &Path, declaration: &ProviderDeclaration) {
+    if !host_home.is_dir() {
+        return;
+    }
+    for rel in declaration.precreate_state_dirs() {
+        let Ok(target) = crate::workflows::ensure_no_symlink_escape_relpath(host_home, &rel) else {
+            continue;
+        };
+        if !target.exists() {
+            // best-effort: pre-create declared provider state dir for bwrap bind-mount.
+            let _ = std::fs::create_dir_all(&target);
+        }
+    }
+}
+
+/// Pre-creates declared provider state directories under the live host `$HOME`.
+pub fn ensure_provider_state_dirs(declaration: &ProviderDeclaration) {
+    let home = host_home_dir();
+    ensure_provider_state_dirs_under(&home, declaration);
 }
 
 /// Attaches provisioned ephemeral environment forwarder endpoints and their `YUNTA_ENV_*`
@@ -929,6 +992,13 @@ fn canonicalize_with_existing_ancestor(path: &Path) -> PathBuf {
 }
 
 fn is_safe_readable_override(candidate: &Path, host_home: &Path, data_dir: &Path) -> bool {
+    if candidate
+        .to_string_lossy()
+        .chars()
+        .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}'))
+    {
+        return false;
+    }
     let canon_cand = canonicalize_with_existing_ancestor(candidate);
     let canon_home = canonicalize_with_existing_ancestor(host_home);
     let canon_data = canonicalize_with_existing_ancestor(data_dir);
@@ -1535,6 +1605,57 @@ mod tests {
         assert!(!matched.iter().any(|p| p.ends_with("self-loop")));
     }
 
+    #[test]
+    fn expand_protected_paths_with_judges_preserves_directory_markers_when_exemptions_active() {
+        let td = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            judges: vec![
+                "acceptance/**".to_string(),
+                "specs/".to_string(),
+                "tests/approved.rs".to_string(),
+            ],
+            ..Config::default()
+        };
+        let mut approved = BTreeSet::new();
+        approved.insert("tests/approved.rs".to_string());
+        let protected = expand_protected_paths_with_judges(td.path(), &cfg, &approved);
+        let raw_strings: Vec<String> = protected
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            raw_strings.iter().any(|s| s.ends_with("/acceptance/")),
+            "acceptance/** must keep trailing slash dir marker when judge exemptions are active: {raw_strings:?}"
+        );
+        assert!(
+            raw_strings.iter().any(|s| s.ends_with("/specs/")),
+            "specs/ must keep trailing slash dir marker when judge exemptions are active: {raw_strings:?}"
+        );
+
+        // Trailing-slash directory markers must win over equal bare paths (because `Path::eq`
+        // ignores trailing slashes).
+        let direct = expand_protected_paths(
+            td.path(),
+            &["docs".to_string(), "docs/".to_string(), "docs".to_string()],
+        );
+        assert!(
+            direct
+                .iter()
+                .any(|p| p.to_string_lossy().ends_with("/docs/")),
+            "expand_protected_paths must preserve trailing slash over bare path: {direct:?}"
+        );
+        let mut cfg_dup = Config::default();
+        cfg_dup.permissions.paths_deny = vec!["docs".to_string()];
+        cfg_dup.judges = vec!["docs/**".to_string()];
+        let merged = expand_protected_paths_with_judges(td.path(), &cfg_dup, &BTreeSet::new());
+        assert!(
+            merged
+                .iter()
+                .any(|p| p.to_string_lossy().ends_with("/docs/")),
+            "expand_protected_paths_with_judges must let judge dir marker win over bare deny: {merged:?}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn session_confinement_suppresses_toolchain_grants_under_explicit_read_deny() {
@@ -2066,16 +2187,56 @@ mod tests {
             "explicit read.deny must keep Keychains denied even for declaring provider:\n{prof_deny}"
         );
 
-        // 3. Gateway-stripped declaration (and Codex) keep Keychains strictly denied even in Open mode.
-        let mut gw_decl = kc_decl.clone();
-        gw_decl.readable.retain(|p| p != "Library/Keychains");
+        // 3. Gateway-stripped declarations (both Claude and Codex) and non-Keychain providers
+        //    keep Keychains strictly denied even in Open mode.
+        let mut gw_claude = kc_decl.clone();
+        gw_claude.readable.retain(|p| p != "Library/Keychains");
+        let mut gw_codex = codex_declaration();
+        gw_codex.readable.retain(|p| p != "Library/Keychains");
+        let mut non_kc_provider = yunta_providers::declaration::antigravity_declaration();
+        non_kc_provider
+            .readable
+            .retain(|p| p != "Library/Keychains");
         let mut cfg_open = Config::default();
         cfg_open.permissions.read_mode = ReadMode::Open;
-        for (label, decl) in [("gateway", &gw_decl), ("codex", &codex_declaration())] {
+        for (label, decl) in [
+            ("gateway-claude", &gw_claude),
+            ("gateway-codex", &gw_codex),
+            ("non-keychain-provider", &non_kc_provider),
+        ] {
             let prof = render_for(&cfg_open, decl);
             assert!(
                 prof.contains(&deny_rule) && !prof.contains(&allow_rule),
                 "{label} must keep Keychains denied even under ReadMode::Open:\n{prof}"
+            );
+        }
+    }
+
+    #[test]
+    fn precreate_state_dirs_creates_declared_dirs_and_rejects_symlinks() {
+        let td = tempfile::tempdir().unwrap();
+        let fake_home = td.path().join("home");
+        let outside = td.path().join("outside");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let decl = claude_declaration();
+        ensure_provider_state_dirs_under(&fake_home, &decl);
+        assert!(fake_home.join(".claude/projects").is_dir());
+        assert!(fake_home.join(".claude/debug").is_dir());
+        assert!(fake_home.join(".claude/todos").is_dir());
+        assert!(fake_home.join(".claude/session-env").is_dir());
+        assert!(!fake_home.join(".claude.json.tmp.*").exists());
+
+        #[cfg(unix)]
+        {
+            let linked_home = td.path().join("linked-home");
+            std::fs::create_dir_all(&linked_home).unwrap();
+            std::os::unix::fs::symlink(&outside, linked_home.join(".claude")).unwrap();
+            ensure_provider_state_dirs_under(&linked_home, &decl);
+            assert!(
+                !outside.join("debug").exists(),
+                "precreate_state_dirs must refuse symlink escape out of host_home"
             );
         }
     }

@@ -13,9 +13,10 @@ use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use bytes::Bytes;
@@ -26,9 +27,9 @@ use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use url::Url;
 use yunta_domain::rag::is_non_global_ip;
 
@@ -39,6 +40,24 @@ pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 
 /// Maximum seconds allowed for a client to transmit request headers (mitigates Slowloris stalls).
 const PROXY_HEADER_READ_TIMEOUT_SECS: u64 = 15;
+
+/// 128 concurrent proxy connections/tunnels bound daemon file-descriptor usage per session.
+pub const MAX_CONCURRENT_PROXY_CONNECTIONS: usize = 128;
+
+/// 15 s upstream connect timeout prevents unreachable or blackholed upstreams from pinning tasks.
+const DEFAULT_UPSTREAM_CONNECT_TIMEOUT_SECS: u64 = 15;
+
+/// 600 s (10 min) tunnel idle timeout reaps stalled CONNECT tunnels without severing long-running LLM streams.
+const DEFAULT_TUNNEL_IDLE_TIMEOUT_SECS: u64 = 600;
+
+/// 16 KiB tunnel copy buffer balances throughput and per-connection memory footprint.
+const TUNNEL_COPY_BUF_BYTES: usize = 16 * 1024;
+
+/// 256 distinct host buckets prevent unbounded `bytes_by_host` growth under `network: open`.
+pub const MAX_TRACKED_PROXY_HOSTS: usize = 256;
+
+/// Overflow bucket aggregating transferred bytes once `MAX_TRACKED_PROXY_HOSTS` is reached.
+pub const PROXY_OVERFLOW_HOST_BUCKET: &str = "_other";
 
 /// Default port for plain HTTP proxy forwarding when omitted from a URL.
 const DEFAULT_HTTP_PORT: u16 = 80;
@@ -77,9 +96,35 @@ pub struct ProxyConfig {
     pub private_endpoints: BTreeSet<(String, u16)>,
     /// Optional local test override mapping `host -> SocketAddr` so unit tests need zero external DNS.
     pub host_overrides: BTreeMap<String, SocketAddr>,
+    /// Optional multi-address test override mapping `host -> Vec<SocketAddr>` (exercises IPv6->IPv4 fallback).
+    pub host_override_addrs: BTreeMap<String, Vec<SocketAddr>>,
     /// Optional corporate upstream HTTP proxy (`http://[user:pass@]host[:port]`) to chain all
     /// permitted outbound HTTP and CONNECT traffic through after host/port policy checks pass.
     pub upstream_proxy: Option<String>,
+    /// Optional override for concurrent connection/tunnel cap (defaults to [`MAX_CONCURRENT_PROXY_CONNECTIONS`]).
+    pub max_concurrent_connections: Option<usize>,
+    /// Optional override for upstream connect timeout (defaults to 15 seconds).
+    pub connect_timeout: Option<Duration>,
+    /// Optional override for tunnel/request idle timeout (defaults to 600 seconds).
+    pub idle_timeout: Option<Duration>,
+}
+
+impl ProxyConfig {
+    fn max_connections(&self) -> usize {
+        self.max_concurrent_connections
+            .unwrap_or(MAX_CONCURRENT_PROXY_CONNECTIONS)
+            .max(1)
+    }
+
+    fn effective_connect_timeout(&self) -> Duration {
+        self.connect_timeout
+            .unwrap_or_else(|| Duration::from_secs(DEFAULT_UPSTREAM_CONNECT_TIMEOUT_SECS))
+    }
+
+    fn effective_idle_timeout(&self) -> Duration {
+        self.idle_timeout
+            .unwrap_or_else(|| Duration::from_secs(DEFAULT_TUNNEL_IDLE_TIMEOUT_SECS))
+    }
 }
 
 /// Recorded byte counters per contacted host returned when the session closes.
@@ -177,6 +222,7 @@ impl EgressProxy {
             token: config.token.clone(),
         };
         let stats = Arc::new(Mutex::new(ProxyStats::default()));
+        let conn_limit = Arc::new(Semaphore::new(config.max_connections()));
         let cfg = Arc::new(config);
         let (tx, mut rx) = watch::channel(false);
         let stats_bg = Arc::clone(&stats);
@@ -188,11 +234,25 @@ impl EgressProxy {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, _)) => {
+                                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                                    record_denied(&stats_bg);
+                                    drop(stream);
+                                    continue;
+                                };
                                 let cfg_c = Arc::clone(&cfg);
                                 let stats_c = Arc::clone(&stats_bg);
+                                let conn_limit_c = Arc::clone(&conn_limit);
                                 let conn_rx = rx.clone();
                                 tokio::spawn(async move {
-                                    serve_proxy_connection(stream, cfg_c, stats_c, conn_rx).await;
+                                    serve_proxy_connection(
+                                        stream,
+                                        cfg_c,
+                                        stats_c,
+                                        conn_limit_c,
+                                        permit,
+                                        conn_rx,
+                                    )
+                                    .await;
                                 });
                             }
                             Err(_) => break,
@@ -239,6 +299,7 @@ impl EgressProxy {
             token: config.token.clone(),
         };
         let stats = Arc::new(Mutex::new(ProxyStats::default()));
+        let conn_limit = Arc::new(Semaphore::new(config.max_connections()));
         let cfg = Arc::new(config);
         let (tx, mut rx) = watch::channel(false);
         let stats_bg = Arc::clone(&stats);
@@ -250,11 +311,25 @@ impl EgressProxy {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, _)) => {
+                                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                                    record_denied(&stats_bg);
+                                    drop(stream);
+                                    continue;
+                                };
                                 let cfg_c = Arc::clone(&cfg);
                                 let stats_c = Arc::clone(&stats_bg);
+                                let conn_limit_c = Arc::clone(&conn_limit);
                                 let conn_rx = rx.clone();
                                 tokio::spawn(async move {
-                                    serve_proxy_connection(stream, cfg_c, stats_c, conn_rx).await;
+                                    serve_proxy_connection(
+                                        stream,
+                                        cfg_c,
+                                        stats_c,
+                                        conn_limit_c,
+                                        permit,
+                                        conn_rx,
+                                    )
+                                    .await;
                                 });
                             }
                             Err(_) => break,
@@ -330,6 +405,8 @@ async fn serve_proxy_connection<S>(
     stream: S,
     cfg: Arc<ProxyConfig>,
     stats: Arc<Mutex<ProxyStats>>,
+    conn_limit: Arc<Semaphore>,
+    permit: OwnedSemaphorePermit,
     mut shutdown_rx: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -339,11 +416,18 @@ async fn serve_proxy_connection<S>(
     }
     let io = TokioIo::new(stream);
     let req_shutdown_rx = shutdown_rx.clone();
+    let conn_permit = Arc::new(Mutex::new(Some(permit)));
     let service = service_fn(move |req: Request<Incoming>| {
         let cfg_c = Arc::clone(&cfg);
         let stats_c = Arc::clone(&stats);
+        let limit_c = Arc::clone(&conn_limit);
+        let permit_c = Arc::clone(&conn_permit);
         let rx_c = req_shutdown_rx.clone();
-        async move { Ok::<_, Infallible>(handle_proxy_request(req, cfg_c, stats_c, rx_c).await) }
+        async move {
+            Ok::<_, Infallible>(
+                handle_proxy_request(req, cfg_c, stats_c, limit_c, permit_c, rx_c).await,
+            )
+        }
     });
     let conn = hyper::server::conn::http1::Builder::new()
         .preserve_header_case(true)
@@ -365,6 +449,8 @@ async fn handle_proxy_request(
     req: Request<Incoming>,
     cfg: Arc<ProxyConfig>,
     stats: Arc<Mutex<ProxyStats>>,
+    conn_limit: Arc<Semaphore>,
+    conn_permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Response<ProxyBody> {
     if *shutdown_rx.borrow() {
@@ -458,29 +544,49 @@ async fn handle_proxy_request(
                 &normalized_host,
                 target.port,
                 target.origin_uri,
+                Arc::clone(&cfg),
                 stats,
+                conn_limit,
+                conn_permit,
                 shutdown_rx,
             )
             .await;
         }
     }
 
-    let target_addr = match resolve_target(&target.host, target.port, allow_private, &cfg).await {
-        Ok(addr) => addr,
+    let target_addrs = match resolve_targets(&target.host, target.port, allow_private, &cfg).await {
+        Ok(addrs) => addrs,
         Err((status, body)) => {
             record_denied(&stats);
             return text_response(status, body);
         }
     };
 
-    let Ok(mut upstream) = TcpStream::connect(target_addr).await else {
+    let connect_timeout = cfg.effective_connect_timeout();
+    let idle_timeout = cfg.effective_idle_timeout();
+    let Ok(upstream) = connect_first_reachable(&target_addrs, connect_timeout).await else {
         return text_response(StatusCode::BAD_GATEWAY, "upstream connect failed\n");
     };
 
     if is_connect {
+        let taken_permit = conn_permit.lock().ok().and_then(|mut g| g.take());
+        let tunnel_permit = match taken_permit {
+            Some(p) => p,
+            None => match conn_limit.try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => {
+                    record_denied(&stats);
+                    return text_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "proxy connection limit reached\n",
+                    );
+                }
+            },
+        };
         let stats_tunnel = Arc::clone(&stats);
         let host_tunnel = normalized_host;
         tokio::spawn(async move {
+            let _permit = tunnel_permit;
             let upgraded = tokio::select! {
                 res = hyper::upgrade::on(req) => match res {
                     Ok(u) => u,
@@ -488,19 +594,16 @@ async fn handle_proxy_request(
                 },
                 _ = wait_for_shutdown(&mut shutdown_rx) => return,
             };
-            let mut client_io = TokioIo::new(upgraded);
-            tokio::select! {
-                res = tokio::io::copy_bidirectional(&mut client_io, &mut upstream) => {
-                    if let Ok((tx_bytes, rx_bytes)) = res {
-                        record_bytes(
-                            &stats_tunnel,
-                            &host_tunnel,
-                            tx_bytes.saturating_add(rx_bytes),
-                        );
-                    }
-                }
-                _ = wait_for_shutdown(&mut shutdown_rx) => {}
-            }
+            let client_io = TokioIo::new(upgraded);
+            copy_bidirectional_counted(
+                client_io,
+                upstream,
+                stats_tunnel,
+                host_tunnel,
+                idle_timeout,
+                shutdown_rx,
+            )
+            .await;
         });
         return Response::builder()
             .status(StatusCode::OK)
@@ -514,6 +617,8 @@ async fn handle_proxy_request(
         &normalized_host,
         target.port,
         target.origin_uri,
+        connect_timeout,
+        idle_timeout,
         stats,
         shutdown_rx,
     )
@@ -597,21 +702,27 @@ fn extract_proxy_target(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_plain_http(
     req: Request<Incoming>,
     upstream: TcpStream,
     host: &str,
     port: u16,
     origin_uri: Option<Uri>,
+    connect_timeout: Duration,
+    idle_timeout: Duration,
     stats: Arc<Mutex<ProxyStats>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Response<ProxyBody> {
     let io = TokioIo::new(upstream);
-    let Ok((mut sender, conn)) = hyper::client::conn::http1::Builder::new()
-        .preserve_header_case(true)
-        .title_case_headers(true)
-        .handshake(io)
-        .await
+    let Ok(Ok((mut sender, conn))) = tokio::time::timeout(
+        connect_timeout,
+        hyper::client::conn::http1::Builder::new()
+            .preserve_header_case(true)
+            .title_case_headers(true)
+            .handshake(io),
+    )
+    .await
     else {
         return text_response(StatusCode::BAD_GATEWAY, "upstream handshake failed\n");
     };
@@ -651,9 +762,9 @@ async fn forward_plain_http(
     let out_req = Request::from_parts(parts, counted_req_body);
 
     let upstream_resp = tokio::select! {
-        res = sender.send_request(out_req) => match res {
-            Ok(resp) => resp,
-            Err(_) => return text_response(StatusCode::BAD_GATEWAY, "upstream request failed\n"),
+        res = tokio::time::timeout(idle_timeout, sender.send_request(out_req)) => match res {
+            Ok(Ok(resp)) => resp,
+            _ => return text_response(StatusCode::BAD_GATEWAY, "upstream request failed\n"),
         },
         _ = wait_for_shutdown(&mut shutdown_rx) => {
             return text_response(StatusCode::BAD_GATEWAY, "session proxy closed\n");
@@ -757,11 +868,16 @@ async fn forward_via_upstream_proxy(
     target_host: &str,
     target_port: u16,
     origin_uri: Option<Uri>,
+    cfg: Arc<ProxyConfig>,
     stats: Arc<Mutex<ProxyStats>>,
+    conn_limit: Arc<Semaphore>,
+    conn_permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Response<ProxyBody> {
     use base64::Engine as _;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let connect_timeout = cfg.effective_connect_timeout();
+    let idle_timeout = cfg.effective_idle_timeout();
 
     let Ok(parsed) = url::Url::parse(upstream_raw.trim()) else {
         return text_response(StatusCode::BAD_GATEWAY, "invalid upstream_proxy URL\n");
@@ -787,7 +903,11 @@ async fn forward_via_upstream_proxy(
     };
 
     let connect_host = up_host.trim_start_matches('[').trim_end_matches(']');
-    let Ok(mut upstream) = TcpStream::connect((connect_host, up_port)).await else {
+    let Ok(addrs) = tokio::net::lookup_host((connect_host, up_port)).await else {
+        return text_response(StatusCode::BAD_GATEWAY, "upstream proxy DNS failed\n");
+    };
+    let candidate_addrs: Vec<SocketAddr> = addrs.collect();
+    let Ok(mut upstream) = connect_first_reachable(&candidate_addrs, connect_timeout).await else {
         return text_response(StatusCode::BAD_GATEWAY, "upstream proxy connect failed\n");
     };
 
@@ -803,20 +923,31 @@ async fn forward_via_upstream_proxy(
             connect_req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
         }
         connect_req.push_str("\r\n");
-        if upstream.write_all(connect_req.as_bytes()).await.is_err() {
+        if tokio::time::timeout(connect_timeout, upstream.write_all(connect_req.as_bytes()))
+            .await
+            .map_or(true, |r| r.is_err())
+        {
             return text_response(StatusCode::BAD_GATEWAY, "upstream CONNECT write failed\n");
         }
         let mut hdr_buf = Vec::new();
         let mut byte = [0u8; 1];
+        let hdr_deadline = Instant::now() + connect_timeout;
         loop {
-            match upstream.read(&mut byte).await {
-                Ok(0) | Err(_) => {
+            let remaining = hdr_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return text_response(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream CONNECT response timed out\n",
+                );
+            }
+            match tokio::time::timeout(remaining, upstream.read(&mut byte)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
                     return text_response(
                         StatusCode::BAD_GATEWAY,
                         "upstream CONNECT closed before response\n",
                     );
                 }
-                Ok(_) => {
+                Ok(Ok(_)) => {
                     hdr_buf.push(byte[0]);
                     if hdr_buf.ends_with(b"\r\n\r\n") {
                         break;
@@ -843,9 +974,24 @@ async fn forward_via_upstream_proxy(
             return text_response(StatusCode::BAD_GATEWAY, "upstream CONNECT rejected\n");
         }
 
+        let taken_permit = conn_permit.lock().ok().and_then(|mut g| g.take());
+        let tunnel_permit = match taken_permit {
+            Some(p) => p,
+            None => match conn_limit.try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => {
+                    record_denied(&stats);
+                    return text_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "proxy connection limit reached\n",
+                    );
+                }
+            },
+        };
         let stats_tunnel = Arc::clone(&stats);
         let host_tunnel = target_host.to_string();
         tokio::spawn(async move {
+            let _permit = tunnel_permit;
             let upgraded = tokio::select! {
                 res = hyper::upgrade::on(req) => match res {
                     Ok(u) => u,
@@ -853,19 +999,16 @@ async fn forward_via_upstream_proxy(
                 },
                 _ = wait_for_shutdown(&mut shutdown_rx) => return,
             };
-            let mut client_io = TokioIo::new(upgraded);
-            tokio::select! {
-                res = tokio::io::copy_bidirectional(&mut client_io, &mut upstream) => {
-                    if let Ok((tx_bytes, rx_bytes)) = res {
-                        record_bytes(
-                            &stats_tunnel,
-                            &host_tunnel,
-                            tx_bytes.saturating_add(rx_bytes),
-                        );
-                    }
-                }
-                _ = wait_for_shutdown(&mut shutdown_rx) => {}
-            }
+            let client_io = TokioIo::new(upgraded);
+            copy_bidirectional_counted(
+                client_io,
+                upstream,
+                stats_tunnel,
+                host_tunnel,
+                idle_timeout,
+                shutdown_rx,
+            )
+            .await;
         });
         return Response::builder()
             .status(StatusCode::OK)
@@ -875,11 +1018,14 @@ async fn forward_via_upstream_proxy(
 
     // Plain HTTP request chained through upstream HTTP proxy using absolute-form URI.
     let io = TokioIo::new(upstream);
-    let Ok((mut sender, conn)) = hyper::client::conn::http1::Builder::new()
-        .preserve_header_case(true)
-        .title_case_headers(true)
-        .handshake(io)
-        .await
+    let Ok(Ok((mut sender, conn))) = tokio::time::timeout(
+        connect_timeout,
+        hyper::client::conn::http1::Builder::new()
+            .preserve_header_case(true)
+            .title_case_headers(true)
+            .handshake(io),
+    )
+    .await
     else {
         return text_response(StatusCode::BAD_GATEWAY, "upstream proxy handshake failed\n");
     };
@@ -926,9 +1072,9 @@ async fn forward_via_upstream_proxy(
     let counted_req_body = CountingBody::new(body, Arc::clone(&stats), target_host.to_string());
     let out_req = Request::from_parts(parts, counted_req_body);
     let upstream_resp = tokio::select! {
-        res = sender.send_request(out_req) => match res {
-            Ok(resp) => resp,
-            Err(_) => return text_response(StatusCode::BAD_GATEWAY, "upstream proxy request failed\n"),
+        res = tokio::time::timeout(idle_timeout, sender.send_request(out_req)) => match res {
+            Ok(Ok(resp)) => resp,
+            _ => return text_response(StatusCode::BAD_GATEWAY, "upstream proxy request failed\n"),
         },
         _ = wait_for_shutdown(&mut shutdown_rx) => {
             return text_response(StatusCode::BAD_GATEWAY, "session proxy closed\n");
@@ -1003,31 +1149,190 @@ where
     }
 }
 
-async fn resolve_target(
+/// Copies bytes bidirectionally between a `CONNECT` client and upstream socket, recording
+/// transferred bytes atomically per chunk (so shutdown or drop never loses accounting) and
+/// closing cleanly if both directions stay silent beyond `idle_timeout`.
+async fn copy_bidirectional_counted<A, B>(
+    client: A,
+    upstream: B,
+    stats: Arc<Mutex<ProxyStats>>,
+    host: String,
+    idle_timeout: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut c_read, mut c_write) = tokio::io::split(client);
+    let (mut u_read, mut u_write) = tokio::io::split(upstream);
+    let started = Instant::now();
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
+    let touch = |tracker: &AtomicU64| {
+        let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        tracker.store(elapsed, Ordering::Relaxed);
+    };
+
+    let stats_c2u = Arc::clone(&stats);
+    let host_c2u = host.clone();
+    let act_c2u = Arc::clone(&last_activity_ms);
+    let c2u = async move {
+        let mut buf = vec![0u8; TUNNEL_COPY_BUF_BYTES];
+        loop {
+            match c_read.read(&mut buf).await {
+                Ok(0) => {
+                    // best-effort: propagate client half-close to upstream.
+                    let _ = u_write.shutdown().await;
+                    break;
+                }
+                Ok(n) => {
+                    let Some(slice) = buf.get(..n) else {
+                        break;
+                    };
+                    if u_write.write_all(slice).await.is_err() {
+                        break;
+                    }
+                    touch(&act_c2u);
+                    if let Ok(len) = u64::try_from(n) {
+                        record_bytes(&stats_c2u, &host_c2u, len);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    };
+
+    let stats_u2c = Arc::clone(&stats);
+    let host_u2c = host;
+    let act_u2c = Arc::clone(&last_activity_ms);
+    let u2c = async move {
+        let mut buf = vec![0u8; TUNNEL_COPY_BUF_BYTES];
+        loop {
+            match u_read.read(&mut buf).await {
+                Ok(0) => {
+                    // best-effort: propagate upstream half-close to client.
+                    let _ = c_write.shutdown().await;
+                    break;
+                }
+                Ok(n) => {
+                    let Some(slice) = buf.get(..n) else {
+                        break;
+                    };
+                    if c_write.write_all(slice).await.is_err() {
+                        break;
+                    }
+                    touch(&act_u2c);
+                    if let Ok(len) = u64::try_from(n) {
+                        record_bytes(&stats_u2c, &host_u2c, len);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    };
+
+    let idle_ms = u64::try_from(idle_timeout.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let act_idle = Arc::clone(&last_activity_ms);
+    let idle_watch = async move {
+        loop {
+            let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let last_ms = act_idle.load(Ordering::Relaxed);
+            let silent_ms = now_ms.saturating_sub(last_ms);
+            if silent_ms >= idle_ms {
+                break;
+            }
+            let wait_ms = idle_ms.saturating_sub(silent_ms).max(1);
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        }
+    };
+
+    tokio::select! {
+        _ = async { tokio::join!(c2u, u2c) } => {}
+        _ = idle_watch => {}
+        _ = wait_for_shutdown(&mut shutdown_rx) => {}
+    }
+}
+
+async fn resolve_targets(
     host: &str,
     port: u16,
     allow_private: bool,
     cfg: &ProxyConfig,
-) -> Result<SocketAddr, (StatusCode, &'static str)> {
+) -> Result<Vec<SocketAddr>, (StatusCode, &'static str)> {
+    if let Some(override_addrs) = cfg.host_override_addrs.get(host) {
+        if override_addrs.is_empty() {
+            return Err((StatusCode::BAD_GATEWAY, "no DNS addresses\n"));
+        }
+        for addr in override_addrs {
+            if !allow_private && is_forbidden_ip(addr.ip()) {
+                return Err((StatusCode::FORBIDDEN, "private IP destination blocked\n"));
+            }
+        }
+        return Ok(override_addrs.clone());
+    }
     if let Some(&override_addr) = cfg.host_overrides.get(host) {
         if !allow_private && is_forbidden_ip(override_addr.ip()) {
             return Err((StatusCode::FORBIDDEN, "private IP destination blocked\n"));
         }
-        return Ok(override_addr);
+        return Ok(vec![override_addr]);
     }
     let addrs = tokio::net::lookup_host((host, port))
         .await
         .map_err(|_| (StatusCode::BAD_GATEWAY, "DNS lookup failed\n"))?;
-    let mut chosen = None;
+    let mut validated = Vec::new();
     for addr in addrs {
         if !allow_private && is_forbidden_ip(addr.ip()) {
             return Err((StatusCode::FORBIDDEN, "private IP destination blocked\n"));
         }
-        if chosen.is_none() {
-            chosen = Some(addr);
+        if !validated.contains(&addr) {
+            validated.push(addr);
         }
     }
-    chosen.ok_or((StatusCode::BAD_GATEWAY, "no DNS addresses\n"))
+    if validated.is_empty() {
+        return Err((StatusCode::BAD_GATEWAY, "no DNS addresses\n"));
+    }
+    Ok(validated)
+}
+
+/// Attempts each resolved address in order (enabling IPv6 -> IPv4 fallback when an earlier
+/// address family is unreachable) within the overall `connect_timeout` budget.
+async fn connect_first_reachable(
+    addrs: &[SocketAddr],
+    connect_timeout: Duration,
+) -> Result<TcpStream, std::io::Error> {
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "no target addresses",
+        ));
+    }
+    let overall_deadline = Instant::now() + connect_timeout;
+    let mut last_err =
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream connect timed out");
+    let count = u32::try_from(addrs.len()).unwrap_or(1).max(1);
+    for (idx, addr) in addrs.iter().enumerate() {
+        let remaining = overall_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        // Leave headroom for fallback addresses if multiple candidates exist.
+        let attempts_left = count.saturating_sub(u32::try_from(idx).unwrap_or(0)).max(1);
+        let per_attempt = remaining
+            .checked_div(attempts_left)
+            .unwrap_or(remaining)
+            .max(Duration::from_millis(50))
+            .min(remaining);
+        match tokio::time::timeout(per_attempt, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(err)) => last_err = err,
+            Err(_) => {
+                last_err =
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream connect timed out");
+            }
+        }
+    }
+    Err(last_err)
 }
 
 fn empty_body() -> ProxyBody {
@@ -1059,8 +1364,17 @@ fn record_bytes(stats: &Arc<Mutex<ProxyStats>>, host: &str, bytes: u64) {
         return;
     }
     if let Ok(mut guard) = stats.lock() {
-        let entry = guard.bytes_by_host.entry(host.to_string()).or_insert(0);
-        *entry = entry.saturating_add(bytes);
+        if let Some(entry) = guard.bytes_by_host.get_mut(host) {
+            *entry = entry.saturating_add(bytes);
+        } else if guard.bytes_by_host.len() < MAX_TRACKED_PROXY_HOSTS {
+            guard.bytes_by_host.insert(host.to_string(), bytes);
+        } else {
+            let overflow = guard
+                .bytes_by_host
+                .entry(PROXY_OVERFLOW_HOST_BUCKET.to_string())
+                .or_insert(0);
+            *overflow = overflow.saturating_add(bytes);
+        }
     }
 }
 
@@ -1151,6 +1465,7 @@ mod tests {
             private_endpoints: BTreeSet::new(),
             host_overrides,
             upstream_proxy: None,
+            ..ProxyConfig::default()
         })
         .await
         .unwrap();
@@ -1251,6 +1566,7 @@ mod tests {
             private_endpoints: BTreeSet::new(),
             host_overrides,
             upstream_proxy: None,
+            ..ProxyConfig::default()
         })
         .await
         .unwrap();
@@ -1373,6 +1689,7 @@ mod tests {
             private_endpoints: BTreeSet::new(),
             host_overrides: BTreeMap::new(),
             upstream_proxy: Some(format!("http://corp:pass@{up_addr}")),
+            ..ProxyConfig::default()
         })
         .await
         .unwrap();
@@ -1614,5 +1931,146 @@ mod tests {
             "forbidden SSRF targets must never reach upstream_proxy"
         );
         let _ = up_proxy.close().await;
+    }
+
+    #[tokio::test]
+    async fn proxy_enforces_concurrency_cap_multi_addr_fallback_idle_timeout_open_connect_accounting_and_host_bound(
+    ) {
+        // 1. Bounded `bytes_by_host` cardinality aggregates overflow into `_other`.
+        let stats = Arc::new(Mutex::new(ProxyStats::default()));
+        for idx in 0..(MAX_TRACKED_PROXY_HOSTS + 10) {
+            record_bytes(&stats, &format!("host-{idx}.example"), 5);
+        }
+        let snap = stats.lock().unwrap().clone();
+        assert_eq!(
+            snap.bytes_by_host.len(),
+            MAX_TRACKED_PROXY_HOSTS + 1,
+            "bytes_by_host cardinality must stay bounded"
+        );
+        assert_eq!(
+            snap.bytes_by_host.get(PROXY_OVERFLOW_HOST_BUCKET),
+            Some(&50)
+        );
+
+        // 2. Multi-address fallback (unreachable first addr -> live second addr) + incremental
+        //    CONNECT byte accounting preserved even when `EgressProxy::close()` interrupts an
+        //    open tunnel + concurrency cap enforcement.
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let echo_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = echo_listener.accept().await {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = s.read(&mut buf).await {
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                    // Keep socket open until peer closes to test open-tunnel close accounting.
+                    let _ = s.read(&mut buf).await;
+                }
+            }
+        });
+
+        let mut cfg = ProxyConfig {
+            token: "tok-cap".to_string(),
+            allowed_hosts: BTreeSet::from(["fallback.internal".to_string()]),
+            private_hosts: BTreeSet::from(["fallback.internal".to_string()]),
+            // Cap = 1 proves CONNECT transfers its single accepted permit rather than double-acquiring.
+            max_concurrent_connections: Some(1),
+            connect_timeout: Some(Duration::from_secs(3)),
+            idle_timeout: Some(Duration::from_millis(300)),
+            ..ProxyConfig::default()
+        };
+        cfg.host_override_addrs
+            .insert("fallback.internal".to_string(), vec![dead_addr, echo_addr]);
+
+        let proxy = EgressProxy::bind_tcp(cfg).await.unwrap();
+        let ProxyEndpoint::LoopbackTcp { port, .. } = proxy.endpoint() else {
+            panic!("expected loopback TCP endpoint");
+        };
+        let proxy_port = *port;
+
+        // Open a CONNECT tunnel (falls back from `dead_addr` to `echo_addr`, holding the sole permit).
+        let mut c1 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        c1.write_all(
+            b"CONNECT fallback.internal:443 HTTP/1.1\r\nHost: fallback.internal:443\r\nProxy-Authorization: Bearer tok-cap\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = [0u8; 256];
+        let n = c1.read(&mut resp).await.unwrap();
+        assert!(
+            std::str::from_utf8(&resp[..n])
+                .unwrap()
+                .starts_with("HTTP/1.1 200"),
+            "fallback CONNECT must succeed with max_concurrent_connections=1: {}",
+            String::from_utf8_lossy(&resp[..n])
+        );
+        c1.write_all(b"hello-tunnel-bytes").await.unwrap();
+        let mut echoed = [0u8; 18];
+        c1.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"hello-tunnel-bytes");
+
+        // While c1 holds the sole permit, a concurrent second connection c2 MUST be rejected
+        // immediately by the semaphore and increment `denied_requests`.
+        let mut c2 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let _ = c2
+            .write_all(
+                b"GET http://fallback.internal/ HTTP/1.1\r\nHost: fallback.internal\r\nProxy-Authorization: Bearer tok-cap\r\n\r\n",
+            )
+            .await;
+        let mut c2_buf = [0u8; 64];
+        let c2_read = tokio::time::timeout(Duration::from_secs(2), c2.read(&mut c2_buf))
+            .await
+            .expect("rejected c2 must close immediately");
+        assert!(
+            matches!(c2_read, Ok(0) | Err(_)),
+            "concurrent connection exceeding cap must be refused without response: {c2_read:?}"
+        );
+        assert!(
+            proxy.stats().denied_requests >= 1,
+            "concurrency-cap rejection must increment denied_requests"
+        );
+
+        // While c1 is still open and idle, verify idle timeout closes the tunnel cleanly AND
+        // releases the permit so c3 can connect afterwards.
+        let mut eof_buf = [0u8; 8];
+        let eof_n = tokio::time::timeout(Duration::from_secs(3), c1.read(&mut eof_buf))
+            .await
+            .expect("idle timeout must close stalled CONNECT tunnel")
+            .unwrap();
+        assert_eq!(eof_n, 0, "expected EOF after tunnel idle timeout");
+        drop(c1);
+
+        let mut c3 = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        c3.write_all(
+            b"CONNECT fallback.internal:443 HTTP/1.1\r\nHost: fallback.internal:443\r\nProxy-Authorization: Bearer tok-cap\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let n3 = c3.read(&mut resp).await.unwrap();
+        assert!(
+            std::str::from_utf8(&resp[..n3])
+                .unwrap()
+                .starts_with("HTTP/1.1 200"),
+            "connection after permit release must succeed: {}",
+            String::from_utf8_lossy(&resp[..n3])
+        );
+        drop(c3);
+
+        let final_stats = proxy.close().await;
+        let recorded = final_stats
+            .bytes_by_host
+            .get("fallback.internal")
+            .copied()
+            .unwrap_or(0);
+        assert!(
+            recorded >= 36,
+            "CONNECT tunnel must account tx+rx bytes atomically before teardown (got {recorded})"
+        );
+        let _ = echo_task.await;
     }
 }

@@ -1185,17 +1185,120 @@ pub fn draw_doc(
 #[cfg(unix)]
 pub const DAEMON_SERVICE_LABEL: &str = "dev.yunta.daemon";
 
-/// Renders a launchd XML plist for `yunta daemon install` via `plist`.
+/// Environment variable injected by Yunta's generated launchd plist and systemd user
+/// service unit so `yunta daemon start` detects supervisor launches without false
+/// positives from inherited `INVOCATION_ID` or GUI `XPC_SERVICE_NAME` values.
 #[cfg(unix)]
-pub fn daemon_launchd_plist(
-    bin: &std::path::Path,
-    socket: &std::path::Path,
-) -> Result<String, String> {
-    let bin_s = bin.display().to_string();
-    let sock_s = socket.display().to_string();
-    if bin_s.chars().any(char::is_control) || sock_s.chars().any(char::is_control) {
-        return Err("executable and socket paths cannot contain control characters".to_string());
+pub const DAEMON_SUPERVISED_ENV: &str = "YUNTA_SUPERVISED";
+
+/// Fallback `PATH` embedded into user service manifests when the installer's `PATH` is empty.
+#[cfg(unix)]
+pub const FALLBACK_SERVICE_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
+
+/// Parameters describing the local user service manifest for `yunta daemon install`.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+pub struct DaemonServiceSpec<'a> {
+    pub bin: &'a std::path::Path,
+    pub socket: &'a std::path::Path,
+    pub working_dir: &'a std::path::Path,
+    pub home: &'a std::path::Path,
+    pub path_env: &'a str,
+    pub log_file: &'a std::path::Path,
+}
+
+/// Resolves a stable executable path for user service manifests so package-manager upgrades
+/// (such as Homebrew moving `/opt/homebrew/Cellar/yunta/<ver>/bin/yunta`) do not break
+/// installed units when a stable symlink (such as `/opt/homebrew/bin/yunta`) points to the
+/// same binary.
+#[cfg(unix)]
+#[must_use]
+pub fn resolve_stable_service_binary(
+    current_exe: &std::path::Path,
+    argv0: Option<&std::ffi::OsStr>,
+    path_env: Option<&str>,
+) -> std::path::PathBuf {
+    let Ok(canon_exe) = std::fs::canonicalize(current_exe) else {
+        return current_exe.to_path_buf();
+    };
+    let exe_name = current_exe
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_else(|| std::ffi::OsString::from("yunta"));
+
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(arg0) = argv0 {
+        let p = std::path::Path::new(arg0);
+        if p.is_absolute() {
+            candidates.push(p.to_path_buf());
+        } else if p.components().count() > 1 {
+            if let Ok(cwd) = std::env::current_dir() {
+                candidates.push(cwd.join(p));
+            }
+        }
     }
+    if let Some(raw_path) = path_env {
+        for dir in std::env::split_paths(raw_path) {
+            if dir.is_absolute() {
+                candidates.push(dir.join(&exe_name));
+            }
+        }
+    }
+    for fixed in [
+        std::path::Path::new("/opt/homebrew/bin"),
+        std::path::Path::new("/usr/local/bin"),
+    ] {
+        candidates.push(fixed.join(&exe_name));
+    }
+
+    for cand in candidates {
+        if cand == current_exe {
+            continue;
+        }
+        if let Ok(canon_cand) = std::fs::canonicalize(&cand) {
+            if canon_cand == canon_exe {
+                // Prefer a symlinked stable entry point over a dereferenced Cellar/versioned target.
+                if std::fs::symlink_metadata(&cand).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return cand;
+                }
+            }
+        }
+    }
+    current_exe.to_path_buf()
+}
+
+/// Renders a launchd XML plist for `yunta daemon install` via `plist` with explicit
+/// `WorkingDirectory`, `EnvironmentVariables` (`HOME`, `PATH`), log paths, and `KeepAlive`.
+#[cfg(unix)]
+pub fn daemon_launchd_plist_with_spec(spec: &DaemonServiceSpec<'_>) -> Result<String, String> {
+    let bin_s = spec.bin.display().to_string();
+    let sock_s = spec.socket.display().to_string();
+    let wd_s = spec.working_dir.display().to_string();
+    let home_s = spec.home.display().to_string();
+    let log_s = spec.log_file.display().to_string();
+    let path_s = if spec.path_env.trim().is_empty() {
+        FALLBACK_SERVICE_PATH
+    } else {
+        spec.path_env
+    };
+    if [&bin_s, &sock_s, &wd_s, &home_s, &log_s]
+        .into_iter()
+        .any(|s| s.chars().any(char::is_control))
+        || path_s.chars().any(char::is_control)
+    {
+        return Err(
+            "service manifest paths and environment cannot contain control characters".to_string(),
+        );
+    }
+
+    let mut env_dict = plist::Dictionary::new();
+    env_dict.insert("HOME".to_string(), plist::Value::String(home_s));
+    env_dict.insert("PATH".to_string(), plist::Value::String(path_s.to_string()));
+    env_dict.insert(
+        DAEMON_SUPERVISED_ENV.to_string(),
+        plist::Value::String("1".to_string()),
+    );
+
     let mut dict = plist::Dictionary::new();
     dict.insert(
         "Label".to_string(),
@@ -1211,6 +1314,19 @@ pub fn daemon_launchd_plist(
             plist::Value::String(sock_s),
         ]),
     );
+    dict.insert("WorkingDirectory".to_string(), plist::Value::String(wd_s));
+    dict.insert(
+        "EnvironmentVariables".to_string(),
+        plist::Value::Dictionary(env_dict),
+    );
+    dict.insert(
+        "StandardOutPath".to_string(),
+        plist::Value::String(log_s.clone()),
+    );
+    dict.insert("StandardErrorPath".to_string(), plist::Value::String(log_s));
+    // `KeepAlive: true` keeps supervisor-aware upgrades coherent: when an updated CLI triggers
+    // `daemon.stop { only_if_idle: true }`, launchd immediately respawns the updated binary at
+    // the stable symlink path (`RespawnedBySupervisor`).
     dict.insert("KeepAlive".to_string(), plist::Value::Boolean(true));
     dict.insert("RunAtLoad".to_string(), plist::Value::Boolean(true));
 
@@ -1224,22 +1340,101 @@ pub fn daemon_launchd_plist(
     String::from_utf8(buf).map_err(|err| format!("launchd plist is not UTF-8: {err}"))
 }
 
-/// Renders a systemd user service unit with `systemd.syntax(7)` argument escaping.
+/// Renders a launchd XML plist for `yunta daemon install` using the current user's
+/// `$HOME`, `$PATH`, and default service log path.
+#[cfg(unix)]
+pub fn daemon_launchd_plist(
+    bin: &std::path::Path,
+    socket: &std::path::Path,
+) -> Result<String, String> {
+    let home = default_service_home_dir();
+    let log_file = crate::default_data_dir().join("logs").join("service.log");
+    let path_env = std::env::var("PATH").unwrap_or_else(|_| FALLBACK_SERVICE_PATH.to_string());
+    daemon_launchd_plist_with_spec(&DaemonServiceSpec {
+        bin,
+        socket,
+        working_dir: &home,
+        home: &home,
+        path_env: &path_env,
+        log_file: &log_file,
+    })
+}
+
+/// Renders a systemd user service unit with `systemd.syntax(7)` escaping, explicit
+/// `WorkingDirectory`, `HOME`/`PATH`, append log routing, and `Restart=always` aligned with
+/// supervisor-aware daemon upgrades.
+#[cfg(unix)]
+pub fn daemon_systemd_unit_with_spec(spec: &DaemonServiceSpec<'_>) -> Result<String, String> {
+    let bin_s = spec.bin.display().to_string();
+    let sock_s = spec.socket.display().to_string();
+    let wd_s = spec.working_dir.display().to_string();
+    let home_s = spec.home.display().to_string();
+    let log_s = spec.log_file.display().to_string();
+    let path_s = if spec.path_env.trim().is_empty() {
+        FALLBACK_SERVICE_PATH
+    } else {
+        spec.path_env
+    };
+    if [&bin_s, &sock_s, &wd_s, &home_s, &log_s]
+        .into_iter()
+        .any(|s| s.chars().any(char::is_control))
+        || path_s.chars().any(char::is_control)
+    {
+        return Err(
+            "service manifest paths and environment cannot contain control characters".to_string(),
+        );
+    }
+    if [&wd_s, &log_s].into_iter().any(|s| {
+        s.ends_with('\\') || s.starts_with(char::is_whitespace) || s.ends_with(char::is_whitespace)
+    }) {
+        return Err(
+            "systemd service working directory and log path cannot end with `\\` or have leading/trailing whitespace"
+                .to_string(),
+        );
+    }
+    let bin_arg = escape_systemd_exec_arg(&bin_s);
+    let socket_arg = escape_systemd_exec_arg(&sock_s);
+    let wd_arg = escape_systemd_unit_path(&wd_s);
+    let home_env = escape_systemd_env_pair("HOME", &home_s);
+    let path_env = escape_systemd_env_pair("PATH", path_s);
+    let supervised_env = escape_systemd_env_pair(DAEMON_SUPERVISED_ENV, "1");
+    let log_arg = escape_systemd_unit_path(&log_s);
+    Ok(format!(
+        "[Unit]\nDescription=Yunta local daemon\nStartLimitIntervalSec=30\nStartLimitBurst=5\n\n[Service]\nExecStart={bin_arg} daemon start --socket {socket_arg}\nWorkingDirectory={wd_arg}\nEnvironment={home_env}\nEnvironment={path_env}\nEnvironment={supervised_env}\nStandardOutput=append:{log_arg}\nStandardError=append:{log_arg}\nRestart=always\nRestartSec=1\n\n[Install]\nWantedBy=default.target\n"
+    ))
+}
+
+/// Renders a systemd user service unit using the current user's `$HOME`, `$PATH`,
+/// and default service log path.
 #[cfg(unix)]
 pub fn daemon_systemd_unit(
     bin: &std::path::Path,
     socket: &std::path::Path,
 ) -> Result<String, String> {
-    let bin_s = bin.display().to_string();
-    let sock_s = socket.display().to_string();
-    if bin_s.chars().any(char::is_control) || sock_s.chars().any(char::is_control) {
-        return Err("executable and socket paths cannot contain control characters".to_string());
-    }
-    let bin_arg = escape_systemd_exec_arg(&bin_s);
-    let socket_arg = escape_systemd_exec_arg(&sock_s);
-    Ok(format!(
-        "[Unit]\nDescription=Yunta local daemon\n\n[Service]\nExecStart={bin_arg} daemon start --socket {socket_arg}\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n"
-    ))
+    let home = default_service_home_dir();
+    let log_file = crate::default_data_dir().join("logs").join("service.log");
+    let path_env = std::env::var("PATH").unwrap_or_else(|_| FALLBACK_SERVICE_PATH.to_string());
+    daemon_systemd_unit_with_spec(&DaemonServiceSpec {
+        bin,
+        socket,
+        working_dir: &home,
+        home: &home,
+        path_env: &path_env,
+        log_file: &log_file,
+    })
+}
+
+#[cfg(unix)]
+fn default_service_home_dir() -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            crate::default_person_dir()
+                .parent()
+                .map(std::path::Path::to_path_buf)
+        })
+        .unwrap_or_else(std::env::temp_dir)
 }
 
 #[cfg(unix)]
@@ -1271,8 +1466,50 @@ fn escape_systemd_exec_arg(raw: &str) -> String {
     escaped
 }
 
+#[cfg(unix)]
+fn escape_systemd_unit_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch == '%' {
+            out.push_str("%%");
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn escape_systemd_env_pair(key: &str, val: &str) -> String {
+    let mut out = String::with_capacity(key.len() + val.len() + 4);
+    out.push('"');
+    out.push_str(key);
+    out.push('=');
+    for ch in val.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '%' => out.push_str("%%"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Renders a local service unit manifest for `yunta daemon install` (launchd XML
 /// plist on macOS, escaped systemd user unit on Linux).
+#[cfg(unix)]
+pub fn daemon_install_manifest_with_spec(spec: &DaemonServiceSpec<'_>) -> Result<String, String> {
+    if cfg!(target_os = "macos") {
+        daemon_launchd_plist_with_spec(spec)
+    } else {
+        daemon_systemd_unit_with_spec(spec)
+    }
+}
+
+/// Renders a local service unit manifest using the current user's `$HOME`, `$PATH`,
+/// and default service log path.
 #[cfg(unix)]
 pub fn daemon_install_manifest(
     bin: &std::path::Path,

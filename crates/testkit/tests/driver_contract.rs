@@ -206,6 +206,9 @@ mod unix_driver_contract {
                 env,
                 limits: ResourceLimits::default(),
                 loopback_ipc: false,
+                denied_loopback_ports: Vec::new(),
+                session_dir: Some(self.sess_dir.clone()),
+                marker_dir: None,
                 external: false,
                 helper_binary: Some(yunta_bin.clone()),
             };
@@ -974,6 +977,9 @@ mod unix_driver_contract {
                 env,
                 limits,
                 loopback_ipc: false,
+                denied_loopback_ports: Vec::new(),
+                session_dir: Some(h.sess_dir.clone()),
+                marker_dir: None,
                 external: false,
                 helper_binary: Some(yunta_bin.clone()),
             };
@@ -1095,6 +1101,9 @@ done
                 env: acp_env,
                 limits: ResourceLimits::default(),
                 loopback_ipc: false,
+                denied_loopback_ports: Vec::new(),
+                session_dir: Some(h.sess_dir.clone()),
+                marker_dir: None,
                 external: true,
                 helper_binary: Some(yunta_bin.clone()),
             },
@@ -1184,6 +1193,9 @@ done
                 env: codex_env,
                 limits: ResourceLimits::default(),
                 loopback_ipc: false,
+                denied_loopback_ports: Vec::new(),
+                session_dir: Some(h.sess_dir.clone()),
+                marker_dir: None,
                 external: true,
                 helper_binary: Some(yunta_bin),
             },
@@ -1384,6 +1396,9 @@ done
                 env,
                 limits: ResourceLimits::default(),
                 loopback_ipc: false,
+                denied_loopback_ports: Vec::new(),
+                session_dir: Some(h.sess_dir.clone()),
+                marker_dir: None,
                 external: true,
                 helper_binary: Some(yunta_bin.clone()),
             },
@@ -1516,6 +1531,9 @@ done
                 env,
                 limits: ResourceLimits::default(),
                 loopback_ipc: false,
+                denied_loopback_ports: Vec::new(),
+                session_dir: Some(h.sess_dir.clone()),
+                marker_dir: None,
                 external: true,
                 helper_binary: Some(yunta_bin.clone()),
             },
@@ -1636,6 +1654,9 @@ while IFS= read -r _; do :; done
                 env,
                 limits: ResourceLimits::default(),
                 loopback_ipc: false,
+                denied_loopback_ports: Vec::new(),
+                session_dir: Some(h.sess_dir.clone()),
+                marker_dir: None,
                 external: true,
                 helper_binary: Some(yunta_bin.clone()),
             },
@@ -1775,6 +1796,9 @@ done
                     env,
                     limits: ResourceLimits::default(),
                     loopback_ipc: false,
+                    denied_loopback_ports: Vec::new(),
+                    session_dir: Some(h.sess_dir.clone()),
+                    marker_dir: None,
                     external: true,
                     helper_binary: Some(yunta_bin.clone()),
                 },
@@ -1928,6 +1952,9 @@ done
                     env,
                     limits,
                     loopback_ipc: false,
+                    denied_loopback_ports: Vec::new(),
+                    session_dir: Some(h.sess_dir.clone()),
+                    marker_dir: None,
                     external: true,
                     helper_binary: Some(yunta_bin.clone()),
                 },
@@ -2456,5 +2483,292 @@ exec "$target" "$@"
             "mise shim must read ~/.config/mise/config.toml and enforce nested read_deny inside OS sandbox: {catalog:?}"
         );
         assert_eq!(catalog.default_model.as_deref(), Some("gpt-mise-auto"));
+    }
+
+    #[tokio::test]
+    async fn codex_real_wire_apply_patch_and_exec_command_argv_fixtures_enforce_policy() {
+        let h = Harness::new().await;
+        let allowed_patch = h.tree.join("src/patched.rs").to_string_lossy().into_owned();
+        let denied_patch = h.tree.join("README.md").to_string_lossy().into_owned();
+        let escalated_patch = h.tree.join("src/esc.rs").to_string_lossy().into_owned();
+
+        let script = DoubleScript {
+            session_id: "codex-real-wire".to_string(),
+            turns: vec![vec![
+                TurnAction::RequestApplyPatch {
+                    call_id: "ap-allow".to_string(),
+                    path: allowed_patch.clone(),
+                    content: "pub fn patched() {}\n".to_string(),
+                    grant_root: None,
+                },
+                TurnAction::RequestApplyPatch {
+                    call_id: "ap-deny-scope".to_string(),
+                    path: denied_patch.clone(),
+                    content: "nope\n".to_string(),
+                    grant_root: None,
+                },
+                TurnAction::RequestApplyPatch {
+                    call_id: "ap-deny-grant-root".to_string(),
+                    path: escalated_patch.clone(),
+                    content: "nope\n".to_string(),
+                    grant_root: Some("/tmp".to_string()),
+                },
+                TurnAction::RequestExecCommandArgv {
+                    call_id: "exec-allow-argv".to_string(),
+                    command_argv: vec!["echo".to_string(), "ok".to_string()],
+                    network_escalation: false,
+                },
+                TurnAction::RequestExecCommandArgv {
+                    call_id: "exec-allow-shell".to_string(),
+                    command_argv: vec![
+                        "/bin/bash".to_string(),
+                        "-lc".to_string(),
+                        "echo ok".to_string(),
+                    ],
+                    network_escalation: false,
+                },
+                TurnAction::RequestExecCommandArgv {
+                    call_id: "exec-deny-net".to_string(),
+                    command_argv: vec!["echo".to_string(), "ok".to_string()],
+                    network_escalation: true,
+                },
+                TurnAction::Voice {
+                    text: "done".to_string(),
+                },
+            ]],
+            ..DoubleScript::default()
+        };
+
+        let mut sess = h
+            .open_with_script(
+                ProviderKind::Codex,
+                &script,
+                "codex-real-wire-fixtures",
+                None,
+                &[],
+            )
+            .await;
+        sess.control
+            .send(Turn {
+                id: "t1".to_string(),
+                prompt: "apply patch and exec".to_string(),
+            })
+            .await
+            .unwrap();
+        let (events, stop, text) = collect_until_turn_end(&mut sess.events).await;
+        assert_eq!(stop, StopReason::EndTurn);
+        assert_eq!(text, "done");
+        assert_eq!(
+            std::fs::read_to_string(&allowed_patch).unwrap(),
+            "pub fn patched() {}\n"
+        );
+        assert!(!std::path::Path::new(&denied_patch).exists());
+        assert!(!std::path::Path::new(&escalated_patch).exists());
+
+        let perms: Vec<(&str, Option<&str>, bool)> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                SessionEvent::Permission {
+                    tool,
+                    target,
+                    decision,
+                } => Some((
+                    tool.as_str(),
+                    target.as_deref(),
+                    matches!(decision, PermissionDecision::Allow),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            perms
+                .iter()
+                .filter(|(t, _, ok)| *t == "applyPatchApproval" && *ok)
+                .count(),
+            1,
+            "expected exactly 1 allowed applyPatchApproval: {perms:?}"
+        );
+        assert_eq!(
+            perms
+                .iter()
+                .filter(|(t, _, ok)| *t == "applyPatchApproval" && !*ok)
+                .count(),
+            2,
+            "expected 2 denied applyPatchApproval (out-of-scope + grantRoot): {perms:?}"
+        );
+        assert_eq!(
+            perms
+                .iter()
+                .filter(|(t, _, ok)| *t == "execCommandApproval" && *ok)
+                .count(),
+            2,
+            "expected 2 allowed execCommandApproval (direct argv + shell wrapper): {perms:?}"
+        );
+        assert_eq!(
+            perms
+                .iter()
+                .filter(|(t, _, ok)| *t == "execCommandApproval" && !*ok)
+                .count(),
+            1,
+            "expected 1 denied execCommandApproval (network escalation): {perms:?}"
+        );
+        sess.control.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn drivers_sweep_stderr_holding_grandchild_and_redact_split_chunk_secrets() {
+        let secret = "YUNTA_SUPER_SECRET_4242";
+        for kind in ALL_KINDS {
+            // 1. Split-chunk streaming voice + command permission target redaction.
+            let h = Harness::new().await;
+            let script = DoubleScript {
+                session_id: format!("redact-{}", kind.as_str()),
+                turns: vec![vec![
+                    TurnAction::RequestCommand {
+                        call_id: "cmd-sec".to_string(),
+                        command: format!("echo token={secret}"),
+                        disable_sandbox: false,
+                    },
+                    TurnAction::StreamedVoice {
+                        chunks: vec![
+                            "before YUNTA_SUPER_".to_string(),
+                            "SECRET_4242 after".to_string(),
+                        ],
+                    },
+                ]],
+                ..DoubleScript::default()
+            };
+            let mut sess = h
+                .open_with_script(
+                    kind,
+                    &script,
+                    &format!("redact-stream-{}", kind.as_str()),
+                    None,
+                    &[secret],
+                )
+                .await;
+            sess.control
+                .send(Turn {
+                    id: "t1".to_string(),
+                    prompt: "stream secret".to_string(),
+                })
+                .await
+                .unwrap();
+            let (events, stop, text) = collect_until_turn_end(&mut sess.events).await;
+            assert_eq!(stop, StopReason::EndTurn);
+            assert!(
+                !text.contains(secret),
+                "{}: response leaked secret: {text}",
+                kind.as_str()
+            );
+            let mut joined_voice = String::new();
+            for ev in &events {
+                match ev {
+                    SessionEvent::Voice { delta } => {
+                        assert!(
+                            !delta.contains("YUNTA_SUPER_SECRET") && !delta.contains(secret),
+                            "{}: streaming voice chunk leaked secret: `{delta}`",
+                            kind.as_str()
+                        );
+                        joined_voice.push_str(delta);
+                    }
+                    SessionEvent::Permission {
+                        target: Some(t), ..
+                    } => {
+                        assert!(
+                            !t.contains(secret),
+                            "{}: permission target leaked secret: `{t}`",
+                            kind.as_str()
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                joined_voice,
+                "before [REDACTED] after",
+                "{}: assembled redacted voice mismatch",
+                kind.as_str()
+            );
+            sess.control.close().await.unwrap();
+
+            // 2. Grandchild inheriting stderr FD must never hang driver teardown.
+            let mark = format!("stderr-holder-{}", kind.as_str());
+            let hang_script = DoubleScript {
+                session_id: mark.clone(),
+                turns: vec![vec![TurnAction::SpawnStderrHolderAndExit {
+                    code: 17,
+                    stderr: "fatal crash diagnostic".to_string(),
+                }]],
+                ..DoubleScript::default()
+            };
+            let mut hang_sess = h
+                .open_with_script(kind, &hang_script, &mark, None, &[])
+                .await;
+            hang_sess
+                .control
+                .send(Turn {
+                    id: "t1".to_string(),
+                    prompt: "crash with grandchild".to_string(),
+                })
+                .await
+                .unwrap();
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while let Some(ev) = hang_sess.events.recv().await {
+                    if let SessionEvent::Ended(end) = ev {
+                        return Some(end);
+                    }
+                }
+                None
+            })
+            .await
+            .expect("driver teardown must not hang on grandchild holding stderr")
+            .expect("driver must emit SessionEvent::Ended");
+            assert!(
+                matches!(ended, SessionEnd::Failed(SessionFailureCause::Died { .. })),
+                "{}: expected Died failure, got {ended:?}",
+                kind.as_str()
+            );
+            let surviving = sample_marked_processes(&mark);
+            assert_eq!(
+                surviving.process_count,
+                0,
+                "{}: grandchild must be swept before teardown finishes",
+                kind.as_str()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_bridge_exits_promptly_when_tool_socket_closes_with_stdin_open() {
+        let root = TempDir::new().unwrap();
+        let sock_path = root.path().join("bridge-close.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(stream);
+        });
+
+        let mut child = tokio::process::Command::new(yunta_binary())
+            .args(["session-bridge", "--socket", &sock_path.to_string_lossy()])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Hold stdin open explicitly to verify `session-bridge` exits once the tool socket closes.
+        let _keep_stdin_open = child.stdin.take();
+
+        let status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+            .await
+            .expect(
+                "session-bridge must exit promptly after tool socket closes even with stdin open",
+            )
+            .unwrap();
+        assert!(
+            status.success(),
+            "session-bridge should exit cleanly on server close: {status:?}"
+        );
+        server_task.await.unwrap();
     }
 }

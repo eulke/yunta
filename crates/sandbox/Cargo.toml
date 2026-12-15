@@ -32,7 +32,7 @@ which.workspace = true
 yunta-domain.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-nix.workspace = true
+nix = { workspace = true, features = ["fs"] }
 sysinfo.workspace = true
 walkdir.workspace = true
 

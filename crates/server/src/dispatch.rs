@@ -213,6 +213,17 @@ impl SecretRedactorCache {
         removed
     }
 
+    fn snapshot_values(&mut self, now_ms: i64) -> Vec<String> {
+        self.prune_expired(now_ms);
+        let mut vals = Vec::with_capacity(
+            self.persistent.len() + self.webhook_secrets.len() + self.ephemeral.len(),
+        );
+        vals.extend(self.persistent.iter().cloned());
+        vals.extend(self.webhook_secrets.values().cloned());
+        vals.extend(self.ephemeral.iter().map(|(s, _)| s.clone()));
+        vals
+    }
+
     fn get_or_compile(&mut self, patterns: &[String], now_ms: i64) -> Arc<SecretRedactor> {
         self.prune_expired(now_ms);
         if let Some(ref existing) = self.cached {
@@ -220,12 +231,7 @@ impl SecretRedactorCache {
                 return Arc::clone(existing);
             }
         }
-        let mut vals = Vec::with_capacity(
-            self.persistent.len() + self.webhook_secrets.len() + self.ephemeral.len(),
-        );
-        vals.extend(self.persistent.iter().cloned());
-        vals.extend(self.webhook_secrets.values().cloned());
-        vals.extend(self.ephemeral.iter().map(|(s, _)| s.clone()));
+        let vals = self.snapshot_values(now_ms);
         let compiled = Arc::new(SecretRedactor::with_patterns(vals, patterns));
         self.cached_patterns = patterns.to_vec();
         self.cached = Some(Arc::clone(&compiled));
@@ -285,8 +291,8 @@ pub struct Dispatcher {
     cluster_status: Mutex<Option<Arc<std::sync::RwLock<ClusterStatusSnapshot>>>>,
     public_base_url: Mutex<Option<String>>,
     other_project_stores: Mutex<BTreeMap<String, Arc<yunta_engine::workflows::WorkflowStore>>>,
-    project_engines: Mutex<BTreeMap<String, Arc<yunta_engine::engine::Engine>>>,
-    local_root_engines: Mutex<BTreeMap<PathBuf, Arc<yunta_engine::engine::Engine>>>,
+    project_engines: Arc<Mutex<BTreeMap<String, Arc<yunta_engine::engine::Engine>>>>,
+    local_root_engines: Arc<Mutex<BTreeMap<PathBuf, Arc<yunta_engine::engine::Engine>>>>,
     project_register_lock: Mutex<()>,
     has_non_default_projects: AtomicBool,
     default_engine_stale: AtomicBool,
@@ -390,22 +396,83 @@ impl Dispatcher {
             }
         }
 
+        let project_engines: Arc<Mutex<BTreeMap<String, Arc<yunta_engine::engine::Engine>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let local_root_engines: Arc<Mutex<BTreeMap<PathBuf, Arc<yunta_engine::engine::Engine>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
         let secrets = Arc::new(Mutex::new(SecretRedactorCache::new(
             initial_webhook_secrets,
         )));
         {
             let redactor_secrets = Arc::clone(&secrets);
             let redactor_policy = Arc::clone(&policy);
+            let redactor_engine = Arc::downgrade(&engine);
+            let redactor_project_engines = Arc::clone(&project_engines);
+            let redactor_local_engines = Arc::clone(&local_root_engines);
+            struct OutboxRedactorCache {
+                patterns: Vec<String>,
+                values: Vec<String>,
+                redactor: Arc<SecretRedactor>,
+            }
+            let compiled_cache: Mutex<Option<OutboxRedactorCache>> = Mutex::new(None);
             outbox.set_redactor_fn(Arc::new(move || {
                 let patterns = redactor_policy
                     .active_policy()
                     .map(|p| p.redaction_patterns)
                     .unwrap_or_default();
-                if let Ok(mut cache) = redactor_secrets.lock() {
-                    cache.get_or_compile(&patterns, now_epoch_ms())
-                } else {
-                    Arc::new(SecretRedactor::with_patterns(Vec::new(), &patterns))
+                let mut vals = redactor_secrets
+                    .lock()
+                    .map(|mut cache| cache.snapshot_values(now_epoch_ms()))
+                    .unwrap_or_default();
+                // Snapshot engine `Arc`s out of the dispatcher maps before collecting each
+                // engine's config/cached secrets so no dispatcher map lock nests with engine locks.
+                let mut engines: Vec<Arc<yunta_engine::engine::Engine>> = Vec::new();
+                if let Some(eng) = redactor_engine.upgrade() {
+                    engines.push(eng);
                 }
+                if let Ok(guard) = redactor_project_engines.lock() {
+                    for eng in guard.values() {
+                        if !engines.iter().any(|existing| Arc::ptr_eq(existing, eng)) {
+                            engines.push(Arc::clone(eng));
+                        }
+                    }
+                }
+                if let Ok(guard) = redactor_local_engines.lock() {
+                    for eng in guard.values() {
+                        if !engines.iter().any(|existing| Arc::ptr_eq(existing, eng)) {
+                            engines.push(Arc::clone(eng));
+                        }
+                    }
+                }
+                for eng in engines {
+                    vals.extend(eng.collect_config_and_cached_secrets());
+                }
+                vals.sort();
+                vals.dedup();
+                if let Ok(mut guard) = compiled_cache.lock() {
+                    if let Some(ref entry) = *guard {
+                        if entry.patterns == patterns && entry.values == vals {
+                            return Arc::clone(&entry.redactor);
+                        }
+                    }
+                    let compiled = Arc::new(SecretRedactor::with_patterns(vals.clone(), &patterns));
+                    *guard = Some(OutboxRedactorCache {
+                        patterns,
+                        values: vals,
+                        redactor: Arc::clone(&compiled),
+                    });
+                    return compiled;
+                }
+                Arc::new(SecretRedactor::with_patterns(vals, &patterns))
+            }));
+        }
+        {
+            let engine_secrets = Arc::clone(&secrets);
+            engine.set_extra_redaction_secrets_hook(Arc::new(move || {
+                engine_secrets
+                    .lock()
+                    .map(|mut cache| cache.snapshot_values(now_epoch_ms()))
+                    .unwrap_or_default()
             }));
         }
         {
@@ -427,8 +494,19 @@ impl Dispatcher {
         let voice = VoiceRing::new();
         let voice_cb = voice.clone();
         let events_cb = shared.events_tx.clone();
+        let voice_secrets = Arc::clone(&secrets);
+        let voice_policy = Arc::clone(&policy);
         engine.set_voice_sink(Arc::new(move |msg| {
-            publish_voice_frame(&voice_cb, &events_cb, msg);
+            let patterns = voice_policy
+                .active_policy()
+                .map(|p| p.redaction_patterns)
+                .unwrap_or_default();
+            let redactor = if let Ok(mut cache) = voice_secrets.lock() {
+                cache.get_or_compile(&patterns, now_epoch_ms())
+            } else {
+                Arc::new(SecretRedactor::with_patterns(Vec::new(), &patterns))
+            };
+            publish_voice_frame(&voice_cb, &events_cb, &redactor, msg);
         }));
         let engine_weak = Arc::downgrade(&engine);
         let run_events_tx = shared.events_tx.clone();
@@ -459,6 +537,13 @@ impl Dispatcher {
                 }
             }
         }));
+        // Sweep any stale Linux `bwrap` absent-path marker manifests left under
+        // `<data_dir>/bwrap-markers` by an earlier crashed daemon before opening new sessions.
+        #[cfg(target_os = "linux")]
+        {
+            // best-effort: stale crash-recovery sweep ignores unreadable entries.
+            let _ = yunta_sandbox::bwrap::sweep_stale_markers(engine.data_dir());
+        }
         // Warm the process-wide sandbox backend probe once at dispatcher startup so the
         // first `daemon.status` RPC never blocks an async worker spawning OS probe commands.
         // best-effort: report unavailability lazily on preflight/status if the host cannot sandbox.
@@ -483,8 +568,8 @@ impl Dispatcher {
             cluster_status: Mutex::new(None),
             public_base_url: Mutex::new(None),
             other_project_stores: Mutex::new(BTreeMap::new()),
-            project_engines: Mutex::new(BTreeMap::new()),
-            local_root_engines: Mutex::new(BTreeMap::new()),
+            project_engines,
+            local_root_engines,
             project_register_lock: Mutex::new(()),
             has_non_default_projects: AtomicBool::new(has_non_default_projects),
             default_engine_stale: AtomicBool::new(false),
@@ -832,7 +917,8 @@ impl Dispatcher {
     /// Stores an ephemeral voice frame locally without emitting a cross-pod `NOTIFY`
     /// (used by the PostgreSQL `LISTEN` fan-out loop to prevent broadcast loops).
     pub fn publish_voice_local(&self, msg: VoiceMessage) {
-        publish_voice_frame(&self.voice, &self.shared.events_tx, msg);
+        let redactor = self.redactor();
+        publish_voice_frame(&self.voice, &self.shared.events_tx, &redactor, msg);
     }
 
     /// Records that `actor_id` opened canonical decision review `place` (e.g. `overview`,
@@ -972,14 +1058,16 @@ impl Dispatcher {
 
     /// Stores an ephemeral voice frame in the ring buffer, broadcasts it to local
     /// `run:<id>/voice` subscribers, and forwards it across PostgreSQL pods via `NOTIFY`.
-    pub fn publish_voice(&self, msg: VoiceMessage) {
+    pub fn publish_voice(&self, mut msg: VoiceMessage) {
+        let redactor = self.redactor();
+        msg.text = redactor.redact(&msg.text);
         if let Some(pg) = self.engine.store_arc().as_postgres() {
             if let Some(payload) = serialize_bounded_voice_notify(&self.instance_id, msg.clone()) {
                 // best-effort: fan out ephemeral voice frames across stateless API pods.
                 let _ = pg.notify(PG_CHANNEL_VOICE, &payload);
             }
         }
-        publish_voice_frame(&self.voice, &self.shared.events_tx, msg);
+        push_and_broadcast_voice_frame(&self.voice, &self.shared.events_tx, msg);
     }
 
     /// Returns the SHA-256 hashed bearer token store.
@@ -3461,13 +3549,15 @@ impl Dispatcher {
                 let p: DiagnoseParams = parse_params(params)?;
                 let (_, target_engine) =
                     self.resolve_request_project_or_default_engine(auth, local_ctx)?;
-                let redactor = self.redactor();
+                let redactor = self.outbox.active_redactor();
                 let backend =
                     yunta_sandbox::probe::probe_sandbox(target_engine.is_external_sandbox())
                         .map(|r| r.backend.as_str().to_string())
                         .unwrap_or_else(|_| "unavailable".to_string());
                 let raw_cfg = target_engine.raw_config_text();
-                let config_redacted = redactor.redact(&raw_cfg);
+                let config_redacted = target_engine
+                    .active_redactor()
+                    .redact(&redactor.redact(&raw_cfg));
                 // Prefer structured daily rolling JSON logs under `<data_dir>/logs/daemon.log*`
                 // so `daemon.diagnose` captures all `tracing` records and prior-process entries;
                 // fall back to in-memory `daemon_log` when no rolling file exists (e.g. unit tests).
@@ -6539,6 +6629,16 @@ fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
 fn publish_voice_frame(
     voice: &VoiceRing,
     events_tx: &broadcast::Sender<RpcNotification>,
+    redactor: &SecretRedactor,
+    mut msg: VoiceMessage,
+) {
+    msg.text = redactor.redact(&msg.text);
+    push_and_broadcast_voice_frame(voice, events_tx, msg);
+}
+
+fn push_and_broadcast_voice_frame(
+    voice: &VoiceRing,
+    events_tx: &broadcast::Sender<RpcNotification>,
     msg: VoiceMessage,
 ) {
     let run_id = msg.run_id.clone();
@@ -6909,4 +7009,138 @@ fn extract_endpoint_host(endpoint: &str) -> Option<String> {
 fn to_val<T: Serialize>(v: T) -> Result<Value, ProtocolError> {
     serde_json::to_value(v)
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))
+}
+
+#[cfg(test)]
+mod outbox_redactor_tests {
+    use super::*;
+
+    #[test]
+    fn outbox_redactor_includes_peer_project_engine_secrets_and_caches_compiled_redactor() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_a = tmp.path().join("repo-a");
+        let repo_b = tmp.path().join("repo-b");
+        let person_a = tmp.path().join("person-a");
+        let person_b = tmp.path().join("person-b");
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&repo_a).expect("repo_a");
+        std::fs::create_dir_all(&repo_b).expect("repo_b");
+        std::fs::create_dir_all(&person_a).expect("person_a");
+        std::fs::create_dir_all(&person_b).expect("person_b");
+        std::fs::create_dir_all(&data).expect("data");
+
+        let peer_secret = "PEER_CONFIG_SECRET_9876543210";
+        let secret_file = tmp.path().join("peer-secret.txt");
+        std::fs::write(&secret_file, peer_secret).expect("secret_file");
+        std::fs::write(
+            person_b.join("config.yaml"),
+            format!(
+                "version: 1\nsecrets:\n  PEER_TOK:\n    file: {}\n",
+                secret_file.display()
+            ),
+        )
+        .expect("person_b config");
+
+        let clock: yunta_engine::engine::Clock =
+            Arc::new(|| yunta_domain::id::Timestamp(1_700_000_000_000));
+        let engine_a = Arc::new(
+            yunta_engine::engine::Engine::open(
+                repo_a,
+                person_a,
+                data.clone(),
+                Arc::new(yunta_forge::port::InMemoryForge::default()),
+                Arc::clone(&clock),
+                false,
+            )
+            .expect("engine_a"),
+        );
+        let dispatcher = Dispatcher::new(
+            Arc::clone(&engine_a),
+            data.join("daemon.sock"),
+            "test".into(),
+        )
+        .expect("dispatcher");
+        let engine_b = Arc::new(
+            yunta_engine::engine::Engine::open(
+                repo_b,
+                person_b,
+                data.join("peer-b"),
+                Arc::new(yunta_forge::port::InMemoryForge::default()),
+                clock,
+                false,
+            )
+            .expect("peer engine_b"),
+        );
+        dispatcher
+            .project_engines
+            .lock()
+            .expect("lock project_engines")
+            .insert("proj-b".to_string(), Arc::clone(&engine_b));
+
+        let r1 = dispatcher.outbox.active_redactor();
+        let r2 = dispatcher.outbox.active_redactor();
+        assert!(
+            Arc::ptr_eq(&r1, &r2),
+            "unchanged outbox secrets/patterns must reuse cached SecretRedactor"
+        );
+        let scrubbed = r1.redact(&format!("leaked={peer_secret}"));
+        assert!(
+            !scrubbed.contains(peer_secret),
+            "outbox redactor must scrub peer project engine secrets: {scrubbed}"
+        );
+
+        // `daemon.diagnose` must also scrub peer project secrets from `daemon_log_tail`.
+        dispatcher
+            .daemon_log
+            .lock()
+            .expect("lock daemon_log")
+            .push(format!("peer log entry secret={peer_secret}"));
+        let diag_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let diag_val = diag_rt
+            .block_on(dispatcher.dispatch(
+                "daemon.diagnose",
+                serde_json::json!({}),
+                yunta_domain::event::Surface::Cli,
+                &AuthContext::local_admin("test".to_string()),
+                None,
+                false,
+            ))
+            .expect("daemon.diagnose");
+        let diag_json = serde_json::to_string(&diag_val).expect("serialize diagnose");
+        assert!(
+            !diag_json.contains(peer_secret),
+            "daemon.diagnose in-memory log tail must scrub peer project secrets: {diag_json}"
+        );
+
+        // Also verify the primary rolling log file path (`<data_dir>/logs/daemon.log`).
+        let log_dir = data.join("logs");
+        std::fs::create_dir_all(&log_dir).expect("log_dir");
+        std::fs::write(
+            log_dir.join("daemon.log"),
+            format!("{{\"message\":\"rolling entry secret={peer_secret}\"}}\n"),
+        )
+        .expect("write rolling daemon.log");
+        let rolling_diag_val = diag_rt
+            .block_on(dispatcher.dispatch(
+                "daemon.diagnose",
+                serde_json::json!({}),
+                yunta_domain::event::Surface::Cli,
+                &AuthContext::local_admin("test".to_string()),
+                None,
+                false,
+            ))
+            .expect("daemon.diagnose rolling");
+        let rolling_json = serde_json::to_string(&rolling_diag_val).expect("serialize rolling");
+        assert!(
+            rolling_json.contains("rolling entry secret=[REDACTED]"),
+            "daemon.diagnose must read and scrub rolling daemon.log: {rolling_json}"
+        );
+        assert!(
+            !rolling_json.contains(peer_secret),
+            "daemon.diagnose rolling log tail must not leak peer project secrets: {rolling_json}"
+        );
+    }
 }

@@ -76,10 +76,22 @@ pub struct Confinement {
     /// Allows `localhost:*` bind/inbound/outbound on macOS Seatbelt when a CLI spawns
     /// an internal loopback language server (for example Antigravity ACP).
     pub loopback_ipc: bool,
+    /// Loopback TCP ports explicitly denied even when [`Self::loopback_ipc`] is enabled
+    /// (for example the daemon's own local web server and other runs' Compose forwarders).
+    #[serde(default)]
+    pub denied_loopback_ports: Vec<u16>,
     /// Explicit machine-layer declaration that an outer VM/container confines Yunta.
     pub external: bool,
     /// Optional path to `yunta` binary for Linux `sandbox-helper` wrapping.
     pub helper_binary: Option<PathBuf>,
+    /// Optional per-session scratch directory guaranteed readable even beneath an unreadable `data_dir`.
+    #[serde(default)]
+    pub session_dir: Option<PathBuf>,
+    /// Optional daemon-private directory (never exposed in `writable` or `readable`, typically
+    /// `<data_dir>/bwrap-markers`) used on Linux `bwrap` to hold ephemeral read-only placeholders
+    /// and crash-recovery marker manifests.
+    #[serde(default)]
+    pub marker_dir: Option<PathBuf>,
 }
 
 /// Active OS confinement backend recorded in `session_opened` and receipts.
@@ -135,6 +147,8 @@ pub enum SandboxError {
     },
     #[error("protected path `{path}` has {nlink} hard links; remove aliases before running")]
     HardlinkAlias { path: PathBuf, nlink: u64 },
+    #[error("protected path `{path}` traverses or targets an unsafe symlink: {detail}; replace the symlink with a regular file or directory copy, or move it outside the writable root")]
+    ProtectedSymlinkEscape { path: PathBuf, detail: String },
     #[error("proxy error: {0}")]
     Proxy(String),
     #[error("process error: {0}")]
@@ -197,6 +211,319 @@ pub fn intermediate_ancestors(root: &Path, target: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Returns every ancestor directory strictly between `root` (exclusive) and `target` (exclusive)
+/// without following a symlink at `target`'s final path component, so macOS Seatbelt pins
+/// parent directories of nested in-tree symlinks (for example `tree/sub/CLAUDE.md -> ../notes.md`)
+/// against `rename` bypasses.
+pub(crate) fn intermediate_ancestors_preserving_leaf(root: &Path, target: &Path) -> Vec<PathBuf> {
+    let canon_root = canonicalize_best_effort(root);
+    let lexical_target = canonicalize_parent_preserving_leaf(target);
+    let Ok(rel) = lexical_target.strip_prefix(&canon_root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut acc = canon_root;
+    let parts: Vec<_> = rel.components().collect();
+    if parts.len() <= 1 {
+        return out;
+    }
+    for comp in parts.iter().take(parts.len() - 1) {
+        acc.push(comp.as_os_str());
+        out.push(acc.clone());
+    }
+    out
+}
+
+/// Canonicalizes `path`'s parent directory while keeping the final path component literal
+/// so symlinked protected entries can be denied at their lexical location too.
+pub(crate) fn canonicalize_parent_preserving_leaf(path: &Path) -> PathBuf {
+    let norm = normalize_lexical(path);
+    match (norm.parent(), norm.file_name()) {
+        (Some(parent), Some(leaf)) if !parent.as_os_str().is_empty() => {
+            canonicalize_best_effort(parent).join(leaf)
+        }
+        _ => canonicalize_best_effort(&norm),
+    }
+}
+
+fn relative_path_within_root(root: &Path, canon_root: &Path, target: &Path) -> Option<PathBuf> {
+    let norm_target = normalize_lexical(target);
+    let norm_root = normalize_lexical(root);
+    if let Ok(rel) = norm_target.strip_prefix(&norm_root) {
+        return (!rel.as_os_str().is_empty()).then(|| rel.to_path_buf());
+    }
+    if let Ok(rel) = norm_target.strip_prefix(canon_root) {
+        return (!rel.as_os_str().is_empty()).then(|| rel.to_path_buf());
+    }
+    // Resolve symlinked host ancestors (such as `/var` -> `/private/var` on macOS)
+    // without following any symlink inside `root`.
+    let mut prefix = PathBuf::new();
+    let comps: Vec<_> = norm_target.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        prefix.push(comp.as_os_str());
+        if std::fs::canonicalize(&prefix).ok().as_deref() == Some(canon_root) {
+            let mut rel = PathBuf::new();
+            for tail in comps.iter().skip(idx + 1) {
+                rel.push(tail.as_os_str());
+            }
+            return (!rel.as_os_str().is_empty()).then_some(rel);
+        }
+    }
+    None
+}
+
+/// Verifies that no protected path inside `confinement.tree` or any `confinement.writable`
+/// root traverses a symlinked intermediate ancestor, is a dangling symlink, or resolves via
+/// a symlink to a target outside its enclosing root.
+pub fn verify_no_protected_symlink_escapes(confinement: &Confinement) -> Result<(), SandboxError> {
+    let mut roots: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut push_root = |raw: &Path| {
+        if raw.to_string_lossy().contains('*') {
+            return;
+        }
+        if let Ok(canon) = std::fs::canonicalize(raw) {
+            if canon.is_dir() && !roots.iter().any(|(_, existing)| existing == &canon) {
+                roots.push((raw.to_path_buf(), canon));
+            }
+        }
+    };
+    push_root(&confinement.tree);
+    for w in &confinement.writable {
+        push_root(w);
+    }
+
+    for p in &confinement.protected {
+        let mut best: Option<(&Path, &Path, PathBuf)> = None;
+        for (raw_root, canon_root) in &roots {
+            if let Some(rel) = relative_path_within_root(raw_root, canon_root, p) {
+                let replace = match &best {
+                    None => true,
+                    Some((_, prev_root, _)) => {
+                        canon_root.components().count() > prev_root.components().count()
+                    }
+                };
+                if replace {
+                    best = Some((raw_root.as_path(), canon_root.as_path(), rel));
+                }
+            }
+        }
+        let Some((raw_root, canon_root, rel)) = best else {
+            continue;
+        };
+        // Reject raw `..` components inside any protected path rooted under a writable tree
+        // before lexical normalization can collapse `symlink/../file`, including when `p`
+        // names the writable root through a host symlink alias (e.g. `/tmp` -> `/private/tmp`)
+        // or case-insensitive spelling.
+        if has_raw_parent_dir_under_root(p, raw_root, canon_root) {
+            return Err(SandboxError::ProtectedSymlinkEscape {
+                path: p.clone(),
+                detail: "protected path contains parent-dir traversal".to_string(),
+            });
+        }
+
+        let comps: Vec<_> = rel.components().collect();
+        let mut cur = canon_root.to_path_buf();
+        for (idx, comp) in comps.iter().enumerate() {
+            match comp {
+                std::path::Component::Normal(part) => cur.push(part),
+                std::path::Component::CurDir => continue,
+                _ => {
+                    return Err(SandboxError::ProtectedSymlinkEscape {
+                        path: p.clone(),
+                        detail: "protected path contains parent-dir or root traversal".to_string(),
+                    });
+                }
+            }
+            let is_last = idx + 1 == comps.len();
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        if !is_last {
+                            return Err(SandboxError::ProtectedSymlinkEscape {
+                                path: p.clone(),
+                                detail: format!(
+                                    "intermediate ancestor `{}` is a symlink",
+                                    cur.display()
+                                ),
+                            });
+                        }
+                        // Permit only a direct single-hop in-tree symlink whose raw target stays
+                        // strictly inside `canon_root` at every traversal step (without collapsing
+                        // `..` lexically first) and traverses zero additional symlinks, rejecting
+                        // multi-hop chains, `escape/../target` redirects, and transient `../tree`
+                        // exits that could be hijacked on macOS Seatbelt.
+                        let link_target = std::fs::read_link(&cur).map_err(|err| {
+                            SandboxError::ProtectedSymlinkEscape {
+                                path: p.clone(),
+                                detail: format!("unreadable symlink: {err}"),
+                            }
+                        })?;
+                        let (mut hop_cur, hop_iter_path): (PathBuf, &Path) =
+                            if link_target.is_absolute() {
+                                let Ok(stripped) = link_target.strip_prefix(canon_root) else {
+                                    return Err(SandboxError::ProtectedSymlinkEscape {
+                                        path: p.clone(),
+                                        detail: format!(
+                                            "symlink hop `{}` escapes root `{}`",
+                                            link_target.display(),
+                                            canon_root.display()
+                                        ),
+                                    });
+                                };
+                                (canon_root.to_path_buf(), stripped)
+                            } else {
+                                (
+                                    cur.parent().unwrap_or(canon_root).to_path_buf(),
+                                    link_target.as_path(),
+                                )
+                            };
+                        // Allow leading `..` on relative links (ascending already-pinned ancestors
+                        // of `cur`) before descending normal components, but forbid any `..` after
+                        // a normal component (or anywhere in an absolute target) so an unpinned
+                        // intermediate directory like `dir_a` in `dir_a/../notes.md` cannot be
+                        // swapped for a symlink at runtime inside macOS Seatbelt.
+                        let mut seen_normal = link_target.is_absolute();
+                        for hop_comp in hop_iter_path.components() {
+                            match hop_comp {
+                                std::path::Component::CurDir => continue,
+                                std::path::Component::ParentDir => {
+                                    if seen_normal
+                                        || hop_cur == canon_root
+                                        || !hop_cur.pop()
+                                        || !hop_cur.starts_with(canon_root)
+                                    {
+                                        return Err(SandboxError::ProtectedSymlinkEscape {
+                                            path: p.clone(),
+                                            detail: format!(
+                                                "symlink hop `{}` escapes root `{}` or traverses `..` after a path component",
+                                                link_target.display(),
+                                                canon_root.display()
+                                            ),
+                                        });
+                                    }
+                                    continue;
+                                }
+                                std::path::Component::Normal(part) => {
+                                    seen_normal = true;
+                                    hop_cur.push(part);
+                                }
+                                _ => {
+                                    return Err(SandboxError::ProtectedSymlinkEscape {
+                                        path: p.clone(),
+                                        detail: "symlink hop contains unsupported path component"
+                                            .to_string(),
+                                    });
+                                }
+                            }
+                            match std::fs::symlink_metadata(&hop_cur) {
+                                Ok(hop_meta) if hop_meta.file_type().is_symlink() => {
+                                    return Err(SandboxError::ProtectedSymlinkEscape {
+                                        path: p.clone(),
+                                        detail: format!(
+                                            "multi-hop symlink chain via `{}` is forbidden",
+                                            hop_cur.display()
+                                        ),
+                                    });
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    return Err(SandboxError::ProtectedSymlinkEscape {
+                                        path: p.clone(),
+                                        detail: format!(
+                                            "dangling or unreadable symlink hop: {err}"
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                        let target = std::fs::canonicalize(&cur).map_err(|err| {
+                            SandboxError::ProtectedSymlinkEscape {
+                                path: p.clone(),
+                                detail: format!("dangling or unreadable symlink: {err}"),
+                            }
+                        })?;
+                        if !same_filesystem_entry(&target, &hop_cur)
+                            || !target.starts_with(canon_root)
+                        {
+                            return Err(SandboxError::ProtectedSymlinkEscape {
+                                path: p.clone(),
+                                detail: format!(
+                                    "symlink target `{}` escapes root `{}` or diverges from hop `{}`",
+                                    target.display(),
+                                    canon_root.display(),
+                                    hop_cur.display()
+                                ),
+                            });
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(SandboxError::Io(e)),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` if `p` contains a raw `..` component below `raw_root`/`canon_root` (even
+/// when `p` refers to the root via a host symlink alias or differing filesystem casing) or
+/// uses pre-root `..` traversal while aliasing a writable root.
+fn has_raw_parent_dir_under_root(p: &Path, raw_root: &Path, canon_root: &Path) -> bool {
+    if !p
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    if let Ok(rel) = p.strip_prefix(raw_root) {
+        return rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+    }
+    if let Ok(rel) = p.strip_prefix(canon_root) {
+        return rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+    }
+    // Walk raw leading components of `p` before any `..` to match symlinked or differently-cased
+    // root spellings (for example `/tmp/tree/escape/../notes.md` when `canon_root` is
+    // `/private/tmp/tree`).
+    let mut prefix = PathBuf::new();
+    let mut comps = p.components();
+    while let Some(comp) = comps.next() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            // `..` occurred before matching `canon_root`: fail closed rather than normalizing.
+            return true;
+        }
+        prefix.push(comp.as_os_str());
+        let matches_root = same_filesystem_entry(&prefix, canon_root)
+            || std::fs::canonicalize(&prefix)
+                .ok()
+                .is_some_and(|c| c == canon_root);
+        if matches_root {
+            return comps.any(|c| matches!(c, std::path::Component::ParentDir));
+        }
+    }
+    true
+}
+
+/// Checks whether `a` and `b` denote the same filesystem entry (falling back to `(dev, ino)`
+/// equality on Unix so case-insensitive volumes like macOS APFS accept casing differences in
+/// direct single-hop in-tree symlinks while still rejecting any target mismatch).
+fn same_filesystem_entry(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+    }
+    false
+}
+
 /// Wraps `(program, args)` in the active operating-system sandbox for `confinement`.
 pub fn wrap_command(
     confinement: &Confinement,
@@ -204,6 +531,7 @@ pub fn wrap_command(
     args: &[String],
 ) -> Result<WrappedCommand, SandboxError> {
     crate::hardlink::verify_no_hardlink_aliases(&confinement.protected)?;
+    verify_no_protected_symlink_escapes(confinement)?;
 
     if confinement.external {
         return Ok(WrappedCommand {
@@ -236,6 +564,26 @@ pub fn wrap_command(
             remediation: "run against a remote Unix Yunta server or declare `sandbox: external` in the machine layer".to_string(),
         })
     }
+}
+
+/// Opens a regular file for reading without following symlinks (`O_NOFOLLOW | O_NONBLOCK` on Unix),
+/// returning `ErrorKind::InvalidInput` if the opened descriptor is not a regular file (such as a FIFO or directory).
+pub fn open_nofollow_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits());
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target path is not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 #[cfg(test)]

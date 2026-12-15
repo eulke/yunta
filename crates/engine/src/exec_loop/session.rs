@@ -513,6 +513,7 @@ pub(crate) struct OpenTaskSession {
     recorded_model: String,
     model_resolved_logged: bool,
     writes_tree: bool,
+    redactor: yunta_sandbox::env::SecretRedactor,
     session: Session,
     proxy: Option<EgressProxy>,
     _tool_server: RunToolServer,
@@ -694,7 +695,7 @@ impl OpenTaskSession {
                             session_id: self.session_id.clone(),
                             seq: self.voice_seq,
                             kind: "voice".to_string(),
-                            text: delta,
+                            text: self.redactor.redact(&delta),
                         });
                     }
                     SessionEvent::ToolActivity {
@@ -713,10 +714,11 @@ impl OpenTaskSession {
                                 "finished"
                             }
                         };
-                        let txt = format!(
-                            "{tool} ({phase_label}){}",
-                            detail.map(|d| format!(": {d}")).unwrap_or_default()
-                        );
+                        let clean_tool = self.redactor.redact(&tool);
+                        let clean_detail = detail
+                            .map(|d| format!(": {}", self.redactor.redact(&d)))
+                            .unwrap_or_default();
+                        let txt = format!("{clean_tool} ({phase_label}){clean_detail}");
                         engine.emit_voice(VoiceMessage {
                             run_id: self.inv.run_id.clone(),
                             session_id: self.session_id.clone(),
@@ -1113,8 +1115,7 @@ impl OpenTaskSession {
         // best-effort: close provider session process during cleanup.
         let _ = self.session.control.close().await;
         let hosts_used: Vec<String> = if let Some(p) = self.proxy.take() {
-            let stats = p.stats();
-            p.close().await;
+            let stats = p.close().await;
             stats.bytes_by_host.into_keys().collect()
         } else {
             Vec::new()
@@ -1238,11 +1239,16 @@ pub(crate) async fn run_confined_session(
 
         let mut all_secret_names = inv.secrets.clone();
         all_secret_names.extend(runner.provider_secrets.iter().cloned());
-        let (resolved_secrets, redactor) = resolve_declared_secrets_with_patterns(
+        let (resolved_secrets, _) = resolve_declared_secrets_with_patterns(
             &inv.state.config,
             &all_secret_names,
             redaction_patterns,
         );
+        engine.remember_redaction_secrets(resolved_secrets.values().cloned());
+        let mut base_secret_vals = engine.collect_redaction_secrets();
+        base_secret_vals.extend(resolved_secrets.values().cloned());
+        let redactor =
+            yunta_sandbox::env::SecretRedactor::with_patterns(base_secret_vals, redaction_patterns);
 
         let mut pending_native_handle: Option<String> = None;
         let mut pending_degraded_why: Option<String> = None;
@@ -1821,7 +1827,9 @@ pub(crate) async fn run_confined_session(
                 session_ttl_ms,
             );
             let mut extra_private_endpoints: Vec<(String, u16)> = Vec::new();
-            let session_redactor = if let Some((ref gw_url, _, ref jwt)) = gateway_cred {
+            let mut session_secret_vals = engine.collect_redaction_secrets();
+            session_secret_vals.extend(resolved_secrets.values().cloned());
+            if let Some((ref gw_url, _, ref jwt)) = gateway_cred {
                 if let Ok(parsed) = url::Url::parse(gw_url) {
                     if let (Some(host), Some(port)) =
                         (parsed.host_str(), parsed.port_or_known_default())
@@ -1834,14 +1842,14 @@ pub(crate) async fn run_confined_session(
                         ));
                     }
                 }
-                let mut vals: Vec<String> = resolved_secrets.values().cloned().collect();
                 if !jwt.is_empty() {
-                    vals.push(jwt.clone());
+                    session_secret_vals.push(jwt.clone());
                 }
-                yunta_sandbox::env::SecretRedactor::with_patterns(vals, redaction_patterns)
-            } else {
-                redactor.clone()
-            };
+            }
+            let session_redactor = yunta_sandbox::env::SecretRedactor::with_patterns(
+                session_secret_vals,
+                redaction_patterns,
+            );
 
             // Bind per-session egress proxy using live host `upstream_proxy` credentials
             // (redacted in persisted `RunCreated.config` so event logs never hold passwords).
@@ -1941,6 +1949,25 @@ pub(crate) async fn run_confined_session(
             }
             let (run_env_eps, run_env_vars) = engine.active_run_env_bindings(&inv.run_id);
             super::confinement::apply_env_endpoints(&mut confinement, &run_env_eps, &run_env_vars);
+            let mut denied_ports = engine.denied_loopback_ports_for_run(&inv.run_id);
+            let allowed_gw_ports: Vec<u16> = extra_private_endpoints
+                .iter()
+                .filter(|(host, _)| {
+                    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+                })
+                .map(|(_, port)| *port)
+                .collect();
+            denied_ports.retain(|p| !allowed_gw_ports.contains(p));
+            confinement.denied_loopback_ports = denied_ports;
+            #[cfg(target_os = "linux")]
+            if !engine.is_external_sandbox() {
+                let decl_for_dirs = effective_declaration.clone();
+                // best-effort: pre-create declared provider state directories before bwrap launch.
+                let _ = tokio::task::spawn_blocking(move || {
+                    super::confinement::ensure_provider_state_dirs(&decl_for_dirs);
+                })
+                .await;
+            }
 
             let driver = (engine.provider_factory())(runner.kind);
             let session_spec = SessionSpec {
@@ -1961,7 +1988,7 @@ pub(crate) async fn run_confined_session(
                 load_person_config: inv.load_person_config,
                 resume_handle: resume_handle.clone(),
                 policy: Arc::clone(&policy) as Arc<dyn PolicyBroker>,
-                redactor: session_redactor,
+                redactor: session_redactor.clone(),
             };
 
             let session = match driver.open(session_spec).await {
@@ -2112,6 +2139,7 @@ pub(crate) async fn run_confined_session(
                 recorded_model: opened_model,
                 model_resolved_logged: initial_resolved_model.is_some(),
                 writes_tree,
+                redactor: session_redactor,
                 session,
                 proxy,
                 _tool_server: tool_server,

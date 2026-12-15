@@ -168,6 +168,9 @@ struct ActiveStack {
     allowed_registries: Vec<String>,
     network_name: Option<String>,
     container_ids: BTreeMap<String, String>,
+    /// Host loopback ports published directly by the container runtime (e.g. Docker `127.0.0.1:0`)
+    /// so macOS Seatbelt `loopback_ipc` profiles deny cross-run access to both forwarders and backends.
+    backend_loopback_ports: Vec<u16>,
     forwarder_tasks: Vec<JoinHandle<()>>,
     ttl_task: Option<JoinHandle<()>>,
     provisioned_at: Instant,
@@ -196,6 +199,9 @@ pub struct ComposeEnvManager {
     active: Arc<Mutex<BTreeMap<String, ActiveStack>>>,
     /// In-flight provisioning slots reserved before async Docker/Podman work begins.
     reserving: Arc<Mutex<BTreeMap<String, ()>>>,
+    /// Whether host loopback TCP forwarders should be bound alongside the `0600` Unix socket
+    /// (`true` on macOS/non-Linux and under Linux `sandbox: external`; `false` under Linux `bwrap`).
+    bind_host_tcp: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for ComposeEnvManager {
@@ -216,7 +222,20 @@ impl ComposeEnvManager {
             parallel_limit: Arc::new(Mutex::new(parallel_limit.max(1))),
             active: Arc::new(Mutex::new(BTreeMap::new())),
             reserving: Arc::new(Mutex::new(BTreeMap::new())),
+            bind_host_tcp: Arc::new(std::sync::atomic::AtomicBool::new(cfg!(not(
+                target_os = "linux"
+            )))),
         }
+    }
+
+    /// Configures whether host loopback TCP forwarders are bound alongside `0600` Unix sockets.
+    ///
+    /// On Linux with `bwrap` (`external_sandbox == false`), keep this `false` so only owner-only
+    /// Unix sockets are exposed on the host while `sandbox-helper` provides namespace-local TCP.
+    /// Under `sandbox: external`, enable host TCP forwarders because no `sandbox-helper` runs.
+    pub fn set_bind_host_tcp(&self, enabled: bool) {
+        self.bind_host_tcp
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Updates the container runtime backend (for example switching a daemon from `InMemory` to `Bollard`).
@@ -245,6 +264,35 @@ impl ComposeEnvManager {
             .map_err(|_| ComposeError::LockPoisoned)?;
         *guard = parallel_limit.max(1);
         Ok(())
+    }
+
+    /// Returns all active host loopback TCP ports (both Yunta forwarders and Docker-published
+    /// loopback backends) owned by runs other than `exclude_run_id` so macOS Seatbelt
+    /// `loopback_ipc` profiles can deny cross-run access.
+    #[must_use]
+    pub fn active_loopback_ports_excluding(&self, exclude_run_id: &str) -> Vec<u16> {
+        let Ok(active) = self.active.lock() else {
+            return Vec::new();
+        };
+        let mut ports = Vec::new();
+        for stack in active.values() {
+            if stack.provisioned.run_id == exclude_run_id {
+                continue;
+            }
+            for ep in &stack.provisioned.sandbox_endpoints {
+                if let Some(port) = ep.loopback_port {
+                    if !ports.contains(&port) {
+                        ports.push(port);
+                    }
+                }
+            }
+            for &port in &stack.backend_loopback_ports {
+                if !ports.contains(&port) {
+                    ports.push(port);
+                }
+            }
+        }
+        ports
     }
 
     /// Returns the number of currently active environment stacks.
@@ -368,31 +416,46 @@ impl ComposeEnvManager {
         tokio::fs::write(&compose_path, &compose_yaml).await?;
 
         let backend = self.backend();
-        let (endpoints, sandbox_endpoints, network_name, container_ids, forwarder_tasks) =
-            match backend {
-                ComposeBackend::InMemory => {
-                    let (eps, sbx) = allocate_in_memory_endpoints(&env_dir, spec)?;
-                    (eps, sbx, None, BTreeMap::new(), Vec::new())
-                }
-                ComposeBackend::Bollard { ref endpoint } => {
-                    match provision_bollard_stack(
-                        endpoint.as_deref(),
-                        stack_id,
-                        run_id,
-                        spec,
-                        &env_dir,
-                    )
-                    .await
-                    {
-                        Ok(parts) => parts,
-                        Err(err) => {
-                            // best-effort: clean up temporary environment directory on provision failure.
-                            let _ = tokio::fs::remove_dir_all(&env_dir).await;
-                            return Err(err);
-                        }
+        let (
+            endpoints,
+            sandbox_endpoints,
+            network_name,
+            container_ids,
+            backend_loopback_ports,
+            forwarder_tasks,
+        ) = match backend {
+            ComposeBackend::InMemory => {
+                let (eps, sbx) = allocate_in_memory_endpoints(&env_dir, spec)?;
+                (eps, sbx, None, BTreeMap::new(), Vec::new(), Vec::new())
+            }
+            ComposeBackend::Bollard { ref endpoint } => {
+                let bind_host_tcp = self.bind_host_tcp.load(std::sync::atomic::Ordering::SeqCst);
+                match provision_bollard_stack(
+                    endpoint.as_deref(),
+                    stack_id,
+                    run_id,
+                    spec,
+                    &env_dir,
+                    bind_host_tcp,
+                )
+                .await
+                {
+                    Ok(parts) => (
+                        parts.endpoints,
+                        parts.sandbox_endpoints,
+                        parts.network_name,
+                        parts.container_ids,
+                        parts.backend_loopback_ports,
+                        parts.forwarder_tasks,
+                    ),
+                    Err(err) => {
+                        // best-effort: clean up temporary environment directory on provision failure.
+                        let _ = tokio::fs::remove_dir_all(&env_dir).await;
+                        return Err(err);
                     }
                 }
-            };
+            }
+        };
 
         let provisioned = ProvisionedEnvironment {
             stack_id: stack_id.to_string(),
@@ -413,6 +476,7 @@ impl ComposeEnvManager {
             allowed_registries: allowed_registries.to_vec(),
             network_name,
             container_ids,
+            backend_loopback_ports,
             forwarder_tasks,
             ttl_task,
             provisioned_at: Instant::now(),
@@ -691,22 +755,23 @@ fn connect_bollard(endpoint: Option<&str>) -> Result<Docker, ComposeError> {
         .map_err(|e| ComposeError::Runtime(format!("cannot connect to container daemon: {e}")))
 }
 
+struct BollardProvisioned {
+    endpoints: Vec<EnvEndpointBinding>,
+    sandbox_endpoints: Vec<EnvEndpoint>,
+    network_name: Option<String>,
+    container_ids: BTreeMap<String, String>,
+    backend_loopback_ports: Vec<u16>,
+    forwarder_tasks: Vec<JoinHandle<()>>,
+}
+
 async fn provision_bollard_stack(
     endpoint: Option<&str>,
     stack_id: &str,
     run_id: &str,
     spec: &EnvironmentSpec,
     env_dir: &Path,
-) -> Result<
-    (
-        Vec<EnvEndpointBinding>,
-        Vec<EnvEndpoint>,
-        Option<String>,
-        BTreeMap<String, String>,
-        Vec<JoinHandle<()>>,
-    ),
-    ComposeError,
-> {
+    bind_host_tcp: bool,
+) -> Result<BollardProvisioned, ComposeError> {
     let docker = connect_bollard(endpoint)?;
     let safe_stack = sanitize_oci_name(stack_id);
     let net_name = format!("yunta-net-{safe_stack}");
@@ -730,6 +795,7 @@ async fn provision_bollard_stack(
     let mut container_ids = BTreeMap::new();
     let mut endpoints = Vec::new();
     let mut sandbox_endpoints = Vec::new();
+    let mut backend_loopback_ports = Vec::new();
     let mut forwarder_tasks: Vec<JoinHandle<()>> = Vec::new();
 
     for (svc_name, svc) in &spec.services {
@@ -804,6 +870,11 @@ async fn provision_bollard_stack(
                 svc.port,
             )
             .await?;
+            if backend_addr.ip().is_loopback()
+                && !backend_loopback_ports.contains(&backend_addr.port())
+            {
+                backend_loopback_ports.push(backend_addr.port());
+            }
 
             let readiness_timeout = svc
                 .readiness
@@ -812,7 +883,7 @@ async fn provision_bollard_stack(
             wait_for_tcp_readiness(svc_name, backend_addr, readiness_timeout).await?;
 
             let (local_port, sock_path, mut tasks) =
-                spawn_endpoint_forwarders(env_dir, svc_name, backend_addr).await?;
+                spawn_endpoint_forwarders(env_dir, svc_name, backend_addr, bind_host_tcp).await?;
             forwarder_tasks.append(&mut tasks);
 
             let unix_socket = if cfg!(unix) {
@@ -823,13 +894,13 @@ async fn provision_bollard_stack(
             endpoints.push(EnvEndpointBinding {
                 service: svc_name.clone(),
                 host: "127.0.0.1".to_string(),
-                port: local_port,
+                port: local_port.unwrap_or(0),
                 unix_socket,
             });
             sandbox_endpoints.push(EnvEndpoint {
                 service: svc_name.clone(),
                 socket_path: sock_path,
-                loopback_port: Some(local_port),
+                loopback_port: local_port,
             });
             Ok(())
         }
@@ -849,13 +920,14 @@ async fn provision_bollard_stack(
         }
     }
 
-    Ok((
+    Ok(BollardProvisioned {
         endpoints,
         sandbox_endpoints,
-        Some(net_name),
+        network_name: Some(net_name),
         container_ids,
+        backend_loopback_ports,
         forwarder_tasks,
-    ))
+    })
 }
 
 async fn ensure_image_available(docker: &Docker, image: &str) -> Result<(), ComposeError> {
@@ -962,24 +1034,34 @@ async fn spawn_endpoint_forwarders(
     env_dir: &Path,
     svc_name: &str,
     backend_addr: SocketAddr,
-) -> Result<(u16, PathBuf, Vec<JoinHandle<()>>), ComposeError> {
-    let tcp_listener = TcpListener::bind("127.0.0.1:0").await?;
-    let local_port = tcp_listener.local_addr()?.port();
+    bind_host_tcp: bool,
+) -> Result<(Option<u16>, PathBuf, Vec<JoinHandle<()>>), ComposeError> {
     let mut tasks = Vec::new();
 
-    tasks.push(tokio::spawn(async move {
-        loop {
-            let Ok((mut client, _)) = tcp_listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                if let Ok(mut upstream) = TcpStream::connect(backend_addr).await {
-                    // best-effort: tunnel closes cleanly on peer EOF or reset.
-                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-                }
-            });
-        }
-    }));
+    // Under Linux `bwrap` (`bind_host_tcp == false`), `sandbox-helper` exposes a private
+    // namespace-local `127.0.0.1:<port>` backed exclusively by the owner-only `0600` Unix
+    // socket below, avoiding an unauthenticated host loopback TCP forwarder. Under macOS
+    // or Linux `sandbox: external`, bind a host loopback TCP forwarder as well.
+    let local_port = if bind_host_tcp {
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = tcp_listener.local_addr()?.port();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = tcp_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    if let Ok(mut upstream) = TcpStream::connect(backend_addr).await {
+                        // best-effort: tunnel closes cleanly on peer EOF or reset.
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    }
+                });
+            }
+        }));
+        Some(port)
+    } else {
+        None
+    };
 
     let sock_path = build_env_unix_socket_path(env_dir, svc_name);
     #[cfg(unix)]
@@ -1210,6 +1292,32 @@ mod tests {
     }
 
     #[test]
+    fn active_loopback_ports_excluding_includes_forwarder_and_backend_loopback_ports() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = ComposeEnvManager::new(ComposeBackend::InMemory, tmp.path().to_path_buf(), 2);
+        let digest = "c".repeat(64);
+        let spec = make_spec("pg", &format!("ghcr.io/org/postgres@sha256:{digest}"));
+        let p1 = mgr.provision("run_1", &spec, &["ghcr.io".into()]).unwrap();
+        let fwd_port = p1.endpoints[0].port;
+        {
+            let mut active = mgr.active.lock().unwrap();
+            active
+                .get_mut(&p1.stack_id)
+                .unwrap()
+                .backend_loopback_ports
+                .push(49152);
+        }
+        assert!(
+            mgr.active_loopback_ports_excluding("run_1").is_empty(),
+            "owning run must not deny its own ports"
+        );
+        let denied_for_other = mgr.active_loopback_ports_excluding("run_2");
+        assert!(denied_for_other.contains(&fwd_port));
+        assert!(denied_for_other.contains(&49152));
+        mgr.release(&p1.stack_id).unwrap();
+    }
+
+    #[test]
     fn parses_resource_limits_cleanly() {
         assert_eq!(parse_nano_cpus("1"), Some(1_000_000_000));
         assert_eq!(parse_nano_cpus("0.5"), Some(500_000_000));
@@ -1225,7 +1333,7 @@ mod tests {
         let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let backend_addr = backend.local_addr().unwrap();
         let server_task = tokio::spawn(async move {
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let (mut sock, _) = backend.accept().await.unwrap();
                 let mut buf = [0u8; 4];
                 sock.read_exact(&mut buf).await.unwrap();
@@ -1233,12 +1341,13 @@ mod tests {
             }
         });
 
+        // 1. With `bind_host_tcp = true` (macOS / external sandbox), both TCP and Unix sockets tunnel.
         let (local_port, sock_path, tasks) =
-            spawn_endpoint_forwarders(tmp.path(), "db", backend_addr)
+            spawn_endpoint_forwarders(tmp.path(), "db", backend_addr, true)
                 .await
                 .unwrap();
-
-        let mut tcp = TcpStream::connect(("127.0.0.1", local_port)).await.unwrap();
+        let port = local_port.expect("bind_host_tcp=true binds loopback TCP port");
+        let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         tcp.write_all(b"ping").await.unwrap();
         let mut resp = [0u8; 4];
         tcp.read_exact(&mut resp).await.unwrap();
@@ -1252,8 +1361,30 @@ mod tests {
             unix.read_exact(&mut resp2).await.unwrap();
             assert_eq!(&resp2, b"pong");
         }
-
         for t in tasks {
+            t.abort();
+        }
+
+        // 2. With `bind_host_tcp = false` (Linux bwrap), only the 0600 Unix socket is bound.
+        let (no_tcp_port, sock_path_only, tasks2) =
+            spawn_endpoint_forwarders(tmp.path(), "db-unix", backend_addr, false)
+                .await
+                .unwrap();
+        assert!(
+            no_tcp_port.is_none(),
+            "bind_host_tcp=false must bind only the 0600 Unix socket"
+        );
+        #[cfg(unix)]
+        {
+            let mut unix = tokio::net::UnixStream::connect(&sock_path_only)
+                .await
+                .unwrap();
+            unix.write_all(b"ping").await.unwrap();
+            let mut resp3 = [0u8; 4];
+            unix.read_exact(&mut resp3).await.unwrap();
+            assert_eq!(&resp3, b"pong");
+        }
+        for t in tasks2 {
             t.abort();
         }
         server_task.await.unwrap();
@@ -1308,17 +1439,19 @@ mod tests {
         assert_eq!(mgr.active_count(), 1);
         assert_eq!(prov.endpoints.len(), 1);
         let ep = &prov.endpoints[0];
-        assert!(ep.port > 0);
+        assert!(ep.port > 0 || ep.unix_socket.is_some());
 
-        // 1. Verify host TCP forwarder reaches the live Postgres container inside the internal network!
-        let tcp_conn = TcpStream::connect((ep.host.as_str(), ep.port)).await;
-        assert!(
-            tcp_conn.is_ok(),
-            "host TCP forwarder {}:{} must connect to live Postgres container: {:?}",
-            ep.host,
-            ep.port,
-            tcp_conn.err()
-        );
+        // 1. When host TCP forwarding is active (macOS or `sandbox: external`), verify it reaches Postgres.
+        if ep.port > 0 {
+            let tcp_conn = TcpStream::connect((ep.host.as_str(), ep.port)).await;
+            assert!(
+                tcp_conn.is_ok(),
+                "host TCP forwarder {}:{} must connect to live Postgres container: {:?}",
+                ep.host,
+                ep.port,
+                tcp_conn.err()
+            );
+        }
 
         // 2. Verify host Unix socket forwarder reaches the live Postgres container!
         #[cfg(unix)]

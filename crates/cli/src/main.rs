@@ -15,7 +15,10 @@ use yunta::commands::{
     StreamContext,
 };
 #[cfg(unix)]
-use yunta::commands::{daemon_install_manifest, DAEMON_SERVICE_LABEL};
+use yunta::commands::{
+    daemon_install_manifest_with_spec, resolve_stable_service_binary, DaemonServiceSpec,
+    DAEMON_SERVICE_LABEL, DAEMON_SUPERVISED_ENV, FALLBACK_SERVICE_PATH,
+};
 use yunta::help::parse_cli;
 #[cfg(unix)]
 use yunta::{default_data_dir, default_person_dir};
@@ -78,7 +81,7 @@ async fn main() -> ExitCode {
         Some(Command::Daemon {
             action: DaemonAction::Install { apply, uninstall },
         }) => {
-            return run_daemon_install(&flags, *apply, *uninstall);
+            return run_daemon_install(&flags, stream, *apply, *uninstall).await;
         }
         #[cfg(unix)]
         Some(Command::Restore { source }) => {
@@ -1648,81 +1651,356 @@ async fn run_migrate_sqlite_offline(
 }
 
 #[cfg(unix)]
-fn run_daemon_install(flags: &GlobalFlags, apply: bool, uninstall: bool) -> ExitCode {
+async fn run_daemon_install(
+    flags: &GlobalFlags,
+    stream: StreamContext,
+    apply: bool,
+    uninstall: bool,
+) -> ExitCode {
     use std::str::FromStr;
+    use yunta_domain::event::Surface;
+    use yunta_protocol::error::{ErrorCode, ProtocolError};
+    use yunta_protocol::methods::Method;
+
+    let emit_err = |err: ProtocolError| -> ExitCode {
+        let out = render_error_output(&err, flags, stream);
+        emit_cli_output(&out)
+    };
+
+    if flags
+        .server
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return emit_err(ProtocolError::invalid(
+            "server",
+            "yunta daemon install manages only the local machine service and cannot be used with --server",
+        ));
+    }
 
     let socket = flags
         .socket
         .as_deref()
         .map(PathBuf::from)
         .unwrap_or_else(default_socket_path);
-    let bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("yunta"));
+    let raw_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("yunta"));
+    let path_env = std::env::var("PATH").unwrap_or_else(|_| FALLBACK_SERVICE_PATH.to_string());
+    let argv0 = std::env::args_os().next();
+    let bin = resolve_stable_service_binary(&raw_bin, argv0.as_deref(), Some(&path_env));
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            default_person_dir()
+                .parent()
+                .map(std::path::Path::to_path_buf)
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    let log_dir = default_data_dir().join("logs");
+    let log_file = log_dir.join("service.log");
 
-    let manifest = match daemon_install_manifest(&bin, &socket) {
+    let spec = DaemonServiceSpec {
+        bin: &bin,
+        socket: &socket,
+        working_dir: &home,
+        home: &home,
+        path_env: &path_env,
+        log_file: &log_file,
+    };
+    let manifest = match daemon_install_manifest_with_spec(&spec) {
         Ok(m) => m,
-        Err(err) => {
-            eprintln!("yunta daemon install: {err}");
-            return ExitCode::from(2);
-        }
+        Err(err) => return emit_err(ProtocolError::invalid("daemon_install", err)),
     };
     if !apply && !uninstall {
-        print!("{manifest}");
+        if flags.json {
+            let payload = serde_json::json!({
+                "label": DAEMON_SERVICE_LABEL,
+                "action": "print",
+                "binary": bin.display().to_string(),
+                "socket": socket.display().to_string(),
+                "working_directory": home.display().to_string(),
+                "log_path": log_file.display().to_string(),
+                "manifest": manifest,
+            });
+            println!("{payload}");
+        } else {
+            print!("{manifest}");
+        }
         return ExitCode::SUCCESS;
     }
 
     let mut manager = match service_manager::native_service_manager() {
         Ok(m) => m,
         Err(err) => {
-            eprintln!("yunta daemon install: no native service manager available: {err}");
-            return ExitCode::from(1);
+            return emit_err(ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("service_manager"),
+                format!("no native service manager available: {err}"),
+            ));
         }
     };
     if let Err(err) = manager.set_level(service_manager::ServiceLevel::User) {
-        eprintln!("yunta daemon install: user-level service management unavailable: {err}");
-        return ExitCode::from(1);
+        return emit_err(ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("service_manager"),
+            format!("user-level service management unavailable: {err}"),
+        ));
     }
     let label = match service_manager::ServiceLabel::from_str(DAEMON_SERVICE_LABEL) {
         Ok(label) => label,
         Err(err) => {
-            eprintln!("yunta daemon install: invalid service label: {err}");
-            return ExitCode::from(1);
+            return emit_err(ProtocolError::new(
+                ErrorCode::Internal,
+                Some("service_label"),
+                format!("invalid service label: {err}"),
+            ));
         }
     };
 
     if uninstall {
-        if let Err(err) = manager.uninstall(service_manager::ServiceUninstallCtx { label }) {
-            eprintln!("yunta daemon install: failed to uninstall service: {err}");
-            return ExitCode::from(1);
+        #[cfg(target_os = "linux")]
+        {
+            // best-effort: stop running systemd user unit before disabling and removing it.
+            let _ = manager.stop(service_manager::ServiceStopCtx {
+                label: label.clone(),
+            });
         }
-        println!("uninstalled user service `{DAEMON_SERVICE_LABEL}`");
+        if let Err(err) = manager.uninstall(service_manager::ServiceUninstallCtx { label }) {
+            return emit_err(ProtocolError::new(
+                ErrorCode::Internal,
+                Some("service_uninstall"),
+                format!("failed to uninstall service: {err}"),
+            ));
+        }
+        if flags.json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "label": DAEMON_SERVICE_LABEL,
+                    "action": "uninstalled",
+                })
+            );
+        } else {
+            println!("uninstalled user service `{DAEMON_SERVICE_LABEL}`");
+        }
         return ExitCode::SUCCESS;
     }
 
+    if let Err(err) = tokio::fs::create_dir_all(&log_dir).await {
+        return emit_err(ProtocolError::new(
+            ErrorCode::Internal,
+            Some("io"),
+            format!(
+                "cannot create service log directory `{}`: {err}",
+                log_dir.display()
+            ),
+        ));
+    }
+
+    // Reconcile any idle local daemon already holding `<socket>.lock` so launchd/systemd does
+    // not enter a restart loop competing for the socket lock, and unload/stop any pre-existing
+    // `DAEMON_SERVICE_LABEL` supervisor job before re-installing so `RestartSec=1` / macOS
+    // `ThrottleInterval` never races the lock check or leaves a stale loaded manifest active.
+    let unload_existing_service = || {
+        #[cfg(target_os = "macos")]
+        {
+            // best-effort: unload existing launchd agent before writing updated plist.
+            let _ = manager.uninstall(service_manager::ServiceUninstallCtx {
+                label: label.clone(),
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // best-effort: stop existing systemd user unit so armed RestartSec timers cancel cleanly.
+            let _ = manager.stop(service_manager::ServiceStopCtx {
+                label: label.clone(),
+            });
+        }
+    };
+
+    let mut reconciled_running_daemon = false;
+    if let Ok(client) = yunta_client::socket::UnixSocketClient::connect(
+        &socket,
+        "yunta",
+        env!("CARGO_PKG_VERSION"),
+        Surface::Cli,
+    )
+    .await
+    {
+        let previous_pid = yunta_client::socket::read_local_daemon_lock_pid(&socket);
+        let stop_res = client
+            .call_raw(
+                Method::DaemonStop.name(),
+                serde_json::json!({ "only_if_idle": true }),
+            )
+            .await;
+        drop(client);
+        match stop_res {
+            Ok(_) => {
+                match yunta_client::socket::wait_for_local_daemon_stop(
+                    &socket,
+                    previous_pid,
+                    || false,
+                )
+                .await
+                {
+                    yunta_client::socket::DaemonStopWait::Stopped => {
+                        unload_existing_service();
+                        if yunta_client::socket::is_local_daemon_lock_held(&socket) {
+                            let respawned_pid =
+                                yunta_client::socket::read_local_daemon_lock_pid(&socket);
+                            if yunta_client::socket::wait_for_local_daemon_stop(
+                                &socket,
+                                respawned_pid,
+                                || false,
+                            )
+                            .await
+                                != yunta_client::socket::DaemonStopWait::Stopped
+                            {
+                                return emit_err(ProtocolError::new(
+                                    ErrorCode::Conflict,
+                                    Some("daemon_stop_timeout"),
+                                    format!(
+                                        "existing supervised daemon on `{}` did not release its lock before re-installing user service",
+                                        socket.display()
+                                    ),
+                                ));
+                            }
+                        }
+                        reconciled_running_daemon = true;
+                    }
+                    yunta_client::socket::DaemonStopWait::RespawnedBySupervisor { new_pid } => {
+                        unload_existing_service();
+                        if yunta_client::socket::wait_for_local_daemon_stop(
+                            &socket,
+                            Some(new_pid),
+                            || false,
+                        )
+                        .await
+                            != yunta_client::socket::DaemonStopWait::Stopped
+                        {
+                            return emit_err(ProtocolError::new(
+                                ErrorCode::Conflict,
+                                Some("daemon_stop_timeout"),
+                                format!(
+                                    "existing supervised daemon on `{}` did not release its lock before re-installing user service",
+                                    socket.display()
+                                ),
+                            ));
+                        }
+                        reconciled_running_daemon = true;
+                    }
+                    yunta_client::socket::DaemonStopWait::TimedOut => {
+                        return emit_err(ProtocolError::new(
+                            ErrorCode::Conflict,
+                            Some("daemon_stop_timeout"),
+                            format!(
+                                "timed out waiting for existing local daemon on `{}` to exit before installing user service",
+                                socket.display()
+                            ),
+                        ));
+                    }
+                }
+            }
+            Err(err) if err.rule.as_deref() == Some("daemon_busy") => {
+                return emit_err(ProtocolError::new(
+                    ErrorCode::Conflict,
+                    Some("daemon_busy"),
+                    format!(
+                        "an active local daemon on `{}` has live runs, other connected clients, or an open local web session; finish active work or run `yunta daemon stop` before `yunta daemon install --apply`",
+                        socket.display()
+                    ),
+                ));
+            }
+            Err(err) => {
+                return emit_err(ProtocolError::new(
+                    ErrorCode::Conflict,
+                    Some("daemon_stop_failed"),
+                    format!(
+                        "failed to stop running local daemon on `{}` before installing user service: {err}",
+                        socket.display()
+                    ),
+                ));
+            }
+        }
+    } else if !yunta_client::socket::is_local_daemon_lock_held(&socket) {
+        // No daemon holds the lock, though an older throttled/stopped user service job may
+        // still be registered with launchd/systemd; unload/stop it before installing.
+        unload_existing_service();
+    }
+
+    if yunta_client::socket::is_local_daemon_lock_held(&socket) {
+        return emit_err(ProtocolError::new(
+            ErrorCode::Conflict,
+            Some("daemon_already_running"),
+            format!(
+                "another process still holds `{}` lock; stop it before running `yunta daemon install --apply`",
+                socket.display()
+            ),
+        ));
+    }
+
     let ctx = service_manager::ServiceInstallCtx {
-        label,
-        program: bin,
+        label: label.clone(),
+        program: bin.clone(),
         args: vec![
             OsString::from("daemon"),
             OsString::from("start"),
             OsString::from("--socket"),
-            socket.into_os_string(),
+            socket.clone().into_os_string(),
         ],
         contents: Some(manifest),
         username: None,
-        working_directory: None,
-        environment: None,
+        working_directory: Some(home.clone()),
+        environment: Some(vec![
+            ("HOME".to_string(), home.display().to_string()),
+            ("PATH".to_string(), path_env),
+            (DAEMON_SUPERVISED_ENV.to_string(), "1".to_string()),
+        ]),
         autostart: true,
-        restart_policy: service_manager::RestartPolicy::OnFailure {
-            delay_secs: None,
-            max_retries: None,
-            reset_after_secs: None,
+        restart_policy: service_manager::RestartPolicy::Always {
+            delay_secs: Some(1),
         },
     };
     if let Err(err) = manager.install(ctx) {
-        eprintln!("yunta daemon install: failed to register user service: {err}");
-        return ExitCode::from(1);
+        return emit_err(ProtocolError::new(
+            ErrorCode::Internal,
+            Some("service_install"),
+            format!("failed to register user service: {err}"),
+        ));
     }
-    println!("installed user service `{DAEMON_SERVICE_LABEL}`");
+    #[cfg(target_os = "linux")]
+    {
+        // best-effort: stop any loaded unit so start activates the updated manifest cleanly.
+        let _ = manager.stop(service_manager::ServiceStopCtx {
+            label: label.clone(),
+        });
+        if let Err(err) = manager.start(service_manager::ServiceStartCtx { label }) {
+            return emit_err(ProtocolError::new(
+                ErrorCode::Internal,
+                Some("service_start"),
+                format!(
+                    "installed user service `{DAEMON_SERVICE_LABEL}` but failed to start it: {err}"
+                ),
+            ));
+        }
+    }
+    if flags.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "label": DAEMON_SERVICE_LABEL,
+                "action": "installed",
+                "binary": bin.display().to_string(),
+                "socket": socket.display().to_string(),
+                "working_directory": home.display().to_string(),
+                "log_path": log_file.display().to_string(),
+                "reconciled_running_daemon": reconciled_running_daemon,
+            })
+        );
+    } else {
+        println!("installed user service `{DAEMON_SERVICE_LABEL}`");
+    }
     ExitCode::SUCCESS
 }
 
@@ -2043,6 +2321,21 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     let mut sigterm = unix_signal(SignalKind::terminate()).ok();
     let mut sigint = unix_signal(SignalKind::interrupt()).ok();
 
+    let under_supervisor = std::env::var_os(DAEMON_SUPERVISED_ENV)
+        .is_some_and(|v| v == std::ffi::OsStr::new("1"))
+        || std::env::var_os("XPC_SERVICE_NAME")
+            .is_some_and(|v| v == std::ffi::OsStr::new(DAEMON_SERVICE_LABEL));
+    let requires_exclusive_server = remote_listen
+        || under_supervisor
+        || opts
+            .postgres_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        || opts
+            .s3_bucket
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+
     // Acquire exclusive `<socket>.lock` BEFORE touching `socket` or opening SQLite.
     let lock = match DaemonLock::try_acquire(&socket, &lock_meta) {
         Ok(lock) => lock,
@@ -2058,6 +2351,12 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
                     "yunta daemon start: daemon already running on `{}`",
                     socket.display()
                 );
+            }
+            if requires_exclusive_server {
+                eprintln!(
+                    "yunta daemon start: refusing silent success because `--listen`, `--postgres-url`, `--s3-bucket`, or a service supervisor requested an exclusive daemon; pass a dedicated `--socket` or stop the running daemon first"
+                );
+                return ExitCode::from(1);
             }
             return ExitCode::SUCCESS;
         }
@@ -2611,7 +2910,12 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
             _ => RemoteServer::bind_service(addr, Arc::clone(&service)).await,
         };
         match bind_res {
-            Ok(srv) => Some(srv),
+            Ok(srv) => {
+                dispatcher
+                    .engine()
+                    .register_denied_loopback_port(srv.local_addr().port());
+                Some(srv)
+            }
             Err(err) => {
                 eprintln!("yunta daemon start: cannot bind remote listener `{addr}`: {err}");
                 service.request_shutdown();
@@ -2874,26 +3178,66 @@ async fn run_session_bridge_cmd(path: PathBuf) -> ExitCode {
     };
 
     let (mut sock_read, mut sock_write) = stream.into_split();
-    let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
 
-    let in_to_sock = tokio::spawn(async move {
-        let res = tokio::io::copy(&mut stdin, &mut sock_write).await;
-        // best-effort: signal EOF to tool server after stdin closes.
-        let _ = sock_write.shutdown().await;
-        res
+    // Read stdin on a detached OS thread rather than `tokio::io::stdin()` (which pins Tokio's
+    // blocking pool on runtime drop) so `session-bridge` exits promptly when the tool socket
+    // closes even if the parent process has not yet closed stdin.
+    /// 8 KiB stdin read buffer matches standard pipe pages without excessive per-frame copies.
+    const STDIN_BRIDGE_BUF_BYTES: usize = 8 * 1024;
+    /// 16 queued stdin chunks bound bridge memory while keeping pipelined MCP calls responsive.
+    const STDIN_BRIDGE_QUEUE_DEPTH: usize = 16;
+    let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(STDIN_BRIDGE_QUEUE_DEPTH);
+    std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = [0u8; STDIN_BRIDGE_BUF_BYTES];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let Some(slice) = buf.get(..n) else {
+                        break;
+                    };
+                    if in_tx.blocking_send(slice.to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
     });
 
-    let sock_to_out = tokio::spawn(async move {
+    let mut in_to_sock = tokio::spawn(async move {
+        while let Some(chunk) = in_rx.recv().await {
+            if sock_write.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+        // best-effort: signal EOF to tool server after stdin closes.
+        let _ = sock_write.shutdown().await;
+    });
+
+    let mut sock_to_out = tokio::spawn(async move {
         let res = tokio::io::copy(&mut sock_read, &mut stdout).await;
         // best-effort: flush stdout before exit.
         let _ = stdout.flush().await;
         res
     });
 
-    // best-effort: wait for both stdio bridge halves to complete.
-    let _ = tokio::join!(in_to_sock, sock_to_out);
-    ExitCode::SUCCESS
+    tokio::select! {
+        // Stdin closed first: keep draining server responses until the tool socket closes.
+        _ = &mut in_to_sock => {
+            // best-effort: finish flushing server responses after client stdin EOF.
+            let _ = sock_to_out.await;
+            ExitCode::SUCCESS
+        }
+        // Tool socket closed first: drop the stdin forwarder and return cleanly without stalling
+        // Tokio runtime shutdown on an open stdin handle.
+        _ = &mut sock_to_out => {
+            in_to_sock.abort();
+            ExitCode::SUCCESS
+        }
+    }
 }
 
 #[cfg(unix)]
