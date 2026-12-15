@@ -395,7 +395,8 @@ impl WorkspaceManager {
             {
                 let label = tree.file_name().unwrap_or_default().to_string_lossy();
                 return Err(WorkspaceError::InvalidInput(format!(
-                    "resolve and stage the conflict in task worktree {label} before resuming: {path:?}"
+                    "resolve and stage the conflict in task worktree {label} before resuming: {}",
+                    path.escape_debug()
                 )));
             }
         }
