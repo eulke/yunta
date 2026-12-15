@@ -53,6 +53,25 @@ impl LocalBlobStore {
     pub fn size(&self, digest: &Digest) -> Option<u64> {
         fs::metadata(self.path_for(digest)).ok().map(|m| m.len())
     }
+
+    /// Sets the filesystem modification timestamp on an existing blob (for deterministic GC tests).
+    pub fn set_modified_time(
+        &self,
+        digest: &Digest,
+        modified: SystemTime,
+    ) -> Result<(), StoreError> {
+        let target = self.path_for(digest);
+        let file = fs::OpenOptions::new().write(true).open(&target)?;
+        file.set_modified(modified)?;
+        Ok(())
+    }
+
+    fn touch_mtime(path: &Path) {
+        if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
+            // best-effort: refresh mtime on dedup hit so concurrent GC grace protects the blob.
+            let _ = file.set_modified(SystemTime::now());
+        }
+    }
 }
 
 impl BlobStore for LocalBlobStore {
@@ -67,10 +86,12 @@ impl BlobStore for LocalBlobStore {
         let digest = Digest::of_bytes(bytes);
         let target = self.path_for(&digest);
         if target.is_file() {
+            Self::touch_mtime(&target);
             return Ok(digest);
         }
         let _guard = self.write_lock.lock().ok();
         if target.is_file() {
+            Self::touch_mtime(&target);
             return Ok(digest);
         }
         let parent = target.parent().unwrap_or(&self.root);

@@ -221,6 +221,7 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
         with_changes: false,
         runners: BTreeMap::new(),
         idempotency_key: Some("org-1".into()),
+        project: None,
     };
     let denied = alice
         .call::<_, RunView>("run.start", &req)

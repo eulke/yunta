@@ -58,6 +58,15 @@ use crate::policy::{inspect_persisted_policy_bundle, PolicyAttachError, PolicyMa
 /// Broadcast buffer size for live subscription notifications shared across daemon transitions.
 const SHARED_BROADCAST_CAPACITY: usize = 256;
 
+/// Broadcast buffer size for high-volume ephemeral voice frames isolated from state notifications.
+const VOICE_BROADCAST_CAPACITY: usize = 256;
+
+/// Base port for deterministic loopback web listener binding so browser storage persists across restarts.
+const LOCAL_WEB_PORT_RANGE_START: u16 = 49_152;
+
+/// Number of candidate ports in the deterministic loopback web port range (`49152..60000`).
+const LOCAL_WEB_PORT_RANGE_LEN: u16 = 10_848;
+
 /// Broadcast buffer size for graceful daemon shutdown notifications.
 const SHUTDOWN_BROADCAST_CAPACITY: usize = 8;
 
@@ -86,6 +95,7 @@ pub(crate) struct LocalWebSlot {
 /// signals survive `Maintenance -> Ready` seamlessly.
 pub struct SharedDaemonState {
     pub(crate) events_tx: broadcast::Sender<RpcNotification>,
+    pub(crate) voice_tx: broadcast::Sender<RpcNotification>,
     pub(crate) shutdown_tx: broadcast::Sender<()>,
     pub(crate) shutting_down: AtomicBool,
     pub(crate) active_clients: Arc<AtomicUsize>,
@@ -107,9 +117,11 @@ impl SharedDaemonState {
     #[must_use]
     pub fn new() -> Self {
         let (events_tx, _) = broadcast::channel(SHARED_BROADCAST_CAPACITY);
+        let (voice_tx, _) = broadcast::channel(VOICE_BROADCAST_CAPACITY);
         let (shutdown_tx, _) = broadcast::channel(SHUTDOWN_BROADCAST_CAPACITY);
         Self {
             events_tx,
+            voice_tx,
             shutdown_tx,
             shutting_down: AtomicBool::new(false),
             active_clients: Arc::new(AtomicUsize::new(0)),
@@ -170,6 +182,12 @@ impl SharedDaemonState {
     #[must_use]
     pub fn subscribe_notifications(&self) -> broadcast::Receiver<RpcNotification> {
         self.events_tx.subscribe()
+    }
+
+    /// Subscribes to high-volume ephemeral voice notifications isolated from state transitions.
+    #[must_use]
+    pub fn subscribe_voice(&self) -> broadcast::Receiver<RpcNotification> {
+        self.voice_tx.subscribe()
     }
 
     /// Subscribes to graceful shutdown signals.
@@ -678,6 +696,12 @@ impl DaemonService {
         self.shared.subscribe_notifications()
     }
 
+    /// Subscribes to ephemeral voice notifications isolated from state-transition events.
+    #[must_use]
+    pub fn subscribe_voice(&self) -> broadcast::Receiver<RpcNotification> {
+        self.shared.subscribe_voice()
+    }
+
     /// Subscribes to graceful shutdown signals shared across `Maintenance -> Ready`.
     #[must_use]
     pub fn subscribe_shutdown(&self) -> broadcast::Receiver<()> {
@@ -812,22 +836,28 @@ impl DaemonService {
         if let Some(existing) = slot.as_ref() {
             return Ok(Some(existing.addr));
         }
-        let bind_addr: SocketAddr = "127.0.0.1:0".parse().map_err(|e| {
-            ProtocolError::new(
-                ErrorCode::Internal,
-                Some("web_bind"),
-                format!("invalid loopback bind address: {e}"),
-            )
-        })?;
-        let server = RemoteServer::bind_local_web_service(bind_addr, Arc::clone(self))
-            .await
-            .map_err(|e| {
-                ProtocolError::new(
-                    ErrorCode::Internal,
-                    Some("web_bind"),
-                    format!("failed to bind loopback web listener: {e}"),
-                )
-            })?;
+        let data_dir = match self.runtime() {
+            DaemonRuntime::Ready(disp) => disp.engine().data_dir().to_path_buf(),
+            DaemonRuntime::Maintenance(maint) => maint.ctx.data_dir.clone(),
+        };
+        let preferred_port = preferred_local_web_port(&data_dir);
+        let preferred_addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, preferred_port));
+        let server =
+            match RemoteServer::bind_local_web_service(preferred_addr, Arc::clone(self)).await {
+                Ok(srv) => srv,
+                Err(_) => {
+                    let fallback_addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+                    RemoteServer::bind_local_web_service(fallback_addr, Arc::clone(self))
+                        .await
+                        .map_err(|e| {
+                            ProtocolError::new(
+                                ErrorCode::Internal,
+                                Some("web_bind"),
+                                format!("failed to bind loopback web listener: {e}"),
+                            )
+                        })?
+                }
+            };
         let addr = server.local_addr();
         if let DaemonRuntime::Ready(disp) = self.runtime() {
             disp.engine().register_denied_loopback_port(addr.port());
@@ -1598,6 +1628,20 @@ fn validate_local_project_root_without_store(
     } else {
         Ok(LocalProjectContext::Unregistered(canon))
     }
+}
+
+fn preferred_local_web_port(data_dir: &Path) -> u16 {
+    use sha2::{Digest as _, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(data_dir.to_string_lossy().as_bytes());
+    let digest = hasher.finalize();
+    let mut prefix = [0u8; 2];
+    if let Some(slice) = digest.get(..2) {
+        prefix.copy_from_slice(slice);
+    }
+    let offset = u16::from_be_bytes(prefix) % LOCAL_WEB_PORT_RANGE_LEN;
+    LOCAL_WEB_PORT_RANGE_START.saturating_add(offset)
 }
 
 fn now_epoch_ms() -> i64 {

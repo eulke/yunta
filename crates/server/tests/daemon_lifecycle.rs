@@ -389,6 +389,7 @@ nodes:
                     with_changes: false,
                     runners: Default::default(),
                     idempotency_key: None,
+                    project: None,
                 },
                 Actor {
                     kind: ActorKind::Person,

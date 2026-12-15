@@ -239,6 +239,7 @@ pub fn all_stories() -> Vec<Story> {
         id: RunId::parse("R-001").unwrap_or_else(|_| RunId::example()),
         revision: 4,
         workflow: "fragua".into(),
+        project: None,
         status: RunStatus::Waiting,
         stop_reason: None,
         outcome: None,

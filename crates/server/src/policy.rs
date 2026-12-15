@@ -20,7 +20,7 @@ use governor::middleware::NoOpMiddleware;
 use governor::nanos::Nanos;
 use governor::state::keyed::DefaultKeyedStateStore;
 use governor::{Quota, RateLimiter};
-use yunta_domain::config::Config;
+use yunta_domain::config::{Config, PricingConfig};
 use yunta_domain::policy::{
     verify_policy_bundle, ExecutionMode, OrgPolicy, PolicyKeyPair, PolicyVerifyError,
     SignedPolicyBundle,
@@ -51,6 +51,9 @@ pub const DEFAULT_WEIGHTED_TOKENS_PER_CENT: u64 = 1_000;
 /// Restrictive POSIX permission mode (`0600`) applied to persisted Ed25519 signing keys.
 #[cfg(unix)]
 const SIGNING_KEY_FILE_MODE: u32 = 0o600;
+
+/// Length of one rate-limiting window in milliseconds (60 seconds).
+const RATE_LIMIT_WINDOW_MS: i64 = 60_000;
 
 /// Filename inside the daemon data directory storing the persisted Ed25519 signing seed.
 const SIGNING_KEY_FILENAME: &str = "signing.key";
@@ -97,6 +100,8 @@ impl PolicyRateLimiter {
 #[derive(Default)]
 struct PolicyInner {
     bundle: Option<SignedPolicyBundle>,
+    /// Optional upper-scope ceiling policy enforced via `OrgPolicy::clamp_lower` on policy updates.
+    ceiling: Option<OrgPolicy>,
     store: Option<Arc<ControlStore>>,
     /// In-memory fallback spend buckets keyed by `(project_id, bucket_kind, bucket_key)` when no durable store is attached.
     spend_buckets: BTreeMap<(String, String, String), u64>,
@@ -331,20 +336,60 @@ impl PolicyManager {
             .map_err(PolicyAttachError::into_protocol_error)
     }
 
+    /// Installs an optional upper-scope ceiling policy that clamps lower-scope `save_policy`
+    /// updates so lower layers can only tighten ceilings.
+    pub fn set_ceiling_policy(&self, ceiling: Option<OrgPolicy>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.ceiling = ceiling;
+            let upper = guard.ceiling.clone();
+            if let (Some(ref upper), Some(ref mut bundle)) = (upper, &mut guard.bundle) {
+                bundle.policy = OrgPolicy::clamp_lower(upper, &bundle.policy);
+            }
+        }
+    }
+
+    /// Reloads the persisted signed policy bundle from the attached [`ControlStore`]
+    /// (for example after receiving a cross-pod PostgreSQL invalidation notification).
+    pub fn reload_from_store(&self) -> Result<(), ProtocolError> {
+        let store = {
+            let guard = self.inner.lock().map_err(|_| lock_err())?;
+            guard.store.clone()
+        };
+        let Some(db) = store else {
+            return Ok(());
+        };
+        let persisted_json = db.load_policy_bundle_json().map_err(store_err)?;
+        let loaded =
+            inspect_persisted_policy_bundle(persisted_json.as_deref(), Some(&self.keypair))
+                .map_err(PolicyAttachError::into_protocol_error)?;
+        let mut guard = self.inner.lock().map_err(|_| lock_err())?;
+        guard.bundle = loaded.map(|mut b| {
+            if let Some(ref upper) = guard.ceiling {
+                b.policy = OrgPolicy::clamp_lower(upper, &b.policy);
+            }
+            b
+        });
+        guard.rate_limiter = None;
+        Ok(())
+    }
+
     /// Signs, installs, and durably persists a new policy bundle at `now_ms`.
     pub fn save_policy(
         &self,
-        policy: OrgPolicy,
+        mut policy: OrgPolicy,
         now_ms: i64,
         ttl_ms: Option<i64>,
         gateway_enabled: bool,
     ) -> Result<PolicyStatusView, ProtocolError> {
         let ttl = ttl_ms.unwrap_or(DEFAULT_POLICY_TTL_MS).max(1);
         let expires_at_ms = now_ms.saturating_add(ttl);
+        let mut guard = self.inner.lock().map_err(|_| lock_err())?;
+        if let Some(ref upper) = guard.ceiling {
+            policy = OrgPolicy::clamp_lower(upper, &policy);
+        }
         let bundle = self.keypair.sign_bundle(policy, now_ms, expires_at_ms);
         let bundle_json = serde_json::to_string(&bundle)
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
-        let mut guard = self.inner.lock().map_err(|_| lock_err())?;
         if let Some((ref data_dir, seed)) = guard.pending_key_persist {
             persist_ephemeral_signing_seed(data_dir, seed)?;
             guard.pending_key_persist = None;
@@ -391,10 +436,34 @@ impl PolicyManager {
             .and_then(|g| g.bundle.as_ref().map(|b| b.policy.clone()))
     }
 
-    /// Converts realized cost-weighted token usage into USD cents (rounded up when positive).
+    /// Converts realized cost-weighted token usage into USD cents using default pricing.
     #[must_use]
     pub fn estimate_spend_cents(weighted_tokens: u64) -> u64 {
-        weighted_tokens.div_ceil(DEFAULT_WEIGHTED_TOKENS_PER_CENT)
+        Self::estimate_spend_cents_with_pricing(weighted_tokens, None, &PricingConfig::default())
+    }
+
+    /// Converts realized cost-weighted token usage into USD cents using configured `pricing:`
+    /// (per-model rate when `model` matches, else global `weighted_tokens_per_cent`, else default).
+    #[must_use]
+    pub fn estimate_spend_cents_with_pricing(
+        weighted_tokens: u64,
+        model: Option<&str>,
+        pricing: &PricingConfig,
+    ) -> u64 {
+        let tokens_per_cent = model
+            .and_then(|m| {
+                pricing.models.get(m).copied().or_else(|| {
+                    pricing
+                        .models
+                        .iter()
+                        .find(|(k, _)| m.starts_with(k.as_str()))
+                        .map(|(_, v)| *v)
+                })
+            })
+            .or(pricing.weighted_tokens_per_cent)
+            .filter(|v| *v > 0)
+            .unwrap_or(DEFAULT_WEIGHTED_TOKENS_PER_CENT);
+        weighted_tokens.div_ceil(tokens_per_cent)
     }
 
     /// Records realized project spend in USD cents for `"default"` at the current UTC time.
@@ -446,7 +515,9 @@ impl PolicyManager {
         read_spend_totals(&guard, project_id, &day_key, &month_key)
     }
 
-    /// Checks per-actor GCRA rate limiting via `governor` when `policy.rate_limit_per_minute` is configured.
+    /// Checks per-actor rate limiting when `policy.rate_limit_per_minute` is configured,
+    /// using durable PostgreSQL rate-limit windows across multi-pod clusters and local
+    /// `governor` GCRA state for standalone SQLite daemons.
     pub fn check_rate_limit(&self, actor_id: &str, now_ms: i64) -> Result<(), ProtocolError> {
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
         let Some(limit) = guard
@@ -466,6 +537,26 @@ impl PolicyManager {
                 ),
             ));
         };
+        if let Some(ref db) = guard.store {
+            if db.is_postgres() {
+                let db_clone = Arc::clone(db);
+                drop(guard);
+                let window_minute = now_ms.div_euclid(RATE_LIMIT_WINDOW_MS);
+                let allowed = db_clone
+                    .check_and_increment_rate_limit(actor_id, window_minute, limit)
+                    .map_err(store_err)?;
+                if !allowed {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Refused,
+                        Some("rate_limited"),
+                        format!(
+                            "actor `{actor_id}` exceeded organization rate limit ({limit} requests/min)"
+                        ),
+                    ));
+                }
+                return Ok(());
+            }
+        }
         let needs_rebuild = guard
             .rate_limiter
             .as_ref()

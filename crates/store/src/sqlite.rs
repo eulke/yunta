@@ -427,6 +427,10 @@ impl SqliteStore {
             .execute([rid])?;
             tx.prepare_cached("DELETE FROM incidents WHERE active_run_id = ?1")?
                 .execute([rid])?;
+            tx.prepare_cached("DELETE FROM opened_places WHERE run_id = ?1")?
+                .execute([rid])?;
+            tx.prepare_cached("DELETE FROM gateway_run_usage WHERE run_id = ?1")?
+                .execute([rid])?;
             tx.prepare_cached("UPDATE schedule_firings SET run_id = NULL WHERE run_id = ?1")?
                 .execute([rid])?;
             deleted.push(run_id.clone());
@@ -931,9 +935,19 @@ impl SqliteStore {
             })?;
             for row in rows {
                 let (seq_i, raw) = row?;
-                let mut sig: yunta_domain::learning::LearningSignal = serde_json::from_str(&raw)?;
-                sig.signal_seq = u64::try_from(seq_i).unwrap_or(0);
-                out.push(sig);
+                match serde_json::from_str::<yunta_domain::learning::LearningSignal>(&raw) {
+                    Ok(mut sig) => {
+                        sig.signal_seq = u64::try_from(seq_i).unwrap_or(0);
+                        out.push(sig);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            signal_seq = seq_i,
+                            error = %err,
+                            "skipping unreadable learning_events row"
+                        );
+                    }
+                }
             }
         } else {
             let mut stmt = conn.prepare_cached(
@@ -945,9 +959,19 @@ impl SqliteStore {
             })?;
             for row in rows {
                 let (seq_i, raw) = row?;
-                let mut sig: yunta_domain::learning::LearningSignal = serde_json::from_str(&raw)?;
-                sig.signal_seq = u64::try_from(seq_i).unwrap_or(0);
-                out.push(sig);
+                match serde_json::from_str::<yunta_domain::learning::LearningSignal>(&raw) {
+                    Ok(mut sig) => {
+                        sig.signal_seq = u64::try_from(seq_i).unwrap_or(0);
+                        out.push(sig);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            signal_seq = seq_i,
+                            error = %err,
+                            "skipping unreadable learning_events row"
+                        );
+                    }
+                }
             }
         }
         Ok(out)
@@ -962,7 +986,8 @@ impl SqliteStore {
         self.list_learning_signals_for_project(None, since_seq, limit)
     }
 
-    /// Deletes all `learning_events` rows referencing `run_id`, returning rows purged.
+    /// Deletes all `learning_events` rows referencing `run_id`, matching untyped JSON so
+    /// evolved or unknown signal payloads never retain PII.
     pub fn purge_learning_by_run(&self, run_id: &str) -> Result<usize, StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -973,10 +998,8 @@ impl SqliteStore {
             let mut ids = Vec::new();
             for row in rows {
                 let (seq, raw) = row?;
-                if let Ok(sig) =
-                    serde_json::from_str::<yunta_domain::learning::LearningSignal>(&raw)
-                {
-                    if sig.run_id == run_id {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if val.get("run_id").and_then(serde_json::Value::as_str) == Some(run_id) {
                         ids.push(seq);
                     }
                 }
@@ -990,7 +1013,8 @@ impl SqliteStore {
         Ok(to_delete.len())
     }
 
-    /// Deletes all `learning_events` rows attributed to `actor_id`, returning rows purged.
+    /// Deletes all `learning_events` rows attributed to `actor_id`, matching untyped JSON so
+    /// evolved or unknown signal payloads never retain PII.
     pub fn purge_learning_by_actor(&self, actor_id: &str) -> Result<usize, StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1001,10 +1025,8 @@ impl SqliteStore {
             let mut ids = Vec::new();
             for row in rows {
                 let (seq, raw) = row?;
-                if let Ok(sig) =
-                    serde_json::from_str::<yunta_domain::learning::LearningSignal>(&raw)
-                {
-                    if sig.actor_id.as_deref() == Some(actor_id) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if val.get("actor_id").and_then(serde_json::Value::as_str) == Some(actor_id) {
                         ids.push(seq);
                     }
                 }
@@ -1016,6 +1038,24 @@ impl SqliteStore {
         }
         tx.commit()?;
         Ok(to_delete.len())
+    }
+
+    /// Prunes `learning_events` rows older than `cutoff_ms` per organization retention policy.
+    pub fn prune_learning_before(&self, cutoff_ms: i64) -> Result<usize, StoreError> {
+        let conn = self.lock()?;
+        let deleted = conn
+            .prepare_cached("DELETE FROM learning_events WHERE at_ms < ?1")?
+            .execute([cutoff_ms])?;
+        Ok(deleted)
+    }
+
+    /// Prunes `flaky_tests` observations older than `cutoff_ms` per organization metrics retention policy.
+    pub fn prune_metrics_before(&self, cutoff_ms: i64) -> Result<usize, StoreError> {
+        let conn = self.lock()?;
+        let deleted = conn
+            .prepare_cached("DELETE FROM flaky_tests WHERE last_seen_ms < ?1")?
+            .execute([cutoff_ms])?;
+        Ok(deleted)
     }
 
     /// Persists or updates one [`yunta_domain::learning::LearningProposal`] in `learning_proposals`.
@@ -1051,7 +1091,13 @@ impl SqliteStore {
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(serde_json::from_str(&row?)?);
+            let raw = row?;
+            match serde_json::from_str::<yunta_domain::learning::LearningProposal>(&raw) {
+                Ok(proposal) => out.push(proposal),
+                Err(err) => {
+                    tracing::warn!(error = %err, "skipping unreadable learning_proposals row");
+                }
+            }
         }
         Ok(out)
     }
@@ -1183,6 +1229,16 @@ impl SqliteStore {
         &self,
         project_id: Option<&str>,
     ) -> Result<yunta_domain::metrics::MetricsSummaryView, StoreError> {
+        self.compute_metrics_summary_for_project_since(project_id, None)
+    }
+
+    /// Computes a fast SQL-backed four-quadrant [`yunta_domain::metrics::MetricsSummaryView`]
+    /// optionally filtered to `project_id` and inclusive `since_ms`.
+    pub fn compute_metrics_summary_for_project_since(
+        &self,
+        project_id: Option<&str>,
+        since_ms: Option<i64>,
+    ) -> Result<yunta_domain::metrics::MetricsSummaryView, StoreError> {
         /// Reference baseline price in cents per 1M weighted tokens when per-run cost is unset.
         const BASELINE_CENTS_PER_MILLION_TOKENS: u64 = 300;
         /// One million tokens scaling divisor for cost estimation.
@@ -1205,6 +1261,7 @@ impl SqliteStore {
         }
 
         let conn = self.lock_reader()?;
+        let since_floor = since_ms.unwrap_or(i64::MIN);
         let map_agg = |r: &rusqlite::Row<'_>| -> rusqlite::Result<RunMetricsAgg> {
             Ok(RunMetricsAgg {
                 total_runs: r.get(0)?,
@@ -1254,9 +1311,10 @@ impl SqliteStore {
                 COALESCE(SUM(r.estimated_cost_cents), 0)
              FROM runs r
              LEFT JOIN run_starters rs ON rs.run_id = r.run_id
-             WHERE COALESCE(NULLIF(rs.project_id, ''), NULLIF(NULLIF(r.project_id, ''), '01J00000000000000000000000'), 'default') = ?1",
+             WHERE COALESCE(NULLIF(rs.project_id, ''), NULLIF(NULLIF(r.project_id, ''), '01J00000000000000000000000'), 'default') = ?1
+               AND r.created_at_ms >= ?2",
             )?
-            .query_row([proj], map_agg)?
+            .query_row(params![proj, since_floor], map_agg)?
         } else {
             conn.prepare_cached(
                 "SELECT
@@ -1273,9 +1331,10 @@ impl SqliteStore {
                 COALESCE(SUM(weighted_tokens), 0),
                 COALESCE(SUM(cache_read_tokens), 0),
                 COALESCE(SUM(estimated_cost_cents), 0)
-             FROM runs",
+             FROM runs
+             WHERE created_at_ms >= ?1",
             )?
-            .query_row([], map_agg)?
+            .query_row([since_floor], map_agg)?
         };
 
         // True statistical median duration over finished runs using linear-time O(N) selection
@@ -1291,18 +1350,19 @@ impl SqliteStore {
                      FROM runs r
                      LEFT JOIN run_starters rs ON rs.run_id = r.run_id
                      WHERE r.status = 'finished'
-                       AND COALESCE(NULLIF(rs.project_id, ''), NULLIF(NULLIF(r.project_id, ''), '01J00000000000000000000000'), 'default') = ?1",
+                       AND COALESCE(NULLIF(rs.project_id, ''), NULLIF(NULLIF(r.project_id, ''), '01J00000000000000000000000'), 'default') = ?1
+                       AND r.created_at_ms >= ?2",
                 )?;
-                let mut rows = stmt.query([proj])?;
+                let mut rows = stmt.query(params![proj, since_floor])?;
                 while let Some(row) = rows.next()? {
                     durs.push(row.get::<_, i64>(0)?);
                 }
             } else {
                 let mut stmt = conn.prepare_cached(
                     "SELECT CASE WHEN updated_at_ms >= created_at_ms THEN updated_at_ms - created_at_ms ELSE 0 END
-                     FROM runs WHERE status = 'finished'",
+                     FROM runs WHERE status = 'finished' AND created_at_ms >= ?1",
                 )?;
-                let mut rows = stmt.query([])?;
+                let mut rows = stmt.query([since_floor])?;
                 while let Some(row) = rows.next()? {
                     durs.push(row.get::<_, i64>(0)?);
                 }
@@ -1325,22 +1385,23 @@ impl SqliteStore {
         let quarantined_flaky: i64 = if let Some(proj) = project_id {
             conn.prepare_cached(
                 "SELECT COALESCE(SUM(CASE WHEN quarantined != 0 THEN 1 ELSE 0 END), 0)
-                 FROM flaky_tests WHERE project_id = ?1",
+                 FROM flaky_tests WHERE project_id = ?1 AND last_seen_ms >= ?2",
             )?
-            .query_row([proj], |r| r.get(0))?
+            .query_row(params![proj, since_floor], |r| r.get(0))?
         } else {
             conn.prepare_cached(
-                "SELECT COALESCE(SUM(CASE WHEN quarantined != 0 THEN 1 ELSE 0 END), 0) FROM flaky_tests",
+                "SELECT COALESCE(SUM(CASE WHEN quarantined != 0 THEN 1 ELSE 0 END), 0)
+                 FROM flaky_tests WHERE last_seen_ms >= ?1",
             )?
-            .query_row([], |r| r.get(0))?
+            .query_row([since_floor], |r| r.get(0))?
         };
 
         // Audit rows are organization-wide; omit cross-tenant totals when filtered to one project.
         let policy_refusals: i64 = if project_id.is_some() {
             0
         } else {
-            conn.prepare_cached("SELECT COUNT(*) FROM audit WHERE allowed = 0")?
-                .query_row([], |r| r.get(0))?
+            conn.prepare_cached("SELECT COUNT(*) FROM audit WHERE allowed = 0 AND at_ms >= ?1")?
+                .query_row([since_floor], |r| r.get(0))?
         };
 
         let total_u = u64::try_from(total_runs).unwrap_or(0);
@@ -1470,7 +1531,13 @@ impl SqliteStore {
             )?;
             let rows = stmt.query_map([pid], |r| r.get::<_, String>(0))?;
             for row in rows {
-                out.push(serde_json::from_str(&row?)?);
+                let raw = row?;
+                match serde_json::from_str::<yunta_domain::merge_queue::MergeQueueItem>(&raw) {
+                    Ok(item) => out.push(item),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "skipping unreadable merge_queue_items row");
+                    }
+                }
             }
         } else {
             let mut stmt = conn.prepare_cached(
@@ -1478,7 +1545,13 @@ impl SqliteStore {
             )?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             for row in rows {
-                out.push(serde_json::from_str(&row?)?);
+                let raw = row?;
+                match serde_json::from_str::<yunta_domain::merge_queue::MergeQueueItem>(&raw) {
+                    Ok(item) => out.push(item),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "skipping unreadable merge_queue_items row");
+                    }
+                }
             }
         }
         Ok(out)
@@ -1539,9 +1612,22 @@ impl SqliteStore {
         let mut out = Vec::new();
         for row in rows {
             let (id, at_ms, kind_s, body_s) = row?;
-            let kind: yunta_domain::merge_queue::MergeQueueEventKind =
-                serde_json::from_value(serde_json::Value::String(kind_s))?;
-            let val: serde_json::Value = serde_json::from_str(&body_s)?;
+            let kind: yunta_domain::merge_queue::MergeQueueEventKind = match serde_json::from_value(
+                serde_json::Value::String(kind_s),
+            ) {
+                Ok(k) => k,
+                Err(err) => {
+                    tracing::warn!(id, error = %err, "skipping unreadable merge_queue_events kind");
+                    continue;
+                }
+            };
+            let val: serde_json::Value = match serde_json::from_str(&body_s) {
+                Ok(v) => v,
+                Err(err) => {
+                    tracing::warn!(id, error = %err, "skipping unreadable merge_queue_events body");
+                    continue;
+                }
+            };
             let detail = val
                 .get("detail")
                 .and_then(|v| v.as_str())
@@ -1671,7 +1757,17 @@ impl SqliteStore {
         let mut out = Vec::new();
         for row in rows {
             let (worker_id, caps_json, last_heartbeat_ms) = row?;
-            let capabilities = serde_json::from_str(&caps_json)?;
+            let capabilities = match serde_json::from_str(&caps_json) {
+                Ok(c) => c,
+                Err(err) => {
+                    tracing::warn!(
+                        worker_id = %worker_id,
+                        error = %err,
+                        "skipping unreadable worker_nodes row"
+                    );
+                    continue;
+                }
+            };
             out.push(yunta_domain::cluster::WorkerNodeRecord {
                 worker_id,
                 capabilities,
@@ -1775,9 +1871,29 @@ impl SqliteStore {
             work_spec_json,
         ) in raw_rows
         {
-            let priority = serde_json::from_str(&priority_s)?;
+            let priority = match serde_json::from_str(&priority_s) {
+                Ok(p) => p,
+                Err(err) => {
+                    tracing::warn!(
+                        run_id = %run_id,
+                        error = %err,
+                        "skipping unreadable worker_queue priority"
+                    );
+                    continue;
+                }
+            };
             let source_bundle_digest = match bundle_s {
-                Some(s) => Some(Digest::parse(s)?),
+                Some(s) => match Digest::parse(s) {
+                    Ok(d) => Some(d),
+                    Err(err) => {
+                        tracing::warn!(
+                            run_id = %run_id,
+                            error = %err,
+                            "skipping unreadable worker_queue source_bundle_digest"
+                        );
+                        continue;
+                    }
+                },
                 None => None,
             };
             out.push(crate::traits::WorkerQueueRow {
@@ -1927,8 +2043,8 @@ impl SqliteStore {
             .saturating_add(1);
         tx.prepare_cached(
             "INSERT INTO worker_leases
-             (run_id, worker_id, lease_epoch, active, source_bundle_digest, base_sha, work_spec_json, leased_at_ms)
-             VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7)
+             (run_id, worker_id, lease_epoch, active, source_bundle_digest, base_sha, work_spec_json, leased_at_ms, last_heartbeat_ms)
+             VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?7)
              ON CONFLICT(run_id) DO UPDATE SET
                worker_id = excluded.worker_id,
                lease_epoch = excluded.lease_epoch,
@@ -1936,7 +2052,8 @@ impl SqliteStore {
                source_bundle_digest = COALESCE(excluded.source_bundle_digest, worker_leases.source_bundle_digest),
                base_sha = COALESCE(excluded.base_sha, worker_leases.base_sha),
                work_spec_json = COALESCE(excluded.work_spec_json, worker_leases.work_spec_json),
-               leased_at_ms = excluded.leased_at_ms",
+               leased_at_ms = excluded.leased_at_ms,
+               last_heartbeat_ms = excluded.last_heartbeat_ms",
         )?
         .execute(params![
             run_id,
@@ -1977,6 +2094,29 @@ impl SqliteStore {
         ))
     }
 
+    /// Refreshes the per-lease heartbeat timestamp for an active worker lease `(run_id, worker_id, lease_epoch)`.
+    pub fn touch_worker_lease_heartbeat(
+        &self,
+        run_id: &str,
+        worker_id: &str,
+        expected_epoch: u64,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let affected = conn
+            .prepare_cached(
+                "UPDATE worker_leases SET last_heartbeat_ms = ?1
+                 WHERE run_id = ?2 AND worker_id = ?3 AND lease_epoch = ?4 AND active = 1",
+            )?
+            .execute(params![
+                now_ms,
+                run_id,
+                worker_id,
+                i64::try_from(expected_epoch).unwrap_or(i64::MAX),
+            ])?;
+        Ok(affected > 0)
+    }
+
     /// Returns the active [`crate::traits::ActiveWorkerLeaseRow`] for `run_id`, if any.
     pub fn get_worker_lease_with_meta(
         &self,
@@ -1985,7 +2125,7 @@ impl SqliteStore {
         let conn = self.lock()?;
         let row = conn
             .prepare_cached(
-                "SELECT worker_id, lease_epoch, leased_at_ms,
+                "SELECT worker_id, lease_epoch, leased_at_ms, last_heartbeat_ms,
                         source_bundle_digest, base_sha, work_spec_json
                  FROM worker_leases WHERE run_id = ?1 AND active = 1",
             )?
@@ -1994,13 +2134,23 @@ impl SqliteStore {
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, i64>(2)?,
-                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, i64>(3)?,
                     r.get::<_, Option<String>>(4)?,
                     r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
                 ))
             })
             .optional()?;
-        let Some((worker_id, epoch, leased_at_ms, bundle_s, base_sha, work_spec_json)) = row else {
+        let Some((
+            worker_id,
+            epoch,
+            leased_at_ms,
+            last_heartbeat_ms,
+            bundle_s,
+            base_sha,
+            work_spec_json,
+        )) = row
+        else {
             return Ok(None);
         };
         let source_bundle_digest = match bundle_s {
@@ -2012,6 +2162,7 @@ impl SqliteStore {
             worker_id,
             lease_epoch: u64::try_from(epoch).unwrap_or(0),
             leased_at_ms,
+            last_heartbeat_ms,
             source_bundle_digest,
             base_sha,
             work_spec_json,
@@ -2119,7 +2270,7 @@ impl SqliteStore {
     ) -> Result<Vec<crate::traits::ActiveWorkerLeaseRow>, StoreError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare_cached(
-            "SELECT run_id, worker_id, lease_epoch, leased_at_ms,
+            "SELECT run_id, worker_id, lease_epoch, leased_at_ms, last_heartbeat_ms,
                     source_bundle_digest, base_sha, work_spec_json
              FROM worker_leases WHERE active = 1 ORDER BY run_id ASC",
         )?;
@@ -2129,14 +2280,24 @@ impl SqliteStore {
                 r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
                 r.get::<_, i64>(3)?,
-                r.get::<_, Option<String>>(4)?,
+                r.get::<_, i64>(4)?,
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (run_id, worker_id, epoch, leased_at_ms, bundle_s, base_sha, work_spec_json) = row?;
+            let (
+                run_id,
+                worker_id,
+                epoch,
+                leased_at_ms,
+                last_heartbeat_ms,
+                bundle_s,
+                base_sha,
+                work_spec_json,
+            ) = row?;
             let source_bundle_digest = match bundle_s {
                 Some(s) => Some(Digest::parse(s)?),
                 None => None,
@@ -2146,6 +2307,7 @@ impl SqliteStore {
                 worker_id,
                 lease_epoch: u64::try_from(epoch).unwrap_or(0),
                 leased_at_ms,
+                last_heartbeat_ms,
                 source_bundle_digest,
                 base_sha,
                 work_spec_json,
@@ -2248,9 +2410,20 @@ impl SqliteStore {
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
-            let val: serde_json::Value = serde_json::from_str(&row?)?;
-            let view = serde_json::from_value(val.get("view").cloned().unwrap_or_default())?;
-            out.push(view);
+            let raw = row?;
+            let val: serde_json::Value = match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(err) => {
+                    tracing::warn!(error = %err, "skipping unreadable initiatives row");
+                    continue;
+                }
+            };
+            match serde_json::from_value(val.get("view").cloned().unwrap_or_default()) {
+                Ok(view) => out.push(view),
+                Err(err) => {
+                    tracing::warn!(error = %err, "skipping unreadable initiative view");
+                }
+            }
         }
         Ok(out)
     }
@@ -2545,7 +2718,7 @@ impl EventStore for SqliteStore {
         let conn = self.lock()?;
         let mut stmt = conn.prepare_cached(
             "SELECT run_id, project_id, workflow, status, outcome, last_seq, created_at_ms, updated_at_ms
-             FROM runs ORDER BY run_id ASC",
+             FROM runs ORDER BY updated_at_ms DESC, run_id DESC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -2576,6 +2749,14 @@ impl EventStore for SqliteStore {
         Ok(out)
     }
 
+    fn count_running_runs(&self) -> Result<usize, StoreError> {
+        let conn = self.lock()?;
+        let count: i64 = conn
+            .prepare_cached("SELECT COUNT(*) FROM runs WHERE status = 'running'")?
+            .query_row([], |row| row.get(0))?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
     fn list_open_decisions(&self) -> Result<Vec<OpenDecisionRow>, StoreError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare_cached(
@@ -2595,12 +2776,35 @@ impl EventStore for SqliteStore {
         let mut out = Vec::new();
         for row in rows {
             let (dec_s, run_s, kind_s, node_s, opened, expires) = row?;
-            let kind: DecisionKind = serde_json::from_str(&format!("\"{kind_s}\""))?;
+            let kind: DecisionKind = match serde_json::from_str(&format!("\"{kind_s}\"")) {
+                Ok(k) => k,
+                Err(err) => {
+                    tracing::warn!(
+                        decision_id = %dec_s,
+                        kind = %kind_s,
+                        error = %err,
+                        "skipping unreadable decisions row"
+                    );
+                    continue;
+                }
+            };
+            let (Ok(decision), Ok(run), Ok(node)) = (
+                DecisionId::parse(&dec_s),
+                RunId::parse(&run_s),
+                NodePath::parse(&node_s),
+            ) else {
+                tracing::warn!(
+                    decision_id = %dec_s,
+                    run_id = %run_s,
+                    "skipping decisions row with invalid identifiers"
+                );
+                continue;
+            };
             out.push(OpenDecisionRow {
-                decision: DecisionId::parse(dec_s)?,
-                run: RunId::parse(run_s)?,
+                decision,
+                run,
                 kind,
-                node: NodePath::parse(node_s)?,
+                node,
                 opened_at: Timestamp::from_millis(opened),
                 expires_at: expires.map(Timestamp::from_millis),
             });

@@ -659,6 +659,7 @@ async fn fail_closed_project_and_run_routing_preserves_deleted_repo_history_and_
                     with_changes: false,
                     runners: BTreeMap::new(),
                     idempotency_key: None,
+                    project: None,
                 })
                 .unwrap(),
             ),
@@ -967,6 +968,7 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
                     with_changes: false,
                     runners: BTreeMap::new(),
                     idempotency_key: Some("shared-idem-key".into()),
+                    project: None,
                 })
                 .unwrap(),
             ),
@@ -993,6 +995,7 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
                     with_changes: false,
                     runners: BTreeMap::new(),
                     idempotency_key: Some("shared-idem-key".into()),
+                    project: None,
                 })
                 .unwrap(),
             ),

@@ -111,6 +111,7 @@ impl Role {
                     | Method::DecisionGet
                     | Method::DecisionNote
                     | Method::DecisionResolve
+                    | Method::DecisionMarkOpened
                     | Method::RunStop
                     | Method::RunResume
                     | Method::RunClose
@@ -216,6 +217,8 @@ pub enum Method {
     DecisionNote,
     #[serde(rename = "decision.resolve")]
     DecisionResolve,
+    #[serde(rename = "decision.mark_opened")]
+    DecisionMarkOpened,
 
     // Sessions
     #[serde(rename = "session.steer")]
@@ -446,6 +449,7 @@ impl Method {
         Self::DecisionGet,
         Self::DecisionNote,
         Self::DecisionResolve,
+        Self::DecisionMarkOpened,
         Self::SessionSteer,
         Self::SessionInterrupt,
         Self::PackAdd,
@@ -571,6 +575,7 @@ impl Method {
             Self::DecisionGet => "decision.get",
             Self::DecisionNote => "decision.note",
             Self::DecisionResolve => "decision.resolve",
+            Self::DecisionMarkOpened => "decision.mark_opened",
             Self::SessionSteer => "session.steer",
             Self::SessionInterrupt => "session.interrupt",
             Self::PackAdd => "pack.add",
@@ -700,6 +705,7 @@ impl Method {
             | Self::RunVerify
             | Self::DecisionList
             | Self::DecisionGet
+            | Self::DecisionMarkOpened
             | Self::PackList
             | Self::PackAudit
             | Self::ProviderList
@@ -861,6 +867,7 @@ impl Method {
             | Self::DecisionGet
             | Self::DecisionNote
             | Self::DecisionResolve
+            | Self::DecisionMarkOpened
             | Self::SessionSteer
             | Self::SessionInterrupt
             | Self::PackRemove
@@ -993,6 +1000,8 @@ pub struct RunRequest {
     pub runners: BTreeMap<String, RunnerName>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// Parameters for `run.get`, `run.sync`, `run.receipt`, `run.verify`.
@@ -1074,6 +1083,8 @@ pub struct RunListParams {
     pub limit: Option<usize>,
     #[serde(default)]
     pub all: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// Parameters for `run.resume`.
@@ -1114,6 +1125,8 @@ pub struct DecisionListParams {
     pub run_id: Option<RunId>,
     #[serde(default)]
     pub open_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// Parameters for `decision.get`.
@@ -1134,6 +1147,42 @@ pub struct DecisionNoteParams {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_actor: Option<DelegatedActor>,
+}
+
+/// Request payload for `decision.note`, accepting either one note or a `{ batch: [...] }` list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum DecisionNoteRequest {
+    Batch { batch: Vec<DecisionNoteParams> },
+    Single(DecisionNoteParams),
+}
+
+/// Parameters for `decision.mark_opened` recording that an actor inspected a review place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DecisionMarkOpenedParams {
+    pub run_id: RunId,
+    pub decision_id: DecisionId,
+    pub place: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_actor: Option<DelegatedActor>,
+}
+
+/// Parameters for `workflow.list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkflowListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+/// Parameters for `metrics.summary`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MetricsSummaryParams {
+    /// Optional inclusive lower-bound timestamp in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<i64>,
+    /// Optional project filter (checked against caller project scope).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// Bridge-relayed external actor verified server-side via `identity_mappings`
@@ -1190,6 +1239,8 @@ pub struct WorkflowCheckParams {
     pub source: Option<String>,
     #[serde(default)]
     pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// Parameters for `workflow.graph`.
@@ -1199,6 +1250,8 @@ pub struct WorkflowGraphParams {
     pub workflow: Option<String>,
     #[serde(default)]
     pub run_id: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// Parameters for `workflow.save`.
@@ -1232,6 +1285,8 @@ pub struct ProjectInitParams {
     pub force: bool,
     #[serde(default)]
     pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// Parameters for `project.add`, `project.remove`, and `project.get`.
@@ -1258,6 +1313,8 @@ pub struct PackParams {
     pub yes: bool,
     #[serde(default)]
     pub run_id: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// Parameters for `config.get`.
@@ -1269,6 +1326,8 @@ pub struct PackParams {
 pub struct ConfigGetParams {
     #[serde(default)]
     pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// Parameters for `config.check`.
@@ -1280,6 +1339,8 @@ pub struct ConfigCheckParams {
     pub source: Option<String>,
     #[serde(default)]
     pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// Parameters for `config.save`.
@@ -1288,6 +1349,8 @@ pub struct ConfigSaveParams {
     pub scope: String,
     pub source: String,
     pub expected: ExpectedRevision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// Parameters for `daemon.gc`.
@@ -1415,7 +1478,7 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
         }
         Method::ProjectList => (schema_val::<EmptyParams>(), schema_val::<Page<String>>()),
         Method::WorkflowList => (
-            schema_val::<EmptyParams>(),
+            schema_val::<WorkflowListParams>(),
             schema_val::<Page<WorkflowSummaryView>>(),
         ),
         Method::WorkflowGet => (
@@ -1468,12 +1531,16 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<DecisionView>(),
         ),
         Method::DecisionNote => (
-            schema_val::<DecisionNoteParams>(),
+            schema_val::<DecisionNoteRequest>(),
             schema_val::<DecisionView>(),
         ),
         Method::DecisionResolve => (
             schema_val::<DecisionResolveParams>(),
             schema_val::<RunView>(),
+        ),
+        Method::DecisionMarkOpened => (
+            schema_val::<DecisionMarkOpenedParams>(),
+            schema_val::<AckResult>(),
         ),
         Method::SessionSteer | Method::SessionInterrupt => (
             schema_val::<SessionMessageParams>(),
@@ -1535,7 +1602,7 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
         Method::TokenList => (schema_val::<EmptyParams>(), schema_val::<Page<TokenView>>()),
         Method::TokenRevoke => (schema_val::<TokenRevokeParams>(), schema_val::<AckResult>()),
         Method::ScheduleList => (
-            schema_val::<EmptyParams>(),
+            schema_val::<ScheduleListParams>(),
             schema_val::<Page<ScheduleEntry>>(),
         ),
         Method::ScheduleSet => (
@@ -1613,7 +1680,7 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<AdoptionStatusView>(),
         ),
         Method::MetricsSummary => (
-            schema_val::<EmptyParams>(),
+            schema_val::<MetricsSummaryParams>(),
             schema_val::<MetricsSummaryView>(),
         ),
         Method::MetricsFlaky => (
@@ -1834,6 +1901,13 @@ pub enum ScheduleCatchup {
     Once,
 }
 
+/// Parameters for `schedule.list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
 /// Configured workflow schedule entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ScheduleEntry {
@@ -1846,6 +1920,8 @@ pub struct ScheduleEntry {
     pub catchup: ScheduleCatchup,
     #[serde(default)]
     pub last_fired_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// Parameters for `schedule.set`.
@@ -1858,12 +1934,16 @@ pub struct ScheduleSetParams {
     pub overlap: ScheduleOverlap,
     #[serde(default)]
     pub catchup: ScheduleCatchup,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// Parameters for `schedule.remove`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ScheduleNameParams {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// Parameters for `schedule.fire` (idempotent on `(name, fire_at_ms)`).
@@ -1872,6 +1952,8 @@ pub struct ScheduleFireParams {
     pub name: String,
     #[serde(default)]
     pub fire_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// Result of `schedule.fire`.

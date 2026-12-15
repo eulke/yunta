@@ -321,6 +321,20 @@ async fn run_confined_seed_command(
         .join("r")
         .join(run_id.short_id())
         .join(format!("seed-{}", provisioned.env_name));
+    let active_policy = engine.active_policy();
+    let spec_runtime = crate::exec_loop::confinement::prepare_command_spec_runtime(
+        &sess_dir,
+        format!("seed-{run_id}-{}", provisioned.env_name),
+        Some(cmd_spec),
+        config,
+        engine.load_config().upstream_proxy,
+        engine.is_external_sandbox(),
+        active_policy.as_ref(),
+        engine.collect_redaction_secrets(),
+    )
+    .await
+    .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e))?;
+    engine.remember_redaction_secrets(spec_runtime.secrets.values().cloned());
     let mut conf = build_command_confinement(&CommandConfinementInput {
         tree,
         project_root: engine.project_root(),
@@ -330,8 +344,8 @@ async fn run_confined_seed_command(
         step_id: Some(step_label),
         writable_tree: false,
         config,
-        secrets: &BTreeMap::new(),
-        proxy: None,
+        secrets: &spec_runtime.secrets,
+        proxy: spec_runtime.proxy.as_ref().map(|p| p.endpoint()),
         external_sandbox: engine.is_external_sandbox(),
         helper_binary: resolve_helper_binary(),
     })
@@ -340,14 +354,13 @@ async fn run_confined_seed_command(
     let env_vars = env_vars_for_endpoints(&provisioned.endpoints);
     apply_env_endpoints(&mut conf, &provisioned.sandbox_endpoints, &env_vars);
 
-    let redactor = engine.active_redactor();
     let res = run_confined_command(
         &conf,
         &cmd_spec.cmd,
         &format!("seed-{run_id}-{}", provisioned.env_name),
         Duration::from_secs(SEED_COMMAND_TIMEOUT_SECS),
         crate::exec_loop::effective_inline_limit(config),
-        &redactor,
+        &spec_runtime.redactor,
     )
     .await
     .map_err(|e| {
@@ -357,6 +370,7 @@ async fn run_confined_seed_command(
             format!("seed_command `{seed_command_name}` failed to launch: {e}"),
         )
     })?;
+    drop(spec_runtime.proxy);
 
     if res.exit_code != Some(0) {
         let exit_label = res

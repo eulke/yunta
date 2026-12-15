@@ -906,6 +906,460 @@ impl PostgresStore {
             Ok((day_cents, month_cents))
         })
     }
+
+    /// Records that `actor_key` inspected `place` on `(run_id, decision_id)` durably in `opened_places`.
+    pub fn record_opened_place(
+        &self,
+        actor_key: &str,
+        decision_id: &str,
+        run_id: &str,
+        place: &str,
+        opened_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let pool = self.pool();
+        let ak = actor_key.to_string();
+        let did = decision_id.to_string();
+        let rid = run_id.to_string();
+        let pl = place.to_string();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "INSERT INTO opened_places (actor_key, decision_id, run_id, place, opened_at_ms)
+                     VALUES ($1, $2, $3, $4, $5)
+                     ON CONFLICT (actor_key, decision_id, place) DO UPDATE SET
+                       opened_at_ms = GREATEST(opened_places.opened_at_ms, EXCLUDED.opened_at_ms)",
+                )
+                .await
+                .map_err(pg_err)?;
+            client
+                .execute(&stmt, &[&ak, &did, &rid, &pl, &opened_at_ms])
+                .await
+                .map_err(pg_err)?;
+            Ok(())
+        })
+    }
+
+    /// Lists all recorded opened review places for `(actor_key, decision_id)` sorted lexicographically.
+    pub fn opened_places_for_actor(
+        &self,
+        actor_key: &str,
+        decision_id: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let pool = self.pool();
+        let ak = actor_key.to_string();
+        let did = decision_id.to_string();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "SELECT place FROM opened_places
+                     WHERE actor_key = $1 AND decision_id = $2
+                     ORDER BY place ASC",
+                )
+                .await
+                .map_err(pg_err)?;
+            let rows = client.query(&stmt, &[&ak, &did]).await.map_err(pg_err)?;
+            Ok(rows.into_iter().map(|r| r.get(0)).collect())
+        })
+    }
+
+    /// Inserts or updates a SHA-256-hashed browser web session row in `web_sessions`.
+    pub fn upsert_web_session(
+        &self,
+        row: &crate::server_state::PersistedWebSessionRow,
+    ) -> Result<(), StoreError> {
+        let pool = self.pool();
+        let r = row.clone();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "INSERT INTO web_sessions
+                     (session_hash, auth_json, created_at_ms, last_active_ms, expires_at_ms)
+                     VALUES ($1, $2, $3, $4, $5)
+                     ON CONFLICT (session_hash) DO UPDATE SET
+                       auth_json = EXCLUDED.auth_json,
+                       last_active_ms = GREATEST(web_sessions.last_active_ms, EXCLUDED.last_active_ms),
+                       expires_at_ms = EXCLUDED.expires_at_ms",
+                )
+                .await
+                .map_err(pg_err)?;
+            client
+                .execute(
+                    &stmt,
+                    &[
+                        &r.session_hash,
+                        &r.auth_json,
+                        &r.created_at_ms,
+                        &r.last_active_ms,
+                        &r.expires_at_ms,
+                    ],
+                )
+                .await
+                .map_err(pg_err)?;
+            Ok(())
+        })
+    }
+
+    /// Loads one persisted hashed web session by `session_hash`.
+    pub fn get_web_session(
+        &self,
+        session_hash: &str,
+    ) -> Result<Option<crate::server_state::PersistedWebSessionRow>, StoreError> {
+        let pool = self.pool();
+        let sh = session_hash.to_string();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "SELECT session_hash, auth_json, created_at_ms, last_active_ms, expires_at_ms
+                     FROM web_sessions WHERE session_hash = $1",
+                )
+                .await
+                .map_err(pg_err)?;
+            let row = client.query_opt(&stmt, &[&sh]).await.map_err(pg_err)?;
+            Ok(row.map(|r| crate::server_state::PersistedWebSessionRow {
+                session_hash: r.get(0),
+                auth_json: r.get(1),
+                created_at_ms: r.get(2),
+                last_active_ms: r.get(3),
+                expires_at_ms: r.get(4),
+            }))
+        })
+    }
+
+    /// Updates `last_active_ms` for an existing hashed web session.
+    pub fn touch_web_session(
+        &self,
+        session_hash: &str,
+        last_active_ms: i64,
+    ) -> Result<(), StoreError> {
+        let pool = self.pool();
+        let sh = session_hash.to_string();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "UPDATE web_sessions SET last_active_ms = GREATEST(last_active_ms, $2)
+                     WHERE session_hash = $1",
+                )
+                .await
+                .map_err(pg_err)?;
+            client
+                .execute(&stmt, &[&sh, &last_active_ms])
+                .await
+                .map_err(pg_err)?;
+            Ok(())
+        })
+    }
+
+    /// Deletes a persisted web session by `session_hash`.
+    pub fn delete_web_session(&self, session_hash: &str) -> Result<bool, StoreError> {
+        let pool = self.pool();
+        let sh = session_hash.to_string();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached("DELETE FROM web_sessions WHERE session_hash = $1")
+                .await
+                .map_err(pg_err)?;
+            let affected = client.execute(&stmt, &[&sh]).await.map_err(pg_err)?;
+            Ok(affected > 0)
+        })
+    }
+
+    /// Deletes expired or idle web sessions from `web_sessions`.
+    pub fn prune_expired_web_sessions(
+        &self,
+        now_ms: i64,
+        idle_cutoff_ms: i64,
+    ) -> Result<usize, StoreError> {
+        let pool = self.pool();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "DELETE FROM web_sessions WHERE expires_at_ms <= $1 OR last_active_ms <= $2",
+                )
+                .await
+                .map_err(pg_err)?;
+            let affected = client
+                .execute(&stmt, &[&now_ms, &idle_cutoff_ms])
+                .await
+                .map_err(pg_err)?;
+            Ok(usize::try_from(affected).unwrap_or(0))
+        })
+    }
+
+    /// Atomically checks and adds `delta_tokens` to `gateway_run_usage` for `run_id`.
+    pub fn add_gateway_run_usage(
+        &self,
+        run_id: &str,
+        delta_tokens: u64,
+        now_ms: i64,
+        limit_tokens: Option<u64>,
+    ) -> Result<(u64, bool), StoreError> {
+        let pool = self.pool();
+        let rid = run_id.to_string();
+        self.block_on(async move {
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            let row = tx
+                .query_opt(
+                    "SELECT weighted_tokens FROM gateway_run_usage WHERE run_id = $1 FOR UPDATE",
+                    &[&rid],
+                )
+                .await
+                .map_err(pg_err)?;
+            let current = row
+                .map(|r| u64::try_from(r.get::<_, i64>(0)).unwrap_or(0))
+                .unwrap_or(0);
+            let next = current.saturating_add(delta_tokens);
+            if let Some(cap) = limit_tokens {
+                if cap > 0 && next > cap {
+                    return Ok((current, false));
+                }
+            }
+            let next_i = i64::try_from(next).unwrap_or(i64::MAX);
+            tx.execute(
+                "INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (run_id) DO UPDATE SET
+                   weighted_tokens = EXCLUDED.weighted_tokens,
+                   updated_at_ms = EXCLUDED.updated_at_ms",
+                &[&rid, &next_i, &now_ms],
+            )
+            .await
+            .map_err(pg_err)?;
+            tx.commit().await.map_err(pg_err)?;
+            Ok((next, true))
+        })
+    }
+
+    /// Reads the accumulated gateway weighted token count for `run_id`.
+    pub fn get_gateway_run_usage(&self, run_id: &str) -> Result<u64, StoreError> {
+        let pool = self.pool();
+        let rid = run_id.to_string();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached("SELECT weighted_tokens FROM gateway_run_usage WHERE run_id = $1")
+                .await
+                .map_err(pg_err)?;
+            let row = client.query_opt(&stmt, &[&rid]).await.map_err(pg_err)?;
+            Ok(row
+                .map(|r| u64::try_from(r.get::<_, i64>(0)).unwrap_or(0))
+                .unwrap_or(0))
+        })
+    }
+
+    /// Atomically checks and increments the per-minute rate limit window for `actor_key`.
+    pub fn check_and_increment_rate_limit(
+        &self,
+        actor_key: &str,
+        window_minute: i64,
+        limit_per_minute: u32,
+    ) -> Result<bool, StoreError> {
+        /// Retention horizon in minutes kept in `rate_limit_windows` before pruning stale windows.
+        const RATE_WINDOW_RETAIN_MINUTES: i64 = 5;
+
+        let pool = self.pool();
+        let ak = actor_key.to_string();
+        let limit_i = i64::from(limit_per_minute);
+        let prune_before = window_minute.saturating_sub(RATE_WINDOW_RETAIN_MINUTES);
+        self.block_on(async move {
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            let row = tx
+                .query_opt(
+                    "SELECT request_count FROM rate_limit_windows
+                     WHERE actor_key = $1 AND window_minute = $2 FOR UPDATE",
+                    &[&ak, &window_minute],
+                )
+                .await
+                .map_err(pg_err)?;
+            let current: i64 = row.map(|r| r.get(0)).unwrap_or(0);
+            if current >= limit_i {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO rate_limit_windows (actor_key, window_minute, request_count)
+                 VALUES ($1, $2, 1)
+                 ON CONFLICT (actor_key, window_minute) DO UPDATE SET
+                   request_count = rate_limit_windows.request_count + 1",
+                &[&ak, &window_minute],
+            )
+            .await
+            .map_err(pg_err)?;
+            tx.execute(
+                "DELETE FROM rate_limit_windows WHERE window_minute < $1",
+                &[&prune_before],
+            )
+            .await
+            .map_err(pg_err)?;
+            tx.commit().await.map_err(pg_err)?;
+            Ok(true)
+        })
+    }
+
+    /// Loads the persisted draft PR record for `(project_id, workflow_name)`, if any.
+    pub fn get_workflow_draft_pr(
+        &self,
+        project_id: &str,
+        workflow_name: &str,
+    ) -> Result<Option<crate::server_state::PersistedWorkflowDraftPr>, StoreError> {
+        let pool = self.pool();
+        let pid = project_id.to_string();
+        let wfn = workflow_name.to_string();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "SELECT project_id, workflow_name, branch_name, pr_number, updated_at_ms
+                     FROM workflow_draft_prs WHERE project_id = $1 AND workflow_name = $2",
+                )
+                .await
+                .map_err(pg_err)?;
+            let row = client
+                .query_opt(&stmt, &[&pid, &wfn])
+                .await
+                .map_err(pg_err)?;
+            Ok(row.map(|r| crate::server_state::PersistedWorkflowDraftPr {
+                project_id: r.get(0),
+                workflow_name: r.get(1),
+                branch_name: r.get(2),
+                pr_number: u64::try_from(r.get::<_, i64>(3)).unwrap_or(0),
+                updated_at_ms: r.get(4),
+            }))
+        })
+    }
+
+    /// Upserts a persisted workflow draft PR record in `workflow_draft_prs`.
+    pub fn upsert_workflow_draft_pr(
+        &self,
+        project_id: &str,
+        workflow_name: &str,
+        branch_name: &str,
+        pr_number: u64,
+        updated_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let pool = self.pool();
+        let pid = project_id.to_string();
+        let wfn = workflow_name.to_string();
+        let br = branch_name.to_string();
+        let pr_i = i64::try_from(pr_number).unwrap_or(i64::MAX);
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "INSERT INTO workflow_draft_prs
+                     (project_id, workflow_name, branch_name, pr_number, updated_at_ms)
+                     VALUES ($1, $2, $3, $4, $5)
+                     ON CONFLICT (project_id, workflow_name) DO UPDATE SET
+                       branch_name = EXCLUDED.branch_name,
+                       pr_number = EXCLUDED.pr_number,
+                       updated_at_ms = EXCLUDED.updated_at_ms",
+                )
+                .await
+                .map_err(pg_err)?;
+            client
+                .execute(&stmt, &[&pid, &wfn, &br, &pr_i, &updated_at_ms])
+                .await
+                .map_err(pg_err)?;
+            Ok(())
+        })
+    }
+
+    /// Deletes a persisted workflow draft PR record from `workflow_draft_prs`.
+    pub fn delete_workflow_draft_pr(
+        &self,
+        project_id: &str,
+        workflow_name: &str,
+    ) -> Result<bool, StoreError> {
+        let pool = self.pool();
+        let pid = project_id.to_string();
+        let wfn = workflow_name.to_string();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "DELETE FROM workflow_draft_prs WHERE project_id = $1 AND workflow_name = $2",
+                )
+                .await
+                .map_err(pg_err)?;
+            let affected = client.execute(&stmt, &[&pid, &wfn]).await.map_err(pg_err)?;
+            Ok(affected > 0)
+        })
+    }
+
+    /// Atomically acquires a time-bounded merge-queue reconciliation lock for `project_id`.
+    pub fn try_acquire_merge_queue_reconcile_lock(
+        &self,
+        project_id: &str,
+        holder_id: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let pool = self.pool();
+        let pid = project_id.to_string();
+        let hid = holder_id.to_string();
+        let expires_at_ms = now_ms.saturating_add(ttl_ms.max(1));
+        self.block_on(async move {
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            let existing = tx
+                .query_opt(
+                    "SELECT holder_id, expires_at_ms FROM merge_queue_reconcile_locks
+                     WHERE project_id = $1 FOR UPDATE",
+                    &[&pid],
+                )
+                .await
+                .map_err(pg_err)?;
+            if let Some(row) = existing {
+                let cur_holder: String = row.get(0);
+                let cur_exp: i64 = row.get(1);
+                if cur_holder != hid && cur_exp > now_ms {
+                    return Ok(false);
+                }
+            }
+            tx.execute(
+                "INSERT INTO merge_queue_reconcile_locks (project_id, holder_id, expires_at_ms)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (project_id) DO UPDATE SET
+                   holder_id = EXCLUDED.holder_id,
+                   expires_at_ms = EXCLUDED.expires_at_ms",
+                &[&pid, &hid, &expires_at_ms],
+            )
+            .await
+            .map_err(pg_err)?;
+            tx.commit().await.map_err(pg_err)?;
+            Ok(true)
+        })
+    }
+
+    /// Releases the merge-queue reconciliation lock for `project_id` if still owned by `holder_id`.
+    pub fn release_merge_queue_reconcile_lock(
+        &self,
+        project_id: &str,
+        holder_id: &str,
+    ) -> Result<(), StoreError> {
+        let pool = self.pool();
+        let pid = project_id.to_string();
+        let hid = holder_id.to_string();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "DELETE FROM merge_queue_reconcile_locks
+                     WHERE project_id = $1 AND holder_id = $2",
+                )
+                .await
+                .map_err(pg_err)?;
+            client.execute(&stmt, &[&pid, &hid]).await.map_err(pg_err)?;
+            Ok(())
+        })
+    }
 }
 
 pub(crate) async fn append_public_event_in_pg_tx(
@@ -913,7 +1367,7 @@ pub(crate) async fn append_public_event_in_pg_tx(
     at_ms: i64,
     kind: &str,
     run_id: &str,
-    body_val: serde_json::Value,
+    mut body_val: serde_json::Value,
 ) -> Result<u64, StoreError> {
     tx.execute(
         "SELECT pg_advisory_xact_lock($1)",
@@ -921,6 +1375,7 @@ pub(crate) async fn append_public_event_in_pg_tx(
     )
     .await
     .map_err(pg_err)?;
+    crate::server_state::mirror_decision_id_field(&mut body_val);
     let row = tx
         .query_one(
             "INSERT INTO public_events (at_ms, kind, run_id, body_json)
@@ -931,13 +1386,11 @@ pub(crate) async fn append_public_event_in_pg_tx(
         .map_err(pg_err)?;
     let pos_i: i64 = row.get(0);
     let pos = u64::try_from(pos_i).unwrap_or(0);
-    let mut inner_payload = body_val;
-    crate::server_state::mirror_decision_id_field(&mut inner_payload);
     let payload_str = serde_json::to_string(&serde_json::json!({
         "position": pos,
         "kind": kind,
         "run_id": run_id,
-        "payload": inner_payload,
+        "payload": body_val,
     }))?;
     let webhooks = tx
         .query("SELECT name FROM webhooks ORDER BY name ASC", &[])

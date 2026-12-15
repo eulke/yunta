@@ -165,6 +165,8 @@ pub struct WorkerWorkSpec {
     pub warm_paths: Vec<String>,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_checkpoint_bytes: Option<u64>,
 }
 
 /// Control-plane directive delivered over `worker.heartbeat` or `worker.control_stream`.

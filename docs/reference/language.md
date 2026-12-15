@@ -15,11 +15,21 @@ A workflow declares `version: 1` and a map of named nodes. A project file lives 
 | Require proof at delivery | `invariant: true` on a command | Keep the invariant independent of ordinary step dependencies. |
 | Publish a change | `kind: pull_request` | Check the base, credentials and prior approval gate. |
 
-## Expressions
+## Expressions, typed inputs, and templates
 
-Predicates in `when`, `requires`, `fits` and `criteria.expect` use typed expressions. For example, `gates.depth == "quick"` selects the short route in [Fragua](../gallery.md). A reviewer can require `open("major") == 0` before leaving a review step.
+Predicates in `when`, `requires`, `fits` and `criteria.expect` use typed expressions over validated workflow inputs (`text`, `bool`, `int`, `enum`, `document`, with `required`, `default`, and `values` enforced at preflight and run start) and built-in expression roots (`run.changed`, `run.base`, `run.short_id`, `project.slug`, `workflow.name`, `work_item.*`, `vars.*`, and `attributes.*`). For example, `gates.depth == "quick"` selects the short route in [Fragua](../gallery.md). A reviewer can require `open("major") == 0` before leaving a review step.
 
-An option's `fits` condition can be true, false or unknown until another step produces data. When a choice stops fitting, the gate moves forward to the next viable non-route option. An unconditional last option provides a ceiling.
+`${...}` template spans in inline prompts, prompt files, and pull request titles are validated statically by `yunta check` and fail closed on parse or unresolved-reference errors at runtime while permitting optional `?` expressions (such as `${work_item.title?}`) to render empty when absent.
+
+An option's `fits` condition can be true, false or unknown until another step produces data. When a choice stops fitting, the gate moves forward to the next viable non-route option. An unconditional last option provides a ceiling. Gates can restrict who can resolve them with `approvers` (`gate_approver_denied`) and set automatic expiration deadlines with `expires` and `on_expiry` (`DeadlineReached`).
+
+## Unsupported configuration and workflow features (fail-closed)
+
+To prevent silent no-ops, Yunta rejects unwired configuration and workflow declarations fail-closed at parse or static-check time:
+
+- `kind: call` nodes fail static checking and run start until sub-workflow execution is enabled.
+- `hooks:`, `mcp:`, YAML `knowledge.sources` objects, and unimplemented top-level keys (`packs`, `client`, `daemon`, `retention`, `learning`, `flaky`, `project.attributes`, and non-routing `server.*`) fail configuration parsing with explicit diagnostics.
+- Configuration layers merge across `machine`, `organization` (`<data_dir>/org-config.yaml` or `YUNTA_ORG_CONFIG`), `person`, and `project` scopes, auto-discovering skills on disk into `available_skills`, honoring `pricing:` from trusted non-project layers, and enforcing `limits.*` (`visits`, `parallel_runs`, `object_size`, `artifact_size`, `checkpoint_size`, `contest_rounds`, `max_concurrent_runs_per_repo`, and `disk`) alongside `permissions.commands` on `yunta doctor --box`.
 
 ## Runner configuration (`model` and `effort`)
 

@@ -74,9 +74,19 @@ impl PostgresStore {
             for row in rows {
                 let seq_i: i64 = row.get(0);
                 let raw: String = row.get(1);
-                let mut sig: LearningSignal = serde_json::from_str(&raw)?;
-                sig.signal_seq = u64::try_from(seq_i).unwrap_or(0);
-                out.push(sig);
+                match serde_json::from_str::<LearningSignal>(&raw) {
+                    Ok(mut sig) => {
+                        sig.signal_seq = u64::try_from(seq_i).unwrap_or(0);
+                        out.push(sig);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            signal_seq = seq_i,
+                            error = %err,
+                            "skipping unreadable postgres learning_events row"
+                        );
+                    }
+                }
             }
             Ok(out)
         })
@@ -118,9 +128,19 @@ impl PostgresStore {
             for row in rows {
                 let seq_i: i64 = row.get(0);
                 let raw: String = row.get(1);
-                let mut sig: LearningSignal = serde_json::from_str(&raw)?;
-                sig.signal_seq = u64::try_from(seq_i).unwrap_or(0);
-                out.push(sig);
+                match serde_json::from_str::<LearningSignal>(&raw) {
+                    Ok(mut sig) => {
+                        sig.signal_seq = u64::try_from(seq_i).unwrap_or(0);
+                        out.push(sig);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            signal_seq = seq_i,
+                            error = %err,
+                            "skipping unreadable postgres learning_events row"
+                        );
+                    }
+                }
             }
             Ok(out)
         })
@@ -152,6 +172,37 @@ impl PostgresStore {
                 .await
                 .map_err(pg_err)?;
             let deleted = client.execute(&stmt, &[&aid]).await.map_err(pg_err)?;
+            Ok(usize::try_from(deleted).unwrap_or(0))
+        })
+    }
+
+    /// Prunes `learning_events` rows older than `cutoff_ms` while preserving sequence sentinel rows.
+    pub fn prune_learning_before(&self, cutoff_ms: i64) -> Result<usize, StoreError> {
+        let pool = self.pool();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "DELETE FROM learning_events
+                     WHERE at_ms < $1 AND kind <> 'sequence_allocated'",
+                )
+                .await
+                .map_err(pg_err)?;
+            let deleted = client.execute(&stmt, &[&cutoff_ms]).await.map_err(pg_err)?;
+            Ok(usize::try_from(deleted).unwrap_or(0))
+        })
+    }
+
+    /// Prunes `flaky_tests` observations older than `cutoff_ms`.
+    pub fn prune_metrics_before(&self, cutoff_ms: i64) -> Result<usize, StoreError> {
+        let pool = self.pool();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached("DELETE FROM flaky_tests WHERE last_seen_ms < $1")
+                .await
+                .map_err(pg_err)?;
+            let deleted = client.execute(&stmt, &[&cutoff_ms]).await.map_err(pg_err)?;
             Ok(usize::try_from(deleted).unwrap_or(0))
         })
     }
@@ -201,7 +252,15 @@ impl PostgresStore {
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
                 let raw: String = row.get(0);
-                out.push(serde_json::from_str(&raw)?);
+                match serde_json::from_str::<LearningProposal>(&raw) {
+                    Ok(proposal) => out.push(proposal),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "skipping unreadable postgres learning_proposals row"
+                        );
+                    }
+                }
             }
             Ok(out)
         })
@@ -340,6 +399,15 @@ impl PostgresStore {
         &self,
         project_id: Option<&str>,
     ) -> Result<MetricsSummaryView, StoreError> {
+        self.compute_metrics_summary_for_project_since(project_id, None)
+    }
+
+    /// Computes a [`MetricsSummaryView`] optionally filtered to `project_id` and inclusive `since_ms`.
+    pub fn compute_metrics_summary_for_project_since(
+        &self,
+        project_id: Option<&str>,
+        since_ms: Option<i64>,
+    ) -> Result<MetricsSummaryView, StoreError> {
         /// Reference baseline price in cents per 1M weighted tokens when per-run cost is unset.
         const BASELINE_CENTS_PER_MILLION_TOKENS: u64 = 300;
         /// One million tokens scaling divisor for cost estimation.
@@ -347,6 +415,7 @@ impl PostgresStore {
 
         let pool = self.pool();
         let project_owned = project_id.map(str::to_string);
+        let since_floor = since_ms.unwrap_or(i64::MIN);
         self.block_on(async move {
             let client = get_client(&pool).await?;
             let row = if let Some(ref proj) = project_owned {
@@ -369,8 +438,9 @@ impl PostgresStore {
                             COALESCE(SUM(r.estimated_cost_cents), 0)::BIGINT
                          FROM runs r
                          LEFT JOIN run_starters rs ON rs.run_id = r.run_id
-                         WHERE COALESCE(NULLIF(rs.project_id, ''), NULLIF(NULLIF(r.project_id, ''), '01J00000000000000000000000'), 'default') = $1",
-                        &[proj],
+                         WHERE COALESCE(NULLIF(rs.project_id, ''), NULLIF(NULLIF(r.project_id, ''), '01J00000000000000000000000'), 'default') = $1
+                           AND r.created_at_ms >= $2",
+                        &[proj, &since_floor],
                     )
                     .await
                     .map_err(pg_err)?
@@ -392,8 +462,9 @@ impl PostgresStore {
                             COALESCE(SUM(weighted_tokens), 0)::BIGINT,
                             COALESCE(SUM(cache_read_tokens), 0)::BIGINT,
                             COALESCE(SUM(estimated_cost_cents), 0)::BIGINT
-                         FROM runs",
-                        &[],
+                         FROM runs
+                         WHERE created_at_ms >= $1",
+                        &[&since_floor],
                     )
                     .await
                     .map_err(pg_err)?
@@ -417,16 +488,17 @@ impl PostgresStore {
                 client
                     .query_one(
                         "SELECT COALESCE(SUM(CASE WHEN quarantined THEN 1 ELSE 0 END), 0)::BIGINT
-                         FROM flaky_tests WHERE project_id = $1",
-                        &[proj],
+                         FROM flaky_tests WHERE project_id = $1 AND last_seen_ms >= $2",
+                        &[proj, &since_floor],
                     )
                     .await
                     .map_err(pg_err)?
             } else {
                 client
                     .query_one(
-                        "SELECT COALESCE(SUM(CASE WHEN quarantined THEN 1 ELSE 0 END), 0)::BIGINT FROM flaky_tests",
-                        &[],
+                        "SELECT COALESCE(SUM(CASE WHEN quarantined THEN 1 ELSE 0 END), 0)::BIGINT
+                         FROM flaky_tests WHERE last_seen_ms >= $1",
+                        &[&since_floor],
                     )
                     .await
                     .map_err(pg_err)?
@@ -438,8 +510,8 @@ impl PostgresStore {
             } else {
                 let audit_row = client
                     .query_one(
-                        "SELECT COUNT(*)::BIGINT FROM audit WHERE NOT allowed",
-                        &[],
+                        "SELECT COUNT(*)::BIGINT FROM audit WHERE NOT allowed AND at_ms >= $1",
+                        &[&since_floor],
                     )
                     .await
                     .map_err(pg_err)?;

@@ -22,7 +22,9 @@ nodes:
     shows: [changes]
     options:
       - { id: ship, label: Ship pull request }
+      - { id: local, label: Keep on local branch }
       - { id: revise, label: Revise fix, to: fix }
   pr:
     kind: pull_request
     after: [ship]
+    when: 'gates.ship == "ship"'

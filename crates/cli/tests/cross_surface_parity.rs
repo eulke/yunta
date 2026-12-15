@@ -659,6 +659,7 @@ nodes:
                     with_changes: false,
                     runners: Default::default(),
                     idempotency_key: None,
+                    project: None,
                 },
             )
             .await
@@ -1235,6 +1236,7 @@ nodes:
                     &ProjectInitParams {
                         force: false,
                         dry_run: false,
+                        project: None,
                     },
                 )
                 .await

@@ -10,7 +10,7 @@ use yunta_domain::event::PublicEvent;
 use yunta_domain::id::{Digest, RunId, Timestamp};
 use yunta_domain::merge_queue::{
     check_merge_repair_reapproval, MergeQueueConfig, MergeQueueEventKind, MergeQueueItem,
-    MergeQueueItemState, MergeQueueMode, MergeRepairSpec, TrackedPrRecord,
+    MergeQueueItemState, MergeQueueMode, MergeRepairSpec, StaleApprovalPolicy, TrackedPrRecord,
 };
 use yunta_forge::port::{CommitCheckSpec, ForgePort};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
@@ -328,7 +328,10 @@ pub fn reconcile_next_item<B: BlobStore>(
     };
 
     // 1. Sync PR branch via forge API (NEVER direct git push to protected target_branch).
-    let synced_sha = sync_queued_item(store, forge, &mut item, now)?;
+    let synced_sha = match sync_queued_item(store, forge, config, &mut item, now)? {
+        SyncOutcome::Synced(sha) => sha,
+        SyncOutcome::AwaitingReapproval => return Ok(Some(item)),
+    };
 
     // 2-5. Persist receipt, publish `yunta/verified`, and merge or transition to `Repairing`.
     let updated = finalize_rejudged_item(
@@ -378,14 +381,27 @@ pub(crate) fn next_queued_item_checked(
     Ok(Some(item))
 }
 
+/// Result of syncing a queued merge queue item against its target branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SyncOutcome {
+    /// Branch synced and is eligible to proceed to rejudgment and merge.
+    Synced(String),
+    /// Branch SHA moved during sync under `on_stale_approval: require_reapproval`; item paused in
+    /// `AwaitingReapproval` until a fresh human approval lands on the new SHA.
+    AwaitingReapproval,
+}
+
 /// Syncs `item`'s PR branch against `target_branch` strictly through the forge API
-/// (never executing a direct `git push` to a protected target branch).
+/// (never executing a direct `git push` to a protected target branch), honoring
+/// `config.on_stale_approval` when the PR head SHA advances during sync.
 pub(crate) fn sync_queued_item(
     store: &ControlStore,
     forge: &dyn ForgePort,
+    config: &MergeQueueConfig,
     item: &mut MergeQueueItem,
     now: Timestamp,
-) -> Result<String, ProtocolError> {
+) -> Result<SyncOutcome, ProtocolError> {
+    let prev_sha = item.pr_head_sha.clone();
     let synced_sha = forge
         .sync_pr_branch(item.pr_number, &item.target_branch)
         .map_err(|e| ProtocolError::new(ErrorCode::Conflict, Some("forge_sync"), e.to_string()))?;
@@ -403,7 +419,27 @@ pub(crate) fn sync_queued_item(
             None,
         )
         .map_err(store_err)?;
-    Ok(synced_sha)
+    if config.on_stale_approval == StaleApprovalPolicy::RequireReapproval
+        && synced_sha != prev_sha
+        && item.human_approved_sha.as_deref() != Some(synced_sha.as_str())
+    {
+        item.requires_human_reapproval = true;
+        item.state = MergeQueueItemState::AwaitingReapproval;
+        item.updated_at_ms = now.as_millis();
+        store.upsert_merge_queue_item(item).map_err(store_err)?;
+        store
+            .append_merge_queue_event(
+                &item.item_id,
+                now.as_millis(),
+                MergeQueueEventKind::ReapprovalRequested,
+                "fresh human approval required after branch sync changed PR head SHA (`on_stale_approval: require_reapproval`)",
+                Some(&synced_sha),
+                None,
+            )
+            .map_err(store_err)?;
+        return Ok(SyncOutcome::AwaitingReapproval);
+    }
+    Ok(SyncOutcome::Synced(synced_sha))
 }
 
 /// Persists a content-addressed [`RejudgmentReceipt`], publishes `yunta/verified`,

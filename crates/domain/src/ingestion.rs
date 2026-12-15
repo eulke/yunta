@@ -290,8 +290,16 @@ impl WorkItemEnvelope {
             "work_item_source".to_string(),
             self.source.as_str().to_string(),
         );
+        if !self.payload.title.is_empty() {
+            inputs.insert("work_item_title".to_string(), self.payload.title.clone());
+        }
         if let Some(ref issue_type) = self.payload.issue_type {
             inputs.insert("issue_type".to_string(), issue_type.clone());
+        }
+        if !self.payload.labels.is_empty() {
+            if let Ok(encoded) = serde_json::to_string(&self.payload.labels) {
+                inputs.insert("work_item_labels".to_string(), encoded);
+            }
         }
         for (idx, art) in self.payload.artifacts.iter().enumerate() {
             inputs.insert(

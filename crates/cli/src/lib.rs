@@ -83,7 +83,7 @@ pub fn parse_idle_exit_duration(raw: &str) -> Result<Option<Duration>, String> {
     }
 }
 
-/// Default local daemon socket path inside the user's home directory (`~/.yunta/daemon.sock`).
+/// Default local daemon socket path inside `$YUNTA_HOME` or `~/.yunta/daemon.sock`.
 #[must_use]
 pub fn default_socket_path() -> PathBuf {
     #[cfg(unix)]
@@ -97,13 +97,25 @@ pub fn default_socket_path() -> PathBuf {
                 return PathBuf::from(explicit);
             }
         }
+        if let Ok(yunta_home) = std::env::var("YUNTA_HOME") {
+            let trimmed = yunta_home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("daemon.sock");
+            }
+        }
         std::env::temp_dir().join("yunta-daemon.sock")
     }
 }
 
-/// Default person configuration/workflow layer directory (`~/.yunta`).
+/// Default person configuration/workflow layer directory (`$YUNTA_HOME` or `~/.yunta`).
 #[must_use]
 pub fn default_person_dir() -> PathBuf {
+    if let Ok(yunta_home) = std::env::var("YUNTA_HOME") {
+        let trimmed = yunta_home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
     if let Some(dirs) = directories::BaseDirs::new() {
         return dirs.home_dir().join(".yunta");
     }

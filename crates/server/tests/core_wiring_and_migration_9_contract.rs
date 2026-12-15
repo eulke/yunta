@@ -1,0 +1,2429 @@
+//! End-to-end contract suite verifying fail-closed unwired configuration and
+//! workflow features, isolated voice broadcast channels with explicit lag resync,
+//! `RunDeleted` tenant-scoped notifications, durable SQLite Migration 9 state
+//! (`opened_places`, `web_sessions`, `workflow_draft_prs`, per-lease heartbeats),
+//! storage hardening, remote multi-repo project parameters, interactive browser
+//! OIDC login, HTTP REST rate limiting, bundled official packs, typed inputs,
+//! gate approvers/expiry, organization policy enforcement, merge-queue reapproval
+//! and repair watching, worker release/reaping, and config/edit invariants.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+use std::collections::{BTreeMap, HashSet};
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use serde_json::{json, Value};
+use sha2::{Digest as Sha2Digest, Sha256};
+use tempfile::TempDir;
+use yunta_client::credentials::{
+    clear_credential, load_credential, save_credential, StoredCredential,
+};
+use yunta_domain::config::{parse_config, resolve_layers, ConfigScope, PricingConfig};
+use yunta_domain::document::{PacksLock, Part};
+use yunta_domain::edit::{apply_edit, WorkflowEdit};
+use yunta_domain::event::{Actor, EventBody, RunStatus, Surface};
+use yunta_domain::id::{OptionId, PackRef, RunId, SessionId, Timestamp};
+use yunta_domain::learning::{LearningSignal, LearningSignalKind};
+use yunta_domain::merge_queue::MergeQueueItemState;
+use yunta_domain::naming::NamingContext;
+use yunta_domain::policy::{NetworkCeiling, OrgPolicy};
+use yunta_domain::workflow::parse_workflow;
+use yunta_engine::engine::{Clock, Engine};
+use yunta_forge::port::{ForgePort, InMemoryForge};
+use yunta_protocol::error::ErrorCode;
+use yunta_protocol::methods::{
+    BoxRunParams, ConfigSaveParams, DecisionListParams, DecisionMarkOpenedParams,
+    DecisionNoteParams, DecisionResolveParams, MergeQueueEnqueueParams, MetricsSummaryParams,
+    PackParams, ProjectParams, Role, RunListParams, RunPruneResult, RunRequest, ScheduleCatchup,
+    ScheduleEntry, ScheduleListParams, ScheduleOverlap, ScheduleSetParams, TokenCreateParams,
+    TokenPurpose, WorkerClaimParams, WorkerRegisterParams, WorkerReleaseParams,
+    WorkflowCheckParams, WorkflowGetParams, WorkflowListParams, WorkflowSaveParams,
+    WorkflowSaveResult, WorkspacePreviewParams,
+};
+use yunta_protocol::rpc::{RpcId, RpcRequest};
+use yunta_protocol::views::{
+    DecisionSummaryView, ExpectedRevision, Page, RunView, SubscriptionEvent, VoiceMessage,
+    WorkflowPlace, WorkflowSourceView,
+};
+use yunta_server::auth::{AuthContext, WebSessionStore};
+use yunta_server::cluster_runtime::normalize_advertised_internal_url;
+use yunta_server::dispatch::Dispatcher;
+use yunta_server::http::RemoteServer;
+use yunta_server::maintenance::SharedDaemonState;
+use yunta_server::oidc::{JwkKey, OidcConfig, OidcVerifier};
+use yunta_server::policy::PolicyManager;
+use yunta_server::socket::LocalDaemon;
+use yunta_store::backend::BlobBackend;
+use yunta_store::traits::BlobStore;
+use yunta_workspace::git::HermeticGit;
+
+/// Fixed epoch timestamp in milliseconds for deterministic test clocks.
+const FIXED_NOW_MS: i64 = 1_765_000_000_000;
+
+/// Number of high-volume voice frames flooded to prove channel isolation exceeds capacity.
+const VOICE_FLOOD_COUNT: usize = 350;
+
+/// Number of state notifications flooded to intentionally overflow the state broadcast ring.
+const STATE_FLOOD_COUNT: usize = 320;
+
+/// Maximum bytes in a sample blob payload stored for mtime and GC grace verification.
+const MAX_TEST_BLOB_BYTES: u64 = 65_536;
+
+/// Age in seconds applied to an expired blob so GC removes it cleanly.
+const EXPIRED_BLOB_AGE_SECS: u64 = 180;
+
+/// Seconds per minute for advancing deterministic clocks in expiry and rate-limit checks.
+const SECS_PER_MINUTE: i64 = 60;
+
+/// Milliseconds per second for deterministic timestamp arithmetic.
+const MS_PER_SEC: i64 = 1_000;
+
+/// Web session inactivity timeout in milliseconds for restart persistence tests.
+const WEB_SESSION_IDLE_MS: i64 = 300_000;
+
+/// Fixed 32-byte Ed25519 seed for deterministic policy manager construction in tests.
+const TEST_POLICY_SEED: [u8; 32] = [7u8; 32];
+
+fn fixed_clock_at(ms: i64) -> Clock {
+    Arc::new(move || Timestamp::from_millis(ms))
+}
+
+fn init_git_repo(dir: &Path, config_yaml: &str, workflows: &[(&str, &str)]) {
+    std::fs::create_dir_all(dir.join(".yunta/workflows")).unwrap();
+    std::fs::write(dir.join("README.md"), "# repo\n").unwrap();
+    std::fs::write(dir.join(".yunta/config.yaml"), config_yaml).unwrap();
+    for (name, body) in workflows {
+        std::fs::write(
+            dir.join(".yunta/workflows").join(format!("{name}.yaml")),
+            body,
+        )
+        .unwrap();
+    }
+    let scratch = TempDir::new().unwrap();
+    let git = HermeticGit::new(scratch.path().to_path_buf()).unwrap();
+    git.run(dir, &["init", "-b", "main"]).unwrap();
+    git.commit_all(dir, "init").unwrap();
+}
+
+async fn rpc_call(
+    disp: &Dispatcher,
+    auth: &AuthContext,
+    method: &str,
+    params: Value,
+) -> Result<Value, yunta_protocol::error::ProtocolError> {
+    let req = RpcRequest::new(RpcId::Number(1), method, params);
+    let resp = disp.handle_with_auth(req, Surface::Cli, auth).await;
+    if let Some(err) = resp.error {
+        Err(err.data)
+    } else {
+        Ok(resp.result.unwrap_or(Value::Null))
+    }
+}
+
+async fn rpc_ok<T: serde::de::DeserializeOwned>(
+    disp: &Dispatcher,
+    auth: &AuthContext,
+    method: &str,
+    params: Value,
+) -> T {
+    let val = rpc_call(disp, auth, method, params)
+        .await
+        .unwrap_or_else(|e| panic!("RPC `{method}` failed: {e:?}"));
+    serde_json::from_value(val).unwrap_or_else(|e| panic!("RPC `{method}` decode failed: {e}"))
+}
+
+const BASE_CONFIG: &str = r#"version: 1
+commands:
+  ok: { cmd: "true" }
+  echo-hi: { cmd: "echo hi" }
+runners:
+  builder: { provider: claude }
+  reviewer: { provider: codex }
+"#;
+
+const SIMPLE_CMD_WF: &str = r#"version: 1
+description: Simple command workflow
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  check:
+    kind: command
+    run: ok
+"#;
+
+const GATED_WF: &str = r#"version: 1
+description: Simple gated workflow
+nodes:
+  review:
+    kind: gate
+    ask: always
+    message: Approve change?
+    options:
+      - { id: approve, label: Approve }
+      - { id: reject, label: Reject }
+"#;
+
+// ---------------------------------------------------------------------------
+// 1. Fail-closed unwired features and prompt template validation
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn slice1_fail_closed_unwired_features_and_prompt_templates_contract() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+
+    let call_wf = r#"version: 1
+description: Unsupported call node
+nodes:
+  sub:
+    kind: call
+    workflow: simple
+"#;
+    let bad_prompt_file_wf = r#"version: 1
+description: Prompt file with invalid template variable
+nodes:
+  work:
+    kind: agent
+    runner: builder
+    permissions: read
+    prompt: { file: "prompts/bad.md" }
+"#;
+    let bad_pr_title_wf = r#"version: 1
+description: PR title with unknown template variable
+nodes:
+  step:
+    kind: command
+    run: ok
+  ship:
+    kind: pull_request
+    after: [step]
+    title: "Fix ${inputs.nonexistent}"
+"#;
+    let opt_template_wf = r#"version: 1
+description: Optional template variable renders empty cleanly
+defaults:
+  on_failure: { "*": ask }
+inputs:
+  request: { type: text, request: true }
+nodes:
+  work:
+    kind: agent
+    runner: builder
+    permissions: read
+    prompt: "Req=${inputs.request} Optional=${work_item.title?}"
+  review:
+    kind: gate
+    after: [work]
+    shows: [findings]
+    message: Done?
+    options:
+      - { id: accept, label: Accept }
+"#;
+
+    init_git_repo(
+        &repo,
+        BASE_CONFIG,
+        &[
+            ("simple", SIMPLE_CMD_WF),
+            ("caller", call_wf),
+            ("bad-prompt-file", bad_prompt_file_wf),
+            ("bad-pr-title", bad_pr_title_wf),
+            ("opt-template", opt_template_wf),
+        ],
+    );
+    std::fs::create_dir_all(repo.join(".yunta/workflows/prompts")).unwrap();
+    std::fs::write(
+        repo.join(".yunta/workflows/prompts/bad.md"),
+        "Broken template ${inputs.does_not_exist}\n",
+    )
+    .unwrap();
+    let scratch = TempDir::new().unwrap();
+    let git = HermeticGit::new(scratch.path().to_path_buf()).unwrap();
+    git.commit_all(&repo, "add prompt file").unwrap();
+
+    // 1. Unwired configuration features fail closed in `parse_config`.
+    let invalid_configs: &[(&str, &str)] = &[
+        ("hooks", "version: 1\nhooks:\n  before:\n    - ok\n"),
+        (
+            "mcp",
+            "version: 1\nmcp:\n  tools:\n    command: [echo, hi]\n",
+        ),
+        (
+            "knowledge.sources",
+            "version: 1\nknowledge:\n  sources:\n    docs:\n      kind: local\n",
+        ),
+        ("packs", "version: 1\npacks: {}\n"),
+        ("client", "version: 1\nclient: {}\n"),
+        ("daemon", "version: 1\ndaemon: {}\n"),
+        ("retention", "version: 1\nretention: {}\n"),
+        ("learning", "version: 1\nlearning: {}\n"),
+        ("flaky", "version: 1\nflaky: {}\n"),
+        (
+            "project.attributes",
+            "version: 1\nproject:\n  attributes:\n    tier: core\n",
+        ),
+        (
+            "server.unknown",
+            "version: 1\nserver:\n  listen: 127.0.0.1:9999\n",
+        ),
+        (
+            "server.ingestion.unknown",
+            "version: 1\nserver:\n  ingestion:\n    unknown_key: true\n",
+        ),
+    ];
+    for (label, raw) in invalid_configs {
+        let err = parse_config(raw, ConfigScope::Person)
+            .expect_err(&format!("config `{label}` must fail closed"));
+        assert!(
+            !err.message.is_empty(),
+            "config `{label}` must emit a diagnostic message"
+        );
+    }
+
+    let forge = Arc::new(InMemoryForge::new());
+    let engine = Arc::new(
+        Engine::open(
+            repo.clone(),
+            person,
+            data,
+            forge,
+            fixed_clock_at(FIXED_NOW_MS),
+            true,
+        )
+        .unwrap(),
+    );
+    let disp =
+        Arc::new(Dispatcher::new(engine, tmp.path().join("daemon.sock"), "alice".into()).unwrap());
+    let admin = AuthContext::local_admin("alice".into());
+
+    // 2. `kind: call` fails closed in both `workflow.check` and `run.start`.
+    let call_check: yunta_protocol::views::WorkflowCheckView =
+        rpc_ok(&disp, &admin, "workflow.check", json!({ "name": "caller" })).await;
+    assert!(!call_check.ok);
+    assert!(
+        call_check
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("kind: call") && d.message.contains("fail-closed")),
+        "expected fail-closed kind: call diagnostic, got {:?}",
+        call_check.diagnostics
+    );
+
+    let call_start_err = rpc_call(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "caller".into(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect_err("run.start on kind: call must fail closed");
+    assert_eq!(call_start_err.code, ErrorCode::Invalid);
+
+    // 3. Prompt file `${...}` and PR title `${...}` templates are checked statically.
+    let bad_file_check: yunta_protocol::views::WorkflowCheckView = rpc_ok(
+        &disp,
+        &admin,
+        "workflow.check",
+        json!({ "name": "bad-prompt-file" }),
+    )
+    .await;
+    assert!(
+        !bad_file_check.ok,
+        "prompt file with unknown template variable must fail workflow.check"
+    );
+
+    let bad_pr_check: yunta_protocol::views::WorkflowCheckView = rpc_ok(
+        &disp,
+        &admin,
+        "workflow.check",
+        json!({ "name": "bad-pr-title" }),
+    )
+    .await;
+    assert!(
+        !bad_pr_check.ok,
+        "pull_request title with unknown template variable must fail workflow.check"
+    );
+
+    // Positive control: optional `?` template variable passes static check cleanly.
+    let opt_check: yunta_protocol::views::WorkflowCheckView = rpc_ok(
+        &disp,
+        &admin,
+        "workflow.check",
+        json!({ "name": "opt-template" }),
+    )
+    .await;
+    assert!(
+        opt_check.ok,
+        "optional template variable must pass check: {:?}",
+        opt_check.diagnostics
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2. Voice broadcast isolation, lag resync, tenant-scoped RunDeleted & topics
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn slice2_voice_isolation_resync_run_deleted_and_topics_contract() {
+    let tmp = TempDir::new().unwrap();
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+
+    init_git_repo(&repo_a, BASE_CONFIG, &[("simple", SIMPLE_CMD_WF)]);
+    init_git_repo(&repo_b, BASE_CONFIG, &[("simple", SIMPLE_CMD_WF)]);
+
+    let forge = Arc::new(InMemoryForge::new());
+    let engine = Arc::new(
+        Engine::open(
+            repo_a.clone(),
+            person,
+            data,
+            forge,
+            fixed_clock_at(FIXED_NOW_MS),
+            true,
+        )
+        .unwrap(),
+    );
+    let shared = Arc::new(SharedDaemonState::new());
+    let policy = Arc::new(PolicyManager::new("test-key", TEST_POLICY_SEED));
+    let disp = Arc::new(
+        Dispatcher::with_policy_manager_and_shared_state(
+            Arc::clone(&engine),
+            tmp.path().join("daemon.sock"),
+            "alice".into(),
+            policy,
+            Arc::clone(&shared),
+        )
+        .unwrap(),
+    );
+    let admin = AuthContext::local_admin("alice".into());
+
+    // Register proj-a and proj-b.
+    let _: Value = rpc_ok(
+        &disp,
+        &admin,
+        "project.add",
+        json!(ProjectParams {
+            name: Some("proj-a".into()),
+            path: Some(repo_a.to_string_lossy().to_string()),
+            force: false,
+        }),
+    )
+    .await;
+    let _: Value = rpc_ok(
+        &disp,
+        &admin,
+        "project.add",
+        json!(ProjectParams {
+            name: Some("proj-b".into()),
+            path: Some(repo_b.to_string_lossy().to_string()),
+            force: false,
+        }),
+    )
+    .await;
+
+    // 1. Voice flood on `voice_tx` must NOT drop state events on `events_tx`.
+    let mut state_rx = shared.subscribe_notifications();
+    let mut voice_rx = shared.subscribe_voice();
+    let run_a: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "simple".into(),
+            project: Some("proj-a".into()),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(run_a.status, RunStatus::Finished);
+
+    for i in 0..VOICE_FLOOD_COUNT {
+        disp.publish_voice(VoiceMessage {
+            run_id: run_a.id.clone(),
+            session_id: SessionId::example(),
+            seq: u64::try_from(i + 1).unwrap_or(1),
+            kind: "say".into(),
+            text: format!("voice line {i}"),
+        });
+    }
+
+    let run_b: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "simple".into(),
+            project: Some("proj-b".into()),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(run_b.status, RunStatus::Finished);
+
+    // State receiver must drain cleanly without RecvError::Lagged and contain run_b.
+    let mut saw_run_b = false;
+    while let Ok(notif) = state_rx.try_recv() {
+        if let Ok(SubscriptionEvent::RunChanged { change, .. }) =
+            serde_json::from_value::<SubscriptionEvent>(notif.params)
+        {
+            if change.run_id == run_b.id {
+                saw_run_b = true;
+            }
+        }
+    }
+    assert!(
+        saw_run_b,
+        "state broadcast channel must retain RunChanged despite voice flood"
+    );
+    assert!(
+        matches!(
+            voice_rx.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+        ),
+        "voice receiver must lag independently on voice_tx without disturbing events_tx"
+    );
+
+    // 2. Phantom `"workers"` subscription topic must be rejected with `unknown_topic`.
+    let auth_a = AuthContext::remote_principal("tok-a".into(), Role::Admin, Some("proj-a".into()));
+    let workers_err = rpc_call(&disp, &auth_a, "subscribe", json!({ "topic": "workers" }))
+        .await
+        .expect_err("phantom `workers` topic must be refused");
+    assert_eq!(workers_err.rule.as_deref(), Some("unknown_topic"));
+
+    // 3. `run.delete` emits `RunDeleted`, filtered strictly by project scope.
+    let mut del_rx = shared.subscribe_notifications();
+    let _: Value = rpc_ok(&disp, &admin, "run.delete", json!({ "run_id": run_b.id })).await;
+
+    let mut deleted_notif = None;
+    while let Ok(notif) = del_rx.try_recv() {
+        if let Ok(SubscriptionEvent::RunDeleted { ref run_id, .. }) =
+            serde_json::from_value::<SubscriptionEvent>(notif.params.clone())
+        {
+            if run_id == &run_b.id {
+                deleted_notif = Some(notif);
+            }
+        }
+    }
+    let deleted_notif = deleted_notif.expect("run.delete must broadcast RunDeleted");
+    let auth_b = AuthContext::remote_principal("tok-b".into(), Role::Admin, Some("proj-b".into()));
+    let runs_sub: HashSet<String> = HashSet::from(["runs".to_string()]);
+    assert!(
+        disp.filter_notification_for_auth(&auth_a, &runs_sub, deleted_notif.clone())
+            .is_none(),
+        "proj-a token must NOT receive RunDeleted for proj-b"
+    );
+    assert!(
+        disp.filter_notification_for_auth(&auth_b, &runs_sub, deleted_notif.clone())
+            .is_some(),
+        "proj-b token must receive RunDeleted for proj-b"
+    );
+    assert!(
+        disp.filter_notification_for_auth(&admin, &runs_sub, deleted_notif)
+            .is_some(),
+        "unscoped admin must receive RunDeleted"
+    );
+
+    // 4. `run.prune` (non-dry-run) broadcasts `RunDeleted` for pruned runs.
+    let mut prune_rx = shared.subscribe_notifications();
+    let prune_res: RunPruneResult = rpc_ok(
+        &disp,
+        &admin,
+        "run.prune",
+        json!({ "include_finished": true, "dry_run": false }),
+    )
+    .await;
+    assert!(prune_res.deleted_runs.contains(&run_a.id));
+    let mut saw_pruned = false;
+    while let Ok(notif) = prune_rx.try_recv() {
+        if let Ok(SubscriptionEvent::RunDeleted { run_id, .. }) =
+            serde_json::from_value::<SubscriptionEvent>(notif.params)
+        {
+            if run_id == run_a.id {
+                saw_pruned = true;
+            }
+        }
+    }
+    assert!(saw_pruned, "live run.prune must broadcast RunDeleted");
+
+    // 5. Flooding `events_tx` causes a subscribed Unix socket client to receive `ResyncRequired`.
+    let sock_path = tmp.path().join("lag-test.sock");
+    let local_daemon = LocalDaemon::bind(sock_path.clone(), Arc::clone(&disp))
+        .await
+        .unwrap();
+    let stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = tokio::io::BufReader::new(read_half);
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocol_version": 1,
+            "client_name": "lag-probe",
+            "client_version": "0.1.0",
+            "surface": "cli",
+            "project_root": repo_a.to_string_lossy()
+        }
+    });
+    write_half
+        .write_all(format!("{init_req}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(line.contains("\"result\""), "initialize failed: {line}");
+
+    let sub_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "subscribe",
+        "params": { "topic": "runs" }
+    });
+    write_half
+        .write_all(format!("{sub_req}\n").as_bytes())
+        .await
+        .unwrap();
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(line.contains("\"result\""), "subscribe failed: {line}");
+
+    // Flood `events_tx` past SHARED_BROADCAST_CAPACITY (256) so subscriber lags cleanly.
+    for _ in 0..STATE_FLOOD_COUNT {
+        disp.publish_merge_queue_change(Some("proj-a"));
+    }
+
+    let mut saw_resync = false;
+    for _ in 0..40 {
+        line.clear();
+        let read_res =
+            tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line)).await;
+        let Ok(Ok(n)) = read_res else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+            if v.get("params")
+                .and_then(|p| p.get("kind"))
+                .and_then(Value::as_str)
+                == Some("resync_required")
+            {
+                saw_resync = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_resync,
+        "lagged socket subscriber must receive explicit `resync_required` event"
+    );
+    local_daemon.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Durable Migration 9 state, WebSessionStore, blob GC & storage hardening
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn slice3_migration_9_durable_opened_places_web_sessions_and_storage_hardening_contract() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    init_git_repo(&repo, BASE_CONFIG, &[("gated", GATED_WF)]);
+
+    // 1. `decision.mark_opened` persists across restart and unites local surfaces while isolating remote principals.
+    let run_id;
+    let dec_id;
+    {
+        let forge = Arc::new(InMemoryForge::new());
+        let engine = Arc::new(
+            Engine::open(
+                repo.clone(),
+                person.clone(),
+                data.clone(),
+                forge,
+                fixed_clock_at(FIXED_NOW_MS),
+                true,
+            )
+            .unwrap(),
+        );
+        let disp =
+            Arc::new(Dispatcher::new(engine, tmp.path().join("s1.sock"), "alice".into()).unwrap());
+        let local_cli = AuthContext::local_admin("alice".into());
+        let local_web = AuthContext::local_admin("web-open".into());
+        let remote_bob = AuthContext::remote_principal("bob".into(), Role::Approver, None);
+
+        let run: RunView = rpc_ok(
+            &disp,
+            &local_cli,
+            "run.start",
+            json!(RunRequest {
+                workflow: "gated".into(),
+                ..Default::default()
+            }),
+        )
+        .await;
+        run_id = run.id.clone();
+        let decs: Page<DecisionSummaryView> = rpc_ok(
+            &disp,
+            &local_cli,
+            "decision.list",
+            json!(DecisionListParams {
+                run_id: Some(run_id.clone()),
+                open_only: true,
+                project: None,
+            }),
+        )
+        .await;
+        dec_id = decs.items[0].id.clone();
+
+        let _: Value = rpc_ok(
+            &disp,
+            &local_cli,
+            "decision.mark_opened",
+            json!(DecisionMarkOpenedParams {
+                run_id: run_id.clone(),
+                decision_id: dec_id.clone(),
+                place: "changes".into(),
+                delegated_actor: None,
+            }),
+        )
+        .await;
+        // Local Web actor shares canonical local actor key with Local CLI.
+        let local_places = disp.opened_places_for_actor(
+            &disp.canonical_actor_key(&local_web),
+            None,
+            None,
+            &dec_id,
+        );
+        assert!(
+            local_places.contains("changes"),
+            "local web and local CLI must share canonical opened_places: {local_places:?}"
+        );
+        // Remote principal stays isolated.
+        let bob_places = disp.opened_places_for_actor(
+            &disp.canonical_actor_key(&remote_bob),
+            None,
+            None,
+            &dec_id,
+        );
+        assert!(
+            bob_places.is_empty(),
+            "remote principal must not inherit local opened_places"
+        );
+    }
+
+    // Reopen fresh Engine + Dispatcher and confirm `opened_places` survived restart.
+    let forge2 = Arc::new(InMemoryForge::new());
+    let engine2 = Arc::new(
+        Engine::open(
+            repo.clone(),
+            person.clone(),
+            data.clone(),
+            forge2,
+            fixed_clock_at(FIXED_NOW_MS),
+            true,
+        )
+        .unwrap(),
+    );
+    let disp2 = Arc::new(
+        Dispatcher::new(
+            Arc::clone(&engine2),
+            tmp.path().join("s2.sock"),
+            "alice".into(),
+        )
+        .unwrap(),
+    );
+    let local_cli = AuthContext::local_admin("alice".into());
+    let after_restart =
+        disp2.opened_places_for_actor(&disp2.canonical_actor_key(&local_cli), None, None, &dec_id);
+    assert!(
+        after_restart.contains("changes"),
+        "opened_places must persist across daemon restart"
+    );
+
+    // 2. Maintenance-safe `WebSessionStore` flushes live cookie on `attach_store` and survives restart.
+    let web_store = WebSessionStore::new(WEB_SESSION_IDLE_MS);
+    let maint_cookie = web_store
+        .create_session(AuthContext::local_admin("web-maint".into()), FIXED_NOW_MS)
+        .unwrap();
+    // Attach ControlStore (simulating Maintenance -> Ready transition).
+    web_store.attach_store(engine2.store_arc());
+    let (_, authed) = web_store
+        .authenticate_session_id(&maint_cookie, FIXED_NOW_MS + 1000)
+        .expect("maintenance cookie must remain valid after store attach");
+    assert_eq!(authed.actor_id, "web-maint");
+
+    // A brand-new `WebSessionStore` attached to the same ControlStore authenticates the persisted cookie.
+    let restarted_web_store = WebSessionStore::new(WEB_SESSION_IDLE_MS);
+    restarted_web_store.attach_store(engine2.store_arc());
+    let (_, authed_after_restart) = restarted_web_store
+        .authenticate_session_id(&maint_cookie, FIXED_NOW_MS + 2000)
+        .expect("persisted web session cookie must survive daemon restart");
+    assert_eq!(authed_after_restart.actor_id, "web-maint");
+
+    // 3. `LocalBlobStore::put` dedup refreshes mtime & unconditional GC grace protects fresh blobs.
+    let fresh_digest = engine2
+        .blobs()
+        .put(b"brand-new-unreferenced-blob-payload", MAX_TEST_BLOB_BYTES)
+        .unwrap();
+    if let BlobBackend::Local(ref lb) = **engine2.blobs() {
+        let old_time = SystemTime::now() - Duration::from_secs(EXPIRED_BLOB_AGE_SECS);
+        lb.set_modified_time(&fresh_digest, old_time).unwrap();
+        let age_before = lb.modified_age(&fresh_digest).unwrap();
+        assert!(age_before >= Duration::from_secs(EXPIRED_BLOB_AGE_SECS - 5));
+
+        // Deduplicated put refreshes mtime back to recent.
+        let dedup = lb
+            .put(b"brand-new-unreferenced-blob-payload", MAX_TEST_BLOB_BYTES)
+            .unwrap();
+        assert_eq!(dedup, fresh_digest);
+        let age_after = lb.modified_age(&fresh_digest).unwrap();
+        assert!(
+            age_after < Duration::from_secs(10),
+            "dedup put must refresh blob mtime, got age {age_after:?}"
+        );
+    }
+    // Zero running runs exist (run is Waiting), yet GC grace must still protect the fresh blob!
+    let gc_fresh = engine2.gc(false).unwrap();
+    assert!(
+        !gc_fresh.removed_blobs.contains(&fresh_digest),
+        "GC grace must protect newly written unreferenced blobs even with 0 active running runs"
+    );
+    assert!(engine2.blobs().exists(&fresh_digest));
+
+    // Backdating past grace allows GC to reclaim it cleanly.
+    if let BlobBackend::Local(ref lb) = **engine2.blobs() {
+        lb.set_modified_time(
+            &fresh_digest,
+            SystemTime::now() - Duration::from_secs(EXPIRED_BLOB_AGE_SECS),
+        )
+        .unwrap();
+    }
+    let gc_aged = engine2.gc(false).unwrap();
+    assert!(gc_aged.removed_blobs.contains(&fresh_digest));
+    assert!(!engine2.blobs().exists(&fresh_digest));
+
+    // 4. `PacksLock` tolerates unknown extension fields cleanly.
+    let lock_json = r#"{
+        "version": 1,
+        "future_top_field": true,
+        "packs": {
+            "yunta/starter": {
+                "origin": { "kind": "local", "path": "./packs/starter" },
+                "version": "1.0.0",
+                "content_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "accepted": {},
+                "future_pack_field": "ignored"
+            }
+        }
+    }"#;
+    let parsed_lock: PacksLock =
+        serde_json::from_str(lock_json).expect("PacksLock must tolerate unknown future fields");
+    assert!(parsed_lock
+        .packs
+        .contains_key(&PackRef::parse("yunta/starter").unwrap()));
+
+    // 5. `credentials.json` preserves unknown server entries and fails closed on corrupt JSON.
+    let creds_path = tmp.path().join("credentials.json");
+    std::fs::write(
+        &creds_path,
+        r#"{"servers":{"https://other.example":{"token":"keep-me","issuer":"https://idp.other","client_id":"cid","updated_at_ms":100,"extra_field":42}}}"#,
+    )
+    .unwrap();
+    save_credential(
+        &creds_path,
+        "https://alpha.example",
+        StoredCredential {
+            token: "tok-alpha".into(),
+            issuer: "https://idp.alpha".into(),
+            client_id: "cid-alpha".into(),
+            expires_at_ms: None,
+            updated_at_ms: FIXED_NOW_MS,
+        },
+    )
+    .unwrap();
+    let raw_after = std::fs::read_to_string(&creds_path).unwrap();
+    assert!(
+        raw_after.contains("\"extra_field\": 42") || raw_after.contains("\"extra_field\":42"),
+        "saving one server credential must preserve unknown fields on other servers: {raw_after}"
+    );
+    assert_eq!(
+        load_credential(&creds_path, "https://other.example", FIXED_NOW_MS)
+            .unwrap()
+            .token,
+        "keep-me"
+    );
+    clear_credential(&creds_path, "https://alpha.example").unwrap();
+    assert_eq!(
+        load_credential(&creds_path, "https://other.example", FIXED_NOW_MS)
+            .unwrap()
+            .token,
+        "keep-me"
+    );
+
+    // Corrupt JSON must fail closed without overwriting the file!
+    let corrupt_path = tmp.path().join("corrupt-creds.json");
+    std::fs::write(&corrupt_path, "{ not valid json").unwrap();
+    let corrupt_err = save_credential(
+        &corrupt_path,
+        "https://alpha.example",
+        StoredCredential {
+            token: "t".into(),
+            issuer: "https://idp.alpha".into(),
+            client_id: "cid".into(),
+            expires_at_ms: None,
+            updated_at_ms: FIXED_NOW_MS,
+        },
+    )
+    .expect_err("corrupt credentials.json must fail closed");
+    assert!(!corrupt_err.to_string().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(&corrupt_path).unwrap(),
+        "{ not valid json"
+    );
+
+    // 6. `config.save` preserves `0644` on project `.yunta/config.yaml` and uses `0600` on person config.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let proj_cfg_path = repo.join(".yunta/config.yaml");
+        std::fs::set_permissions(&proj_cfg_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let proj_bytes = std::fs::read(&proj_cfg_path).unwrap();
+        let proj_sha = yunta_engine::engine::Engine::digest_hex(&proj_bytes);
+        let _: Value = rpc_ok(
+            &disp2,
+            &local_cli,
+            "config.save",
+            json!(ConfigSaveParams {
+                scope: "project".into(),
+                source: BASE_CONFIG.into(),
+                expected: ExpectedRevision::Revision { sha256: proj_sha },
+                project: None,
+            }),
+        )
+        .await;
+        let proj_mode = std::fs::metadata(&proj_cfg_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            proj_mode, 0o644,
+            "project .yunta/config.yaml must preserve 0644 permissions, got {proj_mode:o}"
+        );
+
+        let _: Value = rpc_ok(
+            &disp2,
+            &local_cli,
+            "config.save",
+            json!(ConfigSaveParams {
+                scope: "person".into(),
+                source: "version: 1\n".into(),
+                expected: ExpectedRevision::Absent,
+                project: None,
+            }),
+        )
+        .await;
+        let person_mode = std::fs::metadata(person.join("config.yaml"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            person_mode, 0o600,
+            "person config.yaml must enforce 0600 permissions, got {person_mode:o}"
+        );
+    }
+
+    // 7. Tolerant DB row decoding + untyped JSON PII purge on future-schema rows.
+    engine2
+        .record_learning_signal(
+            LearningSignal {
+                signal_seq: 0,
+                at_ms: FIXED_NOW_MS,
+                kind: LearningSignalKind::RunCompleted,
+                run_id: run_id.as_str().to_string(),
+                project_id: "default".into(),
+                actor_id: Some("alice".into()),
+                area: "gated".into(),
+                failure_kind: None,
+                stack: None,
+                file_pattern: None,
+            },
+            None,
+        )
+        .unwrap();
+    // Inject a future-schema row into `learning_events` and a corrupt row into `merge_queue_items`.
+    {
+        let conn = rusqlite::Connection::open(data.join("yunta.db")).unwrap();
+        conn.execute(
+            "INSERT INTO learning_events (at_ms, kind, body_json)
+             VALUES (?1, 'future_signal_kind', ?2)",
+            rusqlite::params![
+                FIXED_NOW_MS + 1,
+                json!({
+                    "kind": "future_unknown_variant",
+                    "run_id": run_id.as_str(),
+                    "actor_id": "carol-pii"
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO merge_queue_items (item_id, project_id, pr_number, state, updated_at_ms, body_json)
+             VALUES ('corrupt-item-1', 'default', 999, 'future_state', ?1, '{not-json}')",
+            [FIXED_NOW_MS],
+        )
+        .unwrap();
+    }
+    // Listing must skip corrupt or unknown rows cleanly instead of failing.
+    let signals = engine2
+        .store_arc()
+        .list_learning_signals(0, 50)
+        .expect("list_learning_signals must tolerate unknown/corrupt rows");
+    assert_eq!(signals.len(), 1);
+    let mq_items = engine2
+        .store_arc()
+        .list_merge_queue_items(None)
+        .expect("list_merge_queue_items must tolerate corrupt rows");
+    assert!(mq_items.is_empty());
+
+    // Untyped JSON PII purge must still remove the future-schema row matching `carol-pii`!
+    let purged_actor = engine2.learning_purge_actor("carol-pii").unwrap();
+    assert_eq!(
+        purged_actor, 1,
+        "purge_learning_by_actor must delete untyped future-schema PII rows"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. Multi-repo remote RPC params, OIDC browser login & REST rate limiting
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct MockIdpState {
+    issuer: String,
+    jwks: Vec<JwkKey>,
+    issued_jwt: String,
+    expected_code: String,
+    expected_challenge: Arc<Mutex<Option<String>>>,
+}
+
+fn sign_ed25519_jwt(kp: &Ed25519KeyPair, kid: &str, claims: &Value) -> String {
+    let hdr = URL_SAFE_NO_PAD
+        .encode(serde_json::to_vec(&json!({ "alg": "EdDSA", "typ": "JWT", "kid": kid })).unwrap());
+    let pay = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
+    let signing_input = format!("{hdr}.{pay}");
+    let sig = kp.sign(signing_input.as_bytes());
+    format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()))
+}
+
+#[tokio::test]
+async fn slice4_multi_repo_rpc_params_oidc_browser_login_and_rest_rate_limit_contract() {
+    let tmp = TempDir::new().unwrap();
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+
+    init_git_repo(&repo_a, BASE_CONFIG, &[("wf-a", SIMPLE_CMD_WF)]);
+    init_git_repo(&repo_b, BASE_CONFIG, &[("wf-b", SIMPLE_CMD_WF)]);
+
+    // 1. `normalize_advertised_internal_url` rewrites unspecified bind addresses.
+    assert_eq!(
+        normalize_advertised_internal_url("http://0.0.0.0:8443"),
+        "http://127.0.0.1:8443"
+    );
+    assert_eq!(
+        normalize_advertised_internal_url("https://[::]:8443"),
+        "https://[::1]:8443"
+    );
+    assert_eq!(
+        normalize_advertised_internal_url("https://yunta.internal:8443"),
+        "https://yunta.internal:8443"
+    );
+
+    // 2. Setup remote daemon with mock OIDC IdP and two registered projects.
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let ed_kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let jwk: JwkKey = serde_json::from_value(json!({
+        "kty": "OKP",
+        "kid": "ed-1",
+        "use": "sig",
+        "alg": "EdDSA",
+        "crv": "Ed25519",
+        "x": URL_SAFE_NO_PAD.encode(ed_kp.public_key().as_ref()),
+    }))
+    .unwrap();
+
+    let idp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let idp_addr = idp_listener.local_addr().unwrap();
+    let issuer = format!("http://{idp_addr}");
+    let exp_secs = (jiff::Timestamp::now().as_millisecond() / MS_PER_SEC) + 3600;
+    let id_jwt = sign_ed25519_jwt(
+        &ed_kp,
+        "ed-1",
+        &json!({
+            "iss": issuer,
+            "aud": "yunta-web-client",
+            "sub": "dana@acme.dev",
+            "exp": exp_secs,
+            "groups": ["eng-approvers"],
+        }),
+    );
+    let idp_state = MockIdpState {
+        issuer: issuer.clone(),
+        jwks: vec![jwk],
+        issued_jwt: id_jwt,
+        expected_code: "browser-code-99".into(),
+        expected_challenge: Arc::new(Mutex::new(None)),
+    };
+    let idp_app = Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            get(|State(st): State<MockIdpState>| async move {
+                Json(json!({
+                    "issuer": st.issuer,
+                    "jwks_uri": format!("{}/jwks.json", st.issuer),
+                    "authorization_endpoint": format!("{}/authorize", st.issuer),
+                    "token_endpoint": format!("{}/token", st.issuer),
+                }))
+            }),
+        )
+        .route(
+            "/jwks.json",
+            get(|State(st): State<MockIdpState>| async move { Json(json!({ "keys": st.jwks })) }),
+        )
+        .route(
+            "/authorize",
+            get(
+                |State(st): State<MockIdpState>, Query(q): Query<BTreeMap<String, String>>| async move {
+                    if let Some(ch) = q.get("code_challenge") {
+                        *st.expected_challenge.lock().unwrap() = Some(ch.clone());
+                    }
+                    let redirect = q.get("redirect_uri").cloned().unwrap_or_default();
+                    let state_param = q.get("state").cloned().unwrap_or_default();
+                    let loc = format!("{redirect}?code={}&state={state_param}", st.expected_code);
+                    (StatusCode::FOUND, [(axum::http::header::LOCATION, loc)])
+                },
+            ),
+        )
+        .route(
+            "/token",
+            post(|State(st): State<MockIdpState>, body: String| async move {
+                let mut params = BTreeMap::new();
+                for pair in body.split('&') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        params.insert(k.to_string(), v.to_string());
+                    }
+                }
+                let verifier = params.get("code_verifier").cloned().unwrap_or_default();
+                let actual_ch = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+                let expected_ch = st.expected_challenge.lock().unwrap().clone();
+                if expected_ch.as_deref() != Some(actual_ch.as_str()) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "pkce_mismatch" })),
+                    )
+                        .into_response();
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "access_token": st.issued_jwt,
+                        "id_token": st.issued_jwt,
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                    })),
+                )
+                    .into_response()
+            }),
+        )
+        .with_state(idp_state);
+    let idp_handle = tokio::spawn(async move {
+        // best-effort: serve mock IdP until aborted at end of test.
+        let _ = axum::serve(idp_listener, idp_app).await;
+    });
+
+    let mut oidc_cfg = OidcConfig::new(&issuer, "yunta-web-client");
+    oidc_cfg.client_id = Some("yunta-web-client".into());
+    oidc_cfg
+        .role_map
+        .insert("eng-approvers".into(), Role::Approver);
+    let verifier = Arc::new(OidcVerifier::new(oidc_cfg).unwrap());
+
+    let forge = Arc::new(InMemoryForge::new());
+    let engine = Arc::new(
+        Engine::open(
+            repo_a.clone(),
+            person,
+            data,
+            Arc::clone(&forge) as Arc<dyn ForgePort>,
+            fixed_clock_at(FIXED_NOW_MS),
+            true,
+        )
+        .unwrap(),
+    );
+    let disp =
+        Arc::new(Dispatcher::new(engine, tmp.path().join("remote.sock"), "admin".into()).unwrap());
+    disp.set_oidc_verifier(verifier);
+
+    let remote_srv = RemoteServer::bind(
+        "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+        Arc::clone(&disp),
+    )
+    .await
+    .unwrap();
+    let base_url = format!("http://{}", remote_srv.local_addr());
+
+    let unscoped_admin = AuthContext::remote_principal("ops".into(), Role::Admin, None);
+    let scoped_a =
+        AuthContext::remote_principal("adm-a".into(), Role::Admin, Some("proj-a".into()));
+
+    let _: Value = rpc_ok(
+        &disp,
+        &unscoped_admin,
+        "project.add",
+        json!(ProjectParams {
+            name: Some("proj-a".into()),
+            path: Some(repo_a.to_string_lossy().to_string()),
+            force: false,
+        }),
+    )
+    .await;
+    let _: Value = rpc_ok(
+        &disp,
+        &unscoped_admin,
+        "project.add",
+        json!(ProjectParams {
+            name: Some("proj-b".into()),
+            path: Some(repo_b.to_string_lossy().to_string()),
+            force: false,
+        }),
+    )
+    .await;
+
+    // 3. Remote `project` param selects proj-b workflows, runs, schedules, packs; cross-tenant denied.
+    let wf_list_b: Page<yunta_protocol::views::WorkflowSummaryView> = rpc_ok(
+        &disp,
+        &unscoped_admin,
+        "workflow.list",
+        json!(WorkflowListParams {
+            project: Some("proj-b".into()),
+        }),
+    )
+    .await;
+    assert!(wf_list_b.items.iter().any(|w| w.name == "wf-b"));
+    assert!(!wf_list_b.items.iter().any(|w| w.name == "wf-a"));
+
+    let cross_wf_err = rpc_call(
+        &disp,
+        &scoped_a,
+        "workflow.list",
+        json!(WorkflowListParams {
+            project: Some("proj-b".into()),
+        }),
+    )
+    .await
+    .expect_err("proj-a token cannot list proj-b workflows");
+    assert_eq!(cross_wf_err.rule.as_deref(), Some("project_scope_denied"));
+
+    // 4. `workflow.check` rejects unknown `profile` strictly.
+    let bad_prof_err = rpc_call(
+        &disp,
+        &unscoped_admin,
+        "workflow.check",
+        json!(WorkflowCheckParams {
+            name: Some("wf-b".into()),
+            source: None,
+            profile: Some("nonexistent-profile".into()),
+            project: Some("proj-b".into()),
+        }),
+    )
+    .await
+    .expect_err("unknown workflow.check profile must fail closed");
+    assert_eq!(bad_prof_err.rule.as_deref(), Some("invalid_profile"));
+
+    // 5. `RunView.project`, `run.list` cursor pagination & `metrics.summary` filters.
+    let r1: RunView = rpc_ok(
+        &disp,
+        &unscoped_admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "wf-a".into(),
+            project: Some("proj-a".into()),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let r2: RunView = rpc_ok(
+        &disp,
+        &unscoped_admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "wf-b".into(),
+            project: Some("proj-b".into()),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(r1.project.as_deref(), Some("proj-a"));
+    assert_eq!(r2.project.as_deref(), Some("proj-b"));
+
+    let p1: Page<RunView> = rpc_ok(
+        &disp,
+        &unscoped_admin,
+        "run.list",
+        json!(RunListParams {
+            all: true,
+            limit: Some(1),
+            cursor: None,
+            project: None,
+        }),
+    )
+    .await;
+    assert_eq!(p1.items.len(), 1);
+    assert!(p1.next_cursor.is_some());
+    let p2: Page<RunView> = rpc_ok(
+        &disp,
+        &unscoped_admin,
+        "run.list",
+        json!(RunListParams {
+            all: true,
+            limit: Some(1),
+            cursor: p1.next_cursor,
+            project: None,
+        }),
+    )
+    .await;
+    assert_eq!(p2.items.len(), 1);
+    assert_ne!(p1.items[0].id, p2.items[0].id);
+
+    let metrics_b: Value = rpc_ok(
+        &disp,
+        &unscoped_admin,
+        "metrics.summary",
+        json!(MetricsSummaryParams {
+            since_ms: Some(FIXED_NOW_MS - 10_000),
+            project: Some("proj-b".into()),
+        }),
+    )
+    .await;
+    assert_eq!(metrics_b["flow"]["total_runs"], 1);
+
+    let metrics_future: Value = rpc_ok(
+        &disp,
+        &unscoped_admin,
+        "metrics.summary",
+        json!(MetricsSummaryParams {
+            since_ms: Some(FIXED_NOW_MS + 10_000),
+            project: Some("proj-b".into()),
+        }),
+    )
+    .await;
+    assert_eq!(metrics_future["flow"]["total_runs"], 0);
+
+    // Per-project schedule isolation.
+    let _: Value = rpc_ok(
+        &disp,
+        &unscoped_admin,
+        "schedule.set",
+        json!(ScheduleSetParams {
+            name: "sched-b".into(),
+            workflow: "wf-b".into(),
+            cron: "0 0 * * *".into(),
+            overlap: ScheduleOverlap::Skip,
+            catchup: ScheduleCatchup::Skip,
+            project: Some("proj-b".into()),
+        }),
+    )
+    .await;
+    let list_a_scheds: Page<ScheduleEntry> = rpc_ok(
+        &disp,
+        &scoped_a,
+        "schedule.list",
+        json!(ScheduleListParams { project: None }),
+    )
+    .await;
+    assert!(list_a_scheds.items.is_empty());
+
+    // 6. Remote `workflow.save` persists `workflow_draft_prs` in ControlStore across restart.
+    let wf_src: WorkflowSourceView = rpc_ok(
+        &disp,
+        &unscoped_admin,
+        "workflow.get",
+        json!(WorkflowGetParams {
+            name: "wf-a".into(),
+            place: Some(WorkflowPlace::Project),
+        }),
+    )
+    .await;
+    let saved: WorkflowSaveResult = rpc_ok(
+        &disp,
+        &unscoped_admin,
+        "workflow.save",
+        json!(WorkflowSaveParams {
+            name: "wf-a".into(),
+            place: WorkflowPlace::Project,
+            source: SIMPLE_CMD_WF.into(),
+            expected: ExpectedRevision::Revision {
+                sha256: wf_src.revision,
+            },
+        }),
+    )
+    .await;
+    assert_eq!(saved.revision, "draft-pr#1");
+    let persisted_draft = disp
+        .engine()
+        .store_arc()
+        .get_workflow_draft_pr("default", "wf-a")
+        .unwrap()
+        .expect("workflow draft PR must be persisted in ControlStore");
+    assert_eq!(persisted_draft.pr_number, 1);
+
+    // 7. Interactive browser OIDC login (`/auth/login` -> IdP -> `/auth/callback` -> cookie -> `/rpc` -> `/auth/logout`).
+    let no_redirect_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Unauthenticated Remote SPA request redirects to `/auth/login`.
+    let spa_resp = no_redirect_client
+        .get(format!("{base_url}/"))
+        .header("accept", "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spa_resp.status(), StatusCode::FOUND);
+    assert_eq!(
+        spa_resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|h| h.to_str().ok()),
+        Some("/auth/login?next=%2F")
+    );
+
+    // Step 1: `/auth/login` sets CSRF cookie `yunta_oidc_state` and redirects to IdP `/authorize`.
+    let login_resp = no_redirect_client
+        .get(format!("{base_url}/auth/login"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::FOUND);
+    let state_cookie = login_resp
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with("yunta_oidc_state="))
+        .expect("yunta_oidc_state cookie must be set")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let authorize_url = login_resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(authorize_url.starts_with(&format!("{issuer}/authorize")));
+
+    // Step 2: Follow IdP `/authorize` to get callback URL with `code` + `state`.
+    let idp_resp = no_redirect_client.get(&authorize_url).send().await.unwrap();
+    assert_eq!(idp_resp.status(), StatusCode::FOUND);
+    let callback_url = idp_resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    // Step 3: Hit `/auth/callback` with the CSRF cookie -> issues `yunta_session` HttpOnly; SameSite=Strict cookie.
+    let cb_resp = no_redirect_client
+        .get(&callback_url)
+        .header(reqwest::header::COOKIE, &state_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cb_resp.status(), StatusCode::SEE_OTHER);
+    let set_cookies: Vec<String> = cb_resp
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(str::to_string))
+        .collect();
+    let session_set = set_cookies
+        .iter()
+        .find(|c| c.starts_with("yunta_session="))
+        .expect("callback must issue yunta_session cookie");
+    assert!(session_set.contains("HttpOnly"));
+    assert!(session_set.contains("SameSite=Strict"));
+    let session_cookie = session_set.split(';').next().unwrap().to_string();
+
+    // Step 4: Same-origin `POST /rpc` with the session cookie authenticates as `dana@acme.dev` (`Approver`)
+    // (and missing `Origin` header is rejected 403 by CSRF protection).
+    let csrf_rejected = no_redirect_client
+        .post(format!("{base_url}/rpc"))
+        .header(reqwest::header::COOKIE, &session_cookie)
+        .header("content-type", "application/json")
+        .body(json!({ "jsonrpc": "2.0", "id": 0, "method": "run.list", "params": {} }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_rejected.status(), StatusCode::FORBIDDEN);
+
+    let rpc_resp = no_redirect_client
+        .post(format!("{base_url}/rpc"))
+        .header(reqwest::header::COOKIE, &session_cookie)
+        .header(reqwest::header::ORIGIN, &base_url)
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocol_version": 1,
+                    "client_name": "browser-test",
+                    "client_version": "0.1.0",
+                    "surface": "web"
+                }
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rpc_resp.status(), StatusCode::OK);
+    let init_body: Value = rpc_resp.json().await.unwrap();
+    assert_eq!(init_body["result"]["role"], "approver");
+
+    // Step 5: `POST /auth/logout` revokes the cookie so subsequent `/rpc` returns 401.
+    let logout_resp = no_redirect_client
+        .post(format!("{base_url}/auth/logout"))
+        .header(reqwest::header::COOKIE, &session_cookie)
+        .header(reqwest::header::ORIGIN, &base_url)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout_resp.status(), StatusCode::OK);
+
+    let after_logout = no_redirect_client
+        .post(format!("{base_url}/rpc"))
+        .header(reqwest::header::COOKIE, &session_cookie)
+        .header(reqwest::header::ORIGIN, &base_url)
+        .header("content-type", "application/json")
+        .body(json!({ "jsonrpc": "2.0", "id": 2, "method": "run.list", "params": {} }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
+
+    // 8. HTTP REST rate limiting enforces `policy.rate_limit_per_minute` with HTTP 429 JSON.
+    let pol = OrgPolicy {
+        rate_limit_per_minute: Some(2),
+        ..Default::default()
+    };
+    let _: Value = rpc_ok(
+        &disp,
+        &unscoped_admin,
+        "policy.save",
+        json!({ "policy": pol, "ttl_ms": 60_000 }),
+    )
+    .await;
+    let viewer_tok = disp
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "rate-limited-viewer".into(),
+            role: Role::Viewer,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+
+    let mut saw_429 = false;
+    for _ in 0..5 {
+        let resp = no_redirect_client
+            .get(format!("{base_url}/metrics"))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {viewer_tok}"),
+            )
+            .send()
+            .await
+            .unwrap();
+        if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+            saw_429 = true;
+            break;
+        }
+    }
+    assert!(
+        saw_429,
+        "GET /metrics must enforce policy.rate_limit_per_minute and return HTTP 429"
+    );
+
+    remote_srv.stop().await;
+    idp_handle.abort();
+}
+
+// ---------------------------------------------------------------------------
+// 5. Core wiring: packs, typed inputs, gates, limits, policy, merge queue, workers, edits
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn slice5_core_wiring_merge_repair_gates_limits_and_packs_contract() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+
+    // Create a project skill to verify auto-discovery into `Config.available_skills`.
+    std::fs::create_dir_all(repo.join(".yunta/skills/audit-check")).unwrap();
+    std::fs::write(
+        repo.join(".yunta/skills/audit-check/SKILL.md"),
+        "---\nname: audit-check\ndescription: audit helper\n---\nInspect carefully.\n",
+    )
+    .unwrap();
+
+    // Organization layer config at `<data_dir>/org-config.yaml` with wildcard network host ceiling & pricing.
+    std::fs::write(
+        data.join("org-config.yaml"),
+        "version: 1\nnetwork:\n  hosts:\n    - \"*.crates.io\"\npricing:\n  weighted_tokens_per_cent: 500\n  models:\n    claude/auto: 250\nmerge_queue:\n  max_repairs: 2\n",
+    )
+    .unwrap();
+
+    // Project scope must reject `pricing:` fail-closed so repos cannot spoof spend budgets.
+    let proj_pricing_err = parse_config(
+        "version: 1\npricing:\n  weighted_tokens_per_cent: 999999\n",
+        ConfigScope::Project,
+    )
+    .expect_err("project config must reject pricing overrides");
+    assert_eq!(proj_pricing_err.rule, "config_project_pricing");
+
+    let cfg_yaml = r#"version: 1
+commands:
+  ok: { cmd: "true" }
+  test: { cmd: "true" }
+  blocked: { cmd: "echo secret" }
+runners:
+  builder: { provider: claude }
+  reviewer: { provider: codex }
+  alt: { provider: claude }
+permissions:
+  commands:
+    deny: ["echo secret*"]
+workspace:
+  branch: "team/${vars.team}/${run.short_id}"
+  worktree: "wt/${project.slug}/${run.short_id}"
+  vars:
+    team: core
+merge_queue:
+  mode: pr_api_strict
+  on_stale_approval: require_reapproval
+limits:
+  visits: 3
+  object_size: 256B
+"#;
+    parse_config(cfg_yaml, ConfigScope::Project).expect("slice5 project config must parse");
+
+    let typed_inputs_wf = r#"version: 1
+description: Typed inputs and built-in expression roots
+defaults:
+  on_failure: { "*": ask }
+inputs:
+  retries: { type: int, default: "2" }
+  enabled: { type: bool, required: true }
+  mode: { type: enum, values: [fast, safe], required: true }
+nodes:
+  step:
+    kind: command
+    run: ok
+    when: 'inputs.retries == 2 && inputs.enabled == true && inputs.mode == "fast" && workflow.name == "typed-wf" && vars.team == "core"'
+"#;
+
+    let approver_expiry_wf = r#"version: 1
+description: Gate approvers and expiry
+nodes:
+  approval:
+    kind: gate
+    ask: always
+    approvers: ["lead-approver"]
+    expires: 1m
+    on_expiry: reject
+    message: Lead approval required
+    options:
+      - { id: approve, label: Approve }
+      - { id: reject, label: Reject }
+"#;
+
+    let two_node_wf = r#"version: 1
+description: Gate loop workflow to test runtime limits.visits enforcement
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  first:
+    kind: command
+    run: ok
+  review:
+    kind: gate
+    after: [first]
+    ask: always
+    message: Continue or loop?
+    options:
+      - { id: ok, label: Ok }
+      - { id: loop, label: Loop, to: first, max: 3 }
+"#;
+
+    let skill_wf = r#"version: 1
+description: Uses discovered project skill
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  work:
+    kind: agent
+    runner: builder
+    permissions: read
+    skills: [audit-check]
+    prompt: Check repository.
+  review:
+    kind: gate
+    after: [work]
+    shows: [findings]
+    message: Done?
+    options:
+      - { id: accept, label: Accept }
+"#;
+
+    init_git_repo(
+        &repo,
+        cfg_yaml,
+        &[
+            ("typed-wf", typed_inputs_wf),
+            ("approver-wf", approver_expiry_wf),
+            ("two-node", two_node_wf),
+            ("skill-wf", skill_wf),
+        ],
+    );
+
+    let forge = Arc::new(InMemoryForge::new());
+    let engine = Arc::new(
+        Engine::open(
+            repo.clone(),
+            person.clone(),
+            data.clone(),
+            Arc::clone(&forge) as Arc<dyn ForgePort>,
+            fixed_clock_at(FIXED_NOW_MS),
+            true,
+        )
+        .unwrap(),
+    );
+    let disp = Arc::new(
+        Dispatcher::new(
+            Arc::clone(&engine),
+            tmp.path().join("slice5.sock"),
+            "alice".into(),
+        )
+        .unwrap(),
+    );
+    let admin = AuthContext::local_admin("alice".into());
+
+    // 1. Organization layer + wildcard `network_hosts` narrowing + per-field `merge_queue` + `available_skills`.
+    let loaded = engine.load_config();
+    assert!(
+        loaded
+            .available_skills
+            .iter()
+            .any(|s| s.as_str() == "audit-check"),
+        "available_skills must auto-discover .yunta/skills/audit-check"
+    );
+    assert_eq!(loaded.merge_queue.max_repairs, 2);
+    assert_eq!(
+        loaded.merge_queue.on_stale_approval,
+        yunta_domain::merge_queue::StaleApprovalPolicy::RequireReapproval
+    );
+    let skill_check: yunta_protocol::views::WorkflowCheckView = rpc_ok(
+        &disp,
+        &admin,
+        "workflow.check",
+        json!({ "name": "skill-wf" }),
+    )
+    .await;
+    assert!(
+        skill_check.ok,
+        "skill-wf referencing discovered audit-check skill must pass: {:?}",
+        skill_check.diagnostics
+    );
+
+    // Wildcard narrowing across layers: `index.crates.io` narrows under `*.crates.io`.
+    let upper = parse_config(
+        "version: 1\nnetwork:\n  hosts:\n    - \"*.crates.io\"\n",
+        ConfigScope::Organization,
+    )
+    .unwrap();
+    let lower = parse_config(
+        "version: 1\nnetwork:\n  hosts:\n    - index.crates.io\n    - evil.example\n",
+        ConfigScope::Project,
+    )
+    .unwrap();
+    let merged = resolve_layers(&[upper, lower]);
+    assert!(merged.network_hosts.iter().any(|h| h == "index.crates.io"));
+    assert!(!merged.network_hosts.iter().any(|h| h == "evil.example"));
+
+    // 2. Bundled official packs install by name, `--yes` required on update, `pack.audit --run` wired.
+    for pack_name in [
+        "starter",
+        "fragua",
+        "bugfix-repro",
+        "merge-repair",
+        "test-coverage",
+    ] {
+        let _: Value = rpc_ok(
+            &disp,
+            &admin,
+            "pack.add",
+            json!(PackParams {
+                source: Some(pack_name.into()),
+                name: None,
+                global: false,
+                yes: true,
+                run_id: None,
+                project: None,
+            }),
+        )
+        .await;
+    }
+    let packs_page: Value = rpc_ok(
+        &disp,
+        &admin,
+        "pack.list",
+        json!(PackParams {
+            source: None,
+            name: None,
+            global: false,
+            yes: false,
+            run_id: None,
+            project: None,
+        }),
+    )
+    .await;
+    assert_eq!(packs_page["items"].as_array().unwrap().len(), 5);
+
+    // Updating an existing pack without `yes: true` must fail closed with `pack_confirmation_required`.
+    let confirm_err = rpc_call(
+        &disp,
+        &admin,
+        "pack.update",
+        json!(PackParams {
+            source: Some("starter".into()),
+            name: Some("starter".into()),
+            global: false,
+            yes: false,
+            run_id: None,
+            project: None,
+        }),
+    )
+    .await
+    .expect_err("pack.update without yes: true must require confirmation");
+    assert_eq!(
+        confirm_err.rule.as_deref(),
+        Some("pack_confirmation_required")
+    );
+
+    // Verify `starter/fix` and `fragua` expose local-branch option and `bugfix-repro` uses `scope: test_paths`.
+    let starter_fix =
+        std::fs::read_to_string(repo.join(".yunta/packs/starter/workflows/fix.yaml")).unwrap();
+    assert!(starter_fix.contains("id: local"));
+    let fragua_wf =
+        std::fs::read_to_string(repo.join(".yunta/packs/fragua/workflows/fragua.yaml")).unwrap();
+    assert!(fragua_wf.contains("id: local"));
+    let bugfix_wf =
+        std::fs::read_to_string(repo.join(".yunta/packs/bugfix-repro/workflows/bugfix-repro.yaml"))
+            .unwrap();
+    assert!(bugfix_wf.contains("scope: test_paths"));
+
+    // Verify `yunta init --dry-run` emits `workspace.test_paths` for Cargo repo.
+    let init_view = engine.init_project(false, true).unwrap();
+    assert!(
+        init_view.config_yaml.contains("test_paths:"),
+        "init_project must detect and emit workspace.test_paths: {}",
+        init_view.config_yaml
+    );
+
+    // Real bundled `packs/merge-repair` checks cleanly with kebab-case inputs (`branch-name`, `guard-baseline-sha`).
+    let mr_check: yunta_protocol::views::WorkflowCheckView = rpc_ok(
+        &disp,
+        &admin,
+        "workflow.check",
+        json!({ "name": "merge-repair/merge-repair" }),
+    )
+    .await;
+    assert!(
+        mr_check.ok,
+        "bundled merge-repair workflow must validate cleanly: {:?}",
+        mr_check.diagnostics
+    );
+
+    // 3. `workspace.preview` merges project `Config.workspace` (`vars`, `branch_template`, `worktree_template`).
+    let preview: Value = rpc_ok(
+        &disp,
+        &admin,
+        "workspace.preview",
+        json!(WorkspacePreviewParams {
+            config: Default::default(),
+            context: NamingContext {
+                project_slug: "demo".into(),
+                run_id: "01JABCDEFGHJKMNPQRSTABC123".into(),
+                ..Default::default()
+            },
+            existing_branches: Vec::new(),
+            existing_worktrees: Vec::new(),
+        }),
+    )
+    .await;
+    assert_eq!(preview["branch_name"], "team/core/stabc123");
+    assert_eq!(preview["worktree_rel_path"], "wt/demo/stabc123");
+
+    // 4. Typed `WorkflowInput` validation & built-in expression roots (`workflow.name`, `vars.*`).
+    let bad_input_err = rpc_call(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "typed-wf".into(),
+            inputs: BTreeMap::from([
+                ("enabled".into(), "not-a-bool".into()),
+                ("mode".into(), "fast".into()),
+            ]),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect_err("invalid typed bool input must fail");
+    assert_eq!(bad_input_err.code, ErrorCode::Invalid);
+
+    let typed_run: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "typed-wf".into(),
+            inputs: BTreeMap::from([
+                ("enabled".into(), "true".into()),
+                ("mode".into(), "fast".into()),
+            ]),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(typed_run.status, RunStatus::Finished);
+    let typed_events = engine.events_for_run(&typed_run.id).unwrap();
+    assert!(
+        typed_events.iter().any(|e| matches!(
+            &e.body,
+            EventBody::NodeFinished { node, .. } if node.as_str() == "step"
+        )),
+        "typed inputs + vars.team + workflow.name must make `step` `when` evaluate true"
+    );
+
+    // `pack.audit --run` validates the run ID cleanly.
+    let audit_run: Value = rpc_ok(
+        &disp,
+        &admin,
+        "pack.audit",
+        json!(PackParams {
+            source: None,
+            name: None,
+            global: false,
+            yes: false,
+            run_id: Some(typed_run.id.clone()),
+            project: None,
+        }),
+    )
+    .await;
+    assert_eq!(audit_run["ok"], true);
+
+    // 5. `limits.visits: 3` allows initial 2-visit walk + 1 reroute visit, then caps on visit 4!
+    let visits_run: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "two-node".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(visits_run.status, RunStatus::Waiting);
+    let visit_decs: Page<DecisionSummaryView> = rpc_ok(
+        &disp,
+        &admin,
+        "decision.list",
+        json!(DecisionListParams {
+            run_id: Some(visits_run.id.clone()),
+            open_only: true,
+            project: None,
+        }),
+    )
+    .await;
+    let after_loop: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: visits_run.id.clone(),
+            decision_id: visit_decs.items[0].id.clone(),
+            option: OptionId::parse("loop").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_ne!(
+        after_loop.status,
+        RunStatus::Finished,
+        "rerouting past limits.visits=3 must trigger cap instead of running unbounded"
+    );
+    // Second reroute (`total_node_visits >= 3`) must hit `limits.visits` when scheduling `first` again!
+    let visit_decs2: Page<DecisionSummaryView> = rpc_ok(
+        &disp,
+        &admin,
+        "decision.list",
+        json!(DecisionListParams {
+            run_id: Some(visits_run.id.clone()),
+            open_only: true,
+            project: None,
+        }),
+    )
+    .await;
+    let after_loop2: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: visits_run.id.clone(),
+            decision_id: visit_decs2.items[0].id.clone(),
+            option: OptionId::parse("loop").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await;
+    assert_ne!(
+        after_loop2.status,
+        RunStatus::Finished,
+        "rerouting past limits.visits=3 must trigger cap instead of running unbounded"
+    );
+    let visit_events = engine.events_for_run(&visits_run.id).unwrap();
+    assert!(
+        visit_events.iter().any(|e| matches!(
+            &e.body,
+            EventBody::NodeFailed {
+                failure: yunta_domain::event::Failure::Cap {
+                    cap: yunta_domain::event::CapKind::Visits,
+                    ..
+                },
+                ..
+            }
+        )),
+        "rerouting past limits.visits must emit NodeFailed(Cap::Visits), got {:?}",
+        visit_events.iter().map(|e| &e.body).collect::<Vec<_>>()
+    );
+
+    // 6. `GateNode.approvers` rejects unauthorized actor & `GateNode.expires` fires `DeadlineReached`.
+    let gate_run: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.start",
+        json!(RunRequest {
+            workflow: "approver-wf".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let gate_decs: Page<DecisionSummaryView> = rpc_ok(
+        &disp,
+        &admin,
+        "decision.list",
+        json!(DecisionListParams {
+            run_id: Some(gate_run.id.clone()),
+            open_only: true,
+            project: None,
+        }),
+    )
+    .await;
+    let gate_dec_id = gate_decs.items[0].id.clone();
+
+    // Verify `expires_at` was computed from `expires: 1m`.
+    let opened_exp = engine
+        .events_for_run(&gate_run.id)
+        .unwrap()
+        .into_iter()
+        .find_map(|e| match e.body {
+            EventBody::DecisionOpened { expires_at, .. } => expires_at,
+            _ => None,
+        });
+    assert_eq!(
+        opened_exp,
+        Some(Timestamp::from_millis(
+            FIXED_NOW_MS + SECS_PER_MINUTE * MS_PER_SEC
+        )),
+        "GateNode.expires must populate real expires_at timestamp"
+    );
+
+    // Unauthorized approver (`alice` not in `["lead-approver"]`) must be rejected.
+    let unauth_err = rpc_call(
+        &disp,
+        &admin,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: gate_run.id.clone(),
+            decision_id: gate_dec_id.clone(),
+            option: OptionId::parse("approve").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        }),
+    )
+    .await
+    .expect_err("unauthorized actor must be rejected by GateNode.approvers");
+    assert_eq!(unauth_err.rule.as_deref(), Some("gate_approver_denied"));
+
+    // Oversized note violates `limits.object_size: 256`.
+    let oversized_err = rpc_call(
+        &disp,
+        &admin,
+        "decision.note",
+        json!(DecisionNoteParams {
+            run_id: gate_run.id.clone(),
+            decision_id: gate_dec_id.clone(),
+            part: Part::Risks,
+            passage: None,
+            text: "x".repeat(400),
+            delegated_actor: None,
+        }),
+    )
+    .await
+    .expect_err("decision note exceeding limits.object_size must fail");
+    assert_eq!(oversized_err.code, ErrorCode::Invalid);
+
+    // Advance past `expires_at` via `tick_expired_decisions_at` -> appends `DeadlineReached` and executes `on_expiry`.
+    let expired_count = disp
+        .tick_expired_decisions_at(FIXED_NOW_MS + (SECS_PER_MINUTE + 5) * MS_PER_SEC)
+        .await;
+    assert_eq!(expired_count, 1);
+    let after_exp_events = engine.events_for_run(&gate_run.id).unwrap();
+    assert!(
+        after_exp_events
+            .iter()
+            .any(|e| matches!(e.body, EventBody::DeadlineReached { .. })),
+        "expiry ticker must emit DeadlineReached"
+    );
+
+    // 7. `permissions.commands.deny` blocks `box.run`.
+    let box_err = rpc_call(
+        &disp,
+        &admin,
+        "box.run",
+        json!(BoxRunParams {
+            command: vec!["echo".into(), "secret".into(), "payload".into()],
+        }),
+    )
+    .await
+    .expect_err("box.run must enforce permissions.commands.deny");
+    assert_eq!(box_err.code, ErrorCode::Refused);
+
+    // 8. `OrgPolicy`: `pricing`, `no_self_approval` on `run.grant`, `learning_raw_comments_allowed`, `clamp_lower`.
+    let custom_pricing = PricingConfig {
+        weighted_tokens_per_cent: Some(500),
+        models: BTreeMap::from([("claude/auto".to_string(), 250)]),
+    };
+    let est = PolicyManager::estimate_spend_cents_with_pricing(
+        10_000,
+        Some("claude/auto"),
+        &custom_pricing,
+    );
+    assert_eq!(
+        est, 40,
+        "custom per-model pricing (250 weighted tokens per cent) must yield 40 cents for 10,000 tokens"
+    );
+
+    let upper_pol = OrgPolicy {
+        network_ceiling: NetworkCeiling::Allowlist,
+        no_self_approval: true,
+        ..Default::default()
+    };
+    let lower_pol = OrgPolicy {
+        network_ceiling: NetworkCeiling::Open,
+        no_self_approval: false,
+        ..Default::default()
+    };
+    let clamped = lower_pol.clamp_lower(&upper_pol);
+    assert!(clamped.no_self_approval);
+    assert_eq!(clamped.network_ceiling, NetworkCeiling::Allowlist);
+
+    let pol = OrgPolicy {
+        no_self_approval: true,
+        learning_raw_comments_allowed: false,
+        ..Default::default()
+    };
+    let _: Value = rpc_ok(
+        &disp,
+        &admin,
+        "policy.save",
+        json!({ "policy": pol, "ttl_ms": 60_000 }),
+    )
+    .await;
+    let self_grant_err = rpc_call(
+        &disp,
+        &admin,
+        "run.grant",
+        json!({ "run_id": visits_run.id, "cap": "tokens", "amount": 1000 }),
+    )
+    .await
+    .expect_err("policy.no_self_approval must reject self-grant on run.grant");
+    assert_eq!(self_grant_err.rule.as_deref(), Some("no_self_approval"));
+
+    // 9. `worker_release("parked")` re-enqueues repeatable running runs & per-lease heartbeat reaping works.
+    let worker_run_id = RunId::parse("01JABCDEFGHJKMNPQRSTVWXY88").unwrap();
+    let wf_blob = engine
+        .blobs()
+        .put(SIMPLE_CMD_WF.as_bytes(), MAX_TEST_BLOB_BYTES)
+        .unwrap();
+    yunta_store::traits::EventStore::append(
+        engine.store_arc().as_ref(),
+        &yunta_domain::event::Event {
+            run: worker_run_id.clone(),
+            seq: yunta_domain::id::Seq::FIRST,
+            at: Timestamp::from_millis(FIXED_NOW_MS),
+            actor: Actor::person("alice", Surface::Cli),
+            body: EventBody::RunCreated {
+                project: yunta_domain::id::ProjectId::example(),
+                workflow: yunta_domain::id::WorkflowName::parse("two-node").unwrap(),
+                workflow_digest: wf_blob,
+                config: Box::new(engine.load_config().redacted_for_wire()),
+                base_sha: engine.workspace().resolve_base(None).unwrap(),
+                inputs: BTreeMap::new(),
+                given_gates: BTreeMap::new(),
+                work_item_fingerprint: None,
+                effective_level: None,
+                spend_project: Some("default".into()),
+            },
+        },
+    )
+    .unwrap();
+    let reg_params = WorkerRegisterParams {
+        worker_id: "01JABCDEFGHJKMNPQRSTVWXY01".into(),
+        capabilities: yunta_domain::cluster::WorkerCapabilities {
+            pool: "default".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            max_slots: 2,
+            has_env_runtime: false,
+        },
+    };
+    engine.worker_register(&reg_params).unwrap();
+    engine
+        .worker_enqueue_run(
+            &worker_run_id,
+            "default",
+            "default",
+            yunta_domain::cluster::QueuePriority::Normal,
+            false,
+            Some(yunta_domain::cluster::WorkerWorkSpec {
+                command: "true".into(),
+                repeatable: true,
+                has_network_or_secrets: false,
+                warm_paths: Vec::new(),
+                timeout_secs: Some(30),
+                max_checkpoint_bytes: None,
+            }),
+        )
+        .unwrap();
+    let claimed = engine
+        .worker_claim(&WorkerClaimParams {
+            run_id: None,
+            worker_id: "01JABCDEFGHJKMNPQRSTVWXY01".into(),
+            pool: Some("default".into()),
+        })
+        .unwrap();
+    engine
+        .worker_release(&WorkerReleaseParams {
+            run_id: RunId::parse(&claimed.lease.run_id).unwrap(),
+            worker_id: "01JABCDEFGHJKMNPQRSTVWXY01".into(),
+            lease_epoch: claimed.lease.lease_epoch,
+            reason: "parked".into(),
+        })
+        .unwrap();
+    assert!(
+        engine
+            .store_arc()
+            .list_worker_queue(None)
+            .unwrap()
+            .iter()
+            .any(|q| q.run_id == worker_run_id.as_str()),
+        "releasing repeatable run as `parked` must re-enqueue it instead of stranding"
+    );
+
+    // Re-claim and keep node heartbeat fresh while lease heartbeat goes stale -> must reap!
+    let claimed2 = engine
+        .worker_claim(&WorkerClaimParams {
+            run_id: None,
+            worker_id: "01JABCDEFGHJKMNPQRSTVWXY01".into(),
+            pool: Some("default".into()),
+        })
+        .unwrap();
+    // Refresh worker node heartbeat at a later timestamp while leaving lease `last_heartbeat_ms` behind.
+    let future_ms = jiff::Timestamp::now().as_millisecond() + 120_000;
+    {
+        let mut node = engine
+            .store_arc()
+            .list_worker_nodes()
+            .unwrap()
+            .into_iter()
+            .find(|n| n.worker_id == "01JABCDEFGHJKMNPQRSTVWXY01")
+            .unwrap();
+        node.last_heartbeat_ms = future_ms;
+        engine.store_arc().upsert_worker_node(&node).unwrap();
+    }
+    let reaped = engine.worker_reap_stale_leases(future_ms, 30_000).unwrap();
+    assert!(
+        reaped
+            .iter()
+            .any(|(rid, _, _)| rid.as_str() == claimed2.lease.run_id),
+        "stale lease must be reaped based on per-lease heartbeat even when worker node heartbeat is fresh"
+    );
+
+    // 10. `WorkflowEdit::SetKey` preserves string keys (`[wip]`) & `RemoveNode` cleans references.
+    let edit_src = r#"version: 1
+description: Initial
+nodes:
+  a:
+    kind: command
+    run: ok
+  b:
+    kind: gate
+    after: [a]
+    message: Review?
+    options:
+      - { id: ok, label: Ok }
+      - { id: back, label: Back, to: a, max: 1 }
+"#;
+    let with_str = apply_edit(
+        edit_src,
+        &WorkflowEdit::SetKey {
+            node: None,
+            key: "description".into(),
+            value: "[wip]".into(),
+        },
+    )
+    .unwrap();
+    let parsed_str = parse_workflow(&with_str).unwrap();
+    assert_eq!(parsed_str.description.as_deref(), Some("[wip]"));
+
+    let after_rm = apply_edit(edit_src, &WorkflowEdit::RemoveNode { id: "a".into() }).unwrap();
+    let parsed_rm = parse_workflow(&after_rm).unwrap();
+    assert!(!parsed_rm
+        .nodes
+        .contains_key(&yunta_domain::id::NodeId::parse("a").unwrap()));
+    let b_node = parsed_rm
+        .nodes
+        .get(&yunta_domain::id::NodeId::parse("b").unwrap())
+        .unwrap();
+    assert!(
+        b_node.common.after.is_empty(),
+        "RemoveNode must clean dangling `after` references"
+    );
+
+    // 11. Merge queue `on_stale_approval: require_reapproval` moves synced items into AwaitingReapproval.
+    let pr = forge
+        .open_pull_request(
+            &yunta_forge::port::PullRequestSpec {
+                head_branch: "team/core/mq-1".into(),
+                base_branch: "main".into(),
+                title: "MQ test PR".into(),
+                body: "Body".into(),
+                draft: false,
+            },
+            "sha-before-sync",
+        )
+        .unwrap();
+    let mq_item = engine
+        .merge_queue_enqueue(&MergeQueueEnqueueParams {
+            pr_number: pr.number,
+            run_id: typed_run.id.clone(),
+            branch_name: "team/core/mq-1".into(),
+            target_branch: "main".into(),
+            pr_head_sha: "sha-before-sync".into(),
+            project_id: Some("default".into()),
+        })
+        .unwrap();
+    let reconciled = engine
+        .merge_queue_reconcile_next(Some("default"))
+        .await
+        .unwrap()
+        .expect("reconciler must process queued merge item");
+    assert_eq!(reconciled.item_id, mq_item.item_id);
+    assert_eq!(
+        reconciled.state,
+        MergeQueueItemState::AwaitingReapproval,
+        "merge_queue.on_stale_approval=require_reapproval must pause synced SHA changes in AwaitingReapproval"
+    );
+}

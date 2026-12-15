@@ -2102,7 +2102,9 @@ impl DesktopStore {
                 }
             }
             SubscriptionEvent::MergeQueueChanged { .. }
-            | SubscriptionEvent::InitiativesChanged { .. } => {}
+            | SubscriptionEvent::InitiativesChanged { .. }
+            | SubscriptionEvent::RunDeleted { .. }
+            | SubscriptionEvent::ResyncRequired { .. } => {}
         }
     }
 

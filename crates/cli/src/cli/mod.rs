@@ -346,14 +346,11 @@ pub enum Command {
 
     /// Check daemon health, sandbox, and providers.
     Doctor {
-        /// Spend one turn per runner to prove login works.
-        #[arg(long, conflicts_with_all = ["rebuild", "box_mode"])]
-        session: bool,
         /// Rebuild read projections from the event log.
-        #[arg(long, conflicts_with_all = ["session", "box_mode"])]
+        #[arg(long, conflicts_with = "box_mode")]
         rebuild: bool,
         /// Run a command inside the project confinement box.
-        #[arg(long = "box", conflicts_with_all = ["session", "rebuild"])]
+        #[arg(long = "box", conflicts_with = "rebuild")]
         box_mode: bool,
         /// Command and arguments executed by `--box`.
         #[arg(last = true, value_name = "CMD", requires = "box_mode")]

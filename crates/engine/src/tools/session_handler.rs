@@ -7,14 +7,14 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 use yunta_contract::rules::{refusal, RuleId, ToolRefusal};
 use yunta_contract::tools::RunTool;
-use yunta_domain::config::{Config, ScopeRequestMode};
+use yunta_domain::config::{AskPolicy, Config, ScopeRequestMode};
 use yunta_domain::document::{
     DocumentKind, FindingItem, FindingLocation, FindingsDocument, QuestionsDocument,
     RecommendationDocument, SpecDocument, TaskCriterion, TaskItem, TasksDocument,
 };
 use yunta_domain::event::{DecisionKind, DecisionOption, EventBody, NoteKey};
 use yunta_domain::id::{
-    DecisionId, Digest, FindingId, GateId, NodePath, OptionId, OutputName, SessionId,
+    CommandName, DecisionId, Digest, FindingId, GateId, NodePath, OptionId, OutputName, SessionId,
 };
 use yunta_domain::workflow::OutputType;
 use yunta_store::traits::BlobStore;
@@ -29,8 +29,11 @@ use crate::tools::{KnowledgeRunToolHandler, RunToolHandler};
 
 /// Callback supplied by the engine to run a confined base/proof/head/check command synchronously
 /// from inside a tool handler (such as `red-at-base`, `spec-red`, `finding-fails-now`, and `check`).
-pub type CommandCheckFn =
-    Arc<dyn Fn(&str, CommandEvalTarget) -> Result<CommandEvalOutcome, String> + Send + Sync>;
+pub type CommandCheckFn = Arc<
+    dyn Fn(&str, Option<&CommandName>, CommandEvalTarget) -> Result<CommandEvalOutcome, String>
+        + Send
+        + Sync,
+>;
 
 /// Target tree on which a criterion or check command should run.
 #[derive(Debug, Clone)]
@@ -105,6 +108,8 @@ pub struct SessionToolState {
     pub granted_extra_scope: Vec<String>,
     /// Number of `search_knowledge` / `read_knowledge` calls executed during this session.
     pub knowledge_calls: u32,
+    /// Number of `contest` rounds opened during this session.
+    pub contest_rounds: u32,
 }
 
 /// Canonical label prefix on `DecisionKind::JudgeChange` approve options carrying
@@ -131,6 +136,9 @@ pub struct SessionToolRuntime<B: BlobStore + Send + Sync + 'static> {
     pub effective_level: Option<yunta_domain::ingestion::AdoptionLevel>,
     pub has_tasks_exec_node: bool,
     pub is_merge_repair: bool,
+    pub node_ask: Option<AskPolicy>,
+    pub allows_protected_proposal: Vec<String>,
+    pub contest_rounds_used: u32,
     pub blobs: Arc<B>,
     pub knowledge: Option<KnowledgeRunToolHandler>,
     pub rag_search: Option<RagSearchFn>,
@@ -330,6 +338,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                     &value,
                     &self.rt.config,
                     self.rt.accepted_spec.as_ref(),
+                    &self.rt.allows_protected_proposal,
                 )?;
                 if let Some(level) = self.rt.effective_level {
                     if self.rt.plan_self || self.rt.has_tasks_exec_node {
@@ -644,9 +653,9 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
     fn resolve_criterion_cmd(
         &self,
         crit: &TaskCriterion,
-    ) -> Result<Option<(String, bool)>, ToolRefusal> {
+    ) -> Result<Option<(String, Option<CommandName>, bool)>, ToolRefusal> {
         match crit {
-            TaskCriterion::Cmd { cmd, guard, .. } => Ok(Some((cmd.clone(), *guard))),
+            TaskCriterion::Cmd { cmd, guard, .. } => Ok(Some((cmd.clone(), None, *guard))),
             TaskCriterion::Run { run, guard, .. } => {
                 let Some(def) = self.rt.config.commands.get(run) else {
                     return Err(refusal(
@@ -654,7 +663,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                         Some(&format!("unknown configured command `{run}`")),
                     ));
                 };
-                Ok(Some((def.cmd.clone(), *guard)))
+                Ok(Some((def.cmd.clone(), Some(run.clone()), *guard)))
             }
             TaskCriterion::Gone { .. } => Ok(None),
         }
@@ -663,17 +672,18 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
     fn validate_tasks_at_base(&self, doc: &TasksDocument) -> Result<(), ToolRefusal> {
         for task in &doc.tasks {
             for crit in &task.criteria {
-                let Some((cmd, is_guard)) = self.resolve_criterion_cmd(crit)? else {
+                let Some((cmd, cmd_name, is_guard)) = self.resolve_criterion_cmd(crit)? else {
                     continue;
                 };
                 let outcome =
-                    (self.rt.eval_command)(&cmd, CommandEvalTarget::Base).map_err(|e| {
-                        if is_guard {
-                            refusal(RuleId::GuardGreenAtBase, Some(&e))
-                        } else {
-                            refusal(RuleId::RedAtBase, Some(&e))
-                        }
-                    })?;
+                    (self.rt.eval_command)(&cmd, cmd_name.as_ref(), CommandEvalTarget::Base)
+                        .map_err(|e| {
+                            if is_guard {
+                                refusal(RuleId::GuardGreenAtBase, Some(&e))
+                            } else {
+                                refusal(RuleId::RedAtBase, Some(&e))
+                            }
+                        })?;
                 if is_guard && !outcome.passed {
                     let exit_label = outcome
                         .exit_code
@@ -720,6 +730,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
             for test in &tspec.tests {
                 let outcome = (self.rt.eval_command)(
                     &test.cmd,
+                    None,
                     CommandEvalTarget::ProofOverBase {
                         files: files.clone(),
                     },
@@ -752,11 +763,12 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
         &self,
         crit: &TaskCriterion,
     ) -> Result<(), ToolRefusal> {
-        let Some((cmd, _)) = self.resolve_criterion_cmd(crit)? else {
+        let Some((cmd, cmd_name, _)) = self.resolve_criterion_cmd(crit)? else {
             return Ok(());
         };
-        let outcome = (self.rt.eval_command)(&cmd, CommandEvalTarget::CurrentTree)
-            .map_err(|e| refusal(RuleId::FindingFailsNow, Some(&e)))?;
+        let outcome =
+            (self.rt.eval_command)(&cmd, cmd_name.as_ref(), CommandEvalTarget::CurrentTree)
+                .map_err(|e| refusal(RuleId::FindingFailsNow, Some(&e)))?;
         if outcome.exit_code.is_none() {
             return Err(refusal(
                 RuleId::FindingFailsNow,
@@ -882,6 +894,9 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 ))
             }
             ScopeRequestMode::Rules => {
+                if self.rt.node_ask == Some(AskPolicy::Always) {
+                    return self.open_scope_decision();
+                }
                 let max_files =
                     usize::try_from(self.rt.config.permissions.scope_requests_max_files)
                         .unwrap_or(0);
@@ -1027,6 +1042,22 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 RuleId::Shape,
                 Some("cannot contest a task or spec criterion outside that task session"),
             ));
+        }
+        let contest_cap = self.rt.config.limits.contest_rounds;
+        if let Ok(mut st) = self.rt.state.lock() {
+            let used = self
+                .rt
+                .contest_rounds_used
+                .saturating_add(st.contest_rounds);
+            if used >= contest_cap {
+                return Err(refusal(
+                    RuleId::Shape,
+                    Some(&format!(
+                        "contest rounds cap reached (`limits.contest_rounds` = {contest_cap})"
+                    )),
+                ));
+            }
+            st.contest_rounds = st.contest_rounds.saturating_add(1);
         }
         self.emit(EventBody::CriterionContested {
             node: self.rt.node.clone(),
@@ -1505,13 +1536,16 @@ mod tests {
             effective_level: None,
             has_tasks_exec_node: false,
             is_merge_repair: false,
+            node_ask: None,
+            allows_protected_proposal: Vec::new(),
+            contest_rounds_used: 0,
             blobs,
             knowledge: None,
             rag_search: None,
             append_event: Arc::new(|_| Ok(())),
             next_decision_id: Arc::new(DecisionId::example),
             next_finding_id: Arc::new(FindingId::example),
-            eval_command: Arc::new(|_, _| {
+            eval_command: Arc::new(|_, _, _| {
                 Ok(CommandEvalOutcome {
                     passed: true,
                     exit_code: Some(0),

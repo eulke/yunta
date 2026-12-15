@@ -295,6 +295,7 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
                 cron: "@hourly".into(),
                 overlap: ScheduleOverlap::Skip,
                 catchup: ScheduleCatchup::Skip,
+                project: None,
             }),
         )
         .await;
@@ -332,6 +333,7 @@ async fn sqlite_persistence_survives_daemon_restart_including_no_self_approval_a
                 with_changes: false,
                 runners: BTreeMap::new(),
                 idempotency_key: None,
+                project: None,
             }),
         )
         .await;
@@ -624,6 +626,7 @@ nodes:
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -651,6 +654,7 @@ nodes:
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -671,6 +675,7 @@ nodes:
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -696,6 +701,7 @@ nodes:
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -758,6 +764,7 @@ nodes:
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -791,6 +798,7 @@ async fn run_snapshots_blob_gc_and_backup_integrity_check() {
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -817,6 +825,13 @@ async fn run_snapshots_blob_gc_and_backup_integrity_check() {
     let blobs = yunta_store::blobs::LocalBlobStore::open(data.join("objects")).unwrap();
     let orphan_digest = blobs.put(b"orphan-blob-payload-for-gc", 1024).unwrap();
     assert!(blobs.get(&orphan_digest).is_ok());
+    // Backdate mtime past the 60s unconditional in-flight grace window so `gc` reclaims it.
+    blobs
+        .set_modified_time(
+            &orphan_digest,
+            std::time::SystemTime::now() - std::time::Duration::from_secs(120),
+        )
+        .unwrap();
 
     let dry_report = disp.engine().gc(true).unwrap();
     assert!(
@@ -1530,6 +1545,7 @@ async fn cron_scheduler_yaml_catchup_and_overlap_queue_end_to_end() {
             cron: "99 * * * *".into(),
             overlap: ScheduleOverlap::Skip,
             catchup: ScheduleCatchup::Skip,
+            project: None,
         }),
     )
     .await;
@@ -1546,6 +1562,7 @@ async fn cron_scheduler_yaml_catchup_and_overlap_queue_end_to_end() {
         json!(ScheduleFireParams {
             name: "hourly-catchup".into(),
             fire_at_ms: Some(t_10_00),
+            project: None,
         }),
     )
     .await;
@@ -1714,6 +1731,7 @@ runners:
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -1734,6 +1752,7 @@ runners:
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -2234,6 +2253,7 @@ async fn oidc_pkce_scheme_favicon_remote_cron_and_restart_resume_contract() {
             cron: "* * * * *".into(),
             overlap: ScheduleOverlap::Allow,
             catchup: ScheduleCatchup::Skip,
+            project: None,
         }),
     )
     .await;
@@ -2407,6 +2427,7 @@ limits:
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -2441,6 +2462,7 @@ limits:
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -2495,6 +2517,7 @@ limits:
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -2532,6 +2555,7 @@ limits:
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -2604,6 +2628,7 @@ async fn delegated_actor_rejects_non_bridge_roles_and_namespaces_replay_after_ma
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;

@@ -615,6 +615,67 @@ async fn replay_subscriptions(
                     format!("failed to re-subscribe `{topic}`: {e}"),
                 )
             })?;
+        // Await and validate the matching `subscribe` response before proceeding so
+        // server errors aren't dropped and interleaved push frames are forwarded cleanly.
+        let req_id = req.id.clone();
+        tokio::time::timeout(Duration::from_secs(RPC_TIMEOUT_SECS), async {
+            while let Some(frame_res) = stream.next().await {
+                let msg = frame_res.map_err(|e| {
+                    ProtocolError::new(
+                        ErrorCode::Unavailable,
+                        Some("ws_resubscribe"),
+                        format!("WebSocket error waiting for re-subscribe `{topic}`: {e}"),
+                    )
+                })?;
+                let payload = match msg {
+                    WsMessage::Text(t) => t.as_bytes().to_vec(),
+                    WsMessage::Binary(b) => b.to_vec(),
+                    WsMessage::Ping(p) => {
+                        stream.send(WsMessage::Pong(p)).await.map_err(|e| {
+                            ProtocolError::new(
+                                ErrorCode::Unavailable,
+                                Some("ws_send"),
+                                format!("failed to send pong during re-subscribe: {e}"),
+                            )
+                        })?;
+                        continue;
+                    }
+                    WsMessage::Pong(_) | WsMessage::Frame(_) => continue,
+                    WsMessage::Close(_) => {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Unavailable,
+                            Some("ws_closed"),
+                            format!("server closed WebSocket while re-subscribing `{topic}`"),
+                        ));
+                    }
+                };
+                match parse_frame(&payload) {
+                    Ok(RpcFrame::Response(resp)) if resp.id == req_id => {
+                        ClientCore::unwrap_response(resp)?;
+                        return Ok(());
+                    }
+                    Ok(RpcFrame::Notification(notif)) => {
+                        record_observed_revision(shared, &notif);
+                        // best-effort: broadcast channel returns Err only when zero receivers exist.
+                        let _ = shared.notifications_tx.send(notif);
+                    }
+                    Ok(RpcFrame::Response(_) | RpcFrame::Request(_)) | Err(_) => {}
+                }
+            }
+            Err(ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("ws_eof"),
+                format!("WebSocket ended before re-subscribe confirmation for `{topic}`"),
+            ))
+        })
+        .await
+        .map_err(|_| {
+            ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("rpc_timeout"),
+                format!("timed out waiting for re-subscribe confirmation for `{topic}`"),
+            )
+        })??;
     }
     Ok(())
 }

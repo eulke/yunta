@@ -26,8 +26,8 @@ pub(crate) const PRE_MIGRATE_BACKUP_MODE: u32 = 0o600;
 #[cfg(unix)]
 const PRIVATE_BACKUP_DIR_MODE: u32 = 0o700;
 
-/// Current SQLite schema version supported by this build (eight numbered forward migrations).
-pub const SCHEMA_VERSION: u32 = 8;
+/// Current SQLite schema version supported by this build (nine numbered forward migrations).
+pub const SCHEMA_VERSION: u32 = 9;
 
 /// Current derived-projection format version stored in `meta.projection_version`.
 pub const PROJECTION_VERSION: u32 = 1;
@@ -438,6 +438,126 @@ SET open_findings = (
 );
 "#;
 
+const MIGRATION_9_TABLES_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS opened_places (
+    actor_key TEXT NOT NULL,
+    decision_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    place TEXT NOT NULL,
+    opened_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (actor_key, decision_id, place)
+);
+
+CREATE INDEX IF NOT EXISTS idx_opened_places_run_id
+    ON opened_places(run_id);
+
+CREATE INDEX IF NOT EXISTS idx_opened_places_decision_id
+    ON opened_places(decision_id);
+
+CREATE TABLE IF NOT EXISTS web_sessions (
+    session_hash TEXT PRIMARY KEY,
+    auth_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    last_active_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_web_sessions_expires_at
+    ON web_sessions(expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS gateway_run_usage (
+    run_id TEXT PRIMARY KEY,
+    weighted_tokens INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rate_limit_windows (
+    actor_key TEXT NOT NULL,
+    window_minute INTEGER NOT NULL,
+    request_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (actor_key, window_minute)
+);
+
+CREATE INDEX IF NOT EXISTS idx_rate_limit_windows_minute
+    ON rate_limit_windows(window_minute);
+
+CREATE TABLE IF NOT EXISTS workflow_draft_prs (
+    project_id TEXT NOT NULL,
+    workflow_name TEXT NOT NULL,
+    branch_name TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (project_id, workflow_name)
+);
+
+CREATE TABLE IF NOT EXISTS merge_queue_reconcile_locks (
+    project_id TEXT PRIMARY KEY,
+    holder_id TEXT NOT NULL,
+    expires_at_ms INTEGER NOT NULL
+);
+"#;
+
+const MIGRATION_9_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS opened_places (
+    actor_key TEXT NOT NULL,
+    decision_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    place TEXT NOT NULL,
+    opened_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (actor_key, decision_id, place)
+);
+
+CREATE INDEX IF NOT EXISTS idx_opened_places_run_id
+    ON opened_places(run_id);
+
+CREATE INDEX IF NOT EXISTS idx_opened_places_decision_id
+    ON opened_places(decision_id);
+
+CREATE TABLE IF NOT EXISTS web_sessions (
+    session_hash TEXT PRIMARY KEY,
+    auth_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    last_active_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_web_sessions_expires_at
+    ON web_sessions(expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS gateway_run_usage (
+    run_id TEXT PRIMARY KEY,
+    weighted_tokens INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rate_limit_windows (
+    actor_key TEXT NOT NULL,
+    window_minute INTEGER NOT NULL,
+    request_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (actor_key, window_minute)
+);
+
+CREATE INDEX IF NOT EXISTS idx_rate_limit_windows_minute
+    ON rate_limit_windows(window_minute);
+
+CREATE TABLE IF NOT EXISTS workflow_draft_prs (
+    project_id TEXT NOT NULL,
+    workflow_name TEXT NOT NULL,
+    branch_name TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (project_id, workflow_name)
+);
+
+CREATE TABLE IF NOT EXISTS merge_queue_reconcile_locks (
+    project_id TEXT PRIMARY KEY,
+    holder_id TEXT NOT NULL,
+    expires_at_ms INTEGER NOT NULL
+);
+
+ALTER TABLE worker_leases ADD COLUMN last_heartbeat_ms INTEGER NOT NULL DEFAULT 0;
+"#;
+
 const MIGRATION_SQLS: &[&str] = &[
     MIGRATION_1_SQL,
     MIGRATION_2_SQL,
@@ -447,6 +567,7 @@ const MIGRATION_SQLS: &[&str] = &[
     MIGRATION_6_SQL,
     MIGRATION_7_SQL,
     MIGRATION_8_CHECKSUM_INPUT,
+    MIGRATION_9_SQL,
 ];
 
 /// Returns the ordered forward-only SQLite [`Migrations`] bundle.
@@ -461,7 +582,22 @@ pub fn sqlite_migrations() -> Migrations<'static> {
         M::up(MIGRATION_6_SQL),
         M::up(MIGRATION_7_SQL),
         M::up_with_hook("", schema_8_repair_and_backfills_hook),
+        M::up_with_hook(
+            MIGRATION_9_TABLES_SQL,
+            schema_9_add_worker_lease_heartbeat_hook,
+        ),
     ])
+}
+
+fn schema_9_add_worker_lease_heartbeat_hook(
+    tx: &rusqlite::Transaction<'_>,
+) -> rusqlite_migration::HookResult {
+    if !table_has_column(tx, "worker_leases", "last_heartbeat_ms")? {
+        tx.execute_batch(
+            "ALTER TABLE worker_leases ADD COLUMN last_heartbeat_ms INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    Ok(())
 }
 
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, rusqlite::Error> {
@@ -1783,6 +1919,7 @@ mod tests {
             "ef8977ccb03e278bf22c23462d2471ef9738d42f8495005f927a0e3d2d94b520",
             "b49269899efcf8abdeb045804ae20f77847bcc60f1c9cf252a2059d36472f372",
             "a682707c13074d9b2790f042c81bad6ad88b85455948a127bc43785217896d0c",
+            "244e1c235773d160c1dd1781a97b86d81a2409052d2625aaed425d72fd09ceec",
         ];
         assert_eq!(MIGRATION_SQLS.len(), expected.len());
         assert_eq!(expected.len(), usize::try_from(SCHEMA_VERSION).unwrap());

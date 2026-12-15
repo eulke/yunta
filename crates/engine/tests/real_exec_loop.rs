@@ -228,6 +228,9 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         effective_level: None,
         has_tasks_exec_node: false,
         is_merge_repair: false,
+        node_ask: None,
+        allows_protected_proposal: Vec::new(),
+        contest_rounds_used: 0,
         blobs: Arc::clone(&blobs),
         knowledge: Some(SessionRunToolHandler::<LocalBlobStore>::knowledge_handler(
             Arc::clone(&knowledge),
@@ -247,7 +250,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
                 yunta_domain::id::FindingId::from_parts(1_750_000_000_000, n)
             })
         },
-        eval_command: Arc::new(|cmd, _target| {
+        eval_command: Arc::new(|cmd, _cmd_name, _target| {
             if cmd.contains("NO_RESULT") {
                 return Ok(CommandEvalOutcome {
                     passed: false,
@@ -2054,10 +2057,15 @@ nodes:
         "expected Failure::Merge with broken_criteria: {reg_events:#?}"
     );
     // Verify `run_tree` rolled back cleanly so `src/poison.txt` does NOT exist and `src/a.txt` is intact!
-    let run_tree = tmp
-        .path()
-        .join("data2/worktrees/r")
-        .join(&reg_run.id.as_str()[reg_run.id.as_str().len().saturating_sub(10)..]);
+    let run_tree = reg_events
+        .iter()
+        .find_map(|e| match &e.body {
+            EventBody::TreeLeased { tree, .. } => {
+                Some(tmp.path().join("data2/worktrees").join(tree))
+            }
+            _ => None,
+        })
+        .expect("run must record TreeLeased event");
     assert!(
         !run_tree.join("src/poison.txt").exists(),
         "regressed integration commit must be rolled back from the run worktree"

@@ -28,8 +28,7 @@ nodes:
     kind: agent
     after: [approve-repro]
     permissions: edit
-    scope:
-      - tests/**
+    scope: test_paths
     prompt: { file: prompts/write-repro.md }
   open-pr:
     kind: pull_request

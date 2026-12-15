@@ -71,6 +71,7 @@ fn sample_run_view(status: RunStatus) -> RunView {
         id: RunId::example(),
         revision: 2,
         workflow: "yunta/fix".into(),
+        project: None,
         status,
         stop_reason: None,
         outcome: None,

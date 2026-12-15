@@ -49,6 +49,10 @@ pub struct CheckSpec {
     pub repeatable: bool,
     #[serde(default)]
     pub environment: Option<String>,
+    /// Declared `commands.<name>` key when this check references a configured command spec,
+    /// used to apply that command's declared `network` and `secrets` under OS confinement.
+    #[serde(default)]
+    pub command_name: Option<String>,
 }
 
 /// Verdict for a single criterion or guard in one judgment phase.

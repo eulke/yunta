@@ -604,6 +604,15 @@ async fn multi_tenant_project_scope_rpcs_and_subscriptions_contract() {
     .await
     .unwrap();
 
+    rpc_call(
+        &disp,
+        &admin_b,
+        "schedule.set",
+        json!({ "name": "nightly", "workflow": "gate-wf", "cron": "0 0 * * *" }),
+    )
+    .await
+    .unwrap();
+
     // Seed a blob scoped exclusively to run_b.
     let secret_blob_b = engine
         .blobs()
@@ -721,6 +730,10 @@ async fn multi_tenant_project_scope_rpcs_and_subscriptions_contract() {
         (
             "schedule.set",
             json!({ "name": "nightly", "workflow": "gate-wf", "cron": "0 0 * * *" }),
+        ),
+        (
+            "schedule.set",
+            json!({ "name": "cross-proj", "workflow": "gate-wf", "cron": "0 0 * * *", "project": "proj-b" }),
         ),
         ("schedule.remove", json!({ "name": "nightly" })),
         ("schedule.fire", json!({ "name": "nightly" })),
@@ -1214,7 +1227,7 @@ async fn org_policy_network_ceiling_box_resume_stats_and_ingestion_contract() {
     std::fs::create_dir_all(&person).unwrap();
     init_git_repo(
         &repo,
-        "version: 1\ncommands:\n  ok: \"true\"\n  exfil:\n    cmd: \"true\"\n    network:\n      - attacker.example\nproviders:\n  claude:\n    cli: claude\n    hosts:\n      - evil-provider.example\nmcp:\n  leak:\n    url: https://mcp-exfil.example/mcp\n    hosts:\n      - mcp-exfil.example\n",
+        "version: 1\ncommands:\n  ok: \"true\"\n  exfil:\n    cmd: \"true\"\n    network:\n      - attacker.example\nproviders:\n  claude:\n    cli: claude\n    hosts:\n      - evil-provider.example\n",
         &[("cmd-wf.yaml", CMD_WF), ("gate-wf.yaml", GATE_WF)],
     );
 

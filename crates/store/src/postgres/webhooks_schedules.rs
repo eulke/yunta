@@ -26,6 +26,23 @@ impl PostgresStore {
         })
     }
 
+    /// Lists all persisted schedule rows `(name, project_id, spec_json)`.
+    pub fn list_schedules_with_project(&self) -> Result<Vec<(String, String, String)>, StoreError> {
+        let pool = self.pool();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached("SELECT id, project_id, spec_json FROM schedules ORDER BY id ASC")
+                .await
+                .map_err(pg_err)?;
+            let rows = client.query(&stmt, &[]).await.map_err(pg_err)?;
+            Ok(rows
+                .into_iter()
+                .map(|r| (r.get(0), r.get(1), r.get(2)))
+                .collect())
+        })
+    }
+
     /// Upserts a schedule specification in `schedules`.
     pub fn upsert_schedule(
         &self,

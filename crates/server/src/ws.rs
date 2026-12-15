@@ -12,6 +12,7 @@ use tokio::sync::broadcast;
 use yunta_domain::event::Surface;
 use yunta_protocol::methods::{InitializeParams, SubscribeParams};
 use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcId, RpcResponse};
+use yunta_protocol::views::SubscriptionEvent;
 
 use crate::auth::{AuthContext, WebSocketSessionGuard};
 use crate::maintenance::DaemonService;
@@ -31,6 +32,7 @@ pub async fn serve_axum_ws(
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut conn_shutdown = service.subscribe_shutdown();
     let mut notif_rx = service.subscribe_notifications();
+    let mut voice_rx = service.subscribe_voice();
     let mut subscribed: HashSet<String> = HashSet::new();
     let mut surface = Surface::Web;
 
@@ -130,6 +132,34 @@ pub async fn serve_axum_ws(
             }
             pushed = notif_rx.recv() => {
                 match pushed {
+                    Ok(notif) => {
+                        if let Some(filtered) =
+                            service.filter_notification_for_auth(&auth, &subscribed, notif)
+                        {
+                            let raw = serde_json::to_string(&filtered).unwrap_or_default();
+                            if ws_tx.send(Message::Text(raw.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if !subscribed.is_empty() {
+                            let resync = SubscriptionEvent::ResyncRequired {
+                                topic: "*".to_string(),
+                                reason: "broadcast_lagged".to_string(),
+                            }
+                            .into_notification();
+                            let raw = serde_json::to_string(&resync).unwrap_or_default();
+                            if ws_tx.send(Message::Text(raw.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            voice_pushed = voice_rx.recv() => {
+                match voice_pushed {
                     Ok(notif) => {
                         if let Some(filtered) =
                             service.filter_notification_for_auth(&auth, &subscribed, notif)

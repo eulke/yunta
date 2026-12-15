@@ -651,6 +651,12 @@ impl PostgresStore {
                 tx.execute("DELETE FROM incidents WHERE active_run_id = $1", &[&rid])
                     .await
                     .map_err(pg_err)?;
+                tx.execute("DELETE FROM opened_places WHERE run_id = $1", &[&rid])
+                    .await
+                    .map_err(pg_err)?;
+                tx.execute("DELETE FROM gateway_run_usage WHERE run_id = $1", &[&rid])
+                    .await
+                    .map_err(pg_err)?;
                 tx.execute(
                     "UPDATE schedule_firings SET run_id = NULL WHERE run_id = $1",
                     &[&rid],
@@ -1423,6 +1429,19 @@ impl EventStore for PostgresStore {
         })
     }
 
+    fn count_running_runs(&self) -> Result<usize, StoreError> {
+        let pool = self.pool.clone();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached("SELECT COUNT(*) FROM runs WHERE status = 'running'")
+                .await
+                .map_err(pg_err)?;
+            let count: i64 = client.query_one(&stmt, &[]).await.map_err(pg_err)?.get(0);
+            Ok(usize::try_from(count).unwrap_or(0))
+        })
+    }
+
     fn list_open_decisions(&self) -> Result<Vec<OpenDecisionRow>, StoreError> {
         let pool = self.pool.clone();
         self.block_on(async move {
@@ -1443,12 +1462,35 @@ impl EventStore for PostgresStore {
                 let node_s: String = row.get(3);
                 let opened_ms: i64 = row.get(4);
                 let expires_ms: Option<i64> = row.get(5);
-                let kind: DecisionKind = serde_json::from_str(&format!("\"{kind_s}\""))?;
+                let kind: DecisionKind = match serde_json::from_str(&format!("\"{kind_s}\"")) {
+                    Ok(k) => k,
+                    Err(err) => {
+                        tracing::warn!(
+                            decision_id = %dec_s,
+                            kind = %kind_s,
+                            error = %err,
+                            "skipping unreadable postgres decisions row"
+                        );
+                        continue;
+                    }
+                };
+                let (Ok(decision), Ok(run), Ok(node)) = (
+                    DecisionId::parse(&dec_s),
+                    RunId::parse(&run_s),
+                    NodePath::parse(&node_s),
+                ) else {
+                    tracing::warn!(
+                        decision_id = %dec_s,
+                        run_id = %run_s,
+                        "skipping postgres decisions row with invalid identifiers"
+                    );
+                    continue;
+                };
                 out.push(OpenDecisionRow {
-                    decision: DecisionId::parse(dec_s)?,
-                    run: RunId::parse(run_s)?,
+                    decision,
+                    run,
                     kind,
-                    node: NodePath::parse(node_s)?,
+                    node,
                     opened_at: Timestamp::from_millis(opened_ms),
                     expires_at: expires_ms.map(Timestamp::from_millis),
                 });
@@ -2146,6 +2188,20 @@ async fn apply_event_projections_in_tx(
                 .await
                 .map_err(pg_err)?;
             tx.execute(&ins_stmt, &[&project_s, &new_branch, &run_s])
+                .await
+                .map_err(pg_err)?;
+            update_run_row_in_tx(tx, run_s, status_s, outcome_s, seq_i, at_ms).await?;
+        }
+        EventBody::TreeLeased { tree, .. } => {
+            let wt_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO active_worktrees (worktree_rel_path, run_id)
+                     VALUES ($1, $2)
+                     ON CONFLICT (worktree_rel_path) DO UPDATE SET run_id = EXCLUDED.run_id",
+                )
+                .await
+                .map_err(pg_err)?;
+            tx.execute(&wt_stmt, &[&tree, &run_s])
                 .await
                 .map_err(pg_err)?;
             update_run_row_in_tx(tx, run_s, status_s, outcome_s, seq_i, at_ms).await?;

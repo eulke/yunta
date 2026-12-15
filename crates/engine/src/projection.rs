@@ -381,6 +381,9 @@ pub fn project_run_view(
             interrupted_non_repeatable,
         }),
         work_item_fingerprint: state.work_item_fingerprint,
+        project: state
+            .spend_project
+            .or_else(|| state.project.map(|p| p.as_str().to_string())),
     }
 }
 

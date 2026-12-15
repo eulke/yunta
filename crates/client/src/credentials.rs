@@ -40,8 +40,13 @@ impl StoredCredential {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct CredentialsFile {
+    /// Server entries preserved as raw JSON values so unknown fields or newer schemas
+    /// for other servers are never wiped when updating one server's credential.
     #[serde(default)]
-    servers: BTreeMap<String, StoredCredential>,
+    servers: BTreeMap<String, serde_json::Value>,
+    /// Preserves any top-level extension fields across saves.
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 /// Returns the default local OIDC credentials path (`<YUNTA_HOME or ~/.yunta>/credentials.json`).
@@ -65,35 +70,62 @@ pub fn load_credential(path: &Path, server_url: &str, now_ms: i64) -> Option<Sto
     let key = normalize_base_url(server_url).ok()?;
     let raw = std::fs::read_to_string(path).ok()?;
     let file: CredentialsFile = serde_json::from_str(&raw).ok()?;
-    let cred = file.servers.get(&key)?.clone();
+    let raw_entry = file.servers.get(&key)?.clone();
+    let cred: StoredCredential = serde_json::from_value(raw_entry).ok()?;
     if cred.is_expired(now_ms) || cred.token.trim().is_empty() {
         return None;
     }
     Some(cred)
 }
 
+fn read_existing_credentials_file(path: &Path) -> Result<Option<CredentialsFile>, ProtocolError> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => {
+            if raw.trim().is_empty() {
+                return Ok(Some(CredentialsFile::default()));
+            }
+            let parsed: CredentialsFile = serde_json::from_str(&raw).map_err(|err| {
+                ProtocolError::invalid(
+                    "corrupt_credentials_file",
+                    format!(
+                        "refusing to overwrite unreadable credentials file `{}`: {err}; fix or remove it manually",
+                        path.display()
+                    ),
+                )
+            })?;
+            Ok(Some(parsed))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(io_err(err)),
+    }
+}
+
 /// Saves or updates a stored OIDC credential for `server_url` at `path` atomically (`0600` on Unix).
+///
+/// Fails closed if an existing `credentials.json` cannot be parsed rather than silently wiping
+/// credentials stored for other servers.
 pub fn save_credential(
     path: &Path,
     server_url: &str,
     credential: StoredCredential,
 ) -> Result<(), ProtocolError> {
     let key = normalize_base_url(server_url)?;
-    let mut file = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<CredentialsFile>(&raw).ok())
-        .unwrap_or_default();
-    file.servers.insert(key, credential);
+    let mut file = read_existing_credentials_file(path)?.unwrap_or_default();
+    let encoded = serde_json::to_value(credential)
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
+    file.servers.insert(key, encoded);
     write_credentials_file_atomic(path, &file)
 }
 
 /// Removes any stored OIDC credential for `server_url` from `path`.
+///
+/// Fails closed if an existing `credentials.json` cannot be parsed rather than silently wiping
+/// credentials stored for other servers.
 pub fn clear_credential(path: &Path, server_url: &str) -> Result<bool, ProtocolError> {
     let key = normalize_base_url(server_url)?;
-    let Ok(raw) = std::fs::read_to_string(path) else {
+    let Some(mut file) = read_existing_credentials_file(path)? else {
         return Ok(false);
     };
-    let mut file: CredentialsFile = serde_json::from_str(&raw).unwrap_or_default();
     let removed = file.servers.remove(&key).is_some();
     if removed {
         write_credentials_file_atomic(path, &file)?;

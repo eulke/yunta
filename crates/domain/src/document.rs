@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::id::{
-    CommandName, Digest, EnvName, FindingId, GateId, IdError, NodePath, OptionId, PackRef,
-    ProviderId, RunId, Seq, TaskId, Timestamp,
+    CommandName, Digest, EnvName, FindingId, GateId, IdError, NodePath, OptionId, OutputName,
+    PackRef, ProviderId, RunId, Seq, TaskId, Timestamp,
 };
 
 /// Closed set of typed document kinds understood by the engine.
@@ -811,7 +811,6 @@ pub struct PackContents {
 
 /// Project or personal pack lock file (`packs.lock`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct PacksLock {
     pub packs: BTreeMap<PackRef, LockedPack>,
 }
@@ -846,7 +845,6 @@ impl PacksLock {
 
 /// Locked installation record for one pack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct LockedPack {
     pub version: String,
     pub origin: PackOrigin,
@@ -915,7 +913,7 @@ pub struct AcceptedCapabilities {
 }
 
 /// Typed evidence receipt covering a run up to sequence `through`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Receipt {
     pub run: RunId,
     pub through: Seq,
@@ -931,6 +929,8 @@ pub struct Receipt {
     pub cited_objects: Vec<Digest>,
     #[serde(default)]
     pub knowledge_pins: Vec<KnowledgePin>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workflow_outputs: BTreeMap<OutputName, serde_json::Value>,
     pub created_at: Timestamp,
 }
 
@@ -958,6 +958,7 @@ impl Receipt {
             tokens: TokenTotals::default(),
             cited_objects: vec![Digest::example()],
             knowledge_pins: Vec::new(),
+            workflow_outputs: BTreeMap::new(),
             created_at: Timestamp::example(),
         }
     }

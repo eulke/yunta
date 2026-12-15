@@ -243,6 +243,9 @@
         "permissions": {
           "$ref": "#/$defs/PermissionsConfig"
         },
+        "pricing": {
+          "$ref": "#/$defs/PricingConfig"
+        },
         "project_base": {
           "type": "string"
         },
@@ -3766,6 +3769,30 @@
         "scope_requests_mode",
         "scope_requests_max_files"
       ],
+      "type": "object"
+    },
+    "PricingConfig": {
+      "description": "Token-to-currency pricing configuration for organization spend ceiling accounting.",
+      "properties": {
+        "models": {
+          "additionalProperties": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "description": "Optional per-model USD cents per one million weighted tokens.",
+          "type": "object"
+        },
+        "weighted_tokens_per_cent": {
+          "description": "Weighted tokens corresponding to one USD cent when no per-model rate matches.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "ProjectId": {

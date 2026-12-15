@@ -166,6 +166,7 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
         Method::ProjectAdd
         | Method::ProjectRemove
         | Method::ProjectGet
+        | Method::DecisionMarkOpened
         | Method::SessionSteer
         | Method::SessionInterrupt
         | Method::PackAdd
@@ -339,6 +340,7 @@ fn ack_heading(method: Method) -> &'static str {
         Method::ProjectAdd => "Project added",
         Method::ProjectRemove => "Project removed",
         Method::ProjectGet => "Project",
+        Method::DecisionMarkOpened => "Review place recorded",
         Method::SessionSteer => "Message queued",
         Method::SessionInterrupt => "Interrupt sent",
         Method::PackAdd => "Pack installed",

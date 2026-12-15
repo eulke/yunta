@@ -126,7 +126,15 @@ impl PostgresStore {
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
                 let raw: String = row.get(0);
-                out.push(serde_json::from_str(&raw)?);
+                match serde_json::from_str::<MergeQueueItem>(&raw) {
+                    Ok(item) => out.push(item),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "skipping unreadable postgres merge_queue_items row"
+                        );
+                    }
+                }
             }
             Ok(out)
         })
@@ -203,8 +211,28 @@ impl PostgresStore {
                 let kind_s: String = row.get(2);
                 let body_s: String = row.get(3);
                 let kind: MergeQueueEventKind =
-                    serde_json::from_value(serde_json::Value::String(kind_s))?;
-                let val: serde_json::Value = serde_json::from_str(&body_s)?;
+                    match serde_json::from_value(serde_json::Value::String(kind_s)) {
+                        Ok(k) => k,
+                        Err(err) => {
+                            tracing::warn!(
+                                id = rec_id,
+                                error = %err,
+                                "skipping unreadable postgres merge_queue_events kind"
+                            );
+                            continue;
+                        }
+                    };
+                let val: serde_json::Value = match serde_json::from_str(&body_s) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        tracing::warn!(
+                            id = rec_id,
+                            error = %err,
+                            "skipping unreadable postgres merge_queue_events body"
+                        );
+                        continue;
+                    }
+                };
                 let detail = val
                     .get("detail")
                     .and_then(|v| v.as_str())
@@ -386,10 +414,27 @@ impl PostgresStore {
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
                 let raw: String = row.get(0);
-                let val: serde_json::Value = serde_json::from_str(&raw)?;
-                out.push(serde_json::from_value(
+                let val: serde_json::Value = match serde_json::from_str(&raw) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "skipping unreadable postgres initiatives row"
+                        );
+                        continue;
+                    }
+                };
+                match serde_json::from_value(
                     val.get("view").cloned().unwrap_or(serde_json::Value::Null),
-                )?);
+                ) {
+                    Ok(view) => out.push(view),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "skipping unreadable postgres initiative view"
+                        );
+                    }
+                }
             }
             Ok(out)
         })

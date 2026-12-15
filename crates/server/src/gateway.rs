@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use yunta_domain::policy::PolicyKeyPair;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_store::backend::ControlStore;
 use zeroize::Zeroizing;
 
 /// TCP/TLS connect timeout in seconds for upstream gateway model calls.
@@ -186,6 +187,7 @@ struct RunTokenBudget {
 /// RAII reservation preventing concurrent burst overspend and early-disconnect budget bypasses.
 struct RunTokenBudgetGuard {
     tracker: Arc<Mutex<BTreeMap<String, RunTokenBudget>>>,
+    store: Option<Arc<ControlStore>>,
     run_id: String,
     reserved: u64,
     observed: u64,
@@ -205,10 +207,23 @@ impl RunTokenBudgetGuard {
     }
 
     fn settle(mut self, observed: u64) {
+        let now_ms = jiff::Timestamp::now().as_millisecond();
+        let store_total = if observed > 0 {
+            self.store.as_ref().and_then(|db| {
+                db.add_gateway_run_usage(&self.run_id, observed, now_ms, None)
+                    .ok()
+                    .map(|(total, _)| total)
+            })
+        } else {
+            None
+        };
         if let Ok(mut g) = self.tracker.lock() {
             let entry = g.entry(self.run_id.clone()).or_default();
             entry.in_flight = entry.in_flight.saturating_sub(self.reserved);
             entry.used = entry.used.saturating_add(observed);
+            if let Some(total) = store_total {
+                entry.used = entry.used.max(total);
+            }
         }
         self.settled = true;
     }
@@ -226,10 +241,23 @@ impl Drop for RunTokenBudgetGuard {
         // If a stream disconnects before EOF/usage settlement, commit `max(reserved, observed)`
         // so early client disconnects can never bypass the run's token cap.
         let charge = self.reserved.max(self.observed);
+        let now_ms = jiff::Timestamp::now().as_millisecond();
+        let store_total = if charge > 0 {
+            self.store.as_ref().and_then(|db| {
+                db.add_gateway_run_usage(&self.run_id, charge, now_ms, None)
+                    .ok()
+                    .map(|(total, _)| total)
+            })
+        } else {
+            None
+        };
         if let Ok(mut g) = self.tracker.lock() {
             let entry = g.entry(self.run_id.clone()).or_default();
             entry.in_flight = entry.in_flight.saturating_sub(self.reserved);
             entry.used = entry.used.saturating_add(charge);
+            if let Some(total) = store_total {
+                entry.used = entry.used.max(total);
+            }
         }
         self.settled = true;
     }
@@ -450,6 +478,7 @@ pub struct GatewayState {
     config: Mutex<GatewayConfig>,
     http: Mutex<reqwest::Client>,
     usage_by_run: Arc<Mutex<BTreeMap<String, RunTokenBudget>>>,
+    store: RwLock<Option<Arc<ControlStore>>>,
 }
 
 impl Default for GatewayState {
@@ -467,7 +496,20 @@ impl GatewayState {
             config: Mutex::new(GatewayConfig::default()),
             http: Mutex::new(client),
             usage_by_run: Arc::new(Mutex::new(BTreeMap::new())),
+            store: RwLock::new(None),
         }
+    }
+
+    /// Attaches a durable [`ControlStore`] so gateway token budgets are shared across
+    /// Control Plane pods and survive daemon restarts.
+    pub fn attach_store(&self, store: Arc<ControlStore>) {
+        if let Ok(mut slot) = self.store.write() {
+            *slot = Some(store);
+        }
+    }
+
+    fn attached_store(&self) -> Option<Arc<ControlStore>> {
+        self.store.read().ok().and_then(|g| g.clone())
     }
 
     /// Configures and enables (or disables) the included model gateway.
@@ -507,11 +549,17 @@ impl GatewayState {
     /// Returns cumulative upstream token usage settled by the gateway for `run_id`.
     #[must_use]
     pub fn recorded_tokens(&self, run_id: &str) -> u64 {
-        self.usage_by_run
+        let local = self
+            .usage_by_run
             .lock()
             .ok()
             .and_then(|g| g.get(run_id).map(|b| b.used))
-            .unwrap_or(0)
+            .unwrap_or(0);
+        let durable = self
+            .attached_store()
+            .and_then(|db| db.get_gateway_run_usage(run_id).ok())
+            .unwrap_or(0);
+        local.max(durable)
     }
 
     /// Returns whether `usage_by_run` already tracks an entry for `run_id`.
@@ -851,6 +899,11 @@ impl GatewayState {
             ));
         }
 
+        let attached_store = self.attached_store();
+        let durable_used = attached_store
+            .as_ref()
+            .and_then(|db| db.get_gateway_run_usage(&claims.run_id).ok())
+            .unwrap_or(0);
         let reserved = {
             let mut guard = self.usage_by_run.lock().map_err(|_| {
                 ProtocolError::new(
@@ -860,6 +913,7 @@ impl GatewayState {
                 )
             })?;
             let entry = guard.entry(claims.run_id.clone()).or_default();
+            entry.used = entry.used.max(durable_used);
             let committed = entry.used.saturating_add(entry.in_flight);
             if committed >= claims.max_tokens {
                 return Err(ProtocolError::new(
@@ -891,6 +945,7 @@ impl GatewayState {
 
         Ok(RunTokenBudgetGuard {
             tracker: Arc::clone(&self.usage_by_run),
+            store: attached_store,
             run_id: claims.run_id.clone(),
             reserved,
             observed: 0,
@@ -1165,6 +1220,7 @@ mod tests {
         let tracker = Arc::new(Mutex::new(BTreeMap::<String, RunTokenBudget>::new()));
         let guard = RunTokenBudgetGuard {
             tracker: Arc::clone(&tracker),
+            store: None,
             run_id: "run-sse".into(),
             reserved: 100,
             observed: 0,
@@ -1218,6 +1274,7 @@ mod tests {
         let tracker = Arc::new(Mutex::new(BTreeMap::<String, RunTokenBudget>::new()));
         let guard = RunTokenBudgetGuard {
             tracker: Arc::clone(&tracker),
+            store: None,
             run_id: "run-oversize".into(),
             reserved: 250,
             observed: 0,

@@ -182,6 +182,8 @@ pub struct CheckContext {
     pub known_workflows: BTreeSet<String>,
     /// Known prompt files relative to the workflow directory (when checked on disk).
     pub known_prompt_files: Option<BTreeSet<String>>,
+    /// Loaded contents of prompt files relative to the workflow directory for `${...}` checking.
+    pub prompt_file_contents: BTreeMap<String, String>,
     /// Current nested `call` depth (0 for top-level workflow).
     pub call_depth: u32,
 }
@@ -332,7 +334,7 @@ pub fn check_workflow(
     // 3. Per-node static checks: types, known names, scope, gate rules, failure routing.
     let type_env = WorkflowTypeEnv::new(&workflow);
     for (id, node) in &workflow.nodes {
-        check_node_expressions(id, node, &type_env, &checked_stub, &mut diags);
+        check_node_expressions(id, node, &type_env, &checked_stub, ctx, &mut diags);
         check_writers_have_scope(id, node, &mut diags);
         check_known_names(id, node, &workflow, config, ctx, &mut diags);
         check_gate_rules(id, node, &workflow, &checked_stub, &mut diags);
@@ -615,6 +617,7 @@ fn check_node_expressions(
     node: &Node,
     base_env: &WorkflowTypeEnv<'_>,
     _checked: &CheckedWorkflow,
+    ctx: &CheckContext,
     diags: &mut Vec<CheckDiagnostic>,
 ) {
     if let Some((span, expr, _)) = &node.common.when {
@@ -629,8 +632,16 @@ fn check_node_expressions(
 
     match &node.kind {
         NodeKind::Agent(a) => {
-            if let Some((pspan, PromptSource::Inline(txt))) = &a.prompt {
-                check_prompt_templates(txt, &env, *pspan, id, diags);
+            match &a.prompt {
+                Some((pspan, PromptSource::Inline(txt))) => {
+                    check_prompt_templates(txt, &env, *pspan, id, diags);
+                }
+                Some((pspan, PromptSource::File(rel))) => {
+                    if let Some(txt) = ctx.prompt_file_contents.get(rel) {
+                        check_prompt_templates(txt, &env, *pspan, id, diags);
+                    }
+                }
+                None => {}
             }
             for sk in &a.skills {
                 if let Some(expr) = &sk.when {
@@ -662,8 +673,16 @@ fn check_node_expressions(
             }
         }
         NodeKind::Tasks(t) => {
-            if let Some((pspan, PromptSource::Inline(txt))) = &t.prompt {
-                check_prompt_templates(txt, &env, *pspan, id, diags);
+            match &t.prompt {
+                Some((pspan, PromptSource::Inline(txt))) => {
+                    check_prompt_templates(txt, &env, *pspan, id, diags);
+                }
+                Some((pspan, PromptSource::File(rel))) => {
+                    if let Some(txt) = ctx.prompt_file_contents.get(rel) {
+                        check_prompt_templates(txt, &env, *pspan, id, diags);
+                    }
+                }
+                None => {}
             }
             for sk in &t.skills {
                 if let Some(expr) = &sk.when {
@@ -704,7 +723,12 @@ fn check_node_expressions(
                 }
             }
         }
-        NodeKind::Call(_) | NodeKind::PullRequest(_) => {}
+        NodeKind::PullRequest(pr) => {
+            if let Some(title) = &pr.title {
+                check_prompt_templates(title, &env, node.common.span, id, diags);
+            }
+        }
+        NodeKind::Call(_) => {}
     }
 }
 
@@ -1024,6 +1048,61 @@ fn check_known_names(
                     });
                 }
             }
+            if let Some(env_name) = &c.environment {
+                if !config.workspace.environments.contains_key(env_name) {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span: node.common.span,
+                        node: Some(id.clone()),
+                        message: format!("unknown environment `{env_name}`"),
+                        fix: format!("declare `{env_name}` under `workspace.environments`"),
+                    });
+                }
+            } else if let Some((_, run_cmd)) = &c.run {
+                if let Some(env_name) = config
+                    .commands
+                    .get(run_cmd)
+                    .and_then(|spec| spec.environment.as_ref())
+                {
+                    if !config.workspace.environments.contains_key(env_name) {
+                        diags.push(CheckDiagnostic {
+                            rule: CheckRule::KnownNames,
+                            span: node.common.span,
+                            node: Some(id.clone()),
+                            message: format!(
+                                "command `{run_cmd}` references unknown environment `{env_name}`"
+                            ),
+                            fix: format!("declare `{env_name}` under `workspace.environments`"),
+                        });
+                    }
+                }
+            }
+            if let Some((sspan, ScopeSpec::TestPaths)) = &c.scope {
+                if config.workspace.test_paths.is_empty() {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span: *sspan,
+                        node: Some(id.clone()),
+                        message:
+                            "node uses `scope: test_paths` but `workspace.test_paths` is empty"
+                                .to_string(),
+                        fix: "declare `workspace.test_paths` globs in config".to_string(),
+                    });
+                }
+            }
+            for rd in &c.context {
+                if let ReadKind::Command(cmd) = &rd.kind {
+                    if !config.commands.contains_key(cmd) {
+                        diags.push(CheckDiagnostic {
+                            rule: CheckRule::KnownNames,
+                            span: rd.span,
+                            node: Some(id.clone()),
+                            message: format!("context read references unknown command `{cmd}`"),
+                            fix: format!("define `{cmd}` under `commands:` in config"),
+                        });
+                    }
+                }
+            }
         }
         NodeKind::Tasks(t) => {
             if let Some(r) = t.runner.as_ref().or(workflow.defaults.runner.as_ref()) {
@@ -1036,6 +1115,129 @@ fn check_known_names(
                     message: format!("tasks node `{id}` has no `runner` or `defaults.runner`"),
                     fix: "set `runner: <name>` on the node or under `defaults`".to_string(),
                 });
+            }
+            for s in &t.secrets {
+                if !config.secrets.contains_key(s) {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span: node.common.span,
+                        node: Some(id.clone()),
+                        message: format!("unknown secret `{s}`"),
+                        fix: format!("declare `{s}` under `secrets:` in config"),
+                    });
+                }
+            }
+            for m in &t.mcp {
+                if !config.mcp.contains_key(m) {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span: node.common.span,
+                        node: Some(id.clone()),
+                        message: format!("unknown MCP server `{m}`"),
+                        fix: format!("declare `{m}` under `mcp:` in config"),
+                    });
+                }
+            }
+            for sk in &t.skills {
+                if !config.available_skills.is_empty()
+                    && !config.available_skills.contains(&sk.name)
+                {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span: sk.span,
+                        node: Some(id.clone()),
+                        message: format!("unknown skill `{}`", sk.name),
+                        fix: "install or add the skill to `.yunta/skills/` or `skills.paths`"
+                            .to_string(),
+                    });
+                }
+            }
+            if let Some(env_name) = &t.environment {
+                if !config.workspace.environments.contains_key(env_name) {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span: node.common.span,
+                        node: Some(id.clone()),
+                        message: format!("unknown environment `{env_name}`"),
+                        fix: format!("declare `{env_name}` under `workspace.environments`"),
+                    });
+                }
+            }
+            for src in &t.knowledge_rag {
+                if !config.knowledge_rag_sources.contains(src) {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span: node.common.span,
+                        node: Some(id.clone()),
+                        message: format!("unknown RAG knowledge source `{src}`"),
+                        fix: format!("declare `{src}` with `kind: rag` in `knowledge.sources`"),
+                    });
+                }
+            }
+            for rd in &t.context {
+                if let ReadKind::Command(cmd) = &rd.kind {
+                    if !config.commands.contains_key(cmd) {
+                        diags.push(CheckDiagnostic {
+                            rule: CheckRule::KnownNames,
+                            span: rd.span,
+                            node: Some(id.clone()),
+                            message: format!("context read references unknown command `{cmd}`"),
+                            fix: format!("define `{cmd}` under `commands:` in config"),
+                        });
+                    }
+                }
+            }
+            if let Some((sspan, spec_ref)) = &t.spec {
+                match spec_ref {
+                    ReadKind::NodeOutput {
+                        node: snode,
+                        output,
+                        ..
+                    } => {
+                        let valid = workflow
+                            .nodes
+                            .get(snode)
+                            .and_then(|n| n.declared_outputs().get(output).copied())
+                            == Some(OutputType::Document(DocumentKind::Spec));
+                        if !valid {
+                            diags.push(CheckDiagnostic {
+                                rule: CheckRule::ReadsResolve,
+                                span: *sspan,
+                                node: Some(id.clone()),
+                                message: format!(
+                                    "`spec` reference `nodes.{snode}.{output}` does not resolve to an output of type `spec`"
+                                ),
+                                fix: "point `spec` to a `spec` output or a `spec` input"
+                                    .to_string(),
+                            });
+                        }
+                    }
+                    ReadKind::Input { name, .. } => {
+                        let valid = workflow
+                            .inputs
+                            .get(name)
+                            .is_some_and(|i| i.kind == InputType::Document(DocumentKind::Spec));
+                        if !valid {
+                            diags.push(CheckDiagnostic {
+                                rule: CheckRule::ReadsResolve,
+                                span: *sspan,
+                                node: Some(id.clone()),
+                                message: format!(
+                                    "`spec` reference `inputs.{name}` does not resolve to an input of type `spec`"
+                                ),
+                                fix: "declare the input with `type: spec`".to_string(),
+                            });
+                        }
+                    }
+                    _ => diags.push(CheckDiagnostic {
+                        rule: CheckRule::ReadsResolve,
+                        span: *sspan,
+                        node: Some(id.clone()),
+                        message: format!("invalid `spec` reference on tasks node `{id}`"),
+                        fix: "use `nodes.<id>.<output>` or `inputs.<name>` of type `spec`"
+                            .to_string(),
+                    }),
+                }
             }
             if let Some((pspan, PromptSource::File(pfile))) = &t.prompt {
                 if let Some(known) = &ctx.known_prompt_files {
@@ -1108,6 +1310,16 @@ fn check_known_names(
                     fix: "declare the workflow or install the pack that provides it".to_string(),
                 });
             }
+            diags.push(CheckDiagnostic {
+                rule: CheckRule::KnownNames,
+                span: node.common.span,
+                node: Some(id.clone()),
+                message: format!(
+                    "node `{id}` uses `kind: call` (workflow `{}`), which is not executed by the engine and is rejected fail-closed",
+                    c.workflow
+                ),
+                fix: "inline the child steps into this workflow until sub-workflow `call` execution is enabled".to_string(),
+            });
         }
         NodeKind::Gate(_) | NodeKind::PullRequest(_) => {}
     }

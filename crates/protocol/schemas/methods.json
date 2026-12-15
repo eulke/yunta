@@ -315,6 +315,12 @@
           "force": {
             "default": false,
             "type": "boolean"
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "title": "ProjectInitParams",
@@ -644,8 +650,16 @@
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Empty parameter object for parameterless methods.",
-        "title": "EmptyParams",
+        "description": "Parameters for `workflow.list`.",
+        "properties": {
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "WorkflowListParams",
         "type": "object"
       },
       "result_schema": {
@@ -958,6 +972,12 @@
               "null"
             ]
           },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "source": {
             "default": null,
             "type": [
@@ -1063,6 +1083,12 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "Parameters for `workflow.graph`.",
         "properties": {
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "run_id": {
             "anyOf": [
               {
@@ -1455,6 +1481,12 @@
             },
             "default": {},
             "type": "object"
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "request": {
             "default": null,
@@ -1897,6 +1929,12 @@
             },
             "default": {},
             "type": "object"
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "request": {
             "default": null,
@@ -2963,6 +3001,13 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "project": {
+            "description": "Canonical project key that owns this run (when registered or recorded).",
+            "type": [
+              "string",
+              "null"
             ]
           },
           "pull_request": {
@@ -4148,6 +4193,13 @@
               }
             ]
           },
+          "project": {
+            "description": "Canonical project key that owns this run (when registered or recorded).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "pull_request": {
             "anyOf": [
               {
@@ -4293,6 +4345,12 @@
             "minimum": 0,
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "project": {
+            "type": [
+              "string",
               "null"
             ]
           }
@@ -5044,6 +5102,13 @@
                   {
                     "type": "null"
                   }
+                ]
+              },
+              "project": {
+                "description": "Canonical project key that owns this run (when registered or recorded).",
+                "type": [
+                  "string",
+                  "null"
                 ]
               },
               "pull_request": {
@@ -6573,6 +6638,13 @@
               }
             ]
           },
+          "project": {
+            "description": "Canonical project key that owns this run (when registered or recorded).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "pull_request": {
             "anyOf": [
               {
@@ -7810,6 +7882,13 @@
               }
             ]
           },
+          "project": {
+            "description": "Canonical project key that owns this run (when registered or recorded).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "pull_request": {
             "anyOf": [
               {
@@ -9021,6 +9100,13 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "project": {
+            "description": "Canonical project key that owns this run (when registered or recorded).",
+            "type": [
+              "string",
+              "null"
             ]
           },
           "pull_request": {
@@ -10425,6 +10511,13 @@
               }
             ]
           },
+          "project": {
+            "description": "Canonical project key that owns this run (when registered or recorded).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "pull_request": {
             "anyOf": [
               {
@@ -11608,6 +11701,13 @@
               }
             ]
           },
+          "project": {
+            "description": "Canonical project key that owns this run (when registered or recorded).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "pull_request": {
             "anyOf": [
               {
@@ -12012,6 +12112,9 @@
               },
               "permissions": {
                 "$ref": "#/$defs/PermissionsConfig"
+              },
+              "pricing": {
+                "$ref": "#/$defs/PricingConfig"
               },
               "project_base": {
                 "type": "string"
@@ -15566,6 +15669,30 @@
             ],
             "type": "object"
           },
+          "PricingConfig": {
+            "description": "Token-to-currency pricing configuration for organization spend ceiling accounting.",
+            "properties": {
+              "models": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "description": "Optional per-model USD cents per one million weighted tokens.",
+                "type": "object"
+              },
+              "weighted_tokens_per_cent": {
+                "description": "Weighted tokens corresponding to one USD cent when no per-model rate matches.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
           "ProjectId": {
             "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
             "type": "string"
@@ -16418,6 +16545,10 @@
           },
           "tokens": {
             "$ref": "#/$defs/TokenTotals"
+          },
+          "workflow_outputs": {
+            "additionalProperties": true,
+            "type": "object"
           }
         },
         "required": [
@@ -16729,6 +16860,10 @@
               },
               "tokens": {
                 "$ref": "#/$defs/TokenTotals"
+              },
+              "workflow_outputs": {
+                "additionalProperties": true,
+                "type": "object"
               }
             },
             "required": [
@@ -16892,6 +17027,12 @@
           "open_only": {
             "default": false,
             "type": "boolean"
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "run_id": {
             "anyOf": [
@@ -18375,6 +18516,51 @@
             "description": "Unique ULID identifier of a decision waiting on a person or rule.",
             "type": "string"
           },
+          "DecisionNoteParams": {
+            "description": "Parameters for `decision.note`.",
+            "properties": {
+              "decision_id": {
+                "$ref": "#/$defs/DecisionId"
+              },
+              "delegated_actor": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/DelegatedActor"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "part": {
+                "$ref": "#/$defs/Part"
+              },
+              "passage": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Passage"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "run_id": {
+                "$ref": "#/$defs/RunId"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "run_id",
+              "decision_id",
+              "part",
+              "text"
+            ],
+            "type": "object"
+          },
           "DelegatedActor": {
             "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
             "properties": {
@@ -18671,50 +18857,27 @@
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameters for `decision.note`.",
-        "properties": {
-          "decision_id": {
-            "$ref": "#/$defs/DecisionId"
-          },
-          "delegated_actor": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/DelegatedActor"
-              },
-              {
-                "type": "null"
+        "anyOf": [
+          {
+            "properties": {
+              "batch": {
+                "items": {
+                  "$ref": "#/$defs/DecisionNoteParams"
+                },
+                "type": "array"
               }
-            ]
-          },
-          "part": {
-            "$ref": "#/$defs/Part"
-          },
-          "passage": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Passage"
-              },
-              {
-                "type": "null"
-              }
+            },
+            "required": [
+              "batch"
             ],
-            "default": null
+            "type": "object"
           },
-          "run_id": {
-            "$ref": "#/$defs/RunId"
-          },
-          "text": {
-            "type": "string"
+          {
+            "$ref": "#/$defs/DecisionNoteParams"
           }
-        },
-        "required": [
-          "run_id",
-          "decision_id",
-          "part",
-          "text"
         ],
-        "title": "DecisionNoteParams",
-        "type": "object"
+        "description": "Request payload for `decision.note`, accepting either one note or a `{ batch: [...] }` list.",
+        "title": "DecisionNoteRequest"
       },
       "result_schema": {
         "$defs": {
@@ -21151,6 +21314,13 @@
               }
             ]
           },
+          "project": {
+            "description": "Canonical project key that owns this run (when registered or recorded).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "pull_request": {
             "anyOf": [
               {
@@ -21256,6 +21426,105 @@
           "delivery"
         ],
         "title": "RunView",
+        "type": "object"
+      }
+    },
+    {
+      "method": "decision.mark_opened",
+      "mcp_tool": "decision_mark_opened",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden",
+        "unauthenticated",
+        "incompatible",
+        "unavailable",
+        "internal"
+      ],
+      "params_schema": {
+        "$defs": {
+          "DecisionId": {
+            "description": "Unique ULID identifier of a decision waiting on a person or rule.",
+            "type": "string"
+          },
+          "DelegatedActor": {
+            "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
+            "properties": {
+              "external_account_id": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "webhook_event_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider",
+              "external_account_id",
+              "webhook_event_id"
+            ],
+            "type": "object"
+          },
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `decision.mark_opened` recording that an actor inspected a review place.",
+        "properties": {
+          "decision_id": {
+            "$ref": "#/$defs/DecisionId"
+          },
+          "delegated_actor": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DelegatedActor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "place": {
+            "type": "string"
+          },
+          "run_id": {
+            "$ref": "#/$defs/RunId"
+          }
+        },
+        "required": [
+          "run_id",
+          "decision_id",
+          "place"
+        ],
+        "title": "DecisionMarkOpenedParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
         "type": "object"
       }
     },
@@ -21514,6 +21783,12 @@
               "null"
             ]
           },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "run_id": {
             "anyOf": [
               {
@@ -21593,6 +21868,12 @@
           },
           "name": {
             "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project": {
             "type": [
               "string",
               "null"
@@ -21682,6 +21963,12 @@
               "null"
             ]
           },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "run_id": {
             "anyOf": [
               {
@@ -21761,6 +22048,12 @@
           },
           "name": {
             "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project": {
             "type": [
               "string",
               "null"
@@ -21951,6 +22244,12 @@
               "null"
             ]
           },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "run_id": {
             "anyOf": [
               {
@@ -22030,6 +22329,12 @@
           },
           "name": {
             "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project": {
             "type": [
               "string",
               "null"
@@ -22312,6 +22617,12 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "Parameters for `config.get`.\n\nWhen `scope` is omitted, returns the merged resolved [`yunta_domain::config::Config`].\nWhen `scope` is `\"project\"` or `\"person\"`, returns [`crate::views::ConfigSourceView`]\nholding the exact YAML text and SHA-256 revision of that layer for checked editing.",
         "properties": {
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "scope": {
             "default": null,
             "type": [
@@ -22515,6 +22826,9 @@
               },
               "permissions": {
                 "$ref": "#/$defs/PermissionsConfig"
+              },
+              "pricing": {
+                "$ref": "#/$defs/PricingConfig"
               },
               "project_base": {
                 "type": "string"
@@ -23211,6 +23525,30 @@
             ],
             "type": "object"
           },
+          "PricingConfig": {
+            "description": "Token-to-currency pricing configuration for organization spend ceiling accounting.",
+            "properties": {
+              "models": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "description": "Optional per-model USD cents per one million weighted tokens.",
+                "type": "object"
+              },
+              "weighted_tokens_per_cent": {
+                "description": "Weighted tokens corresponding to one USD cent when no per-model rate matches.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
           "ProviderConfig": {
             "description": "Provider entry in `providers:` (either a known CLI or an arbitrary ACP agent command).",
             "properties": {
@@ -23497,6 +23835,12 @@
               "null"
             ]
           },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "scope": {
             "default": null,
             "type": [
@@ -23640,6 +23984,12 @@
         "properties": {
           "expected": {
             "$ref": "#/$defs/ExpectedRevision"
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "scope": {
             "type": "string"
@@ -24884,8 +25234,16 @@
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Empty parameter object for parameterless methods.",
-        "title": "EmptyParams",
+        "description": "Parameters for `schedule.list`.",
+        "properties": {
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "ScheduleListParams",
         "type": "object"
       },
       "result_schema": {
@@ -24922,6 +25280,12 @@
               "overlap": {
                 "$ref": "#/$defs/ScheduleOverlap",
                 "default": "skip"
+              },
+              "project": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "workflow": {
                 "type": "string"
@@ -25020,6 +25384,12 @@
             "$ref": "#/$defs/ScheduleOverlap",
             "default": "skip"
           },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "workflow": {
             "type": "string"
           }
@@ -25077,6 +25447,12 @@
             "$ref": "#/$defs/ScheduleOverlap",
             "default": "skip"
           },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "workflow": {
             "type": "string"
           }
@@ -25112,6 +25488,12 @@
         "properties": {
           "name": {
             "type": "string"
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -25171,6 +25553,12 @@
           },
           "name": {
             "type": "string"
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -28265,8 +28653,25 @@
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Empty parameter object for parameterless methods.",
-        "title": "EmptyParams",
+        "description": "Parameters for `metrics.summary`.",
+        "properties": {
+          "project": {
+            "description": "Optional project filter (checked against caller project scope).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "since_ms": {
+            "description": "Optional inclusive lower-bound timestamp in Unix milliseconds.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "title": "MetricsSummaryParams",
         "type": "object"
       },
       "result_schema": {
@@ -32149,6 +32554,14 @@
                 "default": false,
                 "type": "boolean"
               },
+              "max_checkpoint_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "repeatable": {
                 "default": false,
                 "type": "boolean"
@@ -32596,6 +33009,9 @@
               },
               "permissions": {
                 "$ref": "#/$defs/PermissionsConfig"
+              },
+              "pricing": {
+                "$ref": "#/$defs/PricingConfig"
               },
               "project_base": {
                 "type": "string"
@@ -36122,6 +36538,30 @@
             ],
             "type": "object"
           },
+          "PricingConfig": {
+            "description": "Token-to-currency pricing configuration for organization spend ceiling accounting.",
+            "properties": {
+              "models": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "description": "Optional per-model USD cents per one million weighted tokens.",
+                "type": "object"
+              },
+              "weighted_tokens_per_cent": {
+                "description": "Weighted tokens corresponding to one USD cent when no per-model rate matches.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
           "ProjectId": {
             "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
             "type": "string"
@@ -38186,6 +38626,13 @@
                   }
                 ]
               },
+              "project": {
+                "description": "Canonical project key that owns this run (when registered or recorded).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "pull_request": {
                 "anyOf": [
                   {
@@ -38747,6 +39194,54 @@
               "topic",
               "initiative_id",
               "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Run deletion push emitted on `run.delete` and non-dry-run `run.prune`.",
+            "properties": {
+              "kind": {
+                "const": "run_deleted",
+                "type": "string"
+              },
+              "project_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "run_id": {
+                "$ref": "#/$defs/RunId"
+              },
+              "topic": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "topic",
+              "run_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Push frame emitted when a client's broadcast receiver lagged and must resync state.",
+            "properties": {
+              "kind": {
+                "const": "resync_required",
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "topic": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "topic",
+              "reason"
             ],
             "type": "object"
           }

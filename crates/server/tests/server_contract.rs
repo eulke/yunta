@@ -29,9 +29,9 @@ use yunta_protocol::methods::{
     AckResult, BackupParams, DiagnoseBundle, DiagnoseParams, EmptyParams, EventsAckParams,
     EventsSincePage, EventsSinceParams, Method, Role, RunRequest, ScheduleFireParams,
     ScheduleFireResult, ScheduleOverlap, ScheduleSetParams, TokenCreateParams, TokenPurpose,
-    WebhookSetParams, WorkflowSaveParams, WorkflowSaveResult,
+    WebhookSetParams, WorkflowGetParams, WorkflowSaveParams, WorkflowSaveResult,
 };
-use yunta_protocol::views::{ExpectedRevision, RunView, WorkflowPlace};
+use yunta_protocol::views::{ExpectedRevision, RunView, WorkflowPlace, WorkflowSourceView};
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
 use yunta_server::outbox::{sign_webhook_payload, MAX_WEBHOOK_ATTEMPTS};
@@ -296,6 +296,7 @@ async fn transport_contract_matches_unix_socket_and_http() {
                 with_changes: false,
                 runners: BTreeMap::new(),
                 idempotency_key: Some("transport-1".into()),
+                project: None,
             },
         )
         .await
@@ -362,6 +363,7 @@ async fn schedules_are_idempotent_across_daemon_restarts() {
                     cron: "0 2 * * *".into(),
                     overlap: ScheduleOverlap::Skip,
                     catchup: yunta_protocol::methods::ScheduleCatchup::Skip,
+                    project: None,
                 }),
             ),
             Surface::Cli,
@@ -381,6 +383,7 @@ async fn schedules_are_idempotent_across_daemon_restarts() {
                 json!(ScheduleFireParams {
                     name: "nightly".into(),
                     fire_at_ms: Some(slot_ts),
+                    project: None,
                 }),
             ),
             Surface::Cli,
@@ -531,6 +534,7 @@ async fn webhooks_sign_hmac_retry_dead_letter_and_surface_in_healthz() {
                 with_changes: false,
                 runners: BTreeMap::new(),
                 idempotency_key: Some("wh-1".into()),
+                project: None,
             },
         )
         .await
@@ -698,7 +702,33 @@ async fn remote_workflow_save_refuses_person_layer_and_opens_draft_pr() {
         Some("remote_person_workflow_forbidden")
     );
 
-    // Project layer opens a draft PR and updates the same PR on a second save.
+    // Project layer enforces CAS on existing workflow before opening and updating a draft PR.
+    let stale_err = http
+        .call::<_, WorkflowSaveResult>(
+            "workflow.save",
+            &WorkflowSaveParams {
+                name: "quick".into(),
+                place: WorkflowPlace::Project,
+                source: SIMPLE_WORKFLOW.into(),
+                expected: ExpectedRevision::Absent,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale_err.code, ErrorCode::Conflict);
+    assert_eq!(stale_err.rule.as_deref(), Some("already_exists"));
+
+    let existing: WorkflowSourceView = http
+        .call(
+            "workflow.get",
+            &WorkflowGetParams {
+                name: "quick".into(),
+                place: Some(WorkflowPlace::Project),
+            },
+        )
+        .await
+        .unwrap();
+
     let first: WorkflowSaveResult = http
         .call(
             "workflow.save",
@@ -706,7 +736,9 @@ async fn remote_workflow_save_refuses_person_layer_and_opens_draft_pr() {
                 name: "quick".into(),
                 place: WorkflowPlace::Project,
                 source: SIMPLE_WORKFLOW.into(),
-                expected: ExpectedRevision::Absent,
+                expected: ExpectedRevision::Revision {
+                    sha256: existing.revision,
+                },
             },
         )
         .await
@@ -721,7 +753,9 @@ async fn remote_workflow_save_refuses_person_layer_and_opens_draft_pr() {
                 name: "quick".into(),
                 place: WorkflowPlace::Project,
                 source: SIMPLE_WORKFLOW.replace("Simple workflow", "Updated workflow"),
-                expected: ExpectedRevision::Absent,
+                expected: ExpectedRevision::Revision {
+                    sha256: first.revision.clone(),
+                },
             },
         )
         .await

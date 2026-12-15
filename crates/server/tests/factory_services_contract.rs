@@ -167,6 +167,7 @@ async fn continuous_worker_daemon_local_blobs_wfq_checkpoint_and_fencing_e2e() {
                 has_network_or_secrets: false,
                 warm_paths: vec!["target".to_string()],
                 timeout_secs: Some(30),
+                max_checkpoint_bytes: None,
             }),
         )
         .expect("enqueue run A");
@@ -398,6 +399,7 @@ async fn continuous_worker_daemon_local_blobs_wfq_checkpoint_and_fencing_e2e() {
                 has_network_or_secrets: true,
                 warm_paths: Vec::new(),
                 timeout_secs: Some(30),
+                max_checkpoint_bytes: None,
             }),
         )
         .unwrap();
@@ -448,6 +450,7 @@ async fn continuous_worker_daemon_local_blobs_wfq_checkpoint_and_fencing_e2e() {
                 has_network_or_secrets: false,
                 warm_paths: vec!["target".to_string()],
                 timeout_secs: Some(30),
+                max_checkpoint_bytes: None,
             }),
         )
         .expect("re-enqueue run A");
@@ -778,6 +781,7 @@ async fn postgres_minio_multi_pod_failover_notify_backup_and_worker_recovery_e2e
                 has_network_or_secrets: false,
                 warm_paths: vec!["target".to_string()],
                 timeout_secs: Some(30),
+                max_checkpoint_bytes: None,
             }),
         )
         .expect("enqueue onto S3")
@@ -865,6 +869,7 @@ async fn postgres_minio_multi_pod_failover_notify_backup_and_worker_recovery_e2e
             has_network_or_secrets: false,
             warm_paths: vec!["target".to_string()],
             timeout_secs: Some(30),
+            max_checkpoint_bytes: None,
         }),
     )
     .expect("enqueue stage 2 on Pod 2");

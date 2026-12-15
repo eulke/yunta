@@ -388,34 +388,188 @@ impl PackManager {
     /// Installs the bundled `starter` workflow pack into `.yunta/packs/starter`
     /// and locks its digest in `.yunta/packs.lock`.
     pub fn install_bundled_starter(&self, force: bool) -> Result<PackSummary, ProtocolError> {
-        const FILES: &[(&str, &str)] = &[
-            (
-                "pack.yaml",
-                include_str!("../../../packs/starter/pack.yaml"),
-            ),
-            (
-                "README.md",
-                include_str!("../../../packs/starter/README.md"),
-            ),
-            (
-                "workflows/fix.yaml",
-                include_str!("../../../packs/starter/workflows/fix.yaml"),
-            ),
-            (
-                "workflows/review.yaml",
-                include_str!("../../../packs/starter/workflows/review.yaml"),
-            ),
-            (
-                "prompts/fix.md",
-                include_str!("../../../packs/starter/prompts/fix.md"),
-            ),
-            (
-                "prompts/review.md",
-                include_str!("../../../packs/starter/prompts/review.md"),
-            ),
-        ];
+        self.install_bundled_pack("starter", false, force, None)
+    }
 
-        let dst = self.resolve_pack_target_dir("starter", false, true)?;
+    /// Returns the embedded file table for any of the five official bundled packs
+    /// (`starter`, `fragua`, `bugfix-repro`, `merge-repair`, `test-coverage`).
+    #[must_use]
+    pub fn bundled_pack_files(
+        name: &str,
+    ) -> Option<(&'static str, &'static [(&'static str, &'static str)])> {
+        let slug = name.strip_prefix("yunta/").unwrap_or(name);
+        let slug = slug.strip_prefix("bundled:").unwrap_or(slug);
+        match slug {
+            "starter" => Some((
+                "starter",
+                &[
+                    (
+                        "pack.yaml",
+                        include_str!("../../../packs/starter/pack.yaml"),
+                    ),
+                    (
+                        "README.md",
+                        include_str!("../../../packs/starter/README.md"),
+                    ),
+                    (
+                        "workflows/fix.yaml",
+                        include_str!("../../../packs/starter/workflows/fix.yaml"),
+                    ),
+                    (
+                        "workflows/review.yaml",
+                        include_str!("../../../packs/starter/workflows/review.yaml"),
+                    ),
+                    (
+                        "prompts/fix.md",
+                        include_str!("../../../packs/starter/prompts/fix.md"),
+                    ),
+                    (
+                        "prompts/review.md",
+                        include_str!("../../../packs/starter/prompts/review.md"),
+                    ),
+                ],
+            )),
+            "fragua" => Some((
+                "fragua",
+                &[
+                    ("pack.yaml", include_str!("../../../packs/fragua/pack.yaml")),
+                    ("README.md", include_str!("../../../packs/fragua/README.md")),
+                    (
+                        "workflows/fragua.yaml",
+                        include_str!("../../../packs/fragua/workflows/fragua.yaml"),
+                    ),
+                    (
+                        "prompts/change.md",
+                        include_str!("../../../packs/fragua/prompts/change.md"),
+                    ),
+                    (
+                        "prompts/fix-findings.md",
+                        include_str!("../../../packs/fragua/prompts/fix-findings.md"),
+                    ),
+                    (
+                        "prompts/implement.md",
+                        include_str!("../../../packs/fragua/prompts/implement.md"),
+                    ),
+                    (
+                        "prompts/plan.md",
+                        include_str!("../../../packs/fragua/prompts/plan.md"),
+                    ),
+                    (
+                        "prompts/review.md",
+                        include_str!("../../../packs/fragua/prompts/review.md"),
+                    ),
+                    (
+                        "prompts/sort.md",
+                        include_str!("../../../packs/fragua/prompts/sort.md"),
+                    ),
+                    (
+                        "prompts/spec.md",
+                        include_str!("../../../packs/fragua/prompts/spec.md"),
+                    ),
+                ],
+            )),
+            "bugfix-repro" => Some((
+                "bugfix-repro",
+                &[
+                    (
+                        "pack.yaml",
+                        include_str!("../../../packs/bugfix-repro/pack.yaml"),
+                    ),
+                    (
+                        "workflows/bugfix-repro.yaml",
+                        include_str!("../../../packs/bugfix-repro/workflows/bugfix-repro.yaml"),
+                    ),
+                    (
+                        "prompts/triage.md",
+                        include_str!("../../../packs/bugfix-repro/prompts/triage.md"),
+                    ),
+                    (
+                        "prompts/write-repro.md",
+                        include_str!("../../../packs/bugfix-repro/prompts/write-repro.md"),
+                    ),
+                ],
+            )),
+            "merge-repair" => Some((
+                "merge-repair",
+                &[
+                    (
+                        "pack.yaml",
+                        include_str!("../../../packs/merge-repair/pack.yaml"),
+                    ),
+                    (
+                        "workflows/merge-repair.yaml",
+                        include_str!("../../../packs/merge-repair/workflows/merge-repair.yaml"),
+                    ),
+                    (
+                        "prompts/diagnose.md",
+                        include_str!("../../../packs/merge-repair/prompts/diagnose.md"),
+                    ),
+                    (
+                        "prompts/repair.md",
+                        include_str!("../../../packs/merge-repair/prompts/repair.md"),
+                    ),
+                ],
+            )),
+            "test-coverage" => Some((
+                "test-coverage",
+                &[
+                    (
+                        "pack.yaml",
+                        include_str!("../../../packs/test-coverage/pack.yaml"),
+                    ),
+                    (
+                        "workflows/test-coverage.yaml",
+                        include_str!("../../../packs/test-coverage/workflows/test-coverage.yaml"),
+                    ),
+                    (
+                        "prompts/analyze.md",
+                        include_str!("../../../packs/test-coverage/prompts/analyze.md"),
+                    ),
+                    (
+                        "prompts/edit-tests.md",
+                        include_str!("../../../packs/test-coverage/prompts/edit-tests.md"),
+                    ),
+                ],
+            )),
+            _ => None,
+        }
+    }
+
+    /// Returns the closed list of embedded official pack slugs.
+    #[must_use]
+    pub const fn bundled_pack_slugs() -> &'static [&'static str] {
+        &[
+            "starter",
+            "fragua",
+            "bugfix-repro",
+            "merge-repair",
+            "test-coverage",
+        ]
+    }
+
+    /// Installs one embedded official pack (`starter`, `fragua`, `bugfix-repro`, `merge-repair`,
+    /// or `test-coverage`) into the target pack scope and locks its content digest in `packs.lock`.
+    pub fn install_bundled_pack(
+        &self,
+        name: &str,
+        global: bool,
+        force: bool,
+        policy: Option<&yunta_domain::policy::OrgPolicy>,
+    ) -> Result<PackSummary, ProtocolError> {
+        let Some((slug, files)) = Self::bundled_pack_files(name) else {
+            return Err(ProtocolError::not_found("bundled_pack", name));
+        };
+        if let Some(org) = policy {
+            if !org.packs_publishers_allow.is_empty()
+                && !org.packs_publishers_allow.iter().any(|p| p == "yunta")
+            {
+                return Err(ProtocolError::refused(
+                    "policy_pack_publisher_denied",
+                    "pack publisher `yunta` is not permitted by `packs.publishers.allow`",
+                ));
+            }
+        }
+        let dst = self.resolve_pack_target_dir(slug, global, true)?;
         if dst.join("pack.yaml").is_file() && !force {
             let manifest = load_manifest(&dst.join("pack.yaml"))?;
             return Ok(PackSummary {
@@ -431,11 +585,11 @@ impl PackManager {
                 ProtocolError::new(
                     ErrorCode::Internal,
                     Some("io"),
-                    format!("replace starter pack: {e}"),
+                    format!("replace bundled pack `{slug}`: {e}"),
                 )
             })?;
         }
-        for (rel, content) in FILES {
+        for (rel, content) in files {
             let target = dst.join(rel);
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| {
@@ -465,12 +619,12 @@ impl PackManager {
             .pack_ref()
             .map_err(|e| ProtocolError::invalid("pack_ref", e.to_string()))?;
         self.write_lock_entry(
-            false,
+            global,
             pack_ref,
             LockedPack {
                 version: manifest.version.clone(),
                 origin: PackOrigin::Local {
-                    path: "bundled:starter".to_string(),
+                    path: format!("bundled:{slug}"),
                 },
                 content_hash: digest,
                 accepted: AcceptedCapabilities::default(),
@@ -525,8 +679,7 @@ impl PackManager {
         }
         let raw = serde_json::to_string_pretty(&lock)
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
-        std::fs::write(&lock_path, raw)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+        write_lock_file_atomic(&lock_path, raw.as_bytes())?;
         Ok(())
     }
 
@@ -544,8 +697,7 @@ impl PackManager {
             let raw = serde_json::to_string_pretty(&lock).map_err(|e| {
                 ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string())
             })?;
-            std::fs::write(&lock_path, raw)
-                .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+            write_lock_file_atomic(&lock_path, raw.as_bytes())?;
         }
         Ok(())
     }
@@ -679,6 +831,43 @@ fn collect_relative_files(root: &Path) -> Result<Vec<String>, ProtocolError> {
     }
     out.sort();
     Ok(out)
+}
+
+fn write_lock_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), ProtocolError> {
+    use std::io::Write as _;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+    #[cfg(unix)]
+    let preserved_mode = std::fs::metadata(path).ok().map(|m| {
+        use std::os::unix::fs::PermissionsExt as _;
+        m.permissions().mode() & 0o777
+    });
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".packs-lock.tmp.")
+        .tempfile_in(parent)
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+    tmp.write_all(bytes)
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        /// Default readable file mode (`0644`) for newly created repository lock files.
+        const DEFAULT_LOCK_FILE_MODE: u32 = 0o644;
+        let mode = preserved_mode.unwrap_or(DEFAULT_LOCK_FILE_MODE);
+        // best-effort: preserve or apply standard mode on packs.lock before atomic rename.
+        let _ = std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(mode));
+    }
+    tmp.persist(path)
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.error.to_string()))?;
+    Ok(())
 }
 
 fn copy_dir_recursive_strict(src: &Path, dst: &Path) -> Result<(), ProtocolError> {

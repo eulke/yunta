@@ -1244,6 +1244,7 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
             pinned_sha: Some("abc".to_string()),
             doc_count: 2,
         }],
+        workflow_outputs: BTreeMap::new(),
         created_at: Timestamp::example(),
     };
     let mut receipt_val = serde_json::to_value(&receipt).unwrap();

@@ -42,22 +42,23 @@ use yunta_protocol::methods::{
     AckResult, AdoptionPromoteParams, AdoptionStatusParams, AuditExportParams, BackupParams,
     BlobPresignGetParams, BlobPresignPutParams, BlobPresignResult, BoxRunParams, Capability,
     ConfigCheckParams, ConfigGetParams, ConfigSaveParams, DaemonStopParams, DecisionGetParams,
-    DecisionListParams, DecisionNoteParams, DecisionResolveParams, DelegatedActor,
-    DeploymentStatusParams, DiagnoseBundle, DiagnoseParams, DocumentShapeParams, EventsAckParams,
-    EventsSinceParams, GcParams, IngestionSubmitParams, InitializeParams, InitializeResult,
-    InitiativeDefineParams, InitiativeIdParams, KnowledgeGetParams, KnowledgeResolveParams,
-    KnowledgeSearchParams, KnowledgeSourcesResult, KnowledgeSyncParams, LearningDismissParams,
-    LearningPurgeActorParams, LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams,
-    MergeQueueEnqueueParams, MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams,
-    PackParams, PolicySaveParams, ProjectInitParams, ProjectParams, RunActionParams,
-    RunDeleteParams, RunEventsParams, RunGrantParams, RunIdParams, RunListParams, RunPruneParams,
-    RunRequest, RunResumeParams, RunStatsParams, ScheduleCatchup, ScheduleFireParams,
-    ScheduleFireResult, ScheduleNameParams, ScheduleOverlap, ScheduleSetParams,
-    SessionMessageParams, SubscribeParams, SubscribeResult, TokenCreateParams, TokenRevokeParams,
-    WebhookNameParams, WebhookSetParams, WorkerAppendEventsParams, WorkerClaimParams,
-    WorkerControlStreamParams, WorkerHeartbeatParams, WorkerRegisterParams, WorkerReleaseParams,
-    WorkerVoiceStreamParams, WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams,
-    WorkflowSaveParams, WorkflowSaveResult, WorkspacePreviewParams, PROTOCOL_VERSION,
+    DecisionListParams, DecisionMarkOpenedParams, DecisionNoteRequest, DecisionResolveParams,
+    DelegatedActor, DeploymentStatusParams, DiagnoseBundle, DiagnoseParams, DocumentShapeParams,
+    EventsAckParams, EventsSinceParams, GcParams, IngestionSubmitParams, InitializeParams,
+    InitializeResult, InitiativeDefineParams, InitiativeIdParams, KnowledgeGetParams,
+    KnowledgeResolveParams, KnowledgeSearchParams, KnowledgeSourcesResult, KnowledgeSyncParams,
+    LearningDismissParams, LearningPurgeActorParams, LearningPurgeRunParams, LearningSignalsParams,
+    LearningTriggerParams, MergeQueueEnqueueParams, MergeQueueEvictParams, MergeQueueItemIdParams,
+    MergeQueueStatusParams, MetricsSummaryParams, PackParams, PolicySaveParams, ProjectInitParams,
+    ProjectParams, RunActionParams, RunDeleteParams, RunEventsParams, RunGrantParams, RunIdParams,
+    RunListParams, RunPruneParams, RunRequest, RunResumeParams, RunStatsParams, ScheduleCatchup,
+    ScheduleFireParams, ScheduleFireResult, ScheduleListParams, ScheduleNameParams,
+    ScheduleOverlap, ScheduleSetParams, SessionMessageParams, SubscribeParams, SubscribeResult,
+    TokenCreateParams, TokenRevokeParams, WebhookNameParams, WebhookSetParams,
+    WorkerAppendEventsParams, WorkerClaimParams, WorkerControlStreamParams, WorkerHeartbeatParams,
+    WorkerRegisterParams, WorkerReleaseParams, WorkerVoiceStreamParams, WorkflowCheckParams,
+    WorkflowGetParams, WorkflowGraphParams, WorkflowListParams, WorkflowSaveParams,
+    WorkflowSaveResult, WorkspacePreviewParams, PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{
@@ -68,6 +69,7 @@ use yunta_protocol::views::{
     WorkflowDiagnosticView, WorkflowPlace,
 };
 use yunta_sandbox::env::SecretRedactor;
+use yunta_store::postgres::pubsub::PG_CHANNEL_CONTROL_SYNC;
 use yunta_store::postgres::{PG_CHANNEL_VOICE, PG_CHANNEL_WORKER_CONTROL};
 
 use crate::audit::AuditLog;
@@ -76,8 +78,8 @@ use crate::auth::{
 };
 use crate::cluster_runtime::{
     pg_dump_executor, serialize_bounded_voice_notify, serialize_bounded_worker_control_notify,
-    sign_local_blob_url, ClusterStatusSnapshot, LocalBlobOp, DEFAULT_BLOB_PRESIGN_TTL_SECS,
-    MAX_BLOB_PRESIGN_TTL_SECS, MAX_LOCAL_BLOB_UPLOAD_BYTES,
+    sign_local_blob_url, ClusterStatusSnapshot, ControlSyncKind, ControlSyncNotify, LocalBlobOp,
+    DEFAULT_BLOB_PRESIGN_TTL_SECS, MAX_BLOB_PRESIGN_TTL_SECS, MAX_LOCAL_BLOB_UPLOAD_BYTES,
 };
 use crate::cron::{CronSchedule, MILLIS_PER_MINUTE};
 use crate::gateway::GatewayState;
@@ -96,8 +98,13 @@ pub const DEFAULT_SCHEDULE_POLL_SECS: u64 = 15;
 /// Maximum daemon log lines kept in the in-memory diagnostic ring.
 const MAX_DIAGNOSE_LOG_LINES: usize = 200;
 
-/// Maximum `(actor_id, decision_id)` keys kept in memory for cross-surface `openedPlaces` tracking.
-const MAX_OPENED_PLACES_ENTRIES: usize = 4_096;
+/// Default POSIX mode (`0644`) for newly written project-tracked YAML files on Unix.
+#[cfg(unix)]
+const PROJECT_CONFIG_FILE_MODE: u32 = 0o644;
+
+/// Restrictive POSIX mode (`0600`) for personal configuration files containing host secrets on Unix.
+#[cfg(unix)]
+const PERSON_CONFIG_FILE_MODE: u32 = 0o600;
 
 /// Maximum ephemeral minted token secrets retained in the active redactor ring before FIFO eviction.
 const MAX_EPHEMERAL_REDACTION_SECRETS: usize = 1_024;
@@ -296,8 +303,7 @@ pub struct Dispatcher {
     project_register_lock: Mutex<()>,
     has_non_default_projects: AtomicBool,
     default_engine_stale: AtomicBool,
-    draft_prs: Mutex<BTreeMap<(String, String), (String, u64)>>,
-    opened_places: Mutex<BTreeMap<(String, DecisionId), BTreeSet<String>>>,
+    last_forge_poll_ms: Mutex<BTreeMap<String, i64>>,
     daemon_log: Mutex<Vec<String>>,
     secrets: Arc<Mutex<SecretRedactorCache>>,
     config_write_locks: Mutex<BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
@@ -477,23 +483,38 @@ impl Dispatcher {
         }
         {
             let spend_policy = Arc::clone(&policy);
+            let spend_engine = Arc::downgrade(&engine);
+            let spend_proj_engines = Arc::clone(&project_engines);
             engine.set_spend_hook(Arc::new(move |project_id, delta_weighted_tokens| {
                 let bucket = canonical_spend_project(project_id);
                 let now = now_epoch_ms();
                 if delta_weighted_tokens > 0 {
-                    let cents = PolicyManager::estimate_spend_cents(delta_weighted_tokens);
+                    let pricing = spend_proj_engines
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.get(bucket).cloned())
+                        .or_else(|| spend_engine.upgrade())
+                        .map(|eng| eng.load_config().pricing.clone())
+                        .unwrap_or_default();
+                    let cents = PolicyManager::estimate_spend_cents_with_pricing(
+                        delta_weighted_tokens,
+                        None,
+                        &pricing,
+                    );
                     spend_policy.record_spend_cents_for_project(bucket, cents, now)?;
                 }
                 spend_policy.check_spend_ceiling_for_project(bucket, now)
             }));
         }
 
+        shared.web_sessions.attach_store(engine.store_arc());
         let gateway = Arc::new(GatewayState::new());
+        gateway.attach_store(engine.store_arc());
         let last_published_rev: Arc<Mutex<PublishedRunState>> =
             Arc::new(Mutex::new(PublishedRunState::default()));
         let voice = VoiceRing::new();
         let voice_cb = voice.clone();
-        let events_cb = shared.events_tx.clone();
+        let voice_tx_cb = shared.voice_tx.clone();
         let voice_secrets = Arc::clone(&secrets);
         let voice_policy = Arc::clone(&policy);
         engine.set_voice_sink(Arc::new(move |msg| {
@@ -506,7 +527,7 @@ impl Dispatcher {
             } else {
                 Arc::new(SecretRedactor::with_patterns(Vec::new(), &patterns))
             };
-            publish_voice_frame(&voice_cb, &events_cb, &redactor, msg);
+            publish_voice_frame(&voice_cb, &voice_tx_cb, &redactor, msg);
         }));
         let engine_weak = Arc::downgrade(&engine);
         let run_events_tx = shared.events_tx.clone();
@@ -573,8 +594,7 @@ impl Dispatcher {
             project_register_lock: Mutex::new(()),
             has_non_default_projects: AtomicBool::new(has_non_default_projects),
             default_engine_stale: AtomicBool::new(false),
-            draft_prs: Mutex::new(BTreeMap::new()),
-            opened_places: Mutex::new(BTreeMap::new()),
+            last_forge_poll_ms: Mutex::new(BTreeMap::new()),
             daemon_log: Mutex::new(Vec::new()),
             secrets,
             config_write_locks: Mutex::new(BTreeMap::new()),
@@ -691,13 +711,14 @@ impl Dispatcher {
     }
 
     /// Auto-resumes every run still marked `Running` after a daemon crash or restart,
-    /// dispatching each run strictly to its owning project's engine and forge rather than
-    /// the default startup repository, then wakes webhook deliveries and broadcasts updates.
+    /// dispatching each run strictly to its owning project's engine and forge with
+    /// concurrent per-project tasks so one slow repository never stalls another.
     pub async fn resume_interrupted_runs(&self) -> Vec<RunId> {
         let Ok(runs) = self.engine.list_runs() else {
             return Vec::new();
         };
-        let mut resumed = Vec::new();
+        let mut by_project: BTreeMap<String, Vec<(RunId, Arc<yunta_engine::engine::Engine>)>> =
+            BTreeMap::new();
         for run in runs {
             if run.status != RunStatus::Running {
                 continue;
@@ -713,14 +734,43 @@ impl Dispatcher {
                     continue;
                 }
             };
-            if target_engine
-                .resume_interrupted_run(&run.id, Actor::engine())
-                .await
-                .is_ok()
-            {
-                resumed.push(run.id.clone());
-                if let Ok(updated) = target_engine.get_run(&run.id) {
-                    self.publish_run_change(&updated);
+            let key = self
+                .resolve_run_spend_project(&run.id)
+                .unwrap_or_else(|| "default".to_string());
+            by_project
+                .entry(key)
+                .or_default()
+                .push((run.id.clone(), target_engine));
+        }
+
+        let mut join_set: tokio::task::JoinSet<
+            Vec<(RunId, Option<yunta_protocol::views::RunView>)>,
+        > = tokio::task::JoinSet::new();
+        for (_, proj_runs) in by_project {
+            join_set.spawn(async move {
+                let mut proj_resumed = Vec::new();
+                for (run_id, target_engine) in proj_runs {
+                    if target_engine
+                        .resume_interrupted_run(&run_id, Actor::engine())
+                        .await
+                        .is_ok()
+                    {
+                        let updated = target_engine.get_run(&run_id).ok();
+                        proj_resumed.push((run_id, updated));
+                    }
+                }
+                proj_resumed
+            });
+        }
+
+        let mut resumed = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok(entries) = joined {
+                for (run_id, updated) in entries {
+                    resumed.push(run_id);
+                    if let Some(run_view) = updated {
+                        self.publish_run_change(&run_view);
+                    }
                 }
             }
         }
@@ -937,30 +987,47 @@ impl Dispatcher {
     /// (used by the PostgreSQL `LISTEN` fan-out loop to prevent broadcast loops).
     pub fn publish_voice_local(&self, msg: VoiceMessage) {
         let redactor = self.redactor();
-        publish_voice_frame(&self.voice, &self.shared.events_tx, &redactor, msg);
+        publish_voice_frame(&self.voice, &self.shared.voice_tx, &redactor, msg);
     }
 
-    /// Records that `actor_id` opened canonical decision review `place` (e.g. `overview`,
-    /// `task:t1`, `file:src/lib.rs`, `findings`) on Web or via GateLink redemption so
-    /// Slack and other bridge confirmation modals reflect real cross-surface inspection.
+    /// Returns the canonical actor key used to store and query durable `opened_places`.
+    ///
+    /// Local non-remote surfaces (Unix CLI/TUI/Desktop and LocalWeb cookies from `yunta open`)
+    /// collapse onto the daemon's single local person identity so places opened on LocalWeb
+    /// are visible to local TUI/Desktop/CLI, while remote principals remain strictly separated.
+    #[must_use]
+    pub fn canonical_actor_key(&self, auth: &AuthContext) -> String {
+        if !auth.remote {
+            self.actor_id.clone()
+        } else {
+            auth.actor_id.trim().to_string()
+        }
+    }
+
+    /// Records durably in [`yunta_store::backend::ControlStore`] that `actor_id` opened
+    /// canonical decision review `place` (e.g. `overview`, `task:t1`, `file:src/lib.rs`,
+    /// `findings`) so state survives restarts and stays consistent across surfaces and pods.
     pub fn record_opened_place(&self, actor_id: &str, decision_id: &DecisionId, place: &str) {
         let actor = actor_id.trim();
         let canonical = place.trim();
         if actor.is_empty() || canonical.is_empty() {
             return;
         }
-        if let Ok(mut map) = self.opened_places.lock() {
-            if map.len() >= MAX_OPENED_PLACES_ENTRIES
-                && !map.contains_key(&(actor.to_string(), decision_id.clone()))
-            {
-                if let Some(first_key) = map.keys().next().cloned() {
-                    map.remove(&first_key);
-                }
-            }
-            map.entry((actor.to_string(), decision_id.clone()))
-                .or_default()
-                .insert(canonical.to_string());
-        }
+        let store = self.engine.store_arc();
+        let run_id_str =
+            yunta_store::traits::EventStore::decision_run_id(store.as_ref(), decision_id)
+                .ok()
+                .flatten()
+                .map(|rid| rid.as_str().to_string())
+                .unwrap_or_default();
+        // best-effort: persist opened decision review place durably in ControlStore.
+        let _ = store.record_opened_place(
+            actor,
+            decision_id.as_str(),
+            &run_id_str,
+            canonical,
+            now_epoch_ms(),
+        );
     }
 
     /// Records that external bridge actor `(provider, external_user_id)` opened `place`,
@@ -1012,11 +1079,10 @@ impl Dispatcher {
             }
         }
         let mut out = BTreeSet::new();
-        if let Ok(map) = self.opened_places.lock() {
-            for k in keys {
-                if let Some(places) = map.get(&(k, decision_id.clone())) {
-                    out.extend(places.iter().cloned());
-                }
+        let store = self.engine.store_arc();
+        for k in keys {
+            if let Ok(places) = store.opened_places_for_actor(&k, decision_id.as_str()) {
+                out.extend(places);
             }
         }
         out
@@ -1086,7 +1152,100 @@ impl Dispatcher {
                 let _ = pg.notify(PG_CHANNEL_VOICE, &payload);
             }
         }
-        push_and_broadcast_voice_frame(&self.voice, &self.shared.events_tx, msg);
+        push_and_broadcast_voice_frame(&self.voice, &self.shared.voice_tx, msg);
+    }
+
+    fn notify_control_sync(&self, kind: ControlSyncKind) {
+        if let Some(pg) = self.engine.store_arc().as_postgres() {
+            let note = ControlSyncNotify {
+                origin_id: self.instance_id.clone(),
+                kind,
+            };
+            if let Ok(payload) = serde_json::to_string(&note) {
+                // best-effort: fan out control-plane invalidation across stateless PostgreSQL pods.
+                let _ = pg.notify(PG_CHANNEL_CONTROL_SYNC, &payload);
+            }
+        }
+    }
+
+    fn propagate_active_policy_to_engines(&self) {
+        let active_pol = self.policy.active_policy();
+        self.engine.set_active_policy(active_pol.clone());
+        if let Ok(engines) = self.project_engines.lock() {
+            for eng in engines.values() {
+                eng.set_active_policy(active_pol.clone());
+            }
+        }
+        if let Ok(engines) = self.local_root_engines.lock() {
+            for eng in engines.values() {
+                eng.set_active_policy(active_pol.clone());
+            }
+        }
+    }
+
+    /// Reloads persisted `policy_state` from the control store and propagates it to every
+    /// cached project engine (called when a peer PostgreSQL pod updates organization policy).
+    pub(crate) async fn reload_policy_from_store_async(&self) {
+        let policy = Arc::clone(&self.policy);
+        let reloaded = tokio::task::spawn_blocking(move || policy.reload_from_store()).await;
+        if matches!(reloaded, Ok(Ok(()))) {
+            self.propagate_active_policy_to_engines();
+        }
+    }
+
+    /// Invalidates cached adoption-level entries on the default and every cached peer engine.
+    pub(crate) fn invalidate_all_adoption_caches(&self) {
+        self.engine.invalidate_adoption_cache();
+        if let Ok(engines) = self.project_engines.lock() {
+            for eng in engines.values() {
+                eng.invalidate_adoption_cache();
+            }
+        }
+        if let Ok(engines) = self.local_root_engines.lock() {
+            for eng in engines.values() {
+                eng.invalidate_adoption_cache();
+            }
+        }
+    }
+
+    /// Evicts local run caches and broadcasts a `RunDeleted` subscription frame locally.
+    pub(crate) fn publish_run_deleted_local(&self, run_id: &RunId, project_id: Option<String>) {
+        self.voice.clear(run_id);
+        self.gateway.evict_run(run_id.as_str());
+        if let Ok(mut tracker) = self.last_published_rev.lock() {
+            tracker.remove(run_id);
+        }
+        let notif = yunta_protocol::views::SubscriptionEvent::RunDeleted {
+            topic: format!("run:{run_id}"),
+            run_id: run_id.clone(),
+            project_id,
+        }
+        .into_notification();
+        // best-effort: broadcast run deletion to active local subscribers.
+        let _ = self.shared.events_tx.send(notif);
+    }
+
+    /// Broadcasts `RunDeleted` locally and fans it out to peer PostgreSQL pods.
+    pub(crate) fn publish_run_deleted(&self, run_id: &RunId, project_id: Option<String>) {
+        self.publish_run_deleted_local(run_id, project_id.clone());
+        self.notify_control_sync(ControlSyncKind::RunDeleted {
+            run_id: run_id.clone(),
+            project_id,
+        });
+    }
+
+    /// Handles PostgreSQL `LISTEN` broadcast lag by invalidating local caches and instructing
+    /// subscribed clients to resync their views.
+    pub(crate) async fn on_pg_pubsub_lagged(&self) {
+        self.reload_policy_from_store_async().await;
+        self.invalidate_all_adoption_caches();
+        let notif = yunta_protocol::views::SubscriptionEvent::ResyncRequired {
+            topic: "*".to_string(),
+            reason: "pg_pubsub_lagged".to_string(),
+        }
+        .into_notification();
+        // best-effort: instruct local subscribers to resync after cross-pod notification lag.
+        let _ = self.shared.events_tx.send(notif);
     }
 
     /// Returns the SHA-256 hashed bearer token store.
@@ -1608,6 +1767,7 @@ impl Dispatcher {
                 | "decision.list"
                 | "decision.get"
                 | "decision.note"
+                | "decision.mark_opened"
                 | "decision.resolve"
                 | "session.steer"
                 | "session.interrupt"
@@ -1797,8 +1957,13 @@ impl Dispatcher {
             }
             "project.init" => {
                 let p: ProjectInitParams = parse_params(params)?;
-                let (project_id, target_engine) =
-                    self.resolve_request_project_engine(auth, local_ctx, !p.dry_run)?;
+                let (project_id, target_engine) = self.resolve_project_override_engine(
+                    auth,
+                    local_ctx,
+                    p.project.as_deref(),
+                    !p.dry_run,
+                    "initialize project",
+                )?;
                 let mut view = target_engine.init_project(p.force, p.dry_run)?;
                 if !p.dry_run {
                     self.evict_cached_engines_for_root(target_engine.project_root());
@@ -1949,8 +2114,14 @@ impl Dispatcher {
                 })
             }
             "workflow.list" => {
-                let (_, target_engine) =
-                    self.resolve_request_project_engine(auth, local_ctx, false)?;
+                let p: WorkflowListParams = parse_params(params)?;
+                let (_, target_engine) = self.resolve_project_override_engine(
+                    auth,
+                    local_ctx,
+                    p.project.as_deref(),
+                    false,
+                    "list workflows in project",
+                )?;
                 let items = target_engine.workflows().list_scoped(!auth.remote)?;
                 to_val(Page {
                     items,
@@ -1987,11 +2158,20 @@ impl Dispatcher {
             }
             "workflow.check" => {
                 let p: WorkflowCheckParams = parse_params(params)?;
-                let (_, target_engine) = if p.source.is_some() {
-                    self.resolve_request_project_or_default_engine(auth, local_ctx)?
-                } else {
-                    self.resolve_request_project_engine(auth, local_ctx, false)?
-                };
+                let (_, target_engine) =
+                    if p.project.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                        self.resolve_project_override_engine(
+                            auth,
+                            local_ctx,
+                            p.project.as_deref(),
+                            false,
+                            "check workflow in project",
+                        )?
+                    } else if p.source.is_some() {
+                        self.resolve_request_project_or_default_engine(auth, local_ctx)?
+                    } else {
+                        self.resolve_request_project_engine(auth, local_ctx, false)?
+                    };
                 let cfg = target_engine.load_config();
                 let (source, wf_path) = if let Some(src) = p.source {
                     (src, None)
@@ -2008,9 +2188,17 @@ impl Dispatcher {
                         "pass either `name` or `source` to `workflow.check`",
                     ));
                 };
-                let profile = match p.profile.as_deref() {
+                let profile = match p.profile.as_deref().map(str::trim) {
+                    None | Some("" | "standard") => CheckProfile::Standard,
                     Some("untrusted-safe") => CheckProfile::UntrustedSafe,
-                    _ => CheckProfile::Standard,
+                    Some(other) => {
+                        return Err(ProtocolError::invalid(
+                            "invalid_profile",
+                            format!(
+                                "unknown workflow check profile `{other}`; expected `standard` or `untrusted-safe`"
+                            ),
+                        ));
+                    }
                 };
                 let report = target_engine.workflows().check_source_with_context_scoped(
                     &source,
@@ -2034,8 +2222,13 @@ impl Dispatcher {
                         (eng, Some(run))
                     }
                     None => {
-                        let (_, eng) =
-                            self.resolve_request_project_engine(auth, local_ctx, false)?;
+                        let (_, eng) = self.resolve_project_override_engine(
+                            auth,
+                            local_ctx,
+                            p.project.as_deref(),
+                            false,
+                            "read workflow graph for project",
+                        )?;
                         (eng, None)
                     }
                 };
@@ -2163,6 +2356,7 @@ impl Dispatcher {
                             &pr_project_id,
                             &p.name,
                             &p.source,
+                            &p.expected,
                         )
                         .await?;
                     return to_val(WorkflowSaveResult {
@@ -2221,8 +2415,13 @@ impl Dispatcher {
             }
             "run.preflight" => {
                 let p: RunRequest = parse_params(params)?;
-                let (project_id, target_engine) =
-                    self.resolve_request_project_engine(auth, local_ctx, false)?;
+                let (project_id, target_engine) = self.resolve_project_override_engine(
+                    auth,
+                    local_ctx,
+                    p.project.as_deref(),
+                    false,
+                    "preflight run in project",
+                )?;
                 let mut report =
                     target_engine.preflight_for_caller(&p, !auth.remote, auth.remote)?;
                 let has_config_blocker = report.issues.iter().any(|i| {
@@ -2237,10 +2436,11 @@ impl Dispatcher {
                         .load_config_report_scoped(!auth.remote)
                         .effective)
                         .clone();
-                    let runners = self.referenced_runners_for_workflow(
+                    let runners = self.referenced_runners_for_workflow_with_overrides(
                         &target_engine,
                         &p.workflow,
                         &cfg,
+                        &p.runners,
                         !auth.remote,
                     );
                     if let Err(err) = self.policy.check_run_start_for_project_with_runners(
@@ -2271,17 +2471,23 @@ impl Dispatcher {
             }
             "run.start" => {
                 let p: RunRequest = parse_params(params)?;
-                let (project_id, target_engine) =
-                    self.resolve_request_project_engine(auth, local_ctx, true)?;
+                let (project_id, target_engine) = self.resolve_project_override_engine(
+                    auth,
+                    local_ctx,
+                    p.project.as_deref(),
+                    true,
+                    "start run in project",
+                )?;
                 // Validate configuration layers (fail-closed `config_invalid` / `project_not_initialized`,
                 // sanitized for remote callers) BEFORE policy checks.
                 let cfg_report =
                     target_engine.validate_config_for_start(!auth.remote, auth.remote)?;
                 let cfg = (*cfg_report.effective).clone();
-                let runners = self.referenced_runners_for_workflow(
+                let runners = self.referenced_runners_for_workflow_with_overrides(
                     &target_engine,
                     &p.workflow,
                     &cfg,
+                    &p.runners,
                     !auth.remote,
                 );
                 self.policy.check_run_start_for_project_with_runners(
@@ -2308,20 +2514,39 @@ impl Dispatcher {
                 to_val(eng.get_run(&p.run_id)?)
             }
             "run.list" => {
-                let p: RunListParams = parse_params(params)?;
+                let mut p: RunListParams = parse_params(params)?;
+                let explicit_proj = normalize_optional_project_id(&mut p.project);
+                if let Some(ref exp) = explicit_proj {
+                    require_project_access(auth, exp, "list runs in project")?;
+                }
                 let mut runs = self.engine.list_runs()?;
-                if let Some(scoped) = auth.project.as_deref() {
+                let project_filter = explicit_proj.as_deref().or(auth.project.as_deref());
+                if let Some(scoped) = project_filter {
                     runs.retain(|r| self.run_belongs_to_project(&r.id, scoped));
                 }
                 if !p.all {
                     runs.retain(|r| !r.status.is_final());
                 }
-                if let Some(lim) = p.limit {
-                    runs.truncate(lim);
+                if let Some(cursor) = p.cursor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(pos) = runs.iter().position(|r| r.id.as_str() == cursor) {
+                        runs = runs.into_iter().skip(pos.saturating_add(1)).collect();
+                    } else {
+                        runs.clear();
+                    }
                 }
+                let next_cursor = if let Some(lim) = p.limit {
+                    if runs.len() > lim {
+                        runs.truncate(lim);
+                        runs.last().map(|r| r.id.as_str().to_string())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 to_val(Page {
                     items: runs,
-                    next_cursor: None,
+                    next_cursor,
                 })
             }
             "run.stop" => {
@@ -2410,19 +2635,37 @@ impl Dispatcher {
                     &p.run_id,
                     "delete run",
                 )?;
+                // Resolve owning project BEFORE deleting the run row so project-scoped
+                // subscribers still receive `RunDeleted` without losing tenant filtering.
+                let deleted_project = Some(
+                    self.resolve_run_spend_project(&p.run_id)
+                        .unwrap_or_else(|| "default".to_string()),
+                );
                 let res = eng
                     .delete_run_with_repo_available(&p, repo_available)
                     .await?;
-                self.voice.clear(&p.run_id);
-                self.gateway.evict_run(p.run_id.as_str());
-                if let Ok(mut tracker) = self.last_published_rev.lock() {
-                    tracker.remove(&p.run_id);
-                }
+                self.publish_run_deleted(&p.run_id, deleted_project);
                 to_val(res)
             }
             "run.prune" => {
                 let p: RunPruneParams = parse_params(params)?;
                 self.policy.check_run_deletion_allowed()?;
+                // Snapshot owning project per run BEFORE pruning deletes the rows.
+                let pre_prune_projects: BTreeMap<RunId, String> = if !p.dry_run {
+                    self.engine
+                        .list_runs()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|r| {
+                            let proj = self
+                                .resolve_run_spend_project(&r.id)
+                                .unwrap_or_else(|| "default".to_string());
+                            (r.id, proj)
+                        })
+                        .collect()
+                } else {
+                    BTreeMap::new()
+                };
                 let atomic_outbox = !p.dry_run && self.outbox.is_persistent();
                 let res = if let Some(scoped) = auth.project.as_deref() {
                     self.engine.prune_runs_with_resolver_filtered(
@@ -2447,13 +2690,11 @@ impl Dispatcher {
                 };
                 if !p.dry_run {
                     for rid in &res.deleted_runs {
-                        self.voice.clear(rid);
-                        self.gateway.evict_run(rid.as_str());
-                    }
-                    if let Ok(mut tracker) = self.last_published_rev.lock() {
-                        for rid in &res.deleted_runs {
-                            tracker.remove(rid);
-                        }
+                        let proj = pre_prune_projects
+                            .get(rid)
+                            .cloned()
+                            .or_else(|| Some("default".to_string()));
+                        self.publish_run_deleted(rid, proj);
                     }
                     if atomic_outbox {
                         self.outbox.notify_deliveries();
@@ -2482,9 +2723,12 @@ impl Dispatcher {
             }
             "run.grant" => {
                 let p: RunGrantParams = parse_params(params)?;
-                let (effective_actor, _, replay) =
+                let (effective_actor, approver_id, replay) =
                     self.prepare_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
                 let eng = self.engine_for_run_authorized(auth, &p.run_id, "grant run")?;
+                let starter = self.resolve_run_starter(&p.run_id)?;
+                self.policy
+                    .check_decision_approver(starter.as_deref(), &approver_id)?;
                 self.check_delegated_replay_not_seen(replay.as_ref())?;
                 if replay.is_some() {
                     eng.validate_grant_run(&p)?;
@@ -2584,7 +2828,11 @@ impl Dispatcher {
                 to_val(eng.verify_run(&p.run_id)?)
             }
             "decision.list" => {
-                let p: DecisionListParams = parse_params(params)?;
+                let mut p: DecisionListParams = parse_params(params)?;
+                let explicit_proj = normalize_optional_project_id(&mut p.project);
+                if let Some(ref exp) = explicit_proj {
+                    require_project_access(auth, exp, "list decisions for project")?;
+                }
                 let runs = if let Some(id) = p.run_id {
                     let eng = self.engine_for_run_store_backed_authorized(
                         auth,
@@ -2594,7 +2842,8 @@ impl Dispatcher {
                     vec![eng.get_run(&id)?]
                 } else {
                     let mut all_runs = self.engine.list_runs()?;
-                    if let Some(scoped) = auth.project.as_deref() {
+                    let project_filter = explicit_proj.as_deref().or(auth.project.as_deref());
+                    if let Some(scoped) = project_filter {
                         all_runs.retain(|r| self.run_belongs_to_project(&r.id, scoped));
                     }
                     all_runs
@@ -2622,92 +2871,136 @@ impl Dispatcher {
                 to_val(eng.get_decision(&p.run_id, &p.decision_id)?)
             }
             "decision.note" => {
-                if let Some(batch_val) = params.get("batch") {
-                    let batch: Vec<DecisionNoteParams> = serde_json::from_value(batch_val.clone())
-                        .map_err(|e| {
+                let req_note: DecisionNoteRequest = parse_params(params)?;
+                match req_note {
+                    DecisionNoteRequest::Batch { batch } => {
+                        let first = batch.first().ok_or_else(|| {
                             ProtocolError::invalid(
-                                "invalid_params",
-                                format!("invalid `batch` notes: {e}"),
+                                "empty_note_batch",
+                                "at least one note is required in `batch`",
                             )
                         })?;
-                    let first = batch.first().ok_or_else(|| {
-                        ProtocolError::invalid(
-                            "empty_note_batch",
-                            "at least one note is required in `batch`",
-                        )
-                    })?;
-                    for item in batch.iter().skip(1) {
-                        if item.run_id != first.run_id {
-                            return Err(ProtocolError::invalid(
-                                "mixed_run_id",
-                                "all notes in an atomic batch must target the same `run_id`",
-                            ));
+                        for item in batch.iter().skip(1) {
+                            if item.run_id != first.run_id {
+                                return Err(ProtocolError::invalid(
+                                    "mixed_run_id",
+                                    "all notes in an atomic batch must target the same `run_id`",
+                                ));
+                            }
+                            if item.decision_id != first.decision_id {
+                                return Err(ProtocolError::invalid(
+                                    "mixed_decision_id",
+                                    "all notes in an atomic batch must target the same `decision_id`",
+                                ));
+                            }
+                            if item.delegated_actor != first.delegated_actor {
+                                return Err(ProtocolError::invalid(
+                                    "mixed_delegated_actor",
+                                    "all notes in an atomic batch must share the same `delegated_actor`",
+                                ));
+                            }
                         }
-                        if item.decision_id != first.decision_id {
-                            return Err(ProtocolError::invalid(
-                                "mixed_decision_id",
-                                "all notes in an atomic batch must target the same `decision_id`",
-                            ));
+                        let (effective_actor, _, replay) = self.prepare_delegated_bridge_actor(
+                            auth,
+                            actor,
+                            first.delegated_actor.as_ref(),
+                        )?;
+                        let eng = self.engine_for_run_authorized(
+                            auth,
+                            &first.run_id,
+                            "note decision for run",
+                        )?;
+                        self.check_delegated_replay_not_seen(replay.as_ref())?;
+                        if replay.is_some() {
+                            eng.validate_note_decision_batch(&batch)?;
+                            self.commit_delegated_approval_replay(replay.as_ref())?;
                         }
-                        if item.delegated_actor != first.delegated_actor {
-                            return Err(ProtocolError::invalid(
-                                "mixed_delegated_actor",
-                                "all notes in an atomic batch must share the same `delegated_actor`",
-                            ));
+                        let dec = eng.note_decision_batch(&batch, effective_actor)?;
+                        if let Ok(run) = eng.get_run(&first.run_id) {
+                            self.publish_decisions_change(&run);
                         }
+                        to_val(dec)
                     }
-                    let (effective_actor, _, replay) = self.prepare_delegated_bridge_actor(
-                        auth,
-                        actor,
-                        first.delegated_actor.as_ref(),
-                    )?;
-                    let eng = self.engine_for_run_authorized(
-                        auth,
-                        &first.run_id,
-                        "note decision for run",
-                    )?;
-                    self.check_delegated_replay_not_seen(replay.as_ref())?;
-                    if replay.is_some() {
-                        eng.validate_note_decision_batch(&batch)?;
-                        self.commit_delegated_approval_replay(replay.as_ref())?;
+                    DecisionNoteRequest::Single(p) => {
+                        let (effective_actor, _, replay) = self.prepare_delegated_bridge_actor(
+                            auth,
+                            actor,
+                            p.delegated_actor.as_ref(),
+                        )?;
+                        let eng = self.engine_for_run_authorized(
+                            auth,
+                            &p.run_id,
+                            "note decision for run",
+                        )?;
+                        self.check_delegated_replay_not_seen(replay.as_ref())?;
+                        if replay.is_some() {
+                            eng.validate_note_decision_batch(std::slice::from_ref(&p))?;
+                            self.commit_delegated_approval_replay(replay.as_ref())?;
+                        }
+                        let dec = eng.note_decision(&p, effective_actor)?;
+                        if let Ok(run) = eng.get_run(&p.run_id) {
+                            self.publish_decisions_change(&run);
+                        }
+                        to_val(dec)
                     }
-                    let dec = eng.note_decision_batch(&batch, effective_actor)?;
-                    if let Ok(run) = eng.get_run(&first.run_id) {
-                        self.publish_decisions_change(&run);
-                    }
-                    to_val(dec)
-                } else {
-                    let p: DecisionNoteParams = parse_params(params)?;
-                    let (effective_actor, _, replay) = self.prepare_delegated_bridge_actor(
-                        auth,
-                        actor,
-                        p.delegated_actor.as_ref(),
-                    )?;
-                    let eng =
-                        self.engine_for_run_authorized(auth, &p.run_id, "note decision for run")?;
-                    self.check_delegated_replay_not_seen(replay.as_ref())?;
-                    if replay.is_some() {
-                        eng.validate_note_decision_batch(std::slice::from_ref(&p))?;
-                        self.commit_delegated_approval_replay(replay.as_ref())?;
-                    }
-                    let dec = eng.note_decision(&p, effective_actor)?;
-                    if let Ok(run) = eng.get_run(&p.run_id) {
-                        self.publish_decisions_change(&run);
-                    }
-                    to_val(dec)
                 }
             }
-            "decision.resolve" => {
-                let expected_revision = match params.get("expected_revision") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(v.as_u64().ok_or_else(|| {
-                        ProtocolError::invalid(
-                            "invalid_expected_revision",
-                            "`expected_revision` must be an unsigned integer",
-                        )
-                    })?),
+            "decision.mark_opened" => {
+                let p: DecisionMarkOpenedParams = parse_params(params)?;
+                let place = p.place.trim();
+                if place.is_empty() {
+                    return Err(ProtocolError::invalid(
+                        "empty_place",
+                        "`place` must be a non-empty review place identifier",
+                    ));
+                }
+                let eng = self.engine_for_run_store_backed_authorized(
+                    auth,
+                    &p.run_id,
+                    "mark decision place opened",
+                )?;
+                let _decision = eng.get_decision(&p.run_id, &p.decision_id)?;
+                let places: Vec<String> = if let Some(ref delegated) = p.delegated_actor {
+                    if auth.role != yunta_protocol::methods::Role::BridgeRelay {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Forbidden,
+                            Some("delegated_actor_forbidden"),
+                            "only `bridge_relay` callers may supply `delegated_actor` on `decision.mark_opened`",
+                        ));
+                    }
+                    let prov = delegated.provider.trim();
+                    let ext = delegated.external_account_id.trim();
+                    if prov.is_empty() || ext.is_empty() {
+                        return Err(ProtocolError::invalid(
+                            "invalid_delegated_actor",
+                            "`delegated_actor` requires non-empty `provider` and `external_account_id`",
+                        ));
+                    }
+                    self.record_opened_place_for_external(prov, ext, &p.decision_id, place);
+                    self.opened_places_for_actor("", Some(prov), Some(ext), &p.decision_id)
+                        .into_iter()
+                        .collect()
+                } else {
+                    if auth.role == yunta_protocol::methods::Role::BridgeRelay {
+                        return Err(ProtocolError::invalid(
+                            "missing_delegated_actor",
+                            "`bridge_relay` callers must specify `delegated_actor` on `decision.mark_opened`",
+                        ));
+                    }
+                    let canonical_actor = self.canonical_actor_key(auth);
+                    self.record_opened_place(&canonical_actor, &p.decision_id, place);
+                    self.opened_places_for_actor(&canonical_actor, None, None, &p.decision_id)
+                        .into_iter()
+                        .collect()
                 };
+                to_val(AckResult {
+                    ok: true,
+                    detail: Some(places.join(",")),
+                })
+            }
+            "decision.resolve" => {
                 let p: DecisionResolveParams = parse_params(params)?;
+                let expected_revision = p.expected_revision;
                 let (effective_actor, approver_id, replay) =
                     self.prepare_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
                 let eng =
@@ -2759,7 +3052,12 @@ impl Dispatcher {
                     self.commit_delegated_approval_replay(replay.as_ref())?;
                 }
                 let run = eng
-                    .resolve_decision_checked(&p, expected_revision, effective_actor)
+                    .resolve_decision_checked_with_groups(
+                        &p,
+                        expected_revision,
+                        effective_actor,
+                        &auth.groups,
+                    )
                     .await?;
                 if auth.remote {
                     self.maybe_publish_verified_check(&run);
@@ -2819,7 +3117,13 @@ impl Dispatcher {
                 let (_, target_engine) = if p.global {
                     self.resolve_request_project_or_default_engine(auth, local_ctx)?
                 } else {
-                    self.resolve_request_project_engine(auth, local_ctx, false)?
+                    self.resolve_project_override_engine(
+                        auth,
+                        local_ctx,
+                        p.project.as_deref(),
+                        false,
+                        "list packs in project",
+                    )?
                 };
                 let items = target_engine.packs().list(p.global)?;
                 to_val(Page {
@@ -2828,6 +3132,7 @@ impl Dispatcher {
                 })
             }
             "pack.add" | "pack.update" => {
+                let is_update = method == "pack.update";
                 let p: PackParams = parse_params(params)?;
                 if auth.remote && p.global {
                     return Err(ProtocolError::new(
@@ -2843,13 +3148,73 @@ impl Dispatcher {
                 let (_, target_engine) = if p.global {
                     self.resolve_request_project_or_default_engine(auth, local_ctx)?
                 } else {
-                    self.resolve_request_project_engine(auth, local_ctx, false)?
+                    self.resolve_project_override_engine(
+                        auth,
+                        local_ctx,
+                        p.project.as_deref(),
+                        false,
+                        "install pack in project",
+                    )?
                 };
-                let summary = target_engine.packs().add_from_dir_with_policy(
-                    Path::new(&src),
-                    p.global,
-                    active_policy.as_ref(),
-                )?;
+                let existing_names: BTreeSet<String> = target_engine
+                    .packs()
+                    .list(p.global)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|item| item.name)
+                    .collect();
+                let src_path = Path::new(&src);
+                let bundled_name = src.strip_prefix("yunta/").unwrap_or(src.as_str());
+                let src_exists = tokio::fs::try_exists(src_path).await.unwrap_or(false);
+                let summary = if !src_exists
+                    && yunta_engine::packs::PackManager::bundled_pack_slugs()
+                        .contains(&bundled_name)
+                {
+                    if (is_update || existing_names.contains(bundled_name)) && !p.yes {
+                        return Err(ProtocolError::refused(
+                            "pack_confirmation_required",
+                            format!(
+                                "pack `{bundled_name}` is already installed; pass `--yes` (`yes: true`) to confirm replacing it"
+                            ),
+                        ));
+                    }
+                    target_engine.packs().install_bundled_pack(
+                        bundled_name,
+                        p.global,
+                        true,
+                        active_policy.as_ref(),
+                    )?
+                } else {
+                    if !p.yes {
+                        let manifest_path = src_path.join("pack.yaml");
+                        if let Ok(raw_manifest) = tokio::fs::read_to_string(&manifest_path).await {
+                            if let Ok(doc) = yunta_domain::yaml::parse_yaml(&raw_manifest) {
+                                if let yunta_domain::yaml::YamlValue::Mapping(map) = &doc.value {
+                                    if let Some((_, name_node)) = map.get("name") {
+                                        if let yunta_domain::yaml::YamlValue::String(
+                                            ref pack_name,
+                                        ) = name_node.value
+                                        {
+                                            if is_update || existing_names.contains(pack_name) {
+                                                return Err(ProtocolError::refused(
+                                                    "pack_confirmation_required",
+                                                    format!(
+                                                        "pack `{pack_name}` is already installed; pass `--yes` (`yes: true`) to confirm updating or replacing it"
+                                                    ),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    target_engine.packs().add_from_dir_with_policy(
+                        src_path,
+                        p.global,
+                        active_policy.as_ref(),
+                    )?
+                };
                 to_val(AckResult {
                     ok: true,
                     detail: Some(format!("{}@{}", summary.name, summary.version)),
@@ -2870,7 +3235,13 @@ impl Dispatcher {
                 let (_, target_engine) = if p.global {
                     self.resolve_request_project_or_default_engine(auth, local_ctx)?
                 } else {
-                    self.resolve_request_project_engine(auth, local_ctx, false)?
+                    self.resolve_project_override_engine(
+                        auth,
+                        local_ctx,
+                        p.project.as_deref(),
+                        false,
+                        "remove pack from project",
+                    )?
                 };
                 target_engine.packs().remove(&name, p.global)?;
                 to_val(AckResult {
@@ -2888,14 +3259,43 @@ impl Dispatcher {
                     ));
                 }
                 let active_policy = self.policy.active_policy();
-                let (_, target_engine) = if p.global {
-                    self.resolve_request_project_or_default_engine(auth, local_ctx)?
+                let (target_engine, run_workflow) = if let Some(ref run_id) = p.run_id {
+                    let eng = self.engine_for_run_store_backed_authorized(
+                        auth,
+                        run_id,
+                        "audit packs for run",
+                    )?;
+                    let run = eng.get_run(run_id)?;
+                    (eng, Some(run.workflow))
+                } else if p.global {
+                    let (_, eng) =
+                        self.resolve_request_project_or_default_engine(auth, local_ctx)?;
+                    (eng, None)
                 } else {
-                    self.resolve_request_project_engine(auth, local_ctx, false)?
+                    let (_, eng) = self.resolve_project_override_engine(
+                        auth,
+                        local_ctx,
+                        p.project.as_deref(),
+                        false,
+                        "audit packs in project",
+                    )?;
+                    (eng, None)
                 };
-                let findings = target_engine
+                let mut findings = target_engine
                     .packs()
                     .audit_with_policy(p.global, active_policy.as_ref())?;
+                if let Some(wf_name) = run_workflow {
+                    if let Some((pub_or_pack, _)) = wf_name.split_once('/') {
+                        let matching: Vec<String> = findings
+                            .iter()
+                            .filter(|f| f.contains(pub_or_pack))
+                            .cloned()
+                            .collect();
+                        if !matching.is_empty() {
+                            findings = matching;
+                        }
+                    }
+                }
                 to_val(AckResult {
                     ok: findings.is_empty(),
                     detail: if findings.is_empty() {
@@ -2920,7 +3320,13 @@ impl Dispatcher {
                 let (_, target_engine) = if p.global {
                     self.resolve_request_project_or_default_engine(auth, local_ctx)?
                 } else {
-                    self.resolve_request_project_engine(auth, local_ctx, false)?
+                    self.resolve_project_override_engine(
+                        auth,
+                        local_ctx,
+                        p.project.as_deref(),
+                        false,
+                        "create pack in project",
+                    )?
                 };
                 let path = target_engine.packs().scaffold_new(&name, p.global)?;
                 to_val(AckResult {
@@ -2962,7 +3368,13 @@ impl Dispatcher {
                 let (_, target_engine) = if p.scope.as_deref() == Some("person") {
                     self.resolve_request_project_or_default_engine(auth, local_ctx)?
                 } else {
-                    self.resolve_request_project_engine(auth, local_ctx, false)?
+                    self.resolve_project_override_engine(
+                        auth,
+                        local_ctx,
+                        p.project.as_deref(),
+                        false,
+                        "read configuration for project",
+                    )?
                 };
                 if let Some(scope_name) = p.scope {
                     let path = match scope_name.as_str() {
@@ -3050,14 +3462,25 @@ impl Dispatcher {
                     .path
                     .as_deref()
                     .is_some_and(|raw| Path::new(raw).is_absolute());
-                let (_, target_engine) = if p.scope.as_deref() == Some("person")
-                    || p.source.is_some()
-                    || path_is_absolute
-                {
-                    self.resolve_request_project_or_default_engine(auth, local_ctx)?
-                } else {
-                    self.resolve_request_project_engine(auth, local_ctx, false)?
-                };
+                let (_, target_engine) =
+                    if p.project.as_deref().is_some_and(|s| !s.trim().is_empty())
+                        && p.scope.as_deref() != Some("person")
+                    {
+                        self.resolve_project_override_engine(
+                            auth,
+                            local_ctx,
+                            p.project.as_deref(),
+                            false,
+                            "check configuration for project",
+                        )?
+                    } else if p.scope.as_deref() == Some("person")
+                        || p.source.is_some()
+                        || path_is_absolute
+                    {
+                        self.resolve_request_project_or_default_engine(auth, local_ctx)?
+                    } else {
+                        self.resolve_request_project_engine(auth, local_ctx, false)?
+                    };
                 let scope = match p.scope.as_deref() {
                     Some("machine") => yunta_domain::config::ConfigScope::Machine,
                     Some("organization" | "org") => yunta_domain::config::ConfigScope::Organization,
@@ -3234,7 +3657,13 @@ impl Dispatcher {
                 let (_, target_engine) = if p.scope == "person" {
                     self.resolve_request_project_or_default_engine(auth, local_ctx)?
                 } else {
-                    self.resolve_request_project_engine(auth, local_ctx, false)?
+                    self.resolve_project_override_engine(
+                        auth,
+                        local_ctx,
+                        p.project.as_deref(),
+                        false,
+                        "save configuration for project",
+                    )?
                 };
                 let (scope, path) = match p.scope.as_str() {
                     "person" => {
@@ -3308,14 +3737,13 @@ impl Dispatcher {
                 }
                 let target = path.clone();
                 let source_bytes = p.source.into_bytes();
-                tokio::task::spawn_blocking(move || write_file_atomic(&target, &source_bytes))
-                    .await
-                    .map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
-                    })?
-                    .map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
-                    })?;
+                let is_person_secret = scope == yunta_domain::config::ConfigScope::Person;
+                tokio::task::spawn_blocking(move || {
+                    write_file_atomic(&target, &source_bytes, is_person_secret)
+                })
+                .await
+                .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?
+                .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
                 // Evict cached peer engines so updated `forge.repo` / `forge.token` take effect immediately.
                 if scope == yunta_domain::config::ConfigScope::Person {
                     self.evict_all_cached_peer_engines();
@@ -3536,14 +3964,17 @@ impl Dispatcher {
                     })?;
                     let target = cfg_path.clone();
                     let bytes = updated.into_bytes();
-                    tokio::task::spawn_blocking(move || write_file_atomic(&target, &bytes))
-                        .await
-                        .map_err(|e| {
-                            ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
-                        })?
-                        .map_err(|e| {
-                            ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
-                        })?;
+                    let is_person_secret = cfg_scope == yunta_domain::config::ConfigScope::Person;
+                    tokio::task::spawn_blocking(move || {
+                        write_file_atomic(&target, &bytes, is_person_secret)
+                    })
+                    .await
+                    .map_err(|e| {
+                        ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
+                    })?
+                    .map_err(|e| {
+                        ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
+                    })?;
                     let runner_noun = if runner_names.len() == 1 {
                         "runner"
                     } else {
@@ -3844,25 +4275,44 @@ impl Dispatcher {
                 })
             }
             "schedule.list" => {
-                let items = if auth.project.as_deref().is_some_and(|p| p != "default") {
-                    Vec::new()
-                } else {
-                    self.schedules.list()?
-                };
+                let mut p: ScheduleListParams = parse_params(params)?;
+                let explicit_proj = normalize_optional_project_id(&mut p.project);
+                if let Some(ref exp) = explicit_proj {
+                    require_project_access(auth, exp, "list schedules for project")?;
+                }
+                let filter_proj = explicit_proj.as_deref().or(auth.project.as_deref());
+                let items = self.schedules.list_for_project(filter_proj)?;
                 to_val(Page {
                     items,
                     next_cursor: None,
                 })
             }
             "schedule.set" => {
-                let p: ScheduleSetParams = parse_params(params)?;
-                require_project_access(auth, "default", "manage schedules for project")?;
-                let entry = self.schedules.set(&p)?;
+                let mut p: ScheduleSetParams = parse_params(params)?;
+                if let Some(existing) = self.schedules.get(&p.name)? {
+                    let existing_proj = existing.project.as_deref().unwrap_or("default");
+                    require_project_access(auth, existing_proj, "modify schedule for project")?;
+                }
+                let (proj, _) = self.resolve_project_override_engine(
+                    auth,
+                    local_ctx,
+                    p.project.as_deref(),
+                    true,
+                    "manage schedules for project",
+                )?;
+                p.project = Some(proj.clone());
+                let entry = self.schedules.set_for_project(&p, &proj)?;
                 to_val(entry)
             }
             "schedule.remove" => {
                 let p: ScheduleNameParams = parse_params(params)?;
-                require_project_access(auth, "default", "remove schedule for project")?;
+                let target_proj = self
+                    .schedules
+                    .get(&p.name)?
+                    .and_then(|e| e.project)
+                    .or(p.project)
+                    .unwrap_or_else(|| "default".to_string());
+                require_project_access(auth, &target_proj, "remove schedule for project")?;
                 self.schedules.remove(&p.name)?;
                 to_val(AckResult {
                     ok: true,
@@ -3871,7 +4321,13 @@ impl Dispatcher {
             }
             "schedule.fire" => {
                 let p: ScheduleFireParams = parse_params(params)?;
-                require_project_access(auth, "default", "fire schedule for project")?;
+                let target_proj = self
+                    .schedules
+                    .get(&p.name)?
+                    .and_then(|e| e.project)
+                    .or(p.project)
+                    .unwrap_or_else(|| "default".to_string());
+                require_project_access(auth, &target_proj, "fire schedule for project")?;
                 let fire_at_ms = p.fire_at_ms.unwrap_or_else(now_epoch_ms);
                 let res = self
                     .fire_schedule_slot(&p.name, fire_at_ms, actor, auth.remote)
@@ -3931,18 +4387,8 @@ impl Dispatcher {
                     p.ttl_ms,
                     self.gateway.is_enabled(),
                 )?;
-                let active_pol = self.policy.active_policy();
-                self.engine.set_active_policy(active_pol.clone());
-                if let Ok(engines) = self.project_engines.lock() {
-                    for eng in engines.values() {
-                        eng.set_active_policy(active_pol.clone());
-                    }
-                }
-                if let Ok(engines) = self.local_root_engines.lock() {
-                    for eng in engines.values() {
-                        eng.set_active_policy(active_pol.clone());
-                    }
-                }
+                self.propagate_active_policy_to_engines();
+                self.notify_control_sync(ControlSyncKind::PolicyUpdated);
                 to_val(view)
             }
             "audit.export" => {
@@ -4142,7 +4588,7 @@ impl Dispatcher {
             }
             "adoption.promote" => {
                 let mut p: AdoptionPromoteParams = parse_params(params)?;
-                let (_, target_engine) = self.resolve_optional_project_target(
+                let (proj, target_engine) = self.resolve_optional_project_target(
                     auth,
                     local_ctx,
                     &mut p.project_id,
@@ -4150,18 +4596,28 @@ impl Dispatcher {
                     "promote adoption level for project",
                 )?;
                 let active_policy = self.policy.active_policy();
-                to_val(target_engine.adoption_promote(&p, active_policy.as_ref())?)
+                let res = target_engine.adoption_promote(&p, active_policy.as_ref())?;
+                self.invalidate_all_adoption_caches();
+                self.notify_control_sync(ControlSyncKind::AdoptionChanged {
+                    project_id: Some(proj),
+                });
+                to_val(res)
             }
             "metrics.summary" => {
+                let mut p: MetricsSummaryParams = parse_params(params)?;
+                let explicit_proj = normalize_optional_project_id(&mut p.project);
+                if let Some(ref exp) = explicit_proj {
+                    require_project_access(auth, exp, "read metrics summary for project")?;
+                }
                 let (_, target_engine) =
                     self.resolve_request_project_or_default_engine(auth, local_ctx)?;
                 let active_policy = self.policy.active_policy();
-                to_val(
-                    target_engine.metrics_summary_for_project(
-                        active_policy.as_ref(),
-                        auth.project.as_deref(),
-                    )?,
-                )
+                let project_filter = explicit_proj.as_deref().or(auth.project.as_deref());
+                to_val(target_engine.metrics_summary_for_project_since(
+                    active_policy.as_ref(),
+                    project_filter,
+                    p.since_ms,
+                )?)
             }
             "metrics.flaky" => {
                 let (_, target_engine) =
@@ -4419,14 +4875,19 @@ impl Dispatcher {
             }
             "deployment.status" => {
                 let mut p: DeploymentStatusParams = parse_params(params)?;
-                let (_, target_engine) = self.resolve_optional_project_target(
+                let (proj, target_engine) = self.resolve_optional_project_target(
                     auth,
                     local_ctx,
                     &mut p.project_id,
                     true,
                     "record deployment status for project",
                 )?;
-                to_val(target_engine.record_deployment_status(&p)?)
+                let res = target_engine.record_deployment_status(&p)?;
+                self.invalidate_all_adoption_caches();
+                self.notify_control_sync(ControlSyncKind::AdoptionChanged {
+                    project_id: Some(proj),
+                });
+                to_val(res)
             }
             "worker.register" => {
                 let p: WorkerRegisterParams = parse_params(params)?;
@@ -4461,6 +4922,7 @@ impl Dispatcher {
                     "append worker events for run",
                 )?;
                 let count = eng.worker_append_events(&p)?;
+                self.outbox.notify_deliveries();
                 if let Ok(run) = eng.get_run(&p.run_id) {
                     self.publish_run_change(&run);
                 }
@@ -4502,6 +4964,7 @@ impl Dispatcher {
                     "release worker lease for run",
                 )?;
                 eng.worker_release(&p)?;
+                self.outbox.notify_deliveries();
                 if let Ok(run) = eng.get_run(&p.run_id) {
                     self.publish_run_change(&run);
                 }
@@ -4795,20 +5258,52 @@ impl Dispatcher {
         project_id: &str,
         workflow_name: &str,
         source: &str,
+        expected: &ExpectedRevision,
     ) -> Result<String, ProtocolError> {
-        let branch = format!("yunta/workflow/{workflow_name}");
+        let store = self.engine.store_arc();
+        let existing_draft = store
+            .get_workflow_draft_pr(project_id, workflow_name)
+            .map_err(store_err)?;
+        let current_rev = if let Some(ref draft) = existing_draft {
+            Some(format!("draft-pr#{}", draft.pr_number))
+        } else {
+            target_engine
+                .workflows()
+                .get_scoped(workflow_name, Some(WorkflowPlace::Project), false)
+                .ok()
+                .map(|(v, _)| v.revision)
+        };
+        match (expected, current_rev.as_deref()) {
+            (ExpectedRevision::Absent, None) => {}
+            (ExpectedRevision::Absent, Some(found)) => {
+                return Err(ProtocolError::conflict(
+                    "already_exists",
+                    json!({ "found": found }),
+                    format!(
+                        "workflow `{workflow_name}` already exists; pass `expected` revision `{found}`"
+                    ),
+                ));
+            }
+            (ExpectedRevision::Revision { sha256 }, Some(found)) if sha256 == found => {}
+            (ExpectedRevision::Revision { .. }, found) => {
+                return Err(ProtocolError::conflict(
+                    "stale_revision",
+                    json!({ "found": found }),
+                    "workflow changed since last load; reload and retry save",
+                ));
+            }
+        }
+
+        let branch = existing_draft.as_ref().map_or_else(
+            || format!("yunta/workflow/{workflow_name}"),
+            |d| d.branch_name.clone(),
+        );
         let title = format!("Update workflow `{workflow_name}`");
         let body = format!(
             "Draft pull request proposing changes to `.yunta/workflows/{workflow_name}.yaml`.\n\n```yaml\n{source}\n```"
         );
         let head_sha = yunta_engine::engine::Engine::digest_hex(source.as_bytes());
-        let pr_key = (project_id.to_string(), workflow_name.to_string());
-
-        let existing_num = self
-            .draft_prs
-            .lock()
-            .ok()
-            .and_then(|g| g.get(&pr_key).map(|(_, n)| *n));
+        let existing_num = existing_draft.as_ref().map(|d| d.pr_number);
 
         let forge = target_engine.forge_arc();
         let pr = if let Some(num) = existing_num {
@@ -4830,7 +5325,7 @@ impl Dispatcher {
             let base_branch = target_engine.resolve_default_base_branch_async(None).await;
             let branch_for_pr = branch.clone();
             let head_sha_owned = head_sha.clone();
-            let opened = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 forge.open_pull_request(
                     &PullRequestSpec {
                         head_branch: branch_for_pr,
@@ -4844,13 +5339,19 @@ impl Dispatcher {
             })
             .await
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string()))?
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string()))?;
-            if let Ok(mut g) = self.draft_prs.lock() {
-                g.insert(pr_key, (branch, opened.number));
-            }
-            opened
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string()))?
         };
-        Ok(format!("draft-pr#{}", pr.number))
+        let rev = format!("draft-pr#{}", pr.number);
+        store
+            .upsert_workflow_draft_pr(
+                project_id,
+                workflow_name,
+                &branch,
+                pr.number,
+                now_epoch_ms(),
+            )
+            .map_err(store_err)?;
+        Ok(rev)
     }
 
     /// Handles `ingestion.submit`, folding the allowed audit record into the atomic ingestion
@@ -5004,6 +5505,9 @@ impl Dispatcher {
                 )
                 .await?
         };
+        if res.accepted {
+            self.outbox.notify_deliveries();
+        }
         Ok((to_val(res)?, audit_committed))
     }
 
@@ -5395,6 +5899,38 @@ impl Dispatcher {
         Some(seen.into_iter().collect())
     }
 
+    fn referenced_runners_for_workflow_with_overrides(
+        &self,
+        engine: &yunta_engine::engine::Engine,
+        workflow_name: &str,
+        cfg: &yunta_domain::config::Config,
+        overrides: &BTreeMap<String, yunta_domain::id::RunnerName>,
+        allow_person: bool,
+    ) -> Option<Vec<String>> {
+        let mut base =
+            self.referenced_runners_for_workflow(engine, workflow_name, cfg, allow_person)?;
+        if overrides.is_empty() {
+            return Some(base);
+        }
+        let mut seen: BTreeSet<String> = base.drain(..).collect();
+        let mut queue: VecDeque<String> = overrides
+            .values()
+            .map(|v| v.as_str().trim().to_string())
+            .filter(|v| !v.is_empty())
+            .collect();
+        while let Some(name) = queue.pop_front() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            if let Some((_, rc)) = cfg.runners.iter().find(|(k, _)| k.as_str() == name) {
+                for fb in &rc.fallback {
+                    queue.push_back(fb.as_str().to_string());
+                }
+            }
+        }
+        Some(seen.into_iter().collect())
+    }
+
     /// Claims `(name, fire_at_ms)` idempotently and executes or queues the scheduled run
     /// honoring `ScheduleOverlap` (`skip`, `queue`, `allow`) and active organization policy.
     pub async fn fire_schedule_slot(
@@ -5411,11 +5947,17 @@ impl Dispatcher {
                 run_id: None,
             });
         };
-        let has_live = self
-            .engine
-            .list_runs()?
-            .iter()
-            .any(|r| r.workflow.as_str() == entry.workflow && !r.status.is_final());
+        let target_project = entry
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let has_live = self.engine.list_runs()?.iter().any(|r| {
+            r.workflow.as_str() == entry.workflow
+                && !r.status.is_final()
+                && self.run_belongs_to_project(&r.id, target_project)
+        });
         if has_live {
             match entry.overlap {
                 ScheduleOverlap::Skip => {
@@ -5456,12 +5998,18 @@ impl Dispatcher {
         actor: Actor,
         remote: bool,
     ) -> Result<ScheduleFireResult, ProtocolError> {
-        let default_eng = self.active_default_engine();
-        let cfg = default_eng.load_config();
+        let project_id = entry
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let target_eng = self.engine_for_project(project_id)?;
+        let cfg = target_eng.load_config();
         let runners =
-            self.referenced_runners_for_workflow(&default_eng, &entry.workflow, &cfg, !remote);
+            self.referenced_runners_for_workflow(&target_eng, &entry.workflow, &cfg, !remote);
         self.policy.check_run_start_for_project_with_runners(
-            "default",
+            project_id,
             &cfg,
             runners.as_deref(),
             remote,
@@ -5480,9 +6028,10 @@ impl Dispatcher {
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: Some(format!("schedule:{}@{fire_at_ms}", entry.name)),
+            project: Some(project_id.to_string()),
         };
-        match default_eng
-            .start_run_for_project_scoped(&req, Some("default"), actor, !remote)
+        match target_eng
+            .start_run_for_project_scoped(&req, Some(project_id), actor, !remote)
             .await
         {
             Ok(run) => {
@@ -5529,12 +6078,21 @@ impl Dispatcher {
                     let _ = self.schedules.delete_queued_slot(slot.id);
                     continue;
                 };
+                let target_project = entry
+                    .project
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default");
                 let has_live = self
                     .engine
                     .list_runs()
                     .map(|runs| {
-                        runs.iter()
-                            .any(|r| r.workflow.as_str() == entry.workflow && !r.status.is_final())
+                        runs.iter().any(|r| {
+                            r.workflow.as_str() == entry.workflow
+                                && !r.status.is_final()
+                                && self.run_belongs_to_project(&r.id, target_project)
+                        })
                     })
                     .unwrap_or(true);
                 if has_live {
@@ -5639,7 +6197,10 @@ impl Dispatcher {
                     _ = shutdown_rx.recv() => break,
                     _ = ticker.tick() => {
                         if disp.is_active_leader() {
-                            disp.tick_schedules_at(now_epoch_ms()).await;
+                            let now = now_epoch_ms();
+                            disp.tick_schedules_at(now).await;
+                            disp.tick_expired_decisions_at(now).await;
+                            disp.tick_external_forge_gates().await;
                             disp.tick_merge_queue_once().await;
                             disp.tick_initiatives().await;
                         }
@@ -5651,9 +6212,9 @@ impl Dispatcher {
         Ok(handles)
     }
 
-    /// Broadcasts a live `"merge_queue"` subscription notification and wakes pending
-    /// webhook deliveries for any newly published `merge_queue_merged` / `merge_queue_evicted` events.
-    pub fn publish_merge_queue_change(&self, project_id: Option<&str>) {
+    /// Broadcasts a live `"merge_queue"` subscription notification locally without
+    /// emitting a cross-pod PostgreSQL `NOTIFY`.
+    pub(crate) fn publish_merge_queue_change_local(&self, project_id: Option<&str>) {
         self.outbox.notify_deliveries();
         let target_engine = project_id
             .and_then(|proj| self.engine_for_project(proj).ok())
@@ -5670,6 +6231,15 @@ impl Dispatcher {
             // best-effort: broadcast merge queue state to any active subscribers.
             let _ = self.shared.events_tx.send(notif);
         }
+    }
+
+    /// Broadcasts a live `"merge_queue"` subscription notification, fans it out across
+    /// PostgreSQL pods, and wakes pending webhook deliveries.
+    pub fn publish_merge_queue_change(&self, project_id: Option<&str>) {
+        self.publish_merge_queue_change_local(project_id);
+        self.notify_control_sync(ControlSyncKind::MergeQueueChanged {
+            project_id: project_id.map(str::to_string),
+        });
     }
 
     fn resolve_optional_project_target(
@@ -5711,9 +6281,9 @@ impl Dispatcher {
         Ok(existing)
     }
 
-    /// Broadcasts a live `"initiatives"` subscription notification when an initiative
-    /// transitions state or advances across stages.
-    pub fn publish_initiative_change(
+    /// Broadcasts a live `"initiatives"` subscription notification locally without
+    /// emitting a cross-pod PostgreSQL `NOTIFY`.
+    pub(crate) fn publish_initiative_change_local(
         &self,
         initiative_id: &str,
         state: yunta_domain::initiative::InitiativeState,
@@ -5728,25 +6298,129 @@ impl Dispatcher {
         let _ = self.shared.events_tx.send(notif);
     }
 
+    /// Broadcasts a live `"initiatives"` subscription notification locally and across
+    /// PostgreSQL pods when an initiative transitions state or advances across stages.
+    pub fn publish_initiative_change(
+        &self,
+        initiative_id: &str,
+        state: yunta_domain::initiative::InitiativeState,
+    ) {
+        self.publish_initiative_change_local(initiative_id, state);
+        self.notify_control_sync(ControlSyncKind::InitiativesChanged {
+            initiative_id: initiative_id.to_string(),
+            state,
+        });
+    }
+
+    /// Scans open waiting decisions past their `expires_at` deadline across owning project
+    /// engines, appends `DeadlineReached`, resolves expired gates per `on_expiry`, and broadcasts updates.
+    pub async fn tick_expired_decisions_at(&self, now_ms: i64) -> usize {
+        let Ok(runs) = self.engine.list_runs() else {
+            return 0;
+        };
+        let mut by_project: BTreeMap<String, BTreeSet<RunId>> = BTreeMap::new();
+        for run in runs {
+            if run.status == RunStatus::Waiting && run.decisions.iter().any(|d| d.open) {
+                let proj = self
+                    .resolve_run_spend_project(&run.id)
+                    .unwrap_or_else(|| "default".to_string());
+                by_project.entry(proj).or_default().insert(run.id);
+            }
+        }
+        let mut resolved_total = 0usize;
+        for (proj, run_ids) in by_project {
+            let Ok(eng) = self.engine_for_project(&proj) else {
+                continue;
+            };
+            if let Ok(resolved) = eng.tick_expired_decisions_at(now_ms, Some(&run_ids)).await {
+                if resolved > 0 {
+                    resolved_total = resolved_total.saturating_add(resolved);
+                    for rid in run_ids {
+                        if let Ok(updated) = eng.get_run(&rid) {
+                            self.publish_decisions_change(&updated);
+                        }
+                    }
+                }
+            }
+        }
+        if resolved_total > 0 {
+            self.outbox.notify_deliveries();
+        }
+        resolved_total
+    }
+
+    /// Polls external forge gates on waiting runs when each owning project's `forge.poll`
+    /// interval has elapsed, advancing runs whose pull requests were approved, merged, or closed.
+    pub async fn tick_external_forge_gates(&self) -> usize {
+        let Ok(runs) = self.engine.list_runs() else {
+            return 0;
+        };
+        let now_ms = now_epoch_ms();
+        let mut by_project: BTreeMap<String, Vec<RunId>> = BTreeMap::new();
+        for run in runs {
+            if run.status == RunStatus::Waiting && run.pull_request.is_some() {
+                let proj = self
+                    .resolve_run_spend_project(&run.id)
+                    .unwrap_or_else(|| "default".to_string());
+                by_project.entry(proj).or_default().push(run.id);
+            }
+        }
+        let mut synced = 0usize;
+        for (proj, run_ids) in by_project {
+            let Ok(eng) = self.engine_for_project(&proj) else {
+                continue;
+            };
+            let poll_secs = eng.load_config().forge.poll.0;
+            if poll_secs == 0 {
+                continue;
+            }
+            let poll_ms = i64::try_from(poll_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+            let due = self.last_forge_poll_ms.lock().ok().is_some_and(|mut map| {
+                let prev = map.get(&proj).copied().unwrap_or(0);
+                if now_ms.saturating_sub(prev) >= poll_ms {
+                    map.insert(proj.clone(), now_ms);
+                    true
+                } else {
+                    false
+                }
+            });
+            if !due {
+                continue;
+            }
+            for rid in run_ids {
+                if let Ok(updated) = eng.sync_run(&rid, Actor::engine()).await {
+                    synced += 1;
+                    self.publish_decisions_change(&updated);
+                }
+            }
+        }
+        if synced > 0 {
+            self.outbox.notify_deliveries();
+        }
+        synced
+    }
+
     /// Runs one leader-gated PR-only merge queue reconciliation tick routed through the next
-    /// available queued item's owning project engine, skipping projects whose root directory is
-    /// unavailable so one deleted or removed repository never stalls the rest of the queue.
+    /// available queued item's owning project engine, advancing `Repairing`/`AwaitingReapproval`
+    /// items and skipping projects whose root directory is unavailable so one deleted repository
+    /// never stalls the rest of the queue.
     pub async fn tick_merge_queue_once(&self) -> Option<yunta_domain::merge_queue::MergeQueueItem> {
-        let queued_projects: Vec<String> = self
+        let all_items = self
             .engine
             .store_arc()
             .list_merge_queue_items(None)
-            .ok()
-            .map(|items| {
-                items
-                    .into_iter()
-                    .filter(|item| {
-                        item.state == yunta_domain::merge_queue::MergeQueueItemState::Queued
-                    })
-                    .map(|item| item.project_id)
-                    .collect()
-            })
             .unwrap_or_default();
+        let mut queued_projects: Vec<String> = Vec::new();
+        for item in all_items {
+            if matches!(
+                item.state,
+                yunta_domain::merge_queue::MergeQueueItemState::Queued
+                    | yunta_domain::merge_queue::MergeQueueItemState::Repairing
+                    | yunta_domain::merge_queue::MergeQueueItemState::AwaitingReapproval
+            ) {
+                queued_projects.push(item.project_id);
+            }
+        }
         if queued_projects.is_empty() {
             return None;
         }
@@ -6151,6 +6825,23 @@ impl Dispatcher {
         Ok((project_id, eng))
     }
 
+    fn resolve_project_override_engine(
+        &self,
+        auth: &AuthContext,
+        local_ctx: Option<&LocalProjectContext>,
+        explicit_project: Option<&str>,
+        register_if_new: bool,
+        action: &str,
+    ) -> Result<(String, Arc<yunta_engine::engine::Engine>), ProtocolError> {
+        if let Some(proj) = explicit_project.map(str::trim).filter(|s| !s.is_empty()) {
+            require_project_access(auth, proj, action)?;
+            let eng = self.engine_for_project(proj)?;
+            Ok((proj.to_string(), eng))
+        } else {
+            self.resolve_request_project_engine(auth, local_ctx, register_if_new)
+        }
+    }
+
     fn resolve_request_project_engine(
         &self,
         auth: &AuthContext,
@@ -6518,6 +7209,10 @@ impl Dispatcher {
                     .into_notification(),
                 )
             }
+            yunta_protocol::views::SubscriptionEvent::RunDeleted { project_id, .. } => {
+                (project_id.as_deref() == Some(scoped)).then_some(notif)
+            }
+            yunta_protocol::views::SubscriptionEvent::ResyncRequired { .. } => Some(notif),
             yunta_protocol::views::SubscriptionEvent::InitiativesChanged {
                 initiative_id, ..
             } => self
@@ -6640,6 +7335,7 @@ impl Dispatcher {
                 base: None,
                 with_changes: false,
                 idempotency_key: Some(format!("initiative:{}:{}", spec.id, stage_spec.id)),
+                project: Some(stage_spec.project_id.clone()),
             };
             let child_run = target_engine
                 .start_run_for_project_scoped(
@@ -6800,15 +7496,33 @@ fn broadcast_run_change(
     }
 }
 
-fn write_file_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn write_file_atomic(target: &Path, bytes: &[u8], is_person_secret: bool) -> std::io::Result<()> {
     use std::io::Write as _;
 
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    let desired_mode: u32 = {
+        use std::os::unix::fs::PermissionsExt as _;
+        if is_person_secret {
+            PERSON_CONFIG_FILE_MODE
+        } else {
+            std::fs::metadata(target)
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(PROJECT_CONFIG_FILE_MODE)
+        }
+    };
     let mut tmp = tempfile::Builder::new()
         .prefix(".config.yaml.tmp.")
         .tempfile_in(parent)?;
     tmp.write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(desired_mode))?;
+    }
     tmp.as_file().sync_all()?;
     tmp.persist(target).map_err(|err| err.error)?;
     Ok(())
@@ -6905,7 +7619,7 @@ pub(crate) fn notification_matches(subscribed: &HashSet<String>, notif: &RpcNoti
     else {
         return false;
     };
-    if subscribed.contains(topic) {
+    if topic == "*" || subscribed.contains(topic) {
         return true;
     }
     // `runs` receives state changes for every run topic (`run:<id>`, excluding `/voice`).
@@ -6938,7 +7652,7 @@ pub(crate) fn authorize_subscription_topic(
     auth: &AuthContext,
     topic: &str,
 ) -> Result<(), ProtocolError> {
-    use yunta_protocol::methods::{Method, Role};
+    use yunta_protocol::methods::Method;
 
     let required = if topic == "runs" || topic.starts_with("run:") {
         Method::RunGet
@@ -6948,18 +7662,6 @@ pub(crate) fn authorize_subscription_topic(
         Method::MergeQueueStatus
     } else if topic == "initiatives" {
         Method::InitiativeList
-    } else if topic == "workers" {
-        if matches!(
-            auth.role,
-            Role::Viewer | Role::Runner | Role::Approver | Role::Admin | Role::Worker
-        ) {
-            return Ok(());
-        }
-        return Err(ProtocolError::new(
-            ErrorCode::Forbidden,
-            Some("role_denied"),
-            "role cannot subscribe to `workers`",
-        ));
     } else {
         return Err(ProtocolError::invalid(
             "unknown_topic",

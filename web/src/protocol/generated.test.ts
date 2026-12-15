@@ -73,10 +73,23 @@ describe("generated protocol SDK", () => {
       state: "running",
     };
 
+    const deleted: SubscriptionEvent = {
+      kind: "run_deleted",
+      topic: "runs",
+      run_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    };
+    const resync: SubscriptionEvent = {
+      kind: "resync_required",
+      topic: "*",
+      reason: "broadcast_lagged",
+    };
+
     const describeEvent = (event: SubscriptionEvent): string => {
       switch (event.kind) {
         case "run_changed":
           return `${event.topic}:${event.change.run_id}`;
+        case "run_deleted":
+          return `deleted:${event.run_id}`;
         case "run_voice":
           return `${event.run_id}:${event.message.text}`;
         case "decisions_changed":
@@ -85,11 +98,15 @@ describe("generated protocol SDK", () => {
           return `mq:${event.status.items.length}`;
         case "initiatives_changed":
           return `${event.initiative_id}:${event.state}`;
+        case "resync_required":
+          return `resync:${event.topic}:${event.reason}`;
       }
     };
 
     expect(describeEvent(emptyDecisions)).toBe("decisions:0@4");
     expect(describeEvent(initiative)).toBe("init_01:running");
+    expect(describeEvent(deleted)).toBe("deleted:01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    expect(describeEvent(resync)).toBe("resync:*:broadcast_lagged");
   });
 
   it("exposes typed ConfigGetResult union variants", () => {

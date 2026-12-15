@@ -142,6 +142,7 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
         with_changes: false,
         runners: BTreeMap::new(),
         idempotency_key: Some("slack-parity-1".into()),
+        project: None,
     };
 
     // Run A: CLI note.
@@ -1323,6 +1324,7 @@ async fn slack_confirmation_modal_detects_same_build_daemon_restart_via_instance
                 with_changes: false,
                 runners: BTreeMap::new(),
                 idempotency_key: None,
+                project: None,
             },
             yunta_domain::event::Actor::person("alice", Surface::Cli),
         )
@@ -1585,6 +1587,7 @@ async fn slack_bridge_canonical_event_log_parity_and_bidirectional_web_opened_pl
         with_changes: false,
         runners: BTreeMap::new(),
         idempotency_key: Some("slack-canonical-1".into()),
+        project: None,
     };
 
     // Run A: CLI start (alice) + note & approve (bob, matching delegated Slack identity).

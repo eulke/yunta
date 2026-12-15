@@ -234,6 +234,22 @@ export function RealtimeProvider({
           });
           break;
         }
+        case "run_deleted": {
+          queryClient.removeQueries({ queryKey: queryKeys.run(event.run_id) });
+          queryClient.removeQueries({ queryKey: queryKeys.runEvents(event.run_id) });
+          queryClient.removeQueries({ queryKey: ["decision", event.run_id] });
+          void queryClient.invalidateQueries({ queryKey: ["runs"] });
+          break;
+        }
+        case "resync_required": {
+          void queryClient.invalidateQueries({ queryKey: queryKeys.daemonStatus });
+          void queryClient.invalidateQueries({ queryKey: ["runs"] });
+          void queryClient.invalidateQueries({ queryKey: ["run"] });
+          void queryClient.invalidateQueries({ queryKey: ["decision"] });
+          void queryClient.invalidateQueries({ queryKey: ["mergeQueue"] });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.initiatives });
+          break;
+        }
       }
     },
     [queryClient],

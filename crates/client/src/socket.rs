@@ -471,13 +471,19 @@ pub fn is_unsafe_implicit_project_root(path: &Path) -> bool {
     home_from_dirs.as_deref() == Some(canonical.as_path())
 }
 
-/// Default local daemon Unix socket path (`$YUNTA_SOCKET`, else `~/.yunta/daemon.sock`).
+/// Default local daemon Unix socket path (`$YUNTA_SOCKET`, else `$YUNTA_HOME/daemon.sock`, else `~/.yunta/daemon.sock`).
 #[cfg(unix)]
 #[must_use]
 pub fn default_socket_path() -> PathBuf {
     if let Ok(explicit) = std::env::var("YUNTA_SOCKET") {
         if !explicit.is_empty() {
             return PathBuf::from(explicit);
+        }
+    }
+    if let Ok(yunta_home) = std::env::var("YUNTA_HOME") {
+        let trimmed = yunta_home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("daemon.sock");
         }
     }
     if let Some(dirs) = directories::BaseDirs::new() {

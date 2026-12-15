@@ -27,15 +27,41 @@ impl ScheduleStore {
         Self { store }
     }
 
-    /// Lists all configured schedules ordered by name.
+    /// Lists all configured schedules ordered by name, skipping any unreadable rows with a warning.
     pub fn list(&self) -> Result<Vec<ScheduleEntry>, ProtocolError> {
-        let rows = self.store.list_schedules().map_err(store_err)?;
+        let rows = self
+            .store
+            .list_schedules_with_project()
+            .map_err(store_err)?;
         let mut entries = Vec::with_capacity(rows.len());
-        for (_, raw_json) in rows {
-            let entry: ScheduleEntry = serde_json::from_str(&raw_json).map_err(|e| {
-                ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string())
-            })?;
-            entries.push(entry);
+        for (name, project_id, raw_json) in rows {
+            match serde_json::from_str::<ScheduleEntry>(&raw_json) {
+                Ok(mut entry) => {
+                    if entry.project.is_none() {
+                        entry.project = Some(project_id);
+                    }
+                    entries.push(entry);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        schedule = %name,
+                        error = %err,
+                        "skipping unreadable schedule row during list"
+                    );
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Lists configured schedules optionally filtered to `project_id`.
+    pub fn list_for_project(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<Vec<ScheduleEntry>, ProtocolError> {
+        let mut entries = self.list()?;
+        if let Some(proj) = project_id {
+            entries.retain(|e| e.project.as_deref().unwrap_or("default") == proj);
         }
         Ok(entries)
     }
@@ -46,8 +72,23 @@ impl ScheduleStore {
     }
 
     /// Validates the five-field cron expression, creates or updates a schedule entry,
-    /// and persists it durably.
+    /// and persists it durably under its owning project (defaulting to `"default"`).
     pub fn set(&self, params: &ScheduleSetParams) -> Result<ScheduleEntry, ProtocolError> {
+        let project = params
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        self.set_for_project(params, project)
+    }
+
+    /// Validates and persists a schedule entry explicitly bound to `project_id`.
+    pub fn set_for_project(
+        &self,
+        params: &ScheduleSetParams,
+        project_id: &str,
+    ) -> Result<ScheduleEntry, ProtocolError> {
         if params.name.trim().is_empty() {
             return Err(ProtocolError::invalid(
                 "invalid_schedule_name",
@@ -63,6 +104,12 @@ impl ScheduleStore {
         CronSchedule::parse(&params.cron)
             .map_err(|msg| ProtocolError::invalid("invalid_cron", msg))?;
 
+        let resolved_project = project_id.trim();
+        let resolved_project = if resolved_project.is_empty() {
+            "default"
+        } else {
+            resolved_project
+        };
         let existing = self.get(&params.name)?;
         let last_fired_ms = existing.and_then(|e| e.last_fired_ms);
         let entry = ScheduleEntry {
@@ -72,11 +119,12 @@ impl ScheduleStore {
             overlap: params.overlap,
             catchup: params.catchup,
             last_fired_ms,
+            project: Some(resolved_project.to_string()),
         };
         let spec_json = serde_json::to_string(&entry)
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
         self.store
-            .upsert_schedule(&entry.name, "default", &spec_json)
+            .upsert_schedule(&entry.name, resolved_project, &spec_json)
             .map_err(store_err)?;
         Ok(entry)
     }
@@ -98,12 +146,23 @@ impl ScheduleStore {
         name: &str,
         fire_at_ms: i64,
     ) -> Result<Option<ScheduleEntry>, ProtocolError> {
-        let rows = self.store.list_schedules().map_err(store_err)?;
-        let Some((_, raw_json)) = rows.into_iter().find(|(k, _)| k == name) else {
+        let rows = self
+            .store
+            .list_schedules_with_project()
+            .map_err(store_err)?;
+        let Some((_, project_id, raw_json)) = rows.into_iter().find(|(k, _, _)| k == name) else {
             return Err(ProtocolError::not_found("schedule", name));
         };
         let mut entry: ScheduleEntry = serde_json::from_str(&raw_json)
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
+        let owner_project = entry
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(project_id.as_str())
+            .to_string();
+        entry.project = Some(owner_project.clone());
         let newly_claimed = self
             .store
             .claim_schedule_slot(name, fire_at_ms)
@@ -119,7 +178,7 @@ impl ScheduleStore {
         let spec_json = serde_json::to_string(&entry)
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
         self.store
-            .upsert_schedule(&entry.name, "default", &spec_json)
+            .upsert_schedule(&entry.name, &owner_project, &spec_json)
             .map_err(store_err)?;
         Ok(Some(entry))
     }
@@ -300,12 +359,17 @@ fn parse_one_schedule_item(
             ));
         }
     };
+    let project = yaml_str(val, "project")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     Ok(ScheduleSetParams {
         name,
         workflow,
         cron,
         overlap,
         catchup,
+        project,
     })
 }
 

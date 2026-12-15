@@ -100,8 +100,10 @@ nodes:
     shows: [changes, findings]
     options:
       - { id: ship, label: Ship pull request }
+      - { id: local, label: Keep on local branch }
       - { id: adjust, label: Revise plan, to: plan }
       - { id: adjust-change, label: Revise quick change, to: change }
   pr:
     kind: pull_request
     after: [ship]
+    when: 'gates.ship == "ship"'

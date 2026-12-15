@@ -1028,6 +1028,7 @@ impl DaemonConnection {
                                     cursor: None,
                                     limit: None,
                                     all: true,
+                                    project: None,
                                 }),
                             )
                             .await
@@ -1158,6 +1159,7 @@ impl DaemonConnection {
                                     cursor: None,
                                     limit: None,
                                     all: true,
+                                    project: None,
                                 }),
                             )
                             .await
@@ -2474,6 +2476,7 @@ impl DaemonConnection {
                             json!(ProjectInitParams {
                                 force: false,
                                 dry_run: true,
+                                project: None,
                             }),
                         )
                         .await?;
@@ -2594,6 +2597,7 @@ impl DaemonConnection {
                             json!(ProjectInitParams {
                                 force,
                                 dry_run: false,
+                                project: None,
                             }),
                         )
                         .await?;
@@ -2618,6 +2622,7 @@ impl DaemonConnection {
                             Method::ConfigGet,
                             json!(ConfigGetParams {
                                 scope: Some("project".to_string()),
+                                project: None,
                             }),
                         )
                         .await
@@ -3369,6 +3374,7 @@ impl DaemonConnection {
                                 name: Some(name),
                                 source: Some(source),
                                 profile: None,
+                                project: None,
                             }),
                         )
                         .await?;
@@ -3554,6 +3560,7 @@ impl DaemonConnection {
                     }
                     let params = json!(ConfigGetParams {
                         scope: Some(scope.api_scope().to_string()),
+                        project: None,
                     });
                     let val = transport.invoke(Method::ConfigGet, params).await?;
                     let view = match serde_json::from_value::<ConfigGetResult>(val.clone()) {
@@ -3687,6 +3694,7 @@ impl DaemonConnection {
                                 scope: scope.api_scope().to_string(),
                                 source,
                                 expected,
+                                project: None,
                             }),
                         )
                         .await?;
@@ -3698,6 +3706,7 @@ impl DaemonConnection {
                             Method::ConfigGet,
                             json!(ConfigGetParams {
                                 scope: Some(scope.api_scope().to_string()),
+                                project: None,
                             }),
                         )
                         .await

@@ -99,6 +99,12 @@ pub struct RunState {
     pub effective_level: Option<u8>,
     #[serde(default)]
     pub active_environments: BTreeMap<EnvName, BTreeMap<String, String>>,
+    /// Spend-accounting project key active when this run started (if recorded).
+    #[serde(default)]
+    pub spend_project: Option<String>,
+    /// Repository-relative paths observed in `tree_audited` events across this run.
+    #[serde(default)]
+    pub changed_paths: BTreeSet<String>,
 }
 
 impl Default for RunState {
@@ -138,6 +144,8 @@ impl Default for RunState {
             work_item_fingerprint: None,
             effective_level: None,
             active_environments: BTreeMap::new(),
+            spend_project: None,
+            changed_paths: BTreeSet::new(),
         }
     }
 }
@@ -193,7 +201,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             given_gates,
             work_item_fingerprint,
             effective_level,
-            spend_project: _,
+            spend_project,
         } => {
             state.project = Some(project.clone());
             state.workflow = Some(workflow.clone());
@@ -205,6 +213,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.given_gates = given_gates.clone();
             state.work_item_fingerprint = work_item_fingerprint.clone();
             state.effective_level = *effective_level;
+            state.spend_project = spend_project.clone();
             state.status = RunStatus::Running;
         }
         EventBody::RunStopped { reason } => {
@@ -377,7 +386,11 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         EventBody::ContestResolved { .. } => {}
         EventBody::ScopeRequested { .. } => {}
         EventBody::ScopeDecided { .. } => {}
-        EventBody::TreeAudited { .. } => {}
+        EventBody::TreeAudited { changed_paths, .. } => {
+            for p in changed_paths {
+                state.changed_paths.insert(p.clone());
+            }
+        }
         EventBody::FindingPosted { id, severity, .. } => {
             state.open_findings.insert(id.clone(), *severity);
         }

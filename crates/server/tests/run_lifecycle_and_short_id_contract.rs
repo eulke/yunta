@@ -297,6 +297,7 @@ async fn stop_and_close_terminate_live_sessions_preserve_vs_clean_worktree_and_r
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         };
         rpc_raw(&disp_bg, &admin_bg, "run.start", json!(req)).await
     });
@@ -432,6 +433,7 @@ async fn run_delete_enforces_status_force_rbac_policy_audit_and_cascading_cleanu
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -451,6 +453,7 @@ async fn run_delete_enforces_status_force_rbac_policy_audit_and_cascading_cleanu
             with_changes: false,
             runners: BTreeMap::new(),
             idempotency_key: None,
+            project: None,
         }),
     )
     .await;
@@ -461,6 +464,13 @@ async fn run_delete_enforces_status_force_rbac_policy_audit_and_cascading_cleanu
         .blobs()
         .put(b"finished-run-only-payload-bytes", 1024 * 1024)
         .unwrap();
+    if let yunta_store::backend::BlobBackend::Local(ref lb) = **engine.blobs() {
+        lb.set_modified_time(
+            &run_blob,
+            std::time::SystemTime::now() - std::time::Duration::from_secs(120),
+        )
+        .unwrap();
+    }
     engine
         .store_arc()
         .record_object_ref(ObjectRefOwner::Run, finished.id.as_str(), &run_blob)
@@ -712,6 +722,7 @@ async fn run_prune_dry_run_matches_execute_and_respects_include_finished() {
         with_changes: false,
         runners: BTreeMap::new(),
         idempotency_key: None,
+        project: None,
     };
 
     let waiting: RunView = rpc_ok(&disp, &admin, "run.start", json!(start_wf("gated"))).await;
@@ -726,6 +737,13 @@ async fn run_prune_dry_run_matches_execute_and_respects_include_finished() {
         .blobs()
         .put(b"closed-run-exclusive-blob-data", 1024 * 1024)
         .unwrap();
+    if let yunta_store::backend::BlobBackend::Local(ref lb) = **engine.blobs() {
+        lb.set_modified_time(
+            &closed_blob,
+            std::time::SystemTime::now() - std::time::Duration::from_secs(120),
+        )
+        .unwrap();
+    }
     engine
         .store_arc()
         .record_object_ref(ObjectRefOwner::Run, closed.id.as_str(), &closed_blob)
@@ -939,6 +957,7 @@ async fn close_on_live_session_and_stop_with_interrupted_turn_exit_cleanly() {
                     with_changes: false,
                     runners: BTreeMap::new(),
                     idempotency_key: None,
+                    project: None,
                 }),
             )
             .await
@@ -1052,6 +1071,7 @@ async fn close_on_live_session_and_stop_with_interrupted_turn_exit_cleanly() {
                     with_changes: false,
                     runners: BTreeMap::new(),
                     idempotency_key: None,
+                    project: None,
                 }),
             )
             .await
@@ -1139,6 +1159,7 @@ async fn multi_project_prune_and_shared_or_checked_out_branch_protection() {
         with_changes: false,
         runners: BTreeMap::new(),
         idempotency_key: None,
+        project: None,
     };
     let gated_req = RunRequest {
         workflow: "gated".into(),
@@ -1150,6 +1171,7 @@ async fn multi_project_prune_and_shared_or_checked_out_branch_protection() {
         with_changes: false,
         runners: BTreeMap::new(),
         idempotency_key: None,
+        project: None,
     };
 
     // 1. Secondary repo finished run with its real engine-created worktree & local branch -> MUST be pruned.
@@ -1169,14 +1191,23 @@ async fn multi_project_prune_and_shared_or_checked_out_branch_protection() {
     assert!(secondary_engine
         .workspace()
         .local_branch_exists(&sec_branch));
+    let sec_tree_rel = secondary_engine
+        .events_for_run(&sec_run.id)
+        .unwrap()
+        .into_iter()
+        .find_map(|ev| match ev.body {
+            EventBody::TreeLeased { tree, .. } => Some(tree),
+            _ => None,
+        })
+        .expect("secondary run must lease a worktree");
     let sec_wt = secondary_engine
         .workspace()
         .worktrees_root()
-        .join("r")
-        .join(&sec_run.id.as_str()[sec_run.id.as_str().len() - 10..]);
+        .join(&sec_tree_rel);
     assert!(
         sec_wt.is_dir(),
-        "secondary worktree must exist before prune"
+        "secondary worktree must exist before prune at {}",
+        sec_wt.display()
     );
 
     // 2. Primary finished run sharing its branch with a kept `stopped` run -> branch MUST survive.
@@ -1217,10 +1248,16 @@ async fn multi_project_prune_and_shared_or_checked_out_branch_protection() {
         .clone()
         .expect("primary checked-out run must bind a local branch");
     let checked_out_run_wt = engine
-        .workspace()
-        .worktrees_root()
-        .join("r")
-        .join(&prim_checked_out_fin.id.as_str()[prim_checked_out_fin.id.as_str().len() - 10..]);
+        .events_for_run(&prim_checked_out_fin.id)
+        .unwrap()
+        .into_iter()
+        .find_map(|ev| match ev.body {
+            EventBody::TreeLeased { tree, .. } => {
+                Some(engine.workspace().worktrees_root().join(tree))
+            }
+            _ => None,
+        })
+        .expect("primary checked-out run must lease a worktree");
     if checked_out_run_wt.is_dir() {
         // Detach the run's own worktree so an external surviving worktree can check out the branch.
         run_git(&checked_out_run_wt, &["checkout", "--detach"]);

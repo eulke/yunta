@@ -363,11 +363,13 @@ impl WorkflowStore {
         let secondary_provider = detected_providers.get(1).cloned();
         let reviewer_alt_provider = secondary_provider.as_deref().unwrap_or(&primary_provider);
         let test_command = detect_project_test_command(&self.project_root);
+        let test_paths = detect_project_test_paths(&self.project_root);
         let read_allow = detect_toolchain_read_allow();
         let config_yaml = render_starter_config(
             &primary_provider,
             reviewer_alt_provider,
             &test_command,
+            &test_paths,
             &read_allow,
         );
 
@@ -726,6 +728,9 @@ impl WorkflowStore {
             }
         }
 
+        /// Maximum prompt file size read during static `${...}` template validation (1 MiB).
+        const MAX_CHECK_PROMPT_BYTES: u64 = 1024 * 1024;
+        let mut prompt_file_contents = std::collections::BTreeMap::new();
         let known_prompt_files = if referenced_prompts.is_empty() {
             None
         } else {
@@ -740,17 +745,35 @@ impl WorkflowStore {
                     if norm.is_empty() {
                         continue;
                     }
-                    let base_ok = if is_person_workflow {
-                        resolve_lexical_relative_path(&base, norm).is_ok_and(|p| p.is_file())
+                    let base_path = if is_person_workflow {
+                        resolve_lexical_relative_path(&base, norm)
+                            .ok()
+                            .filter(|p| p.is_file())
                     } else {
-                        ensure_no_symlink_escape_relpath(&base, norm).is_ok_and(|p| p.is_file())
+                        ensure_no_symlink_escape_relpath(&base, norm)
+                            .ok()
+                            .filter(|p| p.is_file())
                     };
-                    let yunta_ok = proj_yunta.as_ref().is_some_and(|py| {
-                        py != &base
-                            && ensure_no_symlink_escape_relpath(py, norm).is_ok_and(|p| p.is_file())
+                    let resolved = base_path.or_else(|| {
+                        proj_yunta.as_ref().and_then(|py| {
+                            (py != &base)
+                                .then(|| {
+                                    ensure_no_symlink_escape_relpath(py, norm)
+                                        .ok()
+                                        .filter(|p| p.is_file())
+                                })
+                                .flatten()
+                        })
                     });
-                    if base_ok || yunta_ok {
+                    if let Some(prompt_path) = resolved {
                         found.insert(rel.to_string());
+                        if std::fs::metadata(&prompt_path)
+                            .is_ok_and(|m| m.len() <= MAX_CHECK_PROMPT_BYTES)
+                        {
+                            if let Ok(content) = std::fs::read_to_string(&prompt_path) {
+                                prompt_file_contents.insert(rel.to_string(), content);
+                            }
+                        }
                     }
                 }
                 found
@@ -761,6 +784,7 @@ impl WorkflowStore {
             profile,
             known_workflows,
             known_prompt_files,
+            prompt_file_contents,
             call_depth: 0,
         }
     }
@@ -1291,10 +1315,34 @@ pub fn detect_project_test_command(project_root: &Path) -> String {
     "true".to_string()
 }
 
+fn detect_project_test_paths(project_root: &Path) -> Vec<String> {
+    if project_root.join("Cargo.toml").is_file() {
+        return vec!["tests/**".to_string(), "crates/*/tests/**".to_string()];
+    }
+    if project_root.join("package.json").is_file() {
+        return vec![
+            "tests/**".to_string(),
+            "**/*.test.*".to_string(),
+            "**/*.spec.*".to_string(),
+        ];
+    }
+    if project_root.join("go.mod").is_file() {
+        return vec!["**/*_test.go".to_string(), "tests/**".to_string()];
+    }
+    if project_root.join("pyproject.toml").is_file()
+        || project_root.join("pytest.ini").is_file()
+        || project_root.join("setup.py").is_file()
+    {
+        return vec!["tests/**".to_string(), "**/test_*.py".to_string()];
+    }
+    vec!["tests/**".to_string()]
+}
+
 fn render_starter_config(
     primary_provider: &str,
     secondary_provider: &str,
     test_cmd: &str,
+    test_paths: &[String],
     read_allow: &[String],
 ) -> String {
     #[derive(serde::Serialize)]
@@ -1321,6 +1369,10 @@ fn render_starter_config(
         test: StarterCommand<'a>,
     }
     #[derive(serde::Serialize)]
+    struct StarterWorkspace {
+        test_paths: Vec<String>,
+    }
+    #[derive(serde::Serialize)]
     struct StarterReadPermissions {
         allow: Vec<String>,
     }
@@ -1333,6 +1385,8 @@ fn render_starter_config(
         version: u32,
         runners: StarterRunners<'a>,
         commands: StarterCommands<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        workspace: Option<StarterWorkspace>,
         #[serde(skip_serializing_if = "Option::is_none")]
         permissions: Option<StarterPermissions>,
     }
@@ -1364,6 +1418,9 @@ fn render_starter_config(
         commands: StarterCommands {
             test: StarterCommand { cmd: test_cmd },
         },
+        workspace: (!test_paths.is_empty()).then_some(StarterWorkspace {
+            test_paths: test_paths.to_vec(),
+        }),
         permissions: (!read_allow.is_empty()).then_some(StarterPermissions {
             read: StarterReadPermissions {
                 allow: read_allow.to_vec(),
@@ -1698,7 +1755,7 @@ mod tests {
 
     #[test]
     fn starter_config_quotes_boolean_like_test_command_as_string() {
-        let yaml = render_starter_config("claude", "codex", "true", &[]);
+        let yaml = render_starter_config("claude", "codex", "true", &[], &[]);
         let parsed =
             yunta_domain::config::parse_config(&yaml, yunta_domain::config::ConfigScope::Project)
                 .expect("starter config with `true` test command must parse");

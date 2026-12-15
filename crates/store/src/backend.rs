@@ -356,6 +356,14 @@ impl ControlStore {
         dispatch_store!(self, purge_learning_by_actor(actor_id))
     }
 
+    pub fn prune_learning_before(&self, cutoff_ms: i64) -> Result<usize, StoreError> {
+        dispatch_store!(self, prune_learning_before(cutoff_ms))
+    }
+
+    pub fn prune_metrics_before(&self, cutoff_ms: i64) -> Result<usize, StoreError> {
+        dispatch_store!(self, prune_metrics_before(cutoff_ms))
+    }
+
     pub fn upsert_learning_proposal(&self, proposal: &LearningProposal) -> Result<(), StoreError> {
         dispatch_store!(self, upsert_learning_proposal(proposal))
     }
@@ -390,6 +398,17 @@ impl ControlStore {
         project_id: Option<&str>,
     ) -> Result<MetricsSummaryView, StoreError> {
         dispatch_store!(self, compute_metrics_summary_for_project(project_id))
+    }
+
+    pub fn compute_metrics_summary_for_project_since(
+        &self,
+        project_id: Option<&str>,
+        since_ms: Option<i64>,
+    ) -> Result<MetricsSummaryView, StoreError> {
+        dispatch_store!(
+            self,
+            compute_metrics_summary_for_project_since(project_id, since_ms)
+        )
     }
 
     pub fn publish_public_event(
@@ -462,6 +481,19 @@ impl ControlStore {
 
     pub fn touch_worker_heartbeat(&self, worker_id: &str, now_ms: i64) -> Result<bool, StoreError> {
         dispatch_store!(self, touch_worker_heartbeat(worker_id, now_ms))
+    }
+
+    pub fn touch_worker_lease_heartbeat(
+        &self,
+        run_id: &str,
+        worker_id: &str,
+        expected_epoch: u64,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            touch_worker_lease_heartbeat(run_id, worker_id, expected_epoch, now_ms)
+        )
     }
 
     pub fn enqueue_worker_run(&self, row: &WorkerQueueRow) -> Result<(), StoreError> {
@@ -744,6 +776,10 @@ impl ControlStore {
         dispatch_store!(self, list_schedules())
     }
 
+    pub fn list_schedules_with_project(&self) -> Result<Vec<(String, String, String)>, StoreError> {
+        dispatch_store!(self, list_schedules_with_project())
+    }
+
     pub fn upsert_schedule(
         &self,
         name: &str,
@@ -939,6 +975,151 @@ impl ControlStore {
     ) -> Result<(u64, u64), StoreError> {
         dispatch_store!(self, get_spend_cents(project_id, day_key, month_key))
     }
+
+    pub fn record_opened_place(
+        &self,
+        actor_key: &str,
+        decision_id: &str,
+        run_id: &str,
+        place: &str,
+        opened_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(
+            self,
+            record_opened_place(actor_key, decision_id, run_id, place, opened_at_ms)
+        )
+    }
+
+    pub fn opened_places_for_actor(
+        &self,
+        actor_key: &str,
+        decision_id: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        dispatch_store!(self, opened_places_for_actor(actor_key, decision_id))
+    }
+
+    pub fn upsert_web_session(
+        &self,
+        row: &crate::server_state::PersistedWebSessionRow,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(self, upsert_web_session(row))
+    }
+
+    pub fn get_web_session(
+        &self,
+        session_hash: &str,
+    ) -> Result<Option<crate::server_state::PersistedWebSessionRow>, StoreError> {
+        dispatch_store!(self, get_web_session(session_hash))
+    }
+
+    pub fn touch_web_session(
+        &self,
+        session_hash: &str,
+        last_active_ms: i64,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(self, touch_web_session(session_hash, last_active_ms))
+    }
+
+    pub fn delete_web_session(&self, session_hash: &str) -> Result<bool, StoreError> {
+        dispatch_store!(self, delete_web_session(session_hash))
+    }
+
+    pub fn prune_expired_web_sessions(
+        &self,
+        now_ms: i64,
+        idle_cutoff_ms: i64,
+    ) -> Result<usize, StoreError> {
+        dispatch_store!(self, prune_expired_web_sessions(now_ms, idle_cutoff_ms))
+    }
+
+    pub fn add_gateway_run_usage(
+        &self,
+        run_id: &str,
+        delta_tokens: u64,
+        now_ms: i64,
+        limit_tokens: Option<u64>,
+    ) -> Result<(u64, bool), StoreError> {
+        dispatch_store!(
+            self,
+            add_gateway_run_usage(run_id, delta_tokens, now_ms, limit_tokens)
+        )
+    }
+
+    pub fn get_gateway_run_usage(&self, run_id: &str) -> Result<u64, StoreError> {
+        dispatch_store!(self, get_gateway_run_usage(run_id))
+    }
+
+    pub fn check_and_increment_rate_limit(
+        &self,
+        actor_key: &str,
+        window_minute: i64,
+        limit_per_minute: u32,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            check_and_increment_rate_limit(actor_key, window_minute, limit_per_minute)
+        )
+    }
+
+    pub fn get_workflow_draft_pr(
+        &self,
+        project_id: &str,
+        workflow_name: &str,
+    ) -> Result<Option<crate::server_state::PersistedWorkflowDraftPr>, StoreError> {
+        dispatch_store!(self, get_workflow_draft_pr(project_id, workflow_name))
+    }
+
+    pub fn upsert_workflow_draft_pr(
+        &self,
+        project_id: &str,
+        workflow_name: &str,
+        branch_name: &str,
+        pr_number: u64,
+        updated_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(
+            self,
+            upsert_workflow_draft_pr(
+                project_id,
+                workflow_name,
+                branch_name,
+                pr_number,
+                updated_at_ms
+            )
+        )
+    }
+
+    pub fn delete_workflow_draft_pr(
+        &self,
+        project_id: &str,
+        workflow_name: &str,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(self, delete_workflow_draft_pr(project_id, workflow_name))
+    }
+
+    pub fn try_acquire_merge_queue_reconcile_lock(
+        &self,
+        project_id: &str,
+        holder_id: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            try_acquire_merge_queue_reconcile_lock(project_id, holder_id, now_ms, ttl_ms)
+        )
+    }
+
+    pub fn release_merge_queue_reconcile_lock(
+        &self,
+        project_id: &str,
+        holder_id: &str,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(
+            self,
+            release_merge_queue_reconcile_lock(project_id, holder_id)
+        )
+    }
 }
 
 impl EventStore for ControlStore {
@@ -960,6 +1141,10 @@ impl EventStore for ControlStore {
 
     fn list_runs(&self) -> Result<Vec<RunSummary>, StoreError> {
         dispatch_store!(self, list_runs())
+    }
+
+    fn count_running_runs(&self) -> Result<usize, StoreError> {
+        dispatch_store!(self, count_running_runs())
     }
 
     fn list_open_decisions(&self) -> Result<Vec<OpenDecisionRow>, StoreError> {

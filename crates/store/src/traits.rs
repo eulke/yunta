@@ -165,6 +165,8 @@ pub struct ActiveWorkerLeaseRow {
     pub lease_epoch: u64,
     pub leased_at_ms: i64,
     #[serde(default)]
+    pub last_heartbeat_ms: i64,
+    #[serde(default)]
     pub source_bundle_digest: Option<Digest>,
     #[serde(default)]
     pub base_sha: Option<String>,
@@ -189,6 +191,15 @@ pub trait EventStore {
 
     /// Lists all run summaries from the derived `runs` table.
     fn list_runs(&self) -> Result<Vec<RunSummary>, StoreError>;
+
+    /// Counts runs currently in [`RunStatus::Running`] without deserializing full rows.
+    fn count_running_runs(&self) -> Result<usize, StoreError> {
+        Ok(self
+            .list_runs()?
+            .into_iter()
+            .filter(|r| r.status == RunStatus::Running)
+            .count())
+    }
 
     /// Lists all currently open decisions from the derived `decisions` table.
     fn list_open_decisions(&self) -> Result<Vec<OpenDecisionRow>, StoreError>;

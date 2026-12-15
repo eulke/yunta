@@ -27,6 +27,7 @@ pub(crate) fn validate_tasks_static(
     raw_value: &Value,
     config: &Config,
     accepted_spec: Option<&SpecDocument>,
+    allows_protected_proposal: &[String],
 ) -> Result<TasksStaticValidation, ToolRefusal> {
     if doc.tasks.is_empty() {
         return Err(refusal(
@@ -199,9 +200,7 @@ pub(crate) fn validate_tasks_static(
                     )),
                 ));
             }
-            if is_hard_protected_path(norm)
-                || path_matches_pattern_list(norm, &config.permissions.paths_deny)
-            {
+            if is_hard_protected_path(norm) {
                 return Err(refusal(
                     RuleId::ScopeAllowed,
                     Some(&format!(
@@ -210,7 +209,21 @@ pub(crate) fn validate_tasks_static(
                     )),
                 ));
             }
-            if path_matches_pattern_list(norm, &config.judges) {
+            if path_matches_pattern_list(norm, &config.permissions.paths_deny) {
+                if !allows_protected_proposal.is_empty()
+                    && path_matches_pattern_list(norm, allows_protected_proposal)
+                {
+                    touched_judges.push(norm.to_string());
+                } else {
+                    return Err(refusal(
+                        RuleId::ScopeAllowed,
+                        Some(&format!(
+                            "task `{}` scope `{norm}` reaches a protected path",
+                            task.id
+                        )),
+                    ));
+                }
+            } else if path_matches_pattern_list(norm, &config.judges) {
                 touched_judges.push(norm.to_string());
             }
         }
@@ -721,7 +734,7 @@ mod tests {
         let cfg = Config::default();
         let valid = TasksDocument::example();
         let raw = serde_json::to_value(&valid).unwrap();
-        assert!(validate_tasks_static(&valid, &raw, &cfg, None).is_ok());
+        assert!(validate_tasks_static(&valid, &raw, &cfg, None, &[]).is_ok());
 
         // Missing `proof` key -> ProofDeclared
         let mut no_proof = raw.clone();
@@ -730,20 +743,20 @@ mod tests {
             .unwrap()
             .remove("proof");
         let parsed: TasksDocument = serde_json::from_value(no_proof.clone()).unwrap();
-        let err = validate_tasks_static(&parsed, &no_proof, &cfg, None).unwrap_err();
+        let err = validate_tasks_static(&parsed, &no_proof, &cfg, None, &[]).unwrap_err();
         assert_eq!(err.rule, RuleId::ProofDeclared);
 
         // Guard-only without unproven -> UnprovenDeclared
         let mut guard_only = raw.clone();
         guard_only["tasks"][0]["criteria"][0]["guard"] = json!(true);
         let parsed_g: TasksDocument = serde_json::from_value(guard_only.clone()).unwrap();
-        let err_g = validate_tasks_static(&parsed_g, &guard_only, &cfg, None).unwrap_err();
+        let err_g = validate_tasks_static(&parsed_g, &guard_only, &cfg, None, &[]).unwrap_err();
         assert_eq!(err_g.rule, RuleId::UnprovenDeclared);
 
         // Protected scope -> ScopeAllowed
         let mut bad_scope = valid.clone();
         bad_scope.tasks[0].scope.push(".yunta/config.yaml".into());
-        let err_s = validate_tasks_static(&bad_scope, &raw, &cfg, None).unwrap_err();
+        let err_s = validate_tasks_static(&bad_scope, &raw, &cfg, None, &[]).unwrap_err();
         assert_eq!(err_s.rule, RuleId::ScopeAllowed);
     }
 

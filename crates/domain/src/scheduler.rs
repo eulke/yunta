@@ -9,16 +9,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::check::CheckedWorkflow;
 use crate::document::DocumentKind;
 use crate::event::{
-    Actor, DeadlineKind, DecisionKind, DecisionOption, DecisionResolutionHow, Event, EventBody,
-    Failure, RunOutcome, RunStatus,
+    Actor, CapKind, DeadlineKind, DecisionKind, DecisionOption, DecisionResolutionHow, Event,
+    EventBody, Failure, RunOutcome, RunStatus,
 };
 use crate::expr::{eval_expr, eval_fits, ExprValue, FitsOutcome, MapValueEnv};
 use crate::fold::RunState;
 use crate::id::{
-    DecisionId, Digest, GateId, NodeId, NodePath, OptionId, OutputName, RunId, Seq, StepId,
-    StepKind, Timestamp,
+    DecisionId, Digest, GateId, InputName, NodeId, NodePath, OptionId, OutputName, RunId, Seq,
+    StepId, StepKind, Timestamp,
 };
-use crate::workflow::{FailureRoute, NodeKind, OutputType, ReadKind};
+use crate::workflow::{FailureRoute, InputType, NodeKind, OutputType, ReadKind};
 
 /// Closed set of pure steps returned by [`next`] for the engine to execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,6 +298,24 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
         let path = NodePath::from_node(nid);
         let ns = state.nodes.get(&path);
         if ns.is_some_and(|s| s.owed_by_route && !s.in_flight) {
+            if !matches!(node.kind, NodeKind::Gate(_)) {
+                let visits_cap = state.effective_visits_cap();
+                if state.total_node_visits >= visits_cap {
+                    let failure = Failure::Cap {
+                        cap: CapKind::Visits,
+                        used: u64::from(state.total_node_visits),
+                        allowed: u64::from(visits_cap),
+                    };
+                    let default_ns = crate::fold::NodeVisitState::default();
+                    return vec![open_failure_decision_step(
+                        &path,
+                        ns.unwrap_or(&default_ns),
+                        &failure,
+                        state,
+                        None,
+                    )];
+                }
+            }
             let visit = ns.map_or(1, |s| s.visits + 1);
             if let Some(env_name) = node_required_environment(node, &state.config) {
                 if !state.active_environments.contains_key(&env_name) {
@@ -397,6 +415,30 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
             continue;
         }
 
+        if !matches!(node.kind, NodeKind::Gate(_)) {
+            let visits_cap = state.effective_visits_cap();
+            let projected_visits = state
+                .total_node_visits
+                .saturating_add(u32::try_from(ready_steps.len()).unwrap_or(u32::MAX));
+            if projected_visits >= visits_cap {
+                if !ready_steps.is_empty() {
+                    break;
+                }
+                let failure = Failure::Cap {
+                    cap: CapKind::Visits,
+                    used: u64::from(state.total_node_visits),
+                    allowed: u64::from(visits_cap),
+                };
+                let default_ns = crate::fold::NodeVisitState::default();
+                return vec![open_failure_decision_step(
+                    &path,
+                    state.nodes.get(&path).unwrap_or(&default_ns),
+                    &failure,
+                    state,
+                    None,
+                )];
+            }
+        }
         let visit = state.nodes.get(&path).map_or(1, |s| s.visits + 1);
         if let Some(env_name) = node_required_environment(node, &state.config) {
             if !state.active_environments.contains_key(&env_name) {
@@ -487,13 +529,114 @@ fn node_required_environment(
     }
 }
 
-/// Builds a [`MapValueEnv`] containing all run inputs, resolved gate choices,
-/// accepted node outputs, recommender-skipped absences, and open-finding counts.
+/// Builds a [`MapValueEnv`] containing typed run inputs, built-in run/project/workflow/work_item/vars
+/// roots, resolved gate choices, accepted node outputs, recommender-skipped absences, and open-finding counts.
 pub fn value_env_from_state(state: &RunState, plan: &CheckedWorkflow) -> MapValueEnv {
     let mut env = MapValueEnv::default();
     for (k, v) in &state.inputs {
+        let typed_val = InputName::parse(k)
+            .ok()
+            .and_then(|id| plan.workflow.inputs.get(&id))
+            .map(|decl| match decl.kind {
+                InputType::Bool => match v.trim() {
+                    "true" => ExprValue::Bool(true),
+                    "false" => ExprValue::Bool(false),
+                    _ => ExprValue::Text(v.clone()),
+                },
+                InputType::Int => v
+                    .trim()
+                    .parse::<i64>()
+                    .map(ExprValue::Int)
+                    .unwrap_or_else(|_| ExprValue::Text(v.clone())),
+                InputType::Text | InputType::Enum | InputType::Document(_) => {
+                    ExprValue::Text(v.clone())
+                }
+            })
+            .unwrap_or_else(|| ExprValue::Text(v.clone()));
+        env.values.insert(format!("inputs.{k}"), typed_val);
+    }
+
+    env.values.insert(
+        "run.changed".to_string(),
+        ExprValue::Paths(state.changed_paths.iter().cloned().collect()),
+    );
+    env.values.insert(
+        "run.base".to_string(),
+        ExprValue::Text(state.base_sha.clone()),
+    );
+    env.values.insert(
+        "run.short_id".to_string(),
+        ExprValue::Text(
+            state
+                .run_id
+                .as_ref()
+                .map(|r| r.short_id().to_string())
+                .unwrap_or_default(),
+        ),
+    );
+    env.values.insert(
+        "project.slug".to_string(),
+        ExprValue::Text(
+            state
+                .spend_project
+                .clone()
+                .or_else(|| state.project.as_ref().map(|p| p.as_str().to_string()))
+                .unwrap_or_default(),
+        ),
+    );
+    env.values.insert(
+        "workflow.name".to_string(),
+        ExprValue::Text(
+            state
+                .workflow
+                .as_ref()
+                .map(|w| w.as_str().to_string())
+                .unwrap_or_default(),
+        ),
+    );
+    env.values.insert(
+        "work_item.source".to_string(),
+        state
+            .inputs
+            .get("work_item_source")
+            .cloned()
+            .map_or(ExprValue::Absent, ExprValue::Text),
+    );
+    env.values.insert(
+        "work_item.external_id".to_string(),
+        state
+            .inputs
+            .get("work_item_id")
+            .cloned()
+            .map_or(ExprValue::Absent, ExprValue::Text),
+    );
+    env.values.insert(
+        "work_item.title".to_string(),
+        state
+            .inputs
+            .get("work_item_title")
+            .cloned()
+            .map_or(ExprValue::Absent, ExprValue::Text),
+    );
+    env.values.insert(
+        "work_item.issue_type".to_string(),
+        state
+            .inputs
+            .get("issue_type")
+            .cloned()
+            .map_or(ExprValue::Absent, ExprValue::Text),
+    );
+    env.values.insert(
+        "work_item.labels".to_string(),
+        state
+            .inputs
+            .get("work_item_labels")
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+            .map_or(ExprValue::Absent, ExprValue::ListText),
+    );
+    for (k, v) in &state.config.workspace.vars {
         env.values
-            .insert(format!("inputs.{k}"), ExprValue::Text(v.clone()));
+            .insert(format!("vars.{k}"), ExprValue::Text(v.clone()));
     }
     for (gid, opt) in &state.gates {
         env.values.insert(
@@ -548,6 +691,29 @@ pub fn value_env_from_state(state: &RunState, plan: &CheckedWorkflow) -> MapValu
                     format!("nodes.{}.{}", nid.as_str(), out_name.as_str()),
                     ExprValue::Absent,
                 );
+            }
+        }
+    }
+    env
+}
+
+/// Builds a [`MapValueEnv`] like [`value_env_from_state`] and layers `attributes.*`
+/// declared on `node_id` (when it is an `agent` node).
+pub fn value_env_for_node(
+    state: &RunState,
+    plan: &CheckedWorkflow,
+    node_id: Option<&NodeId>,
+) -> MapValueEnv {
+    let mut env = value_env_from_state(state, plan);
+    if let Some(nid) = node_id {
+        if let Some(node) = plan.workflow.nodes.get(nid) {
+            if let NodeKind::Agent(a) = &node.kind {
+                for (k, vals) in &a.attributes {
+                    if !vals.is_empty() {
+                        env.values
+                            .insert(format!("attributes.{k}"), ExprValue::Text(vals.join(",")));
+                    }
+                }
             }
         }
     }

@@ -1084,6 +1084,7 @@ nodes:
         with_changes: false,
         runners: BTreeMap::new(),
         idempotency_key: Some("jira-canonical-1".into()),
+        project: None,
     };
 
     // Run A: CLI start (alice) + note & resolve (bob, satisfying `no_self_approval`).

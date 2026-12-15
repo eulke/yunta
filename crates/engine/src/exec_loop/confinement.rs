@@ -410,6 +410,75 @@ pub async fn bind_session_proxy_with_policy(
     .await
 }
 
+/// Resolved per-command secrets, optional live egress proxy, and secret redactor for a configured
+/// [`yunta_domain::config::CommandSpec`].
+pub(crate) struct CommandSpecRuntime {
+    pub(crate) secrets: BTreeMap<String, String>,
+    pub(crate) proxy: Option<EgressProxy>,
+    pub(crate) redactor: SecretRedactor,
+}
+
+/// Resolves declared `CommandSpec.{network, secrets}` under active organization policy so
+/// closing judgment, live `check`, environment seed commands, and merge-queue rejudgment
+/// honor command-level egress allowlists and secret bindings identically to `command` nodes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_command_spec_runtime(
+    session_dir: &Path,
+    token: String,
+    cmd_spec: Option<&yunta_domain::config::CommandSpec>,
+    config: &Config,
+    live_upstream_proxy: Option<String>,
+    external_sandbox: bool,
+    policy: Option<&yunta_domain::policy::OrgPolicy>,
+    mut existing_redaction_secrets: Vec<String>,
+) -> Result<CommandSpecRuntime, String> {
+    let redaction_patterns = policy.map_or(&[][..], |p| p.redaction_patterns.as_slice());
+    let Some(spec) = cmd_spec else {
+        let redactor =
+            SecretRedactor::with_patterns(existing_redaction_secrets, redaction_patterns);
+        return Ok(CommandSpecRuntime {
+            secrets: BTreeMap::new(),
+            proxy: None,
+            redactor,
+        });
+    };
+
+    let (secrets, _) =
+        resolve_declared_secrets_with_patterns(config, &spec.secrets, redaction_patterns);
+    existing_redaction_secrets.extend(secrets.values().cloned());
+    let redactor = SecretRedactor::with_patterns(existing_redaction_secrets, redaction_patterns);
+
+    let proxy = if spec.network.is_empty() {
+        None
+    } else {
+        tokio::fs::create_dir_all(session_dir)
+            .await
+            .map_err(|e| format!("cannot create command confinement dir: {e}"))?;
+        let mut proxy_config = config.clone();
+        if let Some(live_proxy) = live_upstream_proxy {
+            proxy_config.upstream_proxy = Some(live_proxy);
+        }
+        let net_spec = NetworkSpec::Hosts(spec.network.clone());
+        bind_session_proxy_with_policy(
+            session_dir,
+            token,
+            None,
+            Some(&net_spec),
+            &proxy_config,
+            &[],
+            external_sandbox,
+            policy,
+        )
+        .await?
+    };
+
+    Ok(CommandSpecRuntime {
+        secrets,
+        proxy,
+        redactor,
+    })
+}
+
 /// Binds a per-session egress proxy with optional exact `(host, port)` private endpoints
 /// (such as an active local gateway listener) permitted without opening other ports on that host.
 #[allow(clippy::too_many_arguments)]

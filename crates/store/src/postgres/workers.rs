@@ -52,9 +52,20 @@ impl PostgresStore {
                 let worker_id: String = row.get(0);
                 let caps_json: String = row.get(1);
                 let last_heartbeat_ms: i64 = row.get(2);
+                let capabilities = match serde_json::from_str(&caps_json) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        tracing::warn!(
+                            worker_id = %worker_id,
+                            error = %err,
+                            "skipping unreadable postgres worker_nodes row"
+                        );
+                        continue;
+                    }
+                };
                 out.push(WorkerNodeRecord {
                     worker_id,
-                    capabilities: serde_json::from_str(&caps_json)?,
+                    capabilities,
                     last_heartbeat_ms,
                 });
             }
@@ -164,19 +175,42 @@ impl PostgresStore {
             };
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
+                let run_id: String = row.get(0);
                 let priority_s: String = row.get(3);
                 let bundle_s: Option<String> = row.get(6);
+                let priority = match serde_json::from_str(&priority_s) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        tracing::warn!(
+                            run_id = %run_id,
+                            error = %err,
+                            "skipping unreadable postgres worker_queue priority"
+                        );
+                        continue;
+                    }
+                };
+                let source_bundle_digest = match bundle_s {
+                    Some(s) => match Digest::parse(s) {
+                        Ok(d) => Some(d),
+                        Err(err) => {
+                            tracing::warn!(
+                                run_id = %run_id,
+                                error = %err,
+                                "skipping unreadable postgres worker_queue source_bundle_digest"
+                            );
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
                 out.push(WorkerQueueRow {
-                    run_id: row.get(0),
+                    run_id,
                     project_id: row.get(1),
                     pool: row.get(2),
-                    priority: serde_json::from_str(&priority_s)?,
+                    priority,
                     enqueued_at_ms: row.get(4),
                     is_merge_repair: row.get(5),
-                    source_bundle_digest: match bundle_s {
-                        Some(s) => Some(Digest::parse(s)?),
-                        None => None,
-                    },
+                    source_bundle_digest,
                     base_sha: row.get(7),
                     work_spec_json: row.get(8),
                 });
@@ -304,8 +338,8 @@ impl PostgresStore {
             let row = tx
                 .query_one(
                     "INSERT INTO worker_leases
-                     (run_id, worker_id, lease_epoch, active, source_bundle_digest, base_sha, work_spec_json, leased_at_ms)
-                     VALUES ($1, $2, 1, TRUE, $3, $4, $5, $6)
+                     (run_id, worker_id, lease_epoch, active, source_bundle_digest, base_sha, work_spec_json, leased_at_ms, last_heartbeat_ms)
+                     VALUES ($1, $2, 1, TRUE, $3, $4, $5, $6, $6)
                      ON CONFLICT (run_id) DO UPDATE SET
                        worker_id = EXCLUDED.worker_id,
                        lease_epoch = worker_leases.lease_epoch + 1,
@@ -313,7 +347,8 @@ impl PostgresStore {
                        source_bundle_digest = COALESCE(EXCLUDED.source_bundle_digest, worker_leases.source_bundle_digest),
                        base_sha = COALESCE(EXCLUDED.base_sha, worker_leases.base_sha),
                        work_spec_json = COALESCE(EXCLUDED.work_spec_json, worker_leases.work_spec_json),
-                       leased_at_ms = EXCLUDED.leased_at_ms
+                       leased_at_ms = EXCLUDED.leased_at_ms,
+                       last_heartbeat_ms = EXCLUDED.last_heartbeat_ms
                      RETURNING lease_epoch",
                     &[&rid, &wid, &bundle, &base, &spec, &leased_at_ms],
                 )
@@ -354,6 +389,35 @@ impl PostgresStore {
         })
     }
 
+    /// Refreshes the per-lease heartbeat timestamp for an active worker lease `(run_id, worker_id, lease_epoch)`.
+    pub fn touch_worker_lease_heartbeat(
+        &self,
+        run_id: &str,
+        worker_id: &str,
+        expected_epoch: u64,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let pool = self.pool();
+        let rid = run_id.to_string();
+        let wid = worker_id.to_string();
+        let exp_i = i64::try_from(expected_epoch).unwrap_or(i64::MAX);
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "UPDATE worker_leases SET last_heartbeat_ms = $1
+                     WHERE run_id = $2 AND worker_id = $3 AND lease_epoch = $4 AND active = TRUE",
+                )
+                .await
+                .map_err(pg_err)?;
+            let affected = client
+                .execute(&stmt, &[&now_ms, &rid, &wid, &exp_i])
+                .await
+                .map_err(pg_err)?;
+            Ok(affected > 0)
+        })
+    }
+
     /// Returns the active [`ActiveWorkerLeaseRow`] with source bundle and work spec for `run_id`.
     pub fn get_worker_lease_with_meta(
         &self,
@@ -365,7 +429,7 @@ impl PostgresStore {
             let client = get_client(&pool).await?;
             let stmt = client
                 .prepare_cached(
-                    "SELECT worker_id, lease_epoch, leased_at_ms,
+                    "SELECT worker_id, lease_epoch, leased_at_ms, last_heartbeat_ms,
                             source_bundle_digest, base_sha, work_spec_json
                      FROM worker_leases WHERE run_id = $1 AND active = TRUE",
                 )
@@ -376,18 +440,19 @@ impl PostgresStore {
                 return Ok(None);
             };
             let epoch_i: i64 = r.get(1);
-            let bundle_s: Option<String> = r.get(3);
+            let bundle_s: Option<String> = r.get(4);
             Ok(Some(ActiveWorkerLeaseRow {
                 run_id: rid,
                 worker_id: r.get(0),
                 lease_epoch: u64::try_from(epoch_i).unwrap_or(0),
                 leased_at_ms: r.get(2),
+                last_heartbeat_ms: r.get(3),
                 source_bundle_digest: match bundle_s {
                     Some(s) => Some(Digest::parse(s)?),
                     None => None,
                 },
-                base_sha: r.get(4),
-                work_spec_json: r.get(5),
+                base_sha: r.get(5),
+                work_spec_json: r.get(6),
             }))
         })
     }
@@ -495,7 +560,7 @@ impl PostgresStore {
             let client = get_client(&pool).await?;
             let stmt = client
                 .prepare_cached(
-                    "SELECT run_id, worker_id, lease_epoch, leased_at_ms,
+                    "SELECT run_id, worker_id, lease_epoch, leased_at_ms, last_heartbeat_ms,
                             source_bundle_digest, base_sha, work_spec_json
                      FROM worker_leases WHERE active = TRUE ORDER BY run_id ASC",
                 )
@@ -505,18 +570,19 @@ impl PostgresStore {
             let mut out = Vec::with_capacity(rows.len());
             for r in rows {
                 let epoch_i: i64 = r.get(2);
-                let bundle_s: Option<String> = r.get(4);
+                let bundle_s: Option<String> = r.get(5);
                 out.push(ActiveWorkerLeaseRow {
                     run_id: r.get(0),
                     worker_id: r.get(1),
                     lease_epoch: u64::try_from(epoch_i).unwrap_or(0),
                     leased_at_ms: r.get(3),
+                    last_heartbeat_ms: r.get(4),
                     source_bundle_digest: match bundle_s {
                         Some(s) => Some(Digest::parse(s)?),
                         None => None,
                     },
-                    base_sha: r.get(5),
-                    work_spec_json: r.get(6),
+                    base_sha: r.get(6),
+                    work_spec_json: r.get(7),
                 });
             }
             Ok(out)

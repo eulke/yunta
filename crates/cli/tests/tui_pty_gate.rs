@@ -400,6 +400,7 @@ nodes:
                     with_changes: false,
                     runners: Default::default(),
                     idempotency_key: None,
+                    project: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -417,6 +418,7 @@ nodes:
                     with_changes: false,
                     runners: Default::default(),
                     idempotency_key: None,
+                    project: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -448,13 +450,14 @@ nodes:
                         && txt.contains("deploy")
                 });
 
-                // Verify real CJK wide-glyph rendering in the vt100 grid (non-vacuous!).
+                // Move selection down to the earlier `gated` run (runs are listed newest-first)
+                // and verify real CJK wide-glyph rendering in the vt100 grid (non-vacuous!).
                 if cols >= 80 {
-                    let txt = pty.screen_text();
-                    assert!(
-                        txt.contains("修復"),
-                        "expected CJK wide glyphs (`修復`) in vt100 grid at {cols}x{rows}:\n{txt}"
-                    );
+                    pty.send(b"j");
+                    pty.wait_for("CJK wide glyphs (`修復`) in vt100 grid", |scr| {
+                        scr.contents().contains("修復")
+                    });
+                    pty.send(b"k");
                 }
 
                 // Drive `/` fuzzy filter and prove the non-matching `deploy` row disappears,
@@ -1133,6 +1136,7 @@ fi
                     with_changes: false,
                     runners: Default::default(),
                     idempotency_key: None,
+                    project: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )
@@ -1296,6 +1300,7 @@ fi
                         with_changes: false,
                         runners: Default::default(),
                         idempotency_key: None,
+                        project: None,
                     },
                     Actor::person("alice", Surface::Cli),
                 )

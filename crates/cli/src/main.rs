@@ -2974,7 +2974,8 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
             .or_else(|| {
                 remote.as_ref().map(|srv| {
                     let scheme = if srv.is_tls() { "https" } else { "http" };
-                    format!("{scheme}://{}", srv.local_addr())
+                    let raw = format!("{scheme}://{}", srv.local_addr());
+                    yunta_server::cluster_runtime::normalize_advertised_internal_url(&raw)
                 })
             })
             .unwrap_or_default();

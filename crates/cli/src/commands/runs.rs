@@ -572,6 +572,7 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
     };
 
     // 2. Resolve target decision, failing closed when multiple open gates exist without `--decision`.
+    let explicit_decision = args.decision.is_some();
     let target_decision = match args.decision {
         Some(id) => id,
         None => {
@@ -625,6 +626,34 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
         }
     };
 
+    if let Some(ref place) = args.mark_opened {
+        if args.option.is_none() && parsed_notes.is_empty() && answers.is_empty() {
+            return ctx
+                .exec(
+                    Method::DecisionMarkOpened,
+                    json!({
+                        "run_id": args.run,
+                        "decision_id": target_decision,
+                        "place": place,
+                    }),
+                )
+                .await;
+        }
+        if let Err(err) = ctx
+            .invoke(
+                Method::DecisionMarkOpened,
+                json!({
+                    "run_id": args.run,
+                    "decision_id": target_decision,
+                    "place": place,
+                }),
+            )
+            .await
+        {
+            return ctx.render_error(&err);
+        }
+    }
+
     let mut canonical_run = args.run.clone();
     // 3. When mutating notes or resolving, fetch DecisionView up front and validate EVERY anchor,
     //    passage bound, answer type, required question, and option BEFORE writing note #1 or bumping reviewRev.
@@ -653,13 +682,17 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
             }
         };
         canonical_run = dec_view.run.as_str().to_string();
-        if let Err(err) = validate_decide_batch_against_view(
-            &dec_view,
-            &parsed_notes,
-            args.option.as_deref(),
-            &answers,
-        ) {
-            return ctx.render_error(&err);
+        let allow_server_idempotent_retry =
+            explicit_decision && parsed_notes.is_empty() && args.option.is_some() && !dec_view.open;
+        if !allow_server_idempotent_retry {
+            if let Err(err) = validate_decide_batch_against_view(
+                &dec_view,
+                &parsed_notes,
+                args.option.as_deref(),
+                &answers,
+            ) {
+                return ctx.render_error(&err);
+            }
         }
     }
 
@@ -836,7 +869,7 @@ fn validate_decide_batch_against_view(
                 ));
             };
             if !entry.offered {
-                return Err(ProtocolError::invalid(
+                return Err(ProtocolError::refused(
                     "option_not_offered",
                     entry
                         .not_offered_reason

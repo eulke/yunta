@@ -22,7 +22,7 @@ use yunta_sandbox::env::{
 };
 use yunta_workspace::git::HermeticGit;
 
-use crate::checkpoint::{build_checkpoint, restore_checkpoint};
+use crate::checkpoint::{build_checkpoint_with_limit, restore_checkpoint};
 use crate::WorkerRunner;
 
 /// Default inline bytes streamed over `worker.voice_stream` per finished step (`8 KiB`).
@@ -57,6 +57,27 @@ pub async fn execute_claimed_run(
     work_root: Option<&Path>,
     external_sandbox: bool,
     lease_cancel: CancellationToken,
+) -> Result<WorkerExecutionOutcome, ProtocolError> {
+    execute_claimed_run_with_steering(
+        runner,
+        claim,
+        work_root,
+        external_sandbox,
+        lease_cancel,
+        None,
+    )
+    .await
+}
+
+/// Executes a claimed run while forwarding any incoming `WorkerControlSignal::Steer`
+/// messages received on `steer_rx` into the confined session's `$YUNTA_STEER_FILE`.
+pub async fn execute_claimed_run_with_steering(
+    runner: &mut WorkerRunner,
+    claim: &WorkerClaimResult,
+    work_root: Option<&Path>,
+    external_sandbox: bool,
+    lease_cancel: CancellationToken,
+    steer_rx: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
 ) -> Result<WorkerExecutionOutcome, ProtocolError> {
     let run_id = RunId::parse(&claim.lease.run_id)
         .map_err(|e| ProtocolError::invalid("run_id", e.to_string()))?;
@@ -112,15 +133,17 @@ pub async fn execute_claimed_run(
         .or_else(|| git.rev_parse(&workspace_dir, "HEAD").ok())
         .unwrap_or_default();
 
+    let max_checkpoint_bytes = claim
+        .work_spec
+        .as_ref()
+        .and_then(|s| s.max_checkpoint_bytes)
+        .filter(|&b| b > 0)
+        .unwrap_or(yunta_domain::cluster::MAX_CHECKPOINT_BYTES);
+
     // 2. Restore prior portable checkpoint if this run was previously parked or rescheduled.
     if let Some(ref cp_digest) = claim.checkpoint_digest {
         let cp_raw = runner
-            .download_blob_presigned(
-                &run_id,
-                lease_epoch,
-                cp_digest,
-                yunta_domain::cluster::MAX_CHECKPOINT_BYTES,
-            )
+            .download_blob_presigned(&run_id, lease_epoch, cp_digest, max_checkpoint_bytes)
             .await?;
         let artifact: CheckpointArtifact = serde_json::from_slice(&cp_raw).map_err(|e| {
             ProtocolError::invalid(
@@ -140,18 +163,13 @@ pub async fn execute_claimed_run(
                 &run_id,
                 lease_epoch,
                 &artifact.bundle_digest,
-                yunta_domain::cluster::MAX_CHECKPOINT_BYTES,
+                max_checkpoint_bytes,
             )
             .await?;
         let patch_bytes = match &artifact.patch_digest {
             Some(pd) => Some(
                 runner
-                    .download_blob_presigned(
-                        &run_id,
-                        lease_epoch,
-                        pd,
-                        yunta_domain::cluster::MAX_CHECKPOINT_BYTES,
-                    )
+                    .download_blob_presigned(&run_id, lease_epoch, pd, max_checkpoint_bytes)
                     .await?,
             ),
             None => None,
@@ -159,12 +177,7 @@ pub async fn execute_claimed_run(
         let untracked_bytes = match &artifact.untracked_digest {
             Some(ud) => Some(
                 runner
-                    .download_blob_presigned(
-                        &run_id,
-                        lease_epoch,
-                        ud,
-                        yunta_domain::cluster::MAX_CHECKPOINT_BYTES,
-                    )
+                    .download_blob_presigned(&run_id, lease_epoch, ud, max_checkpoint_bytes)
                     .await?,
             ),
             None => None,
@@ -206,7 +219,7 @@ pub async fn execute_claimed_run(
         .timeout_secs
         .unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECS)
         .max(1);
-    let confinement = build_worker_confinement(
+    let mut confinement = build_worker_confinement(
         &workspace_dir,
         &session_home,
         &session_tmp,
@@ -216,6 +229,30 @@ pub async fn execute_claimed_run(
         timeout_secs,
         external_sandbox,
     );
+    let steer_file = session_home.join("steer.log");
+    confinement.env.insert(
+        "YUNTA_STEER_FILE".to_string(),
+        steer_file.to_string_lossy().into_owned(),
+    );
+    let steer_writer_task = steer_rx.map(|mut rx| {
+        let steer_path = steer_file.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            while let Some(text) = rx.recv().await {
+                if let Ok(mut file) = tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&steer_path)
+                    .await
+                {
+                    // best-effort: append incoming steering text into session steer inbox file.
+                    let _ = file.write_all(text.as_bytes()).await;
+                    // best-effort: newline-delimit appended steering messages.
+                    let _ = file.write_all(b"\n").await;
+                }
+            }
+        })
+    });
     let session_mark = format!("yunta-worker-{}-e{lease_epoch}", run_id.as_str());
     let timeout = Duration::from_secs(timeout_secs);
     let redactor = build_worker_redactor(runner.worker_token(), &[]);
@@ -246,6 +283,9 @@ pub async fn execute_claimed_run(
             }
         }
     };
+    if let Some(handle) = steer_writer_task {
+        handle.abort();
+    }
 
     if !distilled.is_empty() {
         let preview = redactor.redact(&WorkerRunner::distill_step_output(
@@ -279,6 +319,7 @@ pub async fn execute_claimed_run(
         &base_sha,
         work_spec,
         interrupted_non_repeatable,
+        max_checkpoint_bytes,
     )
     .await?;
 
@@ -302,14 +343,16 @@ async fn upload_and_record_checkpoint(
     base_sha: &str,
     work_spec: &WorkerWorkSpec,
     interrupted_non_repeatable: bool,
+    max_checkpoint_bytes: u64,
 ) -> Result<Digest, ProtocolError> {
-    let built = build_checkpoint(
+    let built = build_checkpoint_with_limit(
         git,
         workspace_dir,
         run_id,
         base_sha,
         &work_spec.warm_paths,
         interrupted_non_repeatable,
+        max_checkpoint_bytes,
     )?;
 
     runner

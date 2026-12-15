@@ -140,6 +140,7 @@ nodes:
                 base: None,
                 with_changes: false,
                 idempotency_key: None,
+                project: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -332,6 +333,7 @@ async fn https_rag_http_and_mcp_streamable_http_with_oidc_groups_and_offline_rep
                 base: None,
                 with_changes: false,
                 idempotency_key: None,
+                project: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1083,6 +1085,7 @@ nodes:
                 base: None,
                 with_changes: false,
                 idempotency_key: None,
+                project: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1170,6 +1173,7 @@ nodes:
                 base: None,
                 with_changes: false,
                 idempotency_key: None,
+                project: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1230,6 +1234,7 @@ nodes:
                 base: None,
                 with_changes: false,
                 idempotency_key: None,
+                project: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1252,6 +1257,7 @@ nodes:
                 base: None,
                 with_changes: false,
                 idempotency_key: None,
+                project: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1790,6 +1796,7 @@ async fn security_and_runtime_hardening_invariants_hold_end_to_end() {
                 base: None,
                 with_changes: false,
                 idempotency_key: None,
+                project: None,
             },
         )
         .await
@@ -2003,14 +2010,6 @@ async fn session_rag_enforces_network_none_and_declared_knowledge_rag_sources() 
     std::fs::write(
         project.join(".yunta/config.yaml"),
         r#"version: 1
-knowledge:
-  sources:
-    corp-rag:
-      kind: rag
-      endpoint: "https://127.0.0.1:443/search"
-    secret-rag:
-      kind: rag
-      endpoint: "https://127.0.0.1:443/search"
 runners:
   reader:
     provider: codex
@@ -2102,6 +2101,7 @@ nodes:
                     base: None,
                     with_changes: false,
                     idempotency_key: None,
+                    project: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )

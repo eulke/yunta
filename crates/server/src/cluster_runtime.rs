@@ -15,12 +15,15 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use yunta_domain::cluster::{LeaderLease, LeaderRole, WorkerControlSignal};
 use yunta_domain::id::{Digest, RunId};
+use yunta_domain::initiative::InitiativeState;
 use yunta_domain::policy::PolicyKeyPair;
 use yunta_engine::cluster::{LeaderElector, POSTGRES_LEADER_ADVISORY_LOCK_KEY};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::BlobPresignResult;
 use yunta_protocol::views::VoiceMessage;
-use yunta_store::postgres::pubsub::{MAX_PG_NOTIFY_BYTES, PG_CHANNEL_RUN_EVENTS};
+use yunta_store::postgres::pubsub::{
+    MAX_PG_NOTIFY_BYTES, PG_CHANNEL_CONTROL_SYNC, PG_CHANNEL_RUN_EVENTS,
+};
 use yunta_store::postgres::{
     PgDumpBackupSpec, PgDumpExecutor, PgPubSub, PG_CHANNEL_VOICE, PG_CHANNEL_WORKER_CONTROL,
 };
@@ -292,6 +295,64 @@ pub struct VoiceNotifyEnvelope {
     pub message: VoiceMessage,
 }
 
+/// Cross-pod control-plane invalidation and fan-out event carried over `PG_CHANNEL_CONTROL_SYNC`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ControlSyncKind {
+    PolicyUpdated,
+    AdoptionChanged {
+        #[serde(default)]
+        project_id: Option<String>,
+    },
+    MergeQueueChanged {
+        #[serde(default)]
+        project_id: Option<String>,
+    },
+    InitiativesChanged {
+        initiative_id: String,
+        state: InitiativeState,
+    },
+    RunDeleted {
+        run_id: RunId,
+        #[serde(default)]
+        project_id: Option<String>,
+    },
+}
+
+/// Envelope transmitted across pods over PostgreSQL `NOTIFY yunta_control_sync`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlSyncNotify {
+    #[serde(default)]
+    pub origin_id: String,
+    #[serde(flatten)]
+    pub kind: ControlSyncKind,
+}
+
+/// Replaces unspecified bind addresses (`0.0.0.0`, `::`) in an advertised `internal_url`
+/// with loopback (`127.0.0.1`, `[::1]`) so workers and peer pods never receive an unreachable URL.
+#[must_use]
+pub fn normalize_advertised_internal_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+    let replacement = match parsed.host() {
+        Some(url::Host::Ipv4(v4)) if v4.is_unspecified() => Some("127.0.0.1"),
+        Some(url::Host::Ipv6(v6)) if v6.is_unspecified() => Some("[::1]"),
+        _ => None,
+    };
+    if let Some(host) = replacement {
+        // best-effort: replace unspecified host with loopback preserving scheme and port.
+        let _ = parsed.set_host(Some(host));
+        parsed.to_string().trim_end_matches('/').to_string()
+    } else {
+        trimmed.trim_end_matches('/').to_string()
+    }
+}
+
 /// Serializes a [`VoiceNotifyEnvelope`] guaranteed to fit within PostgreSQL's
 /// `NOTIFY` byte ceiling (`MAX_PG_NOTIFY_BYTES`) by truncating `message.text` along
 /// valid UTF-8 character boundaries before encoding JSON.
@@ -428,6 +489,8 @@ impl ClusterRuntimeHandle {
             "local"
         };
 
+        let mut cfg = cfg;
+        cfg.internal_url = normalize_advertised_internal_url(&cfg.internal_url);
         if !cfg.internal_url.trim().is_empty() {
             dispatcher.set_public_base_url(cfg.internal_url.clone());
         }
@@ -487,6 +550,7 @@ impl ClusterRuntimeHandle {
                     PG_CHANNEL_RUN_EVENTS.to_string(),
                     PG_CHANNEL_VOICE.to_string(),
                     PG_CHANNEL_WORKER_CONTROL.to_string(),
+                    PG_CHANNEL_CONTROL_SYNC.to_string(),
                 ],
                 cancel.child_token(),
             )
@@ -508,7 +572,9 @@ impl ClusterRuntimeHandle {
                                 Ok(note) => {
                                     handle_pg_notification(&fanout_disp, &note.channel, &note.payload).await;
                                 }
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    fanout_disp.on_pg_pubsub_lagged().await;
+                                }
                                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                             }
                         }
@@ -716,7 +782,9 @@ async fn handle_pg_notification(disp: &Arc<Dispatcher>, channel: &str, payload: 
                     tokio::task::spawn_blocking(move || disp_blocking.engine().get_run(&run_id))
                         .await
                 {
-                    disp.publish_run_change(&run);
+                    // Force `DecisionsChanged` fan-out so peer pods without prior `last_published_rev`
+                    // state never drop a decision resolution clearing open decisions.
+                    disp.publish_decisions_change(&run);
                 }
             }
         }
@@ -737,6 +805,33 @@ async fn handle_pg_notification(disp: &Arc<Dispatcher>, channel: &str, payload: 
                 }
                 disp.engine()
                     .worker_queue_control_signal(&note.run_id, note.signal);
+            }
+        }
+        PG_CHANNEL_CONTROL_SYNC => {
+            if let Ok(note) = serde_json::from_str::<ControlSyncNotify>(payload) {
+                if !note.origin_id.is_empty() && note.origin_id == disp.instance_id() {
+                    return;
+                }
+                match note.kind {
+                    ControlSyncKind::PolicyUpdated => {
+                        disp.reload_policy_from_store_async().await;
+                    }
+                    ControlSyncKind::AdoptionChanged { .. } => {
+                        disp.invalidate_all_adoption_caches();
+                    }
+                    ControlSyncKind::MergeQueueChanged { project_id } => {
+                        disp.publish_merge_queue_change_local(project_id.as_deref());
+                    }
+                    ControlSyncKind::InitiativesChanged {
+                        initiative_id,
+                        state,
+                    } => {
+                        disp.publish_initiative_change_local(&initiative_id, state);
+                    }
+                    ControlSyncKind::RunDeleted { run_id, project_id } => {
+                        disp.publish_run_deleted_local(&run_id, project_id);
+                    }
+                }
             }
         }
         _ => {}

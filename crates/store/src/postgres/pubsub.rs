@@ -24,6 +24,10 @@ pub const PG_CHANNEL_VOICE: &str = "yunta_voice";
 /// PostgreSQL `NOTIFY` channel carrying worker steer/interrupt/preempt control signals.
 pub const PG_CHANNEL_WORKER_CONTROL: &str = "yunta_worker_control";
 
+/// PostgreSQL `NOTIFY` channel fanning out cluster-wide policy, adoption, merge-queue,
+/// initiative, and run-deletion invalidations across Control Plane replicas.
+pub const PG_CHANNEL_CONTROL_SYNC: &str = "yunta_control_sync";
+
 /// Broadcast channel buffer capacity for incoming PostgreSQL notifications.
 const PUBSUB_BROADCAST_CAPACITY: usize = 512;
 

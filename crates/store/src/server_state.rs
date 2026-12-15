@@ -87,6 +87,26 @@ pub struct QueuedScheduleSlot {
     pub queued_at_ms: i64,
 }
 
+/// Durable hashed browser web session row persisted in `web_sessions` (never stores raw cookie secret).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedWebSessionRow {
+    pub session_hash: String,
+    pub auth_json: String,
+    pub created_at_ms: i64,
+    pub last_active_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+/// Durable remote workflow edit draft PR row persisted in `workflow_draft_prs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedWorkflowDraftPr {
+    pub project_id: String,
+    pub workflow_name: String,
+    pub branch_name: String,
+    pub pr_number: u64,
+    pub updated_at_ms: i64,
+}
+
 /// Verifies read-only that the SQLite database file at `path` passes
 /// `PRAGMA integrity_check` and contains a valid Yunta schema (`meta`, `events`,
 /// and a supported `schema_version`).
@@ -534,6 +554,22 @@ impl SqliteStore {
         let mut stmt =
             conn.prepare_cached("SELECT id, spec_json FROM schedules ORDER BY id ASC")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Lists all persisted `(schedule_name, project_id, spec_json)` rows ordered by `id ASC`.
+    pub fn list_schedules_with_project(&self) -> Result<Vec<(String, String, String)>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt =
+            conn.prepare_cached("SELECT id, project_id, spec_json FROM schedules ORDER BY id ASC")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
     }
@@ -1027,6 +1063,339 @@ pub(crate) fn record_run_starter_in_conn(
     )?
     .execute(params![run_id, actor_id, project, created_at_ms])?;
     Ok(())
+}
+
+impl SqliteStore {
+    // -------------------------------------------------------------------------
+    // Opened decision places, hashed web sessions, multi-pod counters, draft PRs, reconcile locks
+    // -------------------------------------------------------------------------
+
+    /// Records that `actor_key` inspected `place` on `(run_id, decision_id)` durably in `opened_places`.
+    pub fn record_opened_place(
+        &self,
+        actor_key: &str,
+        decision_id: &str,
+        run_id: &str,
+        place: &str,
+        opened_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.prepare_cached(
+            "INSERT INTO opened_places (actor_key, decision_id, run_id, place, opened_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(actor_key, decision_id, place) DO UPDATE SET
+               opened_at_ms = MAX(opened_places.opened_at_ms, excluded.opened_at_ms)",
+        )?
+        .execute(params![actor_key, decision_id, run_id, place, opened_at_ms])?;
+        Ok(())
+    }
+
+    /// Lists all recorded opened review places for `(actor_key, decision_id)` sorted lexicographically.
+    pub fn opened_places_for_actor(
+        &self,
+        actor_key: &str,
+        decision_id: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT place FROM opened_places
+             WHERE actor_key = ?1 AND decision_id = ?2
+             ORDER BY place ASC",
+        )?;
+        let rows = stmt.query_map(params![actor_key, decision_id], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Inserts or updates a SHA-256-hashed browser web session row in `web_sessions`.
+    pub fn upsert_web_session(&self, row: &PersistedWebSessionRow) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.prepare_cached(
+            "INSERT INTO web_sessions
+             (session_hash, auth_json, created_at_ms, last_active_ms, expires_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(session_hash) DO UPDATE SET
+               auth_json = excluded.auth_json,
+               last_active_ms = MAX(web_sessions.last_active_ms, excluded.last_active_ms),
+               expires_at_ms = excluded.expires_at_ms",
+        )?
+        .execute(params![
+            row.session_hash,
+            row.auth_json,
+            row.created_at_ms,
+            row.last_active_ms,
+            row.expires_at_ms,
+        ])?;
+        Ok(())
+    }
+
+    /// Loads one persisted hashed web session by `session_hash`.
+    pub fn get_web_session(
+        &self,
+        session_hash: &str,
+    ) -> Result<Option<PersistedWebSessionRow>, StoreError> {
+        let conn = self.lock()?;
+        let row = conn
+            .prepare_cached(
+                "SELECT session_hash, auth_json, created_at_ms, last_active_ms, expires_at_ms
+                 FROM web_sessions WHERE session_hash = ?1",
+            )?
+            .query_row([session_hash], |r| {
+                Ok(PersistedWebSessionRow {
+                    session_hash: r.get(0)?,
+                    auth_json: r.get(1)?,
+                    created_at_ms: r.get(2)?,
+                    last_active_ms: r.get(3)?,
+                    expires_at_ms: r.get(4)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Updates `last_active_ms` for an existing hashed web session.
+    pub fn touch_web_session(
+        &self,
+        session_hash: &str,
+        last_active_ms: i64,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.prepare_cached(
+            "UPDATE web_sessions SET last_active_ms = MAX(last_active_ms, ?2)
+             WHERE session_hash = ?1",
+        )?
+        .execute(params![session_hash, last_active_ms])?;
+        Ok(())
+    }
+
+    /// Deletes a persisted web session by `session_hash`.
+    pub fn delete_web_session(&self, session_hash: &str) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let changed = conn
+            .prepare_cached("DELETE FROM web_sessions WHERE session_hash = ?1")?
+            .execute([session_hash])?;
+        Ok(changed > 0)
+    }
+
+    /// Deletes expired or idle web sessions from `web_sessions`.
+    pub fn prune_expired_web_sessions(
+        &self,
+        now_ms: i64,
+        idle_cutoff_ms: i64,
+    ) -> Result<usize, StoreError> {
+        let conn = self.lock()?;
+        let changed = conn
+            .prepare_cached(
+                "DELETE FROM web_sessions WHERE expires_at_ms <= ?1 OR last_active_ms <= ?2",
+            )?
+            .execute(params![now_ms, idle_cutoff_ms])?;
+        Ok(changed)
+    }
+
+    /// Atomically checks and adds `delta_tokens` to `gateway_run_usage` for `run_id`.
+    /// Returns `(total_weighted_tokens, allowed)` where `allowed == false` when the addition
+    /// would exceed `limit_tokens` (and the stored total is left unchanged).
+    pub fn add_gateway_run_usage(
+        &self,
+        run_id: &str,
+        delta_tokens: u64,
+        now_ms: i64,
+        limit_tokens: Option<u64>,
+    ) -> Result<(u64, bool), StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current_i: i64 = tx
+            .prepare_cached("SELECT weighted_tokens FROM gateway_run_usage WHERE run_id = ?1")?
+            .query_row([run_id], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0);
+        let current = u64::try_from(current_i).unwrap_or(0);
+        let next = current.saturating_add(delta_tokens);
+        if let Some(cap) = limit_tokens {
+            if cap > 0 && next > cap {
+                return Ok((current, false));
+            }
+        }
+        let next_i = i64::try_from(next).unwrap_or(i64::MAX);
+        tx.prepare_cached(
+            "INSERT INTO gateway_run_usage (run_id, weighted_tokens, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(run_id) DO UPDATE SET
+               weighted_tokens = excluded.weighted_tokens,
+               updated_at_ms = excluded.updated_at_ms",
+        )?
+        .execute(params![run_id, next_i, now_ms])?;
+        tx.commit()?;
+        Ok((next, true))
+    }
+
+    /// Reads the accumulated gateway weighted token count for `run_id`.
+    pub fn get_gateway_run_usage(&self, run_id: &str) -> Result<u64, StoreError> {
+        let conn = self.lock()?;
+        let current_i: i64 = conn
+            .prepare_cached("SELECT weighted_tokens FROM gateway_run_usage WHERE run_id = ?1")?
+            .query_row([run_id], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0);
+        Ok(u64::try_from(current_i).unwrap_or(0))
+    }
+
+    /// Atomically checks and increments the per-minute rate limit window for `actor_key`.
+    /// Returns `true` when the request is allowed, or `false` when `limit_per_minute` is reached.
+    pub fn check_and_increment_rate_limit(
+        &self,
+        actor_key: &str,
+        window_minute: i64,
+        limit_per_minute: u32,
+    ) -> Result<bool, StoreError> {
+        /// Retention horizon in minutes kept in `rate_limit_windows` before pruning stale windows.
+        const RATE_WINDOW_RETAIN_MINUTES: i64 = 5;
+
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current_i: i64 = tx
+            .prepare_cached(
+                "SELECT request_count FROM rate_limit_windows
+                 WHERE actor_key = ?1 AND window_minute = ?2",
+            )?
+            .query_row(params![actor_key, window_minute], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0);
+        if current_i >= i64::from(limit_per_minute) {
+            return Ok(false);
+        }
+        tx.prepare_cached(
+            "INSERT INTO rate_limit_windows (actor_key, window_minute, request_count)
+             VALUES (?1, ?2, 1)
+             ON CONFLICT(actor_key, window_minute) DO UPDATE SET
+               request_count = rate_limit_windows.request_count + 1",
+        )?
+        .execute(params![actor_key, window_minute])?;
+        let prune_before = window_minute.saturating_sub(RATE_WINDOW_RETAIN_MINUTES);
+        tx.prepare_cached("DELETE FROM rate_limit_windows WHERE window_minute < ?1")?
+            .execute([prune_before])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Loads the persisted draft PR record for `(project_id, workflow_name)`, if any.
+    pub fn get_workflow_draft_pr(
+        &self,
+        project_id: &str,
+        workflow_name: &str,
+    ) -> Result<Option<PersistedWorkflowDraftPr>, StoreError> {
+        let conn = self.lock()?;
+        let row = conn
+            .prepare_cached(
+                "SELECT project_id, workflow_name, branch_name, pr_number, updated_at_ms
+                 FROM workflow_draft_prs WHERE project_id = ?1 AND workflow_name = ?2",
+            )?
+            .query_row(params![project_id, workflow_name], |r| {
+                Ok(PersistedWorkflowDraftPr {
+                    project_id: r.get(0)?,
+                    workflow_name: r.get(1)?,
+                    branch_name: r.get(2)?,
+                    pr_number: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
+                    updated_at_ms: r.get(4)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Upserts a persisted workflow draft PR record in `workflow_draft_prs`.
+    pub fn upsert_workflow_draft_pr(
+        &self,
+        project_id: &str,
+        workflow_name: &str,
+        branch_name: &str,
+        pr_number: u64,
+        updated_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.prepare_cached(
+            "INSERT INTO workflow_draft_prs
+             (project_id, workflow_name, branch_name, pr_number, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(project_id, workflow_name) DO UPDATE SET
+               branch_name = excluded.branch_name,
+               pr_number = excluded.pr_number,
+               updated_at_ms = excluded.updated_at_ms",
+        )?
+        .execute(params![
+            project_id,
+            workflow_name,
+            branch_name,
+            i64::try_from(pr_number).unwrap_or(i64::MAX),
+            updated_at_ms,
+        ])?;
+        Ok(())
+    }
+
+    /// Deletes a persisted workflow draft PR record from `workflow_draft_prs`.
+    pub fn delete_workflow_draft_pr(
+        &self,
+        project_id: &str,
+        workflow_name: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let changed = conn
+            .prepare_cached(
+                "DELETE FROM workflow_draft_prs WHERE project_id = ?1 AND workflow_name = ?2",
+            )?
+            .execute(params![project_id, workflow_name])?;
+        Ok(changed > 0)
+    }
+
+    /// Atomically acquires a time-bounded merge-queue reconciliation lock for `project_id`.
+    /// Returns `true` when acquired (or renewed by the same `holder_id`), `false` when held by another active holder.
+    pub fn try_acquire_merge_queue_reconcile_lock(
+        &self,
+        project_id: &str,
+        holder_id: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let expires_at_ms = now_ms.saturating_add(ttl_ms.max(1));
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(String, i64)> = tx
+            .prepare_cached(
+                "SELECT holder_id, expires_at_ms FROM merge_queue_reconcile_locks
+                 WHERE project_id = ?1",
+            )?
+            .query_row([project_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((cur_holder, cur_exp)) = existing {
+            if cur_holder != holder_id && cur_exp > now_ms {
+                return Ok(false);
+            }
+        }
+        tx.prepare_cached(
+            "INSERT INTO merge_queue_reconcile_locks (project_id, holder_id, expires_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(project_id) DO UPDATE SET
+               holder_id = excluded.holder_id,
+               expires_at_ms = excluded.expires_at_ms",
+        )?
+        .execute(params![project_id, holder_id, expires_at_ms])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Releases the merge-queue reconciliation lock for `project_id` if still owned by `holder_id`.
+    pub fn release_merge_queue_reconcile_lock(
+        &self,
+        project_id: &str,
+        holder_id: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.prepare_cached(
+            "DELETE FROM merge_queue_reconcile_locks WHERE project_id = ?1 AND holder_id = ?2",
+        )?
+        .execute(params![project_id, holder_id])?;
+        Ok(())
+    }
 }
 
 /// Inserts a row into `public_events` inside an open write transaction and enqueues

@@ -378,7 +378,21 @@ impl WorkerRunner {
         artifact: &CheckpointArtifact,
         warm_paths: &[String],
     ) -> Result<(), ProtocolError> {
-        validate_checkpoint_artifact(artifact, warm_paths, MAX_CHECKPOINT_BYTES).map_err(|e| {
+        Self::validate_checkpoint_with_limit(artifact, warm_paths, MAX_CHECKPOINT_BYTES)
+    }
+
+    /// Validates a filtered portable checkpoint artifact enforcing an explicit `max_checkpoint_bytes` limit.
+    pub fn validate_checkpoint_with_limit(
+        artifact: &CheckpointArtifact,
+        warm_paths: &[String],
+        max_checkpoint_bytes: u64,
+    ) -> Result<(), ProtocolError> {
+        let effective_limit = if max_checkpoint_bytes == 0 {
+            MAX_CHECKPOINT_BYTES
+        } else {
+            max_checkpoint_bytes
+        };
+        validate_checkpoint_artifact(artifact, warm_paths, effective_limit).map_err(|e| {
             ProtocolError::new(
                 ErrorCode::Refused,
                 Some("checkpoint_invalid"),
