@@ -3,6 +3,11 @@
 //! Layers merge from most general to nearest: machine -> organization -> person ->
 //! project -> run flags. Ceilings (`limits`, `network`, `permissions`, allowed
 //! providers/models) only shrink on the way down, and `ask` only rises.
+//!
+//! Provider profiles resolve before built-in aliases. The provider catalog
+//! supplies the same CLI facts to offline checks and execution.
+
+pub use yunta_provider_catalog::KnownCli;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -238,13 +243,9 @@ pub enum CommandReportFormat {
     JunitXml,
 }
 
-/// Known built-in provider CLI identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum KnownCli {
-    Claude,
-    Codex,
-    Antigravity,
+/// A named ACP command takes precedence even if its name matches a built-in.
+fn resolve_cli(provider: &str, configured: Option<&ProviderConfig>) -> Option<KnownCli> {
+    configured.map_or_else(|| KnownCli::lookup(provider), |p| p.cli)
 }
 
 /// Provider entry in `providers:` (either a known CLI or an arbitrary ACP agent command).
@@ -264,32 +265,21 @@ pub struct ProviderConfig {
     pub secrets: Vec<SecretName>,
 }
 
-/// Closed set of valid effort values supported by built-in Claude CLI (`claude --effort`).
-pub const CLAUDE_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-
-/// Closed set of valid effort values supported by built-in Codex CLI (`turn/start` & `thread/resume`).
-pub const CODEX_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
-
-/// Closed set of valid effort values supported by built-in Antigravity ACP (`ThoughtLevel`).
-pub const ANTIGRAVITY_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh"];
-
-/// Returns the closed set of supported `effort` levels for built-in provider `provider`,
-/// or `None` for custom providers (which accept any non-empty trimmed effort string).
-#[must_use]
-pub fn allowed_efforts_for_provider(provider: &str) -> Option<&'static [&'static str]> {
-    match provider {
-        "claude" => Some(CLAUDE_EFFORT_LEVELS),
-        "codex" => Some(CODEX_EFFORT_LEVELS),
-        "antigravity" | "agy" => Some(ANTIGRAVITY_EFFORT_LEVELS),
-        _ => None,
+impl ProviderConfig {
+    /// Configured command takes precedence over the ACP command.
+    pub fn launch_command(&self) -> &[String] {
+        if self.command.is_empty() {
+            &self.acp
+        } else {
+            &self.command
+        }
     }
 }
 
-/// Validates and normalizes `effort` for `provider` (checking built-in CLI constraints when
-/// `provider` or its configured `KnownCli` is a built-in provider).
+/// Validate the effort against the effective binding, preserving custom ACP values.
 pub fn validate_runner_effort(
     provider: &str,
-    known_cli: Option<KnownCli>,
+    configured: Option<&ProviderConfig>,
     raw_effort: &str,
 ) -> Result<String, (String, String)> {
     let trimmed = raw_effort.trim();
@@ -299,13 +289,8 @@ pub fn validate_runner_effort(
             "omit `effort` or set a valid reasoning effort level".to_string(),
         ));
     }
-    let effective_provider = match known_cli {
-        Some(KnownCli::Claude) => "claude",
-        Some(KnownCli::Codex) => "codex",
-        Some(KnownCli::Antigravity) => "antigravity",
-        None => provider,
-    };
-    if let Some(allowed) = allowed_efforts_for_provider(effective_provider) {
+    if let Some(cli) = resolve_cli(provider, configured) {
+        let allowed = cli.profile().efforts;
         let normalized = trimmed.to_ascii_lowercase();
         if allowed.contains(&normalized.as_str()) {
             Ok(normalized)
@@ -320,6 +305,49 @@ pub fn validate_runner_effort(
         }
     } else {
         Ok(trimmed.to_string())
+    }
+}
+
+/// A runner's requested selection, independent of the model reported by a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ModelSelection {
+    Auto,
+    FamilyAlias {
+        model: String,
+    },
+    ExplicitPin {
+        model: String,
+        /// Exact starter value match. A match alone cannot establish the user's intent.
+        #[serde(default)]
+        starter_inherited_pin: bool,
+    },
+}
+
+impl RunnerConfig {
+    /// Resolve named provider profiles before interpreting provider-specific aliases.
+    pub fn known_cli(&self, config: &Config) -> Option<KnownCli> {
+        resolve_cli(self.provider.as_str(), config.providers.get(&self.provider))
+    }
+
+    pub fn model_selection(&self, config: &Config) -> ModelSelection {
+        match self.model.as_deref() {
+            None => ModelSelection::Auto,
+            Some(model) if model.eq_ignore_ascii_case("auto") => ModelSelection::Auto,
+            Some(model)
+                if self
+                    .known_cli(config)
+                    .is_some_and(|cli| cli.profile().families().contains(&model)) =>
+            {
+                ModelSelection::FamilyAlias {
+                    model: model.into(),
+                }
+            }
+            Some(model) => ModelSelection::ExplicitPin {
+                model: model.into(),
+                starter_inherited_pin: crate::edit::starter_inherited_pin(model),
+            },
+        }
     }
 }
 
@@ -1196,22 +1224,25 @@ fn parse_provider_config(node: &YamlNode) -> Result<ProviderConfig, YamlError> {
         &["cli", "acp", "command", "hosts", "env", "secrets"],
         "provider",
     )?;
-    let cli = match map.get("cli") {
-        Some((_, c)) => Some(match c.as_str("provider.cli")? {
-            "claude" => KnownCli::Claude,
-            "codex" => KnownCli::Codex,
-            "antigravity" => KnownCli::Antigravity,
-            other => {
-                return Err(YamlError::at(
+    let cli = map
+        .get("cli")
+        .map(|(_, c)| {
+            let id = c.as_str("provider.cli")?;
+            KnownCli::from_id(id).ok_or_else(|| {
+                let choices = KnownCli::ALL
+                    .iter()
+                    .map(|cli| cli.profile().id)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                YamlError::at(
                     "unknown-cli",
                     c.span,
-                    format!("unknown provider CLI `{other}`; expected `claude`, `codex`, or `antigravity`"),
+                    format!("unknown provider CLI `{id}`, expected one of {choices}"),
                     None,
-                ));
-            }
-        }),
-        None => None,
-    };
+                )
+            })
+        })
+        .transpose()?;
     let mut acp = Vec::new();
     if let Some((_, a)) = map.get("acp") {
         for item in a.as_seq("provider.acp")? {
@@ -1294,11 +1325,10 @@ fn parse_runner_config(
             }
         }
     };
-    let known_cli = providers.get(&provider).and_then(|p| p.cli);
     let effort = match map.get("effort") {
         Some((_, e)) => {
             let raw = e.as_str("runner.effort")?;
-            match validate_runner_effort(provider.as_str(), known_cli, raw) {
+            match validate_runner_effort(provider.as_str(), providers.get(&provider), raw) {
                 Ok(valid) => Some(valid),
                 Err((msg, fix)) => {
                     return Err(YamlError::at("invalid-effort", e.span, msg, Some(fix)));
@@ -3689,6 +3719,89 @@ permissions:
             !bad_at.contains("p@ss") && bad_at.contains("<redacted>@proxy.corp:badport"),
             "malformed @-containing proxy string must be masked: {bad_at}"
         );
+    }
+
+    #[test]
+    fn runner_selection_distinguishes_provider_families_and_exact_starter_matches() {
+        let config = parse_config(
+            r#"version: 1
+providers:
+  profile: {cli: claude}
+runners:
+  default: {provider: claude}
+  automatic: {provider: codex, model: auto}
+  latest: {provider: profile, model: haiku}
+  fixed: {provider: claude, model: claude-haiku-5-5}
+  other: {provider: codex, model: sonnet}
+  starter: {provider: claude, model: claude-haiku-4-5}
+"#,
+            ConfigScope::Project,
+        )
+        .unwrap()
+        .config;
+        let mode =
+            |name| config.runners[&RunnerName::parse(name).unwrap()].model_selection(&config);
+        assert_eq!(mode("default"), ModelSelection::Auto);
+        assert_eq!(mode("automatic"), ModelSelection::Auto);
+        assert_eq!(
+            mode("latest"),
+            ModelSelection::FamilyAlias {
+                model: "haiku".into()
+            }
+        );
+        for name in ["fixed", "other"] {
+            assert!(matches!(
+                mode(name),
+                ModelSelection::ExplicitPin {
+                    starter_inherited_pin: false,
+                    ..
+                }
+            ));
+        }
+        assert!(matches!(
+            mode("starter"),
+            ModelSelection::ExplicitPin {
+                starter_inherited_pin: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn cli_profiles_round_trip_and_validate_named_runners() {
+        let mut names = BTreeSet::new();
+        for &cli in KnownCli::ALL {
+            let profile = cli.profile();
+            let id = profile.id;
+            assert!(names.insert(id));
+            if profile.binary != id {
+                assert!(names.insert(profile.binary));
+            }
+            assert_eq!(serde_json::to_value(cli).unwrap(), id);
+            assert_eq!(serde_json::from_value::<KnownCli>(id.into()).unwrap(), cli);
+            assert_eq!(KnownCli::lookup(profile.binary), Some(cli));
+            let yaml = format!("version: 1\nproviders: {{team: {{cli: {id}}}}}\nrunners: {{dev: {{provider: team}}}}\n");
+            let config = parse_config(&yaml, ConfigScope::Project).unwrap().config;
+            let mut runner = config.runners.values().next().unwrap().clone();
+            assert_eq!(runner.known_cli(&config), Some(cli));
+            let configured = config.providers.get(&runner.provider);
+            for &level in profile.efforts {
+                assert_eq!(
+                    validate_runner_effort("team", configured, &level.to_uppercase()).unwrap(),
+                    level
+                );
+            }
+            assert!(validate_runner_effort("team", configured, "unknown-tier").is_err());
+            for &family in profile.families() {
+                runner.model = Some(family.into());
+                assert_eq!(
+                    runner.model_selection(&config),
+                    ModelSelection::FamilyAlias {
+                        model: family.into()
+                    }
+                );
+            }
+        }
     }
 
     #[test]

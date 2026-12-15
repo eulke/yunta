@@ -9,6 +9,7 @@ const SEEDED_RUN_ID = process.env.YUNTA_E2E_RUN_ID ?? "";
 const SEEDED_DECISION_ID = process.env.YUNTA_E2E_DECISION_ID ?? "";
 const SEEDED_PLACE = process.env.YUNTA_E2E_PLACE ?? "";
 const SEEDED_LINES = process.env.YUNTA_E2E_LINES ?? "";
+const STUDIO_WORKFLOW = process.env.YUNTA_E2E_STUDIO_WORKFLOW ?? "";
 const SEEDED_WORKFLOW = process.env.YUNTA_E2E_WORKFLOW ?? "";
 const YUNTA_E2E_BIN = process.env.YUNTA_E2E_BIN ?? "";
 const YUNTA_E2E_SOCK = process.env.YUNTA_E2E_SOCK ?? "";
@@ -300,7 +301,7 @@ test.describe("Live Yunta Web Workspace", () => {
     page,
   }, testInfo) => {
     test.skip(
-      !LOCAL_OPEN_URL || !SEEDED_WORKFLOW || testInfo.project.name !== "chromium-desktop",
+      !LOCAL_OPEN_URL || !STUDIO_WORKFLOW || testInfo.project.name !== "chromium-desktop",
       "Desktop Workflow Studio live mutation test over local yunta open loopback",
     );
 
@@ -316,11 +317,11 @@ test.describe("Live Yunta Web Workspace", () => {
     const localOrigin = new URL(page.url()).origin;
     expect(new URL(page.url()).searchParams.has("t")).toBe(false);
 
-    await page.goto(`${localOrigin}/editor/${SEEDED_WORKFLOW}`, {
+    await page.goto(`${localOrigin}/editor/${STUDIO_WORKFLOW}`, {
       waitUntil: "networkidle",
     });
 
-    await expect(page.getByRole("heading", { name: SEEDED_WORKFLOW })).toBeVisible({
+    await expect(page.getByRole("heading", { name: STUDIO_WORKFLOW })).toBeVisible({
       timeout: 15_000,
     });
     // Wait for domain-wasm to load, nodes to measure, and initial fitView to settle inside canvas.

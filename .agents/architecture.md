@@ -6,12 +6,13 @@ Yunta separates pure workflow semantics, OS confinement, provider drivers, daemo
 
 | Crate | Owns | Depends on |
 |---|---|---|
-| `yunta-domain` | IDs, docs, YAML edits, expr, shell, policy, naming, knowledge, metrics, learning, RAG, envs, flakiness, queue, cluster, initiatives (`wasm32`) | nothing in workspace |
+| `yunta-provider-catalog` | Static CLI profiles (`wasm32`) | nothing in workspace |
+| `yunta-domain` | IDs, docs, YAML edits, expr, shell, policy, naming, knowledge, metrics, learning, RAG, envs, flakiness, queue, cluster, initiatives (`wasm32`) | `provider-catalog` |
 | `yunta-domain-wasm` | Lazy WebAssembly bindings for pure workflow check, lossless YAML edits, and workspace naming previews (`wasm32`) | `domain` |
 | `yunta-contract` | Session rules, refusals, per-node run tools, contract compiler, and schema publisher | `domain` |
 | `yunta-store` | `EventStore`/`BlobStore`, `ControlStore`/`BlobBackend`, SQLite & Postgres (`LISTEN`), SigV4 S3 blobs, projections, backups | `domain` |
 | `yunta-sandbox` | `Confinement`, macOS Seatbelt & Linux `bwrap`, probe, hardlink audit, egress proxy, redactor, process sweep, Compose envs | `domain` |
-| `yunta-providers` | Provider profiles (`claude`, `codex`, `antigravity`), skills, symlink-safe policy broker, error classifier, persistent drivers | `domain`, `sandbox` |
+| `yunta-providers` | Profile binding, skills, symlink-safe policy broker, error classifier, persistent drivers | `provider-catalog`, `domain`, `sandbox` |
 | `yunta-workspace` | Hermetic git wrapper, worktree leases, run/task/judgment trees, `--with-changes`, and `gc` | `domain`, `sandbox` |
 | `yunta-exec` | Output distillation, confined commands, 4-phase judging, and immutable-to-volatile prompt compilation | `domain`, `contract`, `sandbox`, `providers`, `workspace` |
 | `yunta-forge` | `ForgePort` trait, `GitHubForge` HTTP/ETag client, `UnconfiguredForge` fallback, and `InMemoryForge` double | nothing in workspace |

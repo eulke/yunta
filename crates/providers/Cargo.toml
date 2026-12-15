@@ -8,6 +8,7 @@ publish = false
 description = "Provider declarations and persistent bidirectional protocol drivers for Claude Code, Codex app-server, and ACP agents under OS confinement."
 
 [dependencies]
+yunta-provider-catalog.workspace = true
 agent-client-protocol.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true

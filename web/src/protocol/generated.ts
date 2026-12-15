@@ -1525,6 +1525,17 @@ export type MigrationSeverity = "blocking" | "advisory";
 
 export type ModelDiscoverySource = "live" | "observed" | "rolling_aliases" | "unavailable";
 
+export type ModelSelection = {
+  mode: "auto";
+} | {
+  mode: "family_alias";
+  model: string;
+} | {
+  mode: "explicit_pin";
+  model: string;
+  starter_inherited_pin?: boolean | undefined;
+};
+
 export type NamingContext = {
   edit_id?: string | null | undefined;
   project_slug: string;
@@ -1890,6 +1901,7 @@ export type ProviderStatusView = {
   hosts: Array<string>;
   id: string;
   loopback_ipc: boolean;
+  runner_models?: Record<string, ModelSelection> | undefined;
 };
 
 export type PublicEventRecord = {

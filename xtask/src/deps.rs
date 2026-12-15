@@ -7,12 +7,12 @@
 //! 2. Presentation crates never depend on execution/core runtime crates (`exec`,
 //!    `engine`, `store`, `providers`, `sandbox`, `workspace`, `forge`), except `yunta`
 //!    (composition root) and `yunta-bridge-github` (uses `yunta-forge` HTTP client).
-//! 3. `yunta-domain` never depends on async or I/O crates (`tokio`, `rusqlite`, `rustix`,
+//! 3. The domain and provider catalog never depend on async or I/O crates (`tokio`, `rusqlite`, `rustix`,
 //!    `reqwest`, `axum`, `sqlx`).
 //! 4. `yunta-client` depends only on `yunta-protocol` unconditionally; every transport
 //!    dependency must be optional and owned by a transport feature (`socket`, `https`).
 //! 5. Process-spawning ownership is enforced by the `command_new_outside_owner` smell.
-//! 6. Browser-capable crates (`domain`, `domain-wasm`, `protocol`, `render`, `client`)
+//! 6. Browser-capable crates (`provider-catalog`, `domain`, `domain-wasm`, `protocol`, `render`, `client`)
 //!    forbid unconditional native-only dependencies (`rusqlite`, `rustix`, `nix`, `libproc`,
 //!    `sysinfo`; optional or `cfg(unix)`-gated transport deps remain exempt).
 //! 7. `yunta` (the CLI binary) pulls `yunta-server` only under `cfg(unix)`; its Windows
@@ -34,6 +34,7 @@ use cargo_metadata::{Dependency, DependencyKind, Metadata, MetadataCommand, Node
 use crate::workspace_root;
 
 const CORE_CRATES: &[&str] = &[
+    "yunta-provider-catalog",
     "yunta-domain",
     "yunta-contract",
     "yunta-store",
@@ -75,6 +76,7 @@ const DOMAIN_FORBIDDEN_DEPS: &[&str] = &[
 ];
 
 const WASM_CRATES: &[&str] = &[
+    "yunta-provider-catalog",
     "yunta-domain",
     "yunta-domain-wasm",
     "yunta-protocol",
@@ -218,12 +220,12 @@ pub(crate) fn check_metadata(meta: &Metadata) -> Vec<String> {
             }
         }
 
-        // Rule 3: `yunta-domain` stays pure (no async runtime or I/O).
-        if pkg_name == "yunta-domain" {
+        // Rule 3: Configuration and workflow checks stay free of async runtime and I/O.
+        if matches!(pkg_name, "yunta-domain" | "yunta-provider-catalog") {
             for dep in &normal_deps {
                 if DOMAIN_FORBIDDEN_DEPS.contains(&dep.name.as_str()) {
                     violations.push(format!(
-                        "[rule 3] `yunta-domain` depends on `{}`: domain types, fold, and scheduler must stay pure without async or I/O crates",
+                        "[rule 3] `{pkg_name}` depends on `{}`: domain types, fold, and scheduler must stay pure without async or I/O crates",
                         dep.name
                     ));
                 }

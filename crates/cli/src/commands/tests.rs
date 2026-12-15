@@ -474,6 +474,7 @@ async fn doctor_checks_daemon_providers_and_config_together() {
         available: true,
         hosts: vec!["api.anthropic.com".into()],
         loopback_ipc: false,
+        runner_models: Default::default(),
     }])
     .unwrap();
     let config = serde_json::to_value(WorkflowCheckView {
@@ -540,6 +541,7 @@ async fn doctor_fails_closed_when_zero_providers_or_sandbox_unavailable_and_box_
         available: false,
         hosts: vec!["api.anthropic.com".into()],
         loopback_ipc: false,
+        runner_models: Default::default(),
     }])
     .unwrap();
     let tx_zero = RecordingTransport::with_responses(vec![
@@ -580,6 +582,7 @@ async fn doctor_fails_closed_when_zero_providers_or_sandbox_unavailable_and_box_
         available: true,
         hosts: vec!["api.anthropic.com".into()],
         loopback_ipc: false,
+        runner_models: Default::default(),
     }])
     .unwrap();
     let tx_nobox = RecordingTransport::with_responses(vec![

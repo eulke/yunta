@@ -134,6 +134,12 @@ pub struct ProxyStats {
     pub denied_requests: u64,
 }
 
+/// HTTP clients encode the session proxy URL credentials in Basic headers.
+/// Treat this value as a secret anywhere a client can print request headers.
+pub fn basic_proxy_credential(token: &str) -> String {
+    base64::engine::general_purpose::STANDARD.encode(format!("yunta:{token}"))
+}
+
 /// Validates a `Proxy-Authorization` header against the expected session `token`
 /// using constant-time byte comparison (`subtle::ConstantTimeEq`).
 pub fn check_proxy_auth(header: Option<&str>, expected_token: &str) -> bool {
@@ -1422,10 +1428,7 @@ mod tests {
 
     #[test]
     fn proxy_auth_verifies_basic_and_bearer_tokens_in_constant_time() {
-        let basic = format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode("yunta:secret-tok")
-        );
+        let basic = format!("Basic {}", basic_proxy_credential("secret-tok"));
         assert!(check_proxy_auth(Some(&basic), "secret-tok"));
         assert!(check_proxy_auth(Some("Bearer secret-tok"), "secret-tok"));
         assert!(!check_proxy_auth(Some(&basic), "wrong-tok"));

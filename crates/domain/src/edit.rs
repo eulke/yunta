@@ -94,6 +94,12 @@ pub const PRIOR_STARTER_PINNED_MODELS: &[&str] = &[
     "gemini-2.5-flash",
 ];
 
+/// Only exact matches qualify for the optional starter migration.
+#[must_use]
+pub fn starter_inherited_pin(model: &str) -> bool {
+    PRIOR_STARTER_PINNED_MODELS.contains(&model.trim())
+}
+
 /// Inspects a config YAML document and returns sorted `(runner_name, pinned_model)` pairs
 /// whose `model:` matches strictly one of [`PRIOR_STARTER_PINNED_MODELS`].
 ///
@@ -124,7 +130,7 @@ pub fn detect_prior_starter_pinned_models(source: &str) -> Vec<(String, String)>
             continue;
         };
         let trimmed = model_str.trim();
-        if PRIOR_STARTER_PINNED_MODELS.contains(&trimmed) {
+        if starter_inherited_pin(trimmed) {
             matches.push((runner_name.clone(), trimmed.to_string()));
         }
     }
@@ -132,7 +138,8 @@ pub fn detect_prior_starter_pinned_models(source: &str) -> Vec<(String, String)>
     matches
 }
 
-/// Removes the `model:` key from each listed runner under `runners:` in `source` using
+/// Switches matching starter pins to automatic selection, keeping an explicit
+/// `auto` scalar when a comment belongs to the entry. Uses
 /// lossless `yaml-edit` CST mutation, preserving comments, blank lines, quote style,
 /// `effort`, `fallback`, `commands`, `permissions`, and key order.
 pub fn migrate_config_remove_pinned_models(
@@ -160,8 +167,19 @@ pub fn migrate_config_remove_pinned_models(
 
     for runner in runner_names {
         if let Some(runner_map) = runners_map.get_mapping(*runner) {
-            if runner_map.contains_key("model") {
-                runner_map.remove("model");
+            if runner_map
+                .get("model")
+                .and_then(|value| value.as_scalar().map(|s| s.as_string()))
+                .is_some_and(|model| starter_inherited_pin(&model))
+            {
+                if let Some(entry) = runner_map
+                    .find_entry_by_key("model")
+                    .filter(|entry| entry.to_string().contains('#'))
+                {
+                    entry.set_value("auto", false);
+                } else {
+                    runner_map.remove("model");
+                }
             }
         }
     }
@@ -1193,7 +1211,7 @@ runners:
     fallback: [reviewer]
   triage:
     provider: claude
-    model: claude-haiku-4-5
+    model: claude-haiku-4-5 # Keep the deployment note
     effort: low
   reviewer:
     provider: codex
@@ -1218,7 +1236,11 @@ permissions:
         // Custom user pin must NEVER be flagged.
         assert!(!detected.iter().any(|(name, _)| name == "custom"));
 
-        let names: Vec<&str> = detected.iter().map(|(n, _)| n.as_str()).collect();
+        let names: Vec<&str> = detected
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .chain(["custom"])
+            .collect();
         let migrated = migrate_config_remove_pinned_models(cfg, &names).expect("migrate");
         let expected = r#"# Team header comment
 version: 1
@@ -1234,6 +1256,7 @@ runners:
     fallback: [reviewer]
   triage:
     provider: claude
+    model: auto # Keep the deployment note
     effort: low
   reviewer:
     provider: codex

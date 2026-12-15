@@ -356,10 +356,12 @@ impl WorkflowStore {
         }
         let detected_providers =
             probe_installed_providers(provider_search_path, &self.project_root);
-        let primary_provider = detected_providers
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "claude".to_string());
+        let primary_provider = detected_providers.first().cloned().unwrap_or_else(|| {
+            yunta_domain::config::KnownCli::DEFAULT
+                .profile()
+                .id
+                .to_string()
+        });
         let secondary_provider = detected_providers.get(1).cloned();
         let reviewer_alt_provider = secondary_provider.as_deref().unwrap_or(&primary_provider);
         let test_command = detect_project_test_command(&self.project_root);
@@ -1391,6 +1393,11 @@ fn render_starter_config(
         permissions: Option<StarterPermissions>,
     }
 
+    let effort = |level| {
+        yunta_domain::config::KnownCli::lookup(primary_provider)
+            .filter(|cli| cli.profile().efforts.contains(&level))
+            .map(|_| level)
+    };
     let doc = StarterConfig {
         version: 1,
         runners: StarterRunners {
@@ -1408,11 +1415,11 @@ fn render_starter_config(
             },
             triage: StarterRunner {
                 provider: primary_provider,
-                effort: Some("low"),
+                effort: effort("low"),
             },
             fixer: StarterRunner {
                 provider: primary_provider,
-                effort: Some("medium"),
+                effort: effort("medium"),
             },
         },
         commands: StarterCommands {

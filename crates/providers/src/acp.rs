@@ -314,7 +314,7 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
     let materialized = materialize_skills(&spec.session_dir, spec.provider.skills, &spec.skills)?;
 
     let mut args = spec.provider.default_args.clone();
-    if spec.provider.id == "antigravity" || spec.provider.binary == "agy" {
+    if spec.provider.skills == crate::declaration::SkillDelivery::AcpAddDir {
         if !spec.load_person_config {
             args.push("--include-default-customizations=false".to_string());
         }

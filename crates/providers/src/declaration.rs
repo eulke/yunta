@@ -10,43 +10,9 @@ use std::path::{Path, PathBuf};
 
 use semver::{Comparator, Op, Prerelease, VersionReq};
 use serde::{Deserialize, Serialize};
+use yunta_domain::config::KnownCli;
 
-/// Protocol family spoken by a provider driver.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ProviderKind {
-    /// Claude Code CLI bidirectional `stream-json` control protocol.
-    Claude,
-    /// Codex CLI bidirectional JSON-RPC `app-server --stdio` protocol.
-    Codex,
-    /// Agent Client Protocol (ACP) JSON-RPC 2.0 over stdio (Antigravity and compatible agents).
-    Acp,
-}
-
-impl ProviderKind {
-    /// Canonical lowercase name of this provider protocol.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::Acp => "acp",
-        }
-    }
-}
-
-/// How Yunta delivers workflow skills (`loads: run`) to a provider session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SkillDelivery {
-    /// Claude Code `--plugin-dir <dir>` with `.claude-plugin/plugin.json` and `skills/<name>/SKILL.md`.
-    PluginDir,
-    /// Codex app-server `skills/extraRoots/set` RPC pointing to a session-local skill root.
-    AppServerRoots,
-    /// Antigravity ACP `--add-dir <dir>` containing `.agents/skills/<name>/SKILL.md`.
-    AcpAddDir,
-    /// Fallback for providers without native skill roots: appended to the system prompt.
-    PromptFallback,
-}
+pub use yunta_provider_catalog::{ProviderKind, SkillDelivery};
 
 /// Capabilities reported by a provider driver for a live session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -71,7 +37,10 @@ pub struct DegradedCapability {
 /// Declarative provider specification driving confinement and session launch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderDeclaration {
-    /// Stable provider identifier (`claude`, `codex`, `antigravity`, or custom ACP agent name).
+    /// The built-in profile that grants default hosts. Custom ACP has no such grants.
+    #[serde(default)]
+    pub builtin: Option<KnownCli>,
+    /// Canonical built-in identifier or custom ACP agent name.
     pub id: String,
     /// Protocol driver kind.
     pub kind: ProviderKind,
@@ -98,6 +67,11 @@ pub struct ProviderDeclaration {
 }
 
 impl ProviderDeclaration {
+    /// Read-only paths hidden from sessions that load only workflow skills.
+    pub fn personal_paths(&self) -> &'static [&'static str] {
+        self.builtin.map_or(&[], |cli| cli.profile().personal)
+    }
+
     /// Returns the `$HOME`-relative directory paths from [`Self::state`] that should exist
     /// on the host before launching Linux `bwrap` so writable bind mounts do not vanish into
     /// ephemeral `--tmpfs $HOME`. Omits wildcard patterns (such as `.claude.json.tmp.*`) and
@@ -140,142 +114,99 @@ fn is_file_state_entry(entry: &str) -> bool {
         })
 }
 
-/// Built-in declaration for Anthropic Claude Code (`claude`).
-pub fn claude_declaration() -> ProviderDeclaration {
-    #[cfg(target_os = "macos")]
-    let readable = vec![
-        ".claude".to_string(),
-        "Library/Keychains".to_string(),
-        "Library/Preferences/com.apple.security.plist".to_string(),
-    ];
-    #[cfg(not(target_os = "macos"))]
-    let readable = vec![".claude".to_string()];
-    ProviderDeclaration {
-        id: "claude".to_string(),
-        kind: ProviderKind::Claude,
-        binary: "claude".to_string(),
-        default_args: Vec::new(),
-        versions: min_version_req(2, 1, 0),
-        hosts: vec![
-            "api.anthropic.com".to_string(),
-            "console.anthropic.com".to_string(),
-            "platform.claude.com".to_string(),
-        ],
-        state: vec![
-            ".claude/projects".to_string(),
-            ".claude/debug".to_string(),
-            ".claude/todos".to_string(),
-            ".claude/session-env".to_string(),
-            ".claude/.credentials.json".to_string(),
-            ".claude.json".to_string(),
-            ".claude.json.tmp.*".to_string(),
-        ],
-        readable,
-        protected: vec![".claude/settings.json".to_string()],
-        skills: SkillDelivery::PluginDir,
-        loopback_ipc: false,
-        terminal: false,
+impl ProviderDeclaration {
+    /// A custom command does not inherit a similarly named CLI's permissions.
+    pub fn custom_acp(id: &str) -> Self {
+        Self {
+            builtin: None,
+            id: id.to_string(),
+            kind: ProviderKind::Acp,
+            binary: String::new(),
+            default_args: Vec::new(),
+            versions: VersionReq::STAR,
+            hosts: Vec::new(),
+            state: Vec::new(),
+            readable: Vec::new(),
+            protected: Vec::new(),
+            skills: SkillDelivery::PromptFallback,
+            loopback_ipc: false,
+            terminal: false,
+        }
+    }
+
+    /// Bind the same configured executable and egress hosts for status and launch.
+    pub fn resolve(id: &str, configured: Option<&yunta_domain::config::ProviderConfig>) -> Self {
+        let Some(config) = configured else {
+            return KnownCli::lookup(id).unwrap_or(KnownCli::DEFAULT).into();
+        };
+        let mut decl = config
+            .cli
+            .map(Self::from)
+            .unwrap_or_else(|| Self::custom_acp(id));
+        if let Some(program) = config
+            .launch_command()
+            .first()
+            .filter(|s| !s.trim().is_empty())
+        {
+            decl.binary.clone_from(program);
+        }
+        for host in &config.hosts {
+            if !decl.hosts.contains(host) {
+                decl.hosts.push(host.clone());
+            }
+        }
+        decl
     }
 }
 
-/// Built-in declaration for OpenAI Codex CLI (`codex app-server --stdio`).
-pub fn codex_declaration() -> ProviderDeclaration {
-    #[cfg(target_os = "macos")]
-    let readable = vec![
-        ".codex".to_string(),
-        "Library/Keychains".to_string(),
-        "Library/Preferences/com.apple.security.plist".to_string(),
-    ];
-    #[cfg(not(target_os = "macos"))]
-    let readable = vec![".codex".to_string()];
-    ProviderDeclaration {
-        id: "codex".to_string(),
-        kind: ProviderKind::Codex,
-        binary: "codex".to_string(),
-        default_args: Vec::new(),
-        versions: min_version_req(0, 115, 0),
-        hosts: vec![
-            "chatgpt.com".to_string(),
-            "api.openai.com".to_string(),
-            "auth.openai.com".to_string(),
-        ],
-        state: vec![".codex".to_string()],
-        readable,
-        protected: vec![
-            ".codex/skills".to_string(),
-            ".codex/config.toml".to_string(),
-            ".codex/hooks.json".to_string(),
-            ".codex/packages".to_string(),
-        ],
-        skills: SkillDelivery::AppServerRoots,
-        loopback_ipc: false,
-        terminal: false,
+fn owned(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| (*value).to_string()).collect()
+}
+
+impl From<KnownCli> for ProviderDeclaration {
+    fn from(cli: KnownCli) -> Self {
+        let profile = cli.profile();
+        let (major, minor, patch) = profile.minimum_version;
+        let mut readable = owned(profile.readable);
+        if cfg!(target_os = "macos") {
+            if profile.keychain {
+                readable.push("Library/Keychains".to_string());
+                readable.push("Library/Preferences/com.apple.security.plist".to_string());
+            }
+            readable.extend(owned(profile.mac_readable));
+        }
+        let mut protected = owned(profile.protected);
+        protected.extend(owned(profile.personal));
+        Self {
+            builtin: Some(cli),
+            id: profile.id.to_string(),
+            binary: profile.binary.to_string(),
+            kind: profile.kind,
+            default_args: owned(profile.args),
+            versions: min_version_req(major, minor, patch),
+            hosts: owned(profile.hosts),
+            state: owned(profile.state),
+            readable,
+            protected,
+            skills: profile.skills,
+            loopback_ipc: profile.loopback_ipc,
+            terminal: false,
+        }
     }
 }
 
-/// Built-in declaration for Antigravity ACP (`agy acp`).
-pub fn antigravity_declaration() -> ProviderDeclaration {
-    #[cfg(target_os = "macos")]
-    let readable = vec![
-        ".config/antigravity".to_string(),
-        ".gemini".to_string(),
-        ".antigravity".to_string(),
-        "Library/Keychains".to_string(),
-        "Library/Preferences/com.apple.security.plist".to_string(),
-        "Library/Application Support/Antigravity".to_string(),
-    ];
-    #[cfg(not(target_os = "macos"))]
-    let readable = vec![
-        ".config/antigravity".to_string(),
-        ".gemini".to_string(),
-        ".antigravity".to_string(),
-    ];
-    ProviderDeclaration {
-        id: "antigravity".to_string(),
-        kind: ProviderKind::Acp,
-        binary: "agy".to_string(),
-        default_args: vec!["acp".to_string()],
-        versions: min_version_req(1, 0, 0),
-        hosts: vec![
-            "daily-cloudcode-pa.googleapis.com".to_string(),
-            "oauth2.googleapis.com".to_string(),
-            "cloudcode-pa.googleapis.com".to_string(),
-        ],
-        state: vec![
-            ".config/antigravity".to_string(),
-            ".cache/antigravity".to_string(),
-            ".antigravity".to_string(),
-            ".gemini/antigravity".to_string(),
-            ".gemini/antigravity-cli".to_string(),
-        ],
-        readable,
-        protected: vec![
-            ".gemini/antigravity-cli/settings.json".to_string(),
-            ".gemini/antigravity-cli/skills".to_string(),
-        ],
-        skills: SkillDelivery::AcpAddDir,
-        loopback_ipc: true,
-        terminal: false,
-    }
-}
-
-/// Returns all built-in provider declarations.
+/// Returns all built-in provider declarations in configuration order.
 pub fn builtin_declarations() -> Vec<ProviderDeclaration> {
-    vec![
-        claude_declaration(),
-        codex_declaration(),
-        antigravity_declaration(),
-    ]
+    KnownCli::ALL
+        .iter()
+        .copied()
+        .map(ProviderDeclaration::from)
+        .collect()
 }
 
-/// Looks up a built-in provider declaration by canonical id (`claude`, `codex`, `antigravity`).
+/// Resolve a canonical name or executable alias.
 pub fn declaration_for(id: &str) -> Option<ProviderDeclaration> {
-    match id {
-        "claude" => Some(claude_declaration()),
-        "codex" => Some(codex_declaration()),
-        "antigravity" | "agy" => Some(antigravity_declaration()),
-        _ => None,
-    }
+    KnownCli::lookup(id).map(ProviderDeclaration::from)
 }
 
 fn min_version_req(major: u64, minor: u64, patch: u64) -> VersionReq {
@@ -317,6 +248,26 @@ pub fn expand_home_paths(home: &Path, entries: &[String]) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runtime lookup and passive discovery consume every registered CLI.
+    /// Reached by: `crates/providers/catalog/src/lib.rs`, `crates/providers/src/discovery.rs`
+    #[test]
+    fn registry_binds_every_profile_to_a_unique_declaration() {
+        let declarations = builtin_declarations();
+        assert_eq!(declarations.len(), KnownCli::ALL.len());
+        for (&cli, decl) in KnownCli::ALL.iter().zip(&declarations) {
+            let profile = cli.profile();
+            assert_eq!(decl.builtin, Some(cli));
+            assert_eq!(decl.id, profile.id);
+            assert_eq!(decl.binary, profile.binary);
+            for name in [profile.id, profile.binary] {
+                assert_eq!(declaration_for(name).as_ref(), Some(decl));
+            }
+            let catalog = crate::discovery::passive_catalog(Some(cli), (None, Vec::new()));
+            assert_eq!(catalog.models, profile.families());
+        }
+        assert!(declaration_for("unregistered").is_none());
+    }
 
     #[test]
     fn builtin_declarations_match_minimal_host_and_ipc_contracts() {

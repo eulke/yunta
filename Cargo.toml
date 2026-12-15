@@ -6,6 +6,7 @@ members = [
     "crates/contract",
     "crates/store",
     "crates/sandbox",
+    "crates/providers/catalog",
     "crates/providers",
     "crates/workspace",
     "crates/exec",
@@ -33,6 +34,7 @@ default-members = [
     "crates/contract",
     "crates/store",
     "crates/sandbox",
+    "crates/providers/catalog",
     "crates/providers",
     "crates/workspace",
     "crates/exec",
@@ -68,6 +70,7 @@ yunta-domain = { path = "crates/domain" }
 yunta-contract = { path = "crates/contract" }
 yunta-store = { path = "crates/store" }
 yunta-sandbox = { path = "crates/sandbox" }
+yunta-provider-catalog = { path = "crates/providers/catalog" }
 yunta-providers = { path = "crates/providers" }
 yunta-workspace = { path = "crates/workspace" }
 yunta-exec = { path = "crates/exec" }

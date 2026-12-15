@@ -2,7 +2,7 @@
 //! steering, event stream, and browser open handlers.
 
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Write};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -106,6 +106,12 @@ pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput
                         1
                     };
                     return CliOutput::err(rendered, code);
+                }
+                if !preflight.warnings.is_empty() && !ctx.flags.json && !ctx.flags.tsv {
+                    // RunStart can block on execution, so show advisories before invoking it.
+                    let report = ctx.draw(&yunta_render::views::render_preflight(&preflight), true);
+                    // best-effort: a closed diagnostics stream does not prevent startup.
+                    let _ = io::stderr().write_all(report.as_bytes());
                 }
             }
         }

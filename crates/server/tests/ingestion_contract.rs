@@ -116,6 +116,79 @@ async fn setup_server() -> (TempDir, Arc<Dispatcher>, RemoteServer, String, Stri
     (tmp, dispatcher, server, endpoint, admin_tok)
 }
 
+/// Reached by: `crates/engine/src/engine.rs`, `crates/domain/src/scheduler.rs`
+#[tokio::test]
+async fn mapped_work_item_inputs_are_validated_before_starting_a_run() {
+    let (_tmp, dispatcher, _server, _, _) = setup_server().await;
+    let engine = dispatcher.engine();
+    std::fs::write(
+        engine.project_root().join(".yunta/workflows/review.yaml"),
+        r#"version: 1
+inputs: {review: {type: bool, default: true}}
+nodes:
+  approve:
+    kind: gate
+    when: inputs.review
+    options: [{id: approve, label: Approve}]
+"#,
+    )
+    .unwrap();
+    let mut params = IngestionSubmitParams {
+        envelope: WorkItemEnvelope {
+            source: WorkItemSource::Github,
+            external_id: "acme/app#1".into(),
+            fingerprint: WorkItemEnvelope::github_fingerprint("acme", "app", 1),
+            idempotency_key: "review-1".into(),
+            target: WorkItemTarget {
+                project_id: "default".into(),
+                workflow: "review".into(),
+                priority: WorkItemPriority::Normal,
+            },
+            trigger_actor: WorkItemTriggerActor {
+                external_account_id: "alice".into(),
+            },
+            content_trust: ContentTrust::Internal,
+            payload: WorkItemPayload {
+                title: "invalid".into(),
+                body_markdown: String::new(),
+                issue_type: None,
+                labels: Vec::new(),
+                acceptance_criteria: Vec::new(),
+                artifacts: Vec::new(),
+            },
+            callback: None,
+        },
+        cooldown_ms: None,
+    };
+    let route = yunta_engine::engine::ResolvedIngestionRoute {
+        project_id: "default".into(),
+        workflow: "review".into(),
+        input_map: [("review".into(), "payload.title".into())].into(),
+    };
+    let submit = |params: IngestionSubmitParams| {
+        let route = route.clone();
+        async move {
+            engine
+                .ingest_work_item_with_resolved_route(
+                    &params,
+                    None,
+                    yunta_domain::event::Actor::engine(),
+                    None,
+                    Some(route),
+                    None,
+                    false,
+                )
+                .await
+        }
+    };
+    let err = submit(params.clone()).await.unwrap_err();
+    assert_eq!(err.rule.as_deref(), Some("invalid_input"), "{err:?}");
+    params.envelope.payload.title = "true".into();
+    let (started, _) = submit(params).await.unwrap();
+    let events = engine.events_for_run(&started.run_id.unwrap()).unwrap();
+    assert!(events.iter().any(|ev| matches!(&ev.body, EventBody::DecisionOpened { node, .. } if node.as_str() == "approve")));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fifty_concurrent_webhooks_meet_150ms_p95_budget_and_deduplicate() {
     let (_tmp, dispatcher, _server, endpoint, token) = setup_server().await;

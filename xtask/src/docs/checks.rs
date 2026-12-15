@@ -418,9 +418,7 @@ fn members(repo: &Repo) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
     let mut manifests: Vec<(String, Vec<String>)> = Vec::new();
     for path in repo.tracked().iter().filter(|path| {
         path.as_str() == "xtask/Cargo.toml"
-            || (path.starts_with("crates/")
-                && path.ends_with("/Cargo.toml")
-                && path.matches('/').count() == 2)
+            || (path.starts_with("crates/") && path.ends_with("/Cargo.toml"))
     }) {
         let raw = repo.read(path)?;
         let parsed: CrateManifest =
@@ -493,10 +491,11 @@ fn crate_roots(repo: &Repo) -> Vec<&str> {
                 && !tracked
                     .iter()
                     .any(|other| *other == path.replace("main.rs", "lib.rs"));
-            let depth = if path.starts_with("xtask/") { 2 } else { 3 };
-            (path.starts_with("crates/") || path.starts_with("xtask/"))
-                && path.matches('/').count() == depth
-                && (lib || main)
+            (lib || main)
+                && (path.starts_with("crates/") || path.starts_with("xtask/"))
+                && path
+                    .rsplit_once("/src/")
+                    .is_some_and(|(dir, _)| repo.tracks(&format!("{dir}/Cargo.toml")))
         })
         .collect()
 }

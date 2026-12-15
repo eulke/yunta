@@ -2,7 +2,7 @@
 //!
 //! Its map:
 //!
-//! - `declaration`: Declarative [`declaration::ProviderDeclaration`] profiles for Claude Code, Codex, and Antigravity ACP.
+//! - `declaration`: Declarative [`declaration::ProviderDeclaration`] profiles bound to the built-in CLI registry.
 //! - `discovery`: Confined Codex model catalog discovery, passive ACP/Claude model caches, and provider binary canonicalization.
 //! - `port`: [`port::ProviderRuntime`], [`port::Session`], [`port::SessionEvent`], [`port::PolicyBroker`], and error classification.
 //! - `skills`: Session-scoped skill materialization (`loads: run`) and symlink-safe write-target checks.

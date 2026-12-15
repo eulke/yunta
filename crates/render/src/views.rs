@@ -1362,10 +1362,32 @@ pub fn render_provider_list(providers: &[ProviderStatusView]) -> Document {
     if providers.is_empty() {
         return titled_doc("Providers").with(prose("No providers configured."));
     }
-    titled_doc("Providers").with(provider_status_table(providers))
+    provider_status_blocks(providers)
+        .into_iter()
+        .fold(titled_doc("Providers"), Document::with)
 }
 
-pub(crate) fn provider_status_table(providers: &[ProviderStatusView]) -> Block {
+pub(crate) fn provider_status_blocks(providers: &[ProviderStatusView]) -> Vec<Block> {
+    use yunta_domain::config::ModelSelection;
+    let mut blocks = vec![provider_status_table(providers)];
+    for provider in providers {
+        for (runner, selection) in &provider.runner_models {
+            let description = match selection {
+                ModelSelection::Auto => "auto (provider default)".to_string(),
+                ModelSelection::FamilyAlias { model } => format!("{model} (latest in family)"),
+                ModelSelection::ExplicitPin {
+                    model,
+                    starter_inherited_pin: true,
+                } => format!("{model} (fixed pin matching a starter template)"),
+                ModelSelection::ExplicitPin { model, .. } => format!("{model} (fixed pin)"),
+            };
+            blocks.push(prose(format!("{runner} on {}: {description}", provider.id)));
+        }
+    }
+    blocks
+}
+
+fn provider_status_table(providers: &[ProviderStatusView]) -> Block {
     let rows = providers
         .iter()
         .map(|p| {

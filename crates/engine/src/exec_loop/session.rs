@@ -829,7 +829,8 @@ impl OpenTaskSession {
                         let trimmed = model.trim();
                         if !trimmed.is_empty() {
                             engine.record_observed_provider_models(
-                                self.provider_id.as_str(),
+                                &self.inv.state.config,
+                                &self.provider_id,
                                 Some(trimmed),
                                 self.is_auto_model,
                                 &[],
@@ -1500,7 +1501,35 @@ pub(crate) async fn run_confined_session(
             // Wire callbacks for all 17 run tools against live engine state.
             let engine_ref = engine.runtime_handle();
             let run_id_ev = inv.run_id.clone();
+            let session_plan = inv.checked.clone();
             let append_event = Arc::new(move |body: EventBody| {
+                if let EventBody::DecisionOpened {
+                    decision_kind: yunta_domain::event::DecisionKind::Reopen,
+                    node,
+                    menu,
+                    ..
+                } = &body
+                {
+                    let events = engine_ref
+                        .events_for_run(&run_id_ev)
+                        .map_err(|e| e.to_string())?;
+                    let state = events
+                        .iter()
+                        .fold(RunState::default(), yunta_domain::fold::fold);
+                    // A reopen request places the proposed answer before the keep choice.
+                    if !menu.first().is_some_and(|target| {
+                        yunta_domain::scheduler::may_request_reopen(
+                            &state,
+                            &session_plan,
+                            node,
+                            &target.id,
+                        )
+                    }) {
+                        return Err(
+                            "the current workflow does not offer this reopen choice".to_string()
+                        );
+                    }
+                }
                 engine_ref
                     .append_next_event(&run_id_ev, Actor::engine(), body)
                     .map_err(|e| e.to_string())
@@ -1972,6 +2001,10 @@ pub(crate) async fn run_confined_session(
                     session_secret_vals.push(jwt.clone());
                 }
             }
+            // Both the loopback proxy and the Unix socket helper put this password in URLs.
+            let proxy_token = format!("px-{}-{runner_idx}", session_id.as_str());
+            session_secret_vals.push(yunta_sandbox::proxy::basic_proxy_credential(&proxy_token));
+            session_secret_vals.push(proxy_token.clone());
             let session_redactor = yunta_sandbox::env::SecretRedactor::with_patterns(
                 session_secret_vals,
                 redaction_patterns,
@@ -1985,7 +2018,7 @@ pub(crate) async fn run_confined_session(
             }
             let proxy = bind_session_proxy_with_policy_and_extra_private(
                 &sess_dir,
-                format!("px-{}-{runner_idx}", session_id.as_str()),
+                proxy_token,
                 Some(&runner.declaration),
                 inv.network.as_ref(),
                 &proxy_config,
@@ -2190,7 +2223,8 @@ pub(crate) async fn run_confined_session(
                 .filter(|m| !m.is_empty());
             let observed_available_models = session.control.observed_available_models();
             engine.record_observed_provider_models(
-                runner.provider_id.as_str(),
+                &inv.state.config,
+                &runner.provider_id,
                 initial_resolved_model.as_deref(),
                 runner.model.is_none(),
                 &observed_available_models,
