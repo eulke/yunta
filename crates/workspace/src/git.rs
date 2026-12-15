@@ -620,7 +620,7 @@ impl HermeticGit {
         }
         // Check the exact staged patch, including files left untracked by
         // the mixed reset after a rename conflict or an interrupted repair.
-        if repairing_integration && self.staged_conflict_markers(tree)? {
+        if repairing_integration && self.conflict_markers(tree, None)? {
             self.run(tree, &["reset", "--mixed", "HEAD"])?;
             return Err(WorkspaceError::ConflictMarkers);
         }
@@ -631,21 +631,27 @@ impl HermeticGit {
 
     /// Check only new conflict markers with Git's current marker size rules.
     /// Whitespace policy belongs to the project's declared checks.
-    fn staged_conflict_markers(&self, tree: &Path) -> Result<bool, WorkspaceError> {
-        match self.run(
-            tree,
-            &[
-                "-c",
-                "core.whitespace=-trailing-space,-space-before-tab",
-                "diff",
-                "--cached",
-                "--check",
-                "--no-ext-diff",
-                "--no-textconv",
-                "HEAD",
-                "--",
-            ],
-        ) {
+    /// Check a single unmerged worktree path or the entire staged repair.
+    pub(crate) fn conflict_markers(
+        &self,
+        tree: &Path,
+        unmerged: Option<&str>,
+    ) -> Result<bool, WorkspaceError> {
+        let mut args = vec![
+            "--literal-pathspecs",
+            "-c",
+            "core.whitespace=-trailing-space,-space-before-tab",
+            "diff",
+            "--check",
+            "--no-ext-diff",
+            "--no-textconv",
+        ];
+        if unmerged.is_none() {
+            args.push("--cached");
+        }
+        args.extend(["HEAD", "--"]);
+        args.extend(unmerged);
+        match self.run(tree, &args) {
             Ok(_) => Ok(false),
             Err(WorkspaceError::GitFailed { code: Some(2), .. }) => Ok(true),
             Err(err) => Err(err),

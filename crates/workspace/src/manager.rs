@@ -383,6 +383,22 @@ impl WorkspaceManager {
                 }
             }
         }
+        // A binary or modify/delete conflict can leave a single side in the
+        // worktree. Keep the Git stages until an operator records a resolution.
+        let unresolved = self.git.run(
+            tree,
+            &["diff", "--name-only", "--diff-filter=U", "-z", "--"],
+        )?;
+        for path in unresolved.stdout.split_terminator('\0') {
+            if path.contains(char::REPLACEMENT_CHARACTER)
+                || !self.git.conflict_markers(tree, Some(path))?
+            {
+                let label = tree.file_name().unwrap_or_default().to_string_lossy();
+                return Err(WorkspaceError::InvalidInput(format!(
+                    "resolve and stage the conflict in task worktree {label} before resuming: {path:?}"
+                )));
+            }
+        }
         self.git.run(tree, &["reset", "--mixed", base])?;
         Ok(())
     }
@@ -1336,6 +1352,36 @@ mod tests {
         std::fs::write(repo.join("hello.txt"), "base\n").unwrap();
         git.commit_all(&repo, "initial").unwrap();
         (dir, repo)
+    }
+
+    #[test]
+    fn binary_and_delete_conflicts_keep_both_index_stages_until_explicit_resolution() {
+        let (dir, repo) = init_temp_repo();
+        let wm = WorkspaceManager::new(repo.clone(), dir.path().join("trees")).unwrap();
+        let from = wm.git.rev_parse(&repo, "HEAD").unwrap();
+        let tree = wm.prepare_task_tree("run", "task", &from).unwrap();
+        std::fs::write(tree.join("hello.txt"), "edited\n").unwrap();
+        std::fs::write(tree.join("asset"), b"\0task").unwrap();
+        let commit = wm.git.commit_all(&tree, "Task edits").unwrap().unwrap();
+        wm.git.run(&tree, &["reset", "--mixed", &from]).unwrap();
+        std::fs::remove_file(repo.join("hello.txt")).unwrap();
+        std::fs::write(repo.join("asset"), b"\0sibling").unwrap();
+        let base = wm.git.commit_all(&repo, "Sibling edits").unwrap().unwrap();
+        let resume = || wm.resume_task_repair("run", "task", &from, &commit, &base);
+        for _ in 0..2 {
+            assert!(resume().is_err());
+            let unmerged = wm.git.run(&tree, &["ls-files", "-u"]).unwrap().stdout;
+            assert!(unmerged.contains("hello.txt"));
+            assert_eq!(unmerged.matches("asset").count(), 2);
+            assert_eq!(wm.git.rev_parse(&tree, "MERGE_HEAD").unwrap(), base);
+        }
+        wm.git.run(&tree, &["add", "asset"]).unwrap();
+        assert!(resume().is_err());
+        wm.git.run(&tree, &["rm", "-f", "hello.txt"]).unwrap();
+        assert_eq!(resume().unwrap(), tree);
+        assert_eq!(std::fs::read(tree.join("asset")).unwrap(), b"\0task");
+        assert!(!tree.join("hello.txt").exists());
+        assert_eq!(wm.git.rev_parse(&tree, "HEAD").unwrap(), base);
     }
 
     #[test]
