@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Learn from work that keeps repeating · Yunta</title>
+  <link rel="stylesheet" href="../manual.css">
+  <script defer src="../search.js"></script>
+  <script defer src="../manual.js"></script>
+</head>
+<body data-root="../" class="guide">
+  <a class="skip" href="#content">Skip to content</a>
+  <header><div class="bar">
+    <button id="menu" aria-expanded="false" aria-controls="topics">Menu</button>
+    <a class="brand" href="../index.html">Yunta <span>Manual</span></a>
+    <div role="search">
+      <input type="search" placeholder="Search the manual" aria-label="Search the manual" aria-controls="results" autocomplete="off">
+      <div id="results" hidden></div>
+    </div>
+    <a class="repo" href="https://github.com/eulke/yunta">GitHub ↗</a>
+  </div></header>
+  <div class="layout">
+    <nav id="topics" aria-label="Manual"><a href="../index.html">Overview</a><p>Start with a request</p><a href="../concepts.html">Why the engine owns the workflow</a><a href="../guides/bridges.html">Start in GitHub, Jira or Slack</a><a href="../example.html">From a failed check to review</a><a href="../tutorial.html">Your first local run</a><p>Build your own flow</p><a href="../guides/configure.html">Install and configure Yunta</a><a href="../gallery.html">Workflow gallery</a><a href="../guides/writing-workflows.html">Write and test a workflow</a><a href="../guides/writing-packs.html">Share a workflow pack</a><a href="../guides/workspace-and-knowledge.html">Name branches and worktrees</a><p>Review and improve</p><a href="../guides/web.html">Review in the browser</a><a href="../guides/tui.html">Work in the terminal</a><a href="../guides/desktop.html">Use the desktop app</a><a href="../guides/knowledge-sources.html">Give agents the right knowledge</a><a aria-current="page" href="../guides/learning.html">Learn from repeated work</a><a href="../guides/metrics-rag-and-learning.html">Read metrics and manage storage</a><p>Run Yunta for a team</p><a href="../guides/server.html">Connect a team server</a><a href="../guides/organizations.html">Set organization policy</a><a href="../guides/ingestion-and-adoption.html">Route incoming work safely</a><a href="../guides/environments-and-merge-queue.html">Test and queue a pull request</a><a href="../guides/cluster-and-initiatives.html">Coordinate workers and repositories</a><a href="../guides/recovery.html">Recover a run or a workspace</a><p>Technical reference</p><a href="../reference/language.html">Workflow language and replay</a><a href="../reference/protocol.html">Protocol, CLI and MCP</a><a href="../explanation/security-and-sessions.html">Sandbox and provider sessions</a><a href="../compatibility.html">Compatibility</a><a href="../roadmap.html">Capabilities and scope</a></nav>
+    <main id="content" tabindex="-1">
+      <div class="eyebrow">Review and improve</div>
+      <h1 id="learn-from-work-that-keeps-repeating">Learn from work that keeps repeating</h1>
+<p>Every time a shipping rule changes, a reviewer has to add the same missing boundary test. How do you turn that extra work into something the next agent can use?</p>
+<p>Yunta records outcomes, groups similar signals and can open a draft pull request. Your team investigates the cause, decides what to change and checks whether later runs improve. The knowledge lives in files and services you control. The model's weights stay unchanged.</p>
+<p><a href="../assets/cycle.svg"><img src="../assets/cycle.svg" alt="From knowledge to a run, outcome signals, a learning check, human review and a refreshed source for the next run."></a></p>
+<h2 id="find-recurring-signals">Find recurring signals</h2>
+<p>When policy permits, Yunta records a signal when a run finishes or closes. The merge queue can also record a clean merge, a repair or work by someone outside the run. Capture is best effort. A signal describes an outcome, so a record of human rework alone cannot tell you which assertion is missing.</p>
+<pre><code class="language-sh">yunta learning signals --json
+yunta learning proposals --json
+</code></pre>
+<p>Imagine a batch of 20 signals. Four describe human rework in the same area and stack. Inspect the linked runs, commits and review notes. If three reviewers add the same test, you have a concrete improvement to try. If the edits cover unrelated problems, keep investigating.</p>
+<h2 id="ask-yunta-to-find-a-pattern">Ask Yunta to find a pattern</h2>
+<p>In <strong>Knowledge → Learning proposals</strong>, an administrator can choose <strong>Run learning check</strong>. The equivalent CLI action below targets <code>project-knowledge</code>. <strong>This can create a branch and open a real draft PR.</strong> Check the target project, forge access and organization policy before triggering it.</p>
+<pre><code class="language-sh">yunta learning trigger project-knowledge --json
+yunta learning proposals
+</code></pre>
+<p><a href="../assets/knowledge.png"><img src="../assets/knowledge.png" alt="The Learning proposals tab shows the Run learning check action and an empty list before a proposal opens."></a></p>
+<p>The <a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/crates/domain/src/learning.rs">grouping logic</a> uses the failure category, stack, area and file pattern. A group qualifies with <strong>at least three signals or at least 15% of the batch</strong>. Four out of 20 qualify by both measures. A single signal can qualify in a small batch. Counts refer to signals, and even outcomes with no failure category can group together.</p>
+<p>The <a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/crates/engine/src/learning.rs">proposal process</a> reads up to 100 signals from a saved position. An explicit check with no new signals can revisit an earlier batch. It skips groups with an open draft or an active dismissal period and limits proposals to three per 24 hours. Inspect <code>clusters_considered</code>, <code>proposals_opened</code> and <code>skipped_cooldown</code> in the result.</p>
+<h2 id="turn-the-draft-into-useful-guidance">Turn the draft into useful guidance</h2>
+<p>The standard trigger creates a starting rule under <code>rules/</code> on a <code>learning/</code> branch in the project repository. The draft summarizes the category and its frequency. A source ID controls eligibility. It does not direct a write to an arbitrary external knowledge service.</p>
+<p>Here is what a reviewer might write after examining the shipping cases.</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>Where the change belongs</th>
+<th>Example</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Guidance in a <a href="knowledge-sources.html">knowledge source</a></td>
+<td>“An inclusive threshold includes the exact amount. Check below, at and above it.”</td>
+</tr>
+<tr>
+<td>A workflow prompt</td>
+<td>“List the three boundary cases in the plan and give the expected charge for each.”</td>
+</tr>
+<tr>
+<td>An executable check</td>
+<td>Assert $5 at $49, $0 at $50 and $0 at $51 in the <a href="writing-workflows.html#give-the-engine-a-test-it-can-trust">project test</a>.</td>
+</tr>
+</tbody></table></div>
+<p>The reviewer supplies this diagnosis. A draft alone changes neither the active prompt nor the test command. If a property must hold on every delivery, put it in a check that the engine runs.</p>
+<p>For integrations that supply edits through <code>learning.trigger</code>, Yunta checks paths and compares changes with the base branch. It rejects attempts to weaken protected checks and required-source visibility, and flags judge changes for human review. Organization policy can disable learning or limit writable source IDs.</p>
+<h2 id="close-the-loop">Close the loop</h2>
+<ol>
+<li>Review the diff and test it on a known failure. Merge useful changes through your normal repository process.</li>
+<li>For a prompt or test, start a new run against the updated base. For a Git knowledge source, refresh the registered mirror and <a href="knowledge-sources.html#check-what-a-run-can-use">verify the resolved document and pin</a>. A file under <code>rules/</code> only informs an agent if its source or workflow actually supplies it.</li>
+<li>Compare similar runs over a similar period in <a href="metrics-rag-and-learning.html">Health</a>. Look at rework and the boundary test together. Fewer repairs on a different mix of work do not establish a cause.</li>
+</ol>
+<p>If the group is noise, dismiss the proposal for a chosen interval. This example uses 14 days. Manage the draft on the forge separately.</p>
+<pre><code class="language-sh">yunta learning dismiss &lt;proposal-id&gt; --cooldown-ms 1209600000
+</code></pre>
+<p>For retention requests, administrators can remove signal records with <code>yunta learning purge-run &lt;run-id&gt;</code> or <code>yunta learning purge-actor &lt;actor-id&gt;</code>. These are deletion operations. The run history and the forge review have their own lifecycles.</p>
+<p><a href="knowledge-sources.html">Trace a knowledge source</a> · <a href="organizations.html">Review policy limits</a> · <a href="environments-and-merge-queue.html">Inspect merge repairs</a></p>
+
+      <footer><a href="../index.html">Manual home</a><a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/docs/guides/learning.md">View source ↗</a></footer>
+    </main>
+    <aside aria-label="On this page"><p>On this page</p><a href="#find-recurring-signals">Find recurring signals</a><a href="#ask-yunta-to-find-a-pattern">Ask Yunta to find a pattern</a><a href="#turn-the-draft-into-useful-guidance">Turn the draft into useful guidance</a><a href="#close-the-loop">Close the loop</a></aside>
+  </div>
+</body>
+</html>

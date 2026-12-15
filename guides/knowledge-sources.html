@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Give agents the right knowledge · Yunta</title>
+  <link rel="stylesheet" href="../manual.css">
+  <script defer src="../search.js"></script>
+  <script defer src="../manual.js"></script>
+</head>
+<body data-root="../" class="guide">
+  <a class="skip" href="#content">Skip to content</a>
+  <header><div class="bar">
+    <button id="menu" aria-expanded="false" aria-controls="topics">Menu</button>
+    <a class="brand" href="../index.html">Yunta <span>Manual</span></a>
+    <div role="search">
+      <input type="search" placeholder="Search the manual" aria-label="Search the manual" aria-controls="results" autocomplete="off">
+      <div id="results" hidden></div>
+    </div>
+    <a class="repo" href="https://github.com/eulke/yunta">GitHub ↗</a>
+  </div></header>
+  <div class="layout">
+    <nav id="topics" aria-label="Manual"><a href="../index.html">Overview</a><p>Start with a request</p><a href="../concepts.html">Why the engine owns the workflow</a><a href="../guides/bridges.html">Start in GitHub, Jira or Slack</a><a href="../example.html">From a failed check to review</a><a href="../tutorial.html">Your first local run</a><p>Build your own flow</p><a href="../guides/configure.html">Install and configure Yunta</a><a href="../gallery.html">Workflow gallery</a><a href="../guides/writing-workflows.html">Write and test a workflow</a><a href="../guides/writing-packs.html">Share a workflow pack</a><a href="../guides/workspace-and-knowledge.html">Name branches and worktrees</a><p>Review and improve</p><a href="../guides/web.html">Review in the browser</a><a href="../guides/tui.html">Work in the terminal</a><a href="../guides/desktop.html">Use the desktop app</a><a aria-current="page" href="../guides/knowledge-sources.html">Give agents the right knowledge</a><a href="../guides/learning.html">Learn from repeated work</a><a href="../guides/metrics-rag-and-learning.html">Read metrics and manage storage</a><p>Run Yunta for a team</p><a href="../guides/server.html">Connect a team server</a><a href="../guides/organizations.html">Set organization policy</a><a href="../guides/ingestion-and-adoption.html">Route incoming work safely</a><a href="../guides/environments-and-merge-queue.html">Test and queue a pull request</a><a href="../guides/cluster-and-initiatives.html">Coordinate workers and repositories</a><a href="../guides/recovery.html">Recover a run or a workspace</a><p>Technical reference</p><a href="../reference/language.html">Workflow language and replay</a><a href="../reference/protocol.html">Protocol, CLI and MCP</a><a href="../explanation/security-and-sessions.html">Sandbox and provider sessions</a><a href="../compatibility.html">Compatibility</a><a href="../roadmap.html">Capabilities and scope</a></nav>
+    <main id="content" tabindex="-1">
+      <div class="eyebrow">Review and improve</div>
+      <h1 id="give-agents-the-right-knowledge">Give agents the right knowledge</h1>
+<p>A ticket tells the agent what someone wants today. A project rule explains what the team expects every time. Keep the shipping policy in one place, make it available to the right projects and prove the critical cases with a test.</p>
+<h2 id="choose-where-the-context-comes-from">Choose where the context comes from</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>What you have</th>
+<th>How Yunta can use it</th>
+<th>Example</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>A request or review note</td>
+<td>The <a href="bridges.html">bridge</a> or client supplies it to this run.</td>
+<td>“An order for exactly $50 still pays shipping.”</td>
+</tr>
+<tr>
+<td>A workflow prompt or upstream output</td>
+<td>A step reads the instructions and the context the workflow declares.</td>
+<td>A plan, a proof specification or findings from review</td>
+</tr>
+<tr>
+<td>Local documents</td>
+<td>A registered directory supplies text and Markdown.</td>
+<td>A team's working playbook</td>
+</tr>
+<tr>
+<td>A Git source</td>
+<td>A mirror supplies documents at a pinned commit.</td>
+<td>Shared checkout rules across repositories</td>
+</tr>
+<tr>
+<td>A remote search service</td>
+<td>A broker retrieves authorized snippets on demand over HTTPS.</td>
+<td>A large internal product catalog</td>
+</tr>
+</tbody></table></div>
+<p>A request, a comment and a model response stay part of their run unless someone deliberately turns them into reusable guidance. <a href="learning.html">Learning proposals</a> give the team a review point for that decision.</p>
+<h2 id="check-what-a-run-can-use">Check what a run can use</h2>
+<p>Start with <strong>Knowledge → Sources</strong> or inspect the daemon directly.</p>
+<pre><code class="language-sh">yunta knowledge sources --json
+yunta knowledge resolve --project default --json
+</code></pre>
+<p>If the source list is empty, the daemon has no registered sources to search. You can still put project instructions in a workflow prompt and enforce a <a href="writing-workflows.html">delivery check</a>. Adding files to a directory or declaring an ID in project YAML alone does not mount a source.</p>
+<p>For an integration, the <a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/crates/engine/src/knowledge.rs">knowledge registry</a> registers organization and project sources. The <a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/crates/server/tests/knowledge_and_naming_contract.rs">registration example</a> shows the source ID, location, Git ref, precedence, mode and access rules. The <a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/crates/engine/src/rag.rs">RAG broker</a> registers external search endpoints separately. The standard CLI inspects and refreshes existing registrations. It has no source creation command. Project YAML rejects <code>kind: local</code>.</p>
+<h3 id="follow-one-document">Follow one document</h3>
+<p>Suppose the daemon lists a Git source called <code>commerce</code> with a file called <code>rules/shipping.md</code>. Substitute your own source ID, project and path. Ask an administrator to sync the mirror if you lack permission.</p>
+<pre><code class="language-sh">yunta knowledge sync
+yunta knowledge search "shipping" --source commerce --project default
+yunta knowledge get commerce rules/shipping.md --project default --start 1 --max-lines 40
+yunta knowledge resolve --project default --budget 24576 --json
+</code></pre>
+<p>Search finds authorized matches. <strong>Resolve</strong> previews the compiled bundle, its on-demand index and Git pins. A search hit can stay on demand. Check the resolved content before assuming a rule appears in the initial context.</p>
+<h2 id="how-selection-works">How selection works</h2>
+<p><strong>Source → Access check → Relevance → Context budget → Session</strong></p>
+<ol>
+<li>The registry combines project and organization sources. A project cannot reuse an organization ID or claim its reserved precedence.</li>
+<li>Folder metadata in <code>_index.yaml</code> flows down to documents. Front matter can narrow access. The compiler checks the project, groups and visibility before it evaluates <code>applies_when</code>.</li>
+<li>The <a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/crates/domain/src/knowledge.rs">compiler</a> orders eligible documents by descending precedence, then source ID and path. A required document that exceeds the budget produces a resolution error. Optional overflow goes to the on-demand index.</li>
+<li>An agent session can receive compiled read-only guidance and use <code>search_knowledge</code> and <code>read_knowledge</code> when those tools are available. Session access can differ from your own. A receipt's <code>knowledge_pins</code> identifies Git revisions. A pin alone does not prove the agent reads a particular sentence.</li>
+</ol>
+<h2 id="search-a-remote-knowledge-base">Search a remote knowledge base</h2>
+<p>Retrieval-augmented generation (RAG) lets an agent ask for a small piece of a larger collection. The control plane handles HTTPS search or an MCP search tool. The service credential stays with the broker.</p>
+<p>Access depends on source policy, verified identity, network permissions and the step's <code>knowledge_rag</code> selection. A session with <code>network: none</code> cannot call remote search. An external untrusted source needs explicit permission on an editing step. The broker redacts outgoing queries, limits results and marks untrusted text.</p>
+<p>A successful query stores its result for the same run, node visit, source and query. Resume can reuse those chunks if the upstream service is offline. An error or timeout leaves the lookup eligible for another attempt.</p>
+<h2 id="update-guidance-and-check-the-result">Update guidance and check the result</h2>
+<p>For the shipping example, put the inclusive threshold and three expected prices in the source the team maintains. Review the change, sync a Git mirror, resolve it for the target project and inspect the pin on a new run. Older receipts keep their recorded evidence.</p>
+<p><a href="learning.html">Improve a rule from repeated work</a> · <a href="organizations.html">Control project access</a> · <a href="../explanation/security-and-sessions.html">Inspect provider sessions</a></p>
+
+      <footer><a href="../index.html">Manual home</a><a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/docs/guides/knowledge-sources.md">View source ↗</a></footer>
+    </main>
+    <aside aria-label="On this page"><p>On this page</p><a href="#choose-where-the-context-comes-from">Choose where the context comes from</a><a href="#check-what-a-run-can-use">Check what a run can use</a><a href="#how-selection-works">How selection works</a><a href="#search-a-remote-knowledge-base">Search a remote knowledge base</a><a href="#update-guidance-and-check-the-result">Update guidance and check the result</a></aside>
+  </div>
+</body>
+</html>

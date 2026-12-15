@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Connect a team server · Yunta</title>
+  <link rel="stylesheet" href="../manual.css">
+  <script defer src="../search.js"></script>
+  <script defer src="../manual.js"></script>
+</head>
+<body data-root="../" class="guide">
+  <a class="skip" href="#content">Skip to content</a>
+  <header><div class="bar">
+    <button id="menu" aria-expanded="false" aria-controls="topics">Menu</button>
+    <a class="brand" href="../index.html">Yunta <span>Manual</span></a>
+    <div role="search">
+      <input type="search" placeholder="Search the manual" aria-label="Search the manual" aria-controls="results" autocomplete="off">
+      <div id="results" hidden></div>
+    </div>
+    <a class="repo" href="https://github.com/eulke/yunta">GitHub ↗</a>
+  </div></header>
+  <div class="layout">
+    <nav id="topics" aria-label="Manual"><a href="../index.html">Overview</a><p>Start with a request</p><a href="../concepts.html">Why the engine owns the workflow</a><a href="../guides/bridges.html">Start in GitHub, Jira or Slack</a><a href="../example.html">From a failed check to review</a><a href="../tutorial.html">Your first local run</a><p>Build your own flow</p><a href="../guides/configure.html">Install and configure Yunta</a><a href="../gallery.html">Workflow gallery</a><a href="../guides/writing-workflows.html">Write and test a workflow</a><a href="../guides/writing-packs.html">Share a workflow pack</a><a href="../guides/workspace-and-knowledge.html">Name branches and worktrees</a><p>Review and improve</p><a href="../guides/web.html">Review in the browser</a><a href="../guides/tui.html">Work in the terminal</a><a href="../guides/desktop.html">Use the desktop app</a><a href="../guides/knowledge-sources.html">Give agents the right knowledge</a><a href="../guides/learning.html">Learn from repeated work</a><a href="../guides/metrics-rag-and-learning.html">Read metrics and manage storage</a><p>Run Yunta for a team</p><a aria-current="page" href="../guides/server.html">Connect a team server</a><a href="../guides/organizations.html">Set organization policy</a><a href="../guides/ingestion-and-adoption.html">Route incoming work safely</a><a href="../guides/environments-and-merge-queue.html">Test and queue a pull request</a><a href="../guides/cluster-and-initiatives.html">Coordinate workers and repositories</a><a href="../guides/recovery.html">Recover a run or a workspace</a><p>Technical reference</p><a href="../reference/language.html">Workflow language and replay</a><a href="../reference/protocol.html">Protocol, CLI and MCP</a><a href="../explanation/security-and-sessions.html">Sandbox and provider sessions</a><a href="../compatibility.html">Compatibility</a><a href="../roadmap.html">Capabilities and scope</a></nav>
+    <main id="content" tabindex="-1">
+      <div class="eyebrow">Run Yunta for a team</div>
+      <h1 id="connect-a-team-server">Connect a team server</h1>
+<p>Use a shared daemon when the person who starts a run, the machine that executes it and the reviewer are in different places. A Windows client also uses this setup for live work.</p>
+<ol>
+<li>Choose the Unix host that owns the repository and provider access. Check a <a href="configure.html">local workflow</a> there first.</li>
+<li>Configure TLS and start the listener. Probe <code>/healthz</code> before connecting clients.</li>
+<li>Set up login or issue a limited token. Connect a client, list the workflows and check that its project and role match your intent.</li>
+<li>Add <a href="bridges.html">bridges</a> and <a href="organizations.html">organization policy</a> as needed. Plan storage, backups and a restore test before relying on the shared history.</li>
+</ol>
+<h2 id="starting-the-remote-httphttps-listener">Starting the remote HTTP/HTTPS listener</h2>
+<p>Pass <code>--listen &lt;host:port&gt;</code> when starting the daemon on a Unix host. Provide <code>--tls-cert</code> and <code>--tls-key</code> to terminate TLS 1.3 directly, and optionally <code>--tls-client-ca</code> to require mutual TLS (mTLS) from remote clients and bridges:</p>
+<pre><code class="language-bash">yunta daemon start --listen 0.0.0.0:8443 \
+  --tls-cert /etc/yunta/server.pem \
+  --tls-key /etc/yunta/server.key \
+  --tls-client-ca /etc/yunta/bridge-ca.pem
+</code></pre>
+<p>The server exposes HTTP/HTTPS and WebSocket endpoints:</p>
+<ul>
+<li><code>POST /rpc</code> — authenticated JSON-RPC 2.0 endpoint (<code>Authorization: Bearer &lt;token&gt;</code>, <code>X-Yunta-Surface</code>).</li>
+<li><code>GET /ws</code> — authenticated WebSocket endpoint (<code>wss://</code> over TLS) for live <code>subscribe</code> push updates.</li>
+<li><code>GET /healthz</code> — JSON readiness check reporting server version and dead-lettered webhook deliveries (<code>failed_webhooks</code>).</li>
+<li><code>GET /metrics</code> — OpenMetrics exposition telemetry (<code>application/openmetrics-text; version=1.0.0; charset=utf-8</code>) covering RPC totals, active/waiting runs, and failed webhook deliveries.</li>
+<li><code>GET /.well-known/jwks.json</code> — RFC 8037 Ed25519 public key for verifying signed policy bundles and gateway run tokens.</li>
+<li><code>GET /.well-known/yunta-oidc</code> — public OIDC issuer and client discovery metadata for <code>yunta login</code>.</li>
+<li><code>POST /gateway/v1/messages</code> (and <code>/gateway/messages</code>, <code>/gateway/v1/responses</code>, <code>/gateway/v1/chat/completions</code>) — optional streaming model gateway endpoint (enabled with <code>--gateway-upstream</code> or <code>YUNTA_GATEWAY_UPSTREAM</code>).</li>
+</ul>
+<p>The daemon persists its Ed25519 signing seed at <code>&lt;data_dir&gt;/signing.key</code> (<code>0600</code>) on first startup unless overridden by <code>YUNTA_SIGNING_KEY</code> or <code>YUNTA_SIGNING_KEY_FILE</code>. Operational state—hashed tokens, protocol audit logs, registered projects, schedules and firing history, webhook endpoints and delivery outbox, public events and reader cursors, run starters, signed policy bundles, and UTC spend buckets—persists in the configured control store (SQLite locally or PostgreSQL in clustered deployments) across daemon restarts.</p>
+<p>When terminating TLS at a reverse proxy in front of <code>--listen</code>, set <code>YUNTA_TRUSTED_PROXIES</code> to a comma-separated list of proxy IPs or CIDRs (defaults to loopback <code>127.0.0.0/8,::1/128</code>, or set <code>none</code> to disable proxy header trust). Only peers matching <code>YUNTA_TRUSTED_PROXIES</code> may assert <code>X-Forwarded-Proto: https</code> for <code>Secure</code> cookies and <code>wss://</code> Content-Security-Policy headers.</p>
+<h2 id="oidc-authentication-and-yunta-login">OIDC authentication and <code>yunta login</code></h2>
+<p>Pass <code>--oidc-issuer &lt;url&gt;</code> (along with optional <code>--oidc-audience</code>, <code>--oidc-client-id</code>, <code>--oidc-groups-claim</code>, and <code>--oidc-role-map</code>, or the matching <code>YUNTA_OIDC_*</code> environment variables) with <code>--listen</code> to accept externally issued <code>RS256</code>, <code>ES256</code>, and <code>EdDSA</code> JWTs verified against the issuer's OIDC discovery document and JWKS. Group claims map to the highest configured Yunta role.</p>
+<p>Developers sign in from macOS, Linux, or Windows with <code>yunta login</code>:</p>
+<pre><code class="language-bash">yunta --server https://yunta.internal:8443 login
+yunta --server https://yunta.internal:8443 login --device
+</code></pre>
+<p><code>yunta login</code> discovers the issuer from <code>/.well-known/yunta-oidc</code>, runs RFC 7636 PKCE Authorization Code Flow over a loopback callback (or RFC 8628 Device Authorization Grant with <code>--device</code>), and stores the short-lived bearer token in <code>~/.yunta/credentials.json</code> (<code>0600</code> on Unix). Subsequent commands targeting <code>--server</code> (or <code>YUNTA_SERVER</code>) use the stored credential automatically when <code>--token</code> and <code>YUNTA_TOKEN</code> are unset.</p>
+<h2 id="bearer-tokens-and-role-based-access-control">Bearer tokens and role-based access control</h2>
+<p>Tokens draw 256 bits of OS cryptographic randomness and are stored strictly as SHA-256 hashes; raw token values are shown only once on creation and registered with the secret redactor so they never appear in logs or diagnostic bundles.</p>
+<pre><code class="language-bash">yunta token create ci-reader --role viewer
+yunta token list
+yunta token revoke tok-1
+</code></pre>
+<p>Every remote RPC call enforces the closed role matrix (<code>viewer</code>, <code>runner</code>, <code>approver</code>, <code>admin</code>, <code>worker</code>, <code>bridge_relay</code>, <code>deployer</code>). Service tokens require <code>admin</code>, <code>bridge_relay</code> may only mint single-use viewer-scoped <code>gate_link</code> tokens (<code>15m</code> max lifetime), and single-use <code>web</code> and <code>gate_link</code> tokens cannot authenticate as persistent Bearer API tokens.</p>
+<h2 id="connecting-from-remote-hosts-and-windows">Connecting from remote hosts and Windows</h2>
+<p>On macOS, Linux, and Windows, pass <code>--server https://&lt;host:port&gt;</code> and <code>--token &lt;tok&gt;</code> (or set <code>YUNTA_SERVER</code> and <code>YUNTA_TOKEN</code>) to use CLI, <code>yunta mcp</code>, or <code>yunta tui</code> over the cross-platform HTTPS/TLS 1.3 transport. Set <code>YUNTA_CA_CERT</code> to trust a private enterprise CA bundle and <code>YUNTA_CLIENT_IDENTITY_PEM</code> when connecting to an mTLS listener:</p>
+<pre><code class="language-bash">yunta --server https://yunta.internal:8443 --token "$YUNTA_TOKEN" list --runs
+yunta --server https://yunta.internal:8443 --token "$YUNTA_TOKEN" tui
+yunta --server https://yunta.internal:8443 --token "$YUNTA_TOKEN" mcp
+</code></pre>
+<h2 id="remote-workflow-edits">Remote workflow edits</h2>
+<p>Remote servers do not maintain a personal workflow layer. Saving a workflow to the <code>person</code> place over a remote connection fails with <code>refused</code>. Saving a valid workflow to <code>project</code> opens (or updates) a draft pull request through the configured forge rather than writing directly to the default branch.</p>
+<h2 id="schedules-webhooks-backups-restore-and-diagnostics">Schedules, webhooks, backups, restore, and diagnostics</h2>
+<ul>
+<li><strong>Restart-idempotent cron schedules:</strong> <code>yunta schedule set &lt;name&gt; &lt;workflow&gt; &lt;cron&gt;</code>, <code>schedule list</code>, <code>schedule fire &lt;name&gt;</code>, and <code>schedule remove &lt;name&gt;</code> (as well as <code>.yunta/schedules.yaml</code> loaded at startup) evaluate five-field UTC cron expressions in a background loop on the active leader, persist claimed <code>(name, fire_at_ms)</code> slots in the control store so restarts never double-fire a slot, and enforce <code>catchup</code> (<code>skip</code> or <code>once</code>) and <code>overlap</code> (<code>skip</code>, <code>queue</code>, or <code>allow</code>).</li>
+<li><strong>Asynchronous signed webhooks and corporate upstream proxies:</strong> <code>yunta webhook set &lt;name&gt; &lt;url&gt; &lt;secret&gt;</code> registers an HTTP/HTTPS receiver. Every outward public event atomically enqueues a pending delivery row in the same database transaction as the event log; a leader-gated background worker signs each request with HMAC-SHA256 (<code>X-Yunta-Timestamp</code> and <code>X-Yunta-Signature</code>), rejects cloud-metadata and private/loopback IP destinations by default (set <code>YUNTA_WEBHOOK_ALLOW_PRIVATE=1</code> on self-hosted internal networks to permit RFC 1918 / loopback receivers), retries transient failures with exponential backoff, and marks exhausted rows as dead-lettered (<code>failed_deliveries</code> in <code>daemon.status</code> and <code>failed_webhooks</code> in <code>GET /healthz</code>). Corporate outbound proxies may be pinned via <code>network.upstream_proxy</code> in <code>machine</code>, <code>organization</code>, or <code>person</code> configuration layers (rejected in project config); the session egress proxy chains permitted traffic through the upstream proxy while continuing to enforce private-IP and metadata SSRF guards locally.</li>
+<li><strong>Live backups and safe restore:</strong> <code>yunta backup &lt;archive.tar.gz|dir&gt;</code> runs SQLite <code>VACUUM INTO</code> (<code>0600</code>) on local deployments (or <code>pg_dump --format=custom</code> on PostgreSQL deployments), copies the content-addressed <code>objects/</code> tree and optional <code>signing.key</code> while runs are active (serialized with <code>yunta gc</code>), and writes a SHA-256 <code>manifest.json</code> (packing an atomic <code>0600</code> <code>.tar.gz</code> archive when the destination ends in <code>.tar.gz</code> or <code>.tgz</code>). <code>yunta restore &lt;archive.tar.gz|dir&gt;</code> verifies manifest checksums, gzip stream integrity, and <code>PRAGMA integrity_check</code> in a private staging directory before touching live storage, refuses to run while a daemon holds <code>&lt;socket&gt;.lock</code>, removes stale <code>yunta.db-wal</code>, <code>yunta.db-shm</code>, and <code>yunta.db-journal</code> sidecars, sets <code>0600</code>/<code>0700</code> permissions, and atomically swaps <code>objects/</code> so stale blobs are purged cleanly.</li>
+<li><strong>Local daemon lifecycle and multi-repository routing:</strong> <code>yunta daemon start</code> holds an exclusive kernel lock on <code>&lt;socket&gt;.lock</code> (<code>0600</code>), watches its bound socket inode, handles <code>SIGINT</code> and <code>SIGTERM</code> cleanly with SQLite WAL checkpointing, and accepts <code>--idle-exit &lt;duration&gt;</code> (used automatically with <code>15m</code> when CLI, TUI, or MCP auto-starts a local daemon, disabled for explicit foreground starts and service units, and rejected when combined with <code>--listen</code>). A single local daemon serves multiple local repositories dynamically through the Unix-socket <code>initialize.project_root</code> handshake, auto-registering each git repository under a stable project slug so runs stay pinned to their owning repository across restarts, building a per-project forge client whose <code>forge.token</code> resolves strictly from machine or person configuration layers (or daemon environment variables) and never from project <code>.yunta/config.yaml</code>, and failing closed with <code>unregistered_project_root</code> on project-scoped methods (including <code>ingestion.submit</code>) invoked from an unregistered non-git directory. Project-scoped bearer tokens and explicit ingestion target projects also fail closed with <code>not_found</code> when the referenced project is unregistered instead of falling back to the default repository. When a rebuilt binary connects to an idle local daemon at the same executable path with no other clients or active runs, it hands off automatically; otherwise it warns and leaves the running daemon untouched until <code>yunta daemon restart</code>.</li>
+<li><strong>Redacted diagnostics and rolling JSON logs:</strong> <code>yunta daemon start</code> writes structured JSON-per-line logs to <code>&lt;data_dir&gt;/logs/daemon.log*</code> (daily rotation, 7-day retention, <code>0700</code> directory, filtered by <code>YUNTA_LOG</code>). <code>yunta diagnose [run-id] [--output &lt;path.tar.gz&gt;]</code> collects daemon version, sandbox backend, redacted config, redacted tail of the rolling daemon log, and run event kinds without leaking registered secrets, optionally writing a checksummed <code>0600</code> <code>.tar.gz</code> archive.</li>
+</ul>
+<p><a href="metrics-rag-and-learning.html">Manage shared storage</a> · <a href="recovery.html">Recover and restore</a> · <a href="cluster-and-initiatives.html">Scale to workers</a></p>
+
+      <footer><a href="../index.html">Manual home</a><a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/docs/guides/server.md">View source ↗</a></footer>
+    </main>
+    <aside aria-label="On this page"><p>On this page</p><a href="#starting-the-remote-httphttps-listener">Starting the remote HTTP/HTTPS listener</a><a href="#oidc-authentication-and-yunta-login">OIDC authentication and yunta login</a><a href="#bearer-tokens-and-role-based-access-control">Bearer tokens and role-based access control</a><a href="#connecting-from-remote-hosts-and-windows">Connecting from remote hosts and Windows</a><a href="#remote-workflow-edits">Remote workflow edits</a><a href="#schedules-webhooks-backups-restore-and-diagnostics">Schedules, webhooks, backups, restore, and diagnostics</a></aside>
+  </div>
+</body>
+</html>

@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Set policy across projects · Yunta</title>
+  <link rel="stylesheet" href="../manual.css">
+  <script defer src="../search.js"></script>
+  <script defer src="../manual.js"></script>
+</head>
+<body data-root="../" class="guide">
+  <a class="skip" href="#content">Skip to content</a>
+  <header><div class="bar">
+    <button id="menu" aria-expanded="false" aria-controls="topics">Menu</button>
+    <a class="brand" href="../index.html">Yunta <span>Manual</span></a>
+    <div role="search">
+      <input type="search" placeholder="Search the manual" aria-label="Search the manual" aria-controls="results" autocomplete="off">
+      <div id="results" hidden></div>
+    </div>
+    <a class="repo" href="https://github.com/eulke/yunta">GitHub ↗</a>
+  </div></header>
+  <div class="layout">
+    <nav id="topics" aria-label="Manual"><a href="../index.html">Overview</a><p>Start with a request</p><a href="../concepts.html">Why the engine owns the workflow</a><a href="../guides/bridges.html">Start in GitHub, Jira or Slack</a><a href="../example.html">From a failed check to review</a><a href="../tutorial.html">Your first local run</a><p>Build your own flow</p><a href="../guides/configure.html">Install and configure Yunta</a><a href="../gallery.html">Workflow gallery</a><a href="../guides/writing-workflows.html">Write and test a workflow</a><a href="../guides/writing-packs.html">Share a workflow pack</a><a href="../guides/workspace-and-knowledge.html">Name branches and worktrees</a><p>Review and improve</p><a href="../guides/web.html">Review in the browser</a><a href="../guides/tui.html">Work in the terminal</a><a href="../guides/desktop.html">Use the desktop app</a><a href="../guides/knowledge-sources.html">Give agents the right knowledge</a><a href="../guides/learning.html">Learn from repeated work</a><a href="../guides/metrics-rag-and-learning.html">Read metrics and manage storage</a><p>Run Yunta for a team</p><a href="../guides/server.html">Connect a team server</a><a aria-current="page" href="../guides/organizations.html">Set organization policy</a><a href="../guides/ingestion-and-adoption.html">Route incoming work safely</a><a href="../guides/environments-and-merge-queue.html">Test and queue a pull request</a><a href="../guides/cluster-and-initiatives.html">Coordinate workers and repositories</a><a href="../guides/recovery.html">Recover a run or a workspace</a><p>Technical reference</p><a href="../reference/language.html">Workflow language and replay</a><a href="../reference/protocol.html">Protocol, CLI and MCP</a><a href="../explanation/security-and-sessions.html">Sandbox and provider sessions</a><a href="../compatibility.html">Compatibility</a><a href="../roadmap.html">Capabilities and scope</a></nav>
+    <main id="content" tabindex="-1">
+      <div class="eyebrow">Run Yunta for a team</div>
+      <h1 id="set-policy-across-projects">Set policy across projects</h1>
+<p>A team wants every repository to use approved providers and protect the same checks. Put those limits in an organization policy. Project owners can narrow them. Without a policy bundle, a developer can start with <a href="configure.html">project configuration</a>.</p>
+<p><strong>Rollout order</strong> · Define the limits → Sign the bundle → Verify the active policy → Check a representative workflow → Inspect the audit trail</p>
+<h2 id="policy-ceilings-and-monotonic-clamping">Policy ceilings and monotonic clamping</h2>
+<p>An organization policy sits above project and person configuration layers and expresses ceilings only:</p>
+<ul>
+<li><code>providers_allow</code> and <code>models_allow</code> restrict which providers and models any project can invoke.</li>
+<li><code>network_ceiling</code> (<code>none</code> &lt; <code>allowlist</code> &lt; <code>open</code>) and <code>network_hosts_deny</code> limit egress reach at preflight, run start, and proxy bind time.</li>
+<li><code>permissions_paths_deny</code>, <code>guards_required</code>, <code>ask_floor</code>, <code>sandbox_external_forbid</code>, and <code>packs_publishers_allow</code> enforce repository write denials, mandatory guard commands, unbypassable approval gates, native confinement requirements, and permitted pack publishers.</li>
+<li><code>execution</code> (<code>local</code> or <code>remote_only</code>) forces sensitive repositories to execute exclusively on the team server.</li>
+<li><code>no_self_approval</code> persists run starters in SQLite so the actor who started a run cannot resolve its approval gates even across daemon restarts.</li>
+<li><code>max_tokens_per_run</code>, <code>daily_spend_ceiling_cents</code>, <code>monthly_spend_ceiling_cents</code> (tracked per registered project—including auto-registered local git repositories—in the control store with automatic UTC midnight and month-boundary rollover; pair with <code>execution: remote_only</code> when strict centralized enforcement on the team server is required), and <code>rate_limit_per_minute</code> cap run cost and request bursts.</li>
+<li><code>redaction_patterns</code> adds regular expressions to the secret filter across daemon logs, <code>daemon.diagnose</code>, and command outputs.</li>
+<li><code>metrics_allowed</code> and <code>learning_allowed</code> toggle aggregate metrics (<code>GET /metrics</code>) and learning independently.</li>
+</ul>
+<p>Lower configuration layers can tighten ceilings further but can never widen them.</p>
+<h2 id="signed-policy-bundles-zero-per-step-network-calls">Signed policy bundles (zero per-step network calls)</h2>
+<p>Inspect or update organization policy through CLI or MCP:</p>
+<pre><code class="language-bash">yunta policy status
+yunta policy save org-policy.json
+</code></pre>
+<p>The team server signs each policy bundle with Ed25519 and a short expiration window (<code>expires_at_ms</code>), persists the signed bundle in SQLite <code>policy_state</code>, and verifies its Ed25519 signature on reload. Every runtime check evaluates directly against the verified in-memory bundle without per-step network calls. Tampered or expired bundles are refused before starting new runs.</p>
+<h2 id="key-through-gateway-and-jwks">Key-through-gateway and JWKS</h2>
+<p>When the optional included model gateway is enabled (<code>--gateway-upstream &lt;url&gt;</code> + <code>--gateway-api-key-env &lt;env&gt;</code>, or <code>YUNTA_GATEWAY_UPSTREAM</code> / <code>YUNTA_GATEWAY_API_KEY</code>) on a remote listener (<code>--listen</code>), every newly opened provider session whose protocol matches the configured <code>YUNTA_GATEWAY_PATH</code> automatically receives a short-lived RFC 7515 EdDSA JWT run token (<code>YUNTA_RUN_TOKEN</code>, routed via <code>YUNTA_GATEWAY_URL</code>, <code>YUNTA_GATEWAY_HEADER</code>, and provider base URL/token environment variables, pinned to the exact gateway <code>(host, port)</code> endpoint in the session egress proxy, and added to the session redactor) rather than raw provider API keys:</p>
+<ul>
+<li><code>GET /.well-known/jwks.json</code> publishes the server's RFC 8037 Ed25519 (<code>OKP</code>) public key so external corporate gateways can verify the exact same JWT run tokens.</li>
+<li><code>POST /gateway/v1/messages</code> (plus <code>/gateway/messages</code>, <code>/gateway/v1/responses</code>, and <code>/gateway/v1/chat/completions</code>) verifies the EdDSA JWT signature, expiration, allowed model list, and <code>max_tokens</code> cap (including cumulative per-run usage), injects the server-side provider API key, and streams HTTP/HTTPS and <code>text/event-stream</code> SSE responses directly from the upstream provider endpoint without buffering.</li>
+</ul>
+<h2 id="signed-yuntaverified-pull-request-check">Signed <code>yunta/verified</code> pull request check</h2>
+<p>When a run completes on a team server with a linked pull request and verified receipt, the server publishes a <code>yunta/verified</code> commit status check tied to the exact commit SHA, workflow digest, and receipt digest for branch protection.</p>
+<h2 id="separate-protocol-audit-trail">Separate protocol audit trail</h2>
+<p>Every RPC invocation—including RBAC denials and policy rejections—is recorded in a separate protocol audit log that never mixes into per-run event logs:</p>
+<pre><code class="language-bash">yunta audit export
+yunta audit export --jsonl
+</code></pre>
+<h2 id="rootless-container-deployment">Rootless container deployment</h2>
+<p><a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/deploy/Containerfile">Containerfile</a> packages the <code>yunta</code> server binary as a non-root user (<code>uid 10001</code>) with <code>bubblewrap</code> (<code>bwrap</code>) installed so each session runs inside the same Linux confinement box as on bare metal. Grant unprivileged user namespaces in your container runtime profile (<code>seccomp</code> and <code>apparmor</code> settings matching the Linux confinement guide) so <code>bwrap</code> can mount session sandboxes cleanly.</p>
+<p><a href="server.html">Configure authentication</a> · <a href="ingestion-and-adoption.html">Classify incoming work</a> · <a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/SECURITY.md">Understand the security model</a></p>
+
+      <footer><a href="../index.html">Manual home</a><a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/docs/guides/organizations.md">View source ↗</a></footer>
+    </main>
+    <aside aria-label="On this page"><p>On this page</p><a href="#policy-ceilings-and-monotonic-clamping">Policy ceilings and monotonic clamping</a><a href="#signed-policy-bundles-zero-per-step-network-calls">Signed policy bundles (zero per-step network calls)</a><a href="#key-through-gateway-and-jwks">Key-through-gateway and JWKS</a><a href="#signed-yuntaverified-pull-request-check">Signed yunta/verified pull request check</a><a href="#separate-protocol-audit-trail">Separate protocol audit trail</a><a href="#rootless-container-deployment">Rootless container deployment</a></aside>
+  </div>
+</body>
+</html>

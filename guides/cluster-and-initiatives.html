@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Coordinate workers and repositories · Yunta</title>
+  <link rel="stylesheet" href="../manual.css">
+  <script defer src="../search.js"></script>
+  <script defer src="../manual.js"></script>
+</head>
+<body data-root="../" class="guide">
+  <a class="skip" href="#content">Skip to content</a>
+  <header><div class="bar">
+    <button id="menu" aria-expanded="false" aria-controls="topics">Menu</button>
+    <a class="brand" href="../index.html">Yunta <span>Manual</span></a>
+    <div role="search">
+      <input type="search" placeholder="Search the manual" aria-label="Search the manual" aria-controls="results" autocomplete="off">
+      <div id="results" hidden></div>
+    </div>
+    <a class="repo" href="https://github.com/eulke/yunta">GitHub ↗</a>
+  </div></header>
+  <div class="layout">
+    <nav id="topics" aria-label="Manual"><a href="../index.html">Overview</a><p>Start with a request</p><a href="../concepts.html">Why the engine owns the workflow</a><a href="../guides/bridges.html">Start in GitHub, Jira or Slack</a><a href="../example.html">From a failed check to review</a><a href="../tutorial.html">Your first local run</a><p>Build your own flow</p><a href="../guides/configure.html">Install and configure Yunta</a><a href="../gallery.html">Workflow gallery</a><a href="../guides/writing-workflows.html">Write and test a workflow</a><a href="../guides/writing-packs.html">Share a workflow pack</a><a href="../guides/workspace-and-knowledge.html">Name branches and worktrees</a><p>Review and improve</p><a href="../guides/web.html">Review in the browser</a><a href="../guides/tui.html">Work in the terminal</a><a href="../guides/desktop.html">Use the desktop app</a><a href="../guides/knowledge-sources.html">Give agents the right knowledge</a><a href="../guides/learning.html">Learn from repeated work</a><a href="../guides/metrics-rag-and-learning.html">Read metrics and manage storage</a><p>Run Yunta for a team</p><a href="../guides/server.html">Connect a team server</a><a href="../guides/organizations.html">Set organization policy</a><a href="../guides/ingestion-and-adoption.html">Route incoming work safely</a><a href="../guides/environments-and-merge-queue.html">Test and queue a pull request</a><a aria-current="page" href="../guides/cluster-and-initiatives.html">Coordinate workers and repositories</a><a href="../guides/recovery.html">Recover a run or a workspace</a><p>Technical reference</p><a href="../reference/language.html">Workflow language and replay</a><a href="../reference/protocol.html">Protocol, CLI and MCP</a><a href="../explanation/security-and-sessions.html">Sandbox and provider sessions</a><a href="../compatibility.html">Compatibility</a><a href="../roadmap.html">Capabilities and scope</a></nav>
+    <main id="content" tabindex="-1">
+      <div class="eyebrow">Run Yunta for a team</div>
+      <h1 id="coordinate-workers-and-repositories">Coordinate workers and repositories</h1>
+<p>A checkout change may need an API update before the storefront can use it. Define an <strong>initiative</strong> to express that dependency across repositories. A worker pool handles a different concern, where each step runs.</p>
+<p><strong>Example rollout</strong> · API run → API delivery and deployment report → Dependent storefront run</p>
+<p>Start with a <a href="server.html">team server</a> and <a href="metrics-rag-and-learning.html">shared storage</a>. For an existing cluster, go straight to <a href="#multi-repository-initiatives-and-adoption-level-3">defining an initiative</a>.</p>
+<h2 id="active-passive-control-plane-and-wfq-scheduling">Active-Passive Control Plane and WFQ scheduling</h2>
+<ul>
+<li><strong>Leader election (<code>pg_try_advisory_lock</code>)</strong>: one Active Leader serializes <code>public_events.position</code>, <code>learning_events.signal_seq</code>, and forge operations while Standby instances promote automatically via <code>run_snapshots</code> within the 15-second failover budget without duplicating event positions.</li>
+<li><strong>Weighted Fair Queuing (WFQ)</strong>: per-pool queues apply <code>40% / 25% / 25% / 10%</code> priority shares (<code>urgent</code>, <code>high</code>, <code>normal</code>, <code>low</code>) while enforcing per-repository concurrency caps so one busy repository cannot starve others, with a <code>+1</code> burst slot for urgent work and <code>merge_repair</code>.</li>
+</ul>
+<h2 id="standalone-yunta-worker-and-lease_epoch-fencing">Standalone <code>yunta-worker</code> and <code>lease_epoch</code> fencing</h2>
+<p><code>yunta-worker</code> is a continuous standalone Unix execution daemon linking <code>yunta-exec</code> without linking <code>yunta-store</code>, <code>yunta-forge</code>, or <code>yunta-engine</code>:</p>
+<ul>
+<li><strong>Continuous daemon loop</strong>: registers with exponential reconnect backoff, maintains periodic <code>worker.heartbeat</code> liveness while polling <code>worker.claim</code> with WFQ, fetches read-only repository git bundles and prior checkpoints over presigned <code>blob.presign_get</code> URLs, runs steps inside OS confinement, streams <code>worker.voice_stream</code> output, and checkpoints and parks cleanly on <code>SIGTERM</code>/<code>SIGINT</code> or preemption.</li>
+<li><strong>Strict credential separation</strong>: workers hold zero database credentials, zero forge tokens, and zero external RAG tokens. <code>blob.presign_get</code> enforces that every requested digest is scoped to the worker's actively leased <code>run_id</code>.</li>
+<li><strong>Monotonic <code>lease_epoch</code> fencing</strong>: every <code>worker.claim</code> increments <code>lease_epoch</code> in <code>worker_leases</code>. Every <code>worker.append_events</code>, <code>worker.voice_stream</code>, <code>worker.control_stream</code>, and <code>worker.release</code> call carries <code>(run_id, lease_epoch)</code> and fails immediately with <code>conflict/stale_lease</code> if a killed or partitioned worker attempts to write after failover.</li>
+<li><strong>Filtered bounded checkpoints</strong>: portable checkpoints bundle commits, tracked diffs, and filtered non-ignored untracked files (excluding <code>workspace.warm</code> paths and <code>.git</code>), enforce the 32 MiB compressed cap (<code>limits.checkpoint_size</code>), and allow surviving workers to resume cleanly after <code>worker_lost</code> with a consistent recovery banner across Web, TUI, and Desktop.</li>
+</ul>
+<pre><code class="language-bash">yunta-worker \
+  --server https://cp.internal:8443 \
+  --token "$YUNTA_WORKER_TOKEN" \
+  --pool linux-default \
+  --max-slots 4 \
+  --heartbeat-secs 5
+</code></pre>
+<h2 id="kubernetes-ephemeral-environments">Kubernetes ephemeral environments</h2>
+<p>In cluster deployments, <code>K8sEnvManager</code> constructs typed Kubernetes API resources (<code>kube</code> + <code>k8s-openapi</code>) for each ephemeral environment: an isolated <code>Namespace</code> with <code>pod-security.kubernetes.io/enforce: restricted</code>, rootless <code>Pod</code> containers (<code>runAsNonRoot: true</code>, <code>allowPrivilegeEscalation: false</code>, <code>automountServiceAccountToken: false</code>, <code>capabilities.drop: [ALL]</code>, zero <code>docker.sock</code> or <code>hostPath</code> mounts), a <code>Service</code>, and a default-deny egress <code>NetworkPolicy</code> blocking internet, LAN, and cloud metadata access.</p>
+<h2 id="multi-repository-initiatives-and-adoption-level-3">Multi-repository Initiatives and Adoption Level 3</h2>
+<p><code>Initiative</code> manifests coordinate ordered workflow stages across repositories:</p>
+<ul>
+<li><code>yunta initiative check</code> verifies DAG acyclicity, valid registered <code>(project_id, workflow)</code> entries across the server's projects, and that <code>${stages.&lt;id&gt;.merge_sha}</code> is only referenced when the upstream stage declares <code>wait_for: merged</code> (<code>pr_opened</code> exposes only <code>pr_url</code> and <code>head_sha</code>).</li>
+<li><code>yunta initiative start</code> enforces per-project <code>runner</code> authorization across every target project and spawns real child runs in each registered repository; the active leader automatically monitors child run outcomes (<code>pr_opened</code>, <code>merged</code>, <code>no_changes</code>) to render <code>${stages.&lt;id&gt;.*}</code> inputs and launch downstream stages.</li>
+<li>Upstream <code>no_changes</code> outcomes with <code>on_upstream_no_changes: skip</code> propagate <code>skipped</code> transitively without evaluating skipped placeholders.</li>
+<li><code>yunta initiative abort</code> marks already-merged stages <code>merged_needs_compensation</code> and lists their <code>merge_sha</code> commits for bounded revert runs.</li>
+<li><strong>Adoption Level 3 (<code>selective_auto_merge</code>)</strong>: requires <code>policy.adoption_max_level == 3</code>, active <code>deployment.status</code> telemetry (<code>deployer</code> token), and at least 30 consecutive clean merged PRs. Any single <code>rolled_back</code> deployment immediately demotes Level 3 packs back to Level 2 until manually promoted.</li>
+</ul>
+<p>CLI commands:</p>
+<pre><code class="language-bash">yunta initiative check rollout.json
+yunta initiative define rollout.json
+yunta initiative start oidc-rollout
+yunta initiative list
+yunta initiative pause oidc-rollout
+yunta initiative resume oidc-rollout
+yunta initiative abort oidc-rollout
+yunta deployment status --env production --sha &lt;merge-sha&gt; --outcome deployed
+</code></pre>
+<p><a href="environments-and-merge-queue.html">Review a queued PR</a> · <a href="recovery.html">Recover an interrupted run</a></p>
+
+      <footer><a href="../index.html">Manual home</a><a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/docs/guides/cluster-and-initiatives.md">View source ↗</a></footer>
+    </main>
+    <aside aria-label="On this page"><p>On this page</p><a href="#active-passive-control-plane-and-wfq-scheduling">Active-Passive Control Plane and WFQ scheduling</a><a href="#standalone-yunta-worker-and-lease_epoch-fencing">Standalone yunta-worker and lease_epoch fencing</a><a href="#kubernetes-ephemeral-environments">Kubernetes ephemeral environments</a><a href="#multi-repository-initiatives-and-adoption-level-3">Multi-repository Initiatives and Adoption Level 3</a></aside>
+  </div>
+</body>
+</html>

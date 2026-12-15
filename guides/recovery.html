@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Recover a run or clean up a workspace · Yunta</title>
+  <link rel="stylesheet" href="../manual.css">
+  <script defer src="../search.js"></script>
+  <script defer src="../manual.js"></script>
+</head>
+<body data-root="../" class="guide">
+  <a class="skip" href="#content">Skip to content</a>
+  <header><div class="bar">
+    <button id="menu" aria-expanded="false" aria-controls="topics">Menu</button>
+    <a class="brand" href="../index.html">Yunta <span>Manual</span></a>
+    <div role="search">
+      <input type="search" placeholder="Search the manual" aria-label="Search the manual" aria-controls="results" autocomplete="off">
+      <div id="results" hidden></div>
+    </div>
+    <a class="repo" href="https://github.com/eulke/yunta">GitHub ↗</a>
+  </div></header>
+  <div class="layout">
+    <nav id="topics" aria-label="Manual"><a href="../index.html">Overview</a><p>Start with a request</p><a href="../concepts.html">Why the engine owns the workflow</a><a href="../guides/bridges.html">Start in GitHub, Jira or Slack</a><a href="../example.html">From a failed check to review</a><a href="../tutorial.html">Your first local run</a><p>Build your own flow</p><a href="../guides/configure.html">Install and configure Yunta</a><a href="../gallery.html">Workflow gallery</a><a href="../guides/writing-workflows.html">Write and test a workflow</a><a href="../guides/writing-packs.html">Share a workflow pack</a><a href="../guides/workspace-and-knowledge.html">Name branches and worktrees</a><p>Review and improve</p><a href="../guides/web.html">Review in the browser</a><a href="../guides/tui.html">Work in the terminal</a><a href="../guides/desktop.html">Use the desktop app</a><a href="../guides/knowledge-sources.html">Give agents the right knowledge</a><a href="../guides/learning.html">Learn from repeated work</a><a href="../guides/metrics-rag-and-learning.html">Read metrics and manage storage</a><p>Run Yunta for a team</p><a href="../guides/server.html">Connect a team server</a><a href="../guides/organizations.html">Set organization policy</a><a href="../guides/ingestion-and-adoption.html">Route incoming work safely</a><a href="../guides/environments-and-merge-queue.html">Test and queue a pull request</a><a href="../guides/cluster-and-initiatives.html">Coordinate workers and repositories</a><a aria-current="page" href="../guides/recovery.html">Recover a run or a workspace</a><p>Technical reference</p><a href="../reference/language.html">Workflow language and replay</a><a href="../reference/protocol.html">Protocol, CLI and MCP</a><a href="../explanation/security-and-sessions.html">Sandbox and provider sessions</a><a href="../compatibility.html">Compatibility</a><a href="../roadmap.html">Capabilities and scope</a></nav>
+    <main id="content" tabindex="-1">
+      <div class="eyebrow">Run Yunta for a team</div>
+      <h1 id="recover-a-run-or-clean-up-a-workspace">Recover a run or clean up a workspace</h1>
+<p>Keep the run ID. Check <code>yunta status &lt;run-id&gt; --json</code> before you change anything. A waiting run needs a decision. A stopped run can usually continue in its existing worktree. A closed run keeps its history and gives up that workspace.</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>Symptom</th>
+<th>First step</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Cannot connect locally</td>
+<td>Check <code>yunta daemon status</code> and read the startup error.</td>
+</tr>
+<tr>
+<td>A schema blocks work</td>
+<td>Preview migrations and back up the store before applying changes.</td>
+</tr>
+<tr>
+<td>The provider runs out of quota</td>
+<td>Restore access or select an allowed runner, then resume.</td>
+</tr>
+<tr>
+<td>A gate waits on a reviewer</td>
+<td>Open <code>yunta decide &lt;run-id&gt;</code>. Resuming does not answer a gate.</td>
+</tr>
+<tr>
+<td>Old runs occupy disk space</td>
+<td>Preview cleanup and check what must remain available for audit.</td>
+</tr>
+</tbody></table></div>
+<h2 id="restarting-or-recovering-the-local-daemon">Restarting or recovering the local daemon</h2>
+<p>The local daemon listens on a <code>0600</code> Unix domain socket (<code>~/.yunta/daemon.sock</code> by default), acquires exclusive <code>&lt;socket&gt;.lock</code> and <code>&lt;data_dir&gt;/yunta.db.lock</code> (<code>0600</code>) kernel locks before touching the socket or SQLite store, and starts on demand (coordinated through <code>&lt;socket&gt;.spawn.lock</code>) with an idle-exit window (<code>15m</code> by default) when a CLI or MCP client connects. On shutdown, <code>yunta.db.lock</code> releases before <code>&lt;socket&gt;.lock</code> so handoff restarts never contend on the database lock.</p>
+<p>Inspect or manage the daemon:</p>
+<pre><code class="language-sh">yunta daemon status
+yunta daemon restart
+yunta daemon stop
+yunta daemon install
+yunta daemon install --apply
+yunta daemon install --uninstall
+</code></pre>
+<p><code>yunta daemon restart</code> stops the previous daemon gracefully without emitting <code>run_stopped</code> events, waits for <code>&lt;socket&gt;.lock</code> to clear, and starts the current binary, which automatically resumes each interrupted running run on its owning project engine and forge. <code>yunta daemon install</code> prints an XML-escaped launchd plist on macOS or a systemd-escaped user unit on Linux (with idle-exit disabled); pass <code>--apply</code> to register it with the native user service manager or <code>--uninstall</code> to remove it.</p>
+<h2 id="storage-evolution-local-maintenance-mode-and-yunta-migrate">Storage evolution, local Maintenance Mode, and <code>yunta migrate</code></h2>
+<p>Both <code>SqliteStore</code> and <code>PostgresStore</code> execute checksummed forward-only migrations and verify physical schema contracts and <code>meta.projection_version</code> before sealing checksums or serving runs. Tampered migration checksums and newer database schema or projection versions always fail closed.</p>
+<p>Inspect or apply pending migrations with <code>yunta migrate</code>:</p>
+<pre><code class="language-sh">yunta migrate --check
+yunta migrate --apply
+yunta migrate --offline --check
+yunta migrate --offline --apply
+yunta migrate --postgres-url "$YUNTA_POSTGRES_URL" --check
+yunta migrate --postgres-url "$YUNTA_POSTGRES_URL" --apply
+</code></pre>
+<ul>
+<li>When a local-only daemon encounters repairable SQLite schema drift, a large pending projection rebuild, or an orphaned <code>policy_state</code> row after local <code>signing.key</code> loss or rotation (never on a same-key tampered signature or on remote <code>--listen</code>/PostgreSQL servers), it enters local <strong>Maintenance Mode</strong> holding zero open SQLite connections.</li>
+<li>During Maintenance Mode, <code>yunta doctor</code>, <code>yunta diagnose</code>, <code>yunta open</code>, <code>yunta migrate --check</code>, and <code>yunta migrate --apply</code> stay available while run-starting methods return <code>unavailable</code> (<code>migration_required</code>). Applying pending migrations writes a <code>0600</code> <code>VACUUM INTO</code> backup, verifies schema contract and <code>PRAGMA integrity_check</code> (rolling back cleanly and removing <code>-wal</code>/<code>-shm</code>/<code>-journal</code> sidecars on error), spawns background workers, and transitions atomically to normal operation without disconnecting active clients or browser sessions.</li>
+<li>Offline <code>yunta migrate --check</code> inspects <code>yunta.db</code> strictly read-only without starting a daemon or creating files; offline <code>yunta migrate --apply</code> acquires <code>&lt;data_dir&gt;/yunta.db.lock</code> exclusively before mutating the database.</li>
+<li>On PostgreSQL, <code>yunta migrate --apply --postgres-url &lt;DSN&gt;</code> runs forward migrations and derived projection rebuilds under <code>pg_advisory_lock</code> during a planned maintenance window so multi-replica rolling deployments never execute destructive projection resets on connect.</li>
+</ul>
+<h2 id="rebuilding-projections-from-the-event-log">Rebuilding projections from the event log</h2>
+<p>If a crash interrupts the daemon mid-write, all projection tables (<code>runs</code>, <code>run_snapshots</code>, <code>decisions</code>, and run <code>object_refs</code>) can be rebuilt deterministically from the immutable event log:</p>
+<pre><code class="language-sh">yunta doctor --rebuild
+</code></pre>
+<p>Replaying events produces the exact same <code>RunView</code>, open decisions, notes, pull request state, and receipt digest.</p>
+<h2 id="resuming-closing-deleting-and-pruning-runs">Resuming, closing, deleting, and pruning runs</h2>
+<p>Every command that takes a run identifier accepts either a full 26-character ULID or a unique trailing suffix of 4 to 26 characters (such as the 6-character short ID shown in run lists). Ambiguous suffixes fail closed with all matching full ULIDs.</p>
+<p>Runs stopped by a person, cap, provider quota exhaustion, or authentication refusal remain resumable over their existing worktree and local branch:</p>
+<pre><code class="language-sh">yunta stop &lt;run-id&gt;
+yunta grant &lt;run-id&gt; 500000
+yunta resume &lt;run-id&gt;
+</code></pre>
+<p>When a provider hits <code>quota_exhausted</code> or <code>authentication</code>, pass <code>--runner &lt;alternate-runner&gt;</code> to <code>yunta resume</code> to continue on another configured runner with the Handover Digest while preserving all completed tasks and worktree changes.</p>
+<h3 id="parked-session-native-resume-and-handover-digest-degradation">Parked-session native resume and Handover Digest degradation</h3>
+<p>When an agent session pauses on an open decision (for example an <code>ask</code> questions pause or a reopened gate while holding its worktree lease), resolving the decision resumes the same provider and model natively through the recorded <code>resume_handle</code>. The engine delivers a concise follow-up turn containing the resolved option, text, and structured answers (including default <code>assumes</code> values) without requiring the agent to resubmit already accepted outputs.</p>
+<p>If native resume is unavailable or fails before making progress — because the parked session recorded no <code>resume_handle</code>, the provider advertises <code>capabilities.resume: false</code>, resuming the session returns an error, or the resumed session fails immediately on its first turn — the engine records a <code>capability_degraded</code> (<code>capability: "resume"</code>) event, starts a fresh session over the intact worktree, and injects a deterministic Handover Digest along with every resolved decision answer and accepted output. Resuming with <code>--runner &lt;alternate-runner&gt;</code> on a different provider or model follows the same Handover Digest path directly over the existing worktree.</p>
+<p>To end a run without finishing (terminating live sessions and removing its worktree and local branch while keeping the audit record under <code>yunta list --runs --all</code>):</p>
+<pre><code class="language-sh">yunta close &lt;run-id&gt;
+</code></pre>
+<p>To permanently delete a finalized run (or a stopped run with <code>--force</code>) or bulk-prune closed runs (and optionally finished runs) along with orphaned worktrees, local branches, and unreferenced blobs:</p>
+<pre><code class="language-sh">yunta delete &lt;run-id&gt;
+yunta delete &lt;run-id&gt; --force
+yunta prune --dry-run
+yunta prune --finished --apply
+</code></pre>
+<p>On remote servers, <code>yunta delete</code> and <code>yunta prune</code> require the <code>admin</code> role, record a durable audit entry, and are refused when organization policy sets <code>immutable_run_retention: true</code>.</p>
+<h2 id="garbage-collecting-finished-worktrees-and-unreferenced-blobs">Garbage-collecting finished worktrees and unreferenced blobs</h2>
+<p>Inspect or prune stale worktree directories left by finished or closed runs along with unreferenced blobs not rooted in <code>object_refs</code> (serialized safely with <code>yunta backup</code>):</p>
+<pre><code class="language-sh">yunta gc --dry-run
+yunta gc
+</code></pre>
+<h2 id="live-backups-diagnostics-and-integrity-checked-restore">Live backups, diagnostics, and integrity-checked restore</h2>
+<p>Back up the live SQLite database (<code>VACUUM INTO</code>, <code>0600</code>), content-addressed <code>objects/</code> tree, <code>&lt;data_dir&gt;/signing.key</code> (when present for signed organization policies), and a SHA-256 <code>manifest.json</code> while runs continue, and restore offline once the daemon is stopped. Passing a <code>.tar.gz</code> or <code>.tgz</code> destination writes an atomic compressed owner-only archive; omitting an archive suffix writes a checksummed directory backup:</p>
+<pre><code class="language-sh">yunta backup /path/to/backup.tar.gz
+yunta daemon stop
+yunta restore /path/to/backup.tar.gz
+</code></pre>
+<p><code>yunta restore</code> acquires both <code>&lt;socket&gt;.lock</code> and <code>&lt;data_dir&gt;/yunta.db.lock</code>, extracts archives into a private same-filesystem staging directory (rejecting path traversal, symlinks, non-regular entries, and unlisted files), verifies every SHA-256 checksum in <code>manifest.json</code> along with <code>PRAGMA integrity_check</code>, recorded migration checksums, and the version-aware physical schema contract before modifying live files, removes stale <code>signing.key</code> when the backup carries none and removes stale <code>yunta.db-wal</code> and <code>yunta.db-shm</code> sidecars, atomically renames <code>yunta.db</code> and <code>signing.key</code> (<code>0600</code>) into place (alternatively supply <code>YUNTA_SIGNING_KEY</code> or <code>YUNTA_SIGNING_KEY_FILE</code> when migrating hosts), and atomically swaps <code>objects/</code> so stale blobs are purged cleanly.</p>
+<p>To export a redacted, checksummed diagnostic archive for bug reports or incident triage:</p>
+<pre><code class="language-sh">yunta diagnose --output /path/to/diagnose.tar.gz
+</code></pre>
+<h2 id="probing-the-session-sandbox-directly">Probing the session sandbox directly</h2>
+<p>Run an arbitrary command inside the exact confinement profile a project session receives:</p>
+<pre><code class="language-sh">yunta doctor --box -- env
+</code></pre>
+<p><a href="../concepts.html">Understand replay</a> · <a href="metrics-rag-and-learning.html">Check server storage</a> · <a href="../explanation/security-and-sessions.html">Inspect a session boundary</a></p>
+
+      <footer><a href="../index.html">Manual home</a><a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/docs/guides/recovery.md">View source ↗</a></footer>
+    </main>
+    <aside aria-label="On this page"><p>On this page</p><a href="#restarting-or-recovering-the-local-daemon">Restarting or recovering the local daemon</a><a href="#storage-evolution-local-maintenance-mode-and-yunta-migrate">Storage evolution, local Maintenance Mode, and yunta migrate</a><a href="#rebuilding-projections-from-the-event-log">Rebuilding projections from the event log</a><a href="#resuming-closing-deleting-and-pruning-runs">Resuming, closing, deleting, and pruning runs</a><a href="#garbage-collecting-finished-worktrees-and-unreferenced-blobs">Garbage-collecting finished worktrees and unreferenced blobs</a><a href="#live-backups-diagnostics-and-integrity-checked-restore">Live backups, diagnostics, and integrity-checked restore</a><a href="#probing-the-session-sandbox-directly">Probing the session sandbox directly</a></aside>
+  </div>
+</body>
+</html>

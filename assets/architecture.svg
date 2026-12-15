@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 432" role="img" aria-labelledby="title desc">
+  <title id="title">One daemon connects clients, execution and evidence</title>
+  <desc id="desc">CLI, browser, desktop, MCP and external bridges send requests over a shared protocol. The daemon runs the workflow with its configuration, policy and knowledge. It schedules confined work in Git, records events and can publish a pull request through the forge. Clients read the same run history.</desc>
+  <defs>
+    <style>text{font-family:system-ui,sans-serif;fill:#172e4f;font-size:20px;font-weight:650}.s{fill:#445c78;font-size:16px;font-weight:450}.l{fill:#345eae;font-size:14px;letter-spacing:1.2px}</style>
+    <marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse"><path d="M0 0 7 3.5 0 7z" fill="#5574a9"/></marker>
+  </defs>
+  <rect width="880" height="432" rx="18" fill="#f2f6fc"/>
+  <g stroke="#bacbe5" fill="white">
+    <rect x="25" y="25" width="260" height="88" rx="11"/><rect x="310" y="25" width="260" height="88" rx="11"/><rect x="595" y="25" width="260" height="88" rx="11"/>
+    <rect x="25" y="309" width="260" height="98" rx="11"/><rect x="310" y="309" width="260" height="98" rx="11"/><rect x="595" y="309" width="260" height="98" rx="11"/>
+  </g>
+  <g stroke="#5574a9" stroke-width="2" fill="none" marker-start="url(#tip)" marker-end="url(#tip)">
+    <path d="M155 118v49"/><path d="M440 118v49"/><path d="M725 118v49"/>
+    <path d="M155 259v45"/><path d="M440 259v45"/><path d="M725 259v45"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="155" y="61">Workspaces</text><text x="155" y="90" class="s">Terminal, web, desktop</text>
+    <text x="440" y="61">Integrations</text><text x="440" y="90" class="s">CLI scripts and MCP clients</text>
+    <text x="725" y="61">Bridges</text><text x="725" y="90" class="s">GitHub, Jira, Slack</text>
+    <rect x="458" y="128" width="147" height="30" rx="15" fill="#dfebff"/>
+    <text x="532" y="149" class="l">JSON-RPC</text>
+    <rect x="25" y="171" width="830" height="84" rx="12" fill="#19386b"/>
+    <text x="440" y="203" style="fill:white;font-size:23px">Yunta daemon</text>
+    <text x="440" y="232" class="s" style="fill:white">Workflow engine  ·  Permissions  ·  Knowledge  ·  Decisions</text>
+    <text x="155" y="342">Execution</text><text x="155" y="368" class="s">Confined agents and checks</text><text x="155" y="389" class="s">in a Git worktree</text>
+    <text x="440" y="342">Evidence</text><text x="440" y="368" class="s">Event log, stored artifacts</text><text x="440" y="389" class="s">and receipts</text>
+    <text x="725" y="342">Forge</text><text x="725" y="368" class="s">Pull requests, reviews</text><text x="725" y="389" class="s">and merge checks</text>
+  </g>
+</svg>

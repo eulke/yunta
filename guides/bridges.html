@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Start work where the request lives · Yunta</title>
+  <link rel="stylesheet" href="../manual.css">
+  <script defer src="../search.js"></script>
+  <script defer src="../manual.js"></script>
+</head>
+<body data-root="../" class="guide">
+  <a class="skip" href="#content">Skip to content</a>
+  <header><div class="bar">
+    <button id="menu" aria-expanded="false" aria-controls="topics">Menu</button>
+    <a class="brand" href="../index.html">Yunta <span>Manual</span></a>
+    <div role="search">
+      <input type="search" placeholder="Search the manual" aria-label="Search the manual" aria-controls="results" autocomplete="off">
+      <div id="results" hidden></div>
+    </div>
+    <a class="repo" href="https://github.com/eulke/yunta">GitHub ↗</a>
+  </div></header>
+  <div class="layout">
+    <nav id="topics" aria-label="Manual"><a href="../index.html">Overview</a><p>Start with a request</p><a href="../concepts.html">Why the engine owns the workflow</a><a aria-current="page" href="../guides/bridges.html">Start in GitHub, Jira or Slack</a><a href="../example.html">From a failed check to review</a><a href="../tutorial.html">Your first local run</a><p>Build your own flow</p><a href="../guides/configure.html">Install and configure Yunta</a><a href="../gallery.html">Workflow gallery</a><a href="../guides/writing-workflows.html">Write and test a workflow</a><a href="../guides/writing-packs.html">Share a workflow pack</a><a href="../guides/workspace-and-knowledge.html">Name branches and worktrees</a><p>Review and improve</p><a href="../guides/web.html">Review in the browser</a><a href="../guides/tui.html">Work in the terminal</a><a href="../guides/desktop.html">Use the desktop app</a><a href="../guides/knowledge-sources.html">Give agents the right knowledge</a><a href="../guides/learning.html">Learn from repeated work</a><a href="../guides/metrics-rag-and-learning.html">Read metrics and manage storage</a><p>Run Yunta for a team</p><a href="../guides/server.html">Connect a team server</a><a href="../guides/organizations.html">Set organization policy</a><a href="../guides/ingestion-and-adoption.html">Route incoming work safely</a><a href="../guides/environments-and-merge-queue.html">Test and queue a pull request</a><a href="../guides/cluster-and-initiatives.html">Coordinate workers and repositories</a><a href="../guides/recovery.html">Recover a run or a workspace</a><p>Technical reference</p><a href="../reference/language.html">Workflow language and replay</a><a href="../reference/protocol.html">Protocol, CLI and MCP</a><a href="../explanation/security-and-sessions.html">Sandbox and provider sessions</a><a href="../compatibility.html">Compatibility</a><a href="../roadmap.html">Capabilities and scope</a></nav>
+    <main id="content" tabindex="-1">
+      <div class="eyebrow">Start with a request</div>
+      <h1 id="start-work-where-the-request-lives">Start work where the request lives</h1>
+<p>The bug report already lives in a GitHub issue. The reproduction steps sit in a Jira ticket. Or the person who can clarify the edge case is in Slack. A <strong>bridge</strong> lets you start a workflow there and continue the conversation when Yunta needs a decision.</p>
+<p><a href="../assets/bridge.svg"><img src="../assets/bridge.svg" alt="GitHub, Jira and Slack send a request and identity through a bridge. Yunta routes work and returns updates to the source."></a></p>
+<h2 id="try-it-on-an-issue">Try it on an issue</h2>
+<p>Assume the team connects the project, installs the starter pack and authorizes your account. GitHub issue #42 is titled “Shipping costs $5 at the free shipping threshold.” Its body contains the steps to reproduce the problem.</p>
+<ol>
+<li>Comment <code>/yunta run yunta/fix</code> on the issue. You can leave the description where it is.</li>
+<li>The bridge submits the title, body, labels, issue identity and a return address. Yunta checks the source, user and project policy. An untrusted report can require human approval before the agent starts.</li>
+<li>When a decision arrives, open the review link to inspect the change. If the team enables delegated actions, you can answer an available choice from the issue. For example, at the starter's shipping gate, use <code>/yunta decide revise Check the order at exactly $50</code>.</li>
+<li>The linked run keeps its history. Its updates and receipt can return to the issue even when a teammate reviews the diff in the <a href="web.html">browser</a>.</li>
+</ol>
+<h2 id="what-travels-with-a-request">What travels with a request?</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>Start here</th>
+<th>Example</th>
+<th>Context the bridge sends</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>GitHub issue</td>
+<td><code>/yunta run yunta/fix</code></td>
+<td>Repository and issue number, title, body, issue type and labels. The issue identifies the reply destination.</td>
+</tr>
+<tr>
+<td>Jira ticket</td>
+<td><code>/yunta run yunta/fix</code></td>
+<td>Site and issue key, summary, description, issue type and labels. Updates go back to that ticket.</td>
+</tr>
+<tr>
+<td>Slack channel</td>
+<td><code>/yunta run yunta/fix Check free shipping at $50</code></td>
+<td>The command supplies the brief. The channel and associated thread tell the bridge where to continue.</td>
+</tr>
+</tbody></table></div>
+<p>On GitHub and Jira, an explicit prompt <strong>replaces</strong> the body or description for this request. Omit it to reuse the original. The default workflow request combines title and body. Labels can guide routing. The bridges do not copy the entire comment history.</p>
+<p>In Slack, put the essential request in the slash command. Yunta does not fetch the channel backlog. An authorized reply in the linked thread can steer a live session. Use a decision card or the slash command's confirmation dialog for a decision. A plain thread message cannot approve a change.</p>
+<h2 id="continue-a-run">Continue a run</h2>
+<ul>
+<li>Add a live instruction with <code>/yunta say Keep the existing currency rounding</code>. If several sessions are active, identify one with <code>--session</code>.</li>
+<li>Use <code>/yunta note &lt;address&gt; &lt;text&gt;</code> for a review note. A note stays attached to the selected passage. If several decisions are open, use <code>--decision</code> with the ID the bridge lists.</li>
+<li>Read the available options before using <code>/yunta decide &lt;option&gt;</code>. The same workflow checks apply to every client. A bridge cannot accept a change while the engine offers only retry and stop.</li>
+</ul>
+<h2 id="connect-a-bridge-to-a-team-server">Connect a bridge to a team server</h2>
+<p>Run the bridge as a separate process. It needs a reachable <a href="server.html">server</a>, a <code>bridge_relay</code> service token, credentials for the host platform and a route to a project with the chosen workflow. The commands below bind a local listener. Expose its callback paths through your HTTPS ingress and probe <code>GET /healthz</code> before sending an event.</p>
+<p>On the server, an administrator can create a scoped token for the relay. Store the result securely as <code>YUNTA_TOKEN</code> in the bridge environment. Use a separate token for each bridge and substitute the registered project ID for <code>default</code>.</p>
+<pre><code class="language-sh">yunta token create issue-bridge --role bridge_relay --project default
+</code></pre>
+<p>The default bridge workflow is <code>yunta/bugfix-repro</code>. <a href="writing-packs.html">Install its pack</a> or choose an installed workflow with <code>--workflow</code>. The examples below use the starter fix. Check <code>--project</code> if the repository uses a different project ID.</p>
+<p>The relay identifies the service. Human actions also need a verified mapping to the person. With trusted identity mapping, the daemon checks delegated actions for replay and enforces approval policy. Otherwise configure <code>--public-url</code> for single-use review links. A viewer link gives access to inspect the decision. Answering still requires the appropriate permissions.</p>
+<p><a href="#connect-github">GitHub setup</a> · <a href="#connect-jira">Jira setup</a> · <a href="#connect-slack">Slack setup</a> · <a href="ingestion-and-adoption.html">Trust and deduplication</a></p>
+<h2 id="connect-github">Connect GitHub</h2>
+<p>Send issue and issue-comment webhooks to <code>POST /webhook</code>. The listener verifies <code>X-Hub-Signature-256</code>, tracks delivery IDs and ignores bot or marked replies. Enable the issue label trigger if you want to start from a label. Pull request reviews can request a forge sync.</p>
+<pre><code class="language-bash">yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge github \
+  --workflow yunta/fix \
+  --listen 127.0.0.1:8781 \
+  --webhook-secret "$YUNTA_GITHUB_WEBHOOK_SECRET" \
+  --repo owner/repo \
+  --github-token "$GITHUB_TOKEN"
+</code></pre>
+<h2 id="connect-jira">Connect Jira</h2>
+<p>Send Jira issue and comment events to <code>POST /webhook</code>. Use a shared webhook secret or the supported Connect JWT verification. Configure the organization groups that can supply trusted content. The bridge can post formatted comments, PR links and configured issue transitions.</p>
+<pre><code class="language-bash">yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge jira \
+  --workflow yunta/fix \
+  --listen 127.0.0.1:8782 \
+  --webhook-secret "$YUNTA_JIRA_WEBHOOK_SECRET" \
+  --jira-url https://acme.atlassian.net \
+  --jira-email bot@acme.example \
+  --jira-api-token "$YUNTA_JIRA_API_TOKEN" \
+  --allowed-org-group engineering
+</code></pre>
+<h2 id="connect-slack">Connect Slack</h2>
+<p>Configure the slash command at <code>/slack/commands</code>, event subscriptions at <code>/slack/events</code> and interactions at <code>/slack/interactions</code>. The receiver checks Slack signatures and timestamps. Configure allowed users before treating commands as internal. Give the bot access to the channel where it posts decisions.</p>
+<pre><code class="language-bash">yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge slack \
+  --workflow yunta/fix \
+  --listen 127.0.0.1:8783 \
+  --signing-secret "$YUNTA_SLACK_SIGNING_SECRET" \
+  --bot-token "$YUNTA_SLACK_BOT_TOKEN" \
+  --allowed-user U0123456789 \
+  --channel C0123456789
+</code></pre>
+<h2 id="check-the-round-trip">Check the round trip</h2>
+<p>Use a test issue on a connected project, inspect the run ID and wait for a decision. If it never appears, check webhook delivery and signatures, then inspect routing and trust. If a comment fails to resolve a decision, check the actor mapping, decision ID and allowed choices. A repeated delivery can refer to an existing run.</p>
+<p>For a custom consumer, read public events with a named cursor. Acknowledge only the last position your consumer processes successfully. Replace <code>42</code> with that position.</p>
+<pre><code class="language-sh">yunta events --public --reader github-bridge
+yunta events ack github-bridge 42
+</code></pre>
+<p>For push delivery, use <code>yunta webhook set &lt;name&gt; &lt;url&gt; &lt;secret&gt;</code>. Verify the HMAC-SHA256 signature over <code>{timestamp_ms}.{body}</code>. Check <code>/healthz</code> and <code>/metrics</code> for exhausted deliveries.</p>
+<p><a href="ingestion-and-adoption.html">Route a custom work item</a> · <a href="../reference/protocol.html">Follow a run through the protocol</a></p>
+
+      <footer><a href="../index.html">Manual home</a><a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/docs/guides/bridges.md">View source ↗</a></footer>
+    </main>
+    <aside aria-label="On this page"><p>On this page</p><a href="#try-it-on-an-issue">Try it on an issue</a><a href="#what-travels-with-a-request">What travels with a request?</a><a href="#continue-a-run">Continue a run</a><a href="#connect-a-bridge-to-a-team-server">Connect a bridge to a team server</a><a href="#connect-github">Connect GitHub</a><a href="#connect-jira">Connect Jira</a><a href="#connect-slack">Connect Slack</a><a href="#check-the-round-trip">Check the round trip</a></aside>
+  </div>
+</body>
+</html>

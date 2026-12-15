@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Work from the terminal · Yunta</title>
+  <link rel="stylesheet" href="../manual.css">
+  <script defer src="../search.js"></script>
+  <script defer src="../manual.js"></script>
+</head>
+<body data-root="../" class="guide">
+  <a class="skip" href="#content">Skip to content</a>
+  <header><div class="bar">
+    <button id="menu" aria-expanded="false" aria-controls="topics">Menu</button>
+    <a class="brand" href="../index.html">Yunta <span>Manual</span></a>
+    <div role="search">
+      <input type="search" placeholder="Search the manual" aria-label="Search the manual" aria-controls="results" autocomplete="off">
+      <div id="results" hidden></div>
+    </div>
+    <a class="repo" href="https://github.com/eulke/yunta">GitHub ↗</a>
+  </div></header>
+  <div class="layout">
+    <nav id="topics" aria-label="Manual"><a href="../index.html">Overview</a><p>Start with a request</p><a href="../concepts.html">Why the engine owns the workflow</a><a href="../guides/bridges.html">Start in GitHub, Jira or Slack</a><a href="../example.html">From a failed check to review</a><a href="../tutorial.html">Your first local run</a><p>Build your own flow</p><a href="../guides/configure.html">Install and configure Yunta</a><a href="../gallery.html">Workflow gallery</a><a href="../guides/writing-workflows.html">Write and test a workflow</a><a href="../guides/writing-packs.html">Share a workflow pack</a><a href="../guides/workspace-and-knowledge.html">Name branches and worktrees</a><p>Review and improve</p><a href="../guides/web.html">Review in the browser</a><a aria-current="page" href="../guides/tui.html">Work in the terminal</a><a href="../guides/desktop.html">Use the desktop app</a><a href="../guides/knowledge-sources.html">Give agents the right knowledge</a><a href="../guides/learning.html">Learn from repeated work</a><a href="../guides/metrics-rag-and-learning.html">Read metrics and manage storage</a><p>Run Yunta for a team</p><a href="../guides/server.html">Connect a team server</a><a href="../guides/organizations.html">Set organization policy</a><a href="../guides/ingestion-and-adoption.html">Route incoming work safely</a><a href="../guides/environments-and-merge-queue.html">Test and queue a pull request</a><a href="../guides/cluster-and-initiatives.html">Coordinate workers and repositories</a><a href="../guides/recovery.html">Recover a run or a workspace</a><p>Technical reference</p><a href="../reference/language.html">Workflow language and replay</a><a href="../reference/protocol.html">Protocol, CLI and MCP</a><a href="../explanation/security-and-sessions.html">Sandbox and provider sessions</a><a href="../compatibility.html">Compatibility</a><a href="../roadmap.html">Capabilities and scope</a></nav>
+    <main id="content" tabindex="-1">
+      <div class="eyebrow">Review and improve</div>
+      <h1 id="work-from-the-terminal">Work from the terminal</h1>
+<p>Run <code>yunta tui</code> in your repository. Press <code>s</code> to start, choose a workflow and read the readiness check. When the run needs a decision, press <code>d</code> to open it. Use the review screen to leave a note, read the route attached to an option and confirm your answer.</p>
+<p>To jump to a known run, use <code>yunta status &lt;run-id&gt;</code> for the map or <code>yunta decide &lt;run-id&gt;</code> for review. Use <code>--json</code> to inspect the same run in a script.</p>
+<p>When stdout or stdin is redirected, <code>--json</code> or <code>--tsv</code> is supplied, <code>CI</code>/<code>YUNTA_NO_TUI</code> is set, <code>TERM=dumb</code>, or non-interactive flags (<code>--follow</code>, <code>--node</code>, option/note/answers) are passed, <code>yunta</code> prints stream output instead of entering full-screen mode. Pass <code>--glyphs ascii</code> (or set <code>YUNTA_GLYPHS=ascii</code>) to force strict 7-bit ASCII frames and sparklines.</p>
+<h2 id="follow-a-run-with-the-keyboard">Follow a run with the keyboard</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>Where you are</th>
+<th>What to do</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Today</td>
+<td>Press <code>s</code> to start or <code>d</code> to review a waiting decision.</td>
+</tr>
+<tr>
+<td>Start</td>
+<td>Choose a workflow with <code>j</code> and <code>k</code>, move between fields with <code>Tab</code>, and edit with <code>i</code>. Press <code>r</code> to check readiness and <code>Enter</code> to start.</td>
+</tr>
+<tr>
+<td>Work</td>
+<td>Press <code>1</code> for runs, <code>2</code> for the queue or <code>6</code> for initiatives. Use <code>/</code> to filter runs and <code>Enter</code> to inspect one.</td>
+</tr>
+<tr>
+<td>Run detail</td>
+<td>Press <code>1</code> for the map, <code>2</code> for live output, <code>3</code> for the receipt or <code>4</code> for events. Press <code>d</code> to decide.</td>
+</tr>
+<tr>
+<td>Live session</td>
+<td>Use <code>m</code> to send a message, <code>!</code> to interrupt, <code>G</code> to follow the tail and <code>Esc</code> to return.</td>
+</tr>
+<tr>
+<td>Review</td>
+<td>Use <code>Tab</code> to switch places, <code>j</code> and <code>k</code> to move, <code>p</code> to reveal proof and <code>n</code> for notes.</td>
+</tr>
+</tbody></table></div>
+<p>From Today, use <code>3</code> for packs, <code>4</code> for Health and <code>5</code> for Knowledge. In Knowledge, switch tabs with <code>Tab</code>. Use <code>/</code> to search. Check the selected item carefully before using <code>s</code> to sync a source or <code>x</code> to dismiss a proposal.</p>
+<p>For a blocked start, check providers with <code>7</code>, the daemon with <code>8</code>, migrations with <code>M</code> or settings with <code>S</code>. The same key can do different things on another screen. Press <code>?</code> for the active shortcuts.</p>
+<h2 id="command-palette-keymap-overlay-and-external-editor">Command palette, keymap overlay, and external editor</h2>
+<ul>
+<li>Press <code>:</code> or <code>Ctrl+K</code> from any screen (when not editing text) to open the fuzzy command palette and jump across views, open runs, or run actions.</li>
+<li>Press <code>?</code> to toggle the contextual keymap overlay for the active screen.</li>
+<li>Press <code>e</code> on Start Form (workflow YAML) or Settings (Person/Project config YAML) to release raw mode and alternate screen, launch <code>$VISUAL</code> or <code>$EDITOR</code> directly without a shell, preserve comments and key order, display inline <code>(line, column, length)</code> caret diagnostics on invalid YAML, and recover cleanly from compare-and-swap revision conflicts.</li>
+<li>Pressing <code>Ctrl+Z</code> on POSIX terminals suspends the TUI cleanly (<code>SIGTSTP</code>), restores normal shell mode, and re-enters raw mode and alternate screen on <code>fg</code> (<code>SIGCONT</code>).</li>
+</ul>
+<h2 id="leaving-inline-notes-and-confirming-decisions">Leaving inline notes and confirming decisions</h2>
+<p>Press <code>n</code> on any place in Plan Review to open the single-line note editor:</p>
+<ul>
+<li>Move the mark with <code>↑</code> and <code>↓</code> over parts, per-criterion proof items, and source/proof lines (or pre-select a range with <code>v</code> then <code>j</code>/<code>k</code>).</li>
+<li>Press <code>tab</code> to stretch the passage over additional lines and <code>shift+tab</code> to shrink it, writing the exact same <code>decision_noted</code> passage as <code>yunta decide &lt;run-id&gt; --note &lt;start&gt;-&lt;end&gt;@&lt;part&gt; "&lt;text&gt;"</code>.</li>
+<li>Press <code>enter</code> to save the note to the daemon immediately or <code>esc</code> to close the composer while keeping the unsent draft anchored to its exact passage across live daemon updates.</li>
+</ul>
+<p>Answer any required questions. For a yes or no, press <code>y</code> or <code>n</code>. Use the number keys for choices and <code>a</code> to edit free text. A default assumption can satisfy a question. If an answer is missing, Yunta moves the cursor to that question.</p>
+<p>Choose an option with <code>1</code> through <code>9</code>. Read the confirmation footer, including note routing, proof changes and any unresolved findings. Scroll with <code>j</code> and <code>k</code> if necessary. Press <code>Enter</code> to confirm or <code>Esc</code> to cancel. A stale review or a lost connection requires another look before you can confirm.</p>
+<h2 id="environment-variables">Environment variables</h2>
+<p>The TUI honors standard terminal controls and Yunta appearance variables on the client side (<code>NO_COLOR</code>, <code>YUNTA_LOOK</code>, <code>YUNTA_HYPERLINKS</code>, <code>YUNTA_GLYPHS</code>, <code>YUNTA_MOTION</code>, <code>YUNTA_NO_TUI</code>). None of these reach the daemon or affect run execution.</p>
+<p><a href="../tutorial.html">Start a local run</a> · <a href="web.html">Open a visual diff</a> · <a href="../reference/protocol.html#cli-output-modes-and-exit-codes">Look up process exit codes</a></p>
+
+      <footer><a href="../index.html">Manual home</a><a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/docs/guides/tui.md">View source ↗</a></footer>
+    </main>
+    <aside aria-label="On this page"><p>On this page</p><a href="#follow-a-run-with-the-keyboard">Follow a run with the keyboard</a><a href="#command-palette-keymap-overlay-and-external-editor">Command palette, keymap overlay, and external editor</a><a href="#leaving-inline-notes-and-confirming-decisions">Leaving inline notes and confirming decisions</a><a href="#environment-variables">Environment variables</a></aside>
+  </div>
+</body>
+</html>

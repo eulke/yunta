@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 322" role="img" aria-labelledby="title desc">
+  <title id="title">Who controls a change?</title>
+  <desc id="desc">The team declares a workflow in Git. Yunta assigns a scoped edit to an agent and runs a separate check. A failing check blocks review. A passing check gives the reviewer a decision. The log records both paths.</desc>
+  <defs>
+    <marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7z" fill="#617495"/></marker>
+    <style>
+      text{font-family:system-ui,sans-serif;fill:#142b4b} .label{font-size:14px;letter-spacing:1.6px;font-weight:650;fill:#365caa}
+      .h{font-size:21px;font-weight:650} .s{font-size:16px;fill:#465d7a} .link{stroke:#617495;stroke-width:2;fill:none;marker-end:url(#tip)}
+    </style>
+  </defs>
+  <rect width="880" height="322" fill="#f2f6fc" rx="18"/>
+  <rect x="28" y="23" width="824" height="62" rx="10" fill="#19386b"/>
+  <text x="48" y="61" class="h" style="fill:white">Yunta engine</text>
+  <text x="830" y="60" text-anchor="end" style="font-size:18px;fill:white">Workflow in Git  ·  Steps  /  Checks  /  Decisions</text>
+  <path d="M539 168h38q12 0 12-12v-9q0-13 13-13h18M589 166v44q0 12 12 12h19" class="link"/>
+  <path d="M150 85v37" class="link"/>
+  <path d="M270 168h36" class="link"/>
+  <g fill="white" stroke="#c5d3e7">
+    <rect x="28" y="124" width="242" height="91" rx="11"/>
+    <rect x="309" y="124" width="230" height="91" rx="11"/>
+  </g>
+  <text x="47" y="151" class="label">AGENT</text><text x="47" y="182" class="h">Edits the code</text>
+  <text x="47" y="203" class="s">Within its allowed scope</text>
+  <text x="328" y="151" class="label">ENGINE</text><text x="328" y="182" class="h">Runs the test</text>
+  <text x="328" y="203" class="s">Against the change</text>
+  <rect x="623" y="103" width="229" height="63" rx="10" fill="#d8f2e8"/>
+  <text x="641" y="128" class="label" style="fill:#12634c">PASS · REVIEW</text><text x="641" y="152" class="h">Accept or revise</text>
+  <rect x="623" y="187" width="229" height="63" rx="10" fill="#ffe6da"/>
+  <text x="641" y="212" class="label" style="fill:#973e23">FAIL · BLOCKED</text><text x="641" y="236" class="h">Retry or stop</text>
+  <path d="M29 270h822" stroke="#c4d0e0"/>
+  <g fill="#315dbc"><circle cx="42" cy="295" r="5"/><circle cx="66" cy="295" r="5"/><circle cx="90" cy="295" r="5"/></g>
+  <text x="110" y="301" class="s">The event log records what happens on each path.</text>
+</svg>

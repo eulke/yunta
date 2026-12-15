@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>The $50 shipping bug · Yunta</title>
+  <link rel="stylesheet" href="./manual.css">
+  <script defer src="./search.js"></script>
+  <script defer src="./manual.js"></script>
+</head>
+<body data-root="./" class="guide">
+  <a class="skip" href="#content">Skip to content</a>
+  <header><div class="bar">
+    <button id="menu" aria-expanded="false" aria-controls="topics">Menu</button>
+    <a class="brand" href="./index.html">Yunta <span>Manual</span></a>
+    <div role="search">
+      <input type="search" placeholder="Search the manual" aria-label="Search the manual" aria-controls="results" autocomplete="off">
+      <div id="results" hidden></div>
+    </div>
+    <a class="repo" href="https://github.com/eulke/yunta">GitHub ↗</a>
+  </div></header>
+  <div class="layout">
+    <nav id="topics" aria-label="Manual"><a href="./index.html">Overview</a><p>Start with a request</p><a href="./concepts.html">Why the engine owns the workflow</a><a href="./guides/bridges.html">Start in GitHub, Jira or Slack</a><a aria-current="page" href="./example.html">From a failed check to review</a><a href="./tutorial.html">Your first local run</a><p>Build your own flow</p><a href="./guides/configure.html">Install and configure Yunta</a><a href="./gallery.html">Workflow gallery</a><a href="./guides/writing-workflows.html">Write and test a workflow</a><a href="./guides/writing-packs.html">Share a workflow pack</a><a href="./guides/workspace-and-knowledge.html">Name branches and worktrees</a><p>Review and improve</p><a href="./guides/web.html">Review in the browser</a><a href="./guides/tui.html">Work in the terminal</a><a href="./guides/desktop.html">Use the desktop app</a><a href="./guides/knowledge-sources.html">Give agents the right knowledge</a><a href="./guides/learning.html">Learn from repeated work</a><a href="./guides/metrics-rag-and-learning.html">Read metrics and manage storage</a><p>Run Yunta for a team</p><a href="./guides/server.html">Connect a team server</a><a href="./guides/organizations.html">Set organization policy</a><a href="./guides/ingestion-and-adoption.html">Route incoming work safely</a><a href="./guides/environments-and-merge-queue.html">Test and queue a pull request</a><a href="./guides/cluster-and-initiatives.html">Coordinate workers and repositories</a><a href="./guides/recovery.html">Recover a run or a workspace</a><p>Technical reference</p><a href="./reference/language.html">Workflow language and replay</a><a href="./reference/protocol.html">Protocol, CLI and MCP</a><a href="./explanation/security-and-sessions.html">Sandbox and provider sessions</a><a href="./compatibility.html">Compatibility</a><a href="./roadmap.html">Capabilities and scope</a></nav>
+    <main id="content" tabindex="-1">
+      <div class="eyebrow">Start with a request</div>
+      <h1 id="the-50-shipping-bug">The $50 shipping bug</h1>
+<p>A customer reports that an order worth exactly $50 still costs $5 to ship. The store promises free shipping <strong>from $50</strong>. The existing test checks both sides of the boundary and the boundary itself.</p>
+<h2 id="start-on-the-issue">Start on the issue</h2>
+<p>On a connected GitHub issue with the report in its body, a team member comments <code>/yunta run yunta/fix</code>. The bridge supplies the issue title and body to the starter workflow. <a href="guides/bridges.html">See the handoff and trust checks</a>.</p>
+<p>For a closer look at the engine, the example below uses a <a href="guides/writing-workflows.html">smaller local workflow</a> with a fixed request. It ends at review so you can study both outcomes without pushing a branch.</p>
+<h2 id="compare-the-evidence">Compare the evidence</h2>
+<p>Both candidate patches come with the same message from the agent, “Done.” The project command runs outside the editing step.</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>Order</th>
+<th>Expected charge</th>
+<th>First patch · <code>&gt; 50</code></th>
+<th>Corrected patch · <code>&gt;= 50</code></th>
+</tr>
+</thead>
+<tbody><tr>
+<td>$49</td>
+<td>$5</td>
+<td>$5</td>
+<td>$5</td>
+</tr>
+<tr>
+<td><strong>$50</strong></td>
+<td><strong>$0</strong></td>
+<td><strong>$5 · fails</strong></td>
+<td><strong>$0 · passes</strong></td>
+</tr>
+<tr>
+<td>$51</td>
+<td>$0</td>
+<td>$0</td>
+<td>$0</td>
+</tr>
+</tbody></table></div>
+<p><a href="assets/flow.svg"><img src="assets/flow.svg" alt="The first patch blocks review while the second opens a human choice."></a></p>
+<p><strong>First patch.</strong> Yunta records the failed delivery judgment. The open decision offers <code>retry</code> and <code>stop</code>. If a client tries <code>accept</code>, the daemon returns <code>unknown_option</code>. The review step has no open decision to accept.</p>
+<p><strong>Corrected patch.</strong> The same check passes. Yunta starts <code>review</code>. The reviewer can accept the change or route it back to <code>fix</code> with a note. Each new change faces the check again.</p>
+<h2 id="read-the-trail">Read the trail</h2>
+<p>Open a run in <strong>Work</strong>, choose <strong>Events</strong> and look for <code>delivery_judged</code>. On failure, <code>decision_opened</code> records the failure choices. On success, <code>node_started</code> for <code>review</code> comes before its <code>decision_opened</code>. After acceptance, inspect the receipt.</p>
+<pre><code class="language-sh">yunta open &lt;run-id&gt;
+yunta receipt &lt;run-id&gt;
+yunta verify &lt;run-id&gt; --json
+</code></pre>
+<p>Verification checks the recorded receipt. It cannot tell you which cases your tests omit. If the suite only checks $49 and $51, both patches pass. Keep the $50 assertion in the project and <a href="guides/learning.html">make the boundary rule available to the next agent</a>.</p>
+<p><a href="guides/writing-workflows.html">Build this example</a> · <a href="guides/configure.html#take-a-fix-to-a-pull-request">Take a real change to a pull request</a></p>
+
+      <footer><a href="./index.html">Manual home</a><a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/docs/example.md">View source ↗</a></footer>
+    </main>
+    <aside aria-label="On this page"><p>On this page</p><a href="#start-on-the-issue">Start on the issue</a><a href="#compare-the-evidence">Compare the evidence</a><a href="#read-the-trail">Read the trail</a></aside>
+  </div>
+</body>
+</html>

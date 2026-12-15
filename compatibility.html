@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Compatibility Guarantees and Version Matrix · Yunta</title>
+  <link rel="stylesheet" href="./manual.css">
+  <script defer src="./search.js"></script>
+  <script defer src="./manual.js"></script>
+</head>
+<body data-root="./" class="guide">
+  <a class="skip" href="#content">Skip to content</a>
+  <header><div class="bar">
+    <button id="menu" aria-expanded="false" aria-controls="topics">Menu</button>
+    <a class="brand" href="./index.html">Yunta <span>Manual</span></a>
+    <div role="search">
+      <input type="search" placeholder="Search the manual" aria-label="Search the manual" aria-controls="results" autocomplete="off">
+      <div id="results" hidden></div>
+    </div>
+    <a class="repo" href="https://github.com/eulke/yunta">GitHub ↗</a>
+  </div></header>
+  <div class="layout">
+    <nav id="topics" aria-label="Manual"><a href="./index.html">Overview</a><p>Start with a request</p><a href="./concepts.html">Why the engine owns the workflow</a><a href="./guides/bridges.html">Start in GitHub, Jira or Slack</a><a href="./example.html">From a failed check to review</a><a href="./tutorial.html">Your first local run</a><p>Build your own flow</p><a href="./guides/configure.html">Install and configure Yunta</a><a href="./gallery.html">Workflow gallery</a><a href="./guides/writing-workflows.html">Write and test a workflow</a><a href="./guides/writing-packs.html">Share a workflow pack</a><a href="./guides/workspace-and-knowledge.html">Name branches and worktrees</a><p>Review and improve</p><a href="./guides/web.html">Review in the browser</a><a href="./guides/tui.html">Work in the terminal</a><a href="./guides/desktop.html">Use the desktop app</a><a href="./guides/knowledge-sources.html">Give agents the right knowledge</a><a href="./guides/learning.html">Learn from repeated work</a><a href="./guides/metrics-rag-and-learning.html">Read metrics and manage storage</a><p>Run Yunta for a team</p><a href="./guides/server.html">Connect a team server</a><a href="./guides/organizations.html">Set organization policy</a><a href="./guides/ingestion-and-adoption.html">Route incoming work safely</a><a href="./guides/environments-and-merge-queue.html">Test and queue a pull request</a><a href="./guides/cluster-and-initiatives.html">Coordinate workers and repositories</a><a href="./guides/recovery.html">Recover a run or a workspace</a><p>Technical reference</p><a href="./reference/language.html">Workflow language and replay</a><a href="./reference/protocol.html">Protocol, CLI and MCP</a><a href="./explanation/security-and-sessions.html">Sandbox and provider sessions</a><a aria-current="page" href="./compatibility.html">Compatibility</a><a href="./roadmap.html">Capabilities and scope</a></nav>
+    <main id="content" tabindex="-1">
+      <div class="eyebrow">Technical reference</div>
+      <h1 id="compatibility-guarantees-and-version-matrix">Compatibility Guarantees and Version Matrix</h1>
+<p>Before upgrading, compare the client and daemon protocol, check the provider CLI on the execution host and <a href="guides/recovery.html">back up the store</a>. Use the platform matrix to choose a <a href="https://github.com/eulke/yunta/releases">release artifact</a>.</p>
+<h2 id="compatibility-promises">Compatibility promises</h2>
+<p>Every compatibility promise is enforced by an automated test suite in CI:</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>Promise</th>
+<th>Automated check</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>An append-only event log written by a published release can always be read and replayed deterministically.</td>
+<td><code>crates/engine/tests/replay_corpus.rs</code> (canonical JSONL event-log corpus and SQLite projection rebuilds)</td>
+</tr>
+<tr>
+<td>A client and a daemon using the same integer protocol version (<code>protocol_version = 1</code>) interoperate cleanly, ignoring unknown additive fields and surfacing explicit <code>incompatible</code> errors when versions differ.</td>
+<td><code>TransportContract</code> across Unix socket, HTTP, and browser client framing (<code>crates/client</code>, <code>crates/server</code>)</td>
+</tr>
+<tr>
+<td>Workflow and configuration YAML documents declaring <code>version: 1</code> remain valid and statically checkable.</td>
+<td>Bundled pack and <code>version: 1</code> workflow corpus (<code>crates/engine/tests/replay_corpus.rs</code>, <code>cargo xtask packs</code>)</td>
+</tr>
+<tr>
+<td>SQLite and PostgreSQL stores migrate forward cleanly without losing events or projections.</td>
+<td>Forward migration suites in <code>crates/store</code></td>
+</tr>
+<tr>
+<td>Every provider CLI has an explicit supported version range checked at preflight.</td>
+<td><code>ProviderDeclaration</code> version ranges (<code>crates/providers</code>) and <code>cargo xtask canary</code></td>
+</tr>
+<tr>
+<td>Command-line flags and subcommands preserve their meaning across minor and patch releases.</td>
+<td>CLI <code>--help</code> stability checks (<code>crates/cli</code>)</td>
+</tr>
+</tbody></table></div>
+<h2 id="protocol-and-schema-versioning">Protocol and schema versioning</h2>
+<ul>
+<li><strong>JSON-RPC protocol:</strong> <code>protocol_version</code> is an unsigned integer (currently <code>1</code>) checked by strict equality during <code>initialize</code>; any mismatch fails immediately with <code>incompatible</code>. Additive methods and optional JSON fields preserve compatibility within <code>protocol_version = 1</code>, while breaking wire changes increment the integer version.</li>
+<li><strong>Public schemas:</strong> Document schemas live under <code>schemas/</code> and the complete JSON-RPC method catalog lives at <code>crates/protocol/schemas/methods.json</code>. Both are generated directly from Rust domain and protocol types and checked in CI via <code>cargo xtask schema --check</code>.</li>
+<li><strong>Event log forward compatibility:</strong> Event records, snapshots, receipts, and persisted configuration layers ignore unknown additive JSON fields during deserialization while YAML parsers continue rejecting unknown keys in authored files. <code>fold</code> processes every known variant explicitly and preserves <code>has_unknown_event</code> if a newer event kind is encountered during read-only inspection so older binaries never silently corrupt state. Stale or unreadable <code>run_snapshots</code> rows automatically fall back to replaying <code>events_for_run</code> from sequence 1.</li>
+<li><strong>Database migrations:</strong> Both <code>SqliteStore</code> (WAL mode, locked by <code>&lt;data_dir&gt;/yunta.db.lock</code>) and <code>PostgresStore</code> execute checksummed forward-only migrations, verify physical schema contracts and <code>meta.projection_version</code> before sealing checksums, and fail closed on tampered checksums or newer database versions. Local SQLite daemons can boot into Maintenance Mode for explicit operator recovery via <code>yunta migrate --apply</code>, while PostgreSQL deployments run explicit operator migrations via <code>yunta migrate --apply --postgres-url &lt;DSN&gt;</code>.</li>
+</ul>
+<h2 id="provider-cli-version-matrix">Provider CLI version matrix</h2>
+<p>Preflight checks verify the installed provider CLI version before opening a confined session. Versions below the supported floor fail preflight with an actionable upgrade message; versions above the tested range log a warning while continuing.</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>Provider</th>
+<th>Binary</th>
+<th>Supported range</th>
+<th>Transport</th>
+<th>Confinement</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Claude Code</td>
+<td><code>claude</code></td>
+<td><code>&gt;=2.1.0</code></td>
+<td>Persistent JSON stream + session MCP bridge</td>
+<td>macOS Seatbelt / Linux <code>bwrap</code> + egress proxy</td>
+</tr>
+<tr>
+<td>OpenAI Codex</td>
+<td><code>codex</code></td>
+<td><code>&gt;=0.115.0</code></td>
+<td>Persistent <code>app-server</code> JSON-RPC + session MCP bridge</td>
+<td>macOS Seatbelt / Linux <code>bwrap</code> + egress proxy</td>
+</tr>
+<tr>
+<td>Antigravity</td>
+<td><code>agy</code> / <code>antigravity</code></td>
+<td><code>&gt;=1.0.0</code></td>
+<td>Persistent ACP JSON-RPC + session MCP bridge</td>
+<td>macOS Seatbelt / Linux <code>bwrap</code> + egress proxy</td>
+</tr>
+</tbody></table></div>
+<h2 id="platform-and-artifact-matrix">Platform and artifact matrix</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>Artifact</th>
+<th>Platforms</th>
+<th>Capabilities</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>yunta</code></td>
+<td>macOS (arm64, x64), Linux musl (arm64, x64)</td>
+<td>Full CLI, local Unix daemon, remote HTTP server, TUI, embedded web assets, MCP server, and bridges</td>
+</tr>
+<tr>
+<td><code>yunta</code> (Windows client)</td>
+<td>Windows (x64)</td>
+<td>CLI, TUI, and MCP server connected over HTTPS to a remote Unix team server (no local daemon or engine)</td>
+</tr>
+<tr>
+<td><code>yunta-worker</code></td>
+<td>macOS (arm64, x64), Linux musl (arm64, x64)</td>
+<td>Standalone execution worker over <code>yunta-exec</code>, fenced by <code>lease_epoch</code>, with zero database, forge, or engine links</td>
+</tr>
+<tr>
+<td><code>yunta-desktop</code></td>
+<td>macOS (arm64, x64), Linux (x64), Windows (x64)</td>
+<td>Native desktop app built with GPUI</td>
+</tr>
+<tr>
+<td>Container images (<code>ghcr.io/eulke/yunta</code>, <code>ghcr.io/eulke/yunta-worker</code>)</td>
+<td>Linux (<code>amd64</code>, <code>arm64</code>)</td>
+<td>Rootless images with <code>bubblewrap</code> for team server and cluster worker deployments</td>
+</tr>
+<tr>
+<td>Protocol schemas &amp; CycloneDX SBOM</td>
+<td>Platform-independent</td>
+<td><code>schemas/</code> archive, <code>methods.json</code>, and CycloneDX SBOM attached to every GitHub Release</td>
+</tr>
+</tbody></table></div>
+<h2 id="retirement-policy">Retirement policy</h2>
+<ul>
+<li>Incompatible workflow, protocol, or CLI changes only occur on a major version increment and include an explicit migration path in <a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/CHANGELOG.md">CHANGELOG.md</a>.</li>
+<li>Security advisories are audited daily in CI and before every release publication via <code>cargo deny check advisories</code>.</li>
+</ul>
+<p><a href="guides/configure.html">Install Yunta</a> · <a href="reference/protocol.html">Inspect a protocol response</a></p>
+
+      <footer><a href="./index.html">Manual home</a><a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/docs/compatibility.md">View source ↗</a></footer>
+    </main>
+    <aside aria-label="On this page"><p>On this page</p><a href="#compatibility-promises">Compatibility promises</a><a href="#protocol-and-schema-versioning">Protocol and schema versioning</a><a href="#provider-cli-version-matrix">Provider CLI version matrix</a><a href="#platform-and-artifact-matrix">Platform and artifact matrix</a><a href="#retirement-policy">Retirement policy</a></aside>
+  </div>
+</body>
+</html>

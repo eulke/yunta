@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Run a workflow without a model · Yunta</title>
+  <link rel="stylesheet" href="./manual.css">
+  <script defer src="./search.js"></script>
+  <script defer src="./manual.js"></script>
+</head>
+<body data-root="./" class="guide">
+  <a class="skip" href="#content">Skip to content</a>
+  <header><div class="bar">
+    <button id="menu" aria-expanded="false" aria-controls="topics">Menu</button>
+    <a class="brand" href="./index.html">Yunta <span>Manual</span></a>
+    <div role="search">
+      <input type="search" placeholder="Search the manual" aria-label="Search the manual" aria-controls="results" autocomplete="off">
+      <div id="results" hidden></div>
+    </div>
+    <a class="repo" href="https://github.com/eulke/yunta">GitHub ↗</a>
+  </div></header>
+  <div class="layout">
+    <nav id="topics" aria-label="Manual"><a href="./index.html">Overview</a><p>Start with a request</p><a href="./concepts.html">Why the engine owns the workflow</a><a href="./guides/bridges.html">Start in GitHub, Jira or Slack</a><a href="./example.html">From a failed check to review</a><a aria-current="page" href="./tutorial.html">Your first local run</a><p>Build your own flow</p><a href="./guides/configure.html">Install and configure Yunta</a><a href="./gallery.html">Workflow gallery</a><a href="./guides/writing-workflows.html">Write and test a workflow</a><a href="./guides/writing-packs.html">Share a workflow pack</a><a href="./guides/workspace-and-knowledge.html">Name branches and worktrees</a><p>Review and improve</p><a href="./guides/web.html">Review in the browser</a><a href="./guides/tui.html">Work in the terminal</a><a href="./guides/desktop.html">Use the desktop app</a><a href="./guides/knowledge-sources.html">Give agents the right knowledge</a><a href="./guides/learning.html">Learn from repeated work</a><a href="./guides/metrics-rag-and-learning.html">Read metrics and manage storage</a><p>Run Yunta for a team</p><a href="./guides/server.html">Connect a team server</a><a href="./guides/organizations.html">Set organization policy</a><a href="./guides/ingestion-and-adoption.html">Route incoming work safely</a><a href="./guides/environments-and-merge-queue.html">Test and queue a pull request</a><a href="./guides/cluster-and-initiatives.html">Coordinate workers and repositories</a><a href="./guides/recovery.html">Recover a run or a workspace</a><p>Technical reference</p><a href="./reference/language.html">Workflow language and replay</a><a href="./reference/protocol.html">Protocol, CLI and MCP</a><a href="./explanation/security-and-sessions.html">Sandbox and provider sessions</a><a href="./compatibility.html">Compatibility</a><a href="./roadmap.html">Capabilities and scope</a></nav>
+    <main id="content" tabindex="-1">
+      <div class="eyebrow">Start with a request</div>
+      <h1 id="run-a-workflow-without-a-model">Run a workflow without a model</h1>
+<p>Create a repository, check that its introduction exists, then decide whether to accept it. This exercise uses Git, a shell and <a href="guides/configure.html#install-yunta">Yunta on macOS or Linux</a>. It needs no provider account, remote repository or API token.</p>
+<p><strong>Your route</strong> · Create a repository → Run a check → Review the result → Verify the receipt</p>
+<h2 id="prepare-a-small-project">Prepare a small project</h2>
+<p>Start in a directory where you can create a new project. Git needs a name and email for the first commit.</p>
+<pre><code class="language-sh">git init -b main yunta-intro
+cd yunta-intro
+printf '%s\n' '# My shop' &gt; README.md
+git add README.md
+git commit -m "Introduce the shop"
+yunta init --dry-run
+yunta init
+yunta list
+</code></pre>
+<p>The preview shows what Yunta intends to write. Initialization creates the project configuration and installs the starter pack. Look for <code>yunta/fix</code> and <code>yunta/review</code> in the list. Both use an agent. The workflow you add next uses only a command and a decision.</p>
+<h2 id="add-a-check-and-a-decision">Add a check and a decision</h2>
+<p>Create the directory with <code>mkdir -p .yunta/workflows</code>. Save this file as <code>.yunta/workflows/intro.yaml</code>.</p>
+<pre><code class="language-yaml" data-steps="[{&quot;name&quot;:&quot;check&quot;,&quot;kind&quot;:&quot;command&quot;,&quot;start&quot;:55,&quot;end&quot;:112},{&quot;name&quot;:&quot;review&quot;,&quot;kind&quot;:&quot;gate&quot;,&quot;start&quot;:112,&quot;end&quot;:331}]">version: 1
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  check:
+    kind: command
+    script: test -s README.md
+  review:
+    kind: gate
+    after: [check]
+    ask: always
+    message: Accept the project introduction?
+    options:
+      - { id: accept, label: Accept }
+      - { id: repeat, label: Check again, to: check, max: 2 }
+</code></pre>
+<p>The shell command succeeds when the file has content. The dependency <code>after: [check]</code> keeps review behind the check. The reviewer can send it back up to twice.</p>
+<h2 id="start-the-run">Start the run</h2>
+<pre><code class="language-sh">yunta check intro
+yunta run intro --json
+</code></pre>
+<p>The first command checks the definition. The second runs it against the base commit. Copy the run's <code>id</code> from the JSON. Exit code <strong>3</strong> means the run is waiting for you. In a script with <code>set -e</code>, handle that code explicitly.</p>
+<p>If you see a failed command instead of the question, check that <code>README.md</code> has content <strong>in the base commit</strong>. Fix and commit the file, then start a new run. <a href="guides/configure.html#check-readiness">Troubleshoot setup and confinement</a> if the command cannot start.</p>
+<h2 id="make-the-decision">Make the decision</h2>
+<p>Replace <code>&lt;run-id&gt;</code> with your ID. The first command shows the question and the choices. The second records your answer.</p>
+<pre><code class="language-sh">yunta decide &lt;run-id&gt; --json
+yunta decide &lt;run-id&gt; accept
+</code></pre>
+<p>To explore the other path, choose <code>repeat</code> in place of <code>accept</code>, inspect the new decision and then accept. To use a visual interface, open <code>yunta open &lt;run-id&gt;</code> while the decision is waiting.</p>
+<h2 id="verify-your-result">Verify your result</h2>
+<pre><code class="language-sh">yunta receipt &lt;run-id&gt;
+yunta verify &lt;run-id&gt; --json
+</code></pre>
+<p>Look for <code>"ok": true</code>. The workflow finishes without changing any files. You have a record of the check and your answer. Verification checks the receipt's integrity and leaves the shell command untouched.</p>
+<p><a href="guides/configure.html#connect-a-provider-and-a-real-test">Add a coding agent</a> · <a href="guides/writing-workflows.html">Build a workflow with a delivery check</a> · <a href="guides/web.html">Inspect a decision in the browser</a></p>
+
+      <footer><a href="./index.html">Manual home</a><a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/docs/tutorial.md">View source ↗</a></footer>
+    </main>
+    <aside aria-label="On this page"><p>On this page</p><a href="#prepare-a-small-project">Prepare a small project</a><a href="#add-a-check-and-a-decision">Add a check and a decision</a><a href="#start-the-run">Start the run</a><a href="#make-the-decision">Make the decision</a><a href="#verify-your-result">Verify your result</a></aside>
+  </div>
+</body>
+</html>

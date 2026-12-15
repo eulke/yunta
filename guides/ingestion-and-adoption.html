@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Route incoming work safely · Yunta</title>
+  <link rel="stylesheet" href="../manual.css">
+  <script defer src="../search.js"></script>
+  <script defer src="../manual.js"></script>
+</head>
+<body data-root="../" class="guide">
+  <a class="skip" href="#content">Skip to content</a>
+  <header><div class="bar">
+    <button id="menu" aria-expanded="false" aria-controls="topics">Menu</button>
+    <a class="brand" href="../index.html">Yunta <span>Manual</span></a>
+    <div role="search">
+      <input type="search" placeholder="Search the manual" aria-label="Search the manual" aria-controls="results" autocomplete="off">
+      <div id="results" hidden></div>
+    </div>
+    <a class="repo" href="https://github.com/eulke/yunta">GitHub ↗</a>
+  </div></header>
+  <div class="layout">
+    <nav id="topics" aria-label="Manual"><a href="../index.html">Overview</a><p>Start with a request</p><a href="../concepts.html">Why the engine owns the workflow</a><a href="../guides/bridges.html">Start in GitHub, Jira or Slack</a><a href="../example.html">From a failed check to review</a><a href="../tutorial.html">Your first local run</a><p>Build your own flow</p><a href="../guides/configure.html">Install and configure Yunta</a><a href="../gallery.html">Workflow gallery</a><a href="../guides/writing-workflows.html">Write and test a workflow</a><a href="../guides/writing-packs.html">Share a workflow pack</a><a href="../guides/workspace-and-knowledge.html">Name branches and worktrees</a><p>Review and improve</p><a href="../guides/web.html">Review in the browser</a><a href="../guides/tui.html">Work in the terminal</a><a href="../guides/desktop.html">Use the desktop app</a><a href="../guides/knowledge-sources.html">Give agents the right knowledge</a><a href="../guides/learning.html">Learn from repeated work</a><a href="../guides/metrics-rag-and-learning.html">Read metrics and manage storage</a><p>Run Yunta for a team</p><a href="../guides/server.html">Connect a team server</a><a href="../guides/organizations.html">Set organization policy</a><a aria-current="page" href="../guides/ingestion-and-adoption.html">Route incoming work safely</a><a href="../guides/environments-and-merge-queue.html">Test and queue a pull request</a><a href="../guides/cluster-and-initiatives.html">Coordinate workers and repositories</a><a href="../guides/recovery.html">Recover a run or a workspace</a><p>Technical reference</p><a href="../reference/language.html">Workflow language and replay</a><a href="../reference/protocol.html">Protocol, CLI and MCP</a><a href="../explanation/security-and-sessions.html">Sandbox and provider sessions</a><a href="../compatibility.html">Compatibility</a><a href="../roadmap.html">Capabilities and scope</a></nav>
+    <main id="content" tabindex="-1">
+      <div class="eyebrow">Run Yunta for a team</div>
+      <h1 id="route-incoming-work-safely">Route incoming work safely</h1>
+<p>A customer files a bug. A maintainer adds a label. A webhook retries the delivery. Yunta needs to answer three questions before work starts.</p>
+<ol>
+<li><strong>Which project and workflow own the request?</strong> The bridge submits a target. The server can apply routing and input mappings.</li>
+<li><strong>Is this a repeat?</strong> A stable fingerprint ties the issue to its incident. Check the returned run ID before submitting again.</li>
+<li><strong>Who can authorize the work?</strong> A trusted maintainer can trigger work on untrusted content. Keep the reporter's trust level separate from the actor's permission to act.</li>
+</ol>
+<p><a href="bridges.html">Walk through GitHub, Jira and Slack</a> to see the request and reply from the user's perspective.</p>
+<h2 id="normalized-ingestion-and-deduplication">Normalized ingestion and deduplication</h2>
+<p>External bridges submit normalized <code>WorkItemEnvelope</code> payloads carrying:</p>
+<ul>
+<li><code>source</code> (<code>github</code>, <code>jira</code>, <code>sentry</code>, <code>datadog</code>, <code>snyk</code>, <code>zendesk</code>, <code>schedule</code>)</li>
+<li><code>external_id</code> and canonical deduplication <code>fingerprint</code> (<code>github:&lt;owner&gt;/&lt;repo&gt;#&lt;number&gt;</code>, <code>jira:&lt;site_id&gt;:&lt;issue_key&gt;</code>)</li>
+<li><code>idempotency_key</code>, target <code>(project_id, workflow, priority)</code> (optionally resolved by <code>server.ingestion.routing</code> rules with <code>input_map</code>), <code>trigger_actor</code>, <code>content_trust</code>, and normalized <code>payload</code></li>
+</ul>
+<p>Every submission checks the <code>incidents</code> table atomically inside a transaction. Repeat webhooks while a run is active or within the cooldown window increment <code>occurrence_count</code> and return <code>deduplicated: true</code> with the existing <code>run_id</code> instead of spawning duplicate runs.</p>
+<p>Submit an envelope directly from CLI or MCP:</p>
+<pre><code class="language-sh">yunta ingest submit ./work-item.json
+</code></pre>
+<h2 id="verify-the-human-behind-an-action">Verify the human behind an action</h2>
+<p>The bridge identifies the external account and webhook event. When trusted identity mapping is enabled, the daemon checks replay protection, maps the external account to a verified subject and enforces the approval policy, including <code>no_self_approval</code>. The event records the service that relays the action. An unknown account has no delegated approval rights.</p>
+<h2 id="untrusted-input-safety---profile-untrusted-safe">Untrusted input safety (<code>--profile untrusted-safe</code>)</h2>
+<p>External untrusted items follow <code>policy.untrusted_mode</code>:</p>
+<ul>
+<li><strong><code>gate_before_any_agent</code></strong> <em>(default)</em>: prepends a synthetic <code>ask: always</code> human gate (<code>approve-run</code> / <code>close</code>) before any agent session opens.</li>
+<li><strong><code>untrusted_safe_workflow</code></strong>: permits only allowlisted workflows passing static verification:</li>
+</ul>
+<pre><code class="language-sh">yunta check my-workflow --profile untrusted-safe
+</code></pre>
+<p>The <code>untrusted-safe</code> checker proves that every path to a privileged node passes through a non-external <code>ask: always</code> human gate (closing parallel-branch bypasses) and rejects <code>command</code>, <code>tasks</code>, <code>pull_request</code>, <code>call</code>, <code>permissions: edit</code>, non-<code>none</code> <code>network</code>, <code>secrets</code>, <code>mcp</code>, <code>knowledge_rag</code>, <code>environment</code>, <code>context: [{ command }]</code>, and <code>hooks</code> before that gate.</p>
+<h2 id="signed-packs-and-gradual-adoption-levels">Signed packs and gradual adoption levels</h2>
+<ul>
+<li><strong>Signed <code>packs.lock</code>:</strong> Setting <code>policy.packs_require_signature: true</code> and configuring <code>packs_publisher_keys</code> verifies canonical Ed25519 signatures on every project and global locked pack during <code>yunta pack audit</code>, <code>run.start</code>, and <code>ingestion.submit</code>. The bundled <code>packs/bugfix-repro</code> pack demonstrates a test-first reproduction workflow.</li>
+<li><strong>Adoption levels:</strong> Each <code>(project_id, pack_ref)</code> starts at Level 0 (<code>repro_only</code>) and computes <code>effective_level = min(config.adoption.level, policy.adoption_max_level, current_level)</code>, frozen into <code>run_created.effective_level</code>. Level 0 requires non-empty <code>workspace.test_paths</code> and <code>scope: test_paths</code> on edit nodes; Level 1 raises <code>ask</code> to <code>always</code> on non-<code>external</code> gates showing <code>tasks</code> or <code>changes</code>; Level 2 rejects <code>unproven</code> on tasks touching non-documentation paths (exempting <code>merge_repair</code> inherited criteria).</li>
+</ul>
+<pre><code class="language-sh">yunta adoption status --project default --pack yunta/bugfix-repro
+yunta adoption promote yunta/bugfix-repro 1 --project default
+</code></pre>
+<p><a href="writing-packs.html">Install a pack</a> · <a href="organizations.html">Check policy</a> · <a href="environments-and-merge-queue.html">Queue a reviewed change</a></p>
+
+      <footer><a href="../index.html">Manual home</a><a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/docs/guides/ingestion-and-adoption.md">View source ↗</a></footer>
+    </main>
+    <aside aria-label="On this page"><p>On this page</p><a href="#normalized-ingestion-and-deduplication">Normalized ingestion and deduplication</a><a href="#verify-the-human-behind-an-action">Verify the human behind an action</a><a href="#untrusted-input-safety---profile-untrusted-safe">Untrusted input safety (--profile untrusted-safe)</a><a href="#signed-packs-and-gradual-adoption-levels">Signed packs and gradual adoption levels</a></aside>
+  </div>
+</body>
+</html>

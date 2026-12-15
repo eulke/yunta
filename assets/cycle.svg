@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 340" role="img" aria-labelledby="title desc">
+  <title id="title">How a team improves its next run</title>
+  <desc id="desc">Authorized local files, Git sources and external search inform a run. Yunta records outcomes. A learning check groups patterns and can open a draft pull request. A person investigates, edits and approves useful guidance. The team updates the source or workflow and checks the next run.</desc>
+  <defs>
+    <style>text{font-family:system-ui,sans-serif;fill:#172e4f;font-size:20px;font-weight:650}.s{fill:#445c78;font-size:16px;font-weight:450}.l{fill:#345eae;font-size:14px;letter-spacing:1.3px}</style>
+    <marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7z" fill="#5574a9"/></marker>
+  </defs>
+  <rect width="880" height="340" rx="18" fill="#f2f6fc"/>
+  <g fill="white" stroke="#bacbe5">
+    <rect x="25" y="25" width="238" height="114" rx="12"/><rect x="321" y="25" width="238" height="114" rx="12"/>
+    <rect x="617" y="25" width="238" height="114" rx="12"/><rect x="617" y="201" width="238" height="114" rx="12"/>
+    <rect x="321" y="201" width="238" height="114" rx="12" fill="#d8f2e8" stroke="#abdcca"/><rect x="25" y="201" width="238" height="114" rx="12"/>
+  </g>
+  <g stroke="#5574a9" stroke-width="2" fill="none" marker-end="url(#tip)">
+    <path d="M263 82h54"/><path d="M559 82h54"/><path d="M736 139v58"/><path d="M617 258h-54"/><path d="M321 258h-54"/><path d="M144 201v-58"/>
+  </g>
+  <text x="43" y="52" class="l">01 · SOURCES</text><text x="43" y="82">Select guidance</text>
+  <text x="43" y="106" class="s">Local files, Git mirrors,</text><text x="43" y="126" class="s">external search</text>
+  <text x="339" y="52" class="l">02 · WORKFLOW</text><text x="339" y="82">Run and check</text>
+  <text x="339" y="106" class="s">Agents use context.</text><text x="339" y="126" class="s">Yunta tests the result.</text>
+  <text x="635" y="52" class="l">03 · SIGNALS</text><text x="635" y="82">Record outcomes</text>
+  <text x="635" y="106" class="s">For example, a repair</text><text x="635" y="126" class="s">on a queued change</text>
+  <text x="635" y="228" class="l">04 · LEARNING CHECK</text><text x="635" y="258">Group patterns</text>
+  <text x="635" y="282" class="s">An eligible group can</text><text x="635" y="302" class="s">produce a draft PR.</text>
+  <text x="339" y="228" class="l" style="fill:#12634c">05 · HUMAN REVIEW</text><text x="339" y="258">Check the cause</text>
+  <text x="339" y="282" class="s">Refine the rule, test it,</text><text x="339" y="302" class="s">or dismiss the proposal.</text>
+  <text x="43" y="228" class="l">06 · TEAM</text><text x="43" y="258">Put it to work</text>
+  <text x="43" y="282" class="s">Merge, refresh sources,</text><text x="43" y="302" class="s">compare later runs.</text>
+</svg>

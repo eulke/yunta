@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Workflow language and replay · Yunta</title>
+  <link rel="stylesheet" href="../manual.css">
+  <script defer src="../search.js"></script>
+  <script defer src="../manual.js"></script>
+</head>
+<body data-root="../" class="guide">
+  <a class="skip" href="#content">Skip to content</a>
+  <header><div class="bar">
+    <button id="menu" aria-expanded="false" aria-controls="topics">Menu</button>
+    <a class="brand" href="../index.html">Yunta <span>Manual</span></a>
+    <div role="search">
+      <input type="search" placeholder="Search the manual" aria-label="Search the manual" aria-controls="results" autocomplete="off">
+      <div id="results" hidden></div>
+    </div>
+    <a class="repo" href="https://github.com/eulke/yunta">GitHub ↗</a>
+  </div></header>
+  <div class="layout">
+    <nav id="topics" aria-label="Manual"><a href="../index.html">Overview</a><p>Start with a request</p><a href="../concepts.html">Why the engine owns the workflow</a><a href="../guides/bridges.html">Start in GitHub, Jira or Slack</a><a href="../example.html">From a failed check to review</a><a href="../tutorial.html">Your first local run</a><p>Build your own flow</p><a href="../guides/configure.html">Install and configure Yunta</a><a href="../gallery.html">Workflow gallery</a><a href="../guides/writing-workflows.html">Write and test a workflow</a><a href="../guides/writing-packs.html">Share a workflow pack</a><a href="../guides/workspace-and-knowledge.html">Name branches and worktrees</a><p>Review and improve</p><a href="../guides/web.html">Review in the browser</a><a href="../guides/tui.html">Work in the terminal</a><a href="../guides/desktop.html">Use the desktop app</a><a href="../guides/knowledge-sources.html">Give agents the right knowledge</a><a href="../guides/learning.html">Learn from repeated work</a><a href="../guides/metrics-rag-and-learning.html">Read metrics and manage storage</a><p>Run Yunta for a team</p><a href="../guides/server.html">Connect a team server</a><a href="../guides/organizations.html">Set organization policy</a><a href="../guides/ingestion-and-adoption.html">Route incoming work safely</a><a href="../guides/environments-and-merge-queue.html">Test and queue a pull request</a><a href="../guides/cluster-and-initiatives.html">Coordinate workers and repositories</a><a href="../guides/recovery.html">Recover a run or a workspace</a><p>Technical reference</p><a aria-current="page" href="../reference/language.html">Workflow language and replay</a><a href="../reference/protocol.html">Protocol, CLI and MCP</a><a href="../explanation/security-and-sessions.html">Sandbox and provider sessions</a><a href="../compatibility.html">Compatibility</a><a href="../roadmap.html">Capabilities and scope</a></nav>
+    <main id="content" tabindex="-1">
+      <div class="eyebrow">Technical reference</div>
+      <h1 id="workflow-language-and-replay">Workflow language and replay</h1>
+<p>Use the <a href="../guides/writing-workflows.html">shipping workflow</a> for a complete example. The <a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/crates/domain/src/workflow.rs">workflow types</a>, <a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/crates/domain/src/expr.rs">expressions</a> and <a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/crates/domain/src/check.rs">static checker</a> define the accepted language.</p>
+<h2 id="workflow-structure">Workflow structure</h2>
+<p>A workflow declares <code>version: 1</code> and a map of named nodes. A project file lives under <code>.yunta/workflows/</code>. Packs can supply workflows with their own prompts. Unknown keys and duplicate keys produce line and column diagnostics.</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>If you need to…</th>
+<th>Use</th>
+<th>What to check</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Wait for earlier work</td>
+<td><code>after</code></td>
+<td>A dependency establishes order. Declare context separately for data the step needs.</td>
+</tr>
+<tr>
+<td>Pick a path</td>
+<td><code>when</code></td>
+<td>Reference a choice or output available on that route.</td>
+</tr>
+<tr>
+<td>Send work back</td>
+<td>A gate option with <code>to</code></td>
+<td>Bound the return route and make the destination reachable.</td>
+</tr>
+<tr>
+<td>Restrict a writer</td>
+<td><code>permissions: edit</code> with <code>scope</code></td>
+<td>Keep protected tests and specifications outside the edit scope.</td>
+</tr>
+<tr>
+<td>Require proof at delivery</td>
+<td><code>invariant: true</code> on a command</td>
+<td>Keep the invariant independent of ordinary step dependencies.</td>
+</tr>
+<tr>
+<td>Publish a change</td>
+<td><code>kind: pull_request</code></td>
+<td>Check the base, credentials and prior approval gate.</td>
+</tr>
+</tbody></table></div>
+<h2 id="expressions">Expressions</h2>
+<p>Predicates in <code>when</code>, <code>requires</code>, <code>fits</code> and <code>criteria.expect</code> use typed expressions. For example, <code>gates.depth == "quick"</code> selects the short route in <a href="../gallery.html">Fragua</a>. A reviewer can require <code>open("major") == 0</code> before leaving a review step.</p>
+<p>An option's <code>fits</code> condition can be true, false or unknown until another step produces data. When a choice stops fitting, the gate moves forward to the next viable non-route option. An unconditional last option provides a ceiling.</p>
+<h2 id="runner-configuration-model-and-effort">Runner configuration (<code>model</code> and <code>effort</code>)</h2>
+<p>Each entry under <code>runners:</code> in <code>.yunta/config.yaml</code> declares a <code>provider</code>, an optional <code>model</code>, an optional <code>effort</code>, and an optional <code>fallback</code> list:</p>
+<ul>
+<li><strong>Automatic model selection:</strong> Omitting <code>model:</code> or setting <code>model: auto</code> lets the provider CLI choose its automatic default model. Sessions record the concrete resolved model reported by the provider in the event log (<code>SessionOpened</code> and <code>SessionModelResolved</code>), <code>RunView</code>, and <code>Receipt</code>. When an organization policy sets a non-empty <code>models_allow</code> list, automatic runners fail closed (<code>policy_model_pin_required</code>) until an explicit allowed <code>model:</code> is pinned across all reachable runners, fallback chains, and called workflows.</li>
+</ul>
+<p>Use <code>yunta check --config</code> to verify provider-specific effort values and <code>yunta provider models</code> to inspect the host's available choices.</p>
+<h2 id="static-checking">Static checking</h2>
+<p>A static check resolves names, permissions and expressions across possible routes. It cannot predict test results. To inspect both validation and one simulated route, use a source checkout.</p>
+<pre><code class="language-sh">cargo run -p yunta-domain --example check -- packs/fragua/workflows/fragua.yaml --config crates/domain/tests/fixtures/pack-config.yaml
+cargo run -p yunta-domain --example walk -- packs/fragua/workflows/fragua.yaml --config crates/domain/tests/fixtures/pack-config.yaml --gate kind=bug --gate depth=quick
+</code></pre>
+<h2 id="event-log-fold-and-sqlite-store">Event log, fold, and SQLite store</h2>
+<ul>
+<li>Every run transition is recorded in <code>events</code> ordered strictly by <code>(run_id, seq)</code> with a <code>PublicEvent</code> stream in <code>public_events</code>.</li>
+<li><code>fold(RunState, &amp;Event) -&gt; RunState</code> handles every event variant explicitly without wildcards; <code>next(&amp;RunState, &amp;CheckedWorkflow) -&gt; Vec&lt;Step&gt;</code> derives deterministic next steps with stable <code>StepId</code> values.</li>
+<li><code>yunta-store</code> persists events in WAL-mode SQLite, updates derived <code>runs</code>, <code>decisions</code>, and <code>object_refs</code> tables in the same transaction, stores content-addressed objects under <code>objects/&lt;aa&gt;/&lt;sha256&gt;</code>, supports <code>VACUUM INTO</code> backups, refuses databases newer than the binary schema version, and rebuilds run-derived projections cleanly while preserving ingestion and merge-queue object roots.</li>
+<li>Public <a href="https://github.com/eulke/yunta/tree/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/schemas">JSON Schemas</a> include <a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/schemas/event.schema.json">events</a> and <a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/schemas/receipt.schema.json">receipts</a> and stay synchronized via <code>cargo xtask schema --check</code>.</li>
+</ul>
+<p><a href="../guides/web.html">Check a workflow in Studio</a> · <a href="protocol.html">Inspect events over the protocol</a></p>
+
+      <footer><a href="../index.html">Manual home</a><a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/docs/reference/language.md">View source ↗</a></footer>
+    </main>
+    <aside aria-label="On this page"><p>On this page</p><a href="#workflow-structure">Workflow structure</a><a href="#expressions">Expressions</a><a href="#runner-configuration-model-and-effort">Runner configuration (model and effort)</a><a href="#static-checking">Static checking</a><a href="#event-log-fold-and-sqlite-store">Event log, fold, and SQLite store</a></aside>
+  </div>
+</body>
+</html>

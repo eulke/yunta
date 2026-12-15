@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Protocol Reference · Yunta</title>
+  <link rel="stylesheet" href="../manual.css">
+  <script defer src="../search.js"></script>
+  <script defer src="../manual.js"></script>
+</head>
+<body data-root="../" class="guide">
+  <a class="skip" href="#content">Skip to content</a>
+  <header><div class="bar">
+    <button id="menu" aria-expanded="false" aria-controls="topics">Menu</button>
+    <a class="brand" href="../index.html">Yunta <span>Manual</span></a>
+    <div role="search">
+      <input type="search" placeholder="Search the manual" aria-label="Search the manual" aria-controls="results" autocomplete="off">
+      <div id="results" hidden></div>
+    </div>
+    <a class="repo" href="https://github.com/eulke/yunta">GitHub ↗</a>
+  </div></header>
+  <div class="layout">
+    <nav id="topics" aria-label="Manual"><a href="../index.html">Overview</a><p>Start with a request</p><a href="../concepts.html">Why the engine owns the workflow</a><a href="../guides/bridges.html">Start in GitHub, Jira or Slack</a><a href="../example.html">From a failed check to review</a><a href="../tutorial.html">Your first local run</a><p>Build your own flow</p><a href="../guides/configure.html">Install and configure Yunta</a><a href="../gallery.html">Workflow gallery</a><a href="../guides/writing-workflows.html">Write and test a workflow</a><a href="../guides/writing-packs.html">Share a workflow pack</a><a href="../guides/workspace-and-knowledge.html">Name branches and worktrees</a><p>Review and improve</p><a href="../guides/web.html">Review in the browser</a><a href="../guides/tui.html">Work in the terminal</a><a href="../guides/desktop.html">Use the desktop app</a><a href="../guides/knowledge-sources.html">Give agents the right knowledge</a><a href="../guides/learning.html">Learn from repeated work</a><a href="../guides/metrics-rag-and-learning.html">Read metrics and manage storage</a><p>Run Yunta for a team</p><a href="../guides/server.html">Connect a team server</a><a href="../guides/organizations.html">Set organization policy</a><a href="../guides/ingestion-and-adoption.html">Route incoming work safely</a><a href="../guides/environments-and-merge-queue.html">Test and queue a pull request</a><a href="../guides/cluster-and-initiatives.html">Coordinate workers and repositories</a><a href="../guides/recovery.html">Recover a run or a workspace</a><p>Technical reference</p><a href="../reference/language.html">Workflow language and replay</a><a aria-current="page" href="../reference/protocol.html">Protocol, CLI and MCP</a><a href="../explanation/security-and-sessions.html">Sandbox and provider sessions</a><a href="../compatibility.html">Compatibility</a><a href="../roadmap.html">Capabilities and scope</a></nav>
+    <main id="content" tabindex="-1">
+      <div class="eyebrow">Technical reference</div>
+      <h1 id="protocol-reference">Protocol Reference</h1>
+<p>Every Yunta interface (CLI, control MCP, and interactive hosts) talks to the daemon over the same versioned JSON-RPC 2.0 protocol (<code>protocol_version: 1</code>). The machine-readable method catalog lives in <a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/crates/protocol/schemas/methods.json">methods.json</a> and is kept synchronized by <code>cargo xtask schema --check</code>.</p>
+<p><a href="../assets/architecture.svg"><img src="../assets/architecture.svg" alt="Workspace clients, integrations and bridges talk to one daemon through JSON-RPC."></a></p>
+<h2 id="handshake-and-surfaces">Handshake and surfaces</h2>
+<p>Connections open with <code>initialize</code>, supplying <code>protocol_version</code>, <code>client_name</code>, <code>client_version</code>, <code>surface</code> (<code>cli</code>, <code>tui</code>, <code>mcp</code>, <code>web</code>, <code>desktop</code>, <code>bridge</code>), and optional absolute <code>project_root</code> on local Unix-socket connections. Incompatible protocol versions fail immediately with <code>incompatible</code>. On remote HTTP and WebSocket transports, supplying <code>project_root</code> fails closed with <code>forbidden</code> (<code>remote_project_root_forbidden</code>). On local Unix connections from an unregistered non-git directory, project-scoped methods refuse with <code>refused</code> (<code>unregistered_project_root</code>) until initialized as a git repository or registered with <code>project.add</code>.</p>
+<p>For an integration that follows a review, keep the run ID and decision ID together. The event actor records the originating surface. Different clients can inspect the same run.</p>
+<h2 id="follow-a-run">Follow a run</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>Intent</th>
+<th>Call</th>
+<th>Keep for the next step</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Check readiness</td>
+<td><code>run.preflight</code></td>
+<td>Any blocking diagnostic and suggested action</td>
+</tr>
+<tr>
+<td>Submit work</td>
+<td><code>run.start</code> or <a href="../guides/ingestion-and-adoption.html"><code>ingestion.submit</code></a></td>
+<td>The run ID</td>
+</tr>
+<tr>
+<td>Follow progress</td>
+<td><code>run.get</code> and <code>run.events</code></td>
+<td>The next cursor and open decision IDs</td>
+</tr>
+<tr>
+<td>Inspect and answer</td>
+<td><code>decision.get</code>, optionally <code>decision.note</code>, then <code>decision.resolve</code></td>
+<td>A current revision and a choice the gate offers</td>
+</tr>
+<tr>
+<td>Inspect the result</td>
+<td><code>run.receipt</code> and <code>run.verify</code></td>
+<td>The evidence and verification result</td>
+</tr>
+</tbody></table></div>
+<p>Use the <a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/crates/protocol/schemas/methods.json">generated method catalog</a> for request and response shapes. <a href="../guides/bridges.html#check-the-round-trip">Bridge consumers</a> use a separate cursor for public events.</p>
+<h3 id="readiness-initialization-and-provider-model-catalogs">Readiness, initialization, and provider model catalogs</h3>
+<ul>
+<li><code>project.init</code> accepts <code>{ force, dry_run }</code> (<code>ProjectInitParams</code>) and returns a typed <code>ProjectInitView</code> describing detected providers, test command, toolchain read paths, and generated YAML. Setting <code>dry_run: true</code> performs zero disk writes. <code>project.init</code> refuses <code>/</code> and the user's home directory (<code>unsafe_project_root</code>, even when <code>$HOME/.git</code> exists) so project initialization never overwrites <code>~/.yunta/config.yaml</code>. <code>project.add</code> defaults its <code>path</code> to the caller's bound local repository when omitted. On remote calls, <code>project_root</code> is redacted to the logical project name.</li>
+<li><code>run.preflight</code> returns a <code>PreflightReport</code> containing both <code>errors</code> strings and structured <code>issues</code> (<code>PreflightIssue</code> with <code>PreflightIssueKind</code> and optional <code>RemediationAction</code>) alongside <code>project_initialized</code>. Invalid configuration layers and uninitialized repositories fail closed on both <code>run.preflight</code> and <code>run.start</code>; remote responses redact project paths to <code>.yunta/config.yaml</code> and collapse server-side (<code>machine</code> / <code>person</code>) errors to scope <code>server</code> and path <code>&lt;redacted&gt;</code>.</li>
+<li><code>config.check</code> returns <code>WorkflowCheckView</code> (<code>ok: false</code> with diagnostics including <code>project_not_initialized</code> or remote-redacted layer errors) rather than throwing transport errors, and <code>config.save</code> requires the <code>admin</code> role (rejecting <code>scope: "person"</code> on remote servers).</li>
+<li><code>provider.models</code> returns <code>Vec&lt;ProviderModelCatalogView&gt;</code> tagged with <code>source</code> (<code>live</code>, <code>observed</code>, <code>rolling_aliases</code>, <code>unavailable</code>), <code>supports_auto</code>, <code>default_model</code>, <code>models</code>, and <code>note</code>. Claude reports rolling aliases with passively observed defaults, ACP providers report passively observed models from confined sessions without spawning probes, and Codex runs confined <code>model/list</code> discovery inside the OS sandbox (cached with binary-fingerprint invalidation; remote non-admin callers receive cached or passive results only).</li>
+<li><code>migration.plan</code> and <code>migration.apply</code> expose advisory lossless configuration upgrades (<code>config.project.auto_models</code> and local-only <code>config.person.auto_models</code>) under per-path configuration write locks with compare-and-swap <code>expected_revisions</code>, removing starter pinned model strings while preserving comments, formatting, and deliberate user pins.</li>
+<li><code>run.events</code> accepts <code>{ run_id, cursor?, limit? }</code> (<code>RunEventsParams</code>). Supplying <code>limit</code> returns a paginated slice and <code>next_cursor</code> when more events follow; omitting <code>limit</code> returns the full event stream with <code>next_cursor: null</code>.</li>
+<li><code>merge_queue.enqueue</code> resolves <code>project_id</code> from explicit input, the run's owning project (treating older runs without a recorded project as <code>default</code>), <code>auth.project</code>, or the local bound repository, rejecting cross-project mismatches with <code>invalid</code> (<code>run_project_mismatch</code>) and unregistered explicit projects with <code>not_found</code>. <code>merge_queue.status</code> defaults omitted <code>project_id</code> to a project-scoped token's project, and <code>merge_queue.*</code>, <code>adoption.*</code>, <code>deployment.status</code>, and <code>knowledge.*</code> enforce project-scoped token boundaries (<code>forbidden</code> / <code>project_scope_denied</code>).</li>
+</ul>
+<h3 id="decision-note-batches-and-revision-checks">Decision note batches and revision checks</h3>
+<ul>
+<li><code>decision.note</code> accepts either a single note object (<code>run_id</code>, <code>decision_id</code>, <code>part</code>, optional <code>passage</code>, <code>text</code>) or an atomic <code>batch</code> array of note objects (<code>{ "batch": [...] }</code>). Every item in <code>batch</code> is validated against the live decision before any event appends; if any item fails validation, zero notes are persisted.</li>
+<li><code>decision.resolve</code> accepts an optional <code>expected_revision</code> integer (optimistic compare-and-swap against the run's current event sequence). When supplied and lower than the live revision, the daemon rejects the resolution with <code>conflict</code> (<code>stale_review_revision</code>) even if the chosen option matches an already-resolved decision.</li>
+</ul>
+<h2 id="structured-errors">Structured errors</h2>
+<p>Errors never carry free-form prose from the daemon; <code>yunta-render</code> turns structured <code>ProtocolError</code> values (<code>code</code>, <code>rule</code>, <code>data</code>, <code>fix</code>) into human-readable output across every surface.</p>
+<p>Use the <a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/crates/protocol/src/error.rs">protocol error type</a> to distinguish an invalid request from a policy refusal or a stale revision.</p>
+<h2 id="live-subscriptions">Live subscriptions</h2>
+<p>Clients call <code>subscribe</code> and <code>unsubscribe</code> over a local socket or authenticated remote WebSocket (<code>/ws</code>) to receive real-time push updates. Every server-pushed notification uses the single JSON-RPC 2.0 notification method <code>subscription.event</code> carrying a tagged <code>SubscriptionEvent</code> payload (<code>kind</code>: <code>run_changed</code>, <code>run_voice</code>, <code>decisions_changed</code>, <code>merge_queue_changed</code>, or <code>initiatives_changed</code>).</p>
+<p>Public subscription topics:</p>
+<ul>
+<li><code>runs</code> — run lifecycle changes across projects.</li>
+<li><code>run:&lt;run_id&gt;</code> — state transitions for a specific run.</li>
+<li><code>run:&lt;run_id&gt;/voice</code> — streaming agent voice lines for a specific run.</li>
+<li><code>decisions</code> — open decision updates (emitting an empty <code>decisions: []</code> frame when the final open decision resolves).</li>
+<li><code>merge_queue</code> — merge queue status snapshots.</li>
+<li><code>initiatives</code> — multi-repository initiative state changes.</li>
+</ul>
+<h2 id="typescript-sdk">TypeScript SDK</h2>
+<p><code>cargo xtask sdk</code> generates the strict TypeScript client definitions at <a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/web/src/protocol/generated.ts">generated.ts</a> directly from <a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/crates/protocol/schemas/methods.json">methods.json</a>, including <code>PROTOCOL_METHODS</code>, <code>PROTOCOL_ERROR_CODES</code>, <code>ConfigGetResult</code>, <code>SubscriptionTopic</code>, and <code>SubscriptionEvent</code>. <code>cargo xtask sdk --check</code> verifies byte-for-byte freshness in CI.</p>
+<h2 id="control-mcp-parity">Control MCP parity</h2>
+<p>To give an MCP host access to the same workflows, configure a standard input/output server with <code>yunta</code> as the command and <code>mcp</code> as the argument. Start the host in the repository or configure a remote server. Ask it to list workflows and inspect a definition before you start a run. The control server manages runs. An agent inside a run receives a separate set of <a href="../explanation/security-and-sessions.html">session tools</a>.</p>
+<p><code>yunta mcp</code> exposes every non-internal method in the catalog as an MCP tool named <code>&lt;group&gt;_&lt;action&gt;</code> (for example <code>run_start</code>, <code>decision_note</code>, <code>decision_resolve</code>, <code>workflow_graph</code>). Every tool advertises its generated JSON Schema parameter contract in <code>tools/list</code>, validates argument types strictly without coercion, and shares a single persistent daemon connection across invocations. Each successful call returns:</p>
+<ul>
+<li><code>structuredContent</code> — the exact protocol JSON view.</li>
+<li><code>content</code> — Markdown prose rendered from the same <code>yunta-render</code> <code>Doc</code> via <code>surco-markdown</code> (or canonical Mermaid syntax when <code>workflow_graph</code> receives <code>format: "mermaid"</code>).</li>
+</ul>
+<p>Hardened MCP safeguards and JSON-RPC 2.0 error codes:</p>
+<ul>
+<li><code>-32601</code> — unknown tool name.</li>
+<li><code>-32602</code> — invalid parameter types, partial note anchors, non-boolean <code>execute</code> on <code>run_prune</code>, conflicting flags, or workflow/run mismatch on <code>workflow_graph</code>.</li>
+<li><code>-32001</code> — refused note anchor, out-of-bounds passage, unknown document part, or empty note body.</li>
+<li><code>-32002</code> — step-1 confirmation required or stale <code>confirmation_token</code> on <code>decision_resolve</code> (returns consequences, live <code>review_rev</code>, and a single-use <code>confirmation_token</code> for step 2).</li>
+<li><code>-32003</code> — policy, RBAC, or authentication refusal.</li>
+<li><code>-32004</code> — missing run, decision, workflow, or file.</li>
+<li><code>-32005</code> — unavailable or conflicting live daemon action.</li>
+</ul>
+<h2 id="cli-output-modes-and-exit-codes">CLI output modes and exit codes</h2>
+<p>The CLI supports four deterministic output modes: TTY ANSI (with shortest unique run suffix highlighted), live TTY (<code>--follow</code> using an ANSI stderr live region), headerless tab-separated machine output (<code>--tsv</code>, zero ANSI escapes), and typed JSON (<code>--json</code>). Process exit codes are:</p>
+<ul>
+<li><code>0</code> — success.</li>
+<li><code>1</code> — policy, retention, verification, doctor readiness, blocked preflight, or runtime refusal (<code>doctor --box -- &lt;cmd&gt;</code> propagates the confined command's non-zero exit code).</li>
+<li><code>2</code> — invalid arguments, validation failure, ambiguous run ID, unknown workflow/file, or non-interactive <code>prune</code> without <code>--dry-run</code>/<code>--apply</code>.</li>
+<li><code>3</code> — attached run or <code>status --follow</code> settled on a waiting gate.</li>
+<li><code>130</code> — interrupted by <code>SIGINT</code>.</li>
+</ul>
+<p><a href="../guides/server.html">Connect a server</a> · <a href="language.html">Understand replay</a></p>
+
+      <footer><a href="../index.html">Manual home</a><a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/docs/reference/protocol.md">View source ↗</a></footer>
+    </main>
+    <aside aria-label="On this page"><p>On this page</p><a href="#handshake-and-surfaces">Handshake and surfaces</a><a href="#follow-a-run">Follow a run</a><a href="#structured-errors">Structured errors</a><a href="#live-subscriptions">Live subscriptions</a><a href="#typescript-sdk">TypeScript SDK</a><a href="#control-mcp-parity">Control MCP parity</a><a href="#cli-output-modes-and-exit-codes">CLI output modes and exit codes</a></aside>
+  </div>
+</body>
+</html>

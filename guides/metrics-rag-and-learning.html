@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Track rework and manage storage · Yunta</title>
+  <link rel="stylesheet" href="../manual.css">
+  <script defer src="../search.js"></script>
+  <script defer src="../manual.js"></script>
+</head>
+<body data-root="../" class="guide">
+  <a class="skip" href="#content">Skip to content</a>
+  <header><div class="bar">
+    <button id="menu" aria-expanded="false" aria-controls="topics">Menu</button>
+    <a class="brand" href="../index.html">Yunta <span>Manual</span></a>
+    <div role="search">
+      <input type="search" placeholder="Search the manual" aria-label="Search the manual" aria-controls="results" autocomplete="off">
+      <div id="results" hidden></div>
+    </div>
+    <a class="repo" href="https://github.com/eulke/yunta">GitHub ↗</a>
+  </div></header>
+  <div class="layout">
+    <nav id="topics" aria-label="Manual"><a href="../index.html">Overview</a><p>Start with a request</p><a href="../concepts.html">Why the engine owns the workflow</a><a href="../guides/bridges.html">Start in GitHub, Jira or Slack</a><a href="../example.html">From a failed check to review</a><a href="../tutorial.html">Your first local run</a><p>Build your own flow</p><a href="../guides/configure.html">Install and configure Yunta</a><a href="../gallery.html">Workflow gallery</a><a href="../guides/writing-workflows.html">Write and test a workflow</a><a href="../guides/writing-packs.html">Share a workflow pack</a><a href="../guides/workspace-and-knowledge.html">Name branches and worktrees</a><p>Review and improve</p><a href="../guides/web.html">Review in the browser</a><a href="../guides/tui.html">Work in the terminal</a><a href="../guides/desktop.html">Use the desktop app</a><a href="../guides/knowledge-sources.html">Give agents the right knowledge</a><a href="../guides/learning.html">Learn from repeated work</a><a aria-current="page" href="../guides/metrics-rag-and-learning.html">Read metrics and manage storage</a><p>Run Yunta for a team</p><a href="../guides/server.html">Connect a team server</a><a href="../guides/organizations.html">Set organization policy</a><a href="../guides/ingestion-and-adoption.html">Route incoming work safely</a><a href="../guides/environments-and-merge-queue.html">Test and queue a pull request</a><a href="../guides/cluster-and-initiatives.html">Coordinate workers and repositories</a><a href="../guides/recovery.html">Recover a run or a workspace</a><p>Technical reference</p><a href="../reference/language.html">Workflow language and replay</a><a href="../reference/protocol.html">Protocol, CLI and MCP</a><a href="../explanation/security-and-sessions.html">Sandbox and provider sessions</a><a href="../compatibility.html">Compatibility</a><a href="../roadmap.html">Capabilities and scope</a></nav>
+    <main id="content" tabindex="-1">
+      <div class="eyebrow">Review and improve</div>
+      <h1 id="track-rework-and-manage-storage">Track rework and manage storage</h1>
+<p>A team sees more repairs after a change to its review process. Start in <strong>Health</strong>. Select a repository and time range, then check how many runs actually finish. Compare similar workloads before drawing a conclusion from a percentage.</p>
+<p><a href="../assets/health.png"><img src="../assets/health.png" alt="Health shows one waiting run and no finished runs. The report separates activity, rework, harness health and cost."></a></p>
+<h2 id="investigate-a-change">Investigate a change</h2>
+<ol>
+<li>Check <strong>Flow</strong> for waiting runs and delivery counts. In the example above, the only run is waiting. There is no completed work to evaluate yet.</li>
+<li>Check <strong>Quality &amp; rework</strong> for reroutes, findings and flaky tests. Open the relevant runs in <strong>Work</strong> and inspect their decisions.</li>
+<li>Check <strong>Harness health</strong> for policy refusals and engine faults. Check <strong>Cost &amp; economics</strong> for token use and estimated cost. Use <strong>View as table</strong> to read individual values.</li>
+</ol>
+<pre><code class="language-bash">yunta metrics summary
+yunta metrics flaky
+yunta metrics export
+</code></pre>
+<p>If the same kind of repair keeps appearing, <a href="learning.html">inspect learning signals and review a draft</a>. If the problem comes from stale guidance, <a href="knowledge-sources.html">check the knowledge source</a>.</p>
+<h2 id="control-access-to-metrics">Control access to metrics</h2>
+<ul>
+<li><code>GET /metrics</code> requires a valid remote Bearer token (<code>401 Unauthorized</code> when missing or invalid) and returns <code>403 Forbidden</code> when metrics are disabled by policy or by project opt-out (<code>metrics.enabled: false</code> while <code>policy.metrics_allow_project_opt_out: true</code>).</li>
+<li>Setting <code>metrics_allowed: false</code> disables collection and hides <code>Capability::Metrics</code> from <code>initialize</code>. Every <code>metrics.*</code> RPC returns <code>refused</code> with rule <code>feature_disabled</code>, and <code>GET /metrics</code> returns HTTP <code>403 Forbidden</code>.</li>
+<li><code>metrics_groups_deny</code> suppresses individual quadrants (for example <code>economics</code> or <code>quality_rework</code>) across <code>metrics.summary</code>, <code>metrics.flaky</code>, and the Health view.</li>
+<li><code>actor_attribution_ceiling</code> caps actor identity visibility (<code>none</code>, <code>team</code>, <code>individual</code>) so metrics never leak individual attribution beyond organization policy.</li>
+</ul>
+<h2 id="postgresql-and-s3-compatible-storage">PostgreSQL and S3-compatible storage</h2>
+<p>In team and cluster deployments, <code>PostgresStore</code> (<code>tokio-postgres</code> + <code>deadpool-postgres</code> + TLS via <code>rustls</code>) replaces the local SQLite database while preserving the exact <code>EventStore</code> and <code>BlobStore</code> invariants:</p>
+<ul>
+<li>Per-run transactional advisory locks (<code>pg_advisory_xact_lock(hashtextextended(run_id, 0))</code>) prevent conflicting sequence numbers on the same run without blocking sibling runs.</li>
+<li>Global <code>public_events.position</code> and <code>learning_events.signal_seq</code> cursors advance monotonically under leader-serialized advisory locks.</li>
+<li>Checksummed forward-only migrations run automatically on startup (both <code>rusqlite_migration</code> on SQLite with pre-migration <code>VACUUM INTO</code> safety backups and <code>schema_migrations</code> serialized via <code>pg_advisory_lock</code> on PostgreSQL).</li>
+<li>PostgreSQL <code>LISTEN</code> / <code>NOTIFY</code> (<code>yunta_run_events</code>, <code>yunta_voice</code>, <code>yunta_worker_control</code>) fans out run updates, ephemeral voice frames, and steer/interrupt signals across stateless API pods.</li>
+<li><code>run_snapshots</code> and <code>object_refs</code> (preserving <code>run</code>, <code>ingestion</code>, and <code>merge_queue</code> GC roots separately) keep replay fast and garbage collection safe across crash/restart boundaries.</li>
+<li><code>daemon.backup</code> executes <code>pg_dump --format=custom</code> on PostgreSQL profiles (passing passwords strictly through <code>PGPASSWORD</code>) and <code>VACUUM INTO</code> on SQLite profiles.</li>
+<li><code>S3BlobStore</code> stores content-addressed blobs by SHA-256 digest over AWS SigV4 signed HTTP requests and mints short-lived AWS SigV4 query-parameter presigned <code>PUT</code>/<code>GET</code> URLs via <code>blob.presign_put</code> and <code>blob.presign_get</code> so remote workers transfer git bundles and checkpoints without database or object-store credentials. Single-node servers without S3 mint HMAC-SHA256 signed <code>/blobs/{digest}</code> URLs with identical expiry, byte-ceiling, and digest verification.</li>
+</ul>
+<pre><code class="language-bash">yunta daemon start \
+  --listen 0.0.0.0:8443 \
+  --postgres-url postgres://yunta@db.internal:5432/yunta \
+  --s3-endpoint https://s3.internal:9000 \
+  --s3-bucket yunta-blobs \
+  --s3-path-style \
+  --leader-id cp-1 \
+  --internal-url https://cp-1.internal:8443
+</code></pre>
+<p><a href="server.html">Set up a team server</a> · <a href="recovery.html">Plan a backup</a> · <a href="cluster-and-initiatives.html">Connect workers</a></p>
+
+      <footer><a href="../index.html">Manual home</a><a href="https://github.com/eulke/yunta/blob/63f9b272ef48cd5534cd20be6ebd1ee729d1d930/docs/guides/metrics-rag-and-learning.md">View source ↗</a></footer>
+    </main>
+    <aside aria-label="On this page"><p>On this page</p><a href="#investigate-a-change">Investigate a change</a><a href="#control-access-to-metrics">Control access to metrics</a><a href="#postgresql-and-s3-compatible-storage">PostgreSQL and S3-compatible storage</a></aside>
+  </div>
+</body>
+</html>
