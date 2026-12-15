@@ -575,6 +575,9 @@ fn resolve_walk(state: &RunState, plan: &CheckedWorkflow) -> Walk {
             continue;
         };
         if node.common.standby || node.is_invariant() {
+            // Off-walk nodes cannot satisfy a required read in the forward walk.
+            // A repair visit is scheduled separately by its route.
+            excluded.insert(nid.clone());
             continue;
         }
         let condition = when_matches(node, &env);
@@ -2063,6 +2066,31 @@ nodes:
                 "{predicate}"
             );
         }
+    }
+
+    /// Reached by: `crates/domain/src/check.rs`
+    #[test]
+    fn required_standby_reads_exclude_forward_work_under_untrusted_safe() {
+        let workflow = parse_workflow(
+            r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  repair: {kind: command, standby: true, script: "true", outputs: {note: text}}
+  publish: {kind: command, script: "true", context: [nodes.repair.note]}
+"#,
+        )
+        .unwrap();
+        let context = CheckContext {
+            profile: crate::check::CheckProfile::UntrustedSafe,
+            ..CheckContext::default()
+        };
+        let plan = check_workflow(workflow, &test_cfg(), &context).unwrap();
+        let state = replay(&[mk_ev(1, base_created())]);
+        let steps = next(&state, &plan);
+        assert!(
+            matches!(steps.as_slice(), [Step::Finish { .. }]),
+            "{steps:?}"
+        );
     }
 
     #[test]
