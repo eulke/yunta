@@ -476,6 +476,29 @@ describe("DecisionBar 2-step confirmation", () => {
     expect(screen.queryByRole("button", { name: /sign approve/i })).toBeNull();
     expect(screen.getByRole("button", { name: /approve/i })).toBeTruthy();
 
+    rerender(
+      <DecisionBar
+        decision={{ ...decisionWithUnrouted, open: false, resolved_option: "approve" }}
+        runRevision={10}
+        noteCount={0}
+        places={places}
+        openedPlaces={["overview"]}
+        missingQuestions={[]}
+        answerText=""
+        canResolve
+        resolving={false}
+        resolveError={new Error("Paused task tree is missing")}
+        onAnswerTextChange={() => {}}
+        onJumpToQuestions={() => {}}
+        onJumpToPlace={() => {}}
+        onResolve={onResolve}
+        containerRef={barRef}
+      />,
+    );
+    expect(screen.getByText(/Your answer is recorded/)).toBeTruthy();
+    expect(screen.getByText(/Paused task tree is missing/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /sign approve/i })).toBeNull();
+
     vi.useRealTimers();
   });
 });

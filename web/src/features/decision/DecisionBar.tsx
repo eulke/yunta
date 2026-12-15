@@ -124,6 +124,12 @@ export function DecisionBar({
         ref={containerRef}
         className="shrink-0 border-t border-border-default bg-surface-base px-4 py-3 md:px-6"
       >
+        {resolveError ? (
+          <div role="alert" className="mb-2">
+            <p>Your answer is recorded. Check the run before trying to resume.</p>
+            <ErrorBanner error={resolveError} />
+          </div>
+        ) : null}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-label text-tone-success-fg">
             <CheckCircle2 className="h-4 w-4" />

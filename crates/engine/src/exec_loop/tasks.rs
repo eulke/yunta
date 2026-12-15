@@ -360,33 +360,37 @@ pub async fn execute_run_tasks(
                     .position(|e| e.seq.get() > latest_plan_seq)
                     .and_then(|start| events.get(start..))
                     .unwrap_or_default();
-                let paused_base = |task: &TaskItem| {
-                    let candidate =
-                        find_parked_resume_candidate(plan_events, &node, Some(&task.id))?;
-                    let visit = plan_events.iter().find_map(|e| match &e.body {
-                        EventBody::SessionOpened {
-                            session,
-                            task: Some(id),
-                            visit,
-                            ..
-                        } if session == &candidate.session_id && id == &task.id => Some(*visit),
-                        _ => None,
-                    })?;
-                    plan_events.iter().rev().find_map(|e| match &e.body {
-                        EventBody::TaskStarted {
-                            node: n,
-                            task: t,
-                            attempt,
-                            base_commit,
-                            isolated: true,
-                        } if n == &node && t == &task.id && *attempt == visit => {
-                            Some(base_commit.as_str())
+                let label = |task: &TaskItem| task_tree_label(latest_plan_seq, &node, &task.id);
+                // Tree ownership survives a provider restart, independently of a native handle.
+                // A run without isolation metadata may have a manually restored checkout.
+                // Validate it against the recorded base just like a parked task.
+                let mut saved = BTreeMap::new();
+                for event in plan_events {
+                    if let EventBody::TaskStarted {
+                        node: n,
+                        task,
+                        base_commit,
+                        isolated,
+                        ..
+                    } = &event.body
+                    {
+                        if *n == node {
+                            let label = task_tree_label(latest_plan_seq, &node, task);
+                            if *isolated
+                                || engine
+                                    .workspace()
+                                    .task_tree_path(run_id.as_str(), &label)
+                                    .symlink_metadata()
+                                    .is_ok()
+                            {
+                                saved.insert(task, base_commit.as_str());
+                            }
                         }
-                        _ => None,
-                    })
-                };
+                    }
+                }
+                let saved_base = |task: &TaskItem| saved.get(&task.id).copied();
                 for chunk in pending_wave.chunks(max_parallel) {
-                    if chunk.len() == 1 && !chunk.iter().any(|t| paused_base(t).is_some()) {
+                    if chunk.len() == 1 && !chunk.iter().any(|t| saved_base(t).is_some()) {
                         for task in chunk {
                             let res = run_single_plan_task(
                                 engine,
@@ -399,6 +403,7 @@ pub async fn execute_run_tasks(
                                 &plan,
                                 accepted_spec.as_ref(),
                                 &run_tree,
+                                &current_head,
                                 &current_head,
                                 false,
                                 &runners,
@@ -418,7 +423,9 @@ pub async fn execute_run_tasks(
                                     if let Some(open) = live_session {
                                         open.close(engine).await?;
                                     }
-                                    current_head = new_head;
+                                    if let Some(head) = new_head {
+                                        current_head = head;
+                                    }
                                     closed_ids.insert(task.id.to_string());
                                     closed_tasks.push(task.clone());
                                 }
@@ -449,10 +456,8 @@ pub async fn execute_run_tasks(
                         let mut prepared_trees: Vec<(TaskItem, PathBuf)> =
                             Vec::with_capacity(chunk.len());
                         for task in chunk {
-                            let task_label = crate::workflows::sha256_hex(
-                                format!("{latest_plan_seq}/{node}/{}", task.id).as_bytes(),
-                            );
-                            let prepared = match paused_base(task) {
+                            let task_label = label(task);
+                            let prepared = match saved_base(task) {
                                 Some(base) => engine.workspace().resume_task_tree(
                                     run_id.as_str(),
                                     &task_label,
@@ -468,7 +473,7 @@ pub async fn execute_run_tasks(
                                 Ok(task_tree) => prepared_trees.push((task.clone(), task_tree)),
                                 Err(err) => {
                                     cleanup_task_trees(engine, &prepared_trees, |t| {
-                                        paused_base(t).is_none()
+                                        saved_base(t).is_none()
                                     });
                                     return Err(ProtocolError::new(
                                         ErrorCode::Internal,
@@ -493,7 +498,8 @@ pub async fn execute_run_tasks(
                                     &plan,
                                     accepted_spec.as_ref(),
                                     task_tree,
-                                    paused_base(task).unwrap_or(&current_head),
+                                    saved_base(task).unwrap_or(&current_head),
+                                    &current_head,
                                     true,
                                     &runners,
                                     load_person_config,
@@ -543,10 +549,11 @@ pub async fn execute_run_tasks(
                             };
                             match res {
                                 TaskRunResult::Closed {
-                                    mut commit,
+                                    commit,
                                     mut live_session,
                                 } => {
                                     let prev_head = current_head.clone();
+                                    let mut commit = commit.unwrap_or_else(|| prev_head.clone());
                                     let mut integrated_ok: Option<String> = None;
 
                                     for repair_round in 0..=MAX_INTEGRATION_REPAIRS {
@@ -856,7 +863,10 @@ pub async fn execute_run_tasks(
                             }
                         }
 
-                        cleanup_task_trees(engine, &prepared_trees, |t| !parked.contains(&t.id));
+                        // A provider stop or an error does not discharge task ownership.
+                        cleanup_task_trees(engine, &prepared_trees, |t| {
+                            closed_ids.contains(t.id.as_str())
+                        });
                         if let Some(ret) = early_return {
                             return ret;
                         }
@@ -879,6 +889,10 @@ pub async fn execute_run_tasks(
             Ok(false)
         }
     }
+}
+
+pub(crate) fn task_tree_label(plan: u64, node: &NodePath, task: &TaskId) -> String {
+    crate::workflows::sha256_hex(format!("{plan}/{node}/{task}").as_bytes())
 }
 
 fn restart_for_repair(
@@ -925,7 +939,7 @@ fn cleanup_task_trees(
 
 enum TaskRunResult {
     Closed {
-        commit: String,
+        commit: Option<String>,
         live_session: Option<Box<OpenTaskSession>>,
     },
     Parked,
@@ -946,6 +960,7 @@ async fn run_single_plan_task(
     accepted_spec: Option<&SpecDocument>,
     tree: &Path,
     base_commit: &str,
+    integration_head: &str,
     isolated_tree: bool,
     runners: &[ResolvedRunner],
     load_person_config: bool,
@@ -977,7 +992,7 @@ async fn run_single_plan_task(
     // A sibling can integrate while this tree waits. Its checks apply at integration,
     // not against a detached base that predates the sibling's changes.
     let mut local_guards = closed_tasks.to_vec();
-    if isolated_tree && base_commit != state.head_commit {
+    if isolated_tree && base_commit != integration_head {
         let visible: BTreeSet<_> = plan_events
             .iter()
             .rev()
@@ -1059,7 +1074,8 @@ async fn run_single_plan_task(
                     }));
                 }
                 let target = crate::workflows::ensure_no_symlink_escape_relpath(tree, &f.path)?;
-                if parked_resume.is_some() && target.try_exists().unwrap_or(true) {
+                if (isolated_tree || parked_resume.is_some()) && target.try_exists().unwrap_or(true)
+                {
                     if crate::workflows::read_confined_text_file(tree, &f.path)? != f.content {
                         return Ok(TaskRunResult::Failed(Failure::Protected {
                             paths: vec![(
@@ -1184,12 +1200,25 @@ async fn run_single_plan_task(
                     },
                 )?;
                 return Ok(TaskRunResult::Closed {
-                    commit: final_sha,
+                    commit: Some(final_sha),
                     live_session: None,
                 });
             }
+            // A no-op on an older detached base contributes nothing to the newer head.
+            let commit = (final_sha != base_commit).then_some(final_sha);
+            if commit.is_some() {
+                // Keep the edits against the recorded base until integration is durable.
+                // A sibling can still stop this batch before this commit gets its turn.
+                engine
+                    .workspace()
+                    .git()
+                    .run(tree, &["reset", "--mixed", base_commit])
+                    .map_err(|err| {
+                        ProtocolError::new(ErrorCode::Internal, Some("workspace"), err.to_string())
+                    })?;
+            }
             Ok(TaskRunResult::Closed {
-                commit: final_sha,
+                commit,
                 live_session,
             })
         }

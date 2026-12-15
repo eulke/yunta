@@ -76,7 +76,7 @@ When a provider hits `quota_exhausted` or `authentication`, pass `--runner <alte
 
 One reply resolves one request. If another request stays open, follow the next decision link on the Web decision page. Check the task, affected paths or criterion, and reason before signing. The budget warning uses recorded token usage per started task to estimate the cost of tasks that have yet to start. It excludes further work on active tasks and later review.
 
-A parallel task keeps its isolated worktree while it waits. Other completed tasks can integrate independently. A path grant applies only to the requesting task in the current plan. If the saved tree is missing or its base changes, Yunta refuses to resume it. Preserve any surviving files before attempting recovery.
+A parallel task keeps its isolated worktree while it waits. Other completed tasks can integrate independently. A path grant applies only to the requesting task in the current plan. If the saved tree is missing or its base changes, Yunta records the reply and stops. Restore the original detached worktree at its recorded base, then run `yunta resume <run-id>`. The reply stays signed. Closing or deleting the run also removes its saved task worktrees.
 
 ### Parked-session native resume and Handover Digest degradation
 

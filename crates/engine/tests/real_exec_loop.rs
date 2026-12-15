@@ -1824,7 +1824,14 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
         PauseRepair,
         Regress,
     }
+    #[derive(Default)]
+    struct Race {
+        asked: tokio::sync::Notify,
+        editing: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
     struct ParallelTaskDouble {
+        race: Option<Arc<Race>>,
         plan: TasksDocument,
         scenario: Scenario,
     }
@@ -1840,6 +1847,7 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
             Result<yunta_providers::port::Session, yunta_providers::port::ProviderError>,
         > {
             let plan = self.plan.clone();
+            let race = self.race.clone();
             let scenario = self.scenario;
             let park = matches!(scenario, Scenario::PauseBoth | Scenario::PauseFirst);
             let finish_b = scenario == Scenario::PauseFirst;
@@ -1946,7 +1954,9 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
                                     "name":"request_scope","arguments":{"paths":[path],"reason":format!("check {done}")}
                                 })).await;
                                 assert_eq!(resp["result"]["isError"], false, "{resp}");
-                                if finish_b {
+                                if let Some(race) = &race {
+                                    race.asked.notify_one();
+                                } else if finish_b {
                                     let other = socket_rpc(&mut rd,&mut wr,2,"tools/call",json!({
                                         "name":"request_scope","arguments":{"paths":["extra-denied"],"reason":"check done-a separately"}
                                     })).await;
@@ -1991,6 +2001,14 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
                             )
                             .unwrap();
                             std::fs::write(spec.tree.join("src/b.txt"), "done-b\n").unwrap();
+                            if let Some(race) = &race {
+                                race.editing.notify_one();
+                                race.release.notified().await;
+                                assert_eq!(
+                                    std::fs::read_to_string(spec.tree.join("src/b.txt")).unwrap(),
+                                    "done-b\n"
+                                );
+                            }
                             if matches!(scenario, Scenario::Regress | Scenario::PauseRepair) {
                                 // Add a disjoint file so git cherry-pick succeeds cleanly,
                                 // then judged integration catches that t1's criterion regressed
@@ -2057,6 +2075,7 @@ nodes:
     let plan_ok = plan_doc.clone();
     engine.set_provider_factory(Arc::new(move |_| {
         Box::new(ParallelTaskDouble {
+            race: None,
             plan: plan_ok.clone(),
             scenario: Scenario::Clean,
         })
@@ -2100,11 +2119,65 @@ nodes:
     assert_eq!(closed_task_count, 2);
     assert!(engine.verify_run(&run.id).unwrap().ok);
 
+    // Answer A while B is still editing. There must be no second task batch
+    // until B has integrated its original tree.
+    let race = Arc::new(Race::default());
+    let control = race.clone();
+    let race_plan = plan_doc.clone();
+    engine.set_provider_factory(Arc::new(move |_| {
+        Box::new(ParallelTaskDouble {
+            race: Some(control.clone()),
+            plan: race_plan.clone(),
+            scenario: Scenario::PauseFirst,
+        })
+    }));
+    let request = RunRequest {
+        workflow: "real-parallel".into(),
+        ..Default::default()
+    };
+    let start = engine.start_run(&request, Actor::person("alice", Surface::Web));
+    let reply = async {
+        race.asked.notified().await;
+        race.editing.notified().await;
+        let run = engine
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.decisions.iter().any(|d| d.open))
+            .unwrap();
+        let params = DecisionResolveParams {
+            run_id: run.id.clone(),
+            decision_id: run.decisions.iter().find(|d| d.open).unwrap().id.clone(),
+            option: OptionId::parse("approve").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: None,
+            expected_revision: None,
+        };
+        let reply = engine.resolve_decision(&params, Actor::person("alice", Surface::Web));
+        tokio::pin!(reply);
+        assert!(futures_util::poll!(&mut reply).is_pending());
+        let started =
+            || {
+                engine.events_for_run(&run.id).unwrap().iter().filter(|e|
+            matches!(&e.body,EventBody::TaskStarted {task,..} if task.as_str() == "t2")
+        ).count()
+            };
+        assert_eq!(started(), 1);
+        race.release.notify_one();
+        let resumed = reply.await.unwrap();
+        assert_eq!(started(), 1);
+        assert_eq!(resumed.status, RunStatus::Finished);
+    };
+    let (initial, ()) = tokio::join!(start, reply);
+    initial.unwrap();
+
     // Two tasks suspend together. A reply must leave the other question and both edits intact.
     for finish_b in [false, true] {
         let pause_plan = plan_doc.clone();
         engine.set_provider_factory(Arc::new(move |_| {
             Box::new(ParallelTaskDouble {
+                race: None,
                 plan: pause_plan.clone(),
                 scenario: if finish_b {
                     Scenario::PauseFirst
@@ -2134,6 +2207,14 @@ nodes:
                 .count(),
             count
         );
+        let prefix = format!("run-{}-task-", waiting.id);
+        let tree = std::fs::read_dir(engine.workspace().worktrees_root())
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .unwrap()
+            .path();
+        let saved = tmp.path().join("preserved");
         for left in [1, 0] {
             let d = waiting.decisions.iter().rfind(|d| d.open).unwrap();
             let detail = engine.get_decision(&waiting.id, &d.id).unwrap();
@@ -2141,7 +2222,11 @@ nodes:
                 detail.question.contains("extra-") && detail.question.contains("check done-"),
                 "{detail:?}"
             );
-            waiting = engine
+            let missing = finish_b && left == 0;
+            if missing {
+                std::fs::rename(&tree, &saved).unwrap();
+            }
+            let answer = engine
                 .resolve_decision(
                     &DecisionResolveParams {
                         run_id: waiting.id.clone(),
@@ -2159,8 +2244,28 @@ nodes:
                     },
                     Actor::person("alice", Surface::Web),
                 )
-                .await
-                .unwrap();
+                .await;
+            waiting = if missing {
+                assert_eq!(answer.unwrap_err().rule.as_deref(), Some("workspace"));
+                let stopped = engine.get_run(&waiting.id).unwrap();
+                assert_eq!(stopped.status, RunStatus::Stopped);
+                assert!(stopped.decisions.iter().all(|d| !d.open));
+                std::fs::rename(&saved, &tree).unwrap();
+                engine
+                    .resume_run(
+                        &RunResumeParams {
+                            run_id: waiting.id.clone(),
+                            grant_tokens: None,
+                            runner_override: None,
+                            delegated_actor: None,
+                        },
+                        Actor::person("alice", Surface::Web),
+                    )
+                    .await
+                    .unwrap()
+            } else {
+                answer.unwrap()
+            };
             if left == 1 {
                 assert_eq!(waiting.status, RunStatus::Waiting);
                 assert_eq!(waiting.sessions.iter().filter(|s| s.parked).count(), 1);
@@ -2182,6 +2287,34 @@ nodes:
         assert_eq!(waiting.status, RunStatus::Finished, "{waiting:?}");
         assert!(waiting.tasks.iter().all(|t| t.status == "passed"));
     }
+    let paused = engine
+        .start_run(
+            &RunRequest {
+                workflow: "real-parallel".into(),
+                ..Default::default()
+            },
+            Actor::person("alice", Surface::Web),
+        )
+        .await
+        .unwrap();
+    let retained = || {
+        std::fs::read_dir(engine.workspace().worktrees_root())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("run-{}-task-", paused.id))
+            })
+            .count()
+    };
+    assert_eq!(retained(), 1);
+    engine
+        .close_run(&paused.id, Actor::person("alice", Surface::Web))
+        .await
+        .unwrap();
+    assert_eq!(retained(), 0);
+
     // Sub-case 2: parallel task `t2` breaks `t1`'s criterion during judged integration ->
     // `Failure::Merge` is emitted AND `run_tree` is rolled back cleanly (regressed commit does NOT land!).
     let mut plan_reg = plan_doc;
@@ -2190,6 +2323,7 @@ nodes:
     let repair_plan = plan_reg.clone();
     engine.set_provider_factory(Arc::new(move |_| {
         Box::new(ParallelTaskDouble {
+            race: None,
             plan: repair_plan.clone(),
             scenario: Scenario::PauseRepair,
         })
@@ -2238,6 +2372,7 @@ nodes:
     .unwrap();
     engine2.set_provider_factory(Arc::new(move |_| {
         Box::new(ParallelTaskDouble {
+            race: None,
             plan: plan_reg.clone(),
             scenario: Scenario::Regress,
         })

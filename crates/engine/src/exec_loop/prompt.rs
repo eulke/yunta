@@ -2,7 +2,7 @@
 //! immutable-first KV-cache visit prompt compilation, handover digests, and
 //! carried-note / plan / spec collection helpers.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1397,19 +1397,37 @@ pub(crate) fn collect_resolved_parked_context(
     > = BTreeMap::new();
     let mut requests = BTreeMap::new();
     let mut unkeyed = BTreeMap::new();
+    let mut replying = BTreeMap::new();
+    let mut active = BTreeSet::new();
     let mut session_nodes: BTreeMap<yunta_domain::id::SessionId, NodePath> = BTreeMap::new();
     let mut granted_scope = Vec::new();
     let mut resolutions = Vec::new();
 
     for ev in events {
         match &ev.body {
+            EventBody::NodeStarted { node: n, .. } if n == node => active.clear(),
+            EventBody::TaskStarted { node: n, task, .. } if n == node => {
+                active.insert(task);
+            }
+            EventBody::TaskClosed { node: n, task, .. } if n == node => {
+                active.remove(task);
+            }
             EventBody::SessionOpened {
                 session,
                 node: snode,
                 task,
                 ..
-            } if task.as_ref() == task_id => {
-                session_nodes.insert(session.clone(), snode.clone());
+            } if snode == node => {
+                let owner = task.as_ref().or_else(|| {
+                    if active.len() == 1 {
+                        active.first().copied()
+                    } else {
+                        None
+                    }
+                });
+                if owner == task_id && (owner.is_some() || active.is_empty()) {
+                    session_nodes.insert(session.clone(), snode.clone());
+                }
             }
             EventBody::ScopeRequested {
                 decision,
@@ -1422,8 +1440,8 @@ pub(crate) fn collect_resolved_parked_context(
                 } else {
                     unkeyed
                         .entry(session)
-                        .or_insert_with(VecDeque::new)
-                        .push_back(paths);
+                        .and_modify(|slot| *slot = None)
+                        .or_insert(Some(paths));
                 }
             }
             EventBody::ScopeDecided {
@@ -1432,10 +1450,11 @@ pub(crate) fn collect_resolved_parked_context(
                 granted,
                 ..
             } => {
-                let paths = decision
-                    .as_ref()
-                    .and_then(|id| requests.remove(&(session, id)))
-                    .or_else(|| unkeyed.get_mut(session).and_then(VecDeque::pop_front));
+                let resolved = replying.remove(session);
+                let paths = match decision.as_ref().or(resolved) {
+                    Some(id) => requests.remove(&(session, id)),
+                    None => unkeyed.remove(session).flatten(),
+                };
                 if *granted && session_nodes.get(session) == Some(node) {
                     if let Some(paths) = paths {
                         granted_scope.extend(paths.iter().cloned());
@@ -1449,6 +1468,13 @@ pub(crate) fn collect_resolved_parked_context(
                 parked_session,
                 ..
             } => {
+                if *decision_kind == yunta_domain::event::DecisionKind::Scope {
+                    if let Some(session) = parked_session {
+                        if let Some(Some(paths)) = unkeyed.remove(session) {
+                            requests.entry((session, decision)).or_insert(paths);
+                        }
+                    }
+                }
                 dec_meta.insert(
                     decision.clone(),
                     (*decision_kind, dnode.clone(), parked_session.clone()),
@@ -1461,6 +1487,11 @@ pub(crate) fn collect_resolved_parked_context(
                 ..
             } => {
                 if let Some((kind, dnode, parked_sess)) = dec_meta.get(decision) {
+                    if *kind == yunta_domain::event::DecisionKind::Scope {
+                        if let Some(session) = parked_sess {
+                            replying.insert(session.clone(), decision);
+                        }
+                    }
                     let belongs = parked_sess.as_ref().map_or_else(
                         || task_id.is_none() && dnode == node,
                         |s| session_nodes.get(s) == Some(node),
@@ -1762,6 +1793,100 @@ nodes:
         assert!(resolved.declaration.state.is_empty());
         assert!(resolved.declaration.protected.is_empty());
         assert!(!resolved.declaration.loopback_ipc);
+    }
+
+    #[test]
+    fn parked_scope_replay_pairs_unkeyed_requests_before_reversed_replies() {
+        use yunta_domain::event::{Actor, DecisionKind, DecisionResolutionHow};
+        use yunta_domain::id::{Seq, Timestamp};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let engine = Engine::open(
+            root.to_owned(),
+            root.join("person"),
+            root.join("data"),
+            std::sync::Arc::new(yunta_forge::port::InMemoryForge::new()),
+            std::sync::Arc::new(|| Timestamp::from_millis(1)),
+            true,
+        )
+        .unwrap();
+        let node = NodePath::parse("implement").unwrap();
+        let task = TaskId::parse("first").unwrap();
+        let other = TaskId::parse("second").unwrap();
+        let session = SessionId::example();
+        let one = DecisionId::parse("01JABCDEFGHJKMNPQRSTVWXY11").unwrap();
+        let two = DecisionId::parse("01JABCDEFGHJKMNPQRSTVWXY12").unwrap();
+        let mut bodies = vec![
+            EventBody::TaskStarted {
+                node: node.clone(),
+                task: task.clone(),
+                attempt: 1,
+                base_commit: "base".into(),
+                isolated: false,
+            },
+            EventBody::SessionOpened {
+                session: session.clone(),
+                node: node.clone(),
+                task: None,
+                visit: 1,
+                provider: ProviderId::parse("test").unwrap(),
+                model: "auto".into(),
+                requested_model: None,
+                runner_name: None,
+                resume_handle: None,
+            },
+        ];
+        for (id, path) in [(&one, "denied"), (&two, "allowed")] {
+            bodies.push(EventBody::ScopeRequested {
+                decision: None,
+                session: session.clone(),
+                paths: vec![path.into()],
+                reason: path.into(),
+            });
+            bodies.push(EventBody::DecisionOpened {
+                decision: id.clone(),
+                decision_kind: DecisionKind::Scope,
+                node: node.clone(),
+                menu: Vec::new(),
+                commit: None,
+                expires_at: None,
+                parked_session: Some(session.clone()),
+                discarded_auto: None,
+            });
+        }
+        for (id, choice) in [(two, "approve"), (one, "deny")] {
+            bodies.push(EventBody::DecisionResolved {
+                decision: id,
+                option: OptionId::parse(choice).unwrap(),
+                text: None,
+                how: DecisionResolutionHow::Person,
+            });
+            bodies.push(EventBody::ScopeDecided {
+                decision: None,
+                session: session.clone(),
+                granted: choice == "approve",
+                by: "person".into(),
+            });
+        }
+        let events: Vec<_> = bodies
+            .into_iter()
+            .enumerate()
+            .map(|(i, body)| Event {
+                run: RunId::example(),
+                seq: Seq::new(u64::try_from(i + 1).unwrap()).unwrap(),
+                at: Timestamp::from_millis(1),
+                actor: Actor::engine(),
+                body,
+            })
+            .collect();
+        let (paths, answers) =
+            collect_resolved_parked_context(&engine, &events, &node, Some(&task));
+        assert_eq!(paths, ["allowed"]);
+        assert_eq!(answers.len(), 2);
+        assert_eq!(
+            collect_resolved_parked_context(&engine, &events, &node, Some(&other)),
+            (Vec::new(), Vec::new())
+        );
     }
 
     #[test]

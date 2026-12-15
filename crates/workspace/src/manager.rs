@@ -297,6 +297,12 @@ impl WorkspaceManager {
         Ok((tree_path, effective_base))
     }
 
+    /// Stable path for an engine-generated task label and run identifier.
+    pub fn task_tree_path(&self, run_id: &str, label: &str) -> PathBuf {
+        self.worktrees_root
+            .join(format!("run-{run_id}-task-{label}"))
+    }
+
     /// Reopens a paused task only at its recorded path and base in this repository.
     pub fn resume_task_tree(
         &self,
@@ -304,9 +310,7 @@ impl WorkspaceManager {
         label: &str,
         base: &str,
     ) -> Result<PathBuf, WorkspaceError> {
-        let path = self
-            .worktrees_root
-            .join(format!("run-{run_id}-task-{label}"));
+        let path = self.task_tree_path(run_id, label);
         let invalid = || {
             WorkspaceError::InvalidInput(
                 "paused task tree is missing or has a different repository or base".into(),
@@ -314,7 +318,10 @@ impl WorkspaceManager {
         };
         let tree = self.confine_existing_run_tree(&path).ok_or_else(invalid)?;
         if tree.parent() != Some(self.worktrees_root.canonicalize()?.as_path())
-            || !tree.join(".git").symlink_metadata()?.is_file()
+            || !tree
+                .join(".git")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
             || self.git.rev_parse(&tree, "HEAD")? != base
         {
             return Err(invalid());
@@ -323,7 +330,15 @@ impl WorkspaceManager {
             let output = self.git.run(dir, &["rev-parse", "--git-common-dir"])?;
             Ok(dir.join(output.stdout.trim()).canonicalize()?)
         };
-        if common(&tree)? != common(&self.repo_root)? {
+        let repo = common(&self.repo_root)?;
+        let dir = self.git.run(&tree, &["rev-parse", "--absolute-git-dir"])?;
+        let admin = Path::new(dir.stdout.trim()).canonicalize()?;
+        if common(&tree)? != repo
+            || admin.parent() != Some(repo.join("worktrees").as_path())
+            || Path::new(std::fs::read_to_string(admin.join("gitdir"))?.trim()).canonicalize()?
+                != tree.join(".git")
+            || std::fs::read_to_string(admin.join("HEAD"))?.trim() != base
+        {
             return Err(invalid());
         }
         Ok(path)
@@ -346,11 +361,11 @@ impl WorkspaceManager {
                 }
             })
             .collect();
-        let tree_path = self
-            .worktrees_root
-            .join(format!("run-{run_id}-task-{safe_task}"));
-        if tree_path.exists() {
-            self.git.remove_worktree(&self.repo_root, &tree_path)?;
+        let tree_path = self.task_tree_path(run_id, &safe_task);
+        if tree_path.symlink_metadata().is_ok() {
+            return Err(WorkspaceError::InvalidInput(
+                "task worktree already exists, preserve it for recovery".into(),
+            ));
         }
         self.git
             .add_worktree(&self.repo_root, &tree_path, head_sha)?;

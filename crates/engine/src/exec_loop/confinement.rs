@@ -672,14 +672,7 @@ fn build_command_confinement_with_home(
         input.tree,
     );
     #[cfg(unix)]
-    super::cargo_cache::configure(
-        &mut env,
-        input.tree,
-        input.session_dir,
-        &host_home,
-        input.config,
-        &readable,
-    )?;
+    super::cache::configure(&mut env, input.session_dir, input.data_dir)?;
     readable.push(input.tree.to_path_buf());
     readable.push(input.session_dir.to_path_buf());
     readable.push(input.project_root.join(".git"));
@@ -811,14 +804,7 @@ fn build_session_confinement_with_home(
         input.tree,
     );
     #[cfg(unix)]
-    super::cargo_cache::configure(
-        &mut env,
-        input.tree,
-        input.session_dir,
-        &host_home,
-        input.config,
-        &readable,
-    )?;
+    super::cache::configure(&mut env, input.session_dir, input.data_dir)?;
     readable.push(input.tree.to_path_buf());
     readable.push(input.session_dir.to_path_buf());
     readable.push(input.knowledge_ro_dir.to_path_buf());
