@@ -95,7 +95,7 @@ nodes:
     invariant: true
   ship:
     kind: gate
-    after: [change, review-direct, review-thorough]
+    after: [kind, depth, change, review-direct, review-thorough]
     message: Ship the verified changes as a pull request?
     shows: [changes, findings]
     options:

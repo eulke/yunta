@@ -321,6 +321,9 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
     }
 
     // 6. Find ready nodes in the active walk using the single "up to date" rule.
+    // A branch outside the active walk may still enter it. Propagate unresolved
+    // routing through required reads so joins cannot outrun an upstream gate.
+    let mut unsettled = BTreeSet::new();
     let mut ready_steps = Vec::new();
     let mut writer_scheduled = state
         .writer_lease_held_by
@@ -328,42 +331,39 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
         .is_some_and(|holder| state.nodes.get(holder).is_some_and(|ns| ns.in_flight));
 
     for nid in &plan.topo_order {
-        if !active_walk.contains(nid) {
-            continue;
-        }
         let Some(node) = plan.workflow.nodes.get(nid) else {
             continue;
         };
-        if is_recommender_skipped(nid, node, state, plan) {
+        if node.common.standby
+            || node.is_invariant()
+            || is_recommender_skipped(nid, node, state, plan)
+        {
+            continue;
+        }
+        let mut dependencies = plan.forward_deps.get(nid).into_iter().flatten();
+        if !active_walk.contains(nid) {
+            if crate::check::routing_dependencies(node).any(|dep| unsettled.contains(&dep))
+                || dependencies
+                    .any(|dep| unsettled.contains(dep) && plan.has_required_read(nid, dep))
+            {
+                unsettled.insert(nid.clone());
+            }
+            continue;
+        }
+        if dependencies.any(|dep| unsettled.contains(dep)) {
+            unsettled.insert(nid.clone());
             continue;
         }
         let path = NodePath::from_node(nid);
         if is_up_to_date(nid, state, plan, &active_walk) {
             continue;
         }
+        unsettled.insert(nid.clone());
         if state
             .nodes
             .get(&path)
             .is_some_and(|s| s.in_flight || s.last_failed.is_some())
         {
-            continue;
-        }
-        // All in-walk dependencies must be up to date.
-        let deps_ready = plan
-            .forward_deps
-            .get(nid)
-            .into_iter()
-            .flat_map(|s| s.iter())
-            .filter(|d| {
-                active_walk.contains(*d)
-                    && plan
-                        .workflow
-                        .nodes
-                        .get(*d)
-                        .is_some_and(|dn| !is_recommender_skipped(d, dn, state, plan))
-            })
-            .all(|d| is_up_to_date(d, state, plan, &active_walk));
-        if !deps_ready {
             continue;
         }
 
@@ -1389,6 +1389,60 @@ mod tests {
             },
         );
         cfg
+    }
+
+    #[test]
+    fn conditional_join_waits_for_routing_and_skips_only_settled_branches() {
+        let wf = parse_workflow(
+            r#"
+version: 1
+nodes:
+  route:
+    kind: gate
+    message: Choose
+    options: [{id: left, label: Left}, {id: right, label: Right}, {id: skip, label: Skip}]
+  left:
+    kind: gate
+    when: 'gates.route == "left"'
+    message: Left
+    options: [{id: ok, label: OK}]
+  right:
+    kind: gate
+    when: 'gates.route == "right"'
+    message: Right
+    options: [{id: ok, label: OK}]
+  join:
+    kind: gate
+    after: [left, right]
+    message: Join
+    options: [{id: ok, label: OK}]
+"#,
+        )
+        .unwrap();
+        let plan = check_workflow(wf, &test_cfg(), &CheckContext::default()).unwrap();
+        let initial = replay(&[mk_ev(1, base_created())]);
+        assert!(
+            matches!(next(&initial, &plan).as_slice(), [Step::OpenGate { node, .. }] if node.as_str() == "route")
+        );
+        for choice in ["left", "right", "skip"] {
+            let mut script = PureScript::default();
+            script
+                .gate_answers
+                .insert(("route".into(), 1), OptionId::parse(choice).unwrap());
+            let (events, _) = run_pure_driver(RunId::example(), &plan, BTreeMap::new(), &script);
+            let visits: Vec<_> = events
+                .iter()
+                .filter_map(|e| match &e.body {
+                    EventBody::NodeStarted { node, .. } => Some(node.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if choice == "skip" {
+                assert_eq!(visits, ["route", "join"]);
+            } else {
+                assert_eq!(visits, ["route", choice, "join"]);
+            }
+        }
     }
 
     #[test]

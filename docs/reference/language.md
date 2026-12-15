@@ -25,7 +25,13 @@ An option's `fits` condition can be true, false or unknown until another step pr
 
 Each entry under `runners:` in `.yunta/config.yaml` declares a `provider`, an optional `model`, an optional `effort`, and an optional `fallback` list:
 
-- **Automatic model selection:** Omitting `model:` or setting `model: auto` lets the provider CLI choose its automatic default model. Sessions record the concrete resolved model reported by the provider in the event log (`SessionOpened` and `SessionModelResolved`), `RunView`, and `Receipt`. When an organization policy sets a non-empty `models_allow` list, automatic runners fail closed (`policy_model_pin_required`) until an explicit allowed `model:` is pinned across all reachable runners, fallback chains, and called workflows.
+- Omit `model` or use `model: auto` for the provider default.
+- With Claude, `model: haiku`, `model: sonnet` and `model: opus` follow the provider's latest recommendation in that family.
+- Use a full model ID to keep a fixed version until you choose to change it.
+
+`yunta provider status` shows each runner's selection. If project pins match an earlier starter template, `yunta doctor`, preflight and `yunta run` show a warning. A match can also be intentional. Review the affected runners with `yunta migrate`. To switch **all matching project pins** to automatic selection, run `yunta migrate --apply --id config.project.auto_models` or choose **Apply migration** in Settings. To keep some matches, edit only the runners you want to change instead. Starting a run leaves the file untouched.
+
+Sessions record the concrete resolved model reported by the provider in the event log (`SessionOpened` and `SessionModelResolved`), `RunView`, and `Receipt`. When an organization policy sets a non-empty `models_allow` list, automatic runners fail closed (`policy_model_pin_required`) until an explicit allowed `model:` is pinned across all reachable runners, fallback chains, and called workflows.
 
 Use `yunta check --config` to verify provider-specific effort values and `yunta provider models` to inspect the host's available choices.
 

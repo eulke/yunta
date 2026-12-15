@@ -168,6 +168,34 @@ mod unix_driver_contract {
             model: Option<String>,
             effort: Option<String>,
         ) -> Session {
+            let spec = self.session_spec(
+                kind,
+                script,
+                session_mark,
+                resume_handle,
+                secrets,
+                pass_vars,
+                model,
+                effort,
+            );
+            driver_for_kind(kind)
+                .open(spec)
+                .await
+                .expect("driver open must succeed")
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn session_spec(
+            &self,
+            kind: ProviderKind,
+            script: &DoubleScript,
+            session_mark: &str,
+            resume_handle: Option<String>,
+            secrets: &[&str],
+            pass_vars: &BTreeMap<String, String>,
+            model: Option<String>,
+            effort: Option<String>,
+        ) -> SessionSpec {
             let script_path = self
                 .sess_dir
                 .join(format!("script-{}-{session_mark}.json", kind.as_str()));
@@ -213,7 +241,7 @@ mod unix_driver_contract {
                 helper_binary: Some(yunta_bin.clone()),
             };
 
-            let spec = SessionSpec {
+            SessionSpec {
                 session_id: session_mark.to_string(),
                 step_id: Some("driver-contract".to_string()),
                 provider: decl,
@@ -239,10 +267,7 @@ mod unix_driver_contract {
                 resume_handle,
                 policy: Arc::clone(&self.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
                 redactor: SecretRedactor::new(secrets.iter().map(|s| (*s).to_string())),
-            };
-
-            let driver = driver_for_kind(kind);
-            driver.open(spec).await.expect("driver open must succeed")
+            }
         }
     }
 
@@ -835,6 +860,77 @@ mod unix_driver_contract {
             assert!(!hostile_env.contains("GITHUB_TOKEN"));
             assert!(!hostile_env.contains("AWS_SECRET_ACCESS_KEY"));
         }
+    }
+
+    /// Reached by: `crates/providers/src/claude.rs`, `crates/sandbox/src/seatbelt.rs`
+    #[tokio::test]
+    async fn claude_private_bash_scratch_and_repeated_message_usage() {
+        use std::os::unix::fs::PermissionsExt;
+        use yunta_providers::port::{ToolPhase, Usage};
+
+        let h = Harness::new().await;
+        let mut spec = h.session_spec(
+            ProviderKind::Claude,
+            &DoubleScript::default(),
+            "dc-bash",
+            None,
+            &["hidden-value"],
+            &BTreeMap::from([("CLAUDE_CODE_TMPDIR".into(), "/tmp".into())]),
+            None,
+            None,
+        );
+        let script = h.sess_dir.join("session.sh");
+        std::fs::write(&script, r#"#!/bin/bash
+read -r request
+if [[ "$CLAUDE_CODE_TMPDIR" == "$(cd "$TMPDIR" && pwd -P)" ]] &&
+   mkdir -p "$CLAUDE_CODE_TMPDIR/claude-$$/work" &&
+   echo ok > "$CLAUDE_CODE_TMPDIR/claude-$$/work/output"; then
+    echo '{"type":"notice","message":"private scratch writable"}'
+fi
+if [[ -d /private/tmp ]] && mkdir "/private/tmp/yunta-escape-$$" 2>/dev/null; then
+    rmdir "/private/tmp/yunta-escape-$$"
+    exit 1
+fi
+for block in thinking text tool_use; do
+    printf '{"type":"assistant","message":{"id":"m1","content":[{"type":"%s","id":"bash","name":"Bash"}],"usage":{"input_tokens":20859,"cache_creation_input_tokens":8000,"cache_read_input_tokens":40000,"output_tokens":1000}}}\n' "$block"
+done
+echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"bash","is_error":true,"content":[{"type":"text","text":"EPERM mkdir hidden-value"}]}]}}'
+echo '{"type":"result","subtype":"success","usage":{"input_tokens":20859,"cache_creation_input_tokens":8000,"cache_read_input_tokens":40000,"output_tokens":1000}}'
+"#).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        spec.confinement.readable.push(script.clone());
+        spec.program_override = Some(script);
+        spec.confinement
+            .env
+            .insert("CLAUDE_CODE_TMPDIR".into(), "/private/tmp".into());
+        let mut session = driver_for_kind(ProviderKind::Claude)
+            .open(spec)
+            .await
+            .unwrap();
+        session
+            .control
+            .send(Turn {
+                id: "t1".into(),
+                prompt: "inspect".into(),
+            })
+            .await
+            .unwrap();
+        let (events, _, _) = collect_until_turn_end(&mut session.events).await;
+        session.control.close().await.unwrap();
+        let mut total = Usage::default();
+        for event in &events {
+            if let SessionEvent::Usage(delta) = event {
+                total.saturating_add_assign(*delta);
+                assert!(total.weighted_tokens < 80_000, "{events:?}");
+            }
+        }
+        assert_eq!(
+            total,
+            Usage::from_counters(20_859, 8000, 40_000, 1000, None)
+        );
+        assert_eq!(total.weighted_tokens, 39_859);
+        assert!(events.iter().any(|e| matches!(e, SessionEvent::Notice {message, ..} if message == "private scratch writable")), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, SessionEvent::ToolActivity { phase: ToolPhase::Finished { is_error: true }, detail: Some(detail), .. } if detail == "EPERM mkdir [REDACTED]")), "{events:?}");
     }
 
     #[tokio::test]

@@ -7,8 +7,8 @@
 //! `dangerouslyDisableSandbox`), records file writes only after a clean
 //! `tool_result`, and preserves session continuity across turns and resumes.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -119,7 +119,23 @@ impl Drop for ClaudeControl {
     }
 }
 
-async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
+async fn pin_claude_tmpdir(
+    session_dir: &Path,
+    env: &mut BTreeMap<String, String>,
+) -> Result<(), ProviderError> {
+    // Claude uses its own scratch root. Pin it after every configurable environment layer.
+    let scratch = tokio::fs::canonicalize(session_dir).await?;
+    env.insert(
+        "CLAUDE_CODE_TMPDIR".into(),
+        scratch
+            .into_os_string()
+            .into_string()
+            .map_err(|_| ProviderError::Protocol("Claude session path requires UTF-8".into()))?,
+    );
+    Ok(())
+}
+
+async fn open_claude(mut spec: SessionSpec) -> Result<Session, ProviderError> {
     tokio::fs::create_dir_all(&spec.session_dir).await?;
 
     let materialized = materialize_skills(&spec.session_dir, spec.provider.skills, &spec.skills)?;
@@ -196,6 +212,7 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
         &spec.provider.binary,
         &spec.confinement,
     );
+    pin_claude_tmpdir(&spec.session_dir, &mut spec.confinement.env).await?;
     let wrapped = wrap_command(&spec.confinement, &program, &args)?;
     let backend = wrapped.backend;
     let mut confined = ConfinedChild::spawn(wrapped, spec.session_id.clone())?;
@@ -258,7 +275,7 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
         let mut turn_text = String::new();
         let mut voice_redactor = redactor.streaming();
         let mut streamed_in_message = false;
-        let mut turn_usage_emitted = Usage::default();
+        let mut usage = TurnUsage::default();
         let mut framing_error: Option<String> = None;
 
         while let Some(frame) = lines.next().await {
@@ -445,13 +462,11 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
                         }
                     }
                     streamed_in_message = false;
-                    if let Some(usage) =
-                        parse_claude_usage(val.get("message").and_then(|m| m.get("usage")), None)
-                    {
-                        if !usage.is_zero() {
-                            turn_usage_emitted.saturating_add_assign(usage);
+                    if let Some(message) = val.get("message") {
+                        let delta = usage.assistant(message);
+                        if !delta.is_zero() {
                             // best-effort: emit mid-turn usage delta.
-                            let _ = tx.send(SessionEvent::Usage(usage)).await;
+                            let _ = tx.send(SessionEvent::Usage(delta)).await;
                         }
                     }
                 }
@@ -462,6 +477,9 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     if ev_type == "message_start" {
+                        usage.start_message(
+                            val.pointer("/event/message/id").and_then(Value::as_str),
+                        );
                         streamed_in_message = false;
                     }
                     if let Some(text) = val
@@ -487,6 +505,7 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
                     {
                         for item in content {
                             if item.get("type").and_then(Value::as_str) == Some("tool_result") {
+                                usage.start_message(None);
                                 let call_id = item
                                     .get("tool_use_id")
                                     .and_then(Value::as_str)
@@ -507,7 +526,11 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
                                         call_id,
                                         tool: "tool_result".to_string(),
                                         phase: ToolPhase::Finished { is_error },
-                                        detail: None,
+                                        detail: if is_error {
+                                            tool_error_detail(item, &redactor)
+                                        } else {
+                                            None
+                                        },
                                     })
                                     .await;
                             }
@@ -522,19 +545,12 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
                         .unwrap_or(false);
                     let subtype = val.get("subtype").and_then(Value::as_str).unwrap_or("");
                     let cost = val.get("total_cost_usd").and_then(Value::as_f64);
-                    let result_usage = parse_claude_usage(val.get("usage"), cost);
-                    if let Some(total_u) = result_usage {
-                        // Emit only the uncounted remainder so `assistant` + `result` never double-count.
-                        let mut emitted_so_far = turn_usage_emitted;
-                        let remainder = total_u.delta_from(&mut emitted_so_far);
-                        if !remainder.is_zero() {
-                            // best-effort: emit final turn usage remainder.
-                            let _ = tx.send(SessionEvent::Usage(remainder)).await;
-                        }
+                    let (remainder, reported_turn_usage) = std::mem::take(&mut usage)
+                        .finish(parse_claude_usage(val.get("usage"), cost));
+                    if !remainder.is_zero() {
+                        // best-effort: emit final turn usage remainder.
+                        let _ = tx.send(SessionEvent::Usage(remainder)).await;
                     }
-                    let reported_turn_usage = result_usage
-                        .or_else(|| (!turn_usage_emitted.is_zero()).then_some(turn_usage_emitted));
-                    turn_usage_emitted = Usage::default();
 
                     let trailing_voice = voice_redactor.finish();
                     if !trailing_voice.is_empty() {
@@ -852,6 +868,77 @@ fn extract_write_path(input: Option<&Value>) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Keep tool diagnostics small enough for a single live activity entry.
+const MAX_TOOL_DETAIL_BYTES: usize = 512;
+
+fn tool_error_detail(item: &Value, redactor: &SecretRedactor) -> Option<String> {
+    let text = match item.get("content")? {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<String>(),
+        _ => return None,
+    };
+    // Redact across block boundaries before folding whitespace or truncating a secret.
+    let clean = redactor.redact(&text).replace(char::is_control, " ");
+    let mut detail = redactor.redact(&clean.split_whitespace().collect::<Vec<_>>().join(" "));
+    detail.truncate(detail.floor_char_boundary(MAX_TOOL_DETAIL_BYTES));
+    (!detail.is_empty()).then_some(detail)
+}
+
+/// Claude repeats a message snapshot on each content block. Unidentified blocks
+/// share the current message until a stream start or tool result separates them.
+/// The turn total supplies any usage that lacks a distinguishable message boundary.
+#[derive(Default)]
+struct TurnUsage {
+    messages: HashMap<String, Usage>,
+    current: Option<String>,
+    anonymous: Usage,
+    emitted: Usage,
+}
+
+impl TurnUsage {
+    fn start_message(&mut self, id: Option<&str>) {
+        self.current = id.filter(|s| !s.trim().is_empty()).map(str::to_owned);
+        self.anonymous = Usage::default();
+    }
+
+    fn assistant(&mut self, message: &Value) -> Usage {
+        if let Some(id) = message
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            self.current = Some(id.to_owned());
+        }
+        let previous = match &self.current {
+            Some(id) => self
+                .messages
+                .entry(id.clone())
+                .or_insert(std::mem::take(&mut self.anonymous)),
+            None => &mut self.anonymous,
+        };
+        let delta = parse_claude_usage(message.get("usage"), None)
+            .map(|snapshot| snapshot.delta_from(previous))
+            .unwrap_or_default();
+        self.emitted.saturating_add_assign(delta);
+        delta
+    }
+
+    fn finish(mut self, result: Option<Usage>) -> (Usage, Option<Usage>) {
+        let remainder = result
+            .map(|total| total.delta_from(&mut self.emitted))
+            .unwrap_or_default();
+        self.emitted.cost_usd = result.and_then(|u| u.cost_usd);
+        (
+            remainder,
+            (result.is_some() || !self.emitted.is_zero()).then_some(self.emitted),
+        )
+    }
+}
+
 fn parse_claude_usage(usage_val: Option<&Value>, cost_usd: Option<f64>) -> Option<Usage> {
     let obj = usage_val?;
     let uncached_input = obj.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
@@ -891,6 +978,86 @@ mod tests {
     use super::*;
     use crate::port::DefaultPolicyBroker;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_scratch_overrides_configured_paths_with_canonical_session_root() {
+        let root = TempDir::new().unwrap();
+        let session = root.path().join("session");
+        let alias = root.path().join("alias");
+        tokio::fs::create_dir(&session).await.unwrap();
+        tokio::fs::symlink(&session, &alias).await.unwrap();
+        let mut env = BTreeMap::from([
+            ("CLAUDE_CODE_TMPDIR".into(), "/private/tmp".into()),
+            ("TMPDIR".into(), "/tmp".into()),
+        ]);
+        pin_claude_tmpdir(&alias, &mut env).await.unwrap();
+        assert_eq!(
+            Path::new(&env["CLAUDE_CODE_TMPDIR"]),
+            tokio::fs::canonicalize(session).await.unwrap()
+        );
+    }
+
+    #[test]
+    fn repeated_blocks_only_advance_individual_counters() {
+        let mut turn = TurnUsage::default();
+        let a = json!({"id":"a","usage":{"input_tokens":100,"cache_creation_input_tokens":8,"cache_read_input_tokens":30,"output_tokens":1}});
+        assert_eq!(
+            turn.assistant(&a),
+            Usage::from_counters(100, 8, 30, 1, None)
+        );
+        assert!(turn.assistant(&a).is_zero());
+        assert_eq!(
+            turn.assistant(&json!({"id":"b","usage":{"input_tokens":50}}))
+                .uncached_input,
+            50
+        );
+        assert_eq!(turn.assistant(&json!({"id":"a","usage":{"input_tokens":10,"cache_creation_input_tokens":12,"output_tokens":3}})),
+            Usage::from_counters(0, 4, 0, 2, None));
+        let total = Usage::from_counters(150, 12, 50, 4, Some(0.1));
+        assert_eq!(
+            turn.finish(Some(total)),
+            (Usage::from_counters(0, 0, 20, 1, Some(0.1)), Some(total))
+        );
+    }
+
+    #[test]
+    fn missing_ids_share_stream_boundaries_and_reconcile_at_turn_end() {
+        let mut turn = TurnUsage::default();
+        let block = json!({"usage":{"input_tokens":100}});
+        assert_eq!(turn.assistant(&block).uncached_input, 100);
+        assert!(turn.assistant(&block).is_zero());
+        assert!(turn
+            .assistant(&json!({"id":"a","usage":{"input_tokens":100}}))
+            .is_zero());
+        turn.start_message(Some("b"));
+        assert_eq!(turn.assistant(&block).uncached_input, 100);
+        assert!(turn.assistant(&block).is_zero());
+        turn.start_message(None);
+        assert_eq!(turn.assistant(&block).uncached_input, 100);
+        let total = Usage::from_counters(400, 0, 0, 0, None);
+        assert_eq!(
+            turn.finish(Some(total)),
+            (Usage::from_counters(100, 0, 0, 0, None), Some(total))
+        );
+        let mut next = TurnUsage::default();
+        next.assistant(&block);
+        assert_eq!(next.finish(None).1.unwrap().uncached_input, 100);
+    }
+
+    #[test]
+    fn tool_diagnostics_redact_before_utf8_truncation_and_ignore_nontext() {
+        let redactor = SecretRedactor::new(["hidden-value".to_string()]);
+        let item = json!({"content":[{"type":"text","text":"EPERM\n\u{1b}hidden-"},{"type":"text","text":"value"},{"type":"image","text":"private"}]});
+        assert_eq!(
+            tool_error_detail(&item, &redactor).as_deref(),
+            Some("EPERM [REDACTED]")
+        );
+        let long = json!({"content":format!("{}hidden-value", "é".repeat(254))});
+        let detail = tool_error_detail(&long, &redactor).unwrap();
+        assert!(detail.len() <= MAX_TOOL_DETAIL_BYTES && !detail.contains("hidd"));
+        assert!(tool_error_detail(&json!({"content":"\t"}), &redactor).is_none());
+    }
 
     #[test]
     fn denies_dangerously_disable_sandbox_and_unknown_tools() {

@@ -49,7 +49,7 @@ pub const CODEX_BUILTIN_DISCOVERY_HOSTS: &[&str] =
     &["chatgpt.com", "api.openai.com", "auth.openai.com"];
 
 /// Built-in rolling model aliases supported by Claude Code without probing the host binary.
-pub const CLAUDE_ROLLING_ALIASES: &[&str] = &["sonnet", "opus", "haiku"];
+pub use yunta_domain::config::CLAUDE_ROLLING_ALIASES;
 
 /// 256 KiB read cap bounds host config parsing during discovery while remaining well above real `~/.codex/config.toml` files.
 const MAX_CODEX_CONFIG_BYTES: usize = 256 * 1024;

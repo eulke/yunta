@@ -22106,6 +22106,60 @@
       },
       "result_schema": {
         "$defs": {
+          "ModelSelection": {
+            "description": "A runner's requested selection, independent of the model reported by a session.",
+            "oneOf": [
+              {
+                "properties": {
+                  "mode": {
+                    "const": "auto",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "mode"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "mode": {
+                    "const": "family_alias",
+                    "type": "string"
+                  },
+                  "model": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "mode",
+                  "model"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "mode": {
+                    "const": "explicit_pin",
+                    "type": "string"
+                  },
+                  "model": {
+                    "type": "string"
+                  },
+                  "starter_inherited_pin": {
+                    "default": false,
+                    "description": "Exact starter value match. A match alone cannot establish the user's intent.",
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "mode",
+                  "model"
+                ],
+                "type": "object"
+              }
+            ]
+          },
           "ProviderStatusView": {
             "description": "Status of one configured provider CLI returned by `provider.status`.",
             "properties": {
@@ -22126,6 +22180,13 @@
               },
               "loopback_ipc": {
                 "type": "boolean"
+              },
+              "runner_models": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/ModelSelection"
+                },
+                "description": "Requested runner models grouped by the CLI that handles each profile.",
+                "type": "object"
               }
             },
             "required": [
@@ -22252,6 +22313,60 @@
       },
       "result_schema": {
         "$defs": {
+          "ModelSelection": {
+            "description": "A runner's requested selection, independent of the model reported by a session.",
+            "oneOf": [
+              {
+                "properties": {
+                  "mode": {
+                    "const": "auto",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "mode"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "mode": {
+                    "const": "family_alias",
+                    "type": "string"
+                  },
+                  "model": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "mode",
+                  "model"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "mode": {
+                    "const": "explicit_pin",
+                    "type": "string"
+                  },
+                  "model": {
+                    "type": "string"
+                  },
+                  "starter_inherited_pin": {
+                    "default": false,
+                    "description": "Exact starter value match. A match alone cannot establish the user's intent.",
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "mode",
+                  "model"
+                ],
+                "type": "object"
+              }
+            ]
+          },
           "ProviderStatusView": {
             "description": "Status of one configured provider CLI returned by `provider.status`.",
             "properties": {
@@ -22272,6 +22387,13 @@
               },
               "loopback_ipc": {
                 "type": "boolean"
+              },
+              "runner_models": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/ModelSelection"
+                },
+                "description": "Requested runner models grouped by the CLI that handles each profile.",
+                "type": "object"
               }
             },
             "required": [

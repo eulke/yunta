@@ -1198,6 +1198,26 @@ commands:
         .iter()
         .find(|i| i.id == "config.project.auto_models")
         .expect("project auto_models advisory item");
+    let status = call_rpc(&disp, &remote_viewer(), "provider.status", json!({}))
+        .await
+        .unwrap();
+    assert!(!status.to_string().contains("personal"));
+    assert!(status.to_string().contains("pinned-custom"));
+    let preflight = call_rpc(
+        &disp,
+        &local_admin(),
+        "run.preflight",
+        json!({"workflow":"missing"}),
+    )
+    .await
+    .unwrap();
+    let warnings = preflight["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0], proj_item.summary);
+    assert!(proj_item.summary.contains("builder (claude-sonnet-4-6)"));
+    assert!(
+        !proj_item.summary.contains("personal") && !proj_item.summary.contains("pinned-custom")
+    );
     assert_eq!(proj_item.domain, MigrationDomain::ConfigYaml);
     assert_eq!(proj_item.severity, MigrationSeverity::Advisory);
     assert_eq!(proj_item.risk, MigrationRisk::UserFileEdit);

@@ -2933,9 +2933,16 @@ impl Dispatcher {
                 })
             }
             "provider.list" | "provider.status" => {
-                let (_, target_engine) =
-                    self.resolve_request_project_or_default_engine(auth, local_ctx)?;
-                to_val(target_engine.provider_statuses())
+                let (include_project, target_engine) =
+                    self.resolve_optional_project_engine(auth, local_ctx)?;
+                let config = if include_project {
+                    target_engine
+                        .load_config_report_scoped(!auth.remote)
+                        .effective
+                } else {
+                    Arc::default()
+                };
+                to_val(target_engine.provider_statuses_for(&config))
             }
             "provider.models" => {
                 // Only local callers and unscoped remote `Admin` callers may trigger host Codex
@@ -3397,7 +3404,7 @@ impl Dispatcher {
                 let (schema_version, projection_version) =
                     store.schema_and_projection_versions().map_err(store_err)?;
                 let (include_project, target_engine) =
-                    self.resolve_migration_target_engine(auth, local_ctx)?;
+                    self.resolve_optional_project_engine(auth, local_ctx)?;
                 let items = self
                     .inspect_config_auto_model_migrations(
                         &target_engine,
@@ -3432,7 +3439,7 @@ impl Dispatcher {
                     ));
                 }
                 let (include_project, target_engine) =
-                    self.resolve_migration_target_engine(auth, local_ctx)?;
+                    self.resolve_optional_project_engine(auth, local_ctx)?;
                 let project_cfg_path = target_engine.project_root().join(".yunta/config.yaml");
                 let person_cfg_path = target_engine.person_root().join("config.yaml");
                 let mut lock_keys = Vec::new();
@@ -5303,10 +5310,11 @@ impl Dispatcher {
                 severity: MigrationSeverity::Advisory,
                 risk: MigrationRisk::UserFileEdit,
                 target,
-                summary: format!(
-                    "Remove prior starter pinned {model_noun} from {} {runner_noun} to follow automatic provider defaults",
-                    hits.len()
-                ),
+                summary: if id == "config.project.auto_models" {
+                    yunta_engine::engine::starter_pin_warning(&preview_list)
+                } else {
+                    format!("Remove prior starter pinned {model_noun} from {} {runner_noun} to follow automatic provider defaults", hits.len())
+                },
                 preview: format!("remove pinned model keys: {preview_list}"),
                 backup_path: None,
                 reversible: true,
@@ -6251,7 +6259,7 @@ impl Dispatcher {
         }
     }
 
-    fn resolve_migration_target_engine(
+    fn resolve_optional_project_engine(
         &self,
         auth: &AuthContext,
         local_ctx: Option<&LocalProjectContext>,

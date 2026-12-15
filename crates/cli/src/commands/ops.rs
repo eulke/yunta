@@ -428,6 +428,13 @@ pub(super) async fn handle_doctor(
                 ]));
             }
         }
+        if let Some(plan) = parsed_plan {
+            for item in plan.items {
+                if item.id == "config.project.auto_models" {
+                    out.push_str(&super::tsv_line(&["warning".into(), item.id, item.summary]));
+                }
+            }
+        }
         if let Ok(config) = serde_json::from_value::<WorkflowCheckView>(config_val.clone()) {
             out.push_str(&super::tsv_line(&[
                 "config".to_string(),

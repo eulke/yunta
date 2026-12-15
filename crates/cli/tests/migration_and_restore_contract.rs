@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use serde_json::json;
+use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -883,6 +883,8 @@ runners:
   reviewer:
     provider: codex
     model: gpt-5.3-codex
+  automatic: { provider: claude, model: auto }
+  family: { provider: claude, model: sonnet } # Follow this family
   # Custom non-starter pin kept intact
   specialist:
     provider: claude
@@ -904,6 +906,8 @@ runners:
   # Codex starter pin to remove
   reviewer:
     provider: codex
+  automatic: { provider: claude, model: auto }
+  family: { provider: claude, model: sonnet } # Follow this family
   # Custom non-starter pin kept intact
   specialist:
     provider: claude
@@ -1032,6 +1036,50 @@ commands:
         .iter()
         .any(|i| i.id == "config.project.auto_models" && i.expected_revision.is_some()));
 
+    let command = |args: &[&str]| {
+        Command::new(yunta_bin())
+            .current_dir(&proj_b)
+            .args(["--socket", &sock_b.to_string_lossy()])
+            .args(args)
+            .env("HOME", &home_b)
+            .env_remove("YUNTA_POSTGRES_URL")
+            .env_remove("YUNTA_SERVER")
+            .output()
+            .unwrap()
+    };
+    let doctor = command(&["doctor", "--json"]);
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let models = &report["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "claude")
+        .unwrap()["runner_models"];
+    assert_eq!(models["automatic"]["mode"], "auto");
+    assert_eq!(models["family"]["mode"], "family_alias");
+    assert_eq!(models["specialist"]["mode"], "explicit_pin");
+    assert_eq!(models["specialist"]["starter_inherited_pin"], false);
+    assert_eq!(models["builder"]["starter_inherited_pin"], true);
+    let doctor = command(&["doctor"]);
+    let doctor_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&doctor.stdout),
+        String::from_utf8_lossy(&doctor.stderr)
+    );
+    assert!(
+        doctor_text.contains("config.project.auto_models"),
+        "{doctor_text}"
+    );
+    let startup = command(&["run", "smoke", "--detach"]);
+    let warning = String::from_utf8_lossy(&startup.stderr);
+    assert!(
+        startup.status.success()
+            && warning.contains("config.project.auto_models")
+            && warning.contains("claude-sonnet-4-6"),
+        "{warning}"
+    );
+    assert!(!warning.contains("specialist"), "{warning}");
+
     // Verify CAS mismatch rejects stale `expected_revisions` without editing the file!
     let cas_err = CliTransport::invoke(
         &plan_after_tx,
@@ -1075,6 +1123,24 @@ commands:
         expected_after_cst,
         "lossless CST patch must preserve every comment, key order, and custom pin byte-for-byte"
     );
+
+    let preflight = CliTransport::invoke(
+        &plan_after_tx,
+        Method::RunPreflight,
+        json!({"workflow":"smoke"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(preflight["warnings"], json!([]));
+    let status = command(&["provider", "status", "--json"]);
+    let providers: Value = serde_json::from_slice(&status.stdout).unwrap();
+    let claude = providers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "claude")
+        .unwrap();
+    assert_eq!(claude["runner_models"]["builder"]["mode"], "auto");
 
     // Subsequent `yunta run smoke` commits `events` + `runs` + `run_starters` atomically with zero orphans!
     let run_out = Command::new(yunta_bin())
@@ -1122,7 +1188,7 @@ commands:
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(created_events, 1);
-    assert_eq!(runs_count, 1);
-    assert_eq!(starters_count, 1);
+    assert_eq!(created_events, 2);
+    assert_eq!(runs_count, 2);
+    assert_eq!(starters_count, 2);
 }

@@ -129,12 +129,19 @@ pub fn verify_sqlite_database_file(path: &Path) -> Result<(), ProtocolError> {
         .map_err(|err| ProtocolError::invalid("corrupt_database", err.to_string()))
 }
 
+/// Shared project advisory for preflight and migration previews.
+#[must_use]
+pub fn starter_pin_warning(runners: &str) -> String {
+    format!("Fixed pins in .yunta/config.yaml match a starter template: {runners}. Keep intentional pins. Claude aliases haiku, sonnet and opus follow the latest in each family. Review with yunta migrate. To switch all matching project pins to auto (provider default), run yunta migrate --apply --id config.project.auto_models or use Settings > Apply migration.")
+}
+
 /// Load outcome for one configuration layer (`machine`, `person`, or `project`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigLayerLoadState {
     Absent,
     Loaded {
         revision: String,
+        starter_pins: Vec<String>,
     },
     Invalid {
         path: PathBuf,
@@ -349,7 +356,27 @@ fn parse_config_layer_raw(
         }
     };
     match parse_config(raw, scope) {
-        Ok(layer) => (ConfigLayerLoadState::Loaded { revision }, Some(layer)),
+        Ok(layer) => {
+            let starter_pins = layer
+                .config
+                .runners
+                .iter()
+                .filter_map(|(name, runner)| {
+                    runner
+                        .model
+                        .as_deref()
+                        .filter(|model| yunta_domain::edit::starter_inherited_pin(model))
+                        .map(|model| format!("{name} ({model})"))
+                })
+                .collect();
+            (
+                ConfigLayerLoadState::Loaded {
+                    revision,
+                    starter_pins,
+                },
+                Some(layer),
+            )
+        }
         Err(err) => {
             let (line, column, length) = err.span.to_caret(raw);
             (
@@ -3815,6 +3842,11 @@ impl Engine {
 
     /// Lists provider status summaries for all built-in providers.
     pub fn provider_statuses(&self) -> Vec<ProviderStatusView> {
+        self.provider_statuses_for(&self.load_config_report().effective)
+    }
+
+    /// Use the caller's scoped configuration so remote status omits personal runners.
+    pub fn provider_statuses_for(&self, config: &Config) -> Vec<ProviderStatusView> {
         let search_override = self
             .provider_search_path
             .lock()
@@ -3830,6 +3862,12 @@ impl Engine {
                     None => which::which(&d.binary).is_ok(),
                 };
                 ProviderStatusView {
+                    runner_models: config
+                        .runners
+                        .iter()
+                        .filter(|(_, runner)| runner.cli_name(config) == d.id)
+                        .map(|(name, runner)| (name.to_string(), runner.model_selection(config)))
+                        .collect(),
                     id: d.id,
                     binary: d.binary,
                     available,
@@ -3864,11 +3902,16 @@ impl Engine {
         is_remote: bool,
     ) -> Result<PreflightReport, ProtocolError> {
         let mut errors = Vec::new();
-        let warnings = Vec::new();
+        let mut warnings = Vec::new();
         let mut issues = Vec::new();
 
         let cfg_report = self.load_config_report_scoped(allow_person);
         let project_initialized = cfg_report.is_project_initialized();
+        if let ConfigLayerLoadState::Loaded { starter_pins, .. } = &cfg_report.project {
+            if !starter_pins.is_empty() {
+                warnings.push(starter_pin_warning(&starter_pins.join(", ")));
+            }
+        }
 
         for (scope, state) in cfg_report.invalid_layers() {
             if let Some(sanitized) = sanitize_config_layer_error(scope, state, is_remote) {
@@ -4143,7 +4186,10 @@ impl Engine {
                 .custom_provider_factory
                 .load(std::sync::atomic::Ordering::Acquire)
         {
-            let any_builtin = self.provider_statuses().into_iter().any(|p| p.available);
+            let any_builtin = self
+                .provider_statuses_for(&cfg)
+                .into_iter()
+                .any(|p| p.available);
             let search_override = self
                 .provider_search_path
                 .lock()
@@ -4519,7 +4565,7 @@ impl Engine {
             if self.is_shutting_down() {
                 return Ok(());
             }
-            let state = self.fold_run_state(run_id)?;
+            let mut state = self.fold_run_state(run_id)?;
             if state.status != RunStatus::Running {
                 break;
             }
@@ -4530,9 +4576,18 @@ impl Engine {
             }
 
             let mut waited = false;
-            for step in steps {
+            for (index, step) in steps.into_iter().enumerate() {
                 if self.is_shutting_down() {
                     return Ok(());
+                }
+                if index > 0 {
+                    // A completed visit can fail, change routing or park the run even
+                    // when its executor returns success. Only execute still-ready work.
+                    state = self.fold_run_state(run_id)?;
+                    if state.status != RunStatus::Running || !next(&state, &checked).contains(&step)
+                    {
+                        break;
+                    }
                 }
                 match step {
                     Step::LeaseTree { node, writable, .. } => {
@@ -4751,8 +4806,8 @@ impl Engine {
                     }
                     Step::CheckpointToBlob { .. } => {}
                 }
-                if self.is_shutting_down() {
-                    return Ok(());
+                if waited {
+                    break;
                 }
             }
             if waited {

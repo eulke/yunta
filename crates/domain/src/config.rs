@@ -228,6 +228,16 @@ pub fn allowed_efforts_for_provider(provider: &str) -> Option<&'static [&'static
     }
 }
 
+fn provider_cli_name(provider: &str, cli: Option<KnownCli>) -> &str {
+    match cli {
+        Some(KnownCli::Claude) => "claude",
+        Some(KnownCli::Codex) => "codex",
+        Some(KnownCli::Antigravity) => "antigravity",
+        None if provider == "agy" => "antigravity",
+        None => provider,
+    }
+}
+
 /// Validates and normalizes `effort` for `provider` (checking built-in CLI constraints when
 /// `provider` or its configured `KnownCli` is a built-in provider).
 pub fn validate_runner_effort(
@@ -242,12 +252,7 @@ pub fn validate_runner_effort(
             "omit `effort` or set a valid reasoning effort level".to_string(),
         ));
     }
-    let effective_provider = match known_cli {
-        Some(KnownCli::Claude) => "claude",
-        Some(KnownCli::Codex) => "codex",
-        Some(KnownCli::Antigravity) => "antigravity",
-        None => provider,
-    };
+    let effective_provider = provider_cli_name(provider, known_cli);
     if let Some(allowed) = allowed_efforts_for_provider(effective_provider) {
         let normalized = trimmed.to_ascii_lowercase();
         if allowed.contains(&normalized.as_str()) {
@@ -263,6 +268,53 @@ pub fn validate_runner_effort(
         }
     } else {
         Ok(trimmed.to_string())
+    }
+}
+
+/// Claude family names select the provider's current recommendation.
+pub const CLAUDE_ROLLING_ALIASES: &[&str] = &["sonnet", "opus", "haiku"];
+
+/// A runner's requested selection, independent of the model reported by a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ModelSelection {
+    Auto,
+    FamilyAlias {
+        model: String,
+    },
+    ExplicitPin {
+        model: String,
+        /// Exact starter value match. A match alone cannot establish the user's intent.
+        #[serde(default)]
+        starter_inherited_pin: bool,
+    },
+}
+
+impl RunnerConfig {
+    /// Resolve named provider profiles before interpreting provider-specific aliases.
+    pub fn cli_name(&self, config: &Config) -> &str {
+        provider_cli_name(
+            self.provider.as_str(),
+            config.providers.get(&self.provider).and_then(|p| p.cli),
+        )
+    }
+
+    pub fn model_selection(&self, config: &Config) -> ModelSelection {
+        match self.model.as_deref() {
+            None => ModelSelection::Auto,
+            Some(model) if model.eq_ignore_ascii_case("auto") => ModelSelection::Auto,
+            Some(model)
+                if self.cli_name(config) == "claude" && CLAUDE_ROLLING_ALIASES.contains(&model) =>
+            {
+                ModelSelection::FamilyAlias {
+                    model: model.into(),
+                }
+            }
+            Some(model) => ModelSelection::ExplicitPin {
+                model: model.into(),
+                starter_inherited_pin: crate::edit::starter_inherited_pin(model),
+            },
+        }
     }
 }
 
@@ -3398,6 +3450,52 @@ permissions:
             !bad_at.contains("p@ss") && bad_at.contains("<redacted>@proxy.corp:badport"),
             "malformed @-containing proxy string must be masked: {bad_at}"
         );
+    }
+
+    #[test]
+    fn runner_selection_distinguishes_provider_families_and_exact_starter_matches() {
+        let config = parse_config(
+            r#"version: 1
+providers:
+  profile: {cli: claude}
+runners:
+  default: {provider: claude}
+  automatic: {provider: codex, model: auto}
+  latest: {provider: profile, model: haiku}
+  fixed: {provider: claude, model: claude-haiku-5-5}
+  other: {provider: codex, model: sonnet}
+  starter: {provider: claude, model: claude-haiku-4-5}
+"#,
+            ConfigScope::Project,
+        )
+        .unwrap()
+        .config;
+        let mode =
+            |name| config.runners[&RunnerName::parse(name).unwrap()].model_selection(&config);
+        assert_eq!(mode("default"), ModelSelection::Auto);
+        assert_eq!(mode("automatic"), ModelSelection::Auto);
+        assert_eq!(
+            mode("latest"),
+            ModelSelection::FamilyAlias {
+                model: "haiku".into()
+            }
+        );
+        for name in ["fixed", "other"] {
+            assert!(matches!(
+                mode(name),
+                ModelSelection::ExplicitPin {
+                    starter_inherited_pin: false,
+                    ..
+                }
+            ));
+        }
+        assert!(matches!(
+            mode("starter"),
+            ModelSelection::ExplicitPin {
+                starter_inherited_pin: true,
+                ..
+            }
+        ));
     }
 
     #[test]

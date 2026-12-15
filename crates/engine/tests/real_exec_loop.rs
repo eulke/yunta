@@ -6369,6 +6369,117 @@ nodes:
     );
 }
 
+/// Reached by: `crates/engine/src/engine.rs`, `crates/domain/src/scheduler.rs`, `packs/fragua/workflows/fragua.yaml`
+#[tokio::test]
+async fn fragua_routes_triage_before_delivery_and_discards_failed_batches() {
+    use yunta_domain::event::DecisionKind;
+    for workflow in ["independent", "capped", "normal"] {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let project = repo.join(".yunta");
+        std::fs::create_dir_all(project.join("workflows")).unwrap();
+        std::fs::create_dir_all(project.join("prompts")).unwrap();
+        std::fs::write(repo.join("app.txt"), "base\n").unwrap();
+        std::fs::write(
+            project.join("config.yaml"),
+            include_str!("../../domain/tests/fixtures/pack-config.yaml")
+                .replace("cargo test", "echo ok"),
+        )
+        .unwrap();
+        let pack = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/fragua");
+        for entry in std::fs::read_dir(pack.join("prompts")).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(
+                entry.path(),
+                project.join("prompts").join(entry.file_name()),
+            )
+            .unwrap();
+        }
+        let source = if workflow == "independent" {
+            // Both nodes are ready together, independently of conditional routing.
+            r#"version: 1
+defaults: {runner: triage, on_failure: {"*": ask}}
+nodes:
+  sort:
+    kind: agent
+    max_weighted_tokens: 80000
+    prompt: Inspect
+    criteria: [{ expect: 'open("major") == 0', proves: No major findings }]
+  ship:
+    kind: gate
+    message: Ship?
+    options: [{id: ship, label: Ship}]
+"#
+        } else {
+            include_str!("../../../packs/fragua/workflows/fragua.yaml")
+        };
+        std::fs::write(project.join("workflows/test.yaml"), source).unwrap();
+        init_git_repo(&repo, tmp.path());
+        let engine = Engine::open(
+            repo,
+            tmp.path().join("person"),
+            tmp.path().join("data"),
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            true,
+        )
+        .unwrap();
+        let mut req = RunRequest {
+            workflow: "test".into(),
+            ..Default::default()
+        };
+        if workflow != "independent" {
+            req.request = Some("Fix app.txt".into());
+        }
+        if workflow == "normal" {
+            req.gates.insert(
+                yunta_domain::id::GateId::parse("kind").unwrap(),
+                OptionId::parse("bug").unwrap(),
+            );
+            req.gates.insert(
+                yunta_domain::id::GateId::parse("depth").unwrap(),
+                OptionId::parse("quick").unwrap(),
+            );
+            engine.set_provider_factory(ProtocolTestProvider::auto_fulfill_factory());
+        } else {
+            engine.set_provider_factory(ProtocolTestProvider::factory(
+                ProtocolTestMode::TurnEndedUsageOnly {
+                    input: 82_942,
+                    output: 0,
+                },
+                TestProviderTrace::new(),
+            ));
+        }
+        let run = engine
+            .start_run(&req, Actor::person("alice", Surface::Cli))
+            .await
+            .unwrap();
+        let events = engine.events_for_run(&run.id).unwrap();
+        let started: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::NodeStarted { node, .. } => Some(node.as_str()),
+                _ => None,
+            })
+            .collect();
+        if workflow == "normal" {
+            assert_eq!(
+                started,
+                ["sort", "kind", "depth", "change", "ship"],
+                "{run:?}"
+            );
+        } else {
+            assert_eq!(started, ["sort"], "{workflow}: {run:?}");
+            assert!(
+                events.iter().any(|e| matches!(&e.body,
+                EventBody::DecisionOpened { node, decision_kind: DecisionKind::Cap, .. }
+                if node.as_str() == "sort")),
+                "{workflow}: {run:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn usage_cap_survives_ended_failed_cumulative_tasks_and_command_spec_secrets_network() {
     // 1. Mid-turn `Usage` exceeding cap followed by `Ended(Failed(Died))` must preserve
