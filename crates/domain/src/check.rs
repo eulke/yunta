@@ -1722,9 +1722,18 @@ fn check_walks(
     // Keep the structural walks intact. For authorization, discard impossible
     // answers only when another walk still covers independent work at this gate.
     let mut disabled_answers = BTreeSet::new();
+    let mut route_answers = BTreeSet::new();
     if ctx.profile == CheckProfile::UntrustedSafe {
         for (id, node) in &workflow.nodes {
             if let NodeKind::Gate(gate) = &node.kind {
+                // Replay treats any matching route as a non-standing answer,
+                // even if a forward option shares its ID and the route is withheld.
+                route_answers.extend(
+                    gate.options
+                        .iter()
+                        .filter(|opt| opt.to.is_some())
+                        .map(|opt| (id, &opt.id)),
+                );
                 // Assignments identify answers by ID. One disabled option does
                 // not rule out another option with the same ID.
                 let forward = gate.options.iter().filter(|opt| opt.to.is_none());
@@ -1920,7 +1929,10 @@ fn check_walks(
                 let always_present = condition == Some(true) && required.is_subset(&guaranteed);
                 if always_present {
                     guaranteed.insert(id.clone());
-                    if let Some(answer) = combo.get(id) {
+                    if let Some(answer) = combo
+                        .get(id)
+                        .filter(|answer| !route_answers.contains(&(id, *answer)))
+                    {
                         known
                             .values
                             .insert(format!("gates.{id}"), ExprValue::Text(answer.to_string()));
@@ -2732,6 +2744,43 @@ nodes:
             .iter()
             .any(|d| d.rule == CheckRule::UntrustedSafe
                 && d.node.as_ref().is_some_and(|id| id.as_str() == "run")));
+    }
+
+    /// Reached by: `crates/domain/src/fold.rs`, `crates/domain/src/scheduler.rs`
+    #[test]
+    fn a_withheld_route_cannot_lend_its_id_to_a_guaranteed_approval() {
+        let source = r#"version: 1
+defaults: {on_failure: {"*": ask}}
+nodes:
+  choose:
+    kind: gate
+    options:
+      - {id: ok, label: OK}
+      - {id: ok, label: Repair, to: repair, max: 1, requires: 'false'}
+      - {id: skip, label: Skip, requires: 'false'}
+  repair: {kind: command, standby: true, script: "true"}
+  approve:
+    kind: gate
+    ask: always
+    when: 'present(gates.choose?) && gates.choose == "ok"'
+    options: [{id: yes, label: Approve}]
+  run: {kind: command, after: [approve], script: "true"}
+"#;
+        let ctx = CheckContext {
+            profile: CheckProfile::UntrustedSafe,
+            ..Default::default()
+        };
+        let check = |yaml: &str| {
+            check_workflow(
+                crate::workflow::parse_workflow(yaml).unwrap(),
+                &Config::default(),
+                &ctx,
+            )
+        };
+        check(&source.replace("id: ok, label: Repair", "id: fix, label: Repair")).unwrap();
+        let errors = check(source).unwrap_err();
+        assert!(errors.iter().any(|d| d.rule == CheckRule::UntrustedSafe
+            && d.node.as_ref().is_some_and(|id| id.as_str() == "run")));
     }
 
     #[test]
