@@ -997,8 +997,9 @@ fn extract_codex_paths(params: &Value) -> Vec<PathBuf> {
 /// Parses both string commands (`item/commandExecution/requestApproval`) and argv arrays
 /// (`execCommandApproval`), recursively unwrapping pure top-level POSIX shell `-c` wrappers
 /// via `yunta_domain::shell` without ever truncating chained commands, redirections, prefix
-/// assignments, or mutating `env` wrappers (`PATH=...`, `BASH_ENV=...`, `-C`, `-u`, `-i`).
-/// Fails closed (`Err`) when the command is missing or carries an unrecognized shell wrapper.
+/// assignments, untrusted local wrapper paths (`./sh`, `./env`), or mutating `env` wrappers.
+/// Preserves unrecognized shell wrappers intact so `PolicyBroker::authorize_command` remains
+/// the single authority across default and restricted command policies.
 fn extract_codex_command(params: &Value) -> Result<String, &'static str> {
     match params.get("command") {
         Some(Value::String(s)) => unwrap_codex_shell_string_recursively(s),
@@ -1022,21 +1023,18 @@ fn extract_codex_command(params: &Value) -> Result<String, &'static str> {
                 yunta_domain::shell::PosixShellUnwrap::Script {
                     script: unwrapped,
                     has_env_mutations: false,
+                    trusted_wrapper: true,
                 } => unwrap_codex_shell_string_recursively(unwrapped),
-                // Preserve mutating `env` wrappers intact so `commands.allow` rejects them while
-                // `CompiledCommandPolicy::check_deny_and_unwrap` still inspects the inner script.
-                yunta_domain::shell::PosixShellUnwrap::Script {
-                    has_env_mutations: true,
-                    ..
-                }
-                | yunta_domain::shell::PosixShellUnwrap::NotShell { .. } => Ok(argv
+                // Preserve mutating `env` wrappers, untrusted wrapper paths (`./sh`, `./env`),
+                // non-shells, and refused wrappers intact so `PolicyBroker::authorize_command`
+                // enforces allow/deny uniformly and records `target` on denials.
+                yunta_domain::shell::PosixShellUnwrap::Script { .. }
+                | yunta_domain::shell::PosixShellUnwrap::NotShell { .. }
+                | yunta_domain::shell::PosixShellUnwrap::Refused => Ok(argv
                     .into_iter()
                     .map(posix_shell_quote)
                     .collect::<Vec<_>>()
                     .join(" ")),
-                yunta_domain::shell::PosixShellUnwrap::Refused => Err(
-                    "commandExecution approval uses an unrecognized or unsafe POSIX shell wrapper",
-                ),
             }
         }
         _ => Err("commandExecution approval missing command"),
@@ -1055,8 +1053,8 @@ fn unwrap_codex_shell_string_recursively(raw: &str) -> Result<String, &'static s
             return Ok(current);
         };
         let Some(single) = parsed.as_single_safe_simple() else {
-            // Never truncate chains (`&&`, `;`, `|`), redirections, substitutions, or prefix assignments;
-            // pass the complete command to `CompiledCommandPolicy::evaluate` intact.
+            // Never truncate chains (`&&`, `;`, `|`), redirections, substitutions, `$'...'` quotes,
+            // or prefix assignments; pass the complete command to `CompiledCommandPolicy` intact.
             return Ok(current);
         };
         if single.has_expansion {
@@ -1064,25 +1062,19 @@ fn unwrap_codex_shell_string_recursively(raw: &str) -> Result<String, &'static s
         }
         let refs: Vec<&str> = single.argv.iter().map(String::as_str).collect();
         match yunta_domain::shell::unwrap_posix_shell_argv(&refs) {
-            yunta_domain::shell::PosixShellUnwrap::NotShell { .. }
-            | yunta_domain::shell::PosixShellUnwrap::Script {
-                has_env_mutations: true,
-                ..
-            } => return Ok(current),
-            yunta_domain::shell::PosixShellUnwrap::Refused => {
-                return Err(
-                    "commandExecution approval uses an unrecognized or unsafe POSIX shell wrapper",
-                );
-            }
             yunta_domain::shell::PosixShellUnwrap::Script {
                 script: inner,
                 has_env_mutations: false,
+                trusted_wrapper: true,
             } => {
                 if depth == yunta_domain::shell::MAX_SHELL_UNWRAP_DEPTH {
                     return Err("commandExecution approval exceeds maximum shell nesting depth");
                 }
                 current = inner.to_string();
             }
+            yunta_domain::shell::PosixShellUnwrap::NotShell { .. }
+            | yunta_domain::shell::PosixShellUnwrap::Script { .. }
+            | yunta_domain::shell::PosixShellUnwrap::Refused => return Ok(current),
         }
     }
     Err("commandExecution approval exceeds maximum shell nesting depth")
@@ -1450,6 +1442,19 @@ mod tests {
                 json!(["/usr/bin/ENV", "/bin/BASH", "-c", "rm -rf /"]),
             ),
             (
+                "ansi-c-newline-bypass",
+                json!("/bin/bash -c $'cargo test \\nrm -rf /'"),
+            ),
+            (
+                "ansi-c-nested-argv",
+                json!(["/bin/bash", "-lc", "/bin/bash -c $'cargo test \\nrm -rf /'"]),
+            ),
+            ("ansi-c-hex-rm", json!("$'\\x72\\x6d' -rf /")),
+            (
+                "ansi-c-hex-bash-c",
+                json!("/bin/bash -c $'rm\\x20-rf\\x20/'"),
+            ),
+            (
                 "env-bash-c",
                 json!(["/usr/bin/env", "bash", "-c", "rm -rf /"]),
             ),
@@ -1551,8 +1556,21 @@ mod tests {
                 "env-nested-path",
                 json!(["/bin/bash", "-c", "env PATH=./pwn sh -c 'cargo test'"]),
             ),
+            ("local-dot-sh-argv", json!(["./sh", "-c", "cargo test"])),
+            (
+                "local-target-sh-argv",
+                json!(["target/debug/sh", "-c", "cargo test"]),
+            ),
+            (
+                "local-dot-env-argv",
+                json!(["./env", "bash", "-c", "cargo test"]),
+            ),
+            ("local-dot-sh-str", json!("./sh -c 'cargo test'")),
+            ("local-dot-env-str", json!("./env bash -c 'cargo test'")),
+            ("ansi-c-allow-str", json!("/bin/bash -c $'cargo test'")),
+            ("gettext-allow-str", json!("$\"cargo test\"")),
         ] {
-            let (_, dec) = evaluate_codex_approval(
+            let (target, dec) = evaluate_codex_approval(
                 "execCommandApproval",
                 &json!({
                     "callId": id,
@@ -1567,6 +1585,44 @@ mod tests {
             assert!(
                 matches!(dec, PermissionDecision::Deny { .. }),
                 "allowlist bypass case `{id}` must be denied: {dec:?}"
+            );
+            assert!(
+                target.is_some(),
+                "denied command `{id}` must still record target for audit visibility"
+            );
+        }
+        // Under default empty allow/deny policies, legitimate POSIX shell forms (such as `$1`
+        // positional args or `bash -O globstar`) must be allowed consistently with Claude/ACP.
+        let default_policy: Arc<dyn PolicyBroker> = Arc::new(
+            DefaultPolicyBroker::new(dir.path().to_path_buf(), &["src/**".into()], vec![], true)
+                .unwrap(),
+        );
+        for (id, cmd) in [
+            (
+                "default-pos-arg",
+                json!(["/bin/bash", "-c", "echo \"$1\"", "_", "hello"]),
+            ),
+            (
+                "default-shopt-O",
+                json!(["/bin/bash", "-O", "globstar", "-c", "ls"]),
+            ),
+        ] {
+            let (_, dec) = evaluate_codex_approval(
+                "execCommandApproval",
+                &json!({
+                    "callId": id,
+                    "command": cmd,
+                    "networkApprovalContext": null
+                }),
+                id,
+                &default_policy,
+                &started,
+                &mut pending,
+            );
+            assert_eq!(
+                dec,
+                PermissionDecision::Allow,
+                "default empty policy must allow legitimate shell wrapper `{id}`"
             );
         }
         // Legitimate string-form `bash -lc 'cargo test --quiet'` with benign `$0` still passes allowlist.

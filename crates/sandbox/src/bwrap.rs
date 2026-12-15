@@ -224,10 +224,14 @@ pub fn wrap_with_bin(
     });
 
     let mut pinned_ancestors: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut protected_existing_dirs: Vec<PathBuf> = Vec::new();
     let mut absent_protected_dirs: Vec<PathBuf> = Vec::new();
     let mut ro_file_placeholder: Option<PathBuf> = None;
     let mut ro_dir_placeholder: Option<PathBuf> = None;
-    for (p, lexical, canon) in sorted_protected {
+    for idx in 0..sorted_protected.len() {
+        let Some((p, lexical, canon)) = sorted_protected.get(idx).cloned() else {
+            continue;
+        };
         // Linux `mount(MS_BIND)` follows symlinks on the target path and cannot mount over a
         // symlink entry itself inside a writable root; refuse any leaf symlink in `protected`
         // inside a writable root so agents cannot unlink and replace it (e.g. `CLAUDE.md -> AGENTS.md`).
@@ -249,10 +253,14 @@ pub fn wrap_with_bin(
         else {
             continue;
         };
-        if absent_protected_dirs
+        if protected_existing_dirs
             .iter()
+            .chain(absent_protected_dirs.iter())
             .any(|dir| canon.starts_with(dir) && canon != *dir)
         {
+            // Already covered read-only by an enclosing protected directory (either an existing
+            // `--ro-bind` directory or an empty `0555` directory placeholder); mounting a nested
+            // placeholder inside an existing `--ro-bind` dir would fail with EROFS.
             continue;
         }
         let shadowed_by_unreadable = canon_unreadable.iter().any(|u| {
@@ -265,58 +273,65 @@ pub fn wrap_with_bin(
         if shadowed_by_unreadable {
             continue;
         }
-        let already_tracked_absent = try_acquire_existing_absent_mountpoint(&canon)?;
-        if !already_tracked_absent && canon.exists() {
-            for anc in intermediate_ancestors(enclosing_writable, &canon) {
-                if std::fs::symlink_metadata(&anc)
-                    .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
-                {
+        let has_protected_descendant = sorted_protected
+            .get(idx + 1..)
+            .unwrap_or(&[])
+            .iter()
+            .any(|(_, _, later)| later.starts_with(&canon) && *later != canon);
+        let wants_dir = is_absent_protected_dir(p) || has_protected_descendant;
+        match classify_and_acquire_protected_target(&canon, wants_dir)? {
+            ProtectedTargetState::Existing { is_dir } => {
+                for anc in intermediate_ancestors(enclosing_writable, &canon) {
+                    if std::fs::symlink_metadata(&anc)
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+                    {
+                        pinned_ancestors.insert(anc);
+                    }
+                }
+                if is_dir {
+                    protected_existing_dirs.push(canon.clone());
+                }
+                ops.push(MountOp::ProtectedExisting(canon));
+            }
+            ProtectedTargetState::AbsentPlaceholder { is_dir } => {
+                rollback_guard.markers.push(canon.clone());
+                // Ensure missing intermediate ancestor dirs exist and are pinned atomically under
+                // the marker registry so concurrent sessions share refcounts and cannot race on
+                // `create_dir` or premature `remove_dir`.
+                for anc in intermediate_ancestors(enclosing_writable, &canon) {
+                    ensure_pinned_ancestor_dir(&anc, &mut rollback_guard)?;
                     pinned_ancestors.insert(anc);
                 }
-            }
-            ops.push(MountOp::ProtectedExisting(canon));
-        } else {
-            if already_tracked_absent {
-                // Already incremented refcount in `try_acquire_existing_absent_mountpoint`.
-                rollback_guard.markers.push(canon.clone());
-            }
-            // Ensure missing intermediate ancestor dirs exist and are pinned atomically under
-            // the marker registry so concurrent sessions share refcounts and cannot race on
-            // `create_dir` or premature `remove_dir`.
-            for anc in intermediate_ancestors(enclosing_writable, &canon) {
-                ensure_pinned_ancestor_dir(&anc, &mut rollback_guard)?;
-                pinned_ancestors.insert(anc);
-            }
-            let is_dir_target = is_absent_protected_dir(p)
-                || (already_tracked_absent
-                    && std::fs::symlink_metadata(&canon).is_ok_and(|m| m.file_type().is_dir()));
-            let placeholder = if is_dir_target {
-                if ro_dir_placeholder.is_none() {
-                    let ph = create_ephemeral_ro_dir_placeholder(daemon_marker_dir.as_deref())?;
-                    register_absent_mountpoint(&ph);
-                    rollback_guard.markers.push(ph.clone());
-                    ro_dir_placeholder = Some(ph);
+                let placeholder = if is_dir {
+                    if ro_dir_placeholder.is_none() {
+                        let ph = create_ephemeral_ro_dir_placeholder(
+                            daemon_marker_dir.as_deref(),
+                            &existing_writable_dirs,
+                        )?;
+                        register_absent_mountpoint(&ph, true);
+                        rollback_guard.markers.push(ph.clone());
+                        ro_dir_placeholder = Some(ph);
+                    }
+                    absent_protected_dirs.push(canon.clone());
+                    ro_dir_placeholder.clone()
+                } else {
+                    if ro_file_placeholder.is_none() {
+                        let ph = create_ephemeral_ro_placeholder(
+                            daemon_marker_dir.as_deref(),
+                            &existing_writable_dirs,
+                        )?;
+                        register_absent_mountpoint(&ph, false);
+                        rollback_guard.markers.push(ph.clone());
+                        ro_file_placeholder = Some(ph);
+                    }
+                    ro_file_placeholder.clone()
+                };
+                if let Some(placeholder) = placeholder {
+                    ops.push(MountOp::ProtectedPlaceholder {
+                        placeholder,
+                        target: canon,
+                    });
                 }
-                absent_protected_dirs.push(canon.clone());
-                ro_dir_placeholder.clone()
-            } else {
-                if ro_file_placeholder.is_none() {
-                    let ph = create_ephemeral_ro_placeholder(daemon_marker_dir.as_deref())?;
-                    register_absent_mountpoint(&ph);
-                    rollback_guard.markers.push(ph.clone());
-                    ro_file_placeholder = Some(ph);
-                }
-                ro_file_placeholder.clone()
-            };
-            if let Some(placeholder) = placeholder {
-                if !already_tracked_absent {
-                    register_absent_mountpoint(&canon);
-                    rollback_guard.markers.push(canon.clone());
-                }
-                ops.push(MountOp::ProtectedPlaceholder {
-                    placeholder,
-                    target: canon,
-                });
             }
         }
     }
@@ -327,7 +342,7 @@ pub fn wrap_with_bin(
     if !rollback_guard.is_empty() {
         if let Some(ref md) = daemon_marker_dir {
             let manifest = write_marker_manifest(md, &rollback_guard.snapshot_for_manifest())?;
-            register_absent_mountpoint(&manifest);
+            register_absent_mountpoint(&manifest, false);
             rollback_guard.manifest = Some(manifest);
         }
     }
@@ -642,31 +657,65 @@ impl Drop for MarkerRollbackGuard {
     }
 }
 
-static ACTIVE_MARKERS: OnceLock<Mutex<BTreeMap<PathBuf, usize>>> = OnceLock::new();
+#[derive(Debug, Clone, Copy)]
+struct MarkerEntry {
+    refs: usize,
+    is_dir: bool,
+}
 
-fn marker_registry() -> &'static Mutex<BTreeMap<PathBuf, usize>> {
+enum ProtectedTargetState {
+    Existing { is_dir: bool },
+    AbsentPlaceholder { is_dir: bool },
+}
+
+static ACTIVE_MARKERS: OnceLock<Mutex<BTreeMap<PathBuf, MarkerEntry>>> = OnceLock::new();
+
+fn marker_registry() -> &'static Mutex<BTreeMap<PathBuf, MarkerEntry>> {
     ACTIVE_MARKERS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn register_absent_mountpoint(canon: &Path) {
+fn register_absent_mountpoint(canon: &Path, is_dir: bool) {
     if let Ok(mut reg) = marker_registry().lock() {
-        let count = reg.entry(canon.to_path_buf()).or_insert(0);
-        *count = count.saturating_add(1);
+        let entry = reg
+            .entry(canon.to_path_buf())
+            .or_insert(MarkerEntry { refs: 0, is_dir });
+        entry.refs = entry.refs.saturating_add(1);
+        entry.is_dir |= is_dir;
     }
 }
 
-/// Atomically checks whether `canon` is already tracked in `ACTIVE_MARKERS` (for example a
-/// 0-byte mountpoint materialized on disk by a concurrent `bwrap` session) and increments its
-/// reference count when present.
-fn try_acquire_existing_absent_mountpoint(canon: &Path) -> Result<bool, SandboxError> {
+/// Atomically classifies `canon` as an existing host path or an absent/tracked placeholder
+/// mountpoint under `ACTIVE_MARKERS`, eliminating concurrent wrap-vs-materialize TOCTOU
+/// windows and preserving `is_dir` across concurrent sessions before `bwrap` materializes disk state.
+fn classify_and_acquire_protected_target(
+    canon: &Path,
+    wants_dir: bool,
+) -> Result<ProtectedTargetState, SandboxError> {
     let mut reg = marker_registry()
         .lock()
         .map_err(|_| SandboxError::Process("bwrap marker registry lock poisoned".to_string()))?;
-    if let Some(count) = reg.get_mut(canon) {
-        *count = count.saturating_add(1);
-        return Ok(true);
+    if let Some(entry) = reg.get_mut(canon) {
+        entry.refs = entry.refs.saturating_add(1);
+        return Ok(ProtectedTargetState::AbsentPlaceholder {
+            is_dir: entry.is_dir || wants_dir,
+        });
     }
-    Ok(false)
+    match std::fs::symlink_metadata(canon) {
+        Ok(meta) => Ok(ProtectedTargetState::Existing {
+            is_dir: meta.file_type().is_dir(),
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            reg.insert(
+                canon.to_path_buf(),
+                MarkerEntry {
+                    refs: 1,
+                    is_dir: wants_dir,
+                },
+            );
+            Ok(ProtectedTargetState::AbsentPlaceholder { is_dir: wants_dir })
+        }
+        Err(e) => Err(SandboxError::Io(e)),
+    }
 }
 
 fn prepare_daemon_marker_dir(
@@ -713,7 +762,7 @@ fn ensure_pinned_ancestor_dir(
     let mut reg = marker_registry()
         .lock()
         .map_err(|_| SandboxError::Process("bwrap marker registry lock poisoned".to_string()))?;
-    if let Some(count) = reg.get_mut(anc) {
+    if let Some(entry) = reg.get_mut(anc) {
         let meta = std::fs::symlink_metadata(anc)?;
         if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
             return Err(SandboxError::ProtectedSymlinkEscape {
@@ -723,7 +772,7 @@ fn ensure_pinned_ancestor_dir(
                         .to_string(),
             });
         }
-        *count = count.saturating_add(1);
+        entry.refs = entry.refs.saturating_add(1);
         guard.created_ancestors.push(anc.to_path_buf());
         return Ok(());
     }
@@ -740,7 +789,13 @@ fn ensure_pinned_ancestor_dir(
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             std::fs::create_dir(anc)?;
-            reg.insert(anc.to_path_buf(), 1);
+            reg.insert(
+                anc.to_path_buf(),
+                MarkerEntry {
+                    refs: 1,
+                    is_dir: true,
+                },
+            );
             guard.created_ancestors.push(anc.to_path_buf());
             Ok(())
         }
@@ -748,7 +803,7 @@ fn ensure_pinned_ancestor_dir(
     }
 }
 
-/// Maximum attempts to create an exclusive ephemeral read-only placeholder in the temp directory.
+/// Maximum attempts to create an exclusive ephemeral read-only placeholder in the marker directory.
 const MAX_PLACEHOLDER_CREATE_ATTEMPTS: u64 = 16;
 
 fn next_placeholder_seq() -> u64 {
@@ -757,22 +812,35 @@ fn next_placeholder_seq() -> u64 {
     SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
-fn resolve_placeholder_parent(session_dir: Option<&Path>) -> PathBuf {
-    match session_dir {
-        Some(sd)
-            if std::fs::symlink_metadata(sd)
+fn resolve_placeholder_parent(
+    marker_dir: Option<&Path>,
+    existing_writable_dirs: &[PathBuf],
+) -> Result<PathBuf, SandboxError> {
+    let parent = match marker_dir {
+        Some(md)
+            if std::fs::symlink_metadata(md)
                 .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir()) =>
         {
-            canonicalize_best_effort(sd)
+            canonicalize_best_effort(md)
         }
         _ => canonicalize_best_effort(&std::env::temp_dir()),
+    };
+    if existing_writable_dirs.iter().any(|w| parent.starts_with(w)) {
+        return Err(SandboxError::Process(format!(
+            "bwrap placeholder parent `{}` must never lie inside a child-writable root",
+            parent.display()
+        )));
     }
+    Ok(parent)
 }
 
 /// Creates a fresh exclusive `0444` empty regular file (`create_new(true)`) to serve as the
 /// read-only bind source for absent protected files.
-fn create_ephemeral_ro_placeholder(session_dir: Option<&Path>) -> std::io::Result<PathBuf> {
-    let parent_dir = resolve_placeholder_parent(session_dir);
+fn create_ephemeral_ro_placeholder(
+    marker_dir: Option<&Path>,
+    existing_writable_dirs: &[PathBuf],
+) -> Result<PathBuf, SandboxError> {
+    let parent_dir = resolve_placeholder_parent(marker_dir, existing_writable_dirs)?;
     let pid = std::process::id();
     for _ in 0..MAX_PLACEHOLDER_CREATE_ATTEMPTS {
         let seq = next_placeholder_seq();
@@ -795,19 +863,22 @@ fn create_ephemeral_ro_placeholder(session_dir: Option<&Path>) -> std::io::Resul
                 return Ok(candidate);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
+            Err(e) => return Err(SandboxError::Io(e)),
         }
     }
-    Err(std::io::Error::new(
+    Err(SandboxError::Io(std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
         "cannot allocate exclusive bwrap file placeholder",
-    ))
+    )))
 }
 
 /// Creates a fresh exclusive `0555` empty directory (`create_dir`) to serve as the read-only
 /// bind source for absent protected directories (such as `~/.codex/skills`).
-fn create_ephemeral_ro_dir_placeholder(session_dir: Option<&Path>) -> std::io::Result<PathBuf> {
-    let parent_dir = resolve_placeholder_parent(session_dir);
+fn create_ephemeral_ro_dir_placeholder(
+    marker_dir: Option<&Path>,
+    existing_writable_dirs: &[PathBuf],
+) -> Result<PathBuf, SandboxError> {
+    let parent_dir = resolve_placeholder_parent(marker_dir, existing_writable_dirs)?;
     let pid = std::process::id();
     for _ in 0..MAX_PLACEHOLDER_CREATE_ATTEMPTS {
         let seq = next_placeholder_seq();
@@ -826,23 +897,23 @@ fn create_ephemeral_ro_dir_placeholder(session_dir: Option<&Path>) -> std::io::R
                 return Ok(candidate);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
+            Err(e) => return Err(SandboxError::Io(e)),
         }
     }
-    Err(std::io::Error::new(
+    Err(SandboxError::Io(std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
         "cannot allocate exclusive bwrap directory placeholder",
-    ))
+    )))
 }
 
-fn write_marker_manifest(session_dir: &Path, markers: &[PathBuf]) -> std::io::Result<PathBuf> {
+fn write_marker_manifest(marker_dir: &Path, markers: &[PathBuf]) -> std::io::Result<PathBuf> {
     use std::io::Write as _;
     let payload = serde_json::to_vec(markers)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
     let pid = std::process::id();
     for _ in 0..MAX_PLACEHOLDER_CREATE_ATTEMPTS {
         let seq = next_placeholder_seq();
-        let candidate = session_dir.join(format!("{MARKER_MANIFEST_PREFIX}{pid}-{seq}.json"));
+        let candidate = marker_dir.join(format!("{MARKER_MANIFEST_PREFIX}{pid}-{seq}.json"));
         match std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -876,6 +947,14 @@ fn is_marker_manifest_path(path: &Path) -> bool {
     path.file_name()
         .and_then(std::ffi::OsStr::to_str)
         .is_some_and(|name| name.starts_with(MARKER_MANIFEST_PREFIX) && name.ends_with(".json"))
+}
+
+fn is_ephemeral_placeholder_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|name| {
+            name.starts_with(".yunta-bwrap-ro-") || name.starts_with(".yunta-bwrap-rodir-")
+        })
 }
 
 fn remove_empty_marker_if_safe(path: &Path) -> bool {
@@ -923,8 +1002,8 @@ pub fn release_marker(path: &Path) {
         return;
     };
     let should_remove = match reg.get_mut(path) {
-        Some(count) if *count > 1 => {
-            *count -= 1;
+        Some(entry) if entry.refs > 1 => {
+            entry.refs -= 1;
             false
         }
         Some(_) => {
@@ -939,30 +1018,44 @@ pub fn release_marker(path: &Path) {
     }
 }
 
-/// Sweeps stale `bwrap` absent-path marker manifests stored exclusively in daemon-private
-/// `<data_dir>/bwrap-markers/` left by an earlier crashed daemon (`SIGKILL`), reading each
-/// manifest with `O_NOFOLLOW | O_NONBLOCK` and a strict `1 MiB` size cap and removing only
-/// recorded 0-byte files and still-empty directories not referenced by any live session.
+/// Sweeps stale `bwrap` absent-path marker manifests and orphaned pre-manifest placeholders
+/// stored exclusively in daemon-private `<data_dir>/bwrap-markers/` left by an earlier crashed
+/// daemon (`SIGKILL`), reading each manifest with `O_NOFOLLOW | O_NONBLOCK` and a strict `1 MiB`
+/// size cap and removing only recorded 0-byte files and still-empty directories not referenced
+/// by any live session.
 pub fn sweep_stale_markers(data_dir: &Path) -> usize {
     use std::io::Read as _;
 
-    let markers_root = data_dir.join(BWRAP_MARKERS_DIR_NAME);
-    if !std::fs::symlink_metadata(&markers_root)
+    let raw_markers_root = data_dir.join(BWRAP_MARKERS_DIR_NAME);
+    if !std::fs::symlink_metadata(&raw_markers_root)
         .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
     {
         return 0;
     }
+    // Canonicalize `markers_root` so live manifest/placeholder paths match canonical keys
+    // stored in `ACTIVE_MARKERS` even when `data_dir` has a symlinked ancestor.
+    let Ok(markers_root) = std::fs::canonicalize(&raw_markers_root) else {
+        return 0;
+    };
     let Ok(entries) = std::fs::read_dir(&markers_root) else {
         return 0;
     };
     let mut manifests = Vec::new();
+    let mut orphan_placeholders = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if std::fs::symlink_metadata(&path)
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
-            && is_marker_manifest_path(&path)
-        {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_file() && is_marker_manifest_path(&path) {
             manifests.push(path);
+        } else if (meta.file_type().is_file() || meta.file_type().is_dir())
+            && is_ephemeral_placeholder_path(&path)
+        {
+            orphan_placeholders.push(path);
         }
     }
     let mut swept = 0usize;
@@ -995,6 +1088,11 @@ pub fn sweep_stale_markers(data_dir: &Path) -> usize {
         }
         // best-effort: remove processed crash-recovery manifest file.
         let _ = remove_empty_marker_if_safe(&manifest);
+    }
+    for ph in orphan_placeholders {
+        if !reg.contains_key(&ph) && remove_empty_marker_if_safe(&ph) {
+            swept = swept.saturating_add(1);
+        }
     }
     swept
 }
@@ -1551,6 +1649,77 @@ mod tests {
             );
             std::fs::set_permissions(&nonempty_ro_dir, std::fs::Permissions::from_mode(0o700))
                 .unwrap();
+        }
+
+        // 4. Orphaned pre-manifest placeholders inside `bwrap-markers` are swept, while absent
+        //    parent+child (`docs`, `docs/spec.md`) without trailing `/` bind a dir placeholder,
+        //    and absent paths under an existing protected dir (`existing_dir/child.yml`) are skipped.
+        let orphan_file = markers_dir.join(".yunta-bwrap-ro-999-1");
+        let orphan_dir = markers_dir.join(".yunta-bwrap-rodir-999-2");
+        std::fs::write(&orphan_file, "").unwrap();
+        std::fs::create_dir(&orphan_dir).unwrap();
+        assert_eq!(sweep_stale_markers(tmp.path()), 2);
+        assert!(!orphan_file.exists());
+        assert!(!orphan_dir.exists());
+
+        let existing_prot_dir = tree.join("existing_prot");
+        std::fs::create_dir_all(&existing_prot_dir).unwrap();
+        let nested_conf = Confinement {
+            tree: tree.clone(),
+            writable: vec![tree.clone()],
+            protected: vec![
+                tree.join("docs"),
+                tree.join("docs/spec.md"),
+                existing_prot_dir.clone(),
+                existing_prot_dir.join("absent_child.yml"),
+            ],
+            unreadable: Vec::new(),
+            readable: vec![tree.clone()],
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env: BTreeMap::new(),
+            limits: ResourceLimits::default(),
+            loopback_ipc: false,
+            denied_loopback_ports: Vec::new(),
+            external: false,
+            helper_binary: None,
+            session_dir: Some(sess),
+            marker_dir: Some(markers_dir),
+        };
+        let nested_wrapped = wrap_with_bin(
+            &nested_conf,
+            Path::new("/bin/sh"),
+            &[],
+            DevProcMode::FreshDevProc,
+            PathBuf::from("/usr/bin/bwrap"),
+        )
+        .expect("absent parent+child and absent child under existing dir must wrap cleanly");
+        let canon_docs = path_str(&canonicalize_best_effort(&tree.join("docs")));
+        let docs_ph = nested_wrapped
+            .args
+            .windows(3)
+            .find_map(|w| {
+                (w[0] == "--ro-bind" && w[2] == canon_docs && w[1] != canon_docs)
+                    .then(|| PathBuf::from(&w[1]))
+            })
+            .expect("docs absent parent must get a placeholder");
+        assert!(
+            docs_ph.is_dir(),
+            "absent parent with protected descendant must get a directory placeholder"
+        );
+        let canon_absent_under_existing = path_str(&canonicalize_best_effort(
+            &existing_prot_dir.join("absent_child.yml"),
+        ));
+        assert!(
+            !nested_wrapped
+                .args
+                .windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[2] == canon_absent_under_existing),
+            "absent descendant under an existing protected directory must be skipped to avoid EROFS"
+        );
+        for m in &nested_wrapped.cleanup_markers {
+            release_marker(m);
         }
     }
 

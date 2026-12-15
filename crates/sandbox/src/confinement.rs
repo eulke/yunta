@@ -337,6 +337,65 @@ pub fn verify_no_protected_symlink_escapes(confinement: &Confinement) -> Result<
                                 ),
                             });
                         }
+                        // Permit only a direct single-hop in-tree symlink whose lexical target
+                        // stays strictly inside `canon_root` and traverses zero additional symlinks
+                        // (rejecting multi-hop chains and bounce-out symlinks that could be hijacked
+                        // on macOS Seatbelt).
+                        let link_target = std::fs::read_link(&cur).map_err(|err| {
+                            SandboxError::ProtectedSymlinkEscape {
+                                path: p.clone(),
+                                detail: format!("unreadable symlink: {err}"),
+                            }
+                        })?;
+                        let hop_raw = if link_target.is_absolute() {
+                            link_target
+                        } else {
+                            cur.parent().unwrap_or(canon_root).join(link_target)
+                        };
+                        let hop = normalize_lexical(&hop_raw);
+                        let Ok(hop_rel) = hop.strip_prefix(canon_root) else {
+                            return Err(SandboxError::ProtectedSymlinkEscape {
+                                path: p.clone(),
+                                detail: format!(
+                                    "symlink hop `{}` escapes root `{}`",
+                                    hop.display(),
+                                    canon_root.display()
+                                ),
+                            });
+                        };
+                        let mut hop_cur = canon_root.to_path_buf();
+                        for hop_comp in hop_rel.components() {
+                            match hop_comp {
+                                std::path::Component::Normal(part) => hop_cur.push(part),
+                                std::path::Component::CurDir => continue,
+                                _ => {
+                                    return Err(SandboxError::ProtectedSymlinkEscape {
+                                        path: p.clone(),
+                                        detail: "symlink hop contains traversal".to_string(),
+                                    });
+                                }
+                            }
+                            match std::fs::symlink_metadata(&hop_cur) {
+                                Ok(hop_meta) if hop_meta.file_type().is_symlink() => {
+                                    return Err(SandboxError::ProtectedSymlinkEscape {
+                                        path: p.clone(),
+                                        detail: format!(
+                                            "multi-hop symlink chain via `{}` is forbidden",
+                                            hop_cur.display()
+                                        ),
+                                    });
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    return Err(SandboxError::ProtectedSymlinkEscape {
+                                        path: p.clone(),
+                                        detail: format!(
+                                            "dangling or unreadable symlink hop: {err}"
+                                        ),
+                                    });
+                                }
+                            }
+                        }
                         let target = std::fs::canonicalize(&cur).map_err(|err| {
                             SandboxError::ProtectedSymlinkEscape {
                                 path: p.clone(),

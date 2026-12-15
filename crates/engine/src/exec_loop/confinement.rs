@@ -111,7 +111,9 @@ pub(crate) fn expand_protected_paths_with_judges(
     let mut has_globs = false;
 
     for raw in &config.judges {
-        let trimmed = raw.trim().trim_start_matches("./").trim_end_matches('/');
+        let raw_trimmed = raw.trim();
+        let explicit_dir = raw_trimmed.ends_with('/');
+        let trimmed = raw_trimmed.trim_start_matches("./").trim_end_matches('/');
         if trimmed.is_empty() || trimmed.contains("..") {
             continue;
         }
@@ -122,7 +124,11 @@ pub(crate) fn expand_protected_paths_with_judges(
             && !trimmed.contains('}')
         {
             if !crate::tools::validate::path_matches_pattern_list(trimmed, &approved_list) {
-                out.insert(tree.join(trimmed));
+                if explicit_dir {
+                    out.insert(tree.join(format!("{trimmed}/")));
+                } else {
+                    out.insert(tree.join(trimmed));
+                }
             }
             continue;
         }
@@ -148,7 +154,7 @@ pub(crate) fn expand_protected_paths_with_judges(
             if !exempt_inside_dir
                 && (trimmed == format!("{joined}/**") || trimmed == format!("{joined}/*"))
             {
-                out.insert(tree.join(&joined));
+                out.insert(tree.join(format!("{joined}/")));
             }
         }
         if let Ok(g) = globset::GlobBuilder::new(trimmed)
@@ -1584,6 +1590,34 @@ mod tests {
         let matched = expand_protected_paths(td.path(), &["tests/**/*.rs".to_string()]);
         assert!(matched.contains(&target));
         assert!(!matched.iter().any(|p| p.ends_with("self-loop")));
+    }
+
+    #[test]
+    fn expand_protected_paths_with_judges_preserves_directory_markers_when_exemptions_active() {
+        let td = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            judges: vec![
+                "acceptance/**".to_string(),
+                "specs/".to_string(),
+                "tests/approved.rs".to_string(),
+            ],
+            ..Config::default()
+        };
+        let mut approved = BTreeSet::new();
+        approved.insert("tests/approved.rs".to_string());
+        let protected = expand_protected_paths_with_judges(td.path(), &cfg, &approved);
+        let raw_strings: Vec<String> = protected
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            raw_strings.iter().any(|s| s.ends_with("/acceptance/")),
+            "acceptance/** must keep trailing slash dir marker when judge exemptions are active: {raw_strings:?}"
+        );
+        assert!(
+            raw_strings.iter().any(|s| s.ends_with("/specs/")),
+            "specs/ must keep trailing slash dir marker when judge exemptions are active: {raw_strings:?}"
+        );
     }
 
     #[cfg(unix)]

@@ -3549,7 +3549,7 @@ impl Dispatcher {
                 let p: DiagnoseParams = parse_params(params)?;
                 let (_, target_engine) =
                     self.resolve_request_project_or_default_engine(auth, local_ctx)?;
-                let redactor = self.redactor();
+                let redactor = self.outbox.active_redactor();
                 let backend =
                     yunta_sandbox::probe::probe_sandbox(target_engine.is_external_sandbox())
                         .map(|r| r.backend.as_str().to_string())
@@ -7087,6 +7087,32 @@ mod outbox_redactor_tests {
         assert!(
             !scrubbed.contains(peer_secret),
             "outbox redactor must scrub peer project engine secrets: {scrubbed}"
+        );
+
+        // `daemon.diagnose` must also scrub peer project secrets from `daemon_log_tail`.
+        dispatcher
+            .daemon_log
+            .lock()
+            .expect("lock daemon_log")
+            .push(format!("peer log entry secret={peer_secret}"));
+        let diag_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let diag_val = diag_rt
+            .block_on(dispatcher.dispatch(
+                "daemon.diagnose",
+                serde_json::json!({}),
+                yunta_domain::event::Surface::Cli,
+                &AuthContext::local_admin("test".to_string()),
+                None,
+                false,
+            ))
+            .expect("daemon.diagnose");
+        let diag_json = serde_json::to_string(&diag_val).expect("serialize diagnose");
+        assert!(
+            !diag_json.contains(peer_secret),
+            "daemon.diagnose log tail must scrub peer project secrets: {diag_json}"
         );
     }
 }

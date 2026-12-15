@@ -760,5 +760,35 @@ mod tests {
         let err = wrap(&conf, Path::new("/bin/sh"), &[])
             .expect_err("escaping symlink in protected must fail closed");
         assert!(matches!(err, SandboxError::ProtectedSymlinkEscape { .. }));
+
+        // Multi-hop in-tree symlink chain (`chain.md -> hop.md -> notes.md`) and bounce-out
+        // symlink (`bounce.md -> ../outside/back -> tree/notes.md`) must both fail closed.
+        let hop_link = tree.join("hop.md");
+        let chain_link = tree.join("chain.md");
+        std::os::unix::fs::symlink(Path::new("notes.md"), &hop_link).expect("hop");
+        std::os::unix::fs::symlink(Path::new("hop.md"), &chain_link).expect("chain");
+        let multi_hop_conf = Confinement {
+            protected: vec![chain_link],
+            ..conf.clone()
+        };
+        assert!(matches!(
+            wrap(&multi_hop_conf, Path::new("/bin/sh"), &[]),
+            Err(SandboxError::ProtectedSymlinkEscape { .. })
+        ));
+
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let outside_back = outside.join("back");
+        std::os::unix::fs::symlink(&in_tree_target, &outside_back).expect("back");
+        let bounce_link = tree.join("bounce.md");
+        std::os::unix::fs::symlink(&outside_back, &bounce_link).expect("bounce");
+        let bounce_conf = Confinement {
+            protected: vec![bounce_link],
+            ..conf
+        };
+        assert!(matches!(
+            wrap(&bounce_conf, Path::new("/bin/sh"), &[]),
+            Err(SandboxError::ProtectedSymlinkEscape { .. })
+        ));
     }
 }

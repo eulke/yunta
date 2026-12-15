@@ -447,7 +447,9 @@ fn build_worker_confinement(
 
     if let Some(ref cfg) = project_cfg {
         for raw in cfg.judges.iter().chain(cfg.permissions.paths_deny.iter()) {
-            let trimmed = raw.trim().trim_start_matches("./").trim_end_matches('/');
+            let raw_trimmed = raw.trim();
+            let explicit_dir = raw_trimmed.ends_with('/');
+            let trimmed = raw_trimmed.trim_start_matches("./").trim_end_matches('/');
             if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.contains("..") {
                 continue;
             }
@@ -457,7 +459,11 @@ fn build_worker_confinement(
                 && !trimmed.contains('{')
                 && !trimmed.contains('}')
             {
-                protected_set.insert(workspace_dir.join(trimmed));
+                if explicit_dir {
+                    protected_set.insert(workspace_dir.join(format!("{trimmed}/")));
+                } else {
+                    protected_set.insert(workspace_dir.join(trimmed));
+                }
             } else {
                 let mut prefix_parts = Vec::new();
                 for part in trimmed.split('/') {
@@ -472,7 +478,12 @@ fn build_worker_confinement(
                     prefix_parts.push(part);
                 }
                 if !prefix_parts.is_empty() {
-                    protected_set.insert(workspace_dir.join(prefix_parts.join("/")));
+                    let joined = prefix_parts.join("/");
+                    if trimmed == format!("{joined}/**") || trimmed == format!("{joined}/*") {
+                        protected_set.insert(workspace_dir.join(format!("{joined}/")));
+                    } else {
+                        protected_set.insert(workspace_dir.join(joined));
+                    }
                 }
             }
         }
@@ -496,6 +507,14 @@ fn build_worker_confinement(
         .filter(|h| h != session_home && h != workspace_dir)
         .into_iter()
         .collect();
+    let worker_marker_dir = session_tmp
+        .parent()
+        .map(|parent| parent.join(yunta_sandbox::bwrap::BWRAP_MARKERS_DIR_NAME))
+        .filter(|dir| {
+            !dir.starts_with(workspace_dir)
+                && !dir.starts_with(session_home)
+                && !dir.starts_with(session_tmp)
+        });
     Confinement {
         tree: workspace_dir.to_path_buf(),
         writable: vec![
@@ -519,7 +538,7 @@ fn build_worker_confinement(
         loopback_ipc: false,
         denied_loopback_ports: Vec::new(),
         session_dir: Some(session_tmp.to_path_buf()),
-        marker_dir: None,
+        marker_dir: worker_marker_dir,
         external: external_sandbox,
         helper_binary: None,
     }
