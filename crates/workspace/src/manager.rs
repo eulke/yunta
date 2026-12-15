@@ -363,6 +363,26 @@ impl WorkspaceManager {
             .collect();
         let tree_path = self.task_tree_path(run_id, &safe_task);
         if tree_path.symlink_metadata().is_ok() {
+            // Checkout can complete before TaskStarted reaches the log. Reuse only
+            // a verified detached checkout without tracked, untracked or ignored edits.
+            let tree = self.resume_task_tree(run_id, &safe_task, head_sha)?;
+            if self
+                .git
+                .run(
+                    &tree,
+                    &[
+                        "status",
+                        "--porcelain",
+                        "--untracked-files=all",
+                        "--ignored",
+                        "--ignore-submodules=none",
+                    ],
+                )?
+                .stdout
+                .is_empty()
+            {
+                return Ok(tree);
+            }
             return Err(WorkspaceError::InvalidInput(
                 "task worktree already exists, preserve it for recovery".into(),
             ));
@@ -1271,7 +1291,13 @@ mod tests {
         // Task tree writes a file, commits, and integrates cleanly into run tree,
         // even while an excluded 000-mode sandbox marker file sits in the worktree.
         let task_tree = wm.prepare_task_tree("r1", "t1", &eff_base).unwrap();
+        assert_eq!(
+            wm.prepare_task_tree("r1", "t1", &eff_base).unwrap(),
+            task_tree
+        );
+        assert!(wm.prepare_task_tree("r1", "t1", &base).is_err());
         std::fs::write(task_tree.join("feature.rs"), "pub fn f() {}\n").unwrap();
+        assert!(wm.prepare_task_tree("r1", "t1", &eff_base).is_err());
         let marker_path = task_tree.join("AGENTS.md");
         std::fs::write(&marker_path, "").unwrap();
         #[cfg(unix)]

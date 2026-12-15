@@ -527,8 +527,9 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                     | DecisionKind::Cap => {
                         let node_state = state.nodes.entry(closed.node.clone()).or_default();
                         node_state.in_flight = false;
-                        node_state.last_failed = None;
+                        // A parked tool reply cannot discharge a sibling task's failure.
                         if closed.kind == DecisionKind::Cap {
+                            node_state.last_failed = None;
                             node_state.consecutive_failures = 0;
                             if option.as_str() == "grant" && node_state.last_visit_was_routed {
                                 node_state.owed_by_route = true;

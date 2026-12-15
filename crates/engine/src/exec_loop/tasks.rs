@@ -922,6 +922,18 @@ fn materialize_proofs(
             std::fs::create_dir_all(parent).map_err(io_err)?;
             let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(io_err)?;
             tmp.write_all(file.content.as_bytes()).map_err(io_err)?;
+            #[cfg(unix)]
+            if target.try_exists().map_err(io_err)? {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = target
+                    .symlink_metadata()
+                    .map_err(io_err)?
+                    .permissions()
+                    .mode();
+                tmp.as_file()
+                    .set_permissions(std::fs::Permissions::from_mode(mode & 0o777))
+                    .map_err(io_err)?;
+            }
             tmp.persist(&target).map_err(|err| io_err(err.error))?;
         }
         protected.push(target);
@@ -1388,8 +1400,18 @@ mod tests {
         let path = tree.join(&proof.path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "tracked").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         materialize_proofs(tree, &task, Some(&spec), false).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), proof.content);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+        }
         materialize_proofs(tree, &task, Some(&spec), true).unwrap();
         std::fs::write(&path, "unexpected edit").unwrap();
         assert!(materialize_proofs(tree, &task, Some(&spec), true).is_err());
