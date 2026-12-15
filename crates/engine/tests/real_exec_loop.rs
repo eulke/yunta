@@ -6515,12 +6515,19 @@ runners:
             "cap-then-died",
             &WorkflowPlace::Project,
             r#"version: 1
+inputs:
+  enabled: {type: bool, default: false}
 defaults:
   runner: w
   on_failure: { "*": ask }
 nodes:
+  scope:
+    kind: gate
+    message: Scope?
+    options: [{id: small, label: Small}, {id: full, label: Full, requires: 'inputs.enabled'}]
   review:
     kind: agent
+    after: [scope]
     permissions: read
     prompt: "Review"
     criteria:
@@ -6545,6 +6552,14 @@ nodes:
         > {
             Box::pin(async move {
                 let proxy_url = &spec.confinement.env["HTTPS_PROXY"];
+                let (mut reader, mut writer) =
+                    connect_mcp_socket(spec.mcp_socket.as_ref().unwrap()).await;
+                for to in ["full", "keep", "unknown"] {
+                    let response = socket_rpc(&mut reader, &mut writer, 1, "tools/call",
+                        json!({"name":"request_reopen","arguments":{"gate":"scope","to":to,"reason":"Expand scope"}})
+                    ).await;
+                    assert_eq!(response["result"]["isError"], true, "{response}");
+                }
                 let (_, password) = proxy_url.split_once("yunta:").unwrap();
                 let (token, _) = password.split_once('@').unwrap();
                 let encoded = yunta_sandbox::proxy::basic_proxy_credential(token);
@@ -6625,10 +6640,24 @@ nodes:
         }
     }
     engine1.set_provider_factory(Arc::new(|_| Box::new(CapThenDiedDouble)));
+    let invalid = RunRequest {
+        workflow: "cap-then-died".into(),
+        inputs: BTreeMap::from([("enabled".into(), "invalid".into())]),
+        ..Default::default()
+    };
+    assert!(!engine1.preflight(&invalid).unwrap().ok);
+    assert!(engine1
+        .start_run(&invalid, Actor::person("alice", Surface::Cli))
+        .await
+        .is_err());
     let run1 = engine1
         .start_run(
             &RunRequest {
                 workflow: "cap-then-died".into(),
+                gates: BTreeMap::from([(
+                    yunta_domain::id::GateId::parse("scope").unwrap(),
+                    OptionId::parse("small").unwrap(),
+                )]),
                 ..Default::default()
             },
             Actor::person("alice", Surface::Cli),

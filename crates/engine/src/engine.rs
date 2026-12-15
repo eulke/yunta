@@ -129,6 +129,27 @@ pub fn verify_sqlite_database_file(path: &Path) -> Result<(), ProtocolError> {
         .map_err(|err| ProtocolError::invalid("corrupt_database", err.to_string()))
 }
 
+fn validated_run_inputs(
+    wf: &Workflow,
+    req: &RunRequest,
+) -> Result<BTreeMap<String, String>, ProtocolError> {
+    let mut inputs = req.inputs.clone();
+    if let Some(request) = &req.request {
+        inputs.insert("request".into(), request.clone());
+    }
+    for (name, input) in &wf.inputs {
+        if let Some(raw) = inputs.get(name.as_str()).or(input.default.as_ref()) {
+            if yunta_domain::scheduler::input_value(input.kind, raw).is_none() {
+                return Err(ProtocolError::invalid(
+                    "invalid_input",
+                    format!("input `{name}` expects a {:?} value", input.kind),
+                ));
+            }
+        }
+    }
+    Ok(inputs)
+}
+
 /// Shared project advisory for preflight and migration previews.
 #[must_use]
 pub fn starter_pin_warning(runners: &str) -> String {
@@ -1620,19 +1641,6 @@ impl Engine {
                 Some("daemon_shutting_down"),
                 "daemon is shutting down",
             ));
-        }
-        if let EventBody::DecisionOpened {
-            decision_kind: DecisionKind::Reopen,
-            parked_session: Some(_),
-            node,
-            menu,
-            ..
-        } = &body
-        {
-            let state = self.fold_run_state(run_id)?;
-            for option in menu.iter().filter(|o| o.offered && o.id.as_str() != "keep") {
-                self.check_session_reopen(run_id, &state, node, &option.id)?;
-            }
         }
         self.append_next(run_id, actor, body).map(|_| ())
     }
@@ -4036,6 +4044,17 @@ impl Engine {
             .get_with_path_scoped(&req.workflow, None, allow_person)
         {
             Ok((src_view, wf, wf_path)) => {
+                if let Err(err) = validated_run_inputs(&wf, req) {
+                    errors.push(err.fix.clone());
+                    issues.push(PreflightIssue {
+                        kind: PreflightIssueKind::WorkflowInvalid {
+                            rule: "invalid_input".into(),
+                        },
+                        message: err.fix,
+                        fix: "check the supplied input and its workflow default".into(),
+                        remediation: None,
+                    });
+                }
                 workflow_uses_providers = wf
                     .nodes
                     .values()
@@ -4389,6 +4408,7 @@ impl Engine {
         let (src_view, mut wf, wf_path) =
             self.workflows
                 .get_with_path_scoped(&req.workflow, None, allow_person)?;
+        let inputs = validated_run_inputs(&wf, req)?;
         let mut effective_gates = req.gates.clone();
         if let Some(pol) = active_pol.as_ref() {
             self.enforce_packs_require_signature(Some(pol))?;
@@ -4486,11 +4506,6 @@ impl Engine {
 
         let wf_name = WorkflowName::parse(&req.workflow)
             .map_err(|e| ProtocolError::invalid("workflow_name", e.to_string()))?;
-
-        let mut inputs = req.inputs.clone();
-        if let Some(r) = &req.request {
-            inputs.insert("request".to_string(), r.clone());
-        }
 
         let spend_project = project_key
             .map(str::trim)

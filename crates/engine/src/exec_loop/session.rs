@@ -1429,7 +1429,35 @@ pub(crate) async fn run_confined_session(
             // Wire callbacks for all 17 run tools against live engine state.
             let engine_ref = engine.runtime_handle();
             let run_id_ev = inv.run_id.clone();
+            let session_plan = inv.checked.clone();
             let append_event = Arc::new(move |body: EventBody| {
+                if let EventBody::DecisionOpened {
+                    decision_kind: yunta_domain::event::DecisionKind::Reopen,
+                    node,
+                    menu,
+                    ..
+                } = &body
+                {
+                    let events = engine_ref
+                        .events_for_run(&run_id_ev)
+                        .map_err(|e| e.to_string())?;
+                    let state = events
+                        .iter()
+                        .fold(RunState::default(), yunta_domain::fold::fold);
+                    // A reopen request places the proposed answer before the keep choice.
+                    if !menu.first().is_some_and(|target| {
+                        yunta_domain::scheduler::may_request_reopen(
+                            &state,
+                            &session_plan,
+                            node,
+                            &target.id,
+                        )
+                    }) {
+                        return Err(
+                            "the current workflow does not offer this reopen choice".to_string()
+                        );
+                    }
+                }
                 engine_ref
                     .append_next_event(&run_id_ev, Actor::engine(), body)
                     .map_err(|e| e.to_string())

@@ -467,6 +467,17 @@ fn node_required_environment(
     }
 }
 
+/// File inputs can include a trailing newline. Preserve whitespace in text.
+pub fn input_value(kind: InputType, raw: &str) -> Option<ExprValue> {
+    match kind {
+        InputType::Bool => raw.trim().parse().ok().map(ExprValue::Bool),
+        InputType::Int => raw.trim().parse().ok().map(ExprValue::Int),
+        InputType::Text | InputType::Enum | InputType::Document(_) => {
+            Some(ExprValue::Text(raw.to_string()))
+        }
+    }
+}
+
 /// Builds a [`MapValueEnv`] containing all run inputs, resolved gate choices,
 /// accepted node outputs, recommender-skipped absences, and open-finding counts.
 pub fn value_env_from_state(state: &RunState, plan: &CheckedWorkflow) -> MapValueEnv {
@@ -475,14 +486,7 @@ pub fn value_env_from_state(state: &RunState, plan: &CheckedWorkflow) -> MapValu
         let Some(raw) = state.inputs.get(name.as_str()).or(input.default.as_ref()) else {
             continue;
         };
-        let value = match input.kind {
-            InputType::Bool => raw.parse().ok().map(ExprValue::Bool),
-            InputType::Int => raw.parse().ok().map(ExprValue::Int),
-            InputType::Text | InputType::Enum | InputType::Document(_) => {
-                Some(ExprValue::Text(raw.clone()))
-            }
-        };
-        if let Some(value) = value {
+        if let Some(value) = input_value(input.kind, raw) {
             env.values.insert(format!("inputs.{name}"), value);
         }
     }
@@ -1918,6 +1922,37 @@ nodes:
     }
 
     #[test]
+    fn standby_gate_requires_its_approval_before_the_sender() {
+        let workflow = parse_workflow(
+            r#"
+version: 1
+nodes:
+  dispatch:
+    kind: gate
+    message: Start?
+    options: [{id: retry, label: Retry, to: repair, max: 1}, {id: done, label: Done}]
+  approve:
+    kind: gate
+    message: Approve?
+    options: [{id: accept, label: Accept}]
+  repair:
+    kind: gate
+    standby: true
+    message: Repair?
+    options: [{id: fix, label: Fix, requires: 'gates.approve == "accept"'}]
+"#,
+        )
+        .unwrap();
+        let errors = check_workflow(workflow, &test_cfg(), &CheckContext::default()).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.rule == crate::check::CheckRule::StandbyReady),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
     fn gate_prerequisites_wait_for_producers_and_use_typed_inputs() {
         let workflow = parse_workflow(
             r#"
@@ -1971,6 +2006,7 @@ nodes:
         for (enabled, count, expected) in [
             ("", "", true),
             ("true", "2", true),
+            ("true\n", " 2\n", true),
             ("false", "0", false),
             ("bad", "bad", false),
         ] {

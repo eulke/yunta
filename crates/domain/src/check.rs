@@ -275,25 +275,7 @@ pub fn check_workflow(
             }
         }
         structural_deps.insert(id.clone(), deps.clone());
-        // A gate needs its prerequisites before it can offer a choice. A `fits`
-        // predicate can instead depend on later work and reopen the gate.
-        let mut refs = Vec::new();
-        if let Some((_, expr, _)) = &node.common.when {
-            collect_refs(expr, &mut refs);
-        }
-        if let NodeKind::Gate(gate) = &node.kind {
-            for option in &gate.options {
-                if let Some((_, expr, _)) = &option.requires {
-                    collect_refs(expr, &mut refs);
-                }
-            }
-        }
-        deps.extend(
-            refs.into_iter()
-                .filter(|r| matches!(r.root.as_str(), "gates" | "nodes"))
-                .filter_map(|r| NodeId::parse(r.segments.first()?).ok())
-                .filter(|target| workflow.nodes.contains_key(target)),
-        );
+        deps.extend(predicate_producers(node).filter(|target| workflow.nodes.contains_key(target)));
         forward_deps.insert(id.clone(), deps);
     }
 
@@ -1495,7 +1477,8 @@ fn check_routes(
             continue;
         };
         let standby_ancestors = checked.ancestors(&standby_id);
-        let standby_reqs = required_read_nodes(standby_node);
+        let mut standby_reqs = required_read_nodes(standby_node);
+        standby_reqs.extend(predicate_producers(standby_node));
         for (sender_id, _) in &senders {
             if standby_ancestors.contains(sender_id) {
                 diags.push(CheckDiagnostic {
@@ -2014,6 +1997,25 @@ fn collect_unguarded_node_refs(expr: &Expr, guarded: &BTreeSet<String>, out: &mu
         }
         Expr::InList { left, .. } => collect_unguarded_node_refs(left, guarded, out),
     }
+}
+
+/// Predicates for membership and menu availability need their inputs up front.
+/// A `fits` predicate can depend on later work and reopen the gate.
+fn predicate_producers(node: &Node) -> impl Iterator<Item = NodeId> {
+    let mut refs = Vec::new();
+    if let Some((_, expr, _)) = &node.common.when {
+        collect_refs(expr, &mut refs);
+    }
+    if let NodeKind::Gate(gate) = &node.kind {
+        for option in &gate.options {
+            if let Some((_, expr, _)) = &option.requires {
+                collect_refs(expr, &mut refs);
+            }
+        }
+    }
+    refs.into_iter()
+        .filter(|r| matches!(r.root.as_str(), "gates" | "nodes"))
+        .filter_map(|r| NodeId::parse(r.segments.first()?).ok())
 }
 
 fn required_read_nodes(node: &Node) -> BTreeSet<NodeId> {
