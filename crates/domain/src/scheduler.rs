@@ -18,7 +18,7 @@ use crate::id::{
     DecisionId, Digest, GateId, NodeId, NodePath, OptionId, OutputName, RunId, Seq, StepId,
     StepKind, Timestamp,
 };
-use crate::workflow::{FailureRoute, NodeKind, OutputType, ReadKind};
+use crate::workflow::{FailureRoute, InputType, NodeKind, OutputType, ReadKind};
 
 /// Closed set of pure steps returned by [`next`] for the engine to execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -471,9 +471,20 @@ fn node_required_environment(
 /// accepted node outputs, recommender-skipped absences, and open-finding counts.
 pub fn value_env_from_state(state: &RunState, plan: &CheckedWorkflow) -> MapValueEnv {
     let mut env = MapValueEnv::default();
-    for (k, v) in &state.inputs {
-        env.values
-            .insert(format!("inputs.{k}"), ExprValue::Text(v.clone()));
+    for (name, input) in &plan.workflow.inputs {
+        let Some(raw) = state.inputs.get(name.as_str()).or(input.default.as_ref()) else {
+            continue;
+        };
+        let value = match input.kind {
+            InputType::Bool => raw.parse().ok().map(ExprValue::Bool),
+            InputType::Int => raw.parse().ok().map(ExprValue::Int),
+            InputType::Text | InputType::Enum | InputType::Document(_) => {
+                Some(ExprValue::Text(raw.clone()))
+            }
+        };
+        if let Some(value) = value {
+            env.values.insert(format!("inputs.{name}"), value);
+        }
     }
     for (gid, opt) in &state.gates {
         env.values.insert(
@@ -755,6 +766,29 @@ fn option_requires_ok(opt: &crate::workflow::GateOption, env: &MapValueEnv) -> b
         None => true,
         Some((_, req, _)) => matches!(eval_expr(req, env), Ok(Some(ExprValue::Bool(true)))),
     }
+}
+
+/// A session can request a different answer only for a standing gate in the
+/// current branch. Recheck prerequisites because the session can post findings.
+pub fn may_request_reopen(
+    state: &RunState,
+    plan: &CheckedWorkflow,
+    path: &NodePath,
+    target: &OptionId,
+) -> bool {
+    let (Ok(id), Ok(gid)) = (NodeId::parse(path.as_str()), GateId::parse(path.as_str())) else {
+        return false;
+    };
+    let Some(NodeKind::Gate(gate)) = plan.workflow.nodes.get(&id).map(|n| &n.kind) else {
+        return false;
+    };
+    let env = value_env_from_state(state, plan);
+    env.values.contains_key(&format!("gates.{gid}"))
+        && target.as_str() != "keep"
+        && gate
+            .options
+            .iter()
+            .any(|opt| &opt.id == target && opt.to.is_none() && option_requires_ok(opt, &env))
 }
 
 fn is_recommender_skipped(
@@ -1881,6 +1915,100 @@ nodes:
                 .any(|s| matches!(s, Step::RunAgent { node, .. } if *node == repair)),
             "retrying failed standby node must re-enter `repair`, got {steps:?}"
         );
+    }
+
+    #[test]
+    fn gate_prerequisites_wait_for_producers_and_use_typed_inputs() {
+        let workflow = parse_workflow(
+            r#"
+version: 1
+inputs:
+  enabled: {type: bool, default: true}
+  count: {type: int, default: 1}
+nodes:
+  prepare:
+    kind: gate
+    message: Prepare?
+    options: [{id: ok, label: OK}]
+  approve:
+    kind: gate
+    after: [prepare]
+    message: Approve?
+    options: [{id: accept, label: Accept}]
+  ship:
+    kind: gate
+    message: Ship?
+    options:
+      - {id: ship, label: Ship, requires: 'gates.approve == "accept"'}
+      - {id: enabled, label: Enabled, requires: 'inputs.enabled'}
+      - {id: positive, label: Positive, requires: 'inputs.count > 0'}
+      - {id: hold, label: Hold}
+"#,
+        )
+        .unwrap();
+        let plan = check_workflow(workflow, &test_cfg(), &CheckContext::default()).unwrap();
+        let mut state = replay(&[mk_ev(1, base_created())]);
+        for (name, choice, start) in [("prepare", "ok", 2), ("approve", "accept", 4)] {
+            let steps = next(&state, &plan);
+            assert!(
+                matches!(steps.as_slice(), [Step::OpenGate { node, .. }] if node.as_str() == name),
+                "{steps:?}"
+            );
+            state.gates.insert(
+                GateId::parse(name).unwrap(),
+                OptionId::parse(choice).unwrap(),
+            );
+            state.nodes.insert(
+                NodePath::parse(name).unwrap(),
+                crate::fold::NodeVisitState {
+                    visits: 1,
+                    last_started_seq: Some(start),
+                    last_finished_seq: Some(start + 1),
+                    ..Default::default()
+                },
+            );
+        }
+        for (enabled, count, expected) in [
+            ("", "", true),
+            ("true", "2", true),
+            ("false", "0", false),
+            ("bad", "bad", false),
+        ] {
+            if !enabled.is_empty() {
+                state.inputs.insert("enabled".into(), enabled.into());
+                state.inputs.insert("count".into(), count.into());
+            }
+            let steps = next(&state, &plan);
+            let [Step::OpenGate { menu, .. }] = steps.as_slice() else {
+                panic!("{steps:?}")
+            };
+            assert!(menu[0].offered);
+            assert_eq!(menu[1].offered, expected);
+            assert_eq!(menu[2].offered, expected);
+            let mut standing = state.clone();
+            standing.gates.insert(
+                GateId::parse("ship").unwrap(),
+                OptionId::parse("hold").unwrap(),
+            );
+            assert_eq!(
+                may_request_reopen(
+                    &standing,
+                    &plan,
+                    &NodePath::parse("ship").unwrap(),
+                    &menu[1].id
+                ),
+                expected
+            );
+            assert_eq!(
+                may_request_reopen(
+                    &standing,
+                    &plan,
+                    &NodePath::parse("ship").unwrap(),
+                    &menu[2].id
+                ),
+                expected
+            );
+        }
     }
 
     #[test]

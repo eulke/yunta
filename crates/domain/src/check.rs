@@ -275,22 +275,25 @@ pub fn check_workflow(
             }
         }
         structural_deps.insert(id.clone(), deps.clone());
-        // `when` references to gates/nodes create ordering edges (and must not cycle).
+        // A gate needs its prerequisites before it can offer a choice. A `fits`
+        // predicate can instead depend on later work and reopen the gate.
+        let mut refs = Vec::new();
         if let Some((_, expr, _)) = &node.common.when {
-            let mut refs = Vec::new();
             collect_refs(expr, &mut refs);
-            for r in refs {
-                if r.root == "gates" || r.root == "nodes" {
-                    if let Some(target_s) = r.segments.first() {
-                        if let Ok(target) = NodeId::parse(target_s) {
-                            if workflow.nodes.contains_key(&target) {
-                                deps.insert(target);
-                            }
-                        }
-                    }
+        }
+        if let NodeKind::Gate(gate) = &node.kind {
+            for option in &gate.options {
+                if let Some((_, expr, _)) = &option.requires {
+                    collect_refs(expr, &mut refs);
                 }
             }
         }
+        deps.extend(
+            refs.into_iter()
+                .filter(|r| matches!(r.root.as_str(), "gates" | "nodes"))
+                .filter_map(|r| NodeId::parse(r.segments.first()?).ok())
+                .filter(|target| workflow.nodes.contains_key(target)),
+        );
         forward_deps.insert(id.clone(), deps);
     }
 

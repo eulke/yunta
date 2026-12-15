@@ -1621,7 +1621,38 @@ impl Engine {
                 "daemon is shutting down",
             ));
         }
+        if let EventBody::DecisionOpened {
+            decision_kind: DecisionKind::Reopen,
+            parked_session: Some(_),
+            node,
+            menu,
+            ..
+        } = &body
+        {
+            let state = self.fold_run_state(run_id)?;
+            for option in menu.iter().filter(|o| o.offered && o.id.as_str() != "keep") {
+                self.check_session_reopen(run_id, &state, node, &option.id)?;
+            }
+        }
         self.append_next(run_id, actor, body).map(|_| ())
+    }
+
+    fn check_session_reopen(
+        &self,
+        run_id: &RunId,
+        state: &RunState,
+        node: &NodePath,
+        option: &OptionId,
+    ) -> Result<(), ProtocolError> {
+        if self.checked_workflow_for_run(run_id).is_some_and(|plan| {
+            yunta_domain::scheduler::may_request_reopen(state, &plan, node, option)
+        }) {
+            return Ok(());
+        }
+        Err(ProtocolError::refused(
+            "option_not_offered",
+            "the current workflow does not offer this reopen choice",
+        ))
     }
 
     /// Appends `items` sequentially inside one atomic SQLite transaction on `run_id` from
@@ -5342,6 +5373,12 @@ impl Engine {
             }
         }
 
+        if open_dec.kind == DecisionKind::Reopen
+            && open_dec.parked_session.is_some()
+            && params.option.as_str() != "keep"
+        {
+            self.check_session_reopen(&params.run_id, &state, &open_dec.node, &params.option)?;
+        }
         let resolved_answers = if open_dec.kind == DecisionKind::Questions {
             if let Some(qdoc) = load_questions_document_for_decision(
                 self.blobs.as_ref(),
