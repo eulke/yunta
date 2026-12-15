@@ -1,14 +1,15 @@
 //! Confined worker step execution over cloned read-only git bundles,
 //! portable checkpoint restoration, live voice streaming, and fenced checkpoint upload.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 use yunta_domain::cluster::{CheckpointArtifact, WorkerWorkSpec};
+use yunta_domain::config::{parse_config, ConfigScope};
 use yunta_domain::event::EventBody;
-use yunta_domain::id::{Digest, RunId, SessionId};
+use yunta_domain::id::{ByteSize, Digest, DurationSpec, RunId, SessionId};
 use yunta_exec::command::{run_confined_command, DEFAULT_COMMAND_TIMEOUT_SECS};
 use yunta_exec::distill::DEFAULT_TOOL_OUTPUT_INLINE_BYTES;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
@@ -28,6 +29,12 @@ const WORKER_VOICE_INLINE_BYTES: usize = 8 * 1024;
 
 /// Default PATH exposed inside confined worker sessions when no custom PATH is specified.
 const DEFAULT_CONFINED_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+
+/// Default memory cap (`4 GiB`) enforced by the worker confinement watchdog when project config sets none.
+const DEFAULT_WORKER_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Default process count ceiling enforced by the worker confinement watchdog when project config sets none.
+const DEFAULT_WORKER_MAX_PROCESSES: u32 = 256;
 
 /// Result of executing one claimed run lease on a standalone worker.
 #[derive(Debug, Clone)]
@@ -194,6 +201,10 @@ pub async fn execute_claimed_run(
     let git_cfg = write_session_git_config(&session_home)
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
 
+    let timeout_secs = work_spec
+        .timeout_secs
+        .unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECS)
+        .max(1);
     let confinement = build_worker_confinement(
         &workspace_dir,
         &session_home,
@@ -201,15 +212,11 @@ pub async fn execute_claimed_run(
         &git_cfg,
         &run_id,
         lease_epoch,
+        timeout_secs,
         external_sandbox,
     );
     let session_mark = format!("yunta-worker-{}-e{lease_epoch}", run_id.as_str());
-    let timeout = Duration::from_secs(
-        work_spec
-            .timeout_secs
-            .unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECS)
-            .max(1),
-    );
+    let timeout = Duration::from_secs(timeout_secs);
     let redactor = SecretRedactor::default();
 
     let (exit_code, passed, distilled, parked, interrupted_non_repeatable) = tokio::select! {
@@ -368,6 +375,7 @@ fn derive_worker_session_id(run_id: &RunId, lease_epoch: u64) -> SessionId {
     SessionId::from_parts(ts_ms, entropy)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_worker_confinement(
     workspace_dir: &Path,
     session_home: &Path,
@@ -375,6 +383,7 @@ fn build_worker_confinement(
     git_cfg: &Path,
     run_id: &RunId,
     lease_epoch: u64,
+    timeout_secs: u64,
     external_sandbox: bool,
 ) -> Confinement {
     let empty = BTreeMap::new();
@@ -395,14 +404,92 @@ fn build_worker_confinement(
         secrets: &empty,
         proxy: None,
     });
-    let mut protected = Vec::new();
-    let dot_yunta = workspace_dir.join(".yunta");
-    if dot_yunta.exists() {
-        protected.push(dot_yunta);
+    let yunta_dir = workspace_dir.join(".yunta");
+    let cfg_path = yunta_dir.join("config.yaml");
+    let cfg_safe = !std::fs::symlink_metadata(&yunta_dir).is_ok_and(|m| m.file_type().is_symlink())
+        && !std::fs::symlink_metadata(&cfg_path).is_ok_and(|m| m.file_type().is_symlink());
+    let project_cfg = if cfg_safe {
+        match std::fs::read_to_string(&cfg_path) {
+            Ok(raw) => match parse_config(&raw, ConfigScope::Project) {
+                Ok(layer) => Some(layer.config),
+                Err(err) => {
+                    tracing::warn!(
+                        path = %cfg_path.display(),
+                        rule = %err.rule,
+                        "worker ignoring invalid project config while building confinement: {}",
+                        err.message
+                    );
+                    None
+                }
+            },
+            Err(_) => None,
+        }
+    } else {
+        tracing::warn!(
+            path = %cfg_path.display(),
+            "worker ignoring symlinked `.yunta/config.yaml` while building confinement"
+        );
+        None
+    };
+
+    let mut protected_set: BTreeSet<PathBuf> = BTreeSet::new();
+    for fixed in [".yunta", ".git", "AGENTS.md", "CLAUDE.md"] {
+        protected_set.insert(workspace_dir.join(fixed));
     }
+    let mut mem_limit = ByteSize(DEFAULT_WORKER_MEMORY_BYTES);
+    let mut proc_limit = DEFAULT_WORKER_MAX_PROCESSES;
+    let mut wall_secs = timeout_secs;
+    let mut idle_secs = timeout_secs;
+
+    if let Some(ref cfg) = project_cfg {
+        for raw in cfg.judges.iter().chain(cfg.permissions.paths_deny.iter()) {
+            let trimmed = raw.trim().trim_start_matches("./").trim_end_matches('/');
+            if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.contains("..") {
+                continue;
+            }
+            if !trimmed.contains('*')
+                && !trimmed.contains('?')
+                && !trimmed.contains('[')
+                && !trimmed.contains('{')
+                && !trimmed.contains('}')
+            {
+                protected_set.insert(workspace_dir.join(trimmed));
+            } else {
+                let mut prefix_parts = Vec::new();
+                for part in trimmed.split('/') {
+                    if part.contains('*')
+                        || part.contains('?')
+                        || part.contains('[')
+                        || part.contains('{')
+                        || part.contains('}')
+                    {
+                        break;
+                    }
+                    prefix_parts.push(part);
+                }
+                if !prefix_parts.is_empty() {
+                    protected_set.insert(workspace_dir.join(prefix_parts.join("/")));
+                }
+            }
+        }
+        if let Some(m) = cfg.limits.session_memory {
+            mem_limit = ByteSize(mem_limit.0.min(m.0));
+        }
+        if let Some(p) = cfg.limits.session_processes {
+            proc_limit = proc_limit.min(p);
+        }
+        if let Some(w) = cfg.limits.session_wall {
+            wall_secs = wall_secs.min(w.0.max(1));
+        }
+        if cfg.limits.session_idle.0 > 0 {
+            idle_secs = idle_secs.min(cfg.limits.session_idle.0);
+        }
+    }
+
+    let protected: Vec<PathBuf> = protected_set.into_iter().collect();
     let unreadable = std::env::var_os("HOME")
         .map(PathBuf::from)
-        .filter(|h| h != session_home && !workspace_dir.starts_with(h))
+        .filter(|h| h != session_home && h != workspace_dir)
         .into_iter()
         .collect();
     Confinement {
@@ -419,7 +506,12 @@ fn build_worker_confinement(
         sockets: Vec::new(),
         env_endpoints: Vec::new(),
         env,
-        limits: ResourceLimits::default(),
+        limits: ResourceLimits {
+            idle: Some(DurationSpec(idle_secs)),
+            wall: Some(DurationSpec(wall_secs)),
+            memory: Some(mem_limit),
+            processes: Some(proc_limit),
+        },
         loopback_ipc: false,
         external: external_sandbox,
         helper_binary: None,
@@ -428,4 +520,48 @@ fn build_worker_confinement(
 
 fn ws_err(err: yunta_workspace::git::WorkspaceError) -> ProtocolError {
     ProtocolError::new(ErrorCode::Internal, Some("workspace"), err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_confinement_sets_resource_limits_and_protects_repo_metadata_and_judges() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let home = tmp.path().join("home");
+        let tmpdir = tmp.path().join("tmp");
+        std::fs::create_dir_all(ws.join(".yunta")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&tmpdir).unwrap();
+        std::fs::write(
+            ws.join(".yunta/config.yaml"),
+            "version: 1\njudges:\n  - tests/invariants/**\npermissions:\n  paths:\n    deny:\n      - secrets/prod.env\nlimits:\n  session_memory: 512MiB\n  session_processes: 64\n  session_wall: 90s\n  session_idle: 30s\n",
+        )
+        .unwrap();
+
+        let git_cfg = tmp.path().join("gitconfig");
+        std::fs::write(&git_cfg, "").unwrap();
+        let conf = build_worker_confinement(
+            &ws,
+            &home,
+            &tmpdir,
+            &git_cfg,
+            &RunId::example(),
+            1,
+            300,
+            false,
+        );
+        assert_eq!(conf.limits.memory, Some(ByteSize(512 * 1024 * 1024)));
+        assert_eq!(conf.limits.processes, Some(64));
+        assert_eq!(conf.limits.wall, Some(DurationSpec(90)));
+        assert_eq!(conf.limits.idle, Some(DurationSpec(30)));
+        assert!(conf.protected.contains(&ws.join(".yunta")));
+        assert!(conf.protected.contains(&ws.join(".git")));
+        assert!(conf.protected.contains(&ws.join("AGENTS.md")));
+        assert!(conf.protected.contains(&ws.join("CLAUDE.md")));
+        assert!(conf.protected.contains(&ws.join("tests/invariants")));
+        assert!(conf.protected.contains(&ws.join("secrets/prod.env")));
+    }
 }

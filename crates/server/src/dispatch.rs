@@ -20,7 +20,7 @@
 //! directory has been removed.
 
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -99,14 +99,146 @@ const MAX_DIAGNOSE_LOG_LINES: usize = 200;
 /// Maximum `(actor_id, decision_id)` keys kept in memory for cross-surface `openedPlaces` tracking.
 const MAX_OPENED_PLACES_ENTRIES: usize = 4_096;
 
+/// Maximum ephemeral minted token secrets retained in the active redactor ring before FIFO eviction.
+const MAX_EPHEMERAL_REDACTION_SECRETS: usize = 1_024;
+
+/// Fallback TTL in milliseconds (`24` hours) for ephemeral redaction secrets without explicit expiry.
+const DEFAULT_EPHEMERAL_SECRET_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
+
+/// Maximum finished-run revision entries retained in `last_published_rev` before oldest-first eviction.
+const MAX_FINISHED_PUBLISHED_RUNS: usize = 256;
+
 #[derive(Debug, Clone)]
 struct PublishedRunEntry {
     run_rev: u64,
     decisions_rev: Option<u64>,
     open_decisions: Vec<yunta_protocol::views::DecisionSummaryView>,
+    is_final: bool,
+    order_seq: u64,
 }
 
-type PublishedRunState = BTreeMap<RunId, PublishedRunEntry>;
+#[derive(Debug, Default)]
+struct PublishedRunState {
+    entries: BTreeMap<RunId, PublishedRunEntry>,
+    next_seq: u64,
+}
+
+impl PublishedRunState {
+    fn remove(&mut self, run_id: &RunId) {
+        self.entries.remove(run_id);
+    }
+
+    fn evict_finished_if_over_cap(&mut self) {
+        let finished_count = self.entries.values().filter(|e| e.is_final).count();
+        if finished_count <= MAX_FINISHED_PUBLISHED_RUNS {
+            return;
+        }
+        let excess = finished_count - MAX_FINISHED_PUBLISHED_RUNS;
+        let mut finished: Vec<(u64, RunId)> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.is_final)
+            .map(|(id, e)| (e.order_seq, id.clone()))
+            .collect();
+        finished.sort_by_key(|(seq, _)| *seq);
+        for (_, id) in finished.into_iter().take(excess) {
+            self.entries.remove(&id);
+        }
+    }
+}
+
+struct SecretRedactorCache {
+    persistent: Vec<String>,
+    webhook_secrets: BTreeMap<String, String>,
+    ephemeral: VecDeque<(String, i64)>,
+    cached_patterns: Vec<String>,
+    cached: Option<Arc<SecretRedactor>>,
+}
+
+impl SecretRedactorCache {
+    fn new(initial_webhook_secrets: BTreeMap<String, String>) -> Self {
+        Self {
+            persistent: Vec::new(),
+            webhook_secrets: initial_webhook_secrets,
+            ephemeral: VecDeque::new(),
+            cached_patterns: Vec::new(),
+            cached: None,
+        }
+    }
+
+    fn push_persistent(&mut self, secret: String) {
+        if secret.is_empty() || self.persistent.iter().any(|s| s == &secret) {
+            return;
+        }
+        self.persistent.push(secret);
+        self.cached = None;
+    }
+
+    fn set_webhook_secret(&mut self, name: String, secret: String) {
+        if secret.is_empty() {
+            if self.webhook_secrets.remove(&name).is_some() {
+                self.cached = None;
+            }
+            return;
+        }
+        self.webhook_secrets.insert(name, secret);
+        self.cached = None;
+    }
+
+    fn remove_webhook_secret(&mut self, name: &str) {
+        if self.webhook_secrets.remove(name).is_some() {
+            self.cached = None;
+        }
+    }
+
+    fn push_ephemeral(&mut self, secret: String, expires_at_ms: i64, now_ms: i64) {
+        if secret.is_empty() {
+            return;
+        }
+        self.prune_expired(now_ms);
+        while self.ephemeral.len() >= MAX_EPHEMERAL_REDACTION_SECRETS {
+            self.ephemeral.pop_front();
+        }
+        self.ephemeral.push_back((secret, expires_at_ms));
+        self.cached = None;
+    }
+
+    fn prune_expired(&mut self, now_ms: i64) -> bool {
+        let before = self.ephemeral.len();
+        self.ephemeral.retain(|(_, exp)| *exp > now_ms);
+        let removed = self.ephemeral.len() != before;
+        if removed {
+            self.cached = None;
+        }
+        removed
+    }
+
+    fn get_or_compile(&mut self, patterns: &[String], now_ms: i64) -> Arc<SecretRedactor> {
+        self.prune_expired(now_ms);
+        if let Some(ref existing) = self.cached {
+            if self.cached_patterns.as_slice() == patterns {
+                return Arc::clone(existing);
+            }
+        }
+        let mut vals = Vec::with_capacity(
+            self.persistent.len() + self.webhook_secrets.len() + self.ephemeral.len(),
+        );
+        vals.extend(self.persistent.iter().cloned());
+        vals.extend(self.webhook_secrets.values().cloned());
+        vals.extend(self.ephemeral.iter().map(|(s, _)| s.clone()));
+        let compiled = Arc::new(SecretRedactor::with_patterns(vals, patterns));
+        self.cached_patterns = patterns.to_vec();
+        self.cached = Some(Arc::clone(&compiled));
+        compiled
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DelegatedReplay {
+    provider: String,
+    webhook_event_id: String,
+    replay_key: String,
+}
 
 /// RAII guard tracking one live connected client session (Unix socket or HTTP/WebSocket).
 pub struct ActiveClientGuard {
@@ -161,7 +293,7 @@ pub struct Dispatcher {
     draft_prs: Mutex<BTreeMap<(String, String), (String, u64)>>,
     opened_places: Mutex<BTreeMap<(String, DecisionId), BTreeSet<String>>>,
     daemon_log: Mutex<Vec<String>>,
-    secrets: Arc<Mutex<Vec<String>>>,
+    secrets: Arc<Mutex<SecretRedactorCache>>,
     config_write_locks: Mutex<BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
     is_remote_server: AtomicBool,
     build_id: Mutex<Option<String>>,
@@ -227,8 +359,8 @@ impl Dispatcher {
         let schedules = Arc::new(ScheduleStore::with_store(Arc::clone(&store)));
 
         // Seed the `default` project entry if not already present and reload
-        // persisted webhook signing secrets into the active redactor.
-        let mut initial_secrets = Vec::new();
+        // persisted webhook signing secrets into the active redactor keyed by webhook name.
+        let mut initial_webhook_secrets = BTreeMap::new();
         let has_non_default_projects;
         {
             let existing_projects = store.list_projects().map_err(store_err)?;
@@ -242,26 +374,38 @@ impl Dispatcher {
             }
             for wh in store.list_webhooks().map_err(store_err)? {
                 if !wh.secret.is_empty() {
-                    initial_secrets.push(wh.secret);
+                    initial_webhook_secrets.insert(wh.name, wh.secret);
                 }
             }
         }
-        schedules.load_project_schedules_yaml(engine.project_root())?;
+        if let Err(err) = schedules.load_project_schedules_yaml(engine.project_root()) {
+            if err.rule.as_deref() == Some("path_symlink") {
+                tracing::warn!(
+                    project_root = %engine.project_root().display(),
+                    error = %err,
+                    "ignoring symlinked startup `.yunta/schedules.yaml`"
+                );
+            } else {
+                return Err(err);
+            }
+        }
 
-        let secrets = Arc::new(Mutex::new(initial_secrets));
+        let secrets = Arc::new(Mutex::new(SecretRedactorCache::new(
+            initial_webhook_secrets,
+        )));
         {
             let redactor_secrets = Arc::clone(&secrets);
             let redactor_policy = Arc::clone(&policy);
             outbox.set_redactor_fn(Arc::new(move || {
-                let vals = redactor_secrets
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
                 let patterns = redactor_policy
                     .active_policy()
                     .map(|p| p.redaction_patterns)
                     .unwrap_or_default();
-                SecretRedactor::with_patterns(vals, &patterns)
+                if let Ok(mut cache) = redactor_secrets.lock() {
+                    cache.get_or_compile(&patterns, now_epoch_ms())
+                } else {
+                    Arc::new(SecretRedactor::with_patterns(Vec::new(), &patterns))
+                }
             }));
         }
         {
@@ -277,8 +421,9 @@ impl Dispatcher {
             }));
         }
 
+        let gateway = Arc::new(GatewayState::new());
         let last_published_rev: Arc<Mutex<PublishedRunState>> =
-            Arc::new(Mutex::new(BTreeMap::new()));
+            Arc::new(Mutex::new(PublishedRunState::default()));
         let voice = VoiceRing::new();
         let voice_cb = voice.clone();
         let events_cb = shared.events_tx.clone();
@@ -289,16 +434,27 @@ impl Dispatcher {
         let run_events_tx = shared.events_tx.clone();
         let run_rev_tracker = Arc::clone(&last_published_rev);
         let outbox_cb = Arc::clone(&outbox);
+        let gateway_cb = Arc::clone(&gateway);
         engine.set_run_event_sink(Arc::new(move |run_id| {
             outbox_cb.notify_deliveries();
             if run_events_tx.receiver_count() == 0 {
                 if let Ok(mut tracker) = run_rev_tracker.lock() {
                     tracker.remove(run_id);
                 }
+                if let Some(eng) = engine_weak.upgrade() {
+                    if let Ok(Some(status)) = eng.store_arc().get_run_status(run_id.as_str()) {
+                        if matches!(status.as_str(), "finished" | "closed") {
+                            gateway_cb.evict_run(run_id.as_str());
+                        }
+                    }
+                }
                 return;
             }
             if let Some(eng) = engine_weak.upgrade() {
                 if let Ok(run) = eng.get_run(run_id) {
+                    if run.status.is_final() {
+                        gateway_cb.evict_run(run.id.as_str());
+                    }
                     broadcast_run_change(&run_events_tx, &run_rev_tracker, &run, false);
                 }
             }
@@ -320,7 +476,7 @@ impl Dispatcher {
             schedules,
             outbox,
             policy,
-            gateway: Arc::new(GatewayState::new()),
+            gateway,
             audit,
             oidc: Mutex::new(None),
             instance_id,
@@ -856,10 +1012,34 @@ impl Dispatcher {
         &self.audit
     }
 
-    /// Registers a secret value so it is redacted from daemon logs and `daemon.diagnose` bundles.
+    /// Registers a persistent secret value so it is redacted from daemon logs,
+    /// webhooks, and `daemon.diagnose` bundles.
     pub fn register_secret(&self, secret: String) {
-        if let Ok(mut list) = self.secrets.lock() {
-            list.push(secret);
+        if let Ok(mut cache) = self.secrets.lock() {
+            cache.push_persistent(secret);
+        }
+    }
+
+    /// Registers a bounded ephemeral secret (such as a minted bearer or single-use login token)
+    /// that expires from the redactor ring at `expires_at_ms`.
+    pub fn register_ephemeral_secret(&self, secret: String, expires_at_ms: Option<i64>) {
+        let now_ms = now_epoch_ms();
+        let exp =
+            expires_at_ms.unwrap_or_else(|| now_ms.saturating_add(DEFAULT_EPHEMERAL_SECRET_TTL_MS));
+        if let Ok(mut cache) = self.secrets.lock() {
+            cache.push_ephemeral(secret, exp, now_ms);
+        }
+    }
+
+    fn set_webhook_secret(&self, name: String, secret: String) {
+        if let Ok(mut cache) = self.secrets.lock() {
+            cache.set_webhook_secret(name, secret);
+        }
+    }
+
+    fn remove_webhook_secret(&self, name: &str) {
+        if let Ok(mut cache) = self.secrets.lock() {
+            cache.remove_webhook_secret(name);
         }
     }
 
@@ -878,26 +1058,87 @@ impl Dispatcher {
         }
     }
 
-    fn redactor(&self) -> SecretRedactor {
-        let vals = self.secrets.lock().map(|g| g.clone()).unwrap_or_default();
+    fn redactor(&self) -> Arc<SecretRedactor> {
         let patterns = self
             .policy
             .active_policy()
             .map(|p| p.redaction_patterns)
             .unwrap_or_default();
-        SecretRedactor::with_patterns(vals, &patterns)
+        if let Ok(mut cache) = self.secrets.lock() {
+            cache.get_or_compile(&patterns, now_epoch_ms())
+        } else {
+            Arc::new(SecretRedactor::with_patterns(Vec::new(), &patterns))
+        }
     }
 
     /// Renders a valid OpenMetrics 1.0 exposition snapshot via `prometheus-client` for `GET /metrics`.
     #[must_use]
     pub fn render_openmetrics(&self) -> String {
+        self.render_openmetrics_scoped(None, &self.active_default_engine())
+    }
+
+    /// Authorizes `GET /metrics` against organization policy, the caller's project
+    /// `metrics_enabled` opt-out, and `auth.project` tenant boundaries, returning an
+    /// OpenMetrics exposition scoped strictly to `auth.project` when present.
+    pub fn render_openmetrics_for_auth(&self, auth: &AuthContext) -> Result<String, ProtocolError> {
+        let active_policy = self.policy.active_policy();
+        if active_policy.as_ref().is_some_and(|p| !p.metrics_allowed) {
+            return Err(ProtocolError::refused(
+                "feature_disabled",
+                "metrics disabled by organization policy",
+            ));
+        }
+        let target_engine = if let Some(scoped) = auth.project.as_deref() {
+            self.engine_for_project(scoped)?
+        } else {
+            self.active_default_engine()
+        };
+        let allow_opt_out = active_policy
+            .as_ref()
+            .is_none_or(|p| p.metrics_allow_project_opt_out);
+        if allow_opt_out && !target_engine.load_config().metrics_enabled {
+            return Err(ProtocolError::refused(
+                "feature_disabled",
+                "metrics disabled by project configuration",
+            ));
+        }
+        Ok(self.render_openmetrics_scoped(auth.project.as_deref(), &target_engine))
+    }
+
+    fn render_openmetrics_scoped(
+        &self,
+        project_filter: Option<&str>,
+        target_engine: &yunta_engine::engine::Engine,
+    ) -> String {
         use prometheus_client::metrics::counter::Counter;
         use prometheus_client::metrics::gauge::Gauge;
         use prometheus_client::registry::Registry;
 
-        let (live, waiting) = self.engine.run_status_counts();
-        let total_reqs = self.shared.requests_total();
-        let failed_wh = self.outbox.total_failed_deliveries();
+        let active_policy = self.policy.active_policy();
+        let summary_res =
+            target_engine.metrics_summary_for_project(active_policy.as_ref(), project_filter);
+        let (live, waiting, total_reqs, failed_wh) = if project_filter.is_some() {
+            let (l, w) = summary_res
+                .as_ref()
+                .ok()
+                .and_then(|s| s.flow.as_ref())
+                .map_or((0, 0), |f| {
+                    (
+                        usize::try_from(f.running_runs).unwrap_or(usize::MAX),
+                        usize::try_from(f.waiting_runs).unwrap_or(usize::MAX),
+                    )
+                });
+            // Never expose global cross-tenant RPC or webhook counters to a project-scoped token.
+            (l, w, 0, 0)
+        } else {
+            let (l, w) = self.engine.run_status_counts();
+            (
+                l,
+                w,
+                self.shared.requests_total(),
+                self.outbox.total_failed_deliveries(),
+            )
+        };
 
         let mut registry = Registry::default();
 
@@ -933,8 +1174,7 @@ impl Dispatcher {
             failed_counter,
         );
 
-        let active_policy = self.policy.active_policy();
-        if let Ok(summary) = self.engine.metrics_summary(active_policy.as_ref()) {
+        if let Ok(summary) = summary_res {
             yunta_engine::engine::Engine::register_factory_openmetrics(&mut registry, &summary);
         }
 
@@ -1276,6 +1516,7 @@ impl Dispatcher {
         &self,
         method: &str,
         params: &mut Value,
+        auth: &AuthContext,
     ) -> Result<(), ProtocolError> {
         if !Self::method_accepts_run_ref(method) {
             return Ok(());
@@ -1283,11 +1524,20 @@ impl Dispatcher {
         let Some(obj) = params.as_object_mut() else {
             return Ok(());
         };
+        let resolve_one = |raw: &str| -> Result<RunId, ProtocolError> {
+            let run_ref = RunRef::parse(raw)
+                .map_err(|e| ProtocolError::invalid("invalid_run_ref", e.to_string()))?;
+            if let Some(scoped) = auth.project.as_deref() {
+                self.engine.resolve_run_ref_filtered(&run_ref, |rid| {
+                    self.run_belongs_to_project(rid, scoped)
+                })
+            } else {
+                self.engine.resolve_run_ref(&run_ref)
+            }
+        };
         if let Some(val) = obj.get_mut("run_id") {
             if let Some(raw) = val.as_str() {
-                let run_ref = RunRef::parse(raw)
-                    .map_err(|e| ProtocolError::invalid("invalid_run_ref", e.to_string()))?;
-                let resolved = self.engine.resolve_run_ref(&run_ref)?;
+                let resolved = resolve_one(raw)?;
                 *val = Value::String(resolved.as_str().to_string());
             }
         }
@@ -1296,10 +1546,7 @@ impl Dispatcher {
                 for item in batch {
                     if let Some(val) = item.as_object_mut().and_then(|o| o.get_mut("run_id")) {
                         if let Some(raw) = val.as_str() {
-                            let run_ref = RunRef::parse(raw).map_err(|e| {
-                                ProtocolError::invalid("invalid_run_ref", e.to_string())
-                            })?;
-                            let resolved = self.engine.resolve_run_ref(&run_ref)?;
+                            let resolved = resolve_one(raw)?;
                             *val = Value::String(resolved.as_str().to_string());
                         }
                     }
@@ -1319,7 +1566,7 @@ impl Dispatcher {
         local_ctx: Option<&LocalProjectContext>,
         allow_local_project_root: bool,
     ) -> Result<Value, ProtocolError> {
-        self.resolve_run_ref_in_params(method, &mut params)?;
+        self.resolve_run_ref_in_params(method, &mut params, auth)?;
         let actor = Actor::person(auth.actor_id.clone(), surface);
 
         match method {
@@ -1389,6 +1636,7 @@ impl Dispatcher {
             "subscribe" => {
                 let p: SubscribeParams = parse_params(params)?;
                 authorize_subscription_topic(auth, &p.topic)?;
+                self.authorize_subscription_project_scope(auth, &p.topic)?;
                 to_val(SubscribeResult {
                     subscription_id: format!("sub-{}", p.topic),
                     topic: p.topic,
@@ -1425,8 +1673,11 @@ impl Dispatcher {
             }
             "project.list" => {
                 let rows = self.engine.store_arc().list_projects().map_err(store_err)?;
-                let items: Vec<String> =
-                    rows.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+                let items: Vec<String> = rows
+                    .into_iter()
+                    .filter(|(k, _)| auth.project.as_deref().is_none_or(|scoped| k == scoped))
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
                 to_val(Page {
                     items,
                     next_cursor: None,
@@ -1534,7 +1785,12 @@ impl Dispatcher {
             }
             "project.get" => {
                 let p: ProjectParams = parse_params(params)?;
-                let name = p.name.unwrap_or_else(|| "default".to_string());
+                let name = p.name.unwrap_or_else(|| {
+                    auth.project
+                        .clone()
+                        .unwrap_or_else(|| "default".to_string())
+                });
+                require_project_access(auth, &name, "read project")?;
                 let found = self
                     .engine
                     .store_arc()
@@ -1564,19 +1820,7 @@ impl Dispatcher {
                     ));
                 }
                 if let Some(WorkflowPlace::OtherProject { ref project }) = p.place {
-                    if auth.remote {
-                        if let Some(scoped) = auth.project.as_deref() {
-                            if scoped != project.as_str() {
-                                return Err(ProtocolError::new(
-                                    ErrorCode::Forbidden,
-                                    Some("project_scope_denied"),
-                                    format!(
-                                        "actor is scoped to project `{scoped}` and cannot read workflows in `{project}`"
-                                    ),
-                                ));
-                            }
-                        }
-                    }
+                    require_project_access(auth, project, "read workflows in project")?;
                     let other_store = self.workflow_store_for_project(project)?;
                     let (mut view, _) = other_store.get(&p.name, Some(WorkflowPlace::Project))?;
                     view.place = WorkflowPlace::OtherProject {
@@ -1635,7 +1879,11 @@ impl Dispatcher {
                 let p: WorkflowGraphParams = parse_params(params)?;
                 let (eng, run_opt) = match &p.run_id {
                     Some(run_id) => {
-                        let eng = self.engine_for_run_store_backed(run_id)?;
+                        let eng = self.engine_for_run_store_backed_authorized(
+                            auth,
+                            run_id,
+                            "read workflow graph for run",
+                        )?;
                         let run = eng.get_run(run_id)?;
                         (eng, Some(run))
                     }
@@ -1726,6 +1974,7 @@ impl Dispatcher {
                             (proj.to_string(), eng)
                         }
                         WorkflowPlace::OtherProject { project } => {
+                            require_project_access(auth, project, "save workflows in project")?;
                             let exists = self
                                 .engine
                                 .store_arc()
@@ -1735,7 +1984,6 @@ impl Dispatcher {
                             if !exists {
                                 return Err(ProtocolError::not_found("project", project));
                             }
-                            enforce_auth_project_scope(auth, project, "save workflows in project")?;
                             let eng = self.engine_for_project(project)?;
                             (project.clone(), eng)
                         }
@@ -1776,6 +2024,7 @@ impl Dispatcher {
                     });
                 }
                 if let WorkflowPlace::OtherProject { ref project } = p.place {
+                    require_project_access(auth, project, "save workflows in project")?;
                     let other_store = self.workflow_store_for_project(project)?;
                     let rev = other_store.save(
                         &p.name,
@@ -1906,12 +2155,16 @@ impl Dispatcher {
             }
             "run.get" => {
                 let p: RunIdParams = parse_params(params)?;
-                let eng = self.engine_for_run_store_backed(&p.run_id)?;
+                let eng =
+                    self.engine_for_run_store_backed_authorized(auth, &p.run_id, "read run")?;
                 to_val(eng.get_run(&p.run_id)?)
             }
             "run.list" => {
                 let p: RunListParams = parse_params(params)?;
                 let mut runs = self.engine.list_runs()?;
+                if let Some(scoped) = auth.project.as_deref() {
+                    runs.retain(|r| self.run_belongs_to_project(&r.id, scoped));
+                }
                 if !p.all {
                     runs.retain(|r| !r.status.is_final());
                 }
@@ -1925,9 +2178,15 @@ impl Dispatcher {
             }
             "run.stop" => {
                 let p: RunActionParams = parse_params(params)?;
-                let (effective_actor, _) =
-                    self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
-                let eng = self.engine_for_run_store_backed(&p.run_id)?;
+                let (effective_actor, _, replay) =
+                    self.prepare_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
+                let eng =
+                    self.engine_for_run_store_backed_authorized(auth, &p.run_id, "stop run")?;
+                self.check_delegated_replay_not_seen(replay.as_ref())?;
+                if replay.is_some() {
+                    eng.validate_stop_or_close_run(&p.run_id, "stopped")?;
+                    self.commit_delegated_approval_replay(replay.as_ref())?;
+                }
                 let run = eng.stop_run(&p.run_id, effective_actor).await?;
                 self.broadcast_worker_control(&p.run_id, WorkerControlSignal::Interrupt);
                 self.outbox.notify_deliveries();
@@ -1936,9 +2195,9 @@ impl Dispatcher {
             }
             "run.resume" => {
                 let p: RunResumeParams = parse_params(params)?;
-                let (effective_actor, _) =
-                    self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
-                let eng = self.engine_for_run(&p.run_id)?;
+                let (effective_actor, _, replay) =
+                    self.prepare_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
+                let eng = self.engine_for_run_authorized(auth, &p.run_id, "resume run")?;
                 let cfg = eng.load_config();
                 let existing = eng.get_run(&p.run_id).ok();
                 let project_id = self
@@ -1964,6 +2223,11 @@ impl Dispatcher {
                     auth.remote,
                     now_epoch_ms(),
                 )?;
+                self.check_delegated_replay_not_seen(replay.as_ref())?;
+                if replay.is_some() {
+                    eng.validate_resume_run(&p)?;
+                    self.commit_delegated_approval_replay(replay.as_ref())?;
+                }
                 let run = eng.resume_run(&p, effective_actor).await?;
                 self.outbox.notify_deliveries();
                 self.publish_run_change(&run);
@@ -1971,12 +2235,20 @@ impl Dispatcher {
             }
             "run.close" => {
                 let p: RunActionParams = parse_params(params)?;
-                let (effective_actor, _) =
-                    self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
-                let (eng, repo_available) = self.engine_for_run_with_availability(&p.run_id)?;
+                let (effective_actor, _, replay) =
+                    self.prepare_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
+                let (eng, repo_available) =
+                    self.engine_for_run_with_availability_authorized(auth, &p.run_id, "close run")?;
+                self.check_delegated_replay_not_seen(replay.as_ref())?;
+                if replay.is_some() {
+                    eng.validate_stop_or_close_run(&p.run_id, "closed")?;
+                    self.commit_delegated_approval_replay(replay.as_ref())?;
+                }
                 let run = eng
                     .close_run_with_repo_available(&p.run_id, effective_actor, repo_available)
                     .await?;
+                self.voice.clear(&p.run_id);
+                self.gateway.evict_run(p.run_id.as_str());
                 self.broadcast_worker_control(&p.run_id, WorkerControlSignal::Interrupt);
                 self.outbox.notify_deliveries();
                 self.publish_decisions_change(&run);
@@ -1985,10 +2257,16 @@ impl Dispatcher {
             "run.delete" => {
                 let p: RunDeleteParams = parse_params(params)?;
                 self.policy.check_run_deletion_allowed()?;
-                let (eng, repo_available) = self.engine_for_run_with_availability(&p.run_id)?;
+                let (eng, repo_available) = self.engine_for_run_with_availability_authorized(
+                    auth,
+                    &p.run_id,
+                    "delete run",
+                )?;
                 let res = eng
                     .delete_run_with_repo_available(&p, repo_available)
                     .await?;
+                self.voice.clear(&p.run_id);
+                self.gateway.evict_run(p.run_id.as_str());
                 if let Ok(mut tracker) = self.last_published_rev.lock() {
                     tracker.remove(&p.run_id);
                 }
@@ -1998,7 +2276,18 @@ impl Dispatcher {
                 let p: RunPruneParams = parse_params(params)?;
                 self.policy.check_run_deletion_allowed()?;
                 let atomic_outbox = !p.dry_run && self.outbox.is_persistent();
-                let res = if atomic_outbox {
+                let res = if let Some(scoped) = auth.project.as_deref() {
+                    self.engine.prune_runs_with_resolver_filtered(
+                        &p,
+                        |rid| self.prune_owner_for_run(rid),
+                        |rid| self.run_belongs_to_project(rid, scoped),
+                        if atomic_outbox {
+                            Some("RunsPruned")
+                        } else {
+                            None
+                        },
+                    )?
+                } else if atomic_outbox {
                     self.engine.prune_runs_with_resolver_and_public_event(
                         &p,
                         |rid| self.prune_owner_for_run(rid),
@@ -2009,6 +2298,10 @@ impl Dispatcher {
                         .prune_runs_with_resolver(&p, |rid| self.prune_owner_for_run(rid))?
                 };
                 if !p.dry_run {
+                    for rid in &res.deleted_runs {
+                        self.voice.clear(rid);
+                        self.gateway.evict_run(rid.as_str());
+                    }
                     if let Ok(mut tracker) = self.last_published_rev.lock() {
                         for rid in &res.deleted_runs {
                             tracker.remove(rid);
@@ -2041,16 +2334,21 @@ impl Dispatcher {
             }
             "run.grant" => {
                 let p: RunGrantParams = parse_params(params)?;
-                let (effective_actor, _) =
-                    self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
-                let eng = self.engine_for_run(&p.run_id)?;
+                let (effective_actor, _, replay) =
+                    self.prepare_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
+                let eng = self.engine_for_run_authorized(auth, &p.run_id, "grant run")?;
+                self.check_delegated_replay_not_seen(replay.as_ref())?;
+                if replay.is_some() {
+                    eng.validate_grant_run(&p)?;
+                    self.commit_delegated_approval_replay(replay.as_ref())?;
+                }
                 let run = eng.grant_run(&p, effective_actor)?;
                 self.publish_run_change(&run);
                 to_val(run)
             }
             "run.sync" => {
                 let p: RunIdParams = parse_params(params)?;
-                let eng = self.engine_for_run(&p.run_id)?;
+                let eng = self.engine_for_run_authorized(auth, &p.run_id, "sync run")?;
                 let run = eng.sync_run(&p.run_id, actor).await?;
                 if auth.remote {
                     self.maybe_publish_verified_check(&run);
@@ -2061,7 +2359,11 @@ impl Dispatcher {
             }
             "run.events" => {
                 let p: RunEventsParams = parse_params(params)?;
-                let eng = self.engine_for_run_store_backed(&p.run_id)?;
+                let eng = self.engine_for_run_store_backed_authorized(
+                    auth,
+                    &p.run_id,
+                    "read events for run",
+                )?;
                 let after_seq: u64 = match p.cursor.as_deref() {
                     None => 0,
                     Some(raw) => {
@@ -2096,29 +2398,58 @@ impl Dispatcher {
             }
             "run.receipt" => {
                 let p: RunIdParams = parse_params(params)?;
-                let eng = self.engine_for_run_store_backed(&p.run_id)?;
+                let eng = self.engine_for_run_store_backed_authorized(
+                    auth,
+                    &p.run_id,
+                    "read receipt for run",
+                )?;
                 to_val(eng.get_receipt(&p.run_id)?)
             }
             "run.stats" => {
                 let p: RunStatsParams = parse_params(params)?;
-                let eng = match &p.run_id {
-                    Some(rid) => self.engine_for_run_store_backed(rid)?,
-                    None => Arc::clone(&self.engine),
-                };
-                to_val(eng.stats(p.run_id.as_ref(), p.workflow.as_deref())?)
+                if let Some(ref rid) = p.run_id {
+                    let eng = self.engine_for_run_store_backed_authorized(
+                        auth,
+                        rid,
+                        "read stats for run",
+                    )?;
+                    to_val(eng.stats(Some(rid), p.workflow.as_deref())?)
+                } else if let Some(scoped) = auth.project.as_deref() {
+                    let runs: Vec<yunta_protocol::views::RunView> = self
+                        .engine
+                        .list_runs()?
+                        .into_iter()
+                        .filter(|r| {
+                            self.run_belongs_to_project(&r.id, scoped)
+                                && p.workflow.as_deref().is_none_or(|w| r.workflow == w)
+                        })
+                        .collect();
+                    to_val(self.engine.stats_for_runs(&runs)?)
+                } else {
+                    to_val(self.engine.stats(None, p.workflow.as_deref())?)
+                }
             }
             "run.verify" => {
                 let p: RunIdParams = parse_params(params)?;
-                let eng = self.engine_for_run_store_backed(&p.run_id)?;
+                let eng =
+                    self.engine_for_run_store_backed_authorized(auth, &p.run_id, "verify run")?;
                 to_val(eng.verify_run(&p.run_id)?)
             }
             "decision.list" => {
                 let p: DecisionListParams = parse_params(params)?;
                 let runs = if let Some(id) = p.run_id {
-                    let eng = self.engine_for_run_store_backed(&id)?;
+                    let eng = self.engine_for_run_store_backed_authorized(
+                        auth,
+                        &id,
+                        "list decisions for run",
+                    )?;
                     vec![eng.get_run(&id)?]
                 } else {
-                    self.engine.list_runs()?
+                    let mut all_runs = self.engine.list_runs()?;
+                    if let Some(scoped) = auth.project.as_deref() {
+                        all_runs.retain(|r| self.run_belongs_to_project(&r.id, scoped));
+                    }
+                    all_runs
                 };
                 let mut items = Vec::new();
                 for r in runs {
@@ -2135,7 +2466,11 @@ impl Dispatcher {
             }
             "decision.get" => {
                 let p: DecisionGetParams = parse_params(params)?;
-                let eng = self.engine_for_run_store_backed(&p.run_id)?;
+                let eng = self.engine_for_run_store_backed_authorized(
+                    auth,
+                    &p.run_id,
+                    "read decision for run",
+                )?;
                 to_val(eng.get_decision(&p.run_id, &p.decision_id)?)
             }
             "decision.note" => {
@@ -2154,6 +2489,18 @@ impl Dispatcher {
                         )
                     })?;
                     for item in batch.iter().skip(1) {
+                        if item.run_id != first.run_id {
+                            return Err(ProtocolError::invalid(
+                                "mixed_run_id",
+                                "all notes in an atomic batch must target the same `run_id`",
+                            ));
+                        }
+                        if item.decision_id != first.decision_id {
+                            return Err(ProtocolError::invalid(
+                                "mixed_decision_id",
+                                "all notes in an atomic batch must target the same `decision_id`",
+                            ));
+                        }
                         if item.delegated_actor != first.delegated_actor {
                             return Err(ProtocolError::invalid(
                                 "mixed_delegated_actor",
@@ -2161,12 +2508,21 @@ impl Dispatcher {
                             ));
                         }
                     }
-                    let (effective_actor, _) = self.resolve_delegated_bridge_actor(
+                    let (effective_actor, _, replay) = self.prepare_delegated_bridge_actor(
                         auth,
                         actor,
                         first.delegated_actor.as_ref(),
                     )?;
-                    let eng = self.engine_for_run(&first.run_id)?;
+                    let eng = self.engine_for_run_authorized(
+                        auth,
+                        &first.run_id,
+                        "note decision for run",
+                    )?;
+                    self.check_delegated_replay_not_seen(replay.as_ref())?;
+                    if replay.is_some() {
+                        eng.validate_note_decision_batch(&batch)?;
+                        self.commit_delegated_approval_replay(replay.as_ref())?;
+                    }
                     let dec = eng.note_decision_batch(&batch, effective_actor)?;
                     if let Ok(run) = eng.get_run(&first.run_id) {
                         self.publish_decisions_change(&run);
@@ -2174,12 +2530,18 @@ impl Dispatcher {
                     to_val(dec)
                 } else {
                     let p: DecisionNoteParams = parse_params(params)?;
-                    let (effective_actor, _) = self.resolve_delegated_bridge_actor(
+                    let (effective_actor, _, replay) = self.prepare_delegated_bridge_actor(
                         auth,
                         actor,
                         p.delegated_actor.as_ref(),
                     )?;
-                    let eng = self.engine_for_run(&p.run_id)?;
+                    let eng =
+                        self.engine_for_run_authorized(auth, &p.run_id, "note decision for run")?;
+                    self.check_delegated_replay_not_seen(replay.as_ref())?;
+                    if replay.is_some() {
+                        eng.validate_note_decision_batch(std::slice::from_ref(&p))?;
+                        self.commit_delegated_approval_replay(replay.as_ref())?;
+                    }
                     let dec = eng.note_decision(&p, effective_actor)?;
                     if let Ok(run) = eng.get_run(&p.run_id) {
                         self.publish_decisions_change(&run);
@@ -2198,12 +2560,56 @@ impl Dispatcher {
                     })?),
                 };
                 let p: DecisionResolveParams = parse_params(params)?;
-                let (effective_actor, approver_id) =
-                    self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
+                let (effective_actor, approver_id, replay) =
+                    self.prepare_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
+                let eng =
+                    self.engine_for_run_authorized(auth, &p.run_id, "resolve decision for run")?;
                 let starter = self.resolve_run_starter(&p.run_id)?;
                 self.policy
                     .check_decision_approver(starter.as_deref(), &approver_id)?;
-                let eng = self.engine_for_run(&p.run_id)?;
+                self.check_delegated_replay_not_seen(replay.as_ref())?;
+                if replay.is_some() {
+                    let run_snap = eng.get_run(&p.run_id)?;
+                    if let Some(exp_rev) = expected_revision {
+                        if run_snap.revision != exp_rev {
+                            return Err(ProtocolError::conflict(
+                                "stale_review_revision",
+                                json!({
+                                    "expected_revision": exp_rev,
+                                    "current_revision": run_snap.revision,
+                                }),
+                                format!(
+                                    "review changed from revision {exp_rev} to {}; reload and confirm again",
+                                    run_snap.revision
+                                ),
+                            ));
+                        }
+                    }
+                    let open_dec = eng.get_decision(&p.run_id, &p.decision_id)?;
+                    if !open_dec.open {
+                        return Err(ProtocolError::not_found("decision", p.decision_id.as_str()));
+                    }
+                    if !open_dec.menu.is_empty() {
+                        match open_dec.menu.iter().find(|o| o.option == p.option) {
+                            None => {
+                                return Err(ProtocolError::invalid(
+                                    "unknown_option",
+                                    format!("option `{}` is not on this decision menu", p.option),
+                                ));
+                            }
+                            Some(opt) if !opt.offered => {
+                                return Err(ProtocolError::refused(
+                                    "option_not_offered",
+                                    opt.not_offered_reason
+                                        .clone()
+                                        .unwrap_or_else(|| "option is not offered".to_string()),
+                                ));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    self.commit_delegated_approval_replay(replay.as_ref())?;
+                }
                 let run = eng
                     .resolve_decision_checked(&p, expected_revision, effective_actor)
                     .await?;
@@ -2216,9 +2622,14 @@ impl Dispatcher {
             }
             "session.steer" => {
                 let p: SessionMessageParams = parse_params(params)?;
-                let (effective_actor, _) =
-                    self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
-                let eng = self.engine_for_run(&p.run_id)?;
+                let (effective_actor, _, replay) =
+                    self.prepare_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
+                let eng = self.engine_for_run_authorized(auth, &p.run_id, "steer session")?;
+                self.check_delegated_replay_not_seen(replay.as_ref())?;
+                if replay.is_some() {
+                    eng.validate_steer_session(&p)?;
+                    self.commit_delegated_approval_replay(replay.as_ref())?;
+                }
                 eng.steer_session(&p, false, effective_actor).await?;
                 self.broadcast_worker_control(
                     &p.run_id,
@@ -2233,9 +2644,14 @@ impl Dispatcher {
             }
             "session.interrupt" => {
                 let p: SessionMessageParams = parse_params(params)?;
-                let (effective_actor, _) =
-                    self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
-                let eng = self.engine_for_run(&p.run_id)?;
+                let (effective_actor, _, replay) =
+                    self.prepare_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
+                let eng = self.engine_for_run_authorized(auth, &p.run_id, "interrupt session")?;
+                self.check_delegated_replay_not_seen(replay.as_ref())?;
+                if replay.is_some() {
+                    eng.validate_steer_session(&p)?;
+                    self.commit_delegated_approval_replay(replay.as_ref())?;
+                }
                 eng.steer_session(&p, true, effective_actor).await?;
                 self.broadcast_worker_control(&p.run_id, WorkerControlSignal::Interrupt);
                 to_val(AckResult {
@@ -2374,10 +2790,12 @@ impl Dispatcher {
                 to_val(target_engine.provider_statuses())
             }
             "provider.models" => {
-                // Only local callers and remote `Admin` callers may trigger host Codex discovery
-                // probes; all other remote roles receive cached or passively observed results only.
-                let allow_live_probe =
-                    !auth.remote || auth.role == yunta_protocol::methods::Role::Admin;
+                // Only local callers and unscoped remote `Admin` callers may trigger host Codex
+                // discovery probes; scoped and non-admin remote callers receive cached or
+                // passively observed results only.
+                let allow_live_probe = !auth.remote
+                    || (auth.role == yunta_protocol::methods::Role::Admin
+                        && auth.project.is_none());
                 let gw_cfg = self.gateway.snapshot();
                 let gateway_host = if gw_cfg.enabled && gw_cfg.serves_provider_kind("codex") {
                     extract_endpoint_host(&gw_cfg.upstream_endpoint)
@@ -2421,7 +2839,10 @@ impl Dispatcher {
                                     revision: None,
                                 });
                             }
-                            target_engine.project_root().join(".yunta/config.yaml")
+                            yunta_engine::workflows::ensure_no_symlink_escape_under(
+                                target_engine.project_root(),
+                                &[".yunta", "config.yaml"],
+                            )?
                         }
                         other => {
                             return Err(ProtocolError::invalid(
@@ -2477,9 +2898,13 @@ impl Dispatcher {
                         ));
                     }
                 }
+                let path_is_absolute = p
+                    .path
+                    .as_deref()
+                    .is_some_and(|raw| Path::new(raw).is_absolute());
                 let (_, target_engine) = if p.scope.as_deref() == Some("person")
                     || p.source.is_some()
-                    || p.path.is_some()
+                    || path_is_absolute
                 {
                     self.resolve_request_project_or_default_engine(auth, local_ctx)?
                 } else {
@@ -2514,14 +2939,46 @@ impl Dispatcher {
                     }
                 } else if let Some(raw_path) = p.path {
                     let target = PathBuf::from(&raw_path);
+                    if target
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        return Err(ProtocolError::invalid(
+                            "config_path_escape",
+                            format!(
+                                "config path `{raw_path}` cannot traverse parent directories (`..`)"
+                            ),
+                        ));
+                    }
                     let resolved = if target.is_absolute() {
-                        target
+                        target.clone()
                     } else {
-                        target_engine.project_root().join(target)
+                        target_engine.project_root().join(&target)
                     };
-                    let src = tokio::fs::read_to_string(&resolved).await.map_err(|e| {
+                    let canon_resolved = tokio::fs::canonicalize(&resolved).await.map_err(|e| {
                         ProtocolError::not_found("config", &format!("{}: {e}", resolved.display()))
                     })?;
+                    if !target.is_absolute() {
+                        let canon_root = tokio::fs::canonicalize(target_engine.project_root())
+                            .await
+                            .map_err(|e| {
+                                ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
+                            })?;
+                        if !canon_resolved.starts_with(&canon_root) {
+                            return Err(ProtocolError::invalid(
+                                "config_path_escape",
+                                format!("config path `{raw_path}` escapes project root"),
+                            ));
+                        }
+                    }
+                    let src = tokio::fs::read_to_string(&canon_resolved)
+                        .await
+                        .map_err(|e| {
+                            ProtocolError::not_found(
+                                "config",
+                                &format!("{}: {e}", canon_resolved.display()),
+                            )
+                        })?;
                     if let Err(err) = yunta_domain::config::parse_config(&src, scope) {
                         let (line, column, length) = err.span.to_caret(&src);
                         diagnostics.push(WorkflowDiagnosticView {
@@ -2655,10 +3112,11 @@ impl Dispatcher {
                                 "cannot save project configuration into `/` or the personal configuration directory",
                             ));
                         }
-                        (
-                            yunta_domain::config::ConfigScope::Project,
-                            target_engine.project_root().join(".yunta/config.yaml"),
-                        )
+                        let safe_cfg = yunta_engine::workflows::ensure_no_symlink_escape_under(
+                            target_engine.project_root(),
+                            &[".yunta", "config.yaml"],
+                        )?;
+                        (yunta_domain::config::ConfigScope::Project, safe_cfg)
                     }
                     other => {
                         return Err(ProtocolError::invalid(
@@ -2726,7 +3184,29 @@ impl Dispatcher {
                 })
             }
             "daemon.status" => {
-                let (live_runs, waiting_runs) = self.engine.run_status_counts();
+                let (live_runs, waiting_runs, active_clients, failed_deliveries) =
+                    if let Some(scoped) = auth.project.as_deref() {
+                        let summary = self
+                            .engine
+                            .store_arc()
+                            .compute_metrics_summary_for_project(Some(scoped))
+                            .map_err(store_err)?;
+                        let (l, w) = summary.flow.as_ref().map_or((0, 0), |f| {
+                            (
+                                usize::try_from(f.running_runs).unwrap_or(usize::MAX),
+                                usize::try_from(f.waiting_runs).unwrap_or(usize::MAX),
+                            )
+                        });
+                        (l, w, 0, 0)
+                    } else {
+                        let (l, w) = self.engine.run_status_counts();
+                        (
+                            l,
+                            w,
+                            self.active_clients(),
+                            self.outbox.total_failed_deliveries(),
+                        )
+                    };
                 let backend =
                     yunta_sandbox::probe::probe_sandbox(self.engine.is_external_sandbox())
                         .map(|r| r.backend.as_str().to_string())
@@ -2752,8 +3232,8 @@ impl Dispatcher {
                     exe_path,
                     exe_fingerprint,
                     instance_id: Some(self.instance_id.clone()),
-                    active_clients: self.active_clients(),
-                    failed_deliveries: self.outbox.total_failed_deliveries(),
+                    active_clients,
+                    failed_deliveries,
                     maintenance_reason: None,
                 })
             }
@@ -2853,7 +3333,10 @@ impl Dispatcher {
                 for item in selected {
                     let (cfg_path, cfg_scope) = match item.id.as_str() {
                         "config.project.auto_models" => (
-                            target_engine.project_root().join(".yunta/config.yaml"),
+                            yunta_engine::workflows::ensure_no_symlink_escape_under(
+                                target_engine.project_root(),
+                                &[".yunta", "config.yaml"],
+                            )?,
                             yunta_domain::config::ConfigScope::Project,
                         ),
                         "config.person.auto_models" => (
@@ -3003,7 +3486,9 @@ impl Dispatcher {
                         .unwrap_or_default();
                 }
                 let run_event_kinds = if let Some(run_id) = p.run_id {
-                    self.engine
+                    let run_eng =
+                        self.engine_for_run_store_backed_authorized(auth, &run_id, "diagnose run")?;
+                    run_eng
                         .events_for_run(&run_id)?
                         .into_iter()
                         .map(|ev| ev.body.kind_name().to_string())
@@ -3053,6 +3538,13 @@ impl Dispatcher {
                 let p: BoxRunParams = parse_params(params)?;
                 let (_, target_engine) =
                     self.resolve_request_project_engine(auth, local_ctx, false)?;
+                let cfg = target_engine.load_config();
+                self.policy.check_box_run_allowed(
+                    &cfg,
+                    target_engine.is_external_sandbox(),
+                    auth.remote,
+                    now_epoch_ms(),
+                )?;
                 let mut res = target_engine.box_run(&p.command).await?;
                 let redactor = self.redactor();
                 res.stdout = redactor.redact(&res.stdout);
@@ -3083,7 +3575,10 @@ impl Dispatcher {
                             p.expires_at_ms = Some(max_exp);
                         }
                         let mut created = self.tokens.create_with_locality(&p, true)?;
-                        self.register_secret(created.token.clone());
+                        self.register_ephemeral_secret(
+                            created.token.clone(),
+                            created.meta.expires_at_ms,
+                        );
                         created.web_bundle_available =
                             Some(crate::web_assets::has_web_bundle(None));
                         match self.ensure_local_web_listener().await {
@@ -3110,7 +3605,17 @@ impl Dispatcher {
                         }
                         enforce_token_project_scope(auth, &mut p.project)?;
                         let created = self.tokens.create(&p)?;
-                        self.register_secret(created.token.clone());
+                        if created.meta.expires_at_ms.is_some() {
+                            self.register_ephemeral_secret(
+                                created.token.clone(),
+                                created.meta.expires_at_ms,
+                            );
+                        } else {
+                            // Long-lived service tokens without an expiry stay permanently
+                            // registered in the redactor so they are never evicted by
+                            // short-lived `web` or `gate_link` bursts.
+                            self.register_secret(created.token.clone());
+                        }
                         to_val(created)
                     }
                     yunta_protocol::methods::TokenPurpose::GateLink => {
@@ -3148,13 +3653,19 @@ impl Dispatcher {
                             p.expires_at_ms = Some(max_exp);
                         }
                         let created = self.tokens.create(&p)?;
-                        self.register_secret(created.token.clone());
+                        self.register_ephemeral_secret(
+                            created.token.clone(),
+                            created.meta.expires_at_ms,
+                        );
                         to_val(created)
                     }
                 }
             }
             "token.list" => {
-                let items = self.tokens.list()?;
+                let mut items = self.tokens.list()?;
+                if let Some(scoped) = auth.project.as_deref() {
+                    items.retain(|t| t.project.as_deref() == Some(scoped));
+                }
                 to_val(Page {
                     items,
                     next_cursor: None,
@@ -3162,6 +3673,20 @@ impl Dispatcher {
             }
             "token.revoke" => {
                 let p: TokenRevokeParams = parse_params(params)?;
+                if let Some(scoped) = auth.project.as_deref() {
+                    if let Some(found) = self.tokens.list()?.into_iter().find(|t| t.id == p.id) {
+                        if found.project.as_deref() != Some(scoped) {
+                            return Err(ProtocolError::new(
+                                ErrorCode::Forbidden,
+                                Some("project_scope_denied"),
+                                format!(
+                                    "token is scoped to project `{scoped}`; cannot revoke token `{}` outside that project",
+                                    p.id
+                                ),
+                            ));
+                        }
+                    }
+                }
                 self.tokens.revoke(&p.id)?;
                 to_val(AckResult {
                     ok: true,
@@ -3169,7 +3694,11 @@ impl Dispatcher {
                 })
             }
             "schedule.list" => {
-                let items = self.schedules.list()?;
+                let items = if auth.project.as_deref().is_some_and(|p| p != "default") {
+                    Vec::new()
+                } else {
+                    self.schedules.list()?
+                };
                 to_val(Page {
                     items,
                     next_cursor: None,
@@ -3177,11 +3706,13 @@ impl Dispatcher {
             }
             "schedule.set" => {
                 let p: ScheduleSetParams = parse_params(params)?;
+                require_project_access(auth, "default", "manage schedules for project")?;
                 let entry = self.schedules.set(&p)?;
                 to_val(entry)
             }
             "schedule.remove" => {
                 let p: ScheduleNameParams = parse_params(params)?;
+                require_project_access(auth, "default", "remove schedule for project")?;
                 self.schedules.remove(&p.name)?;
                 to_val(AckResult {
                     ok: true,
@@ -3190,6 +3721,7 @@ impl Dispatcher {
             }
             "schedule.fire" => {
                 let p: ScheduleFireParams = parse_params(params)?;
+                require_project_access(auth, "default", "fire schedule for project")?;
                 let fire_at_ms = p.fire_at_ms.unwrap_or_else(now_epoch_ms);
                 let res = self
                     .fire_schedule_slot(&p.name, fire_at_ms, actor, auth.remote)
@@ -3198,11 +3730,21 @@ impl Dispatcher {
             }
             "events.since" => {
                 let p: EventsSinceParams = parse_params(params)?;
-                to_val(self.outbox.since(&p)?)
+                if let Some(scoped) = auth.project.as_deref() {
+                    to_val(
+                        self.outbox
+                            .since_for_project_filtered(&p, Some(scoped), |rid| {
+                                self.run_belongs_to_project(rid, scoped)
+                            })?,
+                    )
+                } else {
+                    to_val(self.outbox.since(&p)?)
+                }
             }
             "events.ack" => {
                 let p: EventsAckParams = parse_params(params)?;
-                self.outbox.ack(&p.reader, p.cursor)?;
+                self.outbox
+                    .ack_for_project(auth.project.as_deref(), &p.reader, p.cursor)?;
                 to_val(AckResult {
                     ok: true,
                     detail: Some(format!("{}@{}", p.reader, p.cursor)),
@@ -3218,14 +3760,13 @@ impl Dispatcher {
             "webhook.set" => {
                 let p: WebhookSetParams = parse_params(params)?;
                 let entry = self.outbox.set_webhook(&p)?;
-                if !p.secret.is_empty() {
-                    self.register_secret(p.secret);
-                }
+                self.set_webhook_secret(p.name, p.secret);
                 to_val(entry)
             }
             "webhook.remove" => {
                 let p: WebhookNameParams = parse_params(params)?;
                 self.outbox.remove_webhook(&p.name)?;
+                self.remove_webhook_secret(&p.name);
                 to_val(AckResult {
                     ok: true,
                     detail: Some(p.name),
@@ -3284,6 +3825,16 @@ impl Dispatcher {
                         });
                     }
                 }
+                if let Some(scoped) = auth.project.as_deref() {
+                    sources.retain(|s| {
+                        let proj_ok = s.allowed_projects.is_empty()
+                            || s.allowed_projects.iter().any(|p| p == scoped);
+                        let group_ok = !auth.remote
+                            || s.allowed_groups.is_empty()
+                            || s.allowed_groups.iter().any(|g| auth.groups.contains(g));
+                        proj_ok && group_ok
+                    });
+                }
                 to_val(KnowledgeSourcesResult { sources })
             }
             "knowledge.resolve" => {
@@ -3295,7 +3846,7 @@ impl Dispatcher {
                 let (proj_id, target_engine) =
                     self.resolve_request_project_engine(auth, local_ctx, false)?;
                 if let Some(exp) = normalize_optional_project_id(&mut p.project_id) {
-                    enforce_auth_project_scope(auth, &exp, "resolve knowledge for project")?;
+                    require_project_access(auth, &exp, "resolve knowledge for project")?;
                 } else {
                     p.project_id = Some(proj_id);
                 }
@@ -3310,7 +3861,7 @@ impl Dispatcher {
                 let (proj_id, target_engine) =
                     self.resolve_request_project_engine(auth, local_ctx, false)?;
                 if let Some(exp) = normalize_optional_project_id(&mut p.project_id) {
-                    enforce_auth_project_scope(auth, &exp, "search knowledge for project")?;
+                    require_project_access(auth, &exp, "search knowledge for project")?;
                 } else {
                     p.project_id = Some(proj_id.clone());
                 }
@@ -3379,7 +3930,7 @@ impl Dispatcher {
                 let (proj_id, target_engine) =
                     self.resolve_request_project_engine(auth, local_ctx, false)?;
                 if let Some(exp) = normalize_optional_project_id(&mut p.project_id) {
-                    enforce_auth_project_scope(auth, &exp, "read knowledge for project")?;
+                    require_project_access(auth, &exp, "read knowledge for project")?;
                 } else {
                     p.project_id = Some(proj_id);
                 }
@@ -3389,6 +3940,35 @@ impl Dispatcher {
                 let p: KnowledgeSyncParams = parse_params(params)?;
                 let (_, target_engine) =
                     self.resolve_request_project_engine(auth, local_ctx, false)?;
+                if let Some(scoped) = auth.project.as_deref() {
+                    let Some(ref sid) = p.source_id else {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Forbidden,
+                            Some("project_scope_denied"),
+                            format!(
+                                "token is scoped to project `{scoped}`; pass `source_id` authorized for that project instead of syncing all sources"
+                            ),
+                        ));
+                    };
+                    let sources = target_engine.knowledge().sources()?;
+                    let found = sources.into_iter().find(|s| s.source_id == *sid);
+                    if let Some(spec) = found {
+                        let proj_ok = spec.allowed_projects.is_empty()
+                            || spec.allowed_projects.iter().any(|ap| ap == scoped);
+                        let group_ok = !auth.remote
+                            || spec.allowed_groups.is_empty()
+                            || spec.allowed_groups.iter().any(|g| auth.groups.contains(g));
+                        if !proj_ok || !group_ok {
+                            return Err(ProtocolError::new(
+                                ErrorCode::Forbidden,
+                                Some("project_scope_denied"),
+                                format!(
+                                    "token is scoped to project `{scoped}`; cannot sync restricted knowledge source `{sid}`"
+                                ),
+                            ));
+                        }
+                    }
+                }
                 to_val(target_engine.sync_knowledge(&p)?)
             }
             "ingestion.submit" => {
@@ -3426,24 +4006,43 @@ impl Dispatcher {
                 let (_, target_engine) =
                     self.resolve_request_project_or_default_engine(auth, local_ctx)?;
                 let active_policy = self.policy.active_policy();
-                to_val(target_engine.metrics_summary(active_policy.as_ref())?)
+                to_val(
+                    target_engine.metrics_summary_for_project(
+                        active_policy.as_ref(),
+                        auth.project.as_deref(),
+                    )?,
+                )
             }
             "metrics.flaky" => {
                 let (_, target_engine) =
                     self.resolve_request_project_or_default_engine(auth, local_ctx)?;
                 let active_policy = self.policy.active_policy();
-                to_val(target_engine.metrics_flaky(active_policy.as_ref())?)
+                to_val(
+                    target_engine.metrics_flaky_for_project(
+                        active_policy.as_ref(),
+                        auth.project.as_deref(),
+                    )?,
+                )
             }
             "metrics.export" => {
                 let (_, target_engine) =
                     self.resolve_request_project_or_default_engine(auth, local_ctx)?;
                 let active_policy = self.policy.active_policy();
-                to_val(target_engine.metrics_export(active_policy.as_ref())?)
+                to_val(
+                    target_engine.metrics_export_for_project(
+                        active_policy.as_ref(),
+                        auth.project.as_deref(),
+                    )?,
+                )
             }
             "learning.signals" => {
                 let p: LearningSignalsParams = parse_params(params)?;
                 let active_policy = self.policy.active_policy();
-                to_val(self.engine.learning_signals(&p, active_policy.as_ref())?)
+                to_val(self.engine.learning_signals_for_project(
+                    &p,
+                    active_policy.as_ref(),
+                    auth.project.as_deref(),
+                )?)
             }
             "learning.proposals" => {
                 let active_policy = self.policy.active_policy();
@@ -3465,6 +4064,7 @@ impl Dispatcher {
             }
             "learning.purge_run" => {
                 let p: LearningPurgeRunParams = parse_params(params)?;
+                self.require_run_project_access(auth, &p.run_id, "purge learning signals for run")?;
                 let purged = self.engine.learning_purge_run(&p.run_id)?;
                 to_val(AckResult {
                     ok: true,
@@ -3496,10 +4096,10 @@ impl Dispatcher {
                     None => None,
                 };
                 if let Some(ref exp) = explicit_proj {
-                    enforce_auth_project_scope(auth, exp, "enqueue merge item for project")?;
+                    require_project_access(auth, exp, "enqueue merge item for project")?;
                 }
                 if let Some(ref rp) = run_proj {
-                    enforce_auth_project_scope(auth, rp, "enqueue merge item for run project")?;
+                    require_project_access(auth, rp, "enqueue merge item for run project")?;
                 }
                 let resolved_proj = if let Some(exp) = explicit_proj.clone() {
                     exp
@@ -3532,7 +4132,7 @@ impl Dispatcher {
                 let explicit_proj = normalize_optional_project_id(&mut p.project_id);
                 let target_engine = if let Some(scoped) = auth.project.as_deref() {
                     if let Some(ref exp) = explicit_proj {
-                        enforce_auth_project_scope(auth, exp, "inspect merge queue for project")?;
+                        require_project_access(auth, exp, "inspect merge queue for project")?;
                     }
                     p.project_id = Some(scoped.to_string());
                     self.engine_for_project(scoped)?
@@ -3591,6 +4191,11 @@ impl Dispatcher {
             }
             "initiative.define" => {
                 let p: InitiativeDefineParams = parse_params(params)?;
+                require_initiative_spec_project_access(
+                    auth,
+                    &p.spec,
+                    "define initiative for project",
+                )?;
                 let view = self
                     .engine
                     .initiative_define_scoped(&p.spec, !auth.remote)?;
@@ -3599,6 +4204,11 @@ impl Dispatcher {
             }
             "initiative.check" => {
                 let p: InitiativeDefineParams = parse_params(params)?;
+                require_initiative_spec_project_access(
+                    auth,
+                    &p.spec,
+                    "check initiative for project",
+                )?;
                 to_val(self.engine.initiative_check_scoped(&p.spec, !auth.remote))
             }
             "initiative.start" => {
@@ -3609,23 +4219,50 @@ impl Dispatcher {
             }
             "initiative.get" => {
                 let p: InitiativeIdParams = parse_params(params)?;
+                self.require_initiative_id_project_access(
+                    auth,
+                    &p.id,
+                    "read initiative for project",
+                )?;
                 to_val(self.engine.initiative_get(&p.id)?)
             }
-            "initiative.list" => to_val(self.engine.initiative_list()?),
+            "initiative.list" => {
+                let mut list = self.engine.initiative_list()?;
+                if let Some(scoped) = auth.project.as_deref() {
+                    list.initiatives
+                        .retain(|view| self.initiative_belongs_to_project(&view.id, scoped));
+                }
+                to_val(list)
+            }
             "initiative.pause" => {
                 let p: InitiativeIdParams = parse_params(params)?;
+                self.require_initiative_id_project_access(
+                    auth,
+                    &p.id,
+                    "pause initiative for project",
+                )?;
                 let view = self.engine.initiative_pause(&p.id)?;
                 self.publish_initiative_change(&view.id, view.state);
                 to_val(view)
             }
             "initiative.resume" => {
                 let p: InitiativeIdParams = parse_params(params)?;
+                self.require_initiative_id_project_access(
+                    auth,
+                    &p.id,
+                    "resume initiative for project",
+                )?;
                 let view = self.engine.initiative_resume(&p.id)?;
                 self.publish_initiative_change(&view.id, view.state);
                 to_val(view)
             }
             "initiative.abort" => {
                 let p: InitiativeIdParams = parse_params(params)?;
+                self.require_initiative_id_project_access(
+                    auth,
+                    &p.id,
+                    "abort initiative for project",
+                )?;
                 let view = self.engine.initiative_abort(&p.id)?;
                 self.publish_initiative_change(&view.initiative.id, view.initiative.state);
                 to_val(view)
@@ -3643,19 +4280,36 @@ impl Dispatcher {
             }
             "worker.register" => {
                 let p: WorkerRegisterParams = parse_params(params)?;
+                enforce_worker_actor_binding(auth, &p.worker_id)?;
                 to_val(self.engine.worker_register(&p)?)
             }
             "worker.claim" => {
                 let p: WorkerClaimParams = parse_params(params)?;
-                to_val(self.engine.worker_claim(&p)?)
+                enforce_worker_actor_binding(auth, &p.worker_id)?;
+                if let Some(ref rid) = p.run_id {
+                    self.require_run_project_access(auth, rid, "claim worker lease for run")?;
+                }
+                to_val(
+                    self.engine
+                        .worker_claim_scoped(&p, auth.project.as_deref())?,
+                )
             }
             "worker.heartbeat" => {
                 let p: WorkerHeartbeatParams = parse_params(params)?;
+                enforce_worker_actor_binding(auth, &p.worker_id)?;
+                if let Some(ref rid) = p.run_id {
+                    self.require_run_project_access(auth, rid, "heartbeat worker lease for run")?;
+                }
                 to_val(self.engine.worker_heartbeat(&p)?)
             }
             "worker.append_events" => {
                 let p: WorkerAppendEventsParams = parse_params(params)?;
-                let eng = self.engine_for_run(&p.run_id)?;
+                enforce_worker_actor_binding(auth, &p.worker_id)?;
+                let eng = self.engine_for_run_authorized(
+                    auth,
+                    &p.run_id,
+                    "append worker events for run",
+                )?;
                 let count = eng.worker_append_events(&p)?;
                 if let Ok(run) = eng.get_run(&p.run_id) {
                     self.publish_run_change(&run);
@@ -3667,6 +4321,8 @@ impl Dispatcher {
             }
             "worker.voice_stream" => {
                 let p: WorkerVoiceStreamParams = parse_params(params)?;
+                enforce_worker_actor_binding(auth, &p.worker_id)?;
+                self.require_run_project_access(auth, &p.run_id, "stream voice for run")?;
                 self.engine
                     .worker_verify_active_lease(&p.run_id, &p.worker_id, p.lease_epoch)?;
                 if p.message.run_id != p.run_id {
@@ -3683,11 +4339,18 @@ impl Dispatcher {
             }
             "worker.control_stream" => {
                 let p: WorkerControlStreamParams = parse_params(params)?;
+                enforce_worker_actor_binding(auth, &p.worker_id)?;
+                self.require_run_project_access(auth, &p.run_id, "poll worker control for run")?;
                 to_val(self.engine.worker_poll_control_signals(&p)?)
             }
             "worker.release" => {
                 let p: WorkerReleaseParams = parse_params(params)?;
-                let eng = self.engine_for_run(&p.run_id)?;
+                enforce_worker_actor_binding(auth, &p.worker_id)?;
+                let eng = self.engine_for_run_authorized(
+                    auth,
+                    &p.run_id,
+                    "release worker lease for run",
+                )?;
                 eng.worker_release(&p)?;
                 if let Ok(run) = eng.get_run(&p.run_id) {
                     self.publish_run_change(&run);
@@ -3730,11 +4393,15 @@ impl Dispatcher {
         auth: &AuthContext,
         params: &BlobPresignPutParams,
     ) -> Result<BlobPresignResult, ProtocolError> {
-        if params.max_bytes == 0 || params.max_bytes > MAX_LOCAL_BLOB_UPLOAD_BYTES {
+        let empty_blob_ok =
+            params.max_bytes == 0 && params.digest == yunta_domain::id::Digest::of_bytes(b"");
+        if (!empty_blob_ok && params.max_bytes == 0)
+            || params.max_bytes > MAX_LOCAL_BLOB_UPLOAD_BYTES
+        {
             return Err(ProtocolError::invalid(
                 "blob_size_limit",
                 format!(
-                    "blob upload size {} must be between 1 and {} bytes",
+                    "blob upload size {} must be between 1 and {} bytes (or 0 for the empty digest)",
                     params.max_bytes, MAX_LOCAL_BLOB_UPLOAD_BYTES
                 ),
             ));
@@ -3760,13 +4427,24 @@ impl Dispatcher {
                     "worker presign_put requires `lease_epoch`",
                 )
             })?;
+            enforce_worker_actor_binding(auth, worker_id)?;
+            self.require_run_project_access(auth, run_id, "presign blob upload for run")?;
             self.engine
                 .worker_verify_active_lease(run_id, worker_id, lease_epoch)?;
             self.engine
                 .record_worker_presigned_put(run_id, &params.digest)?;
         } else if let Some(ref run_id) = params.run_id {
+            self.require_run_project_access(auth, run_id, "presign blob upload for run")?;
             self.engine
                 .record_worker_presigned_put(run_id, &params.digest)?;
+        } else if let Some(scoped) = auth.project.as_deref() {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("project_scope_denied"),
+                format!(
+                    "token is scoped to project `{scoped}`; `blob.presign_put` requires a `run_id` belonging to `{scoped}`"
+                ),
+            ));
         }
 
         let ttl = params
@@ -3825,6 +4503,8 @@ impl Dispatcher {
                     "worker presign_get requires `lease_epoch`",
                 )
             })?;
+            enforce_worker_actor_binding(auth, worker_id)?;
+            self.require_run_project_access(auth, run_id, "presign blob download for run")?;
             self.engine
                 .worker_verify_active_lease(run_id, worker_id, lease_epoch)?;
             if !self
@@ -3837,6 +4517,27 @@ impl Dispatcher {
                     format!("blob `{}` is not scoped to run `{}`", params.digest, run_id),
                 ));
             }
+        } else if let Some(ref run_id) = params.run_id {
+            self.require_run_project_access(auth, run_id, "presign blob download for run")?;
+            if auth.project.is_some()
+                && !self
+                    .engine
+                    .is_object_scoped_to_run(run_id, &params.digest)?
+            {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("blob_scope_denied"),
+                    format!("blob `{}` is not scoped to run `{}`", params.digest, run_id),
+                ));
+            }
+        } else if let Some(scoped) = auth.project.as_deref() {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("project_scope_denied"),
+                format!(
+                    "token is scoped to project `{scoped}`; `blob.presign_get` requires a `run_id` belonging to `{scoped}`"
+                ),
+            ));
         }
 
         let ttl = params
@@ -4203,17 +4904,20 @@ impl Dispatcher {
         })
     }
 
-    /// Enforces `bridge_relay` delegated-actor rules on human-triggered mutations:
-    /// only `Role::BridgeRelay` may supply `delegated_actor`, and `Role::BridgeRelay`
-    /// cannot act as itself and must carry a `DelegatedActor` verified against
-    /// `policy.trusted_identity_mapping`, `identity_mappings`, and provider-namespaced
-    /// `delegated_approvals` replay prevention.
-    fn resolve_delegated_bridge_actor(
+    /// Validates `bridge_relay` delegated-actor rules on human-triggered mutations WITHOUT
+    /// consuming `webhook_event_id` yet: only `Role::BridgeRelay` may supply `delegated_actor`,
+    /// and `Role::BridgeRelay` cannot act as itself and must carry a `DelegatedActor` verified
+    /// against `policy.trusted_identity_mapping` and `identity_mappings`.
+    ///
+    /// Callers must validate target authorization, approver policy, and mutation preconditions
+    /// before calling [`Self::commit_delegated_approval_replay`] so invalid or unauthorized
+    /// requests never burn a `webhook_event_id`.
+    fn prepare_delegated_bridge_actor(
         &self,
         auth: &AuthContext,
         actor: Actor,
         delegated: Option<&DelegatedActor>,
-    ) -> Result<(Actor, String), ProtocolError> {
+    ) -> Result<(Actor, String, Option<DelegatedReplay>), ProtocolError> {
         if let Some(da) = delegated {
             if auth.role != yunta_protocol::methods::Role::BridgeRelay {
                 return Err(ProtocolError::new(
@@ -4255,17 +4959,11 @@ impl Dispatcher {
                     ),
                 ));
             };
-            let replay_key = format!("{}:{webhook_event_id}", provider.to_ascii_lowercase());
-            let first_seen = self
-                .engine
-                .record_delegated_approval_once(&replay_key, now_epoch_ms())?;
-            if !first_seen {
-                return Err(ProtocolError::conflict(
-                    "delegated_approval_replay",
-                    json!({ "webhook_event_id": webhook_event_id, "provider": provider }),
-                    "delegated bridge webhook event was already processed",
-                ));
-            }
+            let replay = DelegatedReplay {
+                provider: provider.to_string(),
+                webhook_event_id: webhook_event_id.to_string(),
+                replay_key: format!("{}:{webhook_event_id}", provider.to_ascii_lowercase()),
+            };
             return Ok((
                 Actor {
                     kind: ActorKind::Person,
@@ -4274,6 +4972,7 @@ impl Dispatcher {
                     relayed_by: Some(auth.actor_id.clone()),
                 },
                 oidc_subject,
+                Some(replay),
             ));
         }
         if auth.role == yunta_protocol::methods::Role::BridgeRelay {
@@ -4283,7 +4982,50 @@ impl Dispatcher {
                 "bridge_relay must supply `delegated_actor` and cannot approve or mutate runs as itself",
             ));
         }
-        Ok((actor, auth.actor_id.clone()))
+        Ok((actor, auth.actor_id.clone(), None))
+    }
+
+    fn check_delegated_replay_not_seen(
+        &self,
+        replay: Option<&DelegatedReplay>,
+    ) -> Result<(), ProtocolError> {
+        let Some(r) = replay else {
+            return Ok(());
+        };
+        if self.engine.has_delegated_approval(&r.replay_key)? {
+            return Err(ProtocolError::conflict(
+                "delegated_approval_replay",
+                json!({
+                    "webhook_event_id": r.webhook_event_id,
+                    "provider": r.provider,
+                }),
+                "delegated bridge webhook event was already processed",
+            ));
+        }
+        Ok(())
+    }
+
+    fn commit_delegated_approval_replay(
+        &self,
+        replay: Option<&DelegatedReplay>,
+    ) -> Result<(), ProtocolError> {
+        let Some(r) = replay else {
+            return Ok(());
+        };
+        let first_seen = self
+            .engine
+            .record_delegated_approval_once(&r.replay_key, now_epoch_ms())?;
+        if !first_seen {
+            return Err(ProtocolError::conflict(
+                "delegated_approval_replay",
+                json!({
+                    "webhook_event_id": r.webhook_event_id,
+                    "provider": r.provider,
+                }),
+                "delegated bridge webhook event was already processed",
+            ));
+        }
+        Ok(())
     }
 
     /// Resolves who started `run_id` from durable `run_starters`, falling back
@@ -4350,11 +5092,16 @@ impl Dispatcher {
                 engine.person_root(),
             )
         {
-            candidates.push((
-                "config.project.auto_models",
-                engine.project_root().join(".yunta/config.yaml"),
-                ".yunta/config.yaml".to_string(),
-            ));
+            if let Ok(safe_cfg) = yunta_engine::workflows::ensure_no_symlink_escape_under(
+                engine.project_root(),
+                &[".yunta", "config.yaml"],
+            ) {
+                candidates.push((
+                    "config.project.auto_models",
+                    safe_cfg,
+                    ".yunta/config.yaml".to_string(),
+                ));
+            }
         }
         if allow_person {
             let person_path = engine.person_root().join("config.yaml");
@@ -4754,6 +5501,7 @@ impl Dispatcher {
         }) {
             let notif = yunta_protocol::views::SubscriptionEvent::MergeQueueChanged {
                 topic: "merge_queue".to_string(),
+                project_id: project_id.map(str::to_string),
                 status,
             }
             .into_notification();
@@ -4771,7 +5519,7 @@ impl Dispatcher {
         action: &str,
     ) -> Result<(String, Arc<yunta_engine::engine::Engine>), ProtocolError> {
         if let Some(exp) = normalize_optional_project_id(project_id) {
-            enforce_auth_project_scope(auth, &exp, action)?;
+            require_project_access(auth, &exp, action)?;
             let eng = self.engine_for_project(&exp)?;
             *project_id = Some(exp.clone());
             Ok((exp, eng))
@@ -4797,7 +5545,7 @@ impl Dispatcher {
         else {
             return Err(ProtocolError::not_found("merge_queue_item", item_id));
         };
-        enforce_auth_project_scope(auth, &existing.project_id, action)?;
+        require_project_access(auth, &existing.project_id, action)?;
         Ok(existing)
     }
 
@@ -4893,7 +5641,7 @@ impl Dispatcher {
             .map_err(store_err)?
             .ok_or_else(|| ProtocolError::not_found("initiative", id))?;
 
-        // Enforce per-project `runner` authorization on every target stage project.
+        // Enforce per-project `runner` authorization and tenant project scope on every stage.
         if auth.role < yunta_protocol::methods::Role::Runner {
             return Err(ProtocolError::new(
                 ErrorCode::Forbidden,
@@ -4901,22 +5649,7 @@ impl Dispatcher {
                 "initiative.start requires at least `runner` role",
             ));
         }
-        if auth.role != yunta_protocol::methods::Role::Admin {
-            if let Some(ref allowed_project) = auth.project {
-                for stage in &spec.stages {
-                    if stage.project_id != *allowed_project {
-                        return Err(ProtocolError::new(
-                            ErrorCode::Forbidden,
-                            Some("initiative_project_forbidden"),
-                            format!(
-                                "caller scoped to project `{allowed_project}` is not authorized to start initiative stage `{}` in project `{}`",
-                                stage.id, stage.project_id
-                            ),
-                        ));
-                    }
-                }
-            }
-        }
+        require_initiative_spec_project_access(auth, &spec, "start initiative stage in project")?;
 
         for stage in &spec.stages {
             if !stage.after.is_empty() {
@@ -5455,6 +6188,182 @@ impl Dispatcher {
         Ok(self.active_default_engine())
     }
 
+    fn run_belongs_to_project(&self, run_id: &RunId, scoped: &str) -> bool {
+        if let Some(proj) = self.resolve_run_spend_project(run_id) {
+            return proj == scoped;
+        }
+        self.engine
+            .store_arc()
+            .get_run_status(run_id.as_str())
+            .ok()
+            .flatten()
+            .is_some()
+            && scoped == "default"
+    }
+
+    fn require_run_project_access(
+        &self,
+        auth: &AuthContext,
+        run_id: &RunId,
+        action: &str,
+    ) -> Result<(), ProtocolError> {
+        if auth.project.is_none() {
+            return Ok(());
+        }
+        self.ensure_run_exists(run_id)?;
+        let target_proj = self
+            .resolve_run_spend_project(run_id)
+            .unwrap_or_else(|| "default".to_string());
+        require_project_access(auth, &target_proj, action)
+    }
+
+    fn engine_for_run_authorized(
+        &self,
+        auth: &AuthContext,
+        run_id: &RunId,
+        action: &str,
+    ) -> Result<Arc<yunta_engine::engine::Engine>, ProtocolError> {
+        self.require_run_project_access(auth, run_id, action)?;
+        self.engine_for_run(run_id)
+    }
+
+    fn engine_for_run_with_availability_authorized(
+        &self,
+        auth: &AuthContext,
+        run_id: &RunId,
+        action: &str,
+    ) -> Result<(Arc<yunta_engine::engine::Engine>, bool), ProtocolError> {
+        self.require_run_project_access(auth, run_id, action)?;
+        self.engine_for_run_with_availability(run_id)
+    }
+
+    fn engine_for_run_store_backed_authorized(
+        &self,
+        auth: &AuthContext,
+        run_id: &RunId,
+        action: &str,
+    ) -> Result<Arc<yunta_engine::engine::Engine>, ProtocolError> {
+        self.require_run_project_access(auth, run_id, action)?;
+        self.engine_for_run_store_backed(run_id)
+    }
+
+    fn initiative_belongs_to_project(&self, initiative_id: &str, scoped: &str) -> bool {
+        let Ok(Some((spec, _))) = self.engine.store_arc().get_initiative(initiative_id) else {
+            return false;
+        };
+        !spec.stages.is_empty() && spec.stages.iter().all(|s| s.project_id == scoped)
+    }
+
+    fn require_initiative_id_project_access(
+        &self,
+        auth: &AuthContext,
+        initiative_id: &str,
+        action: &str,
+    ) -> Result<(), ProtocolError> {
+        if auth.project.is_none() {
+            return Ok(());
+        }
+        let (spec, _) = self
+            .engine
+            .store_arc()
+            .get_initiative(initiative_id)
+            .map_err(store_err)?
+            .ok_or_else(|| ProtocolError::not_found("initiative", initiative_id))?;
+        require_initiative_spec_project_access(auth, &spec, action)
+    }
+
+    fn authorize_subscription_project_scope(
+        &self,
+        auth: &AuthContext,
+        topic: &str,
+    ) -> Result<(), ProtocolError> {
+        let Some(scoped) = auth.project.as_deref() else {
+            return Ok(());
+        };
+        let raw_id = if let Some(rest) = topic
+            .strip_prefix("run:")
+            .and_then(|r| r.strip_suffix("/voice"))
+        {
+            Some(rest)
+        } else {
+            topic.strip_prefix("run:").filter(|r| !r.contains('/'))
+        };
+        if let Some(id_str) = raw_id {
+            let Ok(run_id) = RunId::parse(id_str) else {
+                return Err(ProtocolError::invalid(
+                    "invalid_run_id",
+                    format!("invalid run id `{id_str}` in subscription topic `{topic}`"),
+                ));
+            };
+            if !self.run_belongs_to_project(&run_id, scoped) {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("project_scope_denied"),
+                    format!(
+                        "token is scoped to project `{scoped}`; cannot subscribe to run `{run_id}`"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Filters a live subscription push notification against `subscribed` topics and
+    /// `auth.project` tenant boundaries so cross-project updates never leak over WebSockets
+    /// or Unix sockets.
+    #[must_use]
+    pub fn filter_notification_for_auth(
+        &self,
+        auth: &AuthContext,
+        subscribed: &HashSet<String>,
+        notif: RpcNotification,
+    ) -> Option<RpcNotification> {
+        if !notification_matches(subscribed, &notif) {
+            return None;
+        }
+        let Some(scoped) = auth.project.as_deref() else {
+            return Some(notif);
+        };
+        let event: yunta_protocol::views::SubscriptionEvent =
+            serde_json::from_value(notif.params.clone()).ok()?;
+        match event {
+            yunta_protocol::views::SubscriptionEvent::RunChanged { change, .. } => self
+                .run_belongs_to_project(&change.run_id, scoped)
+                .then_some(notif),
+            yunta_protocol::views::SubscriptionEvent::RunVoice { run_id, .. } => self
+                .run_belongs_to_project(&run_id, scoped)
+                .then_some(notif),
+            yunta_protocol::views::SubscriptionEvent::DecisionsChanged { run_id, .. } => self
+                .run_belongs_to_project(&run_id, scoped)
+                .then_some(notif),
+            yunta_protocol::views::SubscriptionEvent::MergeQueueChanged {
+                topic,
+                project_id,
+                mut status,
+            } => {
+                let owns_origin = project_id.as_deref() == Some(scoped);
+                let has_own = status.items.iter().any(|i| i.project_id == scoped);
+                if !owns_origin && !has_own {
+                    return None;
+                }
+                status.items.retain(|i| i.project_id == scoped);
+                Some(
+                    yunta_protocol::views::SubscriptionEvent::MergeQueueChanged {
+                        topic,
+                        project_id: Some(scoped.to_string()),
+                        status,
+                    }
+                    .into_notification(),
+                )
+            }
+            yunta_protocol::views::SubscriptionEvent::InitiativesChanged {
+                initiative_id, ..
+            } => self
+                .initiative_belongs_to_project(&initiative_id, scoped)
+                .then_some(notif),
+        }
+    }
+
     /// Resolves `(engine, repo_available)` for store-backed historical reads, stop, close,
     /// and cleanup. When the run's owning project directory has been removed or unregistered,
     /// returns `(self.engine, false)` so callers never mutate local git branches in the
@@ -5656,7 +6565,7 @@ fn broadcast_run_change(
     let mut emit_run = true;
     let mut emit_decisions = !open_decisions.is_empty() || force_decisions;
     if let Ok(mut tracker) = last_published_rev.lock() {
-        let prev = tracker.get(&run.id);
+        let prev = tracker.entries.get(&run.id);
         emit_run = prev.is_none_or(|p| p.run_rev < run.revision);
         let already_sent_decisions = prev.is_some_and(|p| {
             p.decisions_rev == Some(run.revision) && p.open_decisions == open_decisions
@@ -5675,14 +6584,21 @@ fn broadcast_run_change(
         } else {
             prev.and_then(|p| p.decisions_rev)
         };
-        tracker.insert(
+        tracker.next_seq = tracker.next_seq.saturating_add(1);
+        let order_seq = tracker.next_seq;
+        tracker.entries.insert(
             run.id.clone(),
             PublishedRunEntry {
                 run_rev: next_run_rev,
                 decisions_rev: next_decisions_rev,
                 open_decisions: open_decisions.clone(),
+                is_final: run.status.is_final(),
+                order_seq,
             },
         );
+        if run.status.is_final() {
+            tracker.evict_finished_if_over_cap();
+        }
     }
     if emit_run {
         let change = RunChange {
@@ -5737,9 +6653,11 @@ fn parse_params<T: DeserializeOwned>(val: Value) -> Result<T, ProtocolError> {
 }
 
 /// Builds initial snapshot notifications emitted right after a client subscribes
-/// to `run:<id>` or `run:<id>/voice` on either Unix sockets or WebSockets.
+/// to `run:<id>` or `run:<id>/voice` on either Unix sockets or WebSockets,
+/// enforcing `auth.project` tenant scope before returning any snapshot or voice frames.
 pub(crate) fn build_initial_subscription_frames(
     dispatcher: &Dispatcher,
+    auth: &AuthContext,
     sub: &SubscribeParams,
 ) -> Vec<RpcNotification> {
     let mut frames = Vec::new();
@@ -5749,6 +6667,13 @@ pub(crate) fn build_initial_subscription_frames(
         .and_then(|rest| rest.strip_suffix("/voice"))
     {
         if let Ok(run_id) = RunId::parse(raw_id) {
+            if auth
+                .project
+                .as_deref()
+                .is_some_and(|scoped| !dispatcher.run_belongs_to_project(&run_id, scoped))
+            {
+                return frames;
+            }
             for msg in dispatcher.voice().snapshot(&run_id) {
                 frames.push(
                     yunta_protocol::views::SubscriptionEvent::RunVoice {
@@ -5763,6 +6688,13 @@ pub(crate) fn build_initial_subscription_frames(
     } else if let Some(raw_id) = sub.topic.strip_prefix("run:") {
         if !raw_id.contains('/') {
             if let Ok(run_id) = RunId::parse(raw_id) {
+                if auth
+                    .project
+                    .as_deref()
+                    .is_some_and(|scoped| !dispatcher.run_belongs_to_project(&run_id, scoped))
+                {
+                    return frames;
+                }
                 let run_opt = dispatcher
                     .engine_for_run_store_backed(&run_id)
                     .ok()
@@ -5908,7 +6840,9 @@ fn normalize_optional_project_id(raw: &mut Option<String>) -> Option<String> {
     norm
 }
 
-fn enforce_auth_project_scope(
+/// Enforces tenant project isolation when `auth.project` is set, returning `Forbidden`
+/// (`project_scope_denied`) whenever `target_project` does not match the caller's bound project.
+fn require_project_access(
     auth: &AuthContext,
     target_project: &str,
     action: &str,
@@ -5923,6 +6857,36 @@ fn enforce_auth_project_scope(
                 ),
             ));
         }
+    }
+    Ok(())
+}
+
+fn require_initiative_spec_project_access(
+    auth: &AuthContext,
+    spec: &yunta_domain::initiative::InitiativeSpec,
+    action: &str,
+) -> Result<(), ProtocolError> {
+    if auth.project.is_none() {
+        return Ok(());
+    }
+    for stage in &spec.stages {
+        require_project_access(auth, &stage.project_id, action)?;
+    }
+    Ok(())
+}
+
+/// Ensures `Role::Worker` callers can only register, heartbeat, claim, stream, or release
+/// using the exact `worker_id` bound to their authenticated token identity (`auth.actor_id`).
+fn enforce_worker_actor_binding(auth: &AuthContext, worker_id: &str) -> Result<(), ProtocolError> {
+    if auth.role == yunta_protocol::methods::Role::Worker && worker_id.trim() != auth.actor_id {
+        return Err(ProtocolError::new(
+            ErrorCode::Forbidden,
+            Some("worker_id_mismatch"),
+            format!(
+                "worker token `{}` cannot act as worker_id `{worker_id}`",
+                auth.actor_id
+            ),
+        ));
     }
     Ok(())
 }

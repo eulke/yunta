@@ -1747,11 +1747,21 @@ pub(crate) async fn run_confined_session(
                     std::process::id()
                 ))
             };
-            let tool_server = RunToolServer::bind_with_inline_limit(
+            let run_digests = engine.run_blob_digests(&inv.run_id);
+            let store_for_read = engine.store_arc();
+            let run_id_for_read = inv.run_id.to_string();
+            let is_run_blob: crate::tools::RunBlobScopeFn = Arc::new(move |digest| {
+                store_for_read
+                    .is_object_scoped_to_run(&run_id_for_read, digest)
+                    .unwrap_or(false)
+            });
+            let tool_server = RunToolServer::bind_scoped(
                 &tool_sock,
                 allowed_tools,
                 handler,
                 Arc::clone(engine.blobs()),
+                run_digests,
+                Some(is_run_blob),
                 max_object_bytes,
                 effective_inline_limit(&inv.state.config),
             )
@@ -1855,6 +1865,18 @@ pub(crate) async fn run_confined_session(
             let proxy_ep = proxy.as_ref().map(|p| p.endpoint().clone());
 
             let helper_bin = super::confinement::resolve_helper_binary();
+            let mut effective_declaration = runner.declaration.clone();
+            if gateway_cred.is_some() {
+                // In key-through-gateway mode, strip macOS Keychain access from the provider
+                // declaration so `~/Library/Keychains` remains strictly unreadable.
+                let is_keychain_path = |p: &String| {
+                    p == "Library/Keychains" || p == "Library/Preferences/com.apple.security.plist"
+                };
+                effective_declaration
+                    .readable
+                    .retain(|p| !is_keychain_path(p));
+                effective_declaration.state.retain(|p| !is_keychain_path(p));
+            }
             let mut confinement = build_session_confinement(&SessionConfinementInput {
                 tree: &inv.tree,
                 project_root: engine.project_root(),
@@ -1866,7 +1888,7 @@ pub(crate) async fn run_confined_session(
                 writable_tree: writes_tree,
                 approved_judge_paths: &inv.approved_judge_paths,
                 spec_protected_files: &inv.spec_protected_files,
-                declaration: &runner.declaration,
+                declaration: &effective_declaration,
                 config: &inv.state.config,
                 provider_env: &runner.provider_env,
                 secrets: &resolved_secrets,

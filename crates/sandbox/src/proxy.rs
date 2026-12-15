@@ -397,11 +397,10 @@ async fn handle_proxy_request(
     };
 
     let normalized_host = target.host.trim().trim_end_matches('.').to_string();
-    let is_denied = cfg.denied_hosts.iter().any(|d| {
-        d.trim()
-            .trim_end_matches('.')
-            .eq_ignore_ascii_case(&normalized_host)
-    });
+    let is_denied = cfg
+        .denied_hosts
+        .iter()
+        .any(|d| yunta_domain::policy::host_matches_deny_pattern(&normalized_host, d));
     if is_denied {
         record_denied(&stats);
         return text_response(

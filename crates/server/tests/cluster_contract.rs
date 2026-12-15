@@ -178,17 +178,40 @@ async fn worker_fencing_checkpoint_recovery_and_dispatch_overhead_budget() {
         .await
         .unwrap();
 
-    // Connect 2 real standalone `yunta-worker` instances with Role::Worker tokens!
+    // Connect 2 real standalone `yunta-worker` instances with per-worker bound Role::Worker tokens!
     let wid_a = yunta_domain::id::WorkerId::from_parts(1_740_000_000_000, 1)
         .as_str()
         .to_string();
     let wid_b = yunta_domain::id::WorkerId::from_parts(1_740_000_000_000, 2)
         .as_str()
         .to_string();
+    let _ = worker_tok;
+    let tok_a = dispatcher
+        .tokens()
+        .create(&TokenCreateParams {
+            name: wid_a.clone(),
+            role: Role::Worker,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+    let tok_b = dispatcher
+        .tokens()
+        .create(&TokenCreateParams {
+            name: wid_b.clone(),
+            role: Role::Worker,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
     let (mut w1, node1) = WorkerRunner::connect_and_register(WorkerConfig {
         worker_id: wid_a.clone(),
         control_plane_endpoint: endpoint.clone(),
-        worker_token: worker_tok.clone(),
+        worker_token: tok_a,
         capabilities: WorkerCapabilities {
             pool: "linux-default".into(),
             os: "linux".into(),
@@ -202,7 +225,7 @@ async fn worker_fencing_checkpoint_recovery_and_dispatch_overhead_budget() {
     let (mut w2, node2) = WorkerRunner::connect_and_register(WorkerConfig {
         worker_id: wid_b.clone(),
         control_plane_endpoint: endpoint.clone(),
-        worker_token: worker_tok,
+        worker_token: tok_b,
         capabilities: WorkerCapabilities {
             pool: "linux-default".into(),
             os: "linux".into(),

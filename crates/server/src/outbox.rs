@@ -26,8 +26,8 @@ use zeroize::Zeroizing;
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Callback building the active [`SecretRedactor`] applied to every outbound webhook payload.
-pub type RedactorFn = Arc<dyn Fn() -> SecretRedactor + Send + Sync>;
+/// Callback returning the cached active [`SecretRedactor`] applied to every outbound webhook payload.
+pub type RedactorFn = Arc<dyn Fn() -> Arc<SecretRedactor> + Send + Sync>;
 
 /// Named cursor stream for global outward public events (`events.since` / `events.ack`).
 const PUBLIC_EVENTS_STREAM: &str = "public_events";
@@ -171,12 +171,12 @@ impl OutboxHub {
         }
     }
 
-    fn active_redactor(&self) -> SecretRedactor {
+    fn active_redactor(&self) -> Arc<SecretRedactor> {
         self.redactor_fn
             .lock()
             .ok()
             .and_then(|g| g.clone())
-            .map_or_else(SecretRedactor::default, |f| f())
+            .map_or_else(|| Arc::new(SecretRedactor::default()), |f| f())
     }
 
     /// Returns `true` (all outbox hubs persist durably to a [`ControlStore`]).
@@ -227,44 +227,116 @@ impl OutboxHub {
 
     /// Reads a page of public events after `params.since` or the cursor saved for `params.reader`.
     pub fn since(&self, params: &EventsSinceParams) -> Result<EventsSincePage, ProtocolError> {
-        let limit = params.limit.unwrap_or(DEFAULT_EVENTS_PAGE_LIMIT).max(1);
+        self.since_for_project_filtered(params, None, |_| true)
+    }
+
+    /// Reads a page of public events filtered by `include_run`, isolating persisted `reader`
+    /// cursors in a dedicated per-project stream namespace when `project_scope` is `Some`.
+    pub fn since_for_project_filtered<F>(
+        &self,
+        params: &EventsSinceParams,
+        project_scope: Option<&str>,
+        include_run: F,
+    ) -> Result<EventsSincePage, ProtocolError>
+    where
+        F: Fn(&RunId) -> bool,
+    {
+        /// Hard upper bound on events returned per `events.since` page to prevent allocation DoS.
+        const MAX_EVENTS_PAGE_LIMIT: usize = 1_000;
+        /// Multiplier bounding scanned outbox rows per filtered `events.since` page.
+        const FILTERED_SCAN_MULTIPLIER: usize = 20;
+        /// Floor on scanned outbox rows per filtered `events.since` page for small limits.
+        const MIN_FILTERED_SCAN_ROWS: usize = 500;
+
+        let limit = params
+            .limit
+            .unwrap_or(DEFAULT_EVENTS_PAGE_LIMIT)
+            .clamp(1, MAX_EVENTS_PAGE_LIMIT);
+        let max_scan = limit
+            .saturating_mul(FILTERED_SCAN_MULTIPLIER)
+            .max(MIN_FILTERED_SCAN_ROWS);
+        let cursor_stream = cursor_stream_for_project(project_scope);
         let start_after = if let Some(c) = params.since {
             c
         } else if let Some(reader) = &params.reader {
             self.store
-                .get_cursor(PUBLIC_EVENTS_STREAM, reader)
+                .get_cursor(&cursor_stream, reader)
                 .map_err(store_err)?
         } else {
             0
         };
-        let rows = self
-            .store
-            .list_public_event_records_since(start_after, limit)
-            .map_err(store_err)?;
-        let mut items = Vec::with_capacity(rows.len());
-        for row in rows {
-            let run_id = RunId::parse(&row.run_id).unwrap_or_else(|_| RunId::example());
-            let mut payload: serde_json::Value =
-                serde_json::from_str(&row.body_json).unwrap_or_else(|_| serde_json::json!({}));
-            mirror_decision_id_field(&mut payload);
-            items.push(PublicEventRecord {
-                position: row.position,
-                kind: row.kind,
-                run_id,
-                payload,
-            });
+        let mut items = Vec::new();
+        let mut cursor = start_after;
+        let mut scanned: usize = 0;
+        let mut run_cache: std::collections::BTreeMap<RunId, bool> =
+            std::collections::BTreeMap::new();
+        while scanned < max_scan {
+            let remaining = max_scan.saturating_sub(scanned);
+            let fetch_limit = limit.min(remaining).max(1);
+            let rows = self
+                .store
+                .list_public_event_records_since(cursor, fetch_limit)
+                .map_err(store_err)?;
+            if rows.is_empty() {
+                break;
+            }
+            let batch_len = rows.len();
+            for row in rows {
+                scanned = scanned.saturating_add(1);
+                cursor = row.position;
+                let run_id = RunId::parse(&row.run_id).unwrap_or_else(|_| RunId::example());
+                let allowed = if let Some(&cached) = run_cache.get(&run_id) {
+                    cached
+                } else {
+                    let decision = include_run(&run_id);
+                    run_cache.insert(run_id.clone(), decision);
+                    decision
+                };
+                if !allowed {
+                    continue;
+                }
+                let mut payload: serde_json::Value =
+                    serde_json::from_str(&row.body_json).unwrap_or_else(|_| serde_json::json!({}));
+                mirror_decision_id_field(&mut payload);
+                items.push(PublicEventRecord {
+                    position: row.position,
+                    kind: row.kind,
+                    run_id,
+                    payload,
+                });
+                if items.len() >= limit {
+                    return Ok(EventsSincePage {
+                        events: items,
+                        next_cursor: cursor,
+                    });
+                }
+            }
+            if batch_len < fetch_limit {
+                break;
+            }
         }
-        let next_cursor = items.last().map_or(start_after, |e| e.position);
         Ok(EventsSincePage {
             events: items,
-            next_cursor,
+            next_cursor: cursor,
         })
     }
 
     /// Persists the acknowledged cursor for `reader`.
     pub fn ack(&self, reader: &str, cursor: u64) -> Result<(), ProtocolError> {
+        self.ack_for_project(None, reader, cursor)
+    }
+
+    /// Persists the acknowledged cursor for `reader` inside an isolated stream namespace
+    /// when `project_scope` is `Some`, preventing cross-tenant cursor collisions.
+    pub fn ack_for_project(
+        &self,
+        project_scope: Option<&str>,
+        reader: &str,
+        cursor: u64,
+    ) -> Result<(), ProtocolError> {
+        let cursor_stream = cursor_stream_for_project(project_scope);
         self.store
-            .set_cursor(PUBLIC_EVENTS_STREAM, reader, cursor)
+            .set_cursor(&cursor_stream, reader, cursor)
             .map_err(store_err)?;
         Ok(())
     }
@@ -604,6 +676,15 @@ pub fn build_webhook_http_client(
 pub fn validate_webhook_worker_config(cfg: &WebhookWorkerConfig) -> Result<(), ProtocolError> {
     let _client = build_webhook_http_client(cfg)?;
     Ok(())
+}
+
+fn cursor_stream_for_project(project_scope: Option<&str>) -> std::borrow::Cow<'static, str> {
+    match project_scope {
+        Some(project) => {
+            std::borrow::Cow::Owned(format!("{PUBLIC_EVENTS_STREAM}:project:{project}"))
+        }
+        None => std::borrow::Cow::Borrowed(PUBLIC_EVENTS_STREAM),
+    }
 }
 
 fn current_epoch_ms() -> i64 {

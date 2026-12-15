@@ -289,6 +289,17 @@ fn read_config_layer_raw(path: &Path) -> ConfigLayerRawRead {
     }
 }
 
+fn read_project_config_layer_raw(project_root: &Path) -> ConfigLayerRawRead {
+    if !project_root.exists() {
+        return ConfigLayerRawRead::Absent;
+    }
+    match crate::workflows::ensure_no_symlink_escape_under(project_root, &[".yunta", "config.yaml"])
+    {
+        Ok(safe_path) => read_config_layer_raw(&safe_path),
+        Err(err) => ConfigLayerRawRead::IoError(err.fix),
+    }
+}
+
 fn parse_config_layer_raw(
     raw_read: &ConfigLayerRawRead,
     path: PathBuf,
@@ -388,10 +399,22 @@ pub fn project_yunta_collides_with_person(project_root: &Path, person_root: &Pat
     canon_proj_yunta == canon_person
 }
 
-fn load_config_layers(spec: &[(PathBuf, ConfigScope)], log_context: &str) -> Config {
+fn load_config_layers(
+    spec: &[(PathBuf, ConfigScope)],
+    project_root: Option<&Path>,
+    log_context: &str,
+) -> Config {
     let mut layers = Vec::new();
     for (path, scope) in spec {
-        let raw_read = read_config_layer_raw(path);
+        let raw_read = if *scope == ConfigScope::Project {
+            if let Some(root) = project_root {
+                read_project_config_layer_raw(root)
+            } else {
+                read_config_layer_raw(path)
+            }
+        } else {
+            read_config_layer_raw(path)
+        };
         let (state, parsed) = parse_config_layer_raw(&raw_read, path.clone(), *scope);
         match state {
             ConfigLayerLoadState::Loaded { .. } => {
@@ -432,6 +455,7 @@ pub fn load_trusted_machine_person_config(machine_path: &Path, person_root: &Pat
             (machine_path.to_path_buf(), ConfigScope::Machine),
             (person_root.join("config.yaml"), ConfigScope::Person),
         ],
+        None,
         "in trusted scope",
     )
 }
@@ -453,7 +477,7 @@ pub fn load_effective_config_with_machine_path(
             ConfigScope::Project,
         ));
     }
-    load_config_layers(&spec, "during daemon startup")
+    load_config_layers(&spec, Some(project_root), "during daemon startup")
 }
 
 /// Pre-resolved ingestion routing decision passed from a dispatcher into
@@ -1387,13 +1411,20 @@ impl Engine {
         &self.forge
     }
 
-    /// Returns the raw project configuration YAML text (empty when no config file exists or
-    /// when `project_root` is `/` or collides with `person_root`).
+    /// Returns the raw project configuration YAML text (empty when no config file exists,
+    /// when `.yunta/config.yaml` traverses a symlink, or when `project_root` is `/` or
+    /// collides with `person_root`).
     pub fn raw_config_text(&self) -> String {
         if crate::workflows::is_unsafe_implicit_init_root(&self.project_root, &self.person_root) {
             return String::new();
         }
-        std::fs::read_to_string(self.project_root.join(".yunta/config.yaml")).unwrap_or_default()
+        let Ok(safe_path) = crate::workflows::ensure_no_symlink_escape_under(
+            &self.project_root,
+            &[".yunta", "config.yaml"],
+        ) else {
+            return String::new();
+        };
+        std::fs::read_to_string(safe_path).unwrap_or_default()
     }
 
     /// Returns the shared event store handle for server-managed durable tables.
@@ -1540,6 +1571,15 @@ impl Engine {
         &self,
         policy: Option<&OrgPolicy>,
     ) -> Result<MetricsSummaryView, ProtocolError> {
+        self.metrics_summary_for_project(policy, None)
+    }
+
+    /// Computes four-quadrant metrics optionally scoped to a single tenant `project_filter`.
+    pub fn metrics_summary_for_project(
+        &self,
+        policy: Option<&OrgPolicy>,
+        project_filter: Option<&str>,
+    ) -> Result<MetricsSummaryView, ProtocolError> {
         if policy.is_some_and(|p| !p.metrics_allowed) {
             return Err(ProtocolError::refused(
                 "feature_disabled",
@@ -1554,7 +1594,9 @@ impl Engine {
             ));
         }
         let store = &*self.store;
-        let raw = store.compute_metrics_summary().map_err(store_err)?;
+        let raw = store
+            .compute_metrics_summary_for_project(project_filter)
+            .map_err(store_err)?;
         let denied = policy
             .map(|p| p.metrics_groups_deny.as_slice())
             .unwrap_or(&[]);
@@ -1566,6 +1608,15 @@ impl Engine {
     pub fn metrics_flaky(
         &self,
         policy: Option<&OrgPolicy>,
+    ) -> Result<MetricsFlakyResult, ProtocolError> {
+        self.metrics_flaky_for_project(policy, None)
+    }
+
+    /// Lists flaky test observations optionally scoped to a single tenant `project_filter`.
+    pub fn metrics_flaky_for_project(
+        &self,
+        policy: Option<&OrgPolicy>,
+        project_filter: Option<&str>,
     ) -> Result<MetricsFlakyResult, ProtocolError> {
         if policy.is_some_and(|p| !p.metrics_allowed) {
             return Err(ProtocolError::refused(
@@ -1587,7 +1638,10 @@ impl Engine {
             ));
         }
         let store = &*self.store;
-        let tests = store.list_flaky_tests().map_err(store_err)?;
+        let mut tests = store.list_flaky_tests().map_err(store_err)?;
+        if let Some(proj) = project_filter {
+            tests.retain(|t| t.project_id == proj);
+        }
         Ok(MetricsFlakyResult { tests })
     }
 
@@ -1727,7 +1781,16 @@ impl Engine {
         &self,
         policy: Option<&OrgPolicy>,
     ) -> Result<MetricsExportResult, ProtocolError> {
-        let summary = self.metrics_summary(policy)?;
+        self.metrics_export_for_project(policy, None)
+    }
+
+    /// Exports OpenMetrics exposition text + four-quadrant JSON summary optionally scoped to one project.
+    pub fn metrics_export_for_project(
+        &self,
+        policy: Option<&OrgPolicy>,
+        project_filter: Option<&str>,
+    ) -> Result<MetricsExportResult, ProtocolError> {
+        let summary = self.metrics_summary_for_project(policy, project_filter)?;
         let mut registry = prometheus_client::registry::Registry::default();
         Self::register_factory_openmetrics(&mut registry, &summary);
         let mut prom = String::new();
@@ -1761,7 +1824,7 @@ impl Engine {
     /// Appends one learning signal respecting `policy.learning_allowed` and `actor_attribution_ceiling`.
     pub fn record_learning_signal(
         &self,
-        mut signal: LearningSignal,
+        signal: LearningSignal,
         policy: Option<&OrgPolicy>,
     ) -> Result<u64, ProtocolError> {
         if policy.is_some_and(|p| !p.learning_allowed) {
@@ -1773,9 +1836,7 @@ impl Engine {
         let ceiling = policy.map_or(ActorAttributionCeiling::None, |p| {
             p.actor_attribution_ceiling
         });
-        if ceiling == ActorAttributionCeiling::None {
-            signal.actor_id = None;
-        }
+        let signal = crate::learning::apply_attribution_ceiling(signal, ceiling);
         let store = &*self.store;
         store.record_learning_signal(&signal).map_err(store_err)
     }
@@ -1786,16 +1847,36 @@ impl Engine {
         params: &LearningSignalsParams,
         policy: Option<&OrgPolicy>,
     ) -> Result<LearningSignalsResult, ProtocolError> {
+        self.learning_signals_for_project(params, policy, None)
+    }
+
+    /// Lists persisted learning signals optionally scoped to a single tenant `project_filter`,
+    /// enforcing `policy.actor_attribution_ceiling` on read as well as write.
+    pub fn learning_signals_for_project(
+        &self,
+        params: &LearningSignalsParams,
+        policy: Option<&OrgPolicy>,
+        project_filter: Option<&str>,
+    ) -> Result<LearningSignalsResult, ProtocolError> {
         if policy.is_some_and(|p| !p.learning_allowed) {
             return Err(ProtocolError::refused(
                 "feature_disabled",
                 "learning loop is disabled by organization policy",
             ));
         }
+        let ceiling = policy.map_or(ActorAttributionCeiling::None, |p| {
+            p.actor_attribution_ceiling
+        });
         let store = &*self.store;
-        let signals = store
-            .list_learning_signals(params.since_seq.unwrap_or(0), params.limit.unwrap_or(200))
+        let since_seq = params.since_seq.unwrap_or(0);
+        let limit = params.limit.unwrap_or(200);
+        let raw_signals = store
+            .list_learning_signals_for_project(project_filter, since_seq, limit)
             .map_err(store_err)?;
+        let signals: Vec<LearningSignal> = raw_signals
+            .into_iter()
+            .map(|s| crate::learning::apply_attribution_ceiling(s, ceiling))
+            .collect();
         let clusters = cluster_learning_signals(
             &signals,
             DEFAULT_LEARNING_MIN_CLUSTER_RUNS,
@@ -2046,6 +2127,14 @@ impl Engine {
         let store = &*self.store;
         store
             .resolve_identity_mapping(provider, external_account_id)
+            .map_err(store_err)
+    }
+
+    /// Returns `true` when `webhook_event_id` has already been recorded in `delegated_approvals`.
+    pub fn has_delegated_approval(&self, webhook_event_id: &str) -> Result<bool, ProtocolError> {
+        let store = &*self.store;
+        store
+            .has_delegated_approval(webhook_event_id)
             .map_err(store_err)
     }
 
@@ -2559,7 +2648,7 @@ impl Engine {
         }
 
         // Enforce pack signature policy across both project and global packs when enabled.
-        self.enforce_packs_require_signature(policy)?;
+        self.enforce_packs_require_signature(effective_policy.as_ref())?;
 
         // Compute frozen effective adoption level for this project/workflow.
         let pack_key = if wf_name_raw.contains('/') {
@@ -2574,7 +2663,7 @@ impl Engine {
             project_id.clone(),
             pack_key,
             config_level,
-            policy,
+            effective_policy.as_ref(),
         )?;
 
         // Resolve workflow source and validate untrusted-input & organization policy rules
@@ -2608,13 +2697,15 @@ impl Engine {
         }
         let mut gated_untrusted = false;
         if env.content_trust == ContentTrust::ExternalUntrusted {
-            let mode = policy.map_or(UntrustedMode::GateBeforeAnyAgent, |p| p.untrusted_mode);
+            let mode = effective_policy
+                .as_ref()
+                .map_or(UntrustedMode::GateBeforeAnyAgent, |p| p.untrusted_mode);
             match mode {
                 UntrustedMode::GateBeforeAnyAgent => {
                     gated_untrusted = true;
                 }
                 UntrustedMode::UntrustedSafeWorkflow => {
-                    if let Some(org) = policy {
+                    if let Some(org) = effective_policy.as_ref() {
                         if !org.untrusted_allowed_workflows.is_empty()
                             && !org
                                 .untrusted_allowed_workflows
@@ -2894,7 +2985,7 @@ impl Engine {
         ) {
             ConfigLayerRawRead::Absent
         } else {
-            read_config_layer_raw(&project_path)
+            read_project_config_layer_raw(&self.project_root)
         };
 
         if let Ok(guard) = self.config_cache.lock() {
@@ -4200,9 +4291,35 @@ impl Engine {
                 "pass a command after `--`",
             ));
         };
+        let cfg = self.load_config();
+        let active_policy = self.active_policy();
+        if let Some(ref org) = active_policy {
+            if org.sandbox_external_forbid && self.external_sandbox {
+                return Err(ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("policy_sandbox_external"),
+                    "organization policy forbids running on a machine declaring `sandbox: external`",
+                ));
+            }
+            for req_guard in &org.guards_required {
+                let in_guards = cfg.guards.iter().any(|g| g.as_str() == req_guard.as_str());
+                let in_cmds = cfg
+                    .commands
+                    .keys()
+                    .any(|k| k.as_str() == req_guard.as_str());
+                if !in_guards || !in_cmds {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Refused,
+                        Some("policy_guards_required"),
+                        format!(
+                            "organization policy requires guard `{req_guard}` to be declared in `guards:` and `commands:`"
+                        ),
+                    ));
+                }
+            }
+        }
         let sess_dir = self.data_dir.join("box-run");
         tokio::fs::create_dir_all(&sess_dir).await.map_err(io_err)?;
-        let cfg = self.load_config();
         let conf = crate::exec_loop::confinement::build_command_confinement(
             &crate::exec_loop::confinement::CommandConfinementInput {
                 tree: &self.project_root,
@@ -4220,8 +4337,7 @@ impl Engine {
             },
         )
         .map_err(io_err)?;
-        let redaction_patterns = self
-            .active_policy()
+        let redaction_patterns = active_policy
             .map(|p| p.redaction_patterns)
             .unwrap_or_default();
         let redactor = SecretRedactor::with_patterns(std::iter::empty(), &redaction_patterns);
@@ -4256,6 +4372,112 @@ impl Engine {
         actor: Actor,
     ) -> Result<DecisionView, ProtocolError> {
         self.note_decision_batch(std::slice::from_ref(params), actor)
+    }
+
+    /// Validates all preconditions for a batch of gate notes without mutating state or blobs,
+    /// used before consuming single-use delegated bridge replay keys.
+    pub fn validate_note_decision_batch(
+        &self,
+        notes: &[DecisionNoteParams],
+    ) -> Result<(), ProtocolError> {
+        let Some(first) = notes.first() else {
+            return Err(ProtocolError::invalid(
+                "empty_note_batch",
+                "at least one note is required",
+            ));
+        };
+        for note in notes.iter().skip(1) {
+            if note.run_id != first.run_id || note.decision_id != first.decision_id {
+                return Err(ProtocolError::invalid(
+                    "mixed_note_batch",
+                    "all notes in an atomic batch must target the same run and decision",
+                ));
+            }
+        }
+        let events = self.events_for_run(&first.run_id)?;
+        let mut state = RunState::default();
+        let mut ever_opened = false;
+        for ev in &events {
+            if matches!(
+                &ev.body,
+                EventBody::DecisionOpened { decision, .. } if decision == &first.decision_id
+            ) {
+                ever_opened = true;
+            }
+            state = fold(state, ev);
+        }
+        if !ever_opened {
+            return Err(ProtocolError::not_found(
+                "decision",
+                first.decision_id.as_str(),
+            ));
+        }
+        if state.status.is_final() {
+            return Err(ProtocolError::refused(
+                "run_closed",
+                "cannot leave a note on a finished or closed run",
+            ));
+        }
+        let Some(open_dec) = state.open_decisions.get(&first.decision_id) else {
+            return Err(ProtocolError::refused(
+                "decision_not_open",
+                "notes are accepted only on open gate decisions",
+            ));
+        };
+        if open_dec.kind != DecisionKind::Gate {
+            return Err(ProtocolError::refused(
+                "not_a_gate",
+                "notes are accepted only on `gate` decisions",
+            ));
+        }
+        let wf = self.workflow_for_run(&first.run_id);
+        let mut shown_count: usize = 0;
+        if let Some(w) = &wf {
+            if let Ok(nid) = NodeId::parse(open_dec.node.as_str()) {
+                if let Some(n) = w.nodes.get(&nid) {
+                    if let NodeKind::Gate(g) = &n.kind {
+                        if g.external.is_some() {
+                            return Err(ProtocolError::refused(
+                                "external_gate_no_notes",
+                                "external gates do not accept notes; comment on the pull request instead",
+                            ));
+                        }
+                        shown_count = g.shows.len();
+                    }
+                }
+            }
+        }
+        let current_view = project_decision_view(
+            &first.run_id,
+            &first.decision_id,
+            &events,
+            wf.as_ref(),
+            self.blobs.as_ref(),
+        )?;
+        let diff_files = decision_diff_files(&first.decision_id, &events, self.blobs.as_ref());
+        let finding_ids: Vec<&str> = current_view
+            .findings
+            .iter()
+            .map(|f| f.id.as_str())
+            .collect();
+        for params in notes {
+            crate::notes::validate_part_exists_in_decision(
+                &params.part,
+                current_view.plan.as_ref(),
+                &current_view.proof_files,
+                &diff_files,
+                Some(&finding_ids),
+                Some(shown_count),
+            )?;
+            let _extracted = extract_passage(
+                &params.part,
+                params.passage,
+                current_view.plan.as_ref(),
+                &current_view.proof_files,
+                &diff_files,
+            )?;
+        }
+        Ok(())
     }
 
     /// Validates and commits a batch of notes on one open non-external `gate` decision
@@ -4984,13 +5206,30 @@ impl Engine {
     /// suffix) to a unique [`RunId`], failing closed with `ambiguous_run_id` listing every
     /// matching full ULID whenever more than one run matches.
     pub fn resolve_run_ref(&self, run_ref: &RunRef) -> Result<RunId, ProtocolError> {
+        self.resolve_run_ref_filtered(run_ref, |_| true)
+    }
+
+    /// Resolves a user-facing [`RunRef`] restricted to runs approved by `allow_run`,
+    /// preventing cross-tenant suffix enumeration or foreign `RunId` disclosure in
+    /// `ambiguous_run_id` errors.
+    pub fn resolve_run_ref_filtered<F>(
+        &self,
+        run_ref: &RunRef,
+        allow_run: F,
+    ) -> Result<RunId, ProtocolError>
+    where
+        F: Fn(&RunId) -> bool,
+    {
         if let Some(full) = run_ref.as_full_run_id() {
             return Ok(full);
         }
-        let candidates = self
+        let candidates: Vec<RunId> = self
             .store
             .find_run_ids_by_suffix(run_ref)
-            .map_err(store_err)?;
+            .map_err(store_err)?
+            .into_iter()
+            .filter(|id| allow_run(id))
+            .collect();
         match run_ref.resolve_unique(candidates) {
             RunRefMatch::Unique(id) => Ok(id),
             RunRefMatch::NotFound => Err(ProtocolError::not_found("run", run_ref.as_str())),
@@ -5211,6 +5450,103 @@ impl Engine {
         Ok(state)
     }
 
+    /// Validates that `run_id` exists and is not already in a final state before consuming
+    /// a delegated bridge replay key for `run.stop` or `run.close`.
+    pub fn validate_stop_or_close_run(
+        &self,
+        run_id: &RunId,
+        action: &str,
+    ) -> Result<(), ProtocolError> {
+        let state = self.load_existing_run_state(run_id)?;
+        if state.status.is_final() {
+            return Err(ProtocolError::refused(
+                "run_already_final",
+                format!(
+                    "run `{run_id}` is already `{}` and cannot be {action}",
+                    state.status.as_str()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates policy, pack signatures, runner override, and token cap ceilings before
+    /// consuming a delegated bridge replay key for `run.resume`.
+    pub fn validate_resume_run(&self, params: &RunResumeParams) -> Result<(), ProtocolError> {
+        let state = self.load_existing_run_state(&params.run_id)?;
+        if let Some(org) = self.active_policy() {
+            self.enforce_packs_require_signature(Some(&org))?;
+            let allow_person = !self.is_remote_mode();
+            let wf = if let Some(cached) = self.workflow_for_run(&params.run_id) {
+                cached
+            } else {
+                let wf_name = state
+                    .workflow
+                    .as_ref()
+                    .ok_or_else(|| ProtocolError::not_found("workflow", params.run_id.as_str()))?;
+                self.workflows
+                    .get_with_path_scoped(wf_name.as_str(), None, allow_person)?
+                    .1
+            };
+            validate_policy_for_run(
+                &wf,
+                &state.config,
+                &self.workflows,
+                allow_person,
+                self.external_sandbox,
+                &org,
+            )?;
+            if let Some(ref ovr) = params.runner_override {
+                validate_runner_override_against_policy(ovr.as_str(), &state.config, &org)?;
+            }
+        }
+        if let Some(amount) = params.grant_tokens {
+            self.enforce_org_token_cap_for_grant(&params.run_id, amount)?;
+        }
+        Ok(())
+    }
+
+    /// Validates cap name, run existence, and organization token cap ceiling before
+    /// consuming a delegated bridge replay key for `run.grant`.
+    pub fn validate_grant_run(&self, params: &RunGrantParams) -> Result<(), ProtocolError> {
+        let cap = match params.cap.as_str() {
+            "tokens" => CapKind::Tokens,
+            "visits" => CapKind::Visits,
+            "wall_time" => CapKind::WallTime,
+            other => {
+                return Err(ProtocolError::invalid(
+                    "unknown_cap",
+                    format!("unknown cap `{other}`; expected `tokens`, `visits`, or `wall_time`"),
+                ));
+            }
+        };
+        let _state = self.load_existing_run_state(&params.run_id)?;
+        if cap == CapKind::Tokens {
+            self.enforce_org_token_cap_for_grant(&params.run_id, params.amount)?;
+        }
+        Ok(())
+    }
+
+    /// Validates that `params.run_id` exists and is not already in a final state before
+    /// consuming a delegated bridge replay key for `session.steer` or `session.interrupt`.
+    pub fn validate_steer_session(
+        &self,
+        params: &SessionMessageParams,
+    ) -> Result<(), ProtocolError> {
+        let state = self.load_existing_run_state(&params.run_id)?;
+        if state.status.is_final() {
+            return Err(ProtocolError::refused(
+                "run_already_final",
+                format!(
+                    "run `{}` is already `{}` and cannot accept session messages",
+                    params.run_id,
+                    state.status.as_str()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Stops an active run cleanly (terminating live sessions, releasing worker leases
     /// and ephemeral environments, while keeping the worktree, local branch, and Handover
     /// Digest intact for later resumption). Refuses runs already in a final state.
@@ -5252,6 +5588,33 @@ impl Engine {
         params: &RunResumeParams,
         actor: Actor,
     ) -> Result<RunView, ProtocolError> {
+        if let Some(org) = self.active_policy() {
+            self.enforce_packs_require_signature(Some(&org))?;
+            let state = self.load_existing_run_state(&params.run_id)?;
+            let allow_person = !self.is_remote_mode();
+            let wf = if let Some(cached) = self.workflow_for_run(&params.run_id) {
+                cached
+            } else {
+                let wf_name = state
+                    .workflow
+                    .as_ref()
+                    .ok_or_else(|| ProtocolError::not_found("workflow", params.run_id.as_str()))?;
+                self.workflows
+                    .get_with_path_scoped(wf_name.as_str(), None, allow_person)?
+                    .1
+            };
+            validate_policy_for_run(
+                &wf,
+                &state.config,
+                &self.workflows,
+                allow_person,
+                self.external_sandbox,
+                &org,
+            )?;
+            if let Some(ref ovr) = params.runner_override {
+                validate_runner_override_against_policy(ovr.as_str(), &state.config, &org)?;
+            }
+        }
         if let Some(amount) = params.grant_tokens {
             self.enforce_org_token_cap_for_grant(&params.run_id, amount)?;
             self.append_next(
@@ -5560,7 +5923,7 @@ impl Engine {
     /// one atomic lock-guarded pass. When `params.dry_run` is `true`, returns the exact
     /// preview without mutating state.
     pub fn prune_runs(&self, params: &RunPruneParams) -> Result<RunPruneResult, ProtocolError> {
-        self.prune_runs_inner(params, |_| PruneRunOwner::DefaultRepo, None)
+        self.prune_runs_inner(params, |_| PruneRunOwner::DefaultRepo, |_| true, None)
     }
 
     /// Multi-project variant of [`Self::prune_runs`] that resolves each run's owning
@@ -5576,7 +5939,22 @@ impl Engine {
     where
         F: Fn(&RunId) -> PruneRunOwner,
     {
-        self.prune_runs_inner(params, resolve_owner, None)
+        self.prune_runs_inner(params, resolve_owner, |_| true, None)
+    }
+
+    /// Prunes eligible runs with an explicit owner resolver and optional candidate filter.
+    pub fn prune_runs_with_resolver_filtered<F, P>(
+        &self,
+        params: &RunPruneParams,
+        resolve_owner: F,
+        include_run: P,
+        public_event_kind: Option<&str>,
+    ) -> Result<RunPruneResult, ProtocolError>
+    where
+        F: Fn(&RunId) -> PruneRunOwner,
+        P: Fn(&RunId) -> bool,
+    {
+        self.prune_runs_inner(params, resolve_owner, include_run, public_event_kind)
     }
 
     /// Prunes eligible runs and atomically records `public_event_kind` (`"RunsPruned"`) in the
@@ -5591,17 +5969,19 @@ impl Engine {
     where
         F: Fn(&RunId) -> PruneRunOwner,
     {
-        self.prune_runs_inner(params, resolve_owner, Some(public_event_kind))
+        self.prune_runs_inner(params, resolve_owner, |_| true, Some(public_event_kind))
     }
 
-    fn prune_runs_inner<F>(
+    fn prune_runs_inner<F, P>(
         &self,
         params: &RunPruneParams,
         resolve_owner: F,
+        include_run: P,
         public_event_kind: Option<&str>,
     ) -> Result<RunPruneResult, ProtocolError>
     where
         F: Fn(&RunId) -> PruneRunOwner,
+        P: Fn(&RunId) -> bool,
     {
         struct RepoPrunePlan {
             owner: Option<Arc<Engine>>,
@@ -5616,8 +5996,9 @@ impl Engine {
         let mut candidates: Vec<RunId> = summaries
             .iter()
             .filter(|s| {
-                s.status == RunStatus::Closed
-                    || (params.include_finished && s.status == RunStatus::Finished)
+                (s.status == RunStatus::Closed
+                    || (params.include_finished && s.status == RunStatus::Finished))
+                    && include_run(&s.run)
             })
             .map(|s| s.run.clone())
             .collect();
@@ -5929,6 +6310,7 @@ impl Engine {
         interrupt: bool,
         actor: Actor,
     ) -> Result<(), ProtocolError> {
+        self.validate_steer_session(params)?;
         let events = self.events_for_run(&params.run_id)?;
         let mut state = RunState::default();
         for ev in &events {
@@ -6097,12 +6479,29 @@ impl Engine {
         Ok(verify_run_receipt(run_id, &events, self.blobs.as_ref()))
     }
 
+    /// Returns the set of content-addressed blob digests currently referenced by `run_id`,
+    /// used to scope `RunTool::Read` strictly to the active run.
+    #[must_use]
+    pub fn run_blob_digests(&self, run_id: &RunId) -> BTreeSet<Digest> {
+        self.store
+            .list_run_object_refs(run_id)
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    }
+
     /// Returns aggregate [`StatsView`] across all runs (or filtered to one run/workflow).
     pub fn stats(
         &self,
         run_id: Option<&RunId>,
         workflow: Option<&str>,
     ) -> Result<StatsView, ProtocolError> {
+        if self.active_policy().is_some_and(|p| !p.metrics_allowed) {
+            return Err(ProtocolError::refused(
+                "feature_disabled",
+                "organization metrics are disabled by policy",
+            ));
+        }
         let runs: Vec<RunView> = if let Some(id) = run_id {
             vec![self.get_run(id)?]
         } else {
@@ -6112,6 +6511,17 @@ impl Engine {
                 .collect()
         };
         Ok(compute_stats(&runs))
+    }
+
+    /// Computes aggregate [`StatsView`] over an already-authorized slice of runs.
+    pub fn stats_for_runs(&self, runs: &[RunView]) -> Result<StatsView, ProtocolError> {
+        if self.active_policy().is_some_and(|p| !p.metrics_allowed) {
+            return Err(ProtocolError::refused(
+                "feature_disabled",
+                "organization metrics are disabled by policy",
+            ));
+        }
+        Ok(compute_stats(runs))
     }
 
     /// Runs workspace and blob garbage collection keeping worktrees for live runs
@@ -7460,189 +7870,233 @@ impl Engine {
         &self,
         params: &yunta_protocol::methods::WorkerClaimParams,
     ) -> Result<yunta_protocol::methods::WorkerClaimResult, ProtocolError> {
-        self.worker_claim_inner(params, false)
+        self.worker_claim_inner(params, false, None)
+    }
+
+    /// Claims a queued run constrained to `project_scope` when `Some`, preventing a
+    /// project-scoped worker token from polling or claiming another tenant's run.
+    pub fn worker_claim_scoped(
+        &self,
+        params: &yunta_protocol::methods::WorkerClaimParams,
+        project_scope: Option<&str>,
+    ) -> Result<yunta_protocol::methods::WorkerClaimResult, ProtocolError> {
+        self.worker_claim_inner(params, false, project_scope)
     }
 
     fn worker_claim_inner(
         &self,
         params: &yunta_protocol::methods::WorkerClaimParams,
         allow_steal_active: bool,
+        project_scope: Option<&str>,
     ) -> Result<yunta_protocol::methods::WorkerClaimResult, ProtocolError> {
         let wid = yunta_domain::id::WorkerId::parse(&params.worker_id)
             .map_err(|e| ProtocolError::invalid("worker_id", e.to_string()))?;
         let now_ms = (self.clock)().as_millis();
 
-        let (run_id, lease, source_bundle_digest, base_sha, work_spec_json) =
-            if let Some(explicit_run) = params.run_id.clone() {
+        let (run_id, lease, source_bundle_digest, base_sha, work_spec_json) = if let Some(
+            explicit_run,
+        ) =
+            params.run_id.clone()
+        {
+            if let Some(scoped) = project_scope {
+                let raw_proj = self
+                    .store
+                    .get_run_project(explicit_run.as_str())
+                    .map_err(store_err)?;
+                let owner = match raw_proj.as_deref() {
+                    Some(p) if !p.trim().is_empty() && p != "01J00000000000000000000000" => p,
+                    _ => "default",
+                };
+                if owner != scoped {
+                    return Err(ProtocolError::new(
+                            ErrorCode::Forbidden,
+                            Some("project_scope_denied"),
+                            format!(
+                                "worker is scoped to project `{scoped}`; cannot claim run `{explicit_run}` belonging to `{owner}`"
+                            ),
+                        ));
+                }
+            }
+            let existing_meta = self
+                .store
+                .get_worker_lease_with_meta(explicit_run.as_str())
+                .map_err(store_err)?;
+            if !allow_steal_active && existing_meta.is_some() {
+                return Err(ProtocolError::new(
+                    ErrorCode::Conflict,
+                    Some("already_leased"),
+                    format!("run `{explicit_run}` already has an active worker lease"),
+                ));
+            }
+            let queued_meta = self
+                .store
+                .remove_worker_queue_run(explicit_run.as_str())
+                .map_err(store_err)?;
+            let source_bundle_digest = queued_meta
+                .as_ref()
+                .and_then(|q| q.source_bundle_digest.clone())
+                .or_else(|| {
+                    existing_meta
+                        .as_ref()
+                        .and_then(|m| m.source_bundle_digest.clone())
+                });
+            let base_sha = queued_meta
+                .as_ref()
+                .and_then(|q| q.base_sha.clone())
+                .or_else(|| existing_meta.as_ref().and_then(|m| m.base_sha.clone()));
+            let work_spec_json = queued_meta
+                .as_ref()
+                .and_then(|q| q.work_spec_json.clone())
+                .or_else(|| {
+                    existing_meta
+                        .as_ref()
+                        .and_then(|m| m.work_spec_json.clone())
+                });
+            let Some(lease) = self
+                .store
+                .try_claim_worker_lease_with_meta(
+                    explicit_run.as_str(),
+                    &params.worker_id,
+                    now_ms,
+                    source_bundle_digest.as_ref(),
+                    base_sha.as_deref(),
+                    work_spec_json.as_deref(),
+                    allow_steal_active,
+                )
+                .map_err(store_err)?
+            else {
+                return Err(ProtocolError::new(
+                    ErrorCode::Conflict,
+                    Some("already_leased"),
+                    format!("run `{explicit_run}` already has an active worker lease"),
+                ));
+            };
+            (
+                explicit_run,
+                lease,
+                source_bundle_digest,
+                base_sha,
+                work_spec_json,
+            )
+        } else {
+            let pool = match params.pool.clone() {
+                Some(p) if !p.trim().is_empty() => p,
+                _ => self
+                    .store
+                    .list_worker_nodes()
+                    .map_err(store_err)?
+                    .into_iter()
+                    .find(|n| n.worker_id == params.worker_id)
+                    .map(|n| n.capabilities.pool)
+                    .unwrap_or_else(|| "linux-default".to_string()),
+            };
+            /// Default per-repository concurrent worker slot cap used by WFQ scheduling.
+            const DEFAULT_MAX_CONCURRENT_PER_REPO: u32 = 4;
+            loop {
+                let mut queued = self
+                    .store
+                    .list_worker_queue(Some(&pool))
+                    .map_err(store_err)?;
+                if let Some(scoped) = project_scope {
+                    queued.retain(|r| {
+                        let proj = if r.project_id.trim().is_empty()
+                            || r.project_id == "01J00000000000000000000000"
+                        {
+                            "default"
+                        } else {
+                            r.project_id.as_str()
+                        };
+                        proj == scoped
+                    });
+                }
+                if queued.is_empty() {
+                    return Err(ProtocolError::not_found("queued_run", &pool));
+                }
+                let active_leases = self.store.list_active_worker_leases().map_err(store_err)?;
+                let mut active_per_project: BTreeMap<String, u32> = BTreeMap::new();
+                for active in &active_leases {
+                    let proj = self
+                        .store
+                        .get_run_project(&active.run_id)
+                        .map_err(store_err)?
+                        .unwrap_or_else(|| "default".to_string());
+                    let entry = active_per_project.entry(proj).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                }
+                let entries: Vec<yunta_domain::cluster::PoolQueueEntry> = queued
+                    .iter()
+                    .map(|r| yunta_domain::cluster::PoolQueueEntry {
+                        run_id: r.run_id.clone(),
+                        project_id: r.project_id.clone(),
+                        pool: r.pool.clone(),
+                        priority: r.priority,
+                        enqueued_at_ms: r.enqueued_at_ms,
+                        is_merge_repair: r.is_merge_repair,
+                    })
+                    .collect();
+                let Some(best_idx) = yunta_domain::cluster::select_next_wfq(
+                    &entries,
+                    &active_per_project,
+                    DEFAULT_MAX_CONCURRENT_PER_REPO,
+                ) else {
+                    return Err(ProtocolError::not_found("queued_run", &pool));
+                };
+                let Some(chosen) = queued.get(best_idx) else {
+                    return Err(ProtocolError::not_found("queued_run", &pool));
+                };
+                let Some(removed) = self
+                    .store
+                    .remove_worker_queue_run(&chosen.run_id)
+                    .map_err(store_err)?
+                else {
+                    // Another worker popped this run concurrently; re-evaluate WFQ queue.
+                    continue;
+                };
+                let parsed_run = RunId::parse(&removed.run_id)
+                    .map_err(|e| ProtocolError::invalid("run_id", e.to_string()))?;
                 let existing_meta = self
                     .store
-                    .get_worker_lease_with_meta(explicit_run.as_str())
+                    .get_worker_lease_with_meta(parsed_run.as_str())
                     .map_err(store_err)?;
-                if !allow_steal_active && existing_meta.is_some() {
-                    return Err(ProtocolError::new(
-                        ErrorCode::Conflict,
-                        Some("already_leased"),
-                        format!("run `{explicit_run}` already has an active worker lease"),
-                    ));
-                }
-                let queued_meta = self
-                    .store
-                    .remove_worker_queue_run(explicit_run.as_str())
-                    .map_err(store_err)?;
-                let source_bundle_digest = queued_meta
-                    .as_ref()
-                    .and_then(|q| q.source_bundle_digest.clone())
-                    .or_else(|| {
-                        existing_meta
-                            .as_ref()
-                            .and_then(|m| m.source_bundle_digest.clone())
-                    });
-                let base_sha = queued_meta
-                    .as_ref()
-                    .and_then(|q| q.base_sha.clone())
+                let source_bundle_digest = removed.source_bundle_digest.clone().or_else(|| {
+                    existing_meta
+                        .as_ref()
+                        .and_then(|m| m.source_bundle_digest.clone())
+                });
+                let base_sha = removed
+                    .base_sha
+                    .clone()
                     .or_else(|| existing_meta.as_ref().and_then(|m| m.base_sha.clone()));
-                let work_spec_json = queued_meta
-                    .as_ref()
-                    .and_then(|q| q.work_spec_json.clone())
-                    .or_else(|| {
-                        existing_meta
-                            .as_ref()
-                            .and_then(|m| m.work_spec_json.clone())
-                    });
+                let work_spec_json = removed.work_spec_json.clone().or_else(|| {
+                    existing_meta
+                        .as_ref()
+                        .and_then(|m| m.work_spec_json.clone())
+                });
                 let Some(lease) = self
                     .store
                     .try_claim_worker_lease_with_meta(
-                        explicit_run.as_str(),
+                        parsed_run.as_str(),
                         &params.worker_id,
                         now_ms,
                         source_bundle_digest.as_ref(),
                         base_sha.as_deref(),
                         work_spec_json.as_deref(),
-                        allow_steal_active,
+                        false,
                     )
                     .map_err(store_err)?
                 else {
-                    return Err(ProtocolError::new(
-                        ErrorCode::Conflict,
-                        Some("already_leased"),
-                        format!("run `{explicit_run}` already has an active worker lease"),
-                    ));
+                    // Run already has an active lease; advance to the next queued item.
+                    continue;
                 };
-                (
-                    explicit_run,
+                break (
+                    parsed_run,
                     lease,
                     source_bundle_digest,
                     base_sha,
                     work_spec_json,
-                )
-            } else {
-                let pool = match params.pool.clone() {
-                    Some(p) if !p.trim().is_empty() => p,
-                    _ => self
-                        .store
-                        .list_worker_nodes()
-                        .map_err(store_err)?
-                        .into_iter()
-                        .find(|n| n.worker_id == params.worker_id)
-                        .map(|n| n.capabilities.pool)
-                        .unwrap_or_else(|| "linux-default".to_string()),
-                };
-                /// Default per-repository concurrent worker slot cap used by WFQ scheduling.
-                const DEFAULT_MAX_CONCURRENT_PER_REPO: u32 = 4;
-                loop {
-                    let queued = self
-                        .store
-                        .list_worker_queue(Some(&pool))
-                        .map_err(store_err)?;
-                    if queued.is_empty() {
-                        return Err(ProtocolError::not_found("queued_run", &pool));
-                    }
-                    let active_leases =
-                        self.store.list_active_worker_leases().map_err(store_err)?;
-                    let mut active_per_project: BTreeMap<String, u32> = BTreeMap::new();
-                    for active in &active_leases {
-                        let proj = self
-                            .store
-                            .get_run_project(&active.run_id)
-                            .map_err(store_err)?
-                            .unwrap_or_else(|| "default".to_string());
-                        let entry = active_per_project.entry(proj).or_insert(0);
-                        *entry = entry.saturating_add(1);
-                    }
-                    let entries: Vec<yunta_domain::cluster::PoolQueueEntry> = queued
-                        .iter()
-                        .map(|r| yunta_domain::cluster::PoolQueueEntry {
-                            run_id: r.run_id.clone(),
-                            project_id: r.project_id.clone(),
-                            pool: r.pool.clone(),
-                            priority: r.priority,
-                            enqueued_at_ms: r.enqueued_at_ms,
-                            is_merge_repair: r.is_merge_repair,
-                        })
-                        .collect();
-                    let Some(best_idx) = yunta_domain::cluster::select_next_wfq(
-                        &entries,
-                        &active_per_project,
-                        DEFAULT_MAX_CONCURRENT_PER_REPO,
-                    ) else {
-                        return Err(ProtocolError::not_found("queued_run", &pool));
-                    };
-                    let Some(chosen) = queued.get(best_idx) else {
-                        return Err(ProtocolError::not_found("queued_run", &pool));
-                    };
-                    let Some(removed) = self
-                        .store
-                        .remove_worker_queue_run(&chosen.run_id)
-                        .map_err(store_err)?
-                    else {
-                        // Another worker popped this run concurrently; re-evaluate WFQ queue.
-                        continue;
-                    };
-                    let parsed_run = RunId::parse(&removed.run_id)
-                        .map_err(|e| ProtocolError::invalid("run_id", e.to_string()))?;
-                    let existing_meta = self
-                        .store
-                        .get_worker_lease_with_meta(parsed_run.as_str())
-                        .map_err(store_err)?;
-                    let source_bundle_digest = removed.source_bundle_digest.clone().or_else(|| {
-                        existing_meta
-                            .as_ref()
-                            .and_then(|m| m.source_bundle_digest.clone())
-                    });
-                    let base_sha = removed
-                        .base_sha
-                        .clone()
-                        .or_else(|| existing_meta.as_ref().and_then(|m| m.base_sha.clone()));
-                    let work_spec_json = removed.work_spec_json.clone().or_else(|| {
-                        existing_meta
-                            .as_ref()
-                            .and_then(|m| m.work_spec_json.clone())
-                    });
-                    let Some(lease) = self
-                        .store
-                        .try_claim_worker_lease_with_meta(
-                            parsed_run.as_str(),
-                            &params.worker_id,
-                            now_ms,
-                            source_bundle_digest.as_ref(),
-                            base_sha.as_deref(),
-                            work_spec_json.as_deref(),
-                            false,
-                        )
-                        .map_err(store_err)?
-                    else {
-                        // Run already has an active lease; advance to the next queued item.
-                        continue;
-                    };
-                    break (
-                        parsed_run,
-                        lease,
-                        source_bundle_digest,
-                        base_sha,
-                        work_spec_json,
-                    );
-                }
-            };
+                );
+            }
+        };
 
         let epoch = yunta_domain::id::LeaseEpoch(lease.lease_epoch);
         self.append_next(
@@ -7782,6 +8236,14 @@ impl Engine {
         run_id: &RunId,
         digest: &Digest,
     ) -> Result<(), ProtocolError> {
+        // The 0-byte empty blob carries no confidential payload and may be uploaded across
+        // independent runs without colliding on cross-run ownership checks.
+        if *digest == Digest::of_bytes(b"") {
+            return self
+                .store
+                .record_object_ref(ObjectRefOwner::WorkerUpload, run_id.as_str(), digest)
+                .map_err(store_err);
+        }
         if self
             .store
             .is_object_scoped_to_run(run_id.as_str(), digest)
@@ -7857,6 +8319,10 @@ impl Engine {
                     ));
                 }
                 let raw = self.blobs.get(digest).map_err(|e| {
+                    if matches!(e, yunta_store::traits::StoreError::DigestMismatch { .. }) {
+                        // best-effort: purge poisoned content-addressed object whose payload failed SHA-256.
+                        let _ = self.blobs.delete(digest);
+                    }
                     ProtocolError::new(
                         ErrorCode::Refused,
                         Some("checkpoint_missing"),
@@ -7907,6 +8373,10 @@ impl Engine {
                         ));
                     }
                     let sub_bytes = self.blobs.get(sub).map_err(|e| {
+                        if matches!(e, yunta_store::traits::StoreError::DigestMismatch { .. }) {
+                            // best-effort: purge poisoned content-addressed object whose payload failed SHA-256.
+                            let _ = self.blobs.delete(sub);
+                        }
                         ProtocolError::new(
                             ErrorCode::Refused,
                             Some("checkpoint_missing"),
@@ -8260,6 +8730,7 @@ impl Engine {
                 pool: None,
             },
             true,
+            None,
         )?;
         Ok((claimed.lease, latest_ckpt))
     }
@@ -8826,13 +9297,7 @@ fn apply_policy_to_config(cfg: &mut Config, policy: &OrgPolicy) {
     if policy.network_ceiling == NetworkCeiling::None {
         cfg.network_hosts.clear();
     } else if !policy.network_hosts_deny.is_empty() {
-        cfg.network_hosts.retain(|h| {
-            let norm_h = normalize_dns_host(h);
-            !policy
-                .network_hosts_deny
-                .iter()
-                .any(|d| normalize_dns_host(d).eq_ignore_ascii_case(norm_h))
-        });
+        cfg.network_hosts.retain(|h| !policy.is_host_denied(h));
     }
     for denied in &policy.permissions_paths_deny {
         if !cfg.permissions.paths_deny.contains(denied) {
@@ -8902,16 +9367,44 @@ fn validate_policy_for_run(
         }
     }
 
+    // Collect all transitively reachable workflows (`NodeKind::Call`) once so provider,
+    // model, network ceiling, and denied-host policies apply uniformly across sub-workflows.
+    let mut reachable_wfs: Vec<Workflow> = Vec::new();
+    {
+        let mut wf_queue: std::collections::VecDeque<Workflow> =
+            std::collections::VecDeque::from([wf.clone()]);
+        let mut visited_wfs: BTreeSet<String> = BTreeSet::new();
+        while let Some(cur_wf) = wf_queue.pop_front() {
+            for node in cur_wf.nodes.values() {
+                if let NodeKind::Call(c) = &node.kind {
+                    let target = c.workflow.as_str().to_string();
+                    if visited_wfs.insert(target.clone()) {
+                        let (_, sub_wf, _) = workflows
+                            .get_with_path_scoped(&target, None, allow_person)
+                            .map_err(|err| {
+                                ProtocolError::refused(
+                                    "policy_unresolved_call",
+                                    format!(
+                                        "cannot evaluate organization policy for called workflow `{target}`: {}",
+                                        err.fix
+                                    ),
+                                )
+                            })?;
+                        wf_queue.push_back(sub_wf);
+                    }
+                }
+            }
+            reachable_wfs.push(cur_wf);
+        }
+    }
+
     // Enforce `providers_allow` and `models_allow` transitively across all workflow nodes,
     // `NodeKind::Call` target workflows, and `RunnerConfig.fallback` chains.
     if !policy.providers_allow.is_empty() || !policy.models_allow.is_empty() {
         let mut runner_queue: std::collections::VecDeque<String> =
             std::collections::VecDeque::new();
-        let mut wf_queue: std::collections::VecDeque<Workflow> =
-            std::collections::VecDeque::from([wf.clone()]);
-        let mut visited_wfs: BTreeSet<String> = BTreeSet::new();
 
-        while let Some(cur_wf) = wf_queue.pop_front() {
+        for cur_wf in &reachable_wfs {
             for node in cur_wf.nodes.values() {
                 match &node.kind {
                     NodeKind::Agent(a) => {
@@ -8938,17 +9431,10 @@ fn validate_policy_for_run(
                             runner_queue.push_back("claude".to_string());
                         }
                     }
-                    NodeKind::Call(c) => {
-                        let target = c.workflow.as_str().to_string();
-                        if visited_wfs.insert(target.clone()) {
-                            if let Ok((_, sub_wf, _)) =
-                                workflows.get_with_path_scoped(&target, None, allow_person)
-                            {
-                                wf_queue.push_back(sub_wf);
-                            }
-                        }
-                    }
-                    NodeKind::Command(_) | NodeKind::Gate(_) | NodeKind::PullRequest(_) => {}
+                    NodeKind::Call(_)
+                    | NodeKind::Command(_)
+                    | NodeKind::Gate(_)
+                    | NodeKind::PullRequest(_) => {}
                 }
             }
         }
@@ -8978,51 +9464,203 @@ fn validate_policy_for_run(
         }
     }
 
-    for (node_id, node) in &wf.nodes {
-        let net = match &node.kind {
-            NodeKind::Agent(a) => a.network.as_ref(),
-            NodeKind::Tasks(t) => t.network.as_ref(),
-            NodeKind::Command(c) => c.network.as_ref(),
-            _ => None,
-        };
-        match net {
-            Some(NetworkSpec::Open) if policy.network_ceiling != NetworkCeiling::Open => {
-                return Err(ProtocolError::new(
-                    ErrorCode::Refused,
-                    Some("policy_network_ceiling"),
-                    format!(
-                        "node `{node_id}` declares `network: open`, which exceeds organization `network.ceiling`"
-                    ),
-                ));
-            }
-            Some(NetworkSpec::Hosts(hosts)) => {
-                if policy.network_ceiling == NetworkCeiling::None && !hosts.is_empty() {
+    for cur_wf in &reachable_wfs {
+        for (node_id, node) in &cur_wf.nodes {
+            let net = match &node.kind {
+                NodeKind::Agent(a) => a.network.as_ref(),
+                NodeKind::Tasks(t) => t.network.as_ref(),
+                NodeKind::Command(c) => c.network.as_ref(),
+                _ => None,
+            };
+            match net {
+                Some(NetworkSpec::Open) if policy.network_ceiling != NetworkCeiling::Open => {
                     return Err(ProtocolError::new(
                         ErrorCode::Refused,
                         Some("policy_network_ceiling"),
                         format!(
-                            "node `{node_id}` declares extra network hosts, which exceeds organization `network.ceiling: none`"
+                            "node `{node_id}` declares `network: open`, which exceeds organization `network.ceiling`"
                         ),
                     ));
                 }
-                for host in hosts {
-                    let norm_h = normalize_dns_host(host);
-                    if policy
-                        .network_hosts_deny
-                        .iter()
-                        .any(|d| normalize_dns_host(d).eq_ignore_ascii_case(norm_h))
-                    {
+                Some(NetworkSpec::Hosts(hosts)) => {
+                    if policy.network_ceiling == NetworkCeiling::None && !hosts.is_empty() {
                         return Err(ProtocolError::new(
                             ErrorCode::Refused,
-                            Some("policy_network_host_denied"),
+                            Some("policy_network_ceiling"),
                             format!(
-                                "node `{node_id}` requests host `{host}`, which is denied by organization policy"
+                                "node `{node_id}` declares extra network hosts, which exceeds organization `network.ceiling: none`"
                             ),
                         ));
                     }
+                    for host in hosts {
+                        if policy.is_host_denied(host) {
+                            return Err(ProtocolError::new(
+                                ErrorCode::Refused,
+                                Some("policy_network_host_denied"),
+                                format!(
+                                    "node `{node_id}` requests host `{host}`, which is denied by organization policy"
+                                ),
+                            ));
+                        }
+                    }
                 }
+                _ => {}
             }
-            _ => {}
+        }
+    }
+
+    for (prov_id, pcfg) in &cfg.providers {
+        let builtin = builtin_hosts_for_provider_config(prov_id.as_str(), pcfg.cli);
+        for host in &pcfg.hosts {
+            let norm = normalize_dns_host(host).to_ascii_lowercase();
+            if norm.is_empty() {
+                continue;
+            }
+            if policy.is_host_denied(&norm) {
+                return Err(ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("policy_network_host_denied"),
+                    format!(
+                        "provider `{prov_id}` declares host `{host}`, which is denied by organization policy"
+                    ),
+                ));
+            }
+            if policy.network_ceiling == NetworkCeiling::None && !builtin.contains(&norm) {
+                return Err(ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("policy_network_ceiling"),
+                    format!(
+                        "provider `{prov_id}` declares custom host `{host}`, which exceeds organization `network.ceiling: none`"
+                    ),
+                ));
+            }
+        }
+    }
+
+    for (mcp_name, mcfg) in &cfg.mcp {
+        for host in &mcfg.hosts {
+            let norm = normalize_dns_host(host).to_ascii_lowercase();
+            if norm.is_empty() {
+                continue;
+            }
+            if policy.network_ceiling == NetworkCeiling::None {
+                return Err(ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("policy_network_ceiling"),
+                    format!(
+                        "MCP server `{mcp_name}` declares host `{host}`, which exceeds organization `network.ceiling: none`"
+                    ),
+                ));
+            }
+            if policy.is_host_denied(&norm) {
+                return Err(ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("policy_network_host_denied"),
+                    format!(
+                        "MCP server `{mcp_name}` declares host `{host}`, which is denied by organization policy"
+                    ),
+                ));
+            }
+        }
+    }
+
+    for (cmd_name, cspec) in &cfg.commands {
+        if cspec.network.is_empty() {
+            continue;
+        }
+        for host in &cspec.network {
+            let norm = normalize_dns_host(host);
+            if norm.is_empty() {
+                continue;
+            }
+            if norm.eq_ignore_ascii_case("open") {
+                if policy.network_ceiling != NetworkCeiling::Open {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Refused,
+                        Some("policy_network_ceiling"),
+                        format!(
+                            "command `{cmd_name}` declares `network: open`, which exceeds organization `network.ceiling`"
+                        ),
+                    ));
+                }
+                continue;
+            }
+            if policy.network_ceiling == NetworkCeiling::None {
+                return Err(ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("policy_network_ceiling"),
+                    format!(
+                        "command `{cmd_name}` declares extra network hosts, which exceeds organization `network.ceiling: none`"
+                    ),
+                ));
+            }
+            if policy.is_host_denied(norm) {
+                return Err(ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("policy_network_host_denied"),
+                    format!(
+                        "command `{cmd_name}` requests host `{host}`, which is denied by organization policy"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn builtin_hosts_for_provider_config(provider_id: &str, cli: Option<KnownCli>) -> BTreeSet<String> {
+    let decl = match cli {
+        Some(KnownCli::Claude) => Some(yunta_providers::declaration::claude_declaration()),
+        Some(KnownCli::Codex) => Some(yunta_providers::declaration::codex_declaration()),
+        Some(KnownCli::Antigravity) => {
+            Some(yunta_providers::declaration::antigravity_declaration())
+        }
+        None => match provider_id {
+            "claude" => Some(yunta_providers::declaration::claude_declaration()),
+            "codex" => Some(yunta_providers::declaration::codex_declaration()),
+            "antigravity" | "agy" => Some(yunta_providers::declaration::antigravity_declaration()),
+            _ => None,
+        },
+    };
+    decl.map(|d| {
+        d.hosts
+            .into_iter()
+            .map(|h| normalize_dns_host(&h).to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn validate_runner_override_against_policy(
+    runner_name: &str,
+    cfg: &Config,
+    policy: &OrgPolicy,
+) -> Result<(), ProtocolError> {
+    if policy.providers_allow.is_empty() && policy.models_allow.is_empty() {
+        return Ok(());
+    }
+    let mut queue = std::collections::VecDeque::from([runner_name.to_string()]);
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    while let Some(rn) = queue.pop_front() {
+        if !seen.insert(rn.clone()) {
+            continue;
+        }
+        if let Ok(rn_id) = RunnerName::parse(&rn) {
+            if let Some(rc) = cfg.runners.get(&rn_id) {
+                for fb in &rc.fallback {
+                    queue.push_back(fb.to_string());
+                }
+                if let Err((rule, msg)) =
+                    policy.check_provider_and_model(rc.provider.as_str(), rc.model.as_deref())
+                {
+                    return Err(ProtocolError::new(ErrorCode::Refused, Some(rule), msg));
+                }
+                continue;
+            }
+        }
+        if let Err((rule, msg)) = policy.check_provider_and_model(&rn, None) {
+            return Err(ProtocolError::new(ErrorCode::Refused, Some(rule), msg));
         }
     }
     Ok(())

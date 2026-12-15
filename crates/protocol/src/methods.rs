@@ -119,7 +119,6 @@ impl Role {
                     | Method::SessionInterrupt
                     | Method::TokenCreate
                     | Method::IngestionSubmit
-                    | Method::BlobPresignPut
             ),
             Self::Worker => matches!(
                 method,
@@ -799,6 +798,132 @@ impl Method {
             | Self::WorkerRelease
             | Self::BlobPresignPut
             | Self::BlobPresignGet => Role::Admin,
+        }
+    }
+
+    /// Returns `true` when this method mutates or inspects organization-wide or host-global
+    /// daemon state and therefore requires an unscoped operator token (`auth.project.is_none()`).
+    ///
+    /// Exhaustive over every [`Method`] variant so adding a new protocol method forces an
+    /// explicit tenancy classification at compile time.
+    #[must_use]
+    pub fn requires_unscoped_operator(self) -> bool {
+        match self {
+            Self::ProjectAdd
+            | Self::ProjectRemove
+            | Self::PackAdd
+            | Self::PackUpdate
+            | Self::DaemonRestart
+            | Self::DaemonStop
+            | Self::DaemonGc
+            | Self::DaemonRebuild
+            | Self::DaemonBackup
+            | Self::DaemonDiagnose
+            | Self::MigrationApply
+            | Self::WebhookList
+            | Self::WebhookSet
+            | Self::WebhookRemove
+            | Self::PolicySave
+            | Self::AuditExport
+            | Self::LearningProposals
+            | Self::LearningDismiss
+            | Self::LearningTrigger
+            | Self::LearningPurgeActor => true,
+
+            Self::Initialize
+            | Self::Subscribe
+            | Self::Unsubscribe
+            | Self::ProjectInit
+            | Self::ProjectList
+            | Self::ProjectGet
+            | Self::WorkflowList
+            | Self::WorkflowGet
+            | Self::WorkflowCheck
+            | Self::WorkflowGraph
+            | Self::WorkflowSave
+            | Self::DocumentShape
+            | Self::RunPreflight
+            | Self::RunStart
+            | Self::RunGet
+            | Self::RunList
+            | Self::RunStop
+            | Self::RunResume
+            | Self::RunClose
+            | Self::RunDelete
+            | Self::RunPrune
+            | Self::RunGrant
+            | Self::RunSync
+            | Self::RunEvents
+            | Self::RunReceipt
+            | Self::RunStats
+            | Self::RunVerify
+            | Self::DecisionList
+            | Self::DecisionGet
+            | Self::DecisionNote
+            | Self::DecisionResolve
+            | Self::SessionSteer
+            | Self::SessionInterrupt
+            | Self::PackRemove
+            | Self::PackList
+            | Self::PackAudit
+            | Self::PackNew
+            | Self::ProviderList
+            | Self::ProviderModels
+            | Self::ProviderStatus
+            | Self::ConfigGet
+            | Self::ConfigCheck
+            | Self::ConfigSave
+            | Self::DaemonStatus
+            | Self::MigrationPlan
+            | Self::BoxRun
+            | Self::TokenCreate
+            | Self::TokenList
+            | Self::TokenRevoke
+            | Self::ScheduleList
+            | Self::ScheduleSet
+            | Self::ScheduleRemove
+            | Self::ScheduleFire
+            | Self::EventsSince
+            | Self::EventsAck
+            | Self::PolicyStatus
+            | Self::WorkspacePreview
+            | Self::KnowledgeSources
+            | Self::KnowledgeResolve
+            | Self::KnowledgeSearch
+            | Self::KnowledgeGet
+            | Self::KnowledgeSync
+            | Self::IngestionSubmit
+            | Self::AdoptionStatus
+            | Self::AdoptionPromote
+            | Self::MetricsSummary
+            | Self::MetricsFlaky
+            | Self::MetricsExport
+            | Self::LearningSignals
+            | Self::LearningPurgeRun
+            | Self::MergeQueueEnqueue
+            | Self::MergeQueueStatus
+            | Self::MergeQueuePause
+            | Self::MergeQueueResume
+            | Self::MergeQueueEvict
+            | Self::MergeQueueVerify
+            | Self::InitiativeDefine
+            | Self::InitiativeCheck
+            | Self::InitiativeStart
+            | Self::InitiativeGet
+            | Self::InitiativeList
+            | Self::InitiativePause
+            | Self::InitiativeResume
+            | Self::InitiativeAbort
+            | Self::DeploymentStatus
+            | Self::WorkerRegister
+            | Self::WorkerClaim
+            | Self::WorkerHeartbeat
+            | Self::WorkerAppendEvents
+            | Self::WorkerVoiceStream
+            | Self::WorkerControlStream
+            | Self::WorkerRelease
+            | Self::BlobPresignPut
+            | Self::BlobPresignGet => false,
         }
     }
 }

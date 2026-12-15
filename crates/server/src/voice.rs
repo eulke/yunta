@@ -12,10 +12,19 @@ use yunta_protocol::views::VoiceMessage;
 /// Maximum ephemeral voice messages retained per run in memory before evicting oldest entries.
 pub const VOICE_RING_CAPACITY: usize = 512;
 
+/// Maximum distinct runs tracked concurrently in the in-memory voice ring before evicting oldest runs.
+pub const MAX_VOICE_RING_RUNS: usize = 256;
+
+#[derive(Debug, Default)]
+struct VoiceRingState {
+    rings: BTreeMap<RunId, VecDeque<VoiceMessage>>,
+    order: VecDeque<RunId>,
+}
+
 /// Thread-safe bounded ring buffer of ephemeral [`VoiceMessage`] entries per run.
 #[derive(Debug, Default, Clone)]
 pub struct VoiceRing {
-    inner: Arc<Mutex<BTreeMap<RunId, VecDeque<VoiceMessage>>>>,
+    inner: Arc<Mutex<VoiceRingState>>,
 }
 
 impl VoiceRing {
@@ -26,8 +35,20 @@ impl VoiceRing {
 
     /// Appends one ephemeral voice frame for `msg.run_id`, evicting the oldest frame past capacity.
     pub fn push(&self, msg: VoiceMessage) {
-        if let Ok(mut map) = self.inner.lock() {
-            let ring = map.entry(msg.run_id.clone()).or_default();
+        if let Ok(mut state) = self.inner.lock() {
+            let run_id = msg.run_id.clone();
+            let is_new = !state.rings.contains_key(&run_id);
+            if is_new {
+                while state.rings.len() >= MAX_VOICE_RING_RUNS {
+                    if let Some(evicted) = state.order.pop_front() {
+                        state.rings.remove(&evicted);
+                    } else {
+                        break;
+                    }
+                }
+                state.order.push_back(run_id.clone());
+            }
+            let ring = state.rings.entry(run_id).or_default();
             if ring.len() >= VOICE_RING_CAPACITY {
                 ring.pop_front();
             }
@@ -40,14 +61,16 @@ impl VoiceRing {
         self.inner
             .lock()
             .ok()
-            .and_then(|map| map.get(run_id).map(|q| q.iter().cloned().collect()))
+            .and_then(|state| state.rings.get(run_id).map(|q| q.iter().cloned().collect()))
             .unwrap_or_default()
     }
 
     /// Discards all buffered voice frames for `run_id`.
     pub fn clear(&self, run_id: &RunId) {
-        if let Ok(mut map) = self.inner.lock() {
-            map.remove(run_id);
+        if let Ok(mut state) = self.inner.lock() {
+            if state.rings.remove(run_id).is_some() {
+                state.order.retain(|id| id != run_id);
+            }
         }
     }
 }

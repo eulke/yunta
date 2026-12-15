@@ -827,6 +827,16 @@ impl SqliteStore {
         Ok(row)
     }
 
+    /// Returns `true` when `webhook_event_id` has already been recorded in `delegated_approvals`.
+    pub fn has_delegated_approval(&self, webhook_event_id: &str) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let found: Option<i64> = conn
+            .prepare_cached("SELECT 1 FROM delegated_approvals WHERE webhook_event_id = ?1")?
+            .query_row(params![webhook_event_id], |r| r.get(0))
+            .optional()?;
+        Ok(found.is_some())
+    }
+
     /// Records `webhook_event_id` in `delegated_approvals` once, returning `false` on replay.
     pub fn record_delegated_approval_once(
         &self,
@@ -897,32 +907,59 @@ impl SqliteStore {
         Ok(u64::try_from(seq).unwrap_or(1))
     }
 
+    /// Lists persisted learning signals after `since_seq` ordered by `signal_seq ASC`,
+    /// optionally filtering by `project_id` in SQL BEFORE `LIMIT` so busy tenants cannot starve others.
+    pub fn list_learning_signals_for_project(
+        &self,
+        project_id: Option<&str>,
+        since_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<yunta_domain::learning::LearningSignal>, StoreError> {
+        let conn = self.lock()?;
+        let since_i = i64::try_from(since_seq).unwrap_or(i64::MAX);
+        let limit_i = i64::try_from(limit).unwrap_or(200);
+        let mut out = Vec::new();
+        if let Some(proj) = project_id {
+            let mut stmt = conn.prepare_cached(
+                "SELECT signal_seq, body_json FROM learning_events
+                 WHERE signal_seq > ?1
+                   AND json_extract(body_json, '$.project_id') = ?2
+                 ORDER BY signal_seq ASC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![since_i, proj, limit_i], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (seq_i, raw) = row?;
+                let mut sig: yunta_domain::learning::LearningSignal = serde_json::from_str(&raw)?;
+                sig.signal_seq = u64::try_from(seq_i).unwrap_or(0);
+                out.push(sig);
+            }
+        } else {
+            let mut stmt = conn.prepare_cached(
+                "SELECT signal_seq, body_json FROM learning_events
+                 WHERE signal_seq > ?1 ORDER BY signal_seq ASC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![since_i, limit_i], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (seq_i, raw) = row?;
+                let mut sig: yunta_domain::learning::LearningSignal = serde_json::from_str(&raw)?;
+                sig.signal_seq = u64::try_from(seq_i).unwrap_or(0);
+                out.push(sig);
+            }
+        }
+        Ok(out)
+    }
+
     /// Lists persisted learning signals after `since_seq` ordered by `signal_seq ASC`.
     pub fn list_learning_signals(
         &self,
         since_seq: u64,
         limit: usize,
     ) -> Result<Vec<yunta_domain::learning::LearningSignal>, StoreError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT signal_seq, body_json FROM learning_events
-             WHERE signal_seq > ?1 ORDER BY signal_seq ASC LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(
-            params![
-                i64::try_from(since_seq).unwrap_or(i64::MAX),
-                i64::try_from(limit).unwrap_or(200)
-            ],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-        )?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (seq_i, raw) = row?;
-            let mut sig: yunta_domain::learning::LearningSignal = serde_json::from_str(&raw)?;
-            sig.signal_seq = u64::try_from(seq_i).unwrap_or(0);
-            out.push(sig);
-        }
-        Ok(out)
+        self.list_learning_signals_for_project(None, since_seq, limit)
     }
 
     /// Deletes all `learning_events` rows referencing `run_id`, returning rows purged.
@@ -1137,6 +1174,15 @@ impl SqliteStore {
     pub fn compute_metrics_summary(
         &self,
     ) -> Result<yunta_domain::metrics::MetricsSummaryView, StoreError> {
+        self.compute_metrics_summary_for_project(None)
+    }
+
+    /// Computes a fast SQL-backed four-quadrant [`yunta_domain::metrics::MetricsSummaryView`]
+    /// optionally filtered to a single tenant `project_id`.
+    pub fn compute_metrics_summary_for_project(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<yunta_domain::metrics::MetricsSummaryView, StoreError> {
         /// Reference baseline price in cents per 1M weighted tokens when per-run cost is unset.
         const BASELINE_CENTS_PER_MILLION_TOKENS: u64 = 300;
         /// One million tokens scaling divisor for cost estimation.
@@ -1159,6 +1205,23 @@ impl SqliteStore {
         }
 
         let conn = self.lock_reader()?;
+        let map_agg = |r: &rusqlite::Row<'_>| -> rusqlite::Result<RunMetricsAgg> {
+            Ok(RunMetricsAgg {
+                total_runs: r.get(0)?,
+                running_runs: r.get(1)?,
+                waiting_runs: r.get(2)?,
+                finished_runs: r.get(3)?,
+                delivered_runs: r.get(4)?,
+                total_reroutes: r.get(5)?,
+                open_findings: r.get(6)?,
+                confined_runs: r.get(7)?,
+                untrusted_gated_runs: r.get(8)?,
+                engine_faults: r.get(9)?,
+                total_weighted_tokens: r.get(10)?,
+                total_cache_read_tokens: r.get(11)?,
+                recorded_cost_cents: r.get(12)?,
+            })
+        };
         let RunMetricsAgg {
             total_runs,
             running_runs,
@@ -1173,8 +1236,29 @@ impl SqliteStore {
             total_weighted_tokens,
             total_cache_read_tokens,
             recorded_cost_cents,
-        } = conn
-            .prepare_cached(
+        } = if let Some(proj) = project_id {
+            conn.prepare_cached(
+                "SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN r.status = 'running' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN r.status = 'waiting' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN r.status = 'finished' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN r.outcome = 'delivered' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(r.reroutes), 0),
+                COALESCE(SUM(r.open_findings), 0),
+                COALESCE(SUM(CASE WHEN r.confined != 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN r.untrusted_gated != 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(r.engine_faults), 0),
+                COALESCE(SUM(r.weighted_tokens), 0),
+                COALESCE(SUM(r.cache_read_tokens), 0),
+                COALESCE(SUM(r.estimated_cost_cents), 0)
+             FROM runs r
+             LEFT JOIN run_starters rs ON rs.run_id = r.run_id
+             WHERE COALESCE(NULLIF(rs.project_id, ''), NULLIF(NULLIF(r.project_id, ''), '01J00000000000000000000000'), 'default') = ?1",
+            )?
+            .query_row([proj], map_agg)?
+        } else {
+            conn.prepare_cached(
                 "SELECT
                 COUNT(*),
                 COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
@@ -1191,23 +1275,8 @@ impl SqliteStore {
                 COALESCE(SUM(estimated_cost_cents), 0)
              FROM runs",
             )?
-            .query_row([], |r| {
-                Ok(RunMetricsAgg {
-                    total_runs: r.get(0)?,
-                    running_runs: r.get(1)?,
-                    waiting_runs: r.get(2)?,
-                    finished_runs: r.get(3)?,
-                    delivered_runs: r.get(4)?,
-                    total_reroutes: r.get(5)?,
-                    open_findings: r.get(6)?,
-                    confined_runs: r.get(7)?,
-                    untrusted_gated_runs: r.get(8)?,
-                    engine_faults: r.get(9)?,
-                    total_weighted_tokens: r.get(10)?,
-                    total_cache_read_tokens: r.get(11)?,
-                    recorded_cost_cents: r.get(12)?,
-                })
-            })?;
+            .query_row([], map_agg)?
+        };
 
         // True statistical median duration over finished runs using linear-time O(N) selection
         // instead of an unindexed SQLite temp B-tree `ORDER BY` sort.
@@ -1216,13 +1285,27 @@ impl SqliteStore {
         } else {
             let cap = usize::try_from(finished_runs).unwrap_or(0);
             let mut durs = Vec::with_capacity(cap);
-            let mut stmt = conn.prepare_cached(
-                "SELECT CASE WHEN updated_at_ms >= created_at_ms THEN updated_at_ms - created_at_ms ELSE 0 END
-                 FROM runs WHERE status = 'finished'",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                durs.push(row.get::<_, i64>(0)?);
+            if let Some(proj) = project_id {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT CASE WHEN r.updated_at_ms >= r.created_at_ms THEN r.updated_at_ms - r.created_at_ms ELSE 0 END
+                     FROM runs r
+                     LEFT JOIN run_starters rs ON rs.run_id = r.run_id
+                     WHERE r.status = 'finished'
+                       AND COALESCE(NULLIF(rs.project_id, ''), NULLIF(NULLIF(r.project_id, ''), '01J00000000000000000000000'), 'default') = ?1",
+                )?;
+                let mut rows = stmt.query([proj])?;
+                while let Some(row) = rows.next()? {
+                    durs.push(row.get::<_, i64>(0)?);
+                }
+            } else {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT CASE WHEN updated_at_ms >= created_at_ms THEN updated_at_ms - created_at_ms ELSE 0 END
+                     FROM runs WHERE status = 'finished'",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    durs.push(row.get::<_, i64>(0)?);
+                }
             }
             let n = durs.len();
             if n == 0 {
@@ -1239,15 +1322,26 @@ impl SqliteStore {
             }
         };
 
-        let quarantined_flaky: i64 = conn
-            .prepare_cached(
+        let quarantined_flaky: i64 = if let Some(proj) = project_id {
+            conn.prepare_cached(
+                "SELECT COALESCE(SUM(CASE WHEN quarantined != 0 THEN 1 ELSE 0 END), 0)
+                 FROM flaky_tests WHERE project_id = ?1",
+            )?
+            .query_row([proj], |r| r.get(0))?
+        } else {
+            conn.prepare_cached(
                 "SELECT COALESCE(SUM(CASE WHEN quarantined != 0 THEN 1 ELSE 0 END), 0) FROM flaky_tests",
             )?
-            .query_row([], |r| r.get(0))?;
+            .query_row([], |r| r.get(0))?
+        };
 
-        let policy_refusals: i64 = conn
-            .prepare_cached("SELECT COUNT(*) FROM audit WHERE allowed = 0")?
-            .query_row([], |r| r.get(0))?;
+        // Audit rows are organization-wide; omit cross-tenant totals when filtered to one project.
+        let policy_refusals: i64 = if project_id.is_some() {
+            0
+        } else {
+            conn.prepare_cached("SELECT COUNT(*) FROM audit WHERE allowed = 0")?
+                .query_row([], |r| r.get(0))?
+        };
 
         let total_u = u64::try_from(total_runs).unwrap_or(0);
         let finished_u = u64::try_from(finished_runs).unwrap_or(0);

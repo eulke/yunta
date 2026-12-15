@@ -518,6 +518,63 @@ impl PolicyManager {
         Ok(())
     }
 
+    /// Evaluates active organization policy ceilings before executing `box.run`
+    /// (`policy_expired`, `execution: remote_only`, `sandbox_external_forbid`, `guards_required`).
+    pub fn check_box_run_allowed(
+        &self,
+        config: &Config,
+        external_sandbox: bool,
+        is_remote: bool,
+        now_ms: i64,
+    ) -> Result<(), ProtocolError> {
+        let guard = self.inner.lock().map_err(|_| lock_err())?;
+        let Some(bundle) = &guard.bundle else {
+            return Ok(());
+        };
+        if now_ms >= bundle.expires_at_ms {
+            return Err(ProtocolError::new(
+                ErrorCode::Refused,
+                Some("policy_expired"),
+                "signed organization policy bundle expired; refresh policy before running commands",
+            ));
+        }
+        let policy = &bundle.policy;
+        if policy.execution == ExecutionMode::RemoteOnly && !is_remote {
+            return Err(ProtocolError::new(
+                ErrorCode::Refused,
+                Some("policy_remote_only"),
+                "project requires `execution: remote_only`; re-run with `--server <host:port>`",
+            ));
+        }
+        if policy.sandbox_external_forbid && external_sandbox {
+            return Err(ProtocolError::new(
+                ErrorCode::Refused,
+                Some("policy_sandbox_external"),
+                "organization policy forbids running on a machine declaring `sandbox: external`",
+            ));
+        }
+        for req_guard in &policy.guards_required {
+            let in_guards = config
+                .guards
+                .iter()
+                .any(|g| g.as_str() == req_guard.as_str());
+            let in_cmds = config
+                .commands
+                .keys()
+                .any(|k| k.as_str() == req_guard.as_str());
+            if !in_guards || !in_cmds {
+                return Err(ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("policy_guards_required"),
+                    format!(
+                        "organization policy requires guard `{req_guard}` to be declared in `guards:` and `commands:`"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Evaluates active organization policy ceilings for `project_id` before starting a run (zero network calls).
     pub fn check_run_start_for_project(
         &self,

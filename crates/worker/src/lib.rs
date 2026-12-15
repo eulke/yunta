@@ -281,8 +281,9 @@ impl WorkerRunner {
                 "blob bytes do not match declared SHA-256 digest",
             ));
         }
+        let exact_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let signed = self
-            .presign_put(run_id, lease_epoch, digest, (bytes.len() as u64).max(1))
+            .presign_put(run_id, lease_epoch, digest, exact_bytes)
             .await?;
         let resp = self
             .blob_http

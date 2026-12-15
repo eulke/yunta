@@ -38705,6 +38705,12 @@
                 "const": "merge_queue_changed",
                 "type": "string"
               },
+              "project_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "status": {
                 "$ref": "#/$defs/MergeQueueStatusView"
               },

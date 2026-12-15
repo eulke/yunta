@@ -221,7 +221,12 @@ async fn connect_with_backoff(
         match WorkerRunner::connect_and_register(worker_cfg.clone()).await {
             Ok((runner, _)) => return Ok(runner),
             Err(err) => {
-                if shutdown.is_cancelled() {
+                if shutdown.is_cancelled()
+                    || matches!(
+                        err.code,
+                        ErrorCode::Unauthenticated | ErrorCode::Forbidden | ErrorCode::Incompatible
+                    )
+                {
                     return Err(err);
                 }
                 let delay = backoff

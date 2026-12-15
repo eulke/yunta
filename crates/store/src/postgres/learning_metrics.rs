@@ -82,6 +82,50 @@ impl PostgresStore {
         })
     }
 
+    /// Lists learning signals strictly after `since_seq`, optionally filtered to `project_id`
+    /// in SQL before `LIMIT` so busy tenants never starve other projects.
+    pub fn list_learning_signals_for_project(
+        &self,
+        project_id: Option<&str>,
+        since_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<LearningSignal>, StoreError> {
+        let Some(proj_str) = project_id else {
+            return self.list_learning_signals(since_seq, limit);
+        };
+        let pool = self.pool();
+        let proj = proj_str.to_string();
+        let since_i = i64::try_from(since_seq).unwrap_or(i64::MAX);
+        let limit_i = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "SELECT signal_seq, body_json::text
+                     FROM learning_events
+                     WHERE signal_seq > $1
+                       AND kind <> 'sequence_allocated'
+                       AND body_json->>'project_id' = $2
+                     ORDER BY signal_seq ASC LIMIT $3",
+                )
+                .await
+                .map_err(pg_err)?;
+            let rows = client
+                .query(&stmt, &[&since_i, &proj, &limit_i])
+                .await
+                .map_err(pg_err)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let seq_i: i64 = row.get(0);
+                let raw: String = row.get(1);
+                let mut sig: LearningSignal = serde_json::from_str(&raw)?;
+                sig.signal_seq = u64::try_from(seq_i).unwrap_or(0);
+                out.push(sig);
+            }
+            Ok(out)
+        })
+    }
+
     /// Purges all learning signals tied to `run_id`.
     pub fn purge_learning_by_run(&self, run_id: &str) -> Result<usize, StoreError> {
         let pool = self.pool();
@@ -288,36 +332,72 @@ impl PostgresStore {
     /// Computes a [`MetricsSummaryView`] directly via SQL aggregates (including true
     /// `PERCENTILE_CONT(0.5)` median duration) over `runs`, `flaky_tests`, and `audit`.
     pub fn compute_metrics_summary(&self) -> Result<MetricsSummaryView, StoreError> {
+        self.compute_metrics_summary_for_project(None)
+    }
+
+    /// Computes a [`MetricsSummaryView`] optionally filtered to a single tenant `project_id`.
+    pub fn compute_metrics_summary_for_project(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<MetricsSummaryView, StoreError> {
         /// Reference baseline price in cents per 1M weighted tokens when per-run cost is unset.
         const BASELINE_CENTS_PER_MILLION_TOKENS: u64 = 300;
         /// One million tokens scaling divisor for cost estimation.
         const ONE_MILLION_TOKENS: u64 = 1_000_000;
 
         let pool = self.pool();
+        let project_owned = project_id.map(str::to_string);
         self.block_on(async move {
             let client = get_client(&pool).await?;
-            let row = client
-                .query_one(
-                    "SELECT
-                        COUNT(*)::BIGINT,
-                        COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0)::BIGINT,
-                        COALESCE(SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END), 0)::BIGINT,
-                        COALESCE(SUM(CASE WHEN status = 'finished' THEN 1 ELSE 0 END), 0)::BIGINT,
-                        COALESCE(SUM(CASE WHEN outcome = 'delivered' THEN 1 ELSE 0 END), 0)::BIGINT,
-                        COALESCE(CAST(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY GREATEST(updated_at_ms - created_at_ms, 0)) FILTER (WHERE status = 'finished') AS BIGINT), 0),
-                        COALESCE(SUM(reroutes), 0)::BIGINT,
-                        COALESCE(SUM(open_findings), 0)::BIGINT,
-                        COALESCE(SUM(CASE WHEN confined THEN 1 ELSE 0 END), 0)::BIGINT,
-                        COALESCE(SUM(CASE WHEN untrusted_gated THEN 1 ELSE 0 END), 0)::BIGINT,
-                        COALESCE(SUM(engine_faults), 0)::BIGINT,
-                        COALESCE(SUM(weighted_tokens), 0)::BIGINT,
-                        COALESCE(SUM(cache_read_tokens), 0)::BIGINT,
-                        COALESCE(SUM(estimated_cost_cents), 0)::BIGINT
-                     FROM runs",
-                    &[],
-                )
-                .await
-                .map_err(pg_err)?;
+            let row = if let Some(ref proj) = project_owned {
+                client
+                    .query_one(
+                        "SELECT
+                            COUNT(*)::BIGINT,
+                            COALESCE(SUM(CASE WHEN r.status = 'running' THEN 1 ELSE 0 END), 0)::BIGINT,
+                            COALESCE(SUM(CASE WHEN r.status = 'waiting' THEN 1 ELSE 0 END), 0)::BIGINT,
+                            COALESCE(SUM(CASE WHEN r.status = 'finished' THEN 1 ELSE 0 END), 0)::BIGINT,
+                            COALESCE(SUM(CASE WHEN r.outcome = 'delivered' THEN 1 ELSE 0 END), 0)::BIGINT,
+                            COALESCE(CAST(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY GREATEST(r.updated_at_ms - r.created_at_ms, 0)) FILTER (WHERE r.status = 'finished') AS BIGINT), 0),
+                            COALESCE(SUM(r.reroutes), 0)::BIGINT,
+                            COALESCE(SUM(r.open_findings), 0)::BIGINT,
+                            COALESCE(SUM(CASE WHEN r.confined THEN 1 ELSE 0 END), 0)::BIGINT,
+                            COALESCE(SUM(CASE WHEN r.untrusted_gated THEN 1 ELSE 0 END), 0)::BIGINT,
+                            COALESCE(SUM(r.engine_faults), 0)::BIGINT,
+                            COALESCE(SUM(r.weighted_tokens), 0)::BIGINT,
+                            COALESCE(SUM(r.cache_read_tokens), 0)::BIGINT,
+                            COALESCE(SUM(r.estimated_cost_cents), 0)::BIGINT
+                         FROM runs r
+                         LEFT JOIN run_starters rs ON rs.run_id = r.run_id
+                         WHERE COALESCE(NULLIF(rs.project_id, ''), NULLIF(NULLIF(r.project_id, ''), '01J00000000000000000000000'), 'default') = $1",
+                        &[proj],
+                    )
+                    .await
+                    .map_err(pg_err)?
+            } else {
+                client
+                    .query_one(
+                        "SELECT
+                            COUNT(*)::BIGINT,
+                            COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0)::BIGINT,
+                            COALESCE(SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END), 0)::BIGINT,
+                            COALESCE(SUM(CASE WHEN status = 'finished' THEN 1 ELSE 0 END), 0)::BIGINT,
+                            COALESCE(SUM(CASE WHEN outcome = 'delivered' THEN 1 ELSE 0 END), 0)::BIGINT,
+                            COALESCE(CAST(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY GREATEST(updated_at_ms - created_at_ms, 0)) FILTER (WHERE status = 'finished') AS BIGINT), 0),
+                            COALESCE(SUM(reroutes), 0)::BIGINT,
+                            COALESCE(SUM(open_findings), 0)::BIGINT,
+                            COALESCE(SUM(CASE WHEN confined THEN 1 ELSE 0 END), 0)::BIGINT,
+                            COALESCE(SUM(CASE WHEN untrusted_gated THEN 1 ELSE 0 END), 0)::BIGINT,
+                            COALESCE(SUM(engine_faults), 0)::BIGINT,
+                            COALESCE(SUM(weighted_tokens), 0)::BIGINT,
+                            COALESCE(SUM(cache_read_tokens), 0)::BIGINT,
+                            COALESCE(SUM(estimated_cost_cents), 0)::BIGINT
+                         FROM runs",
+                        &[],
+                    )
+                    .await
+                    .map_err(pg_err)?
+            };
             let total_runs: i64 = row.get(0);
             let running_runs: i64 = row.get(1);
             let waiting_runs: i64 = row.get(2);
@@ -333,23 +413,38 @@ impl PostgresStore {
             let total_cache_read_tokens: i64 = row.get(12);
             let recorded_cost_cents: i64 = row.get(13);
 
-            let q_row = client
-                .query_one(
-                    "SELECT COALESCE(SUM(CASE WHEN quarantined THEN 1 ELSE 0 END), 0)::BIGINT FROM flaky_tests",
-                    &[],
-                )
-                .await
-                .map_err(pg_err)?;
+            let q_row = if let Some(ref proj) = project_owned {
+                client
+                    .query_one(
+                        "SELECT COALESCE(SUM(CASE WHEN quarantined THEN 1 ELSE 0 END), 0)::BIGINT
+                         FROM flaky_tests WHERE project_id = $1",
+                        &[proj],
+                    )
+                    .await
+                    .map_err(pg_err)?
+            } else {
+                client
+                    .query_one(
+                        "SELECT COALESCE(SUM(CASE WHEN quarantined THEN 1 ELSE 0 END), 0)::BIGINT FROM flaky_tests",
+                        &[],
+                    )
+                    .await
+                    .map_err(pg_err)?
+            };
             let quarantined_flaky: i64 = q_row.get(0);
 
-            let audit_row = client
-                .query_one(
-                    "SELECT COUNT(*)::BIGINT FROM audit WHERE NOT allowed",
-                    &[],
-                )
-                .await
-                .map_err(pg_err)?;
-            let policy_refusals: i64 = audit_row.get(0);
+            let policy_refusals: i64 = if project_owned.is_some() {
+                0
+            } else {
+                let audit_row = client
+                    .query_one(
+                        "SELECT COUNT(*)::BIGINT FROM audit WHERE NOT allowed",
+                        &[],
+                    )
+                    .await
+                    .map_err(pg_err)?;
+                audit_row.get(0)
+            };
 
             let total_u = u64::try_from(total_runs).unwrap_or(0);
             let finished_u = u64::try_from(finished_runs).unwrap_or(0);

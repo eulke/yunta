@@ -166,12 +166,20 @@ impl ScheduleStore {
     /// Loads declarative schedules from `<project_root>/.yunta/schedules.yaml` if present,
     /// registering each valid schedule while preserving any persisted `last_fired_ms`.
     pub fn load_project_schedules_yaml(&self, project_root: &Path) -> Result<usize, ProtocolError> {
-        let path = project_root.join(".yunta/schedules.yaml");
+        if !project_root.exists() {
+            return Ok(0);
+        }
+        let path = yunta_engine::workflows::ensure_no_symlink_escape_under(
+            project_root,
+            &[".yunta", "schedules.yaml"],
+        )?;
         if !path.is_file() {
             return Ok(0);
         }
-        let raw = std::fs::read_to_string(&path)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+        let raw = yunta_engine::workflows::read_confined_text_file(
+            project_root,
+            ".yunta/schedules.yaml",
+        )?;
         let parsed = parse_yaml(&raw)
             .map_err(|e| ProtocolError::invalid("invalid_schedules_yaml", e.to_string()))?;
         let specs = parse_schedules_yaml_node(&parsed)?;
