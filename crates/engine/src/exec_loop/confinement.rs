@@ -642,7 +642,7 @@ fn build_command_confinement_with_home(
     let user = std::env::var("USER").unwrap_or_else(|_| "yunta".to_string());
     let pass_vars = collect_pass_vars(input.config);
 
-    let env = build_session_env(&SessionEnvSpec {
+    let mut env = build_session_env(&SessionEnvSpec {
         home: &host_home,
         tmpdir: input.session_dir,
         git_config_global: &gitconfig,
@@ -671,6 +671,15 @@ fn build_command_confinement_with_home(
         input.project_root,
         input.tree,
     );
+    #[cfg(unix)]
+    super::cargo_cache::configure(
+        &mut env,
+        input.tree,
+        input.session_dir,
+        &host_home,
+        input.config,
+        &readable,
+    )?;
     readable.push(input.tree.to_path_buf());
     readable.push(input.session_dir.to_path_buf());
     readable.push(input.project_root.join(".git"));
@@ -762,7 +771,7 @@ fn build_session_confinement_with_home(
     let user = std::env::var("USER").unwrap_or_else(|_| "yunta".to_string());
     let pass_vars = collect_pass_vars(input.config);
 
-    let env = build_session_env(&SessionEnvSpec {
+    let mut env = build_session_env(&SessionEnvSpec {
         home: &host_home,
         tmpdir: input.session_dir,
         git_config_global: &gitconfig,
@@ -801,6 +810,15 @@ fn build_session_confinement_with_home(
         input.project_root,
         input.tree,
     );
+    #[cfg(unix)]
+    super::cargo_cache::configure(
+        &mut env,
+        input.tree,
+        input.session_dir,
+        &host_home,
+        input.config,
+        &readable,
+    )?;
     readable.push(input.tree.to_path_buf());
     readable.push(input.session_dir.to_path_buf());
     readable.push(input.knowledge_ro_dir.to_path_buf());

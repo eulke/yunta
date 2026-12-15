@@ -5536,6 +5536,7 @@ impl Engine {
                     &params.run_id,
                     actor.clone(),
                     EventBody::ScopeDecided {
+                        decision: Some(params.decision_id.clone()),
                         session: sess,
                         granted: params.option.as_str() == "approve",
                         by: actor.id.clone(),
@@ -5560,8 +5561,15 @@ impl Engine {
                     .rev()
                     .find_map(|ev| match &ev.body {
                         EventBody::CriterionContested {
-                            node, criterion, ..
-                        } if node == &open_dec.node => Some(criterion.clone()),
+                            node,
+                            criterion,
+                            decision,
+                            ..
+                        } if node == &open_dec.node
+                            && decision.as_ref().is_none_or(|id| id == &params.decision_id) =>
+                        {
+                            Some(criterion.clone())
+                        }
                         _ => None,
                     });
                 self.append_next(

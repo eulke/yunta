@@ -1,9 +1,11 @@
 //! Real execution loop modules driving `Engine::drive_run`.
 //!
-//! Splits confinement/proxy setup (`confinement`), workspace/command/delivery judgment
+//! Splits private Cargo storage (`cargo_cache`), confinement/proxy setup (`confinement`), workspace/command/delivery judgment
 //! (`judge`), prompt compilation & handover (`prompt`), closing judgment (`closing`),
 //! parallel task execution (`tasks`), and core agent sessions (`session`) into cohesive units.
 
+#[cfg(unix)]
+mod cargo_cache;
 pub mod closing;
 pub mod confinement;
 pub mod judge;

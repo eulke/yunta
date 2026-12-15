@@ -632,6 +632,9 @@ pub enum EventBody {
     },
     SessionOpened {
         session: SessionId,
+        /// Task identity is explicit because concurrent sessions share the same node and visit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<TaskId>,
         node: NodePath,
         visit: u32,
         provider: ProviderId,
@@ -698,6 +701,9 @@ pub enum EventBody {
         session: Option<SessionId>,
     },
     TaskStarted {
+        /// Set only for a task that edits its own worktree instead of the run branch.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        isolated: bool,
         node: NodePath,
         task: TaskId,
         attempt: u32,
@@ -731,6 +737,9 @@ pub enum EventBody {
         commit: Option<String>,
     },
     CriterionContested {
+        /// Binds the request to its reply even when concurrent tasks interleave events.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision: Option<DecisionId>,
         node: NodePath,
         task: Option<TaskId>,
         criterion: String,
@@ -741,11 +750,17 @@ pub enum EventBody {
         accepted_criterion: Option<String>,
     },
     ScopeRequested {
+        /// Human approvals may arrive out of order. Rule decisions have no decision ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision: Option<DecisionId>,
         session: SessionId,
         paths: Vec<String>,
         reason: String,
     },
     ScopeDecided {
+        /// Human approvals may arrive out of order. Rule decisions have no decision ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision: Option<DecisionId>,
         session: SessionId,
         granted: bool,
         by: String,

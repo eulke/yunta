@@ -17,6 +17,7 @@ import {
   useOpenedPlaces,
   useRecordOpenedPlace,
   useRun,
+  useRunEvents,
   useRunTopicSubscription,
 } from "../../protocol/queries";
 import { DecisionBar } from "./DecisionBar";
@@ -27,6 +28,7 @@ import {
   missingRequiredQuestions,
   notesForPart,
   placeIdForPart,
+  taskBudgetRisk,
 } from "./DecisionPlaces";
 import {
   ChangedFilePlace,
@@ -77,6 +79,11 @@ export function DecisionDeskPage({
   const draft = useDecisionDraft(actorId, runId, decisionId);
   const decision = decisionQuery.data;
   const run = runQuery.data;
+  const intervention = decision?.kind === "scope" || decision?.kind === "contest";
+  const history = useRunEvents(
+    runId,
+    workspaceReady && intervention && Boolean(decision?.open && decision.plan && run?.usage.cap),
+  );
   const openedPlacesQuery = useOpenedPlaces(
     decisionId,
     workspaceReady && Boolean(decision?.id && actorId),
@@ -286,6 +293,18 @@ export function DecisionDeskPage({
   }
 
   // Only gate decisions accept inline `decision.note` attachments on the backend.
+  const remaining = run?.decisions.filter((item) => item.open && item.id !== decision.id) ?? [];
+  const nextDecision = remaining[0];
+  const remainingTokens = run ? Math.max(0, run.usage.cap - run.usage.weighted_tokens) : 0;
+  const risk =
+    intervention && decision.open && decision.plan && history.data && run?.usage.cap
+      ? taskBudgetRisk(
+          history.data.items.map((event) => event.body),
+          decision.node,
+          decision.plan.tasks.length,
+          remainingTokens,
+        )
+      : null;
   const canComment = canApprove && decision.open && decision.kind === "gate";
   const questions = decision.questions?.questions ?? [];
   const missingReq = missingRequiredQuestions(questions, draft.state.questionAnswers);
@@ -405,8 +424,40 @@ export function DecisionDeskPage({
         </div>
 
         <p className="mt-1 truncate text-body text-ink-primary font-medium">
-          {renderBacktickSpans(decision.plan?.summary || decision.question)}
+          {renderBacktickSpans(
+            intervention
+              ? (decision.question.split("\n")[0] ?? decision.question)
+              : decision.plan?.summary || decision.question,
+          )}
         </p>
+        {risk && (
+          <p role="status" className="mt-1 text-caption text-tone-warning-fg">
+            {remainingTokens.toLocaleString()} weighted tokens left. At the current average,
+            unstarted tasks alone may use {risk.estimate.toLocaleString()}.
+          </p>
+        )}
+        {!decision.open && (
+          <div role="status" className="mt-2 flex flex-wrap items-center gap-2 text-label">
+            <span className="text-tone-success-fg">
+              Recorded {decision.resolved_option} for {decision.kind} · {decision.id.slice(-6)}
+            </span>
+            {nextDecision ? (
+              <Link
+                to="/runs/$runId/decisions/$decisionId"
+                params={{ runId, decisionId: nextDecision.id }}
+                className="text-tone-accent-fg underline"
+              >
+                {remaining.length}{" "}
+                {remaining.length === 1 ? "decision remains" : "decisions remain"}. Review{" "}
+                {nextDecision.kind} for {nextDecision.node} →
+              </Link>
+            ) : run ? (
+              <Link to="/runs/$runId" params={{ runId }} className="text-tone-accent-fg underline">
+                View run · {run.status} →
+              </Link>
+            ) : null}
+          </div>
+        )}
         {run?.request ? (
           <p className="truncate text-caption text-ink-muted">You asked: {run.request}</p>
         ) : null}
@@ -571,8 +622,13 @@ export function DecisionDeskPage({
         missingQuestions={missingReq}
         answerText={draft.state.answerText}
         canResolve={canApprove}
+        otherDecisions={remaining.length}
         resolving={mutations.resolveDecision.isPending}
-        resolveError={mutations.resolveDecision.error}
+        resolveError={
+          mutations.resolveDecision.variables?.decision_id === decision.id
+            ? mutations.resolveDecision.error
+            : null
+        }
         onAnswerTextChange={draft.setAnswerText}
         onJumpToQuestions={() => selectPlace("questions")}
         onJumpToPlace={(id) => selectPlace(id)}

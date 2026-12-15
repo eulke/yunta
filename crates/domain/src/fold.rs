@@ -457,7 +457,15 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                 state.deadlines.remove(&closed.opened_at_seq);
                 let had_parked = closed.parked_session.is_some();
                 if let Some(sess) = closed.parked_session {
-                    state.parked_sessions.remove(&sess);
+                    if let Some(other) = state
+                        .open_decisions
+                        .values()
+                        .find(|d| d.parked_session.as_ref() == Some(&sess))
+                    {
+                        state.parked_sessions.insert(sess, other.decision.clone());
+                    } else {
+                        state.parked_sessions.remove(&sess);
+                    }
                 }
                 match closed.kind {
                     DecisionKind::Gate => {

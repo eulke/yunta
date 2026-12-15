@@ -118,7 +118,9 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
     );
   }
 
-  const openDecision = run.decisions.find((d) => d.open);
+  const pending = run.decisions.filter((d) => d.open);
+  const openDecision = pending[0];
+  const remaining = Math.max(0, run.usage.cap - run.usage.weighted_tokens);
   const activeSession = run.sessions.find((s) => s.active);
   const stopReasonText = formatStopReason(run.stop_reason);
 
@@ -181,6 +183,7 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
             <span>·</span>
             <span>{formatTokens(run.usage.weighted_tokens)} weighted tokens</span>
             <span>·</span>
+            {run.usage.cap > 0 && <span>{formatTokens(remaining)} remaining</span>}
             <span>{run.tasks.length} tasks</span>
           </div>
         </div>
@@ -192,7 +195,9 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
               params={{ runId: run.id, decisionId: openDecision.id }}
               className="inline-flex items-center gap-1.5 rounded-sm bg-ctrl-primary-bg px-3 py-1.5 text-label font-medium text-ctrl-primary-ink hover:bg-ctrl-primary-highlight"
             >
-              Open waiting decision
+              {pending.length > 1
+                ? `Review ${pending.length} pending decisions`
+                : "Open waiting decision"}
             </Link>
           ) : null}
           {canRun && (run.status === "running" || run.status === "waiting") ? (
@@ -320,7 +325,9 @@ export function RunDetailPage({ runId, tab }: { runId: string; tab: RunDetailTab
               </div>
               <ul className="divide-y divide-border-subtle">
                 {run.route.nodes.map((node) => {
-                  const matchingDec = run.decisions.find((d) => d.node === node.path);
+                  const matchingDec =
+                    pending.find((d) => d.node === node.path) ??
+                    run.decisions.findLast((d) => d.node === node.path);
                   return (
                     <li
                       key={node.path}

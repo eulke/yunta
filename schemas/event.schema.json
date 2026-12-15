@@ -1019,6 +1019,17 @@
             "session": {
               "$ref": "#/$defs/SessionId"
             },
+            "task": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TaskId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Task identity is explicit because concurrent sessions share the same node and visit."
+            },
             "visit": {
               "format": "uint32",
               "minimum": 0,
@@ -1287,6 +1298,10 @@
             "base_commit": {
               "type": "string"
             },
+            "isolated": {
+              "description": "Set only for a task that edits its own worktree instead of the run branch.",
+              "type": "boolean"
+            },
             "kind": {
               "const": "task_started",
               "type": "string"
@@ -1447,6 +1462,17 @@
             "criterion": {
               "type": "string"
             },
+            "decision": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DecisionId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Binds the request to its reply even when concurrent tasks interleave events."
+            },
             "kind": {
               "const": "criterion_contested",
               "type": "string"
@@ -1500,6 +1526,17 @@
         },
         {
           "properties": {
+            "decision": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DecisionId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Human approvals may arrive out of order. Rule decisions have no decision ID."
+            },
             "kind": {
               "const": "scope_requested",
               "type": "string"
@@ -1529,6 +1566,17 @@
           "properties": {
             "by": {
               "type": "string"
+            },
+            "decision": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DecisionId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Human approvals may arrive out of order. Rule decisions have no decision ID."
             },
             "granted": {
               "type": "boolean"

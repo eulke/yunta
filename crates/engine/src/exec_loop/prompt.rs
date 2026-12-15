@@ -415,6 +415,7 @@ pub(crate) fn find_parked_resume_candidate(
             EventBody::SessionOpened {
                 session,
                 node: snode,
+                task,
                 provider,
                 model,
                 requested_model,
@@ -422,10 +423,12 @@ pub(crate) fn find_parked_resume_candidate(
                 resume_handle,
                 ..
             } => {
-                let current_task = active_tasks_by_node
-                    .get(snode)
-                    .filter(|set| set.len() == 1)
-                    .and_then(|set| set.iter().next().cloned());
+                let current_task = task.clone().or_else(|| {
+                    active_tasks_by_node
+                        .get(snode)
+                        .filter(|set| set.len() == 1)
+                        .and_then(|set| set.iter().next().cloned())
+                });
                 let clean_handle = resume_handle
                     .as_deref()
                     .map(str::trim)
@@ -1382,6 +1385,7 @@ pub(crate) fn collect_resolved_parked_context(
     engine: &Engine,
     events: &[Event],
     node: &NodePath,
+    task_id: Option<&TaskId>,
 ) -> (Vec<String>, Vec<String>) {
     let mut dec_meta: BTreeMap<
         yunta_domain::id::DecisionId,
@@ -1391,8 +1395,8 @@ pub(crate) fn collect_resolved_parked_context(
             Option<yunta_domain::id::SessionId>,
         ),
     > = BTreeMap::new();
-    let mut session_requested_scope: BTreeMap<yunta_domain::id::SessionId, VecDeque<Vec<String>>> =
-        BTreeMap::new();
+    let mut requests = BTreeMap::new();
+    let mut unkeyed = BTreeMap::new();
     let mut session_nodes: BTreeMap<yunta_domain::id::SessionId, NodePath> = BTreeMap::new();
     let mut granted_scope = Vec::new();
     let mut resolutions = Vec::new();
@@ -1402,25 +1406,39 @@ pub(crate) fn collect_resolved_parked_context(
             EventBody::SessionOpened {
                 session,
                 node: snode,
+                task,
                 ..
-            } => {
+            } if task.as_ref() == task_id => {
                 session_nodes.insert(session.clone(), snode.clone());
             }
-            EventBody::ScopeRequested { session, paths, .. } => {
-                session_requested_scope
-                    .entry(session.clone())
-                    .or_default()
-                    .push_back(paths.clone());
+            EventBody::ScopeRequested {
+                decision,
+                session,
+                paths,
+                ..
+            } => {
+                if let Some(id) = decision {
+                    requests.insert((session, id), paths);
+                } else {
+                    unkeyed
+                        .entry(session)
+                        .or_insert_with(VecDeque::new)
+                        .push_back(paths);
+                }
             }
             EventBody::ScopeDecided {
-                session, granted, ..
+                decision,
+                session,
+                granted,
+                ..
             } => {
-                let popped = session_requested_scope
-                    .get_mut(session)
-                    .and_then(VecDeque::pop_front);
+                let paths = decision
+                    .as_ref()
+                    .and_then(|id| requests.remove(&(session, id)))
+                    .or_else(|| unkeyed.get_mut(session).and_then(VecDeque::pop_front));
                 if *granted && session_nodes.get(session) == Some(node) {
-                    if let Some(paths) = popped {
-                        granted_scope.extend(paths);
+                    if let Some(paths) = paths {
+                        granted_scope.extend(paths.iter().cloned());
                     }
                 }
             }
@@ -1443,8 +1461,10 @@ pub(crate) fn collect_resolved_parked_context(
                 ..
             } => {
                 if let Some((kind, dnode, parked_sess)) = dec_meta.get(decision) {
-                    let belongs = dnode == node
-                        || parked_sess.as_ref().and_then(|s| session_nodes.get(s)) == Some(node);
+                    let belongs = parked_sess.as_ref().map_or_else(
+                        || task_id.is_none() && dnode == node,
+                        |s| session_nodes.get(s) == Some(node),
+                    );
                     if belongs
                         && matches!(
                             kind,
@@ -1775,6 +1795,7 @@ nodes:
             mk(
                 1,
                 EventBody::SessionOpened {
+                    task: None,
                     session: s1.clone(),
                     node: node.clone(),
                     visit: 1,
@@ -1818,6 +1839,7 @@ nodes:
             mk(
                 1,
                 EventBody::SessionOpened {
+                    task: None,
                     session: s1.clone(),
                     node: node.clone(),
                     visit: 1,
@@ -1881,6 +1903,7 @@ nodes:
             mk(
                 2,
                 EventBody::TaskStarted {
+                    isolated: false,
                     node: node.clone(),
                     task: t1.clone(),
                     attempt: 1,
@@ -1912,6 +1935,7 @@ nodes:
             mk(
                 5,
                 EventBody::TaskStarted {
+                    isolated: false,
                     node: node.clone(),
                     task: t2.clone(),
                     attempt: 2,
@@ -1921,6 +1945,7 @@ nodes:
             mk(
                 6,
                 EventBody::SessionOpened {
+                    task: None,
                     session: s2.clone(),
                     node: node.clone(),
                     visit: 2,

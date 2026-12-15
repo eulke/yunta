@@ -297,6 +297,38 @@ impl WorkspaceManager {
         Ok((tree_path, effective_base))
     }
 
+    /// Reopens a paused task only at its recorded path and base in this repository.
+    pub fn resume_task_tree(
+        &self,
+        run_id: &str,
+        label: &str,
+        base: &str,
+    ) -> Result<PathBuf, WorkspaceError> {
+        let path = self
+            .worktrees_root
+            .join(format!("run-{run_id}-task-{label}"));
+        let invalid = || {
+            WorkspaceError::InvalidInput(
+                "paused task tree is missing or has a different repository or base".into(),
+            )
+        };
+        let tree = self.confine_existing_run_tree(&path).ok_or_else(invalid)?;
+        if tree.parent() != Some(self.worktrees_root.canonicalize()?.as_path())
+            || !tree.join(".git").symlink_metadata()?.is_file()
+            || self.git.rev_parse(&tree, "HEAD")? != base
+        {
+            return Err(invalid());
+        }
+        let common = |dir: &Path| -> Result<PathBuf, WorkspaceError> {
+            let output = self.git.run(dir, &["rev-parse", "--git-common-dir"])?;
+            Ok(dir.join(output.stdout.trim()).canonicalize()?)
+        };
+        if common(&tree)? != common(&self.repo_root)? {
+            return Err(invalid());
+        }
+        Ok(path)
+    }
+
     /// Prepares an isolated worktree for one parallel task at `head_sha`.
     pub fn prepare_task_tree(
         &self,

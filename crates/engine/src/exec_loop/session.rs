@@ -175,7 +175,7 @@ pub async fn execute_run_agent(
         )
     };
     let (granted_scope, decision_resolutions) =
-        collect_resolved_parked_context(engine, events, &node);
+        collect_resolved_parked_context(engine, events, &node, None);
     let parked_resume = find_parked_resume_candidate(events, &node, None);
     let recommended_gate_menus = collect_recommended_gate_menus(&checked.workflow, node.as_str());
     let carried_notes = collect_carried_notes(engine, events, &node, None);
@@ -2124,6 +2124,7 @@ pub(crate) async fn run_confined_session(
                 &inv.run_id,
                 Actor::engine(),
                 EventBody::SessionOpened {
+                    task: inv.current_task.as_ref().map(|t| t.id.clone()),
                     session: session_id.clone(),
                     node: inv.node.clone(),
                     visit: inv.visit,

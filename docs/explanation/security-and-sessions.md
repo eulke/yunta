@@ -6,6 +6,10 @@ Yunta runs every coding agent CLI inside a real operating-system sandbox (`sandb
 
 In the [shipping workflow](../guides/writing-workflows.md), an agent can change the implementation under `src/`. The test stays under `tests/`. The engine runs that test as a separate command. When designing your own workflow, keep the proof outside the writer's scope and check which credentials and network hosts the provider needs.
 
+## Rust dependencies
+
+For a Rust worktree with read access to the local Cargo Git cache, agents and checks use a private `CARGO_HOME`. Each session writes its own locks, Git metadata and checkouts. Git can read cached objects through alternates. The package registry stays subject to the host read policy. Host credentials and Git configuration are never copied. An offline build still needs the locked revisions and packages in the cache.
+
 ## Confinement model
 
 Every session receives a declarative `Confinement` specification enforced by `yunta-sandbox`:

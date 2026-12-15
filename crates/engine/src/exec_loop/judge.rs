@@ -2205,6 +2205,7 @@ fn build_and_store_receipt(
                 }
             }
             EventBody::CriterionContested {
+                decision: _,
                 node,
                 task,
                 criterion,

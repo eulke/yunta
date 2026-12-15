@@ -10,8 +10,52 @@ import {
   findingRelatesToTask,
   isReviewablePlace,
   missingRequiredQuestions,
+  taskBudgetRisk,
 } from "./DecisionPlaces";
 import { OverviewPlace, TaskPlace } from "./DecisionPlaceViews";
+
+it("shows the exact request even when a plan is attached", () => {
+  const question = "Allow cli-reference to edit checks.rs?\nThe renderer needs an exception.";
+  render(
+    <OverviewPlace
+      decision={{ ...SAMPLE_DECISION, kind: "scope", question }}
+      onJumpPlace={() => {}}
+    />,
+  );
+  expect(screen.getByText(/Allow cli-reference/).textContent).toBe(question);
+});
+
+it("estimates unstarted work using only task sessions on the same node", () => {
+  const bodies = [
+    { kind: "task_started", node: "implement", task: "manual", attempt: 1, base_commit: "base" },
+    { kind: "task_started", node: "implement", task: "cli", attempt: 1, base_commit: "base" },
+    {
+      kind: "session_opened",
+      session: "a",
+      node: "implement",
+      visit: 1,
+      model: "auto",
+      provider: "claude",
+    },
+    ...["a", "other"].map((session) => ({
+      kind: "turn_finished" as const,
+      session,
+      stop_reason: "end_turn",
+      usage: {
+        uncached_input: 0,
+        cache_write: 0,
+        cache_read: 0,
+        output: 0,
+        weighted_tokens: 573679,
+      },
+    })),
+  ] satisfies import("../../protocol/generated").EventBody[];
+  expect(taskBudgetRisk(bodies, "implement", 8, 680267)).toEqual({
+    unstarted: 6,
+    estimate: 1721037,
+  });
+  expect(taskBudgetRisk(bodies, "implement", 3, 680267)).toBeNull();
+});
 
 afterEach(() => {
   cleanup();
@@ -321,6 +365,7 @@ describe("DecisionBar 2-step confirmation", () => {
     const { rerender } = render(
       <DecisionBar
         decision={decisionWithUnrouted}
+        otherDecisions={2}
         runRevision={7}
         noteCount={1}
         places={places}
@@ -343,6 +388,7 @@ describe("DecisionBar 2-step confirmation", () => {
 
     // Click Step 1 approve -> enters Step 2.
     fireEvent.click(screen.getByRole("button", { name: /approve/i }));
+    expect(screen.getByText(/The run still needs 2 more decisions/)).toBeTruthy();
     const signBtn = screen.getByRole("button", { name: /sign approve/i }) as HTMLButtonElement;
 
     // Backend `target_kind: "no_session"` renders human label + unrouted warning!
