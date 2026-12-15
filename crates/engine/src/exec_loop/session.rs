@@ -701,6 +701,7 @@ impl OpenTaskSession {
                             run_id: self.inv.run_id.clone(),
                             session_id: self.session_id.clone(),
                             seq: self.voice_seq,
+                            turn: Some(self.turn_ordinal),
                             kind: "voice".to_string(),
                             text: self.redactor.redact(&delta),
                         });
@@ -730,6 +731,7 @@ impl OpenTaskSession {
                             run_id: self.inv.run_id.clone(),
                             session_id: self.session_id.clone(),
                             seq: self.voice_seq,
+                            turn: Some(self.turn_ordinal),
                             kind: "tool".to_string(),
                             text: txt,
                         });

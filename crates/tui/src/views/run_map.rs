@@ -344,17 +344,15 @@ fn render_voice_pane(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, theme: &Tu
             theme.muted(),
         )));
     } else {
-        let total = app.voice.len();
+        let wrapped = app.voice_lines(inner_w);
+        let tail = wrapped.len().saturating_sub(inner_h);
         let start = if app.voice_tailing {
-            total.saturating_sub(inner_h)
+            tail
         } else {
-            app.voice_scroll.min(total.saturating_sub(1))
+            app.voice_scroll.min(tail)
         };
-        for msg in app.voice.iter().skip(start).take(inner_h) {
-            let row = format!("[#{} {}] {}", msg.seq, msg.kind, msg.text);
-            for wline in hard_wrap_tokens(&row, inner_w) {
-                lines.push(Line::from(Span::styled(wline, theme.body())));
-            }
+        for line in wrapped.into_iter().skip(start).take(inner_h) {
+            lines.push(Line::from(Span::styled(line, theme.body())));
         }
     }
 

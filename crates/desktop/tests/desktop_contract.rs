@@ -5034,21 +5034,26 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
         .next()
         .unwrap()
         .id;
-    let voice_event = SubscriptionEvent::RunVoice {
-        topic: format!("run:{}/voice", sample_run_id.as_str()),
-        run_id: sample_run_id.clone(),
-        message: VoiceMessage {
+    for (seq, text) in [(1, "Running te"), (2, "st suite..."), (1, "Running te")] {
+        let voice_event = SubscriptionEvent::RunVoice {
+            topic: format!("run:{}/voice", sample_run_id.as_str()),
             run_id: sample_run_id.clone(),
-            session_id: yunta_domain::id::SessionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FC3").unwrap(),
-            seq: 1,
-            kind: "voice".to_string(),
-            text: "Running test suite...".to_string(),
-        },
-    };
-    let _ = tx.send(EpochNotification {
-        generation: 0,
-        notification: voice_event.into_notification(),
-    });
+            message: VoiceMessage {
+                run_id: sample_run_id.clone(),
+                session_id: yunta_domain::id::SessionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FC3")
+                    .unwrap(),
+                seq,
+                turn: Some(1),
+                kind: "voice".to_string(),
+                text: text.to_string(),
+            },
+        };
+        tx.send(EpochNotification {
+            generation: 0,
+            notification: voice_event.into_notification(),
+        })
+        .unwrap();
+    }
     // Also verify explicit hydrate_factory_section(Settings) preserves dirty draft.
     connection.update(&mut main_cx, |c, cx| {
         c.hydrate_factory_section(FactorySection::Settings, cx);
@@ -5126,7 +5131,8 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
         message: VoiceMessage {
             run_id: sample_run_id.clone(),
             session_id: yunta_domain::id::SessionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FC3").unwrap(),
-            seq: 2,
+            seq: 3,
+            turn: Some(2),
             kind: "voice".to_string(),
             text: "Still streaming...".to_string(),
         },
@@ -5149,6 +5155,12 @@ async fn gpui_live_push_preserves_dirty_settings_draft_and_avoids_preflight_spam
         rt.block_on(async { tokio::task::yield_now().await });
     }
     main_cx.run_until_parked();
+    store.read_with(&main_cx, |s, _| {
+        let rows = &s.voice_streams[&sample_run_id];
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].text, "Running test suite...");
+        assert_eq!(rows[1].text, "Still streaming...");
+    });
     assert_eq!(
         recorded
             .lock()

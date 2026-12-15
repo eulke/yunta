@@ -1,10 +1,15 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { act, cleanup, render, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { yuntaClient } from "./client";
 import type { InitializeResult } from "./generated";
-import { RealtimeProvider, useRunTopicSubscription } from "./queries";
+import {
+  RealtimeProvider,
+  useRunTopicSubscription,
+  useVoiceMessages,
+  voiceBufferStore,
+} from "./queries";
 
 class MockWebSocket {
   static readonly CONNECTING = 0;
@@ -193,4 +198,38 @@ describe("RealtimeProvider & useRunTopicSubscription", () => {
     expect(initSpy.mock.calls.length).toBeGreaterThan(initialCalls);
     vi.useRealTimers();
   });
+});
+
+it("grows one live voice row across fragments and preserves message boundaries", () => {
+  const run_id = "streamed";
+  const { result } = renderHook(() => useVoiceMessages(run_id));
+  const send = (seq: number, text: string, turn?: number, kind = "voice", session_id = "a") =>
+    act(() => voiceBufferStore.push(run_id, { run_id, session_id, seq, text, kind, turn }));
+  send(8, "tool_result (finished)", 1, "tool");
+  send(9, "I asked yo", 1);
+  const partial = result.current;
+  send(10, "u three q", 1);
+  send(10, "u three q", 1);
+  expect(result.current[1]?.text).toBe("I asked you three q");
+  expect(partial[1]?.text).toBe("I asked yo");
+  send(11, "uestion", 1);
+  send(12, "s.\n\n- **Which laye", 1);
+  send(13, "r:** `docs/`\n- ¿Qué sigue?", 1);
+  send(14, "Next turn", 2);
+  send(15, "Bash (started)", 2, "tool");
+  send(16, "After tool", 2);
+  send(18, "After gap", 2);
+  send(19, "Other session", 2, "voice", "b");
+  send(20, "No ", undefined, "voice", "b");
+  send(21, "turn", undefined, "voice", "b");
+  expect(result.current.map(({ seq, text }) => [seq, text])).toEqual([
+    [8, "tool_result (finished)"],
+    [9, "I asked you three questions.\n\n- **Which layer:** `docs/`\n- ¿Qué sigue?"],
+    [14, "Next turn"],
+    [15, "Bash (started)"],
+    [16, "After tool"],
+    [18, "After gap"],
+    [19, "Other session"],
+    [20, "No turn"],
+  ]);
 });
