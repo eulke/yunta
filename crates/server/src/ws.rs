@@ -64,6 +64,23 @@ pub async fn serve_axum_ws(
         }))
     };
 
+    // Re-validate cookie-backed sessions after subscribing to `revoked_rx` so a revocation
+    // arriving between HTTP upgrade authentication and `serve_axum_ws` entry cannot slip
+    // through until the first periodic tick.
+    if let Some(ref guard) = session_guard {
+        let now_ms = jiff::Timestamp::now().as_millisecond();
+        if !matches!(
+            service
+                .web_sessions()
+                .validate_and_touch_hash(guard.session_hash(), now_ms),
+            Ok(true)
+        ) {
+            // best-effort: close WebSocket immediately if session was revoked during upgrade.
+            let _ = ws_tx.send(close_policy("session expired or revoked")).await;
+            return;
+        }
+    }
+
     loop {
         if service.is_shutting_down() {
             // best-effort: notify client cleanly on daemon shutdown.

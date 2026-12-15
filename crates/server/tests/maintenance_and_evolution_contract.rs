@@ -138,6 +138,8 @@ fn build_drifted_maintenance_context(
                     ask_always: false,
                     runner_overrides: BTreeMap::new(),
                     merge_repair_item_id: None,
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
                 },
             };
             store.append(&ev).unwrap();

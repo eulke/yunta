@@ -71,6 +71,35 @@ impl ScheduleStore {
         Ok(self.list()?.into_iter().find(|e| e.name == name))
     }
 
+    /// Looks up one configured schedule by name alongside its authoritative owning `project_id`
+    /// and monotonic `generation` directly from the control store.
+    pub fn get_with_generation(
+        &self,
+        name: &str,
+    ) -> Result<Option<(ScheduleEntry, String, i64)>, ProtocolError> {
+        let Some((project_id, raw_json, generation)) = self
+            .store
+            .get_schedule_with_generation(name)
+            .map_err(store_err)?
+        else {
+            return Ok(None);
+        };
+        let mut entry: ScheduleEntry = serde_json::from_str(&raw_json)
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
+        if let Some(meta_proj) = entry
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if meta_proj != project_id {
+                return Ok(None);
+            }
+        }
+        entry.project = Some(project_id.clone());
+        Ok(Some((entry, project_id, generation)))
+    }
+
     /// Returns the durable owning `project_id` of schedule `name` directly from the control-store
     /// column, even if the serialized schedule JSON payload is unreadable.
     pub fn get_owner(&self, name: &str) -> Result<Option<String>, ProtocolError> {
@@ -213,15 +242,28 @@ impl ScheduleStore {
     }
 
     /// Atomically verifies schedule ownership against `allowed_project` (when `Some`) and claims
-    /// `(name, fire_at_ms)` inside a single store transaction, treating the persisted `project_id`
-    /// column as authoritative and rejecting mismatched serialized metadata.
+    /// `(name, fire_at_ms)` inside a single store transaction, updating `last_fired_ms` atomically
+    /// inside the same transaction without a post-claim upsert.
     pub fn claim_slot_scoped(
         &self,
         name: &str,
         fire_at_ms: i64,
         allowed_project: Option<&str>,
     ) -> Result<Option<ScheduleEntry>, ProtocolError> {
-        let (project_id, raw_json) = match self
+        Ok(self
+            .claim_slot_scoped_with_generation(name, fire_at_ms, allowed_project)?
+            .map(|(entry, _)| entry))
+    }
+
+    /// Variant of [`Self::claim_slot_scoped`] that also returns the schedule's authoritative
+    /// `generation` for binding deferred `overlap: queue` slots.
+    pub fn claim_slot_scoped_with_generation(
+        &self,
+        name: &str,
+        fire_at_ms: i64,
+        allowed_project: Option<&str>,
+    ) -> Result<Option<(ScheduleEntry, i64)>, ProtocolError> {
+        let (project_id, raw_json, generation) = match self
             .store
             .claim_schedule_slot_scoped(name, fire_at_ms, allowed_project)
             .map_err(store_err)?
@@ -242,42 +284,13 @@ impl ScheduleStore {
             yunta_store::server_state::ClaimScheduleSlotResult::Claimed {
                 project_id,
                 spec_json,
-            } => (project_id, spec_json),
+                generation,
+            } => (project_id, spec_json, generation),
         };
         let mut entry: ScheduleEntry = serde_json::from_str(&raw_json)
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
-        if let Some(meta_proj) = entry
-            .project
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if meta_proj != project_id {
-                return Err(ProtocolError::new(
-                    ErrorCode::Forbidden,
-                    Some("project_scope_denied"),
-                    format!(
-                        "schedule `{name}` metadata project `{meta_proj}` disagrees with owning project `{project_id}`"
-                    ),
-                ));
-            }
-        }
-        entry.project = Some(project_id.clone());
-        entry.last_fired_ms = Some(
-            entry
-                .last_fired_ms
-                .map_or(fire_at_ms, |prev| prev.max(fire_at_ms)),
-        );
-        let spec_json = serde_json::to_string(&entry)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
-        // best-effort: persist last_fired_ms only if schedule still belongs to the same project.
-        let _ = self.store.upsert_schedule_scoped(
-            &entry.name,
-            &project_id,
-            Some(&project_id),
-            &spec_json,
-        );
-        Ok(Some(entry))
+        entry.project = Some(project_id);
+        Ok(Some((entry, generation)))
     }
 
     /// Records the resulting run id and firing status (`started`, `skipped`, `queued`, `failed`)
@@ -295,15 +308,23 @@ impl ScheduleStore {
         Ok(())
     }
 
-    /// Persists an `overlap: queue` firing slot awaiting completion of a prior active run.
+    /// Persists an `overlap: queue` firing slot bound to `(project_id, schedule_generation)`.
     pub fn enqueue_slot(
         &self,
         name: &str,
+        project_id: &str,
+        schedule_generation: i64,
         fire_at_ms: i64,
         queued_at_ms: i64,
     ) -> Result<bool, ProtocolError> {
         self.store
-            .enqueue_schedule_slot(name, fire_at_ms, queued_at_ms)
+            .enqueue_schedule_slot(
+                name,
+                project_id,
+                schedule_generation,
+                fire_at_ms,
+                queued_at_ms,
+            )
             .map_err(store_err)
     }
 

@@ -2310,6 +2310,8 @@ async fn oidc_pkce_scheme_favicon_remote_cron_and_restart_resume_contract() {
                 ask_always: false,
                 runner_overrides: BTreeMap::new(),
                 merge_repair_item_id: None,
+                workflow_pack: None,
+                workflow_pack_digest: None,
             },
         })
         .unwrap();

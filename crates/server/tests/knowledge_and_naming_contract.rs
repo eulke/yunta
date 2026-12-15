@@ -510,6 +510,8 @@ async fn workspace_preview_custom_branch_and_manual_rename_rebind_replay_cleanly
                 ask_always: false,
                 runner_overrides: BTreeMap::new(),
                 merge_repair_item_id: None,
+                workflow_pack: None,
+                workflow_pack_digest: None,
             },
         })
         .unwrap();

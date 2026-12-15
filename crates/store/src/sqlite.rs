@@ -1501,6 +1501,46 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Conditionally updates an existing `merge_queue_items` row only when its persisted
+    /// `updated_at_ms` equals `expected_updated_at_ms` (and optional `expected_state` matches).
+    pub fn cas_upsert_merge_queue_item(
+        &self,
+        item: &yunta_domain::merge_queue::MergeQueueItem,
+        expected_updated_at_ms: i64,
+        expected_state: Option<yunta_domain::merge_queue::MergeQueueItemState>,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let body_json = serde_json::to_string(item)?;
+        let expected_state_str = expected_state.map(|s| s.as_str());
+        let affected = conn
+            .prepare_cached(
+                "UPDATE merge_queue_items
+                 SET project_id = ?2, pr_number = ?3, state = ?4, updated_at_ms = ?5, body_json = ?6
+                 WHERE item_id = ?1 AND updated_at_ms = ?7 AND (?8 IS NULL OR state = ?8)",
+            )?
+            .execute(params![
+                item.item_id,
+                item.project_id,
+                i64::try_from(item.pr_number).unwrap_or(0),
+                item.state.as_str(),
+                item.updated_at_ms,
+                body_json,
+                expected_updated_at_ms,
+                expected_state_str,
+            ])?;
+        Ok(affected > 0)
+    }
+
+    /// Returns `true` when `digest` is currently referenced by any row in `object_refs`.
+    pub fn is_object_referenced(&self, digest: &Digest) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let found: Option<i64> = conn
+            .prepare_cached("SELECT 1 FROM object_refs WHERE digest = ?1 LIMIT 1")?
+            .query_row([digest.as_str()], |r| r.get(0))
+            .optional()?;
+        Ok(found.is_some())
+    }
+
     /// Loads one merge queue item by `item_id`.
     pub fn get_merge_queue_item(
         &self,
@@ -3719,6 +3759,8 @@ mod tests {
                     ask_always: false,
                     runner_overrides: BTreeMap::new(),
                     merge_repair_item_id: None,
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
                 },
             },
             Event {
@@ -3887,6 +3929,8 @@ mod tests {
                 ask_always: false,
                 runner_overrides: BTreeMap::new(),
                 merge_repair_item_id: None,
+                workflow_pack: None,
+                workflow_pack_digest: None,
             },
         };
 
@@ -4013,6 +4057,8 @@ mod tests {
                     ask_always: false,
                     runner_overrides: BTreeMap::new(),
                     merge_repair_item_id: None,
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
                 },
             })
             .unwrap();
@@ -4078,6 +4124,8 @@ mod tests {
                     ask_always: false,
                     runner_overrides: BTreeMap::new(),
                     merge_repair_item_id: None,
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
                 },
             })
             .unwrap();
@@ -4185,6 +4233,8 @@ mod tests {
                     ask_always: false,
                     runner_overrides: BTreeMap::new(),
                     merge_repair_item_id: None,
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
                 },
             })
             .unwrap();
@@ -4212,6 +4262,8 @@ mod tests {
                     ask_always: false,
                     runner_overrides: BTreeMap::new(),
                     merge_repair_item_id: None,
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
                 },
             })
             .unwrap();

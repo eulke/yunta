@@ -16,6 +16,7 @@ const-hex.workspace = true
 directories.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
+getrandom.workspace = true
 globset.workspace = true
 httpdate.workspace = true
 ipnet.workspace = true

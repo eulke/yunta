@@ -592,6 +592,13 @@ pub enum EventBody {
         /// Engine-assigned merge-queue item identifier when spawned as an internal repair child run.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         merge_repair_item_id: Option<String>,
+        /// Originating pack scope and slug (`"project:<name>"`, `"person:<name>"`, or `"repo:<name>"`)
+        /// recorded at run creation when the workflow resolved from a pack directory.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workflow_pack: Option<String>,
+        /// Content digest of the originating pack directory captured at run creation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workflow_pack_digest: Option<Digest>,
     },
     RunStopped {
         reason: StopReason,

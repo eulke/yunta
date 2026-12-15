@@ -863,6 +863,7 @@ impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
                 || broad_wildcard
                 || is_hard_protected_path(norm)
                 || path_matches_pattern_list(norm, &self.rt.config.permissions.paths_deny)
+                || path_matches_pattern_list(norm, &self.rt.config.permissions.org_paths_deny)
                 || path_matches_pattern_list(norm, &self.rt.config.judges)
                 || path_matches_pattern_list(norm, &self.rt.spec_protected_files);
             if hit_protected {

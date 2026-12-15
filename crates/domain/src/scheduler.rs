@@ -1369,6 +1369,8 @@ pub fn run_pure_driver(
             ask_always: false,
             runner_overrides: BTreeMap::new(),
             merge_repair_item_id: None,
+            workflow_pack: None,
+            workflow_pack_digest: None,
         },
         &mut state,
         &mut events,
@@ -1683,6 +1685,8 @@ mod tests {
             ask_always: false,
             runner_overrides: BTreeMap::new(),
             merge_repair_item_id: None,
+            workflow_pack: None,
+            workflow_pack_digest: None,
         }
     }
 

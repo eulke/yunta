@@ -1227,6 +1227,17 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
         "version: 1\ndescription: Host personal merge-repair\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  ok:\n    kind: command\n    script: \"true\"\n",
     )
     .unwrap();
+    let proj_wf_dir = disp.engine().project_root().join(".yunta/workflows");
+    std::fs::create_dir_all(&proj_wf_dir).unwrap();
+    std::fs::write(
+        proj_wf_dir.join("mq-parent.yaml"),
+        "version: 1\ndescription: Parent run for merge queue enqueue\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  ok:\n    kind: command\n    script: \"true\"\n",
+    )
+    .unwrap();
+    let mq_parent: yunta_protocol::views::RunView = runner_client
+        .call("run.start", &json!({ "workflow": "mq-parent" }))
+        .await
+        .unwrap();
     let runs_before_repair = disp.engine().list_runs().unwrap().len();
     assert!(disp.engine().is_remote_mode());
     assert!(
@@ -1241,7 +1252,7 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
             "merge_queue.enqueue",
             &json!({
                 "project_id": "default",
-                "run_id": yunta_domain::id::RunId::from_parts(1_700_000_000_000, 777),
+                "run_id": mq_parent.id,
                 "pr_number": 77,
                 "branch_name": "nonexistent-repair-branch",
                 "target_branch": "main",
@@ -1393,6 +1404,8 @@ async fn remote_viewer_cannot_probe_host_paths_or_person_config_and_gateway_v1_r
                 ask_always: false,
                 runner_overrides: std::collections::BTreeMap::new(),
                 merge_repair_item_id: None,
+                workflow_pack: None,
+                workflow_pack_digest: None,
             },
         })
         .unwrap();

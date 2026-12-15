@@ -23,6 +23,13 @@ use yunta_store::traits::{BlobStore, EventStore, ObjectRefOwner};
 /// Maximum serialized `RejudgmentReceipt` blob size in bytes (`1 MiB`).
 const MAX_REJUDGMENT_RECEIPT_BYTES: u64 = 1024 * 1024;
 
+/// Computes a strictly monotonic `updated_at_ms` revision for a merge-queue transition even
+/// when wall-clock timestamps stay constant (such as under a fixed test clock).
+#[must_use]
+pub(crate) fn next_updated_at_ms(prev_updated_at_ms: i64, now: Timestamp) -> i64 {
+    now.as_millis().max(prev_updated_at_ms.saturating_add(1))
+}
+
 /// Enqueues a pull request backed by a finished run receipt into `merge_queue_items`.
 pub fn enqueue_item(
     store: &ControlStore,
@@ -36,7 +43,10 @@ pub fn enqueue_item(
         .unwrap_or_else(|| "default".to_string());
     let item_id = format!("mq-{}-pr{}", project_id, params.pr_number);
     let mut inherited_requires_reapproval = false;
+    let mut inherited_approved_sha: Option<String> = None;
+    let mut prev_updated_at_ms: Option<i64> = None;
     if let Some(existing) = store.get_merge_queue_item(&item_id).map_err(store_err)? {
+        prev_updated_at_ms = Some(existing.updated_at_ms);
         match existing.state {
             MergeQueueItemState::Queued
             | MergeQueueItemState::Syncing
@@ -68,13 +78,14 @@ pub fn enqueue_item(
                 ));
             }
             MergeQueueItemState::Evicted => {
-                // Preserve outstanding mandatory reapproval for the same repaired SHA so
-                // evict + re-enqueue cannot bypass human sign-off.
+                // Preserve outstanding mandatory reapproval across re-enqueue regardless of the
+                // caller-supplied SHA so evict + re-enqueue with a different SHA cannot bypass
+                // human sign-off once sync resolves the real forge head.
                 if existing.requires_human_reapproval
-                    && existing.pr_head_sha == params.pr_head_sha
                     && existing.human_approved_sha.as_deref() != Some(params.pr_head_sha.as_str())
                 {
                     inherited_requires_reapproval = true;
+                    inherited_approved_sha = existing.human_approved_sha;
                 }
             }
             MergeQueueItemState::Merged => {}
@@ -85,6 +96,8 @@ pub fn enqueue_item(
     } else {
         MergeQueueItemState::Queued
     };
+    let updated_at_ms =
+        prev_updated_at_ms.map_or_else(|| now.as_millis(), |prev| next_updated_at_ms(prev, now));
     let item = MergeQueueItem {
         item_id: item_id.clone(),
         project_id: project_id.clone(),
@@ -98,12 +111,12 @@ pub fn enqueue_item(
         state: initial_state,
         repair_count: 0,
         requires_human_reapproval: inherited_requires_reapproval,
-        human_approved_sha: None,
+        human_approved_sha: inherited_approved_sha,
         merge_sha: None,
         eviction_reason: None,
         repair_run_id: None,
         repair_expected_sha: None,
-        updated_at_ms: now.as_millis(),
+        updated_at_ms,
     };
     store.upsert_merge_queue_item(&item).map_err(store_err)?;
     store
@@ -159,15 +172,29 @@ pub fn queue_status(
     })
 }
 
-/// Pauses one merge queue item so reconciliation skips it until resumed.
+/// Pauses one active merge queue item so reconciliation skips it until resumed.
 pub fn pause_item(
     store: &ControlStore,
     item_id: &str,
     now: Timestamp,
 ) -> Result<MergeQueueItem, ProtocolError> {
     let mut item = load_item(store, item_id)?;
+    if matches!(
+        item.state,
+        MergeQueueItemState::Merged | MergeQueueItemState::Evicted
+    ) {
+        return Err(ProtocolError::conflict(
+            "merge_queue_invalid_state",
+            serde_json::json!({ "item_id": item.item_id, "state": item.state }),
+            format!(
+                "cannot pause terminal merge queue item `{}` in state `{}`",
+                item.item_id,
+                item.state.as_str()
+            ),
+        ));
+    }
     item.state = MergeQueueItemState::Paused;
-    item.updated_at_ms = now.as_millis();
+    item.updated_at_ms = next_updated_at_ms(item.updated_at_ms, now);
     store.upsert_merge_queue_item(&item).map_err(store_err)?;
     store
         .append_merge_queue_event(
@@ -182,21 +209,35 @@ pub fn pause_item(
     Ok(item)
 }
 
-/// Resumes a paused merge queue item back to `Queued` (or `AwaitingReapproval` if repair modified code).
+/// Resumes a `Paused` merge queue item back to `Repairing` (if a repair child is active),
+/// `AwaitingReapproval` (if repair modified code), or `Queued`.
 pub fn resume_item(
     store: &ControlStore,
     item_id: &str,
     now: Timestamp,
 ) -> Result<MergeQueueItem, ProtocolError> {
     let mut item = load_item(store, item_id)?;
-    item.state = if item.requires_human_reapproval
+    if item.state != MergeQueueItemState::Paused {
+        return Err(ProtocolError::conflict(
+            "merge_queue_invalid_state",
+            serde_json::json!({ "item_id": item.item_id, "state": item.state }),
+            format!(
+                "cannot resume merge queue item `{}` from state `{}`; only `paused` items may be resumed",
+                item.item_id,
+                item.state.as_str()
+            ),
+        ));
+    }
+    item.state = if item.repair_run_id.is_some() {
+        MergeQueueItemState::Repairing
+    } else if item.requires_human_reapproval
         && item.human_approved_sha.as_deref() != Some(item.pr_head_sha.as_str())
     {
         MergeQueueItemState::AwaitingReapproval
     } else {
         MergeQueueItemState::Queued
     };
-    item.updated_at_ms = now.as_millis();
+    item.updated_at_ms = next_updated_at_ms(item.updated_at_ms, now);
     store.upsert_merge_queue_item(&item).map_err(store_err)?;
     store
         .append_merge_queue_event(
@@ -222,14 +263,69 @@ pub fn evict_item(
     let mut item = load_item(store, &params.item_id)?;
     item.state = MergeQueueItemState::Evicted;
     item.eviction_reason = Some(params.reason.clone());
-    item.updated_at_ms = now.as_millis();
+    item.repair_run_id = None;
+    item.repair_expected_sha = None;
+    item.updated_at_ms = next_updated_at_ms(item.updated_at_ms, now);
     store.upsert_merge_queue_item(&item).map_err(store_err)?;
+    finalize_evict_side_effects(store, forge, &item, &params.reason, now)?;
+    Ok(item)
+}
+
+/// Fenced variant of [`evict_item`] that verifies `fence` and conditionally updates the row
+/// only when its persisted `updated_at_ms` and `state` still match `expected`.
+/// Returns `Ok(None)` if ownership was lost or another holder already mutated the item.
+pub(crate) fn evict_item_fenced<F>(
+    store: &ControlStore,
+    forge: &dyn ForgePort,
+    params: &MergeQueueEvictParams,
+    now: Timestamp,
+    expected_updated_at_ms: i64,
+    expected_state: MergeQueueItemState,
+    fence: &F,
+) -> Result<Option<MergeQueueItem>, ProtocolError>
+where
+    F: Fn() -> Result<bool, ProtocolError>,
+{
+    if !fence()? {
+        return Ok(None);
+    }
+    let Some(mut item) = store
+        .get_merge_queue_item(&params.item_id)
+        .map_err(store_err)?
+    else {
+        return Ok(None);
+    };
+    if item.updated_at_ms != expected_updated_at_ms || item.state != expected_state {
+        return Ok(None);
+    }
+    item.state = MergeQueueItemState::Evicted;
+    item.eviction_reason = Some(params.reason.clone());
+    item.repair_run_id = None;
+    item.repair_expected_sha = None;
+    item.updated_at_ms = next_updated_at_ms(expected_updated_at_ms, now);
+    let updated = store
+        .cas_upsert_merge_queue_item(&item, expected_updated_at_ms, Some(expected_state))
+        .map_err(store_err)?;
+    if !updated {
+        return Ok(None);
+    }
+    finalize_evict_side_effects(store, forge, &item, &params.reason, now)?;
+    Ok(Some(item))
+}
+
+fn finalize_evict_side_effects(
+    store: &ControlStore,
+    forge: &dyn ForgePort,
+    item: &MergeQueueItem,
+    reason: &str,
+    now: Timestamp,
+) -> Result<(), ProtocolError> {
     store
         .append_merge_queue_event(
             &item.item_id,
             now.as_millis(),
             MergeQueueEventKind::Evicted,
-            &params.reason,
+            reason,
             Some(&item.pr_head_sha),
             item.rejudgment_receipt.as_ref(),
         )
@@ -241,7 +337,7 @@ pub fn evict_item(
             &PublicEvent::MergeQueueEvicted {
                 item_id: item.item_id.clone(),
                 pr_number: item.pr_number,
-                reason: params.reason.clone(),
+                reason: reason.to_string(),
             },
         )
         .map_err(store_err)?;
@@ -249,11 +345,11 @@ pub fn evict_item(
     let _ = forge.post_comment(
         item.pr_number,
         &format!(
-            "Yunta merge queue evicted PR #{} (`{}`): {}",
-            item.pr_number, item.item_id, params.reason
+            "Yunta merge queue evicted PR #{} (`{}`): {reason}",
+            item.pr_number, item.item_id
         ),
     );
-    Ok(item)
+    Ok(())
 }
 
 /// Records a `yunta/merge-repair` child run result on a queue item.
@@ -296,29 +392,74 @@ pub fn record_merge_repair_opts(
     now: Timestamp,
     increment_repair_count: bool,
 ) -> Result<MergeQueueItem, ProtocolError> {
-    let mut item = load_item(store, item_id)?;
+    record_merge_repair_fenced(
+        store,
+        forge,
+        config,
+        item_id,
+        spec,
+        repaired_head_sha,
+        now,
+        increment_repair_count,
+        None,
+        &|| Ok(true),
+    )?
+    .ok_or_else(|| ProtocolError::not_found("merge_queue_item", item_id))
+}
+
+/// Fenced variant of [`record_merge_repair_opts`] enforcing lease ownership and expected
+/// `(updated_at_ms, state, repair_run_id)` before persisting the repair completion.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_merge_repair_fenced<F>(
+    store: &ControlStore,
+    forge: &dyn ForgePort,
+    config: &MergeQueueConfig,
+    item_id: &str,
+    spec: &MergeRepairSpec,
+    repaired_head_sha: &str,
+    now: Timestamp,
+    increment_repair_count: bool,
+    expected: Option<(i64, MergeQueueItemState, Option<&str>)>,
+    fence: &F,
+) -> Result<Option<MergeQueueItem>, ProtocolError>
+where
+    F: Fn() -> Result<bool, ProtocolError>,
+{
+    if !fence()? {
+        return Ok(None);
+    }
+    let Some(mut item) = store.get_merge_queue_item(item_id).map_err(store_err)? else {
+        return Ok(None);
+    };
+    if let Some((exp_rev, exp_state, exp_child)) = expected {
+        if item.updated_at_ms != exp_rev
+            || item.state != exp_state
+            || item.repair_run_id.as_deref() != exp_child
+        {
+            return Ok(None);
+        }
+    }
+    let prev_rev = item.updated_at_ms;
+    let prev_state = item.state;
     if increment_repair_count {
         item.repair_count = item.repair_count.saturating_add(1);
     }
     if item.repair_count > config.max_repairs {
-        return evict_item(
-            store,
-            forge,
-            &MergeQueueEvictParams {
-                item_id: item_id.to_string(),
-                reason: format!(
-                    "exhausted max_repairs ({}) for PR #{}",
-                    config.max_repairs, item.pr_number
-                ),
-            },
-            now,
-        );
+        let evict_params = MergeQueueEvictParams {
+            item_id: item_id.to_string(),
+            reason: format!(
+                "exhausted max_repairs ({}) for PR #{}",
+                config.max_repairs, item.pr_number
+            ),
+        };
+        if let Some((exp_rev, exp_state, _)) = expected {
+            return evict_item_fenced(store, forge, &evict_params, now, exp_rev, exp_state, fence);
+        }
+        return evict_item(store, forge, &evict_params, now).map(Some);
     }
     item.pr_head_sha = repaired_head_sha.to_string();
     item.repair_run_id = None;
     item.repair_expected_sha = None;
-    // best-effort: sync repaired head SHA in forge double.
-    let _ = forge.update_pull_request(item.pr_number, None, None, Some(repaired_head_sha));
     if !spec.modified_code_files.is_empty() {
         item.requires_human_reapproval = true;
     }
@@ -329,8 +470,22 @@ pub fn record_merge_repair_opts(
     } else {
         item.state = MergeQueueItemState::Queued;
     }
-    item.updated_at_ms = now.as_millis();
-    store.upsert_merge_queue_item(&item).map_err(store_err)?;
+    item.updated_at_ms = next_updated_at_ms(prev_rev, now);
+    if expected.is_some() {
+        if !fence()? {
+            return Ok(None);
+        }
+        let ok = store
+            .cas_upsert_merge_queue_item(&item, prev_rev, Some(prev_state))
+            .map_err(store_err)?;
+        if !ok {
+            return Ok(None);
+        }
+    } else {
+        store.upsert_merge_queue_item(&item).map_err(store_err)?;
+    }
+    // best-effort: sync repaired head SHA in forge double after durable state commits.
+    let _ = forge.update_pull_request(item.pr_number, None, None, Some(repaired_head_sha));
     store
         .append_merge_queue_event(
             item_id,
@@ -358,7 +513,7 @@ pub fn record_merge_repair_opts(
             )
             .map_err(store_err)?;
     }
-    Ok(item)
+    Ok(Some(item))
 }
 
 /// Records fresh human approval on `approved_sha` so an `AwaitingReapproval` item can re-enter the queue.
@@ -374,7 +529,7 @@ pub fn record_human_reapproval(
     if approved_sha == item.pr_head_sha && item.state == MergeQueueItemState::AwaitingReapproval {
         item.state = MergeQueueItemState::Queued;
     }
-    item.updated_at_ms = now.as_millis();
+    item.updated_at_ms = next_updated_at_ms(item.updated_at_ms, now);
     store.upsert_merge_queue_item(&item).map_err(store_err)?;
     store
         .append_merge_queue_event(
@@ -387,6 +542,58 @@ pub fn record_human_reapproval(
         )
         .map_err(store_err)?;
     Ok(item)
+}
+
+/// Fenced variant of [`record_human_reapproval`] conditioned on expected revision and state.
+pub(crate) fn record_human_reapproval_fenced<F>(
+    store: &ControlStore,
+    item_id: &str,
+    approved_sha: &str,
+    approver: &str,
+    now: Timestamp,
+    expected_updated_at_ms: i64,
+    fence: &F,
+) -> Result<Option<MergeQueueItem>, ProtocolError>
+where
+    F: Fn() -> Result<bool, ProtocolError>,
+{
+    if !fence()? {
+        return Ok(None);
+    }
+    let Some(mut item) = store.get_merge_queue_item(item_id).map_err(store_err)? else {
+        return Ok(None);
+    };
+    if item.updated_at_ms != expected_updated_at_ms
+        || item.state != MergeQueueItemState::AwaitingReapproval
+    {
+        return Ok(None);
+    }
+    item.human_approved_sha = Some(approved_sha.to_string());
+    if approved_sha == item.pr_head_sha {
+        item.state = MergeQueueItemState::Queued;
+    }
+    item.updated_at_ms = next_updated_at_ms(expected_updated_at_ms, now);
+    let updated = store
+        .cas_upsert_merge_queue_item(
+            &item,
+            expected_updated_at_ms,
+            Some(MergeQueueItemState::AwaitingReapproval),
+        )
+        .map_err(store_err)?;
+    if !updated {
+        return Ok(None);
+    }
+    store
+        .append_merge_queue_event(
+            item_id,
+            now.as_millis(),
+            MergeQueueEventKind::Reapproved,
+            &format!("fresh human approval recorded by `{approver}`"),
+            Some(approved_sha),
+            None,
+        )
+        .map_err(store_err)?;
+    Ok(Some(item))
 }
 
 /// Runs one serial reconciliation tick over queued items for `project_id` using a caller-supplied
@@ -414,10 +621,12 @@ pub fn reconcile_next_item<B: BlobStore>(
     };
 
     // 1. Sync PR branch via forge API (NEVER direct git push to protected target_branch).
-    let synced_sha = match sync_queued_item(store, forge, config, &mut item, now)? {
-        SyncOutcome::Synced(sha) => sha,
-        SyncOutcome::AwaitingReapproval => return Ok(Some(item)),
-    };
+    let synced_sha =
+        match sync_queued_item_fenced(store, forge, config, &mut item, now, &|| Ok(true))? {
+            SyncOutcome::Synced(sha) => sha,
+            SyncOutcome::AwaitingReapproval => return Ok(Some(item)),
+            SyncOutcome::FencedOut => return Ok(None),
+        };
 
     // 2-5. Persist receipt, publish `yunta/verified`, and merge or transition to `Repairing`.
     let updated = finalize_rejudged_item_fenced(
@@ -456,9 +665,12 @@ pub(crate) fn next_queued_item_checked(
         item.human_approved_sha.as_deref(),
         &item.pr_head_sha,
     ) {
+        let prev_rev = item.updated_at_ms;
         item.state = MergeQueueItemState::AwaitingReapproval;
-        item.updated_at_ms = now.as_millis();
-        store.upsert_merge_queue_item(&item).map_err(store_err)?;
+        item.updated_at_ms = next_updated_at_ms(prev_rev, now);
+        // best-effort: transition unapproved item to AwaitingReapproval if still unchanged.
+        let _ =
+            store.cas_upsert_merge_queue_item(&item, prev_rev, Some(MergeQueueItemState::Queued));
         return Err(ProtocolError::new(
             ErrorCode::Refused,
             Some("merge_repair_reapproval_required"),
@@ -473,21 +685,41 @@ pub(crate) fn next_queued_item_checked(
 pub(crate) enum SyncOutcome {
     /// Branch synced and is eligible to proceed to rejudgment and merge.
     Synced(String),
-    /// Branch SHA moved during sync under `on_stale_approval: require_reapproval`; item paused in
-    /// `AwaitingReapproval` until a fresh human approval lands on the new SHA.
+    /// Branch SHA requires fresh human approval before rejudgment or merge.
     AwaitingReapproval,
+    /// Reconciliation lock was lost or another holder concurrently mutated the item.
+    FencedOut,
 }
 
 /// Syncs `item`'s PR branch against `target_branch` strictly through the forge API
-/// (never executing a direct `git push` to a protected target branch), honoring
-/// `config.on_stale_approval` when the PR head SHA advances during sync.
-pub(crate) fn sync_queued_item(
+/// (never executing a direct `git push` to a protected target branch), enforcing
+/// lease ownership, persisted revision checks, mandatory repair reapproval against the
+/// resolved forge head, and `config.on_stale_approval`.
+pub(crate) fn sync_queued_item_fenced<F>(
     store: &ControlStore,
     forge: &dyn ForgePort,
     config: &MergeQueueConfig,
     item: &mut MergeQueueItem,
     now: Timestamp,
-) -> Result<SyncOutcome, ProtocolError> {
+    fence: &F,
+) -> Result<SyncOutcome, ProtocolError>
+where
+    F: Fn() -> Result<bool, ProtocolError>,
+{
+    let expected_rev = item.updated_at_ms;
+    if !fence()? {
+        return Ok(SyncOutcome::FencedOut);
+    }
+    let Some(cur) = store
+        .get_merge_queue_item(&item.item_id)
+        .map_err(store_err)?
+    else {
+        return Ok(SyncOutcome::FencedOut);
+    };
+    if cur.updated_at_ms != expected_rev || cur.state != MergeQueueItemState::Queued {
+        return Ok(SyncOutcome::FencedOut);
+    }
+
     let prev_sha = item.pr_head_sha.clone();
     let synced_sha = forge
         .sync_pr_branch(item.pr_number, &item.target_branch)
@@ -506,20 +738,42 @@ pub(crate) fn sync_queued_item(
             None,
         )
         .map_err(store_err)?;
-    if config.on_stale_approval == StaleApprovalPolicy::RequireReapproval
+
+    let stale_approval_requires = config.on_stale_approval
+        == StaleApprovalPolicy::RequireReapproval
         && synced_sha != prev_sha
-        && item.human_approved_sha.as_deref() != Some(synced_sha.as_str())
-    {
+        && item.human_approved_sha.as_deref() != Some(synced_sha.as_str());
+    let repair_reapproval_requires = check_merge_repair_reapproval(
+        item.requires_human_reapproval,
+        item.human_approved_sha.as_deref(),
+        &synced_sha,
+    )
+    .is_err();
+
+    if stale_approval_requires || repair_reapproval_requires {
+        if !fence()? {
+            return Ok(SyncOutcome::FencedOut);
+        }
         item.requires_human_reapproval = true;
         item.state = MergeQueueItemState::AwaitingReapproval;
-        item.updated_at_ms = now.as_millis();
-        store.upsert_merge_queue_item(item).map_err(store_err)?;
+        item.updated_at_ms = next_updated_at_ms(expected_rev, now);
+        let updated = store
+            .cas_upsert_merge_queue_item(item, expected_rev, Some(MergeQueueItemState::Queued))
+            .map_err(store_err)?;
+        if !updated {
+            return Ok(SyncOutcome::FencedOut);
+        }
+        let detail = if stale_approval_requires {
+            "fresh human approval required after branch sync changed PR head SHA (`on_stale_approval: require_reapproval`)"
+        } else {
+            "fresh human approval required on synced PR head SHA after code-modifying merge repair"
+        };
         store
             .append_merge_queue_event(
                 &item.item_id,
                 now.as_millis(),
                 MergeQueueEventKind::ReapprovalRequested,
-                "fresh human approval required after branch sync changed PR head SHA (`on_stale_approval: require_reapproval`)",
+                detail,
                 Some(&synced_sha),
                 None,
             )
@@ -630,8 +884,50 @@ where
 
     if !rejudgment_passed {
         item.state = MergeQueueItemState::Repairing;
-        item.updated_at_ms = now.as_millis();
-        store.upsert_merge_queue_item(&item).map_err(store_err)?;
+        item.updated_at_ms = next_updated_at_ms(expected_updated_at_ms, now);
+        let ok = store
+            .cas_upsert_merge_queue_item(
+                &item,
+                expected_updated_at_ms,
+                Some(MergeQueueItemState::Queued),
+            )
+            .map_err(store_err)?;
+        if !ok {
+            return Ok(None);
+        }
+        return Ok(Some(item));
+    }
+
+    if check_merge_repair_reapproval(
+        item.requires_human_reapproval,
+        item.human_approved_sha.as_deref(),
+        synced_sha,
+    )
+    .is_err()
+    {
+        item.requires_human_reapproval = true;
+        item.state = MergeQueueItemState::AwaitingReapproval;
+        item.updated_at_ms = next_updated_at_ms(expected_updated_at_ms, now);
+        let ok = store
+            .cas_upsert_merge_queue_item(
+                &item,
+                expected_updated_at_ms,
+                Some(MergeQueueItemState::Queued),
+            )
+            .map_err(store_err)?;
+        if !ok {
+            return Ok(None);
+        }
+        store
+            .append_merge_queue_event(
+                &item.item_id,
+                now.as_millis(),
+                MergeQueueEventKind::ReapprovalRequested,
+                "fresh human approval required on synced PR head SHA before merge",
+                Some(synced_sha),
+                Some(&receipt_digest),
+            )
+            .map_err(store_err)?;
         return Ok(Some(item));
     }
 
@@ -647,8 +943,17 @@ where
                 })?;
             item.state = MergeQueueItemState::Merged;
             item.merge_sha = Some(merge_sha.clone());
-            item.updated_at_ms = now.as_millis();
-            store.upsert_merge_queue_item(&item).map_err(store_err)?;
+            item.updated_at_ms = next_updated_at_ms(expected_updated_at_ms, now);
+            let ok = store
+                .cas_upsert_merge_queue_item(
+                    &item,
+                    expected_updated_at_ms,
+                    Some(MergeQueueItemState::Queued),
+                )
+                .map_err(store_err)?;
+            if !ok {
+                return Ok(None);
+            }
             store
                 .append_merge_queue_event(
                     &item.item_id,
@@ -684,8 +989,17 @@ where
         }
         MergeQueueMode::External | MergeQueueMode::ManualPrMerge => {
             item.state = MergeQueueItemState::ReadyToMerge;
-            item.updated_at_ms = now.as_millis();
-            store.upsert_merge_queue_item(&item).map_err(store_err)?;
+            item.updated_at_ms = next_updated_at_ms(expected_updated_at_ms, now);
+            let ok = store
+                .cas_upsert_merge_queue_item(
+                    &item,
+                    expected_updated_at_ms,
+                    Some(MergeQueueItemState::Queued),
+                )
+                .map_err(store_err)?;
+            if !ok {
+                return Ok(None);
+            }
         }
     }
 

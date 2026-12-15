@@ -72,6 +72,50 @@ impl PostgresStore {
         })
     }
 
+    /// Conditionally updates an existing `merge_queue_items` row only when its persisted
+    /// `updated_at_ms` equals `expected_updated_at_ms` (and optional `expected_state` matches).
+    pub fn cas_upsert_merge_queue_item(
+        &self,
+        item: &MergeQueueItem,
+        expected_updated_at_ms: i64,
+        expected_state: Option<yunta_domain::merge_queue::MergeQueueItemState>,
+    ) -> Result<bool, StoreError> {
+        let pool = self.pool();
+        let it = item.clone();
+        let state = it.state.as_str().to_string();
+        let body = serde_json::to_string(&it)?;
+        let pr_i = i64::try_from(it.pr_number).unwrap_or(0);
+        let expected_state_str = expected_state.map(|s| s.as_str().to_string());
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "UPDATE merge_queue_items
+                     SET project_id = $2, pr_number = $3, state = $4, updated_at_ms = $5, body_json = $6
+                     WHERE item_id = $1 AND updated_at_ms = $7 AND ($8::TEXT IS NULL OR state = $8)",
+                )
+                .await
+                .map_err(pg_err)?;
+            let affected = client
+                .execute(
+                    &stmt,
+                    &[
+                        &it.item_id,
+                        &it.project_id,
+                        &pr_i,
+                        &state,
+                        &it.updated_at_ms,
+                        &body,
+                        &expected_updated_at_ms,
+                        &expected_state_str,
+                    ],
+                )
+                .await
+                .map_err(pg_err)?;
+            Ok(affected > 0)
+        })
+    }
+
     /// Loads one [`MergeQueueItem`] by `item_id`.
     pub fn get_merge_queue_item(
         &self,

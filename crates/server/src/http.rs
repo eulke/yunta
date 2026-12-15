@@ -2278,8 +2278,26 @@ async fn authenticate_ws(
         let (sess_hash, auth) = service
             .web_sessions()
             .authenticate_session_id_for_listener(cookie.value(), now_ms, remote_listener)?;
-        let guard = service.web_sessions().track_ws(sess_hash);
-        return Ok((auth, guard));
+        let Some(guard) = service.web_sessions().track_ws(sess_hash) else {
+            return Err(ProtocolError::new(
+                ErrorCode::Unauthenticated,
+                Some("session_expired"),
+                "web session expired, revoked, or capacity exceeded; sign in again",
+            ));
+        };
+        if !matches!(
+            service
+                .web_sessions()
+                .validate_and_touch_hash(guard.session_hash(), now_ms),
+            Ok(true)
+        ) {
+            return Err(ProtocolError::new(
+                ErrorCode::Unauthenticated,
+                Some("session_expired"),
+                "web session expired or revoked; sign in again",
+            ));
+        }
+        return Ok((auth, Some(guard)));
     }
     Err(ProtocolError::new(
         ErrorCode::Unauthenticated,

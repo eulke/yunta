@@ -1182,6 +1182,12 @@ impl WorkflowStore {
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| {
+                    if p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| name.starts_with('.'))
+                    {
+                        return false;
+                    }
                     if place == WorkflowPlace::Project
                         && std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
                     {

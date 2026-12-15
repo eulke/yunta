@@ -7,8 +7,8 @@ use std::sync::Arc;
 use crate::postgres::server_state::append_public_event_in_pg_tx;
 use crate::postgres::{get_client, pg_err, PostgresStore};
 use crate::server_state::{
-    ClaimScheduleSlotResult, PersistedOutboxDelivery, PersistedPublicEventRow, PersistedWebhookRow,
-    QueuedScheduleSlot,
+    advance_schedule_spec_last_fired, ClaimScheduleSlotResult, PersistedOutboxDelivery,
+    PersistedPublicEventRow, PersistedWebhookRow, QueuedScheduleSlot,
 };
 use crate::traits::StoreError;
 
@@ -60,36 +60,42 @@ impl PostgresStore {
         })
     }
 
-    /// Upserts a schedule specification in `schedules`.
+    /// Returns `(project_id, spec_json, generation)` for schedule `name`, if present.
+    pub fn get_schedule_with_generation(
+        &self,
+        name: &str,
+    ) -> Result<Option<(String, String, i64)>, StoreError> {
+        let pool = self.pool();
+        let n = name.to_string();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "SELECT project_id, spec_json, generation FROM schedules WHERE id = $1",
+                )
+                .await
+                .map_err(pg_err)?;
+            let row = client.query_opt(&stmt, &[&n]).await.map_err(pg_err)?;
+            Ok(row.map(|r| (r.get(0), r.get(1), r.get(2))))
+        })
+    }
+
+    /// Upserts a schedule specification in `schedules`, advancing `generation` and purging
+    /// deferred `schedule_queue` slots whenever ownership changes projects.
     pub fn upsert_schedule(
         &self,
         name: &str,
         project_id: &str,
         spec_json: &str,
     ) -> Result<(), StoreError> {
-        let pool = self.pool();
-        let n = name.to_string();
-        let p = project_id.to_string();
-        let s = spec_json.to_string();
-        self.block_on(async move {
-            let client = get_client(&pool).await?;
-            let stmt = client
-                .prepare_cached(
-                    "INSERT INTO schedules (id, project_id, spec_json)
-                     VALUES ($1, $2, $3)
-                     ON CONFLICT (id) DO UPDATE SET
-                       project_id = EXCLUDED.project_id,
-                       spec_json = EXCLUDED.spec_json",
-                )
-                .await
-                .map_err(pg_err)?;
-            client.execute(&stmt, &[&n, &p, &s]).await.map_err(pg_err)?;
-            Ok(())
-        })
+        let _ = self.upsert_schedule_scoped(name, project_id, None, spec_json)?;
+        Ok(())
     }
 
     /// Atomically upserts schedule `name`, refusing with `Ok(false)` if an existing row is owned
-    /// by a project other than `allowed_project` (when `allowed_project` is `Some`).
+    /// by a project other than `allowed_project` (when `allowed_project` is `Some`). Whenever
+    /// an existing schedule changes owning project, advances `generation` and deletes pending
+    /// `schedule_queue` slots inside the same transaction.
     pub fn upsert_schedule_scoped(
         &self,
         name: &str,
@@ -103,24 +109,51 @@ impl PostgresStore {
         let allowed = allowed_project.map(String::from);
         let s = spec_json.to_string();
         self.block_on(async move {
-            let client = get_client(&pool).await?;
-            let stmt = client
-                .prepare_cached(
-                    "INSERT INTO schedules (id, project_id, spec_json)
-                     VALUES ($1, $2, $3)
-                     ON CONFLICT (id) DO UPDATE SET
-                       project_id = EXCLUDED.project_id,
-                       spec_json = EXCLUDED.spec_json
-                     WHERE $4::TEXT IS NULL OR schedules.project_id = $4
-                     RETURNING id",
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            let existing = tx
+                .query_opt(
+                    "SELECT project_id, generation FROM schedules WHERE id = $1 FOR UPDATE",
+                    &[&n],
                 )
                 .await
                 .map_err(pg_err)?;
-            let ok = client
-                .query_opt(&stmt, &[&n, &p, &s, &allowed])
+            let existing_info: Option<(String, i64)> = existing.map(|r| (r.get(0), r.get(1)));
+            if let Some(ref req_proj) = allowed {
+                if let Some((ref owner, _)) = existing_info {
+                    if owner != req_proj {
+                        return Ok(false);
+                    }
+                }
+            }
+            let next_generation = match existing_info {
+                Some((ref owner, cur_gen)) if owner != &p => {
+                    tx.execute("DELETE FROM schedule_queue WHERE schedule_name = $1", &[&n])
+                        .await
+                        .map_err(pg_err)?;
+                    cur_gen.saturating_add(1)
+                }
+                Some((_, cur_gen)) => cur_gen,
+                None => 1,
+            };
+            let ok = tx
+                .query_opt(
+                    "INSERT INTO schedules (id, project_id, spec_json, generation)
+                     VALUES ($1, $2, $3, $4::BIGINT)
+                     ON CONFLICT (id) DO UPDATE SET
+                       project_id = EXCLUDED.project_id,
+                       spec_json = EXCLUDED.spec_json,
+                       generation = EXCLUDED.generation
+                     WHERE $5::TEXT IS NULL OR schedules.project_id = $5
+                     RETURNING id",
+                    &[&n, &p, &s, &next_generation, &allowed],
+                )
                 .await
                 .map_err(pg_err)?
                 .is_some();
+            if ok {
+                tx.commit().await.map_err(pg_err)?;
+            }
             Ok(ok)
         })
     }
@@ -214,8 +247,9 @@ impl PostgresStore {
     }
 
     /// Atomically locks the schedule row (`FOR UPDATE`), verifies ownership against
-    /// `allowed_project` (when `Some`), and claims `(schedule_name, fire_at_ms)` in the same
-    /// PostgreSQL transaction so concurrent re-ownership cannot cross project boundaries.
+    /// `allowed_project` (when `Some`), claims `(schedule_name, fire_at_ms)`, and updates
+    /// `last_fired_ms` inside the same PostgreSQL transaction so concurrent edits or deletions
+    /// can never be overwritten or resurrected.
     pub fn claim_schedule_slot_scoped(
         &self,
         schedule_name: &str,
@@ -230,7 +264,7 @@ impl PostgresStore {
             let tx = client.transaction().await.map_err(pg_err)?;
             let row = tx
                 .query_opt(
-                    "SELECT project_id, spec_json FROM schedules WHERE id = $1 FOR UPDATE",
+                    "SELECT project_id, spec_json, generation FROM schedules WHERE id = $1 FOR UPDATE",
                     &[&n],
                 )
                 .await
@@ -240,11 +274,17 @@ impl PostgresStore {
             };
             let project_id: String = r.get(0);
             let spec_json: String = r.get(1);
+            let generation: i64 = r.get(2);
             if let Some(ref req_proj) = allowed {
                 if &project_id != req_proj {
                     return Ok(ClaimScheduleSlotResult::ForbiddenOwner(project_id));
                 }
             }
+            let Some(updated_spec_json) =
+                advance_schedule_spec_last_fired(&spec_json, &project_id, fire_at_ms)?
+            else {
+                return Ok(ClaimScheduleSlotResult::ForbiddenOwner(project_id));
+            };
             let inserted = tx
                 .execute(
                     "INSERT INTO schedule_firings (schedule_name, fire_at_ms, status)
@@ -257,10 +297,17 @@ impl PostgresStore {
             if inserted == 0 {
                 return Ok(ClaimScheduleSlotResult::AlreadyClaimed);
             }
+            tx.execute(
+                "UPDATE schedules SET spec_json = $2 WHERE id = $1 AND project_id = $3 AND generation = $4::BIGINT",
+                &[&n, &updated_spec_json, &project_id, &generation],
+            )
+            .await
+            .map_err(pg_err)?;
             tx.commit().await.map_err(pg_err)?;
             Ok(ClaimScheduleSlotResult::Claimed {
                 project_id,
-                spec_json,
+                spec_json: updated_spec_json,
+                generation,
             })
         })
     }
@@ -294,29 +341,43 @@ impl PostgresStore {
         })
     }
 
-    /// Enqueues an overlapped schedule firing in `schedule_queue`.
+    /// Enqueues an overlapped schedule firing in `schedule_queue`, verifying inside the
+    /// transaction that the schedule still belongs to `(project_id, schedule_generation)`.
     pub fn enqueue_schedule_slot(
         &self,
         schedule_name: &str,
+        project_id: &str,
+        schedule_generation: i64,
         fire_at_ms: i64,
         queued_at_ms: i64,
     ) -> Result<bool, StoreError> {
         let pool = self.pool();
         let n = schedule_name.to_string();
+        let p = project_id.to_string();
         self.block_on(async move {
-            let client = get_client(&pool).await?;
-            let stmt = client
-                .prepare_cached(
-                    "INSERT INTO schedule_queue (schedule_name, fire_at_ms, queued_at_ms)
-                     VALUES ($1, $2, $3)
-                     ON CONFLICT (schedule_name, fire_at_ms) DO NOTHING",
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            let matches = tx
+                .query_opt(
+                    "SELECT 1 FROM schedules WHERE id = $1 AND project_id = $2 AND generation = $3::BIGINT FOR SHARE",
+                    &[&n, &p, &schedule_generation],
                 )
                 .await
                 .map_err(pg_err)?;
-            let inserted = client
-                .execute(&stmt, &[&n, &fire_at_ms, &queued_at_ms])
+            if matches.is_none() {
+                return Ok(false);
+            }
+            let inserted = tx
+                .execute(
+                    "INSERT INTO schedule_queue
+                     (schedule_name, project_id, schedule_generation, fire_at_ms, queued_at_ms)
+                     VALUES ($1, $2, $3::BIGINT, $4::BIGINT, $5::BIGINT)
+                     ON CONFLICT (schedule_name, fire_at_ms) DO NOTHING",
+                    &[&n, &p, &schedule_generation, &fire_at_ms, &queued_at_ms],
+                )
                 .await
                 .map_err(pg_err)?;
+            tx.commit().await.map_err(pg_err)?;
             Ok(inserted > 0)
         })
     }
@@ -328,7 +389,7 @@ impl PostgresStore {
             let client = get_client(&pool).await?;
             let stmt = client
                 .prepare_cached(
-                    "SELECT id, schedule_name, fire_at_ms, queued_at_ms
+                    "SELECT id, schedule_name, project_id, schedule_generation, fire_at_ms, queued_at_ms
                      FROM schedule_queue ORDER BY fire_at_ms ASC, id ASC",
                 )
                 .await
@@ -339,8 +400,10 @@ impl PostgresStore {
                 .map(|r| QueuedScheduleSlot {
                     id: r.get(0),
                     schedule_name: r.get(1),
-                    fire_at_ms: r.get(2),
-                    queued_at_ms: r.get(3),
+                    project_id: r.get(2),
+                    schedule_generation: r.get(3),
+                    fire_at_ms: r.get(4),
+                    queued_at_ms: r.get(5),
                 })
                 .collect())
         })

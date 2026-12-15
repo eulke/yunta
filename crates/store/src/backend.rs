@@ -152,6 +152,10 @@ impl ControlStore {
         dispatch_store!(self, list_run_object_refs(run))
     }
 
+    pub fn is_object_referenced(&self, digest: &Digest) -> Result<bool, StoreError> {
+        dispatch_store!(self, is_object_referenced(digest))
+    }
+
     pub fn referenced_objects_excluding_runs(
         &self,
         excluded_runs: &[RunId],
@@ -422,6 +426,18 @@ impl ControlStore {
 
     pub fn upsert_merge_queue_item(&self, item: &MergeQueueItem) -> Result<(), StoreError> {
         dispatch_store!(self, upsert_merge_queue_item(item))
+    }
+
+    pub fn cas_upsert_merge_queue_item(
+        &self,
+        item: &MergeQueueItem,
+        expected_updated_at_ms: i64,
+        expected_state: Option<yunta_domain::merge_queue::MergeQueueItemState>,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            cas_upsert_merge_queue_item(item, expected_updated_at_ms, expected_state)
+        )
     }
 
     pub fn get_merge_queue_item(
@@ -796,6 +812,13 @@ impl ControlStore {
         dispatch_store!(self, get_schedule_owner(name))
     }
 
+    pub fn get_schedule_with_generation(
+        &self,
+        name: &str,
+    ) -> Result<Option<(String, String, i64)>, StoreError> {
+        dispatch_store!(self, get_schedule_with_generation(name))
+    }
+
     pub fn upsert_schedule(
         &self,
         name: &str,
@@ -866,12 +889,20 @@ impl ControlStore {
     pub fn enqueue_schedule_slot(
         &self,
         schedule_name: &str,
+        project_id: &str,
+        schedule_generation: i64,
         fire_at_ms: i64,
         queued_at_ms: i64,
     ) -> Result<bool, StoreError> {
         dispatch_store!(
             self,
-            enqueue_schedule_slot(schedule_name, fire_at_ms, queued_at_ms)
+            enqueue_schedule_slot(
+                schedule_name,
+                project_id,
+                schedule_generation,
+                fire_at_ms,
+                queued_at_ms
+            )
         )
     }
 
@@ -1171,6 +1202,7 @@ impl ControlStore {
         dispatch_store!(self, get_workflow_draft_pr(project_id, workflow_name))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_workflow_draft_pr(
         &self,
         project_id: &str,
@@ -1178,6 +1210,7 @@ impl ControlStore {
         branch_name: &str,
         pr_number: u64,
         revision: &str,
+        head_sha: &str,
         updated_at_ms: i64,
     ) -> Result<(), StoreError> {
         dispatch_store!(
@@ -1188,6 +1221,7 @@ impl ControlStore {
                 branch_name,
                 pr_number,
                 revision,
+                head_sha,
                 updated_at_ms
             )
         )

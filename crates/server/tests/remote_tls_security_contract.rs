@@ -872,6 +872,8 @@ fn seed_live_run(disp: &Arc<Dispatcher>, nonce: u128) -> String {
                 ask_always: false,
                 runner_overrides: std::collections::BTreeMap::new(),
                 merge_repair_item_id: None,
+                workflow_pack: None,
+                workflow_pack_digest: None,
             },
         })
         .unwrap();

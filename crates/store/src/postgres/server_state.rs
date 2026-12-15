@@ -1396,7 +1396,7 @@ impl PostgresStore {
             let client = get_client(&pool).await?;
             let stmt = client
                 .prepare_cached(
-                    "SELECT project_id, workflow_name, branch_name, pr_number, revision, updated_at_ms
+                    "SELECT project_id, workflow_name, branch_name, pr_number, revision, head_sha, updated_at_ms
                      FROM workflow_draft_prs WHERE project_id = $1 AND workflow_name = $2",
                 )
                 .await
@@ -1411,12 +1411,14 @@ impl PostgresStore {
                 branch_name: r.get(2),
                 pr_number: u64::try_from(r.get::<_, i64>(3)).unwrap_or(0),
                 revision: r.get(4),
-                updated_at_ms: r.get(5),
+                head_sha: r.get(5),
+                updated_at_ms: r.get(6),
             }))
         })
     }
 
     /// Upserts a persisted workflow draft PR record in `workflow_draft_prs`.
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_workflow_draft_pr(
         &self,
         project_id: &str,
@@ -1424,6 +1426,7 @@ impl PostgresStore {
         branch_name: &str,
         pr_number: u64,
         revision: &str,
+        head_sha: &str,
         updated_at_ms: i64,
     ) -> Result<(), StoreError> {
         let pool = self.pool();
@@ -1431,24 +1434,29 @@ impl PostgresStore {
         let wfn = workflow_name.to_string();
         let br = branch_name.to_string();
         let rev = revision.to_string();
+        let hsha = head_sha.to_string();
         let pr_i = i64::try_from(pr_number).unwrap_or(i64::MAX);
         self.block_on(async move {
             let client = get_client(&pool).await?;
             let stmt = client
                 .prepare_cached(
                     "INSERT INTO workflow_draft_prs
-                     (project_id, workflow_name, branch_name, pr_number, revision, updated_at_ms)
-                     VALUES ($1, $2, $3, $4, $5, $6)
+                     (project_id, workflow_name, branch_name, pr_number, revision, head_sha, updated_at_ms)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)
                      ON CONFLICT (project_id, workflow_name) DO UPDATE SET
                        branch_name = EXCLUDED.branch_name,
                        pr_number = EXCLUDED.pr_number,
                        revision = EXCLUDED.revision,
+                       head_sha = EXCLUDED.head_sha,
                        updated_at_ms = EXCLUDED.updated_at_ms",
                 )
                 .await
                 .map_err(pg_err)?;
             client
-                .execute(&stmt, &[&pid, &wfn, &br, &pr_i, &rev, &updated_at_ms])
+                .execute(
+                    &stmt,
+                    &[&pid, &wfn, &br, &pr_i, &rev, &hsha, &updated_at_ms],
+                )
                 .await
                 .map_err(pg_err)?;
             Ok(())
@@ -1468,6 +1476,7 @@ impl PostgresStore {
         let exp = expected_revision.map(String::from);
         let br = draft.branch_name.clone();
         let new_rev = draft.revision.clone();
+        let hsha = draft.head_sha.clone();
         let updated_at_ms = draft.updated_at_ms;
         let pr_i = i64::try_from(draft.pr_number).unwrap_or(i64::MAX);
         self.block_on(async move {
@@ -1477,15 +1486,18 @@ impl PostgresStore {
                     let stmt = client
                         .prepare_cached(
                             "INSERT INTO workflow_draft_prs
-                             (project_id, workflow_name, branch_name, pr_number, revision, updated_at_ms)
-                             VALUES ($1, $2, $3, $4, $5, $6)
+                             (project_id, workflow_name, branch_name, pr_number, revision, head_sha, updated_at_ms)
+                             VALUES ($1, $2, $3, $4, $5, $6, $7)
                              ON CONFLICT (project_id, workflow_name) DO NOTHING
                              RETURNING project_id",
                         )
                         .await
                         .map_err(pg_err)?;
                     let inserted = client
-                        .query_opt(&stmt, &[&pid, &wfn, &br, &pr_i, &new_rev, &updated_at_ms])
+                        .query_opt(
+                            &stmt,
+                            &[&pid, &wfn, &br, &pr_i, &new_rev, &hsha, &updated_at_ms],
+                        )
                         .await
                         .map_err(pg_err)?
                         .is_some();
@@ -1495,15 +1507,24 @@ impl PostgresStore {
                     let stmt = client
                         .prepare_cached(
                             "UPDATE workflow_draft_prs
-                             SET branch_name = $3, pr_number = $4, revision = $5, updated_at_ms = $6
-                             WHERE project_id = $1 AND workflow_name = $2 AND revision = $7",
+                             SET branch_name = $3, pr_number = $4, revision = $5, head_sha = $6, updated_at_ms = $7
+                             WHERE project_id = $1 AND workflow_name = $2 AND revision = $8",
                         )
                         .await
                         .map_err(pg_err)?;
                     let affected = client
                         .execute(
                             &stmt,
-                            &[&pid, &wfn, &br, &pr_i, &new_rev, &updated_at_ms, &exp_rev],
+                            &[
+                                &pid,
+                                &wfn,
+                                &br,
+                                &pr_i,
+                                &new_rev,
+                                &hsha,
+                                &updated_at_ms,
+                                &exp_rev,
+                            ],
                         )
                         .await
                         .map_err(pg_err)?;

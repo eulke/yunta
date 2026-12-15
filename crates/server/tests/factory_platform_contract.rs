@@ -721,6 +721,8 @@ fn postgres_event_append_p95_under_15ms() {
             ask_always: false,
             runner_overrides: BTreeMap::new(),
             merge_repair_item_id: None,
+            workflow_pack: None,
+            workflow_pack_digest: None,
         },
     };
     pg.append(&init).unwrap();

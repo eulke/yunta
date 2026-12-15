@@ -553,6 +553,8 @@ export type EventBody = {
   work_item_fingerprint?: string | null | undefined;
   workflow: WorkflowName;
   workflow_digest: Digest;
+  workflow_pack?: string | null | undefined;
+  workflow_pack_digest?: Digest | null | undefined;
 } | {
   kind: "run_stopped";
   reason: StopReason;

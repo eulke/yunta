@@ -80,6 +80,13 @@ impl PackManager {
         }
     }
 
+    /// Computes the canonical content digest of a pack directory on disk.
+    pub fn hash_pack_dir(&self, pack_dir: &Path) -> Result<Digest, ProtocolError> {
+        let hex = hash_directory(pack_dir)?;
+        Digest::parse(format!("sha256:{hex}"))
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("digest"), e.to_string()))
+    }
+
     /// Lists all installed packs in the selected scope.
     pub fn list(&self, global: bool) -> Result<Vec<PackSummary>, ProtocolError> {
         let Some(packs_dir) = self.resolve_safe_path(global, &["packs"], false)? else {
@@ -98,6 +105,13 @@ impl PackManager {
         })?;
         for entry in entries.flatten() {
             let dir = entry.path();
+            if dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.starts_with('.'))
+            {
+                continue;
+            }
             if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
                 continue;
             }
@@ -249,6 +263,22 @@ impl PackManager {
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
         copy_dir_recursive_strict(source_dir, stage_dir.path())?;
         let staged_manifest = load_manifest(&stage_dir.path().join("pack.yaml"))?;
+        if staged_manifest.name != manifest.name || staged_manifest.publisher != manifest.publisher
+        {
+            return Err(ProtocolError::refused(
+                "pack_source_mutated",
+                format!(
+                    "pack manifest changed during staging (expected `{}/{}`, staged `{}/{}`)",
+                    manifest.publisher,
+                    manifest.name,
+                    staged_manifest.publisher,
+                    staged_manifest.name
+                ),
+            ));
+        }
+        let staged_pack_ref = staged_manifest
+            .pack_ref()
+            .map_err(|e| ProtocolError::invalid("pack_ref", e.to_string()))?;
         let staged_files = collect_relative_files(stage_dir.path())?;
         let staged_actual: BTreeSet<String> = staged_files.into_iter().collect();
         if let Err(issues) = check_pack_contents(&staged_manifest, &staged_actual, &[]) {
@@ -263,13 +293,13 @@ impl PackManager {
         let digest = Digest::parse(format!("sha256:{digest_hex}"))
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("digest"), e.to_string()))?;
         let swap_guard =
-            swap_staged_pack_dir_guarded(stage_dir.keep(), &dst, force, &manifest.name)?;
+            swap_staged_pack_dir_guarded(stage_dir.keep(), &dst, force, &staged_manifest.name)?;
 
         self.write_lock_entry(
             global,
-            pack_ref,
+            staged_pack_ref,
             LockedPack {
-                version: manifest.version.clone(),
+                version: staged_manifest.version.clone(),
                 origin: PackOrigin::Local {
                     path: source_dir.to_string_lossy().into_owned(),
                 },
@@ -280,18 +310,30 @@ impl PackManager {
         )?;
         swap_guard.commit();
 
+        let _ = pack_ref;
         Ok(PackSummary {
-            name: manifest.name.clone(),
-            publisher: manifest.publisher.clone(),
-            version: manifest.version.clone(),
+            name: staged_manifest.name.clone(),
+            publisher: staged_manifest.publisher.clone(),
+            version: staged_manifest.version.clone(),
             source: source_dir.to_string_lossy().into_owned(),
-            manifest,
+            manifest: staged_manifest,
         })
     }
 
     /// Removes an installed pack by name and deletes its `packs.lock` entry.
     pub fn remove(&self, name: &str, global: bool) -> Result<(), ProtocolError> {
         let dst = self.resolve_pack_target_dir(name, global, false)?;
+        let parent_dir = dst.parent().ok_or_else(|| {
+            ProtocolError::new(ErrorCode::Internal, Some("io"), "pack parent dir missing")
+        })?;
+        let install_lock = pack_install_lock_for(parent_dir)?;
+        let _install_guard = install_lock.lock().map_err(|_| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("lock"),
+                "pack install lock poisoned",
+            )
+        })?;
         if !dst.exists() {
             return Err(ProtocolError::not_found("pack", name));
         }
@@ -322,6 +364,48 @@ impl PackManager {
         let lock = self.read_lock(global)?;
         let packs = self.list(global)?;
         let mut findings = Vec::new();
+        if let Some(packs_dir) = self.resolve_safe_path(global, &["packs"], false)? {
+            if packs_dir.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(&packs_dir) {
+                    let mut raw_entries: Vec<PathBuf> =
+                        entries.flatten().map(|e| e.path()).collect();
+                    raw_entries.sort();
+                    for dir in raw_entries {
+                        let Some(dir_name) = dir.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        if dir_name.starts_with('.') {
+                            continue;
+                        }
+                        if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink())
+                        {
+                            findings.push(format!("{dir_name}: pack entry must not be a symlink"));
+                            continue;
+                        }
+                        if !dir.is_dir() {
+                            continue;
+                        }
+                        let manifest_path = dir.join("pack.yaml");
+                        if std::fs::symlink_metadata(&manifest_path)
+                            .is_ok_and(|m| m.file_type().is_symlink())
+                        {
+                            findings.push(format!("{dir_name}: pack.yaml must not be a symlink"));
+                            continue;
+                        }
+                        if !manifest_path.is_file() {
+                            findings.push(format!("{dir_name}: missing pack.yaml manifest"));
+                            continue;
+                        }
+                        if let Err(err) = load_manifest(&manifest_path) {
+                            findings.push(format!(
+                                "{dir_name}: invalid or unreadable pack.yaml ({})",
+                                err.fix
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         for p in &packs {
             if let Some(org) = policy {
                 if !org.packs_publishers_allow.is_empty()
@@ -379,6 +463,23 @@ impl PackManager {
         pack_ref: &yunta_domain::id::PackRef,
         keypair: &yunta_domain::policy::PolicyKeyPair,
     ) -> Result<(), ProtocolError> {
+        let Some(packs_dir) = self.resolve_safe_path(global, &["packs"], true)? else {
+            return Err(ProtocolError::new(
+                ErrorCode::Internal,
+                Some("io"),
+                "packs dir unavailable",
+            ));
+        };
+        std::fs::create_dir_all(&packs_dir)
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+        let install_lock = pack_install_lock_for(&packs_dir)?;
+        let _install_guard = install_lock.lock().map_err(|_| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("lock"),
+                "pack install lock poisoned",
+            )
+        })?;
         let mut lock = self.read_lock(global)?;
         let Some(entry) = lock.packs.get_mut(pack_ref) else {
             return Err(ProtocolError::not_found("pack", pack_ref.as_str()));
@@ -402,6 +503,17 @@ impl PackManager {
     /// Scaffolds a new empty pack directory with a valid `pack.yaml`.
     pub fn scaffold_new(&self, name: &str, global: bool) -> Result<PathBuf, ProtocolError> {
         let dst = self.resolve_pack_target_dir(name, global, true)?;
+        let parent_dir = dst.parent().ok_or_else(|| {
+            ProtocolError::new(ErrorCode::Internal, Some("io"), "pack parent dir missing")
+        })?;
+        let install_lock = pack_install_lock_for(parent_dir)?;
+        let _install_guard = install_lock.lock().map_err(|_| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("lock"),
+                "pack install lock poisoned",
+            )
+        })?;
         if std::fs::symlink_metadata(&dst).is_ok() {
             return Err(ProtocolError::conflict(
                 "pack_exists",

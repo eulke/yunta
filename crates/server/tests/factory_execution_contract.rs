@@ -598,6 +598,8 @@ async fn real_sql_median_flaky_counts_project_metrics_opt_out_and_learning_git_c
                 ask_always: false,
                 runner_overrides: BTreeMap::new(),
                 merge_repair_item_id: None,
+                workflow_pack: None,
+                workflow_pack_digest: None,
             },
         };
         let finished = Event {
@@ -777,6 +779,11 @@ commands:
     .unwrap();
     std::fs::write(project.join("ok.flag"), "green\n").unwrap();
     std::fs::write(
+        project.join(".yunta/workflows/default.yaml"),
+        "version: 1\ndescription: Default finished parent run\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  ok:\n    kind: command\n    script: \"true\"\n",
+    )
+    .unwrap();
+    std::fs::write(
         project.join(".yunta/workflows/merge-repair.yaml"),
         "version: 1\ndescription: Repair\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  r:\n    kind: command\n    run: junit-guard\n",
     )
@@ -829,11 +836,23 @@ commands:
         }
     );
 
+    let parent_run = engine
+        .start_run(
+            &RunRequest {
+                workflow: "default".into(),
+                ..RunRequest::default()
+            },
+            Actor::engine(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(parent_run.status, yunta_domain::event::RunStatus::Finished);
+
     // 1. Enqueue PR #1 and reconcile with REAL DeliveryJudge (no hardcoded bool!).
     let item1 = engine
         .merge_queue_enqueue(&MergeQueueEnqueueParams {
             project_id: Some("default".into()),
-            run_id: RunId::parse("01J00000000000000000000101").unwrap(),
+            run_id: parent_run.id.clone(),
             pr_number: pr1.number,
             branch_name: "main".into(),
             target_branch: "main".into(),
@@ -907,7 +926,7 @@ commands:
     engine
         .merge_queue_enqueue(&MergeQueueEnqueueParams {
             project_id: Some("default".into()),
-            run_id: RunId::parse("01J00000000000000000000102").unwrap(),
+            run_id: parent_run.id.clone(),
             pr_number: pr2.number,
             branch_name: "broken-pr".into(),
             target_branch: "main".into(),
@@ -967,7 +986,7 @@ nodes:
     engine
         .merge_queue_enqueue(&MergeQueueEnqueueParams {
             project_id: Some("default".into()),
-            run_id: RunId::parse("01J00000000000000000000103").unwrap(),
+            run_id: parent_run.id.clone(),
             pr_number: pr3.number,
             branch_name: "broken-pr".into(),
             target_branch: "main".into(),

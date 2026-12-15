@@ -999,6 +999,7 @@ struct PreparedIngestion {
     effective_level: AdoptionLevel,
     request_text: Option<String>,
     checked: CheckedWorkflow,
+    policy_gen: u64,
     wf_path: PathBuf,
 }
 
@@ -1026,6 +1027,7 @@ pub struct Engine {
     in_flight_blobs: Arc<Mutex<BTreeMap<Digest, usize>>>,
     gc_backup_lock: Arc<Mutex<()>>,
     active_policy: Arc<Mutex<Option<OrgPolicy>>>,
+    policy_generation: Arc<std::sync::atomic::AtomicU64>,
     config_cache: Mutex<(Option<CachedConfig>, Option<CachedConfig>)>,
     checked_wf_cache: Mutex<CheckedWfCache>,
     adoption_levels: Arc<Mutex<BTreeMap<(String, String), u8>>>,
@@ -1049,7 +1051,7 @@ pub struct Engine {
     id_counter: Arc<Mutex<u128>>,
     idempotency: Arc<Mutex<BTreeMap<(String, String), RunId>>>,
     requests: Arc<Mutex<BTreeMap<RunId, String>>>,
-    run_workflows: Arc<Mutex<BTreeMap<RunId, CheckedWorkflow>>>,
+    run_workflows: Arc<Mutex<BTreeMap<RunId, (u64, CheckedWorkflow)>>>,
     run_workflow_paths: Arc<Mutex<BTreeMap<RunId, PathBuf>>>,
     run_worktrees: Arc<Mutex<BTreeMap<RunId, (PathBuf, String)>>>,
     active_leases: ActiveLeaseMap,
@@ -1156,6 +1158,7 @@ impl Engine {
             in_flight_blobs: Arc::new(Mutex::new(BTreeMap::new())),
             gc_backup_lock: Arc::new(Mutex::new(())),
             active_policy: Arc::new(Mutex::new(None)),
+            policy_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             config_cache: Mutex::new((None, None)),
             checked_wf_cache: Mutex::new(CheckedWfCache::default()),
             adoption_levels: Arc::new(Mutex::new(BTreeMap::new())),
@@ -1246,6 +1249,7 @@ impl Engine {
             in_flight_blobs: Arc::clone(&self.in_flight_blobs),
             gc_backup_lock: Arc::clone(&self.gc_backup_lock),
             active_policy: Arc::clone(&self.active_policy),
+            policy_generation: Arc::clone(&self.policy_generation),
             config_cache: Mutex::new((None, None)),
             checked_wf_cache: Mutex::new(CheckedWfCache::default()),
             adoption_levels: Arc::clone(&self.adoption_levels),
@@ -2217,6 +2221,8 @@ impl Engine {
     pub fn set_active_policy(&self, policy: Option<OrgPolicy>) {
         if let Ok(mut guard) = self.active_policy.lock() {
             *guard = policy;
+            self.policy_generation
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
         if let Ok(mut cache) = self.checked_wf_cache.lock() {
             cache.invalidate();
@@ -2224,6 +2230,49 @@ impl Engine {
         if let Ok(mut run_wfs) = self.run_workflows.lock() {
             run_wfs.clear();
         }
+    }
+
+    /// Classifies whether `wf_path` resides inside an installed or repository pack directory,
+    /// returning `("<scope>:<pack_name>", pack_content_digest)` for immutable `RunCreated`
+    /// provenance recording.
+    fn classify_workflow_pack_origin(&self, wf_path: &Path) -> (Option<String>, Option<Digest>) {
+        let canon_wf = std::fs::canonicalize(wf_path).unwrap_or_else(|_| wf_path.to_path_buf());
+        let candidates = [
+            ("project", self.project_root.join(".yunta").join("packs")),
+            ("repo", self.project_root.join("packs")),
+            ("person", self.person_root.join("packs")),
+        ];
+        for (scope, root) in candidates {
+            let Ok(canon_root) = std::fs::canonicalize(&root) else {
+                continue;
+            };
+            let Ok(rel) = canon_wf.strip_prefix(&canon_root) else {
+                continue;
+            };
+            let Some(std::path::Component::Normal(dir_os)) = rel.components().next() else {
+                continue;
+            };
+            let dir_name = dir_os.to_string_lossy().into_owned();
+            if dir_name.starts_with('.') {
+                continue;
+            }
+            let pack_dir = canon_root.join(&dir_name);
+            let pack_name = self
+                .packs
+                .list(scope == "person")
+                .ok()
+                .and_then(|packs| {
+                    packs.into_iter().find_map(|p| {
+                        let p_canon = std::fs::canonicalize(&p.source)
+                            .unwrap_or_else(|_| PathBuf::from(&p.source));
+                        (p_canon == pack_dir).then_some(p.name)
+                    })
+                })
+                .unwrap_or(dir_name);
+            let digest = self.packs.hash_pack_dir(&pack_dir).ok();
+            return (Some(format!("{scope}:{pack_name}")), digest);
+        }
+        (None, None)
     }
 
     /// Returns a clone of the currently active organization policy, if installed.
@@ -3304,8 +3353,17 @@ impl Engine {
                 map.insert(prep.candidate_run_id.clone(), req_txt.clone());
             }
         }
-        if let Ok(mut map) = self.run_workflows.lock() {
-            map.insert(prep.candidate_run_id.clone(), prep.checked.clone());
+        if self
+            .policy_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            == prep.policy_gen
+        {
+            if let Ok(mut map) = self.run_workflows.lock() {
+                map.insert(
+                    prep.candidate_run_id.clone(),
+                    (prep.policy_gen, prep.checked.clone()),
+                );
+            }
         }
         if let Ok(mut map) = self.run_workflow_paths.lock() {
             map.insert(prep.candidate_run_id.clone(), prep.wf_path.clone());
@@ -3531,6 +3589,9 @@ impl Engine {
         allow_person: bool,
     ) -> Result<PreparedIngestion, ProtocolError> {
         let env = &params.envelope;
+        let policy_gen = self
+            .policy_generation
+            .load(std::sync::atomic::Ordering::Acquire);
         let effective_policy = policy.cloned().or_else(|| self.active_policy());
         let (raw_cfg_arc, cfg_rev) = match preloaded_config {
             Some(pre) => pre,
@@ -3730,7 +3791,7 @@ impl Engine {
                     CheckProfile::Standard,
                     allow_person,
                 );
-                let checked = check_workflow(wf, &cfg, &check_ctx).map_err(|diags| {
+                let mut checked = check_workflow(wf, &cfg, &check_ctx).map_err(|diags| {
                     let msg = diags
                         .iter()
                         .map(ToString::to_string)
@@ -3738,6 +3799,9 @@ impl Engine {
                         .join("; ");
                     ProtocolError::invalid("workflow_check", msg)
                 })?;
+                checked.ignore_given_gates = effective_policy
+                    .as_ref()
+                    .is_some_and(|p| p.no_self_approval);
                 let wf_digest = self
                     .blobs
                     .put(src_view.source.as_bytes(), wf_blob_limit)
@@ -3774,6 +3838,7 @@ impl Engine {
         let now = (self.clock)();
         let now_ms = now.as_millis();
         let cooldown = params.cooldown_ms.unwrap_or(DEFAULT_INCIDENT_COOLDOWN_MS);
+        let (workflow_pack, workflow_pack_digest) = self.classify_workflow_pack_origin(&wf_path);
         let created = Event {
             run: candidate_run_id.clone(),
             seq: Seq::FIRST,
@@ -3793,6 +3858,8 @@ impl Engine {
                 ask_always: false,
                 runner_overrides: BTreeMap::new(),
                 merge_repair_item_id: None,
+                workflow_pack,
+                workflow_pack_digest,
             },
         };
         let initial_state = fold(RunState::default(), &created);
@@ -3887,6 +3954,7 @@ impl Engine {
             effective_level: adoption.effective_level,
             request_text,
             checked,
+            policy_gen,
             wf_path,
         })
     }
@@ -4867,6 +4935,9 @@ impl Engine {
         }
 
         let cfg_report = self.validate_config_for_start(allow_person, !allow_person)?;
+        let policy_gen = self
+            .policy_generation
+            .load(std::sync::atomic::Ordering::Acquire);
         let active_pol = self.active_policy();
         let cfg = if let Some(pol) = active_pol.as_ref() {
             let mut clamped = (*cfg_report.effective).clone();
@@ -4993,6 +5064,7 @@ impl Engine {
             .filter(|s| !s.is_empty())
             .unwrap_or("default");
 
+        let (workflow_pack, workflow_pack_digest) = self.classify_workflow_pack_origin(&wf_path);
         let created = Event {
             run: run_id.clone(),
             seq: Seq::FIRST,
@@ -5012,6 +5084,8 @@ impl Engine {
                 ask_always: req.ask_always,
                 runner_overrides: req.runners.clone(),
                 merge_repair_item_id,
+                workflow_pack,
+                workflow_pack_digest,
             },
         };
         if let Some(r) = &req.request {
@@ -5019,8 +5093,14 @@ impl Engine {
                 map.insert(run_id.clone(), r.clone());
             }
         }
-        if let Ok(mut map) = self.run_workflows.lock() {
-            map.insert(run_id.clone(), checked);
+        if self
+            .policy_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            == policy_gen
+        {
+            if let Ok(mut map) = self.run_workflows.lock() {
+                map.insert(run_id.clone(), (policy_gen, checked));
+            }
         }
         if let Ok(mut map) = self.run_workflow_paths.lock() {
             map.insert(run_id.clone(), wf_path);
@@ -5100,7 +5180,10 @@ impl Engine {
     }
 
     async fn drive_run_inner(&self, run_id: &RunId, actor: Actor) -> Result<(), ProtocolError> {
-        let Some(checked) = self.checked_workflow_for_run(run_id) else {
+        let mut checked_gen = self
+            .policy_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        let Some(mut checked) = self.checked_workflow_for_run(run_id) else {
             return Ok(());
         };
         // Rehydrate any prior `KnowledgeConsulted` RAG hits so resumed runs replay cleanly
@@ -5111,6 +5194,16 @@ impl Engine {
         for _ in 0..256 {
             if self.is_shutting_down() {
                 return Ok(());
+            }
+            let current_gen = self
+                .policy_generation
+                .load(std::sync::atomic::Ordering::Acquire);
+            if current_gen != checked_gen {
+                let Some(refreshed) = self.checked_workflow_for_run(run_id) else {
+                    return Ok(());
+                };
+                checked = refreshed;
+                checked_gen = current_gen;
             }
             let mut state = self.fold_run_state(run_id)?;
             if state.status != RunStatus::Running {
@@ -5127,7 +5220,21 @@ impl Engine {
                 if self.is_shutting_down() {
                     return Ok(());
                 }
-                if index > 0 {
+                let step_gen = self
+                    .policy_generation
+                    .load(std::sync::atomic::Ordering::Acquire);
+                if step_gen != checked_gen {
+                    let Some(refreshed) = self.checked_workflow_for_run(run_id) else {
+                        return Ok(());
+                    };
+                    checked = refreshed;
+                    checked_gen = step_gen;
+                    state = self.fold_run_state(run_id)?;
+                    if state.status != RunStatus::Running || !next(&state, &checked).contains(&step)
+                    {
+                        break;
+                    }
+                } else if index > 0 {
                     // A completed visit can fail, change routing or park the run even
                     // when its executor returns success. Only execute still-ready work.
                     state = self.fold_run_state(run_id)?;
@@ -7929,14 +8036,21 @@ impl Engine {
                 }
                 removed_blobs.push(digest);
             } else {
-                // Revalidate in-flight pins and durable references before conditional unlink
-                // under the blob store's write lock so concurrent deduplicated puts survive.
+                // Skip young blobs via cheap stat pre-filter before hitting durable object_refs.
+                if self
+                    .blobs
+                    .modified_age(&digest)
+                    .is_none_or(|age| age < grace)
+                {
+                    continue;
+                }
+                // Revalidate in-flight pins and indexed durable reference existence before
+                // conditional unlink under the blob store's write lock.
                 if self.is_blob_pinned_in_flight(&digest)
                     || self
                         .store
-                        .referenced_objects()
+                        .is_object_referenced(&digest)
                         .map_err(store_err)?
-                        .contains(&digest)
                 {
                     continue;
                 }
@@ -8296,15 +8410,33 @@ impl Engine {
     }
 
     /// Enqueues a PR into the PR-only merge queue without mutating the finished parent run.
+    ///
+    /// Requires the parent run to exist, be in [`RunStatus::Finished`], and carry a real
+    /// persisted receipt digest so rejudgment never operates on fabricated provenance.
     pub fn merge_queue_enqueue(
         &self,
         params: &yunta_protocol::methods::MergeQueueEnqueueParams,
     ) -> Result<yunta_domain::merge_queue::MergeQueueItem, ProtocolError> {
-        let parent_receipt = self
-            .get_run(&params.run_id)
-            .ok()
-            .and_then(|r| r.receipt)
-            .unwrap_or_else(|| Digest::of_bytes(params.run_id.as_str().as_bytes()));
+        let parent = self.get_run(&params.run_id)?;
+        if parent.status != RunStatus::Finished {
+            return Err(ProtocolError::refused(
+                "parent_run_not_finished",
+                format!(
+                    "parent run `{}` must be finished before enqueueing PR #{}",
+                    params.run_id.as_str(),
+                    params.pr_number
+                ),
+            ));
+        }
+        let Some(parent_receipt) = parent.receipt else {
+            return Err(ProtocolError::refused(
+                "missing_parent_receipt",
+                format!(
+                    "parent run `{}` has no persisted receipt digest and cannot be enqueued",
+                    params.run_id.as_str()
+                ),
+            ));
+        };
         let now = (self.clock)();
         let store = &*self.store;
         crate::merge_queue::enqueue_item(store, params, parent_receipt, now)
@@ -8423,6 +8555,19 @@ impl Engine {
         &self,
         project_id: Option<&str>,
     ) -> Result<Option<yunta_domain::merge_queue::MergeQueueItem>, ProtocolError> {
+        let (item, _) = self
+            .merge_queue_reconcile_next_with_activity(project_id)
+            .await?;
+        Ok(item)
+    }
+
+    /// Runs one merge queue reconciliation tick and also returns whether the background
+    /// watcher transitioned any `AwaitingReapproval` or `Repairing` item even when no queued
+    /// item was reconciled afterwards (so callers can broadcast live queue updates).
+    pub async fn merge_queue_reconcile_next_with_activity(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<(Option<yunta_domain::merge_queue::MergeQueueItem>, bool), ProtocolError> {
         let now = (self.clock)();
         let concrete_project = if let Some(p) = project_id.map(str::trim).filter(|s| !s.is_empty())
         {
@@ -8437,12 +8582,12 @@ impl Engine {
                         | yunta_domain::merge_queue::MergeQueueItemState::AwaitingReapproval
                 )
             }) else {
-                return Ok(None);
+                return Ok((None, false));
             };
             first.project_id
         };
         let lock_key = concrete_project.as_str();
-        let holder = format!("mq-{}", self.next_lease_id());
+        let holder = random_lease_holder_id("mq")?;
         let acquired = self
             .store
             .try_acquire_merge_queue_reconcile_lock(
@@ -8453,7 +8598,7 @@ impl Engine {
             )
             .map_err(store_err)?;
         if !acquired {
-            return Ok(None);
+            return Ok((None, false));
         }
         /// Renewal cadence fraction (`1/3` of lock TTL) for background reconciliation lock heartbeats.
         const LOCK_RENEWAL_DIVISOR: i64 = 3;
@@ -8507,9 +8652,9 @@ impl Engine {
     }
 
     /// Classifies code files modified by a `merge-repair` child run using an immutable
-    /// commit-to-commit git diff (`expected_base_sha..head_commit`) unioned with durably
-    /// folded `TreeAudited` paths. Fails closed whenever a new commit cannot be positively
-    /// proven to modify documentation only.
+    /// no-rename NUL-delimited git diff (`expected_base_sha..head_commit`) unioned with
+    /// durably folded `TreeAudited` paths. Fails closed whenever a new commit cannot be
+    /// positively proven to modify documentation only.
     fn classify_repair_code_changes(
         &self,
         child_state: &RunState,
@@ -8518,25 +8663,29 @@ impl Engine {
         let mut paths: BTreeSet<String> = child_state
             .changed_paths
             .iter()
-            .map(|p| p.trim().trim_start_matches("./").to_string())
+            .map(|p| p.strip_prefix("./").unwrap_or(p.as_str()).to_string())
             .filter(|p| !p.is_empty())
             .collect();
         let mut diff_verified = false;
         let head_sha = child_state.head_commit.trim();
         let base_sha = expected_base_sha.trim();
         if !head_sha.is_empty() && !base_sha.is_empty() && head_sha != base_sha {
-            let range = format!("{base_sha}..{head_sha}");
-            if let Ok(out) = self
+            match self
                 .workspace
                 .git()
-                .run(&self.project_root, &["diff", "--name-only", &range])
+                .diff_name_only_strict(&self.project_root, base_sha, head_sha)
             {
-                diff_verified = true;
-                for line in out.stdout.lines() {
-                    let norm = line.trim().trim_start_matches("./");
-                    if !norm.is_empty() {
-                        paths.insert(norm.to_string());
+                Ok(diff_paths) => {
+                    diff_verified = true;
+                    for raw_path in diff_paths {
+                        let norm = raw_path.strip_prefix("./").unwrap_or(&raw_path);
+                        if !norm.is_empty() {
+                            paths.insert(norm.to_string());
+                        }
                     }
+                }
+                Err(_) => {
+                    return vec!["<unverified-repair-diff>".to_string()];
                 }
             }
         }
@@ -8560,7 +8709,7 @@ impl Engine {
     async fn publish_repaired_branch_to_forge(
         &self,
         item: &yunta_domain::merge_queue::MergeQueueItem,
-        expected_sha: &str,
+        expected_git_sha: &str,
         repaired_sha: &str,
     ) -> Result<(), ProtocolError> {
         if item.branch_name == item.target_branch
@@ -8587,32 +8736,51 @@ impl Engine {
         .unwrap_or(false);
 
         if has_remote {
-            let git_push = self.workspace.git().clone();
-            let repo_push = self.project_root.clone();
-            let remote_push = remote.clone();
-            let commit_push = repaired_sha.to_string();
-            let branch_push = item.branch_name.clone();
-            let lease_sha = expected_sha.to_string();
-            let auth_push = self.remote_git_auth();
-            tokio::task::spawn_blocking(move || {
-                git_push.push_commit_with_auth(
-                    &repo_push,
-                    &remote_push,
-                    &commit_push,
-                    &branch_push,
-                    Some(&lease_sha),
-                    &auth_push,
-                )
+            let git_ls = self.workspace.git().clone();
+            let repo_ls = self.project_root.clone();
+            let remote_ls = remote.clone();
+            let branch_ls = item.branch_name.clone();
+            let auth_ls = self.remote_git_auth();
+            let live_remote_sha = tokio::task::spawn_blocking(move || {
+                git_ls
+                    .ls_remote_branch_sha_with_auth(&repo_ls, &remote_ls, &branch_ls, &auth_ls)
+                    .ok()
+                    .flatten()
             })
             .await
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git_push"), e.to_string()))?
-            .map_err(|e| {
-                ProtocolError::new(
-                    ErrorCode::Conflict,
-                    Some("forge_repair_push"),
-                    format!("failed publishing repaired commit `{repaired_sha}`: {e}"),
-                )
-            })?;
+            .ok()
+            .flatten();
+
+            if live_remote_sha.as_deref() != Some(repaired_sha) {
+                let git_push = self.workspace.git().clone();
+                let repo_push = self.project_root.clone();
+                let remote_push = remote.clone();
+                let commit_push = repaired_sha.to_string();
+                let branch_push = item.branch_name.clone();
+                let lease_sha = expected_git_sha.to_string();
+                let auth_push = self.remote_git_auth();
+                tokio::task::spawn_blocking(move || {
+                    git_push.push_commit_with_auth(
+                        &repo_push,
+                        &remote_push,
+                        &commit_push,
+                        &branch_push,
+                        Some(&lease_sha),
+                        &auth_push,
+                    )
+                })
+                .await
+                .map_err(|e| {
+                    ProtocolError::new(ErrorCode::Internal, Some("git_push"), e.to_string())
+                })?
+                .map_err(|e| {
+                    ProtocolError::new(
+                        ErrorCode::Conflict,
+                        Some("forge_repair_push"),
+                        format!("failed publishing repaired commit `{repaired_sha}`: {e}"),
+                    )
+                })?;
+            }
         }
 
         let forge = Arc::clone(&self.forge);
@@ -8659,7 +8827,7 @@ impl Engine {
         cfg: &yunta_domain::merge_queue::MergeQueueConfig,
         now: Timestamp,
         check_lock: &F,
-    ) -> Result<(), ProtocolError>
+    ) -> Result<bool, ProtocolError>
     where
         F: Fn() -> Result<bool, ProtocolError>,
     {
@@ -8667,18 +8835,31 @@ impl Engine {
         let items = store
             .list_merge_queue_items(project_id)
             .map_err(store_err)?;
+        let mut changed = false;
         for item in items {
             if !check_lock()? {
-                return Ok(());
+                return Ok(changed);
             }
             match item.state {
                 yunta_domain::merge_queue::MergeQueueItemState::AwaitingReapproval => {
+                    let prev_rev = item.updated_at_ms;
                     if item.human_approved_sha.as_deref() == Some(item.pr_head_sha.as_str()) {
                         let mut promoted = item;
                         promoted.state = yunta_domain::merge_queue::MergeQueueItemState::Queued;
-                        promoted.updated_at_ms = now.as_millis();
-                        // best-effort: promote already-approved AwaitingReapproval item back to Queued.
-                        let _ = store.upsert_merge_queue_item(&promoted);
+                        promoted.updated_at_ms =
+                            crate::merge_queue::next_updated_at_ms(prev_rev, now);
+                        if store
+                            .cas_upsert_merge_queue_item(
+                                &promoted,
+                                prev_rev,
+                                Some(
+                                    yunta_domain::merge_queue::MergeQueueItemState::AwaitingReapproval,
+                                ),
+                            )
+                            .unwrap_or(false)
+                        {
+                            changed = true;
+                        }
                         continue;
                     }
                     let forge = Arc::clone(&self.forge);
@@ -8689,29 +8870,84 @@ impl Engine {
                             .ok()
                             .and_then(Result::ok);
                     if !check_lock()? {
-                        return Ok(());
+                        return Ok(changed);
                     }
                     if let Some(pr) = pr_res {
                         if pr.state == yunta_forge::port::PullRequestState::Approved
                             && pr.head_sha == item.pr_head_sha
                             && pr.approved_head_sha.as_deref() == Some(item.pr_head_sha.as_str())
-                        {
-                            // best-effort: promote AwaitingReapproval back to Queued when forge PR approval explicitly matches current SHA.
-                            let _ = crate::merge_queue::record_human_reapproval(
+                            && crate::merge_queue::record_human_reapproval_fenced(
                                 store,
                                 &item.item_id,
                                 &pr.head_sha,
                                 "forge:pr-approved",
                                 now,
-                            );
+                                prev_rev,
+                                check_lock,
+                            )
+                            .ok()
+                            .flatten()
+                            .is_some()
+                        {
+                            changed = true;
                         }
                     }
                 }
                 yunta_domain::merge_queue::MergeQueueItemState::Repairing => {
-                    let Some(ref child_id_str) = item.repair_run_id else {
+                    let mut cur_item = item;
+                    let mut cur_rev = cur_item.updated_at_ms;
+                    let Some(child_id_str) = cur_item.repair_run_id.clone() else {
+                        // Recover unbound `Repairing` items left behind by transient errors or
+                        // lock loss between failed rejudgment and child spawn.
+                        if cur_item.repair_count >= cfg.max_repairs {
+                            if crate::merge_queue::evict_item_fenced(
+                                store,
+                                self.forge.as_ref(),
+                                &yunta_protocol::methods::MergeQueueEvictParams {
+                                    item_id: cur_item.item_id.clone(),
+                                    reason: format!(
+                                        "exhausted max_repairs ({}) for PR #{}",
+                                        cfg.max_repairs, cur_item.pr_number
+                                    ),
+                                },
+                                now,
+                                cur_rev,
+                                yunta_domain::merge_queue::MergeQueueItemState::Repairing,
+                                check_lock,
+                            )
+                            .ok()
+                            .flatten()
+                            .is_some()
+                            {
+                                changed = true;
+                            }
+                        } else {
+                            let mut requeued = cur_item;
+                            requeued.state = if requeued.requires_human_reapproval
+                                && requeued.human_approved_sha.as_deref()
+                                    != Some(requeued.pr_head_sha.as_str())
+                            {
+                                yunta_domain::merge_queue::MergeQueueItemState::AwaitingReapproval
+                            } else {
+                                yunta_domain::merge_queue::MergeQueueItemState::Queued
+                            };
+                            requeued.repair_expected_sha = None;
+                            requeued.updated_at_ms =
+                                crate::merge_queue::next_updated_at_ms(cur_rev, now);
+                            if store
+                                .cas_upsert_merge_queue_item(
+                                    &requeued,
+                                    cur_rev,
+                                    Some(yunta_domain::merge_queue::MergeQueueItemState::Repairing),
+                                )
+                                .unwrap_or(false)
+                            {
+                                changed = true;
+                            }
+                        }
                         continue;
                     };
-                    let Ok(child_id) = RunId::parse(child_id_str) else {
+                    let Ok(child_id) = RunId::parse(&child_id_str) else {
                         continue;
                     };
                     let child_proj = self
@@ -8720,70 +8956,51 @@ impl Engine {
                         .ok()
                         .flatten()
                         .unwrap_or_else(|| "default".to_string());
-                    if child_proj != item.project_id {
+                    if child_proj != cur_item.project_id {
                         continue;
                     }
                     let Ok(child_state) = self.fold_run_state(&child_id) else {
                         continue;
                     };
-                    if child_state.merge_repair_item_id.as_deref() != Some(item.item_id.as_str()) {
+                    if child_state.merge_repair_item_id.as_deref()
+                        != Some(cur_item.item_id.as_str())
+                    {
                         continue;
                     }
                     if matches!(child_state.status, RunStatus::Running | RunStatus::Waiting) {
                         continue;
                     }
-                    let expected_sha = item
+                    let expected_sha = cur_item
                         .repair_expected_sha
                         .as_deref()
                         .filter(|s| !s.trim().is_empty())
-                        .unwrap_or(&item.pr_head_sha);
-                    let delivered_new_sha = expected_sha == item.pr_head_sha
+                        .unwrap_or(&cur_item.pr_head_sha)
+                        .to_string();
+                    let expected_git_base = self
+                        .workspace
+                        .git()
+                        .rev_parse(&self.project_root, &expected_sha)
+                        .ok()
+                        .or_else(|| child_state.inputs.get("repair-base-sha").cloned());
+                    let provenance_matches =
+                        child_state.inputs.get("parent-run-id").map(String::as_str)
+                            == Some(cur_item.run_id.as_str())
+                            && child_state.inputs.get("pr-head-sha").map(String::as_str)
+                                == Some(expected_sha.as_str())
+                            && expected_git_base
+                                .as_deref()
+                                .is_some_and(|b| b == child_state.base_sha);
+                    let delivered_new_sha = expected_sha == cur_item.pr_head_sha
+                        && provenance_matches
                         && child_state.status == RunStatus::Finished
                         && child_state.outcome == Some(yunta_domain::event::RunOutcome::Delivered)
                         && !child_state.head_commit.is_empty()
                         && child_state.head_commit != child_state.base_sha
                         && child_state.head_commit != expected_sha;
                     if delivered_new_sha {
-                        if !check_lock()? {
-                            return Ok(());
-                        }
-                        if let Err(pub_err) = self
-                            .publish_repaired_branch_to_forge(
-                                &item,
-                                expected_sha,
-                                &child_state.head_commit,
-                            )
-                            .await
-                        {
-                            if !check_lock()? {
-                                return Ok(());
-                            }
-                            if item.repair_count >= cfg.max_repairs {
-                                // best-effort: evict Repairing item when repaired commit cannot be published to forge.
-                                let _ = crate::merge_queue::evict_item(
-                                    store,
-                                    self.forge.as_ref(),
-                                    &yunta_protocol::methods::MergeQueueEvictParams {
-                                        item_id: item.item_id.clone(),
-                                        reason: format!(
-                                            "failed publishing merge-repair commit `{}`: {}",
-                                            child_state.head_commit, pub_err.fix
-                                        ),
-                                    },
-                                    now,
-                                );
-                            } else {
-                                let mut requeued = item;
-                                requeued.state =
-                                    yunta_domain::merge_queue::MergeQueueItemState::Queued;
-                                requeued.repair_run_id = None;
-                                requeued.repair_expected_sha = None;
-                                requeued.updated_at_ms = now.as_millis();
-                                // best-effort: requeue item when publishing repaired commit fails while attempts remain.
-                                let _ = store.upsert_merge_queue_item(&requeued);
-                            }
-                            continue;
-                        }
+                        // Classify code changes and durably persist mandatory reapproval BEFORE
+                        // pushing to the forge so an ambiguous push + forge-read failure can
+                        // never drop the approval requirement.
                         let guard_baseline_sha = child_state
                             .inputs
                             .get("guard-baseline-sha")
@@ -8792,62 +9009,193 @@ impl Engine {
                             .unwrap_or_else(|| child_state.base_sha.clone());
                         let modified_code_files =
                             self.classify_repair_code_changes(&child_state, &child_state.base_sha);
+                        if !check_lock()? {
+                            return Ok(changed);
+                        }
+                        if !modified_code_files.is_empty() && !cur_item.requires_human_reapproval {
+                            let mut marked = cur_item.clone();
+                            marked.requires_human_reapproval = true;
+                            marked.updated_at_ms =
+                                crate::merge_queue::next_updated_at_ms(cur_rev, now);
+                            if !store
+                                .cas_upsert_merge_queue_item(
+                                    &marked,
+                                    cur_rev,
+                                    Some(yunta_domain::merge_queue::MergeQueueItemState::Repairing),
+                                )
+                                .unwrap_or(false)
+                            {
+                                continue;
+                            }
+                            cur_rev = marked.updated_at_ms;
+                            cur_item = marked;
+                            changed = true;
+                        }
+                        let still_current = store
+                            .get_merge_queue_item(&cur_item.item_id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|live| {
+                                live.updated_at_ms == cur_rev
+                                    && live.state
+                                        == yunta_domain::merge_queue::MergeQueueItemState::Repairing
+                                    && live.repair_run_id.as_deref() == Some(child_id_str.as_str())
+                            });
+                        if !still_current || !check_lock()? {
+                            continue;
+                        }
+                        let git_lease_sha = if expected_sha.starts_with("sync-pr") {
+                            child_state.base_sha.as_str()
+                        } else {
+                            expected_sha.as_str()
+                        };
+                        if let Err(pub_err) = self
+                            .publish_repaired_branch_to_forge(
+                                &cur_item,
+                                git_lease_sha,
+                                &child_state.head_commit,
+                            )
+                            .await
+                        {
+                            if !check_lock()? {
+                                return Ok(changed);
+                            }
+                            if cur_item.repair_count >= cfg.max_repairs {
+                                if crate::merge_queue::evict_item_fenced(
+                                    store,
+                                    self.forge.as_ref(),
+                                    &yunta_protocol::methods::MergeQueueEvictParams {
+                                        item_id: cur_item.item_id.clone(),
+                                        reason: format!(
+                                            "failed publishing merge-repair commit `{}`: {}",
+                                            child_state.head_commit, pub_err.fix
+                                        ),
+                                    },
+                                    now,
+                                    cur_rev,
+                                    yunta_domain::merge_queue::MergeQueueItemState::Repairing,
+                                    check_lock,
+                                )
+                                .ok()
+                                .flatten()
+                                .is_some()
+                                {
+                                    changed = true;
+                                }
+                            } else {
+                                let mut requeued = cur_item;
+                                requeued.state = if requeued.requires_human_reapproval
+                                    && requeued.human_approved_sha.as_deref()
+                                        != Some(requeued.pr_head_sha.as_str())
+                                {
+                                    yunta_domain::merge_queue::MergeQueueItemState::AwaitingReapproval
+                                } else {
+                                    yunta_domain::merge_queue::MergeQueueItemState::Queued
+                                };
+                                requeued.repair_run_id = None;
+                                requeued.repair_expected_sha = None;
+                                requeued.updated_at_ms =
+                                    crate::merge_queue::next_updated_at_ms(cur_rev, now);
+                                if store
+                                    .cas_upsert_merge_queue_item(
+                                        &requeued,
+                                        cur_rev,
+                                        Some(
+                                            yunta_domain::merge_queue::MergeQueueItemState::Repairing,
+                                        ),
+                                    )
+                                    .unwrap_or(false)
+                                {
+                                    changed = true;
+                                }
+                            }
+                            continue;
+                        }
                         let spec = yunta_domain::merge_queue::MergeRepairSpec {
-                            parent_run_id: item.run_id.clone(),
-                            pr_number: item.pr_number,
-                            branch_name: item.branch_name.clone(),
+                            parent_run_id: cur_item.run_id.clone(),
+                            pr_number: cur_item.pr_number,
+                            branch_name: cur_item.branch_name.clone(),
                             guard_baseline_sha,
                             inherited_criteria: Vec::new(),
                             modified_code_files,
                         };
-                        if !check_lock()? {
-                            return Ok(());
-                        }
-                        // best-effort: complete already-counted Repairing attempt without double-counting repair_count.
-                        let _ = crate::merge_queue::record_merge_repair_opts(
+                        if crate::merge_queue::record_merge_repair_fenced(
                             store,
                             self.forge.as_ref(),
                             cfg,
-                            &item.item_id,
+                            &cur_item.item_id,
                             &spec,
                             &child_state.head_commit,
                             now,
                             false,
-                        );
-                    } else if item.repair_count >= cfg.max_repairs {
-                        if !check_lock()? {
-                            return Ok(());
+                            Some((
+                                cur_rev,
+                                yunta_domain::merge_queue::MergeQueueItemState::Repairing,
+                                Some(child_id_str.as_str()),
+                            )),
+                            check_lock,
+                        )
+                        .ok()
+                        .flatten()
+                        .is_some()
+                        {
+                            changed = true;
                         }
-                        // best-effort: evict Repairing item whose child run terminated without a fix after max_repairs.
-                        let _ = crate::merge_queue::evict_item(
+                    } else if cur_item.repair_count >= cfg.max_repairs {
+                        if crate::merge_queue::evict_item_fenced(
                             store,
                             self.forge.as_ref(),
                             &yunta_protocol::methods::MergeQueueEvictParams {
-                                item_id: item.item_id.clone(),
+                                item_id: cur_item.item_id.clone(),
                                 reason: format!(
                                     "merge-repair child run `{}` ended without delivering a verified repair commit",
                                     child_id.as_str()
                                 ),
                             },
                             now,
-                        );
+                            cur_rev,
+                            yunta_domain::merge_queue::MergeQueueItemState::Repairing,
+                            check_lock,
+                        )
+                        .ok()
+                        .flatten()
+                        .is_some()
+                        {
+                            changed = true;
+                        }
                     } else {
                         if !check_lock()? {
-                            return Ok(());
+                            return Ok(changed);
                         }
-                        let mut requeued = item;
-                        requeued.state = yunta_domain::merge_queue::MergeQueueItemState::Queued;
+                        let mut requeued = cur_item;
+                        requeued.state = if requeued.requires_human_reapproval
+                            && requeued.human_approved_sha.as_deref()
+                                != Some(requeued.pr_head_sha.as_str())
+                        {
+                            yunta_domain::merge_queue::MergeQueueItemState::AwaitingReapproval
+                        } else {
+                            yunta_domain::merge_queue::MergeQueueItemState::Queued
+                        };
                         requeued.repair_run_id = None;
                         requeued.repair_expected_sha = None;
-                        requeued.updated_at_ms = now.as_millis();
-                        // best-effort: return unfinished Repairing item back to Queued while attempts remain.
-                        let _ = store.upsert_merge_queue_item(&requeued);
+                        requeued.updated_at_ms =
+                            crate::merge_queue::next_updated_at_ms(cur_rev, now);
+                        if store
+                            .cas_upsert_merge_queue_item(
+                                &requeued,
+                                cur_rev,
+                                Some(yunta_domain::merge_queue::MergeQueueItemState::Repairing),
+                            )
+                            .unwrap_or(false)
+                        {
+                            changed = true;
+                        }
                     }
                 }
                 _ => {}
             }
         }
-        Ok(())
+        Ok(changed)
     }
 
     async fn merge_queue_reconcile_next_locked(
@@ -8857,7 +9205,7 @@ impl Engine {
         holder: &str,
         lease_lost: &std::sync::atomic::AtomicBool,
         now: Timestamp,
-    ) -> Result<Option<yunta_domain::merge_queue::MergeQueueItem>, ProtocolError> {
+    ) -> Result<(Option<yunta_domain::merge_queue::MergeQueueItem>, bool), ProtocolError> {
         let cfg = self.effective_merge_queue_config()?;
         let store = &*self.store;
         let check_lock = || -> Result<bool, ProtocolError> {
@@ -8869,42 +9217,48 @@ impl Engine {
                 .map_err(store_err)
         };
         if !check_lock()? {
-            return Ok(None);
+            return Ok((None, false));
         }
-        self.reconcile_awaiting_reapproval_and_repairing(project_id, &cfg, now, &check_lock)
+        let watcher_changed = self
+            .reconcile_awaiting_reapproval_and_repairing(project_id, &cfg, now, &check_lock)
             .await?;
         if !check_lock()? {
-            return Ok(None);
+            return Ok((None, watcher_changed));
         }
         let Some(mut item) = crate::merge_queue::next_queued_item_checked(store, project_id, now)?
         else {
-            return Ok(None);
+            return Ok((None, watcher_changed));
         };
         let initial_head = item.pr_head_sha.clone();
 
         // 1. Sync PR branch via forge API (spawn merge_repair / evict on sync conflict).
-        let synced_sha = match crate::merge_queue::sync_queued_item(
+        let synced_sha = match crate::merge_queue::sync_queued_item_fenced(
             store,
             self.forge.as_ref(),
             &cfg,
             &mut item,
             now,
+            &check_lock,
         ) {
             Ok(crate::merge_queue::SyncOutcome::Synced(sha)) => sha,
-            Ok(crate::merge_queue::SyncOutcome::AwaitingReapproval) => return Ok(Some(item)),
+            Ok(crate::merge_queue::SyncOutcome::AwaitingReapproval) => {
+                return Ok((Some(item), watcher_changed));
+            }
+            Ok(crate::merge_queue::SyncOutcome::FencedOut) => {
+                return Ok((None, watcher_changed));
+            }
             Err(sync_err) => {
-                if !check_lock()? {
-                    return Ok(None);
-                }
                 let handled = self
                     .handle_merge_queue_repair_or_evict(
                         item,
+                        yunta_domain::merge_queue::MergeQueueItemState::Queued,
                         &cfg,
                         &format!("forge sync conflict: {}", sync_err.fix),
                         now,
+                        &check_lock,
                     )
                     .await?;
-                return Ok(Some(handled));
+                return Ok((handled, watcher_changed));
             }
         };
 
@@ -8927,25 +9281,29 @@ impl Engine {
             check_lock,
         )?
         else {
-            return Ok(None);
+            return Ok((None, watcher_changed));
         };
 
         if updated.state == yunta_domain::merge_queue::MergeQueueItemState::Merged {
             self.record_merge_queue_outcome_hooks(&updated, &initial_head);
-            return Ok(Some(updated));
+            return Ok((Some(updated), watcher_changed));
         }
 
         if !rejudgment_passed {
-            if !check_lock()? {
-                return Ok(None);
-            }
             let handled = self
-                .handle_merge_queue_repair_or_evict(updated, &cfg, &failure_summary, now)
+                .handle_merge_queue_repair_or_evict(
+                    updated,
+                    yunta_domain::merge_queue::MergeQueueItemState::Repairing,
+                    &cfg,
+                    &failure_summary,
+                    now,
+                    &check_lock,
+                )
                 .await?;
-            return Ok(Some(handled));
+            return Ok((handled, watcher_changed));
         }
 
-        Ok(Some(updated))
+        Ok((Some(updated), watcher_changed))
     }
 
     async fn evaluate_merge_queue_rejudgment(
@@ -8956,6 +9314,7 @@ impl Engine {
         let cfg = self.load_config();
         let mut specs: Vec<yunta_exec::judge::CheckSpec> = Vec::new();
         let mut gone_checks: Vec<(String, String, String)> = Vec::new();
+        let mut evidence_errors: Vec<String> = Vec::new();
         for guard_name in &cfg.guards {
             if let Some(def) = cfg.commands.get(guard_name) {
                 specs.push(yunta_exec::judge::CheckSpec {
@@ -8971,81 +9330,217 @@ impl Engine {
                     environment: def.environment.as_ref().map(|e| e.as_str().to_string()),
                     command_name: Some(guard_name.as_str().to_string()),
                 });
+            } else {
+                evidence_errors.push(format!(
+                    "configured target-branch guard `{guard_name}` is not defined in `commands`"
+                ));
             }
         }
 
         // Union with parent run's workflow invariants, submitted task criteria, and `gone` checks.
-        if let Ok(parent_id) = RunId::parse(&item.run_id) {
-            if let Some(checked) = self.checked_workflow_for_run(&parent_id) {
-                for inv_id in &checked.invariants {
-                    if let Some(node) = checked.workflow.nodes.get(inv_id) {
-                        if let NodeKind::Command(c) = &node.kind {
-                            let (cmd, cmd_spec, cmd_name) = if let Some((_, s)) = &c.script {
-                                (Some(s.clone()), None, None)
-                            } else if let Some((_, name)) = &c.run {
-                                let def = cfg.commands.get(name);
-                                (
-                                    def.map(|d| d.cmd.clone()),
-                                    def,
-                                    Some(name.as_str().to_string()),
-                                )
-                            } else {
-                                (None, None, None)
+        // Fail closed whenever parent events, workflow blob, accepted task/spec documents, or
+        // named criteria commands cannot be reconstructed.
+        match RunId::parse(&item.run_id) {
+            Err(err) => {
+                evidence_errors.push(format!("invalid parent run id `{}`: {err}", item.run_id));
+            }
+            Ok(parent_id) => {
+                match self.checked_workflow_for_run(&parent_id) {
+                    None => {
+                        evidence_errors.push(format!(
+                            "failed to reconstruct workflow for parent run `{}`",
+                            parent_id.as_str()
+                        ));
+                    }
+                    Some(checked) => {
+                        for inv_id in &checked.invariants {
+                            let Some(node) = checked.workflow.nodes.get(inv_id) else {
+                                evidence_errors.push(format!(
+                                    "workflow invariant node `{inv_id}` missing from parent workflow"
+                                ));
+                                continue;
                             };
-                            if let Some(command) = cmd {
-                                specs.push(yunta_exec::judge::CheckSpec {
-                                    id: format!("invariant:{inv_id}"),
-                                    proves: format!("workflow invariant `{inv_id}` holds"),
-                                    command,
-                                    is_guard: true,
-                                    is_compile_fast_fail: false,
-                                    has_proof_files: false,
-                                    report_junit: cmd_spec.is_some_and(|d| {
-                                        d.report == yunta_domain::config::CommandReportFormat::JunitXml
-                                    }),
-                                    flake_sensitive: cmd_spec.is_some_and(|d| d.flake_sensitive),
-                                    repeatable: cmd_spec.is_some_and(|d| d.repeatable),
-                                    environment: c
-                                        .environment
-                                        .as_ref()
-                                        .or_else(|| cmd_spec.and_then(|d| d.environment.as_ref()))
-                                        .map(|e| e.as_str().to_string()),
-                                    command_name: cmd_name,
-                                });
+                            if let NodeKind::Command(c) = &node.kind {
+                                let (cmd, cmd_spec, cmd_name) = if let Some((_, s)) = &c.script {
+                                    (Some(s.clone()), None, None)
+                                } else if let Some((_, name)) = &c.run {
+                                    let def = cfg.commands.get(name);
+                                    if def.is_none() {
+                                        evidence_errors.push(format!(
+                                            "workflow invariant `{inv_id}` references missing command `{name}`"
+                                        ));
+                                    }
+                                    (
+                                        def.map(|d| d.cmd.clone()),
+                                        def,
+                                        Some(name.as_str().to_string()),
+                                    )
+                                } else {
+                                    evidence_errors.push(format!(
+                                        "workflow invariant `{inv_id}` defines neither `script` nor `run`"
+                                    ));
+                                    (None, None, None)
+                                };
+                                if let Some(command) = cmd {
+                                    specs.push(yunta_exec::judge::CheckSpec {
+                                        id: format!("invariant:{inv_id}"),
+                                        proves: format!("workflow invariant `{inv_id}` holds"),
+                                        command,
+                                        is_guard: true,
+                                        is_compile_fast_fail: false,
+                                        has_proof_files: false,
+                                        report_junit: cmd_spec.is_some_and(|d| {
+                                            d.report
+                                                == yunta_domain::config::CommandReportFormat::JunitXml
+                                        }),
+                                        flake_sensitive: cmd_spec
+                                            .is_some_and(|d| d.flake_sensitive),
+                                        repeatable: cmd_spec.is_some_and(|d| d.repeatable),
+                                        environment: c
+                                            .environment
+                                            .as_ref()
+                                            .or_else(|| {
+                                                cmd_spec.and_then(|d| d.environment.as_ref())
+                                            })
+                                            .map(|e| e.as_str().to_string()),
+                                        command_name: cmd_name,
+                                    });
+                                }
                             }
                         }
                     }
                 }
-            }
-            if let Ok(events) = self.events_for_run(&parent_id) {
-                let accepted_contested =
-                    crate::exec_loop::collect_accepted_contested_criteria(&events);
-                let (plan, spec) = crate::exec_loop::prompt::latest_plan_and_spec(self, &events);
-                if let Some(tasks_doc) = plan {
-                    for task in &tasks_doc.tasks {
-                        for spec_item in
-                            crate::exec_loop::closing::task_check_specs(task, &cfg, spec.as_ref())
-                        {
-                            if !crate::exec_loop::is_non_contestable_criterion(
-                                &spec_item.id,
-                                spec_item.is_guard,
-                            ) && accepted_contested.contains(&spec_item.id)
+                match self.events_for_run(&parent_id) {
+                    Err(err) => {
+                        evidence_errors.push(format!(
+                            "failed loading parent run `{}` events: {}",
+                            parent_id.as_str(),
+                            err.fix
+                        ));
+                    }
+                    Ok(events) if events.is_empty() => {
+                        evidence_errors.push(format!(
+                            "parent run `{}` has no persisted events",
+                            parent_id.as_str()
+                        ));
+                    }
+                    Ok(events) => {
+                        for ev in &events {
+                            if let EventBody::DocumentAccepted {
+                                doc_kind, digest, ..
+                            } = &ev.body
                             {
-                                continue;
+                                match doc_kind {
+                                    yunta_domain::document::DocumentKind::Tasks => {
+                                        match self.blobs.get(digest) {
+                                            Ok(bytes) => {
+                                                if serde_json::from_slice::<
+                                                    yunta_domain::document::TasksDocument,
+                                                >(
+                                                    &bytes
+                                                )
+                                                .is_err()
+                                                {
+                                                    evidence_errors.push(format!(
+                                                        "corrupt parent tasks document blob `{}`",
+                                                        digest.as_str()
+                                                    ));
+                                                }
+                                            }
+                                            Err(_) => evidence_errors.push(format!(
+                                                "missing parent tasks document blob `{}`",
+                                                digest.as_str()
+                                            )),
+                                        }
+                                    }
+                                    yunta_domain::document::DocumentKind::Spec => {
+                                        match self.blobs.get(digest) {
+                                            Ok(bytes) => {
+                                                if serde_json::from_slice::<
+                                                    yunta_domain::document::SpecDocument,
+                                                >(
+                                                    &bytes
+                                                )
+                                                .is_err()
+                                                {
+                                                    evidence_errors.push(format!(
+                                                        "corrupt parent spec document blob `{}`",
+                                                        digest.as_str()
+                                                    ));
+                                                }
+                                            }
+                                            Err(_) => evidence_errors.push(format!(
+                                                "missing parent spec document blob `{}`",
+                                                digest.as_str()
+                                            )),
+                                        }
+                                    }
+                                    _ => {}
+                                }
                             }
-                            specs.push(spec_item);
                         }
-                        for (id, needle, in_glob, _) in
-                            crate::exec_loop::closing::task_gone_specs(task)
-                        {
-                            if accepted_contested.contains(&id) {
-                                continue;
+                        let accepted_contested =
+                            crate::exec_loop::collect_accepted_contested_criteria(&events);
+                        let (plan, spec) =
+                            crate::exec_loop::prompt::latest_plan_and_spec(self, &events);
+                        if let Some(tasks_doc) = plan {
+                            for task in &tasks_doc.tasks {
+                                for (idx, crit) in task.criteria.iter().enumerate() {
+                                    if let yunta_domain::document::TaskCriterion::Run {
+                                        run,
+                                        guard,
+                                        ..
+                                    } = crit
+                                    {
+                                        let crit_id = format!("task:{}:c{}", task.id, idx + 1);
+                                        let contested_ok =
+                                            !crate::exec_loop::is_non_contestable_criterion(
+                                                &crit_id, *guard,
+                                            ) && accepted_contested.contains(&crit_id);
+                                        if !contested_ok && !cfg.commands.contains_key(run) {
+                                            evidence_errors.push(format!(
+                                                "task criterion `{crit_id}` references missing command `{run}`"
+                                            ));
+                                        }
+                                    }
+                                }
+                                for spec_item in crate::exec_loop::closing::task_check_specs(
+                                    task,
+                                    &cfg,
+                                    spec.as_ref(),
+                                ) {
+                                    if !crate::exec_loop::is_non_contestable_criterion(
+                                        &spec_item.id,
+                                        spec_item.is_guard,
+                                    ) && accepted_contested.contains(&spec_item.id)
+                                    {
+                                        continue;
+                                    }
+                                    specs.push(spec_item);
+                                }
+                                for (id, needle, in_glob, _) in
+                                    crate::exec_loop::closing::task_gone_specs(task)
+                                {
+                                    if accepted_contested.contains(&id) {
+                                        continue;
+                                    }
+                                    gone_checks.push((id, needle, in_glob));
+                                }
                             }
-                            gone_checks.push((id, needle, in_glob));
                         }
                     }
                 }
             }
+        }
+
+        if !evidence_errors.is_empty() {
+            return (
+                false,
+                format!(
+                    "merge queue rejudgment evidence reconstruction failed: {}",
+                    evidence_errors.join("; ")
+                ),
+            );
         }
 
         if !self.project_root.join(".git").exists() {
@@ -9217,16 +9712,38 @@ impl Engine {
         }
     }
 
-    async fn handle_merge_queue_repair_or_evict(
+    async fn handle_merge_queue_repair_or_evict<F>(
         &self,
-        item: yunta_domain::merge_queue::MergeQueueItem,
+        mut item: yunta_domain::merge_queue::MergeQueueItem,
+        expected_state: yunta_domain::merge_queue::MergeQueueItemState,
         cfg: &yunta_domain::merge_queue::MergeQueueConfig,
         failure_summary: &str,
         now: Timestamp,
-    ) -> Result<yunta_domain::merge_queue::MergeQueueItem, ProtocolError> {
+        check_lock: &F,
+    ) -> Result<Option<yunta_domain::merge_queue::MergeQueueItem>, ProtocolError>
+    where
+        F: Fn() -> Result<bool, ProtocolError>,
+    {
         let store = &*self.store;
+        let mut cur_rev = item.updated_at_ms;
+        let item_id_key = item.item_id.clone();
+        let still_owned = |rev: i64| -> Result<bool, ProtocolError> {
+            if !check_lock()? {
+                return Ok(false);
+            }
+            let Some(live) = store
+                .get_merge_queue_item(&item_id_key)
+                .map_err(store_err)?
+            else {
+                return Ok(false);
+            };
+            Ok(live.updated_at_ms == rev && live.state == expected_state)
+        };
+        if !still_owned(cur_rev)? {
+            return Ok(None);
+        }
         if item.repair_count >= cfg.max_repairs {
-            return crate::merge_queue::evict_item(
+            return crate::merge_queue::evict_item_fenced(
                 store,
                 self.forge.as_ref(),
                 &yunta_protocol::methods::MergeQueueEvictParams {
@@ -9237,6 +9754,9 @@ impl Engine {
                     ),
                 },
                 now,
+                cur_rev,
+                expected_state,
+                check_lock,
             );
         }
 
@@ -9259,12 +9779,6 @@ impl Engine {
             });
 
         if let Some(wf_name) = repair_wf {
-            let mut inputs = BTreeMap::new();
-            inputs.insert("parent-run-id".to_string(), item.run_id.clone());
-            inputs.insert("pr-number".to_string(), item.pr_number.to_string());
-            inputs.insert("branch-name".to_string(), item.branch_name.clone());
-            inputs.insert("guard-baseline-sha".to_string(), guard_baseline_sha.clone());
-            inputs.insert("failure-summary".to_string(), failure_summary.to_string());
             let repair_base_sha = self
                 .workspace
                 .git()
@@ -9276,6 +9790,17 @@ impl Engine {
                 })
                 .ok()
                 .or_else(|| Some(guard_baseline_sha.clone()));
+            let diff_base = repair_base_sha
+                .clone()
+                .unwrap_or_else(|| guard_baseline_sha.clone());
+            let mut inputs = BTreeMap::new();
+            inputs.insert("parent-run-id".to_string(), item.run_id.clone());
+            inputs.insert("pr-number".to_string(), item.pr_number.to_string());
+            inputs.insert("branch-name".to_string(), item.branch_name.clone());
+            inputs.insert("pr-head-sha".to_string(), item.pr_head_sha.clone());
+            inputs.insert("repair-base-sha".to_string(), diff_base.clone());
+            inputs.insert("guard-baseline-sha".to_string(), guard_baseline_sha.clone());
+            inputs.insert("failure-summary".to_string(), failure_summary.to_string());
             let mut inherited_criteria = Vec::new();
             if let Ok(parent_id) = RunId::parse(&item.run_id) {
                 if let Ok(parent_events) = self.events_for_run(&parent_id) {
@@ -9314,8 +9839,10 @@ impl Engine {
                 base: repair_base_sha.clone(),
                 with_changes: false,
                 idempotency_key: Some(format!(
-                    "{INTERNAL_IDEMPOTENCY_PREFIX}merge-repair:{}:{}",
+                    "{INTERNAL_IDEMPOTENCY_PREFIX}merge-repair:{}:{}:{}:{}",
                     item.item_id,
+                    item.pr_head_sha,
+                    cur_rev,
                     item.repair_count + 1
                 )),
                 project: Some(item.project_id.clone()),
@@ -9345,7 +9872,7 @@ impl Engine {
                         || err.code == ErrorCode::Forbidden =>
                 {
                     let rule = err.rule.as_deref().unwrap_or("refused");
-                    return crate::merge_queue::evict_item(
+                    return crate::merge_queue::evict_item_fenced(
                         store,
                         self.forge.as_ref(),
                         &yunta_protocol::methods::MergeQueueEvictParams {
@@ -9353,10 +9880,43 @@ impl Engine {
                             reason: format!("merge-repair workflow refused ({rule}): {}", err.fix),
                         },
                         now,
+                        cur_rev,
+                        expected_state,
+                        check_lock,
                     );
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    // Transient failure (for example `parallel_runs`): never strand an unbound
+                    // `Repairing` item permanently; requeue it cleanly if still owned.
+                    if expected_state == yunta_domain::merge_queue::MergeQueueItemState::Repairing
+                        && still_owned(cur_rev).unwrap_or(false)
+                    {
+                        let mut requeued = item;
+                        requeued.state = if requeued.requires_human_reapproval
+                            && requeued.human_approved_sha.as_deref()
+                                != Some(requeued.pr_head_sha.as_str())
+                        {
+                            yunta_domain::merge_queue::MergeQueueItemState::AwaitingReapproval
+                        } else {
+                            yunta_domain::merge_queue::MergeQueueItemState::Queued
+                        };
+                        requeued.repair_run_id = None;
+                        requeued.repair_expected_sha = None;
+                        requeued.updated_at_ms =
+                            crate::merge_queue::next_updated_at_ms(cur_rev, now);
+                        // best-effort: requeue item so next tick retries transient repair spawn failure.
+                        let _ = store.cas_upsert_merge_queue_item(
+                            &requeued,
+                            cur_rev,
+                            Some(expected_state),
+                        );
+                    }
+                    return Err(err);
+                }
             };
+            if !still_owned(cur_rev)? {
+                return Ok(None);
+            }
             // best-effort: bind repair child run to existing PR branch name.
             let _ = self.bind_run_branch(
                 &child.id,
@@ -9366,8 +9926,12 @@ impl Engine {
             let child_state = self.fold_run_state(&child.id).ok();
             let valid_repair_child = child_state.as_ref().is_some_and(|st| {
                 st.merge_repair_item_id.as_deref() == Some(item.item_id.as_str())
+                    && st.inputs.get("parent-run-id").map(String::as_str)
+                        == Some(item.run_id.as_str())
+                    && st.inputs.get("pr-head-sha").map(String::as_str)
+                        == Some(item.pr_head_sha.as_str())
+                    && st.base_sha == diff_base
             });
-            let diff_base = repair_base_sha.as_deref().unwrap_or(&guard_baseline_sha);
             let real_repaired_sha = if valid_repair_child
                 && child.status == RunStatus::Finished
                 && child.outcome == Some(yunta_domain::event::RunOutcome::Delivered)
@@ -9379,19 +9943,44 @@ impl Engine {
                         !s.is_empty()
                             && s != &guard_baseline_sha
                             && s != &item.pr_head_sha
-                            && repair_base_sha.as_deref() != Some(s.as_str())
+                            && s != &diff_base
                     })
             } else {
                 None
             };
             if let (Some(repaired_sha), Some(ref st)) = (real_repaired_sha, &child_state) {
+                let modified_code_files = self.classify_repair_code_changes(st, &diff_base);
+                if !still_owned(cur_rev)? {
+                    return Ok(None);
+                }
+                if !modified_code_files.is_empty() && !item.requires_human_reapproval {
+                    let mut marked = item.clone();
+                    marked.requires_human_reapproval = true;
+                    marked.updated_at_ms = crate::merge_queue::next_updated_at_ms(cur_rev, now);
+                    if !store
+                        .cas_upsert_merge_queue_item(&marked, cur_rev, Some(expected_state))
+                        .map_err(store_err)?
+                    {
+                        return Ok(None);
+                    }
+                    cur_rev = marked.updated_at_ms;
+                    item = marked;
+                }
+                if !still_owned(cur_rev)? {
+                    return Ok(None);
+                }
+                let git_lease_sha = if item.pr_head_sha.starts_with("sync-pr") {
+                    diff_base.as_str()
+                } else {
+                    item.pr_head_sha.as_str()
+                };
                 if let Err(pub_err) = self
-                    .publish_repaired_branch_to_forge(&item, &item.pr_head_sha, &repaired_sha)
+                    .publish_repaired_branch_to_forge(&item, git_lease_sha, &repaired_sha)
                     .await
                 {
                     let next_count = item.repair_count.saturating_add(1);
                     if next_count >= cfg.max_repairs {
-                        return crate::merge_queue::evict_item(
+                        return crate::merge_queue::evict_item_fenced(
                             store,
                             self.forge.as_ref(),
                             &yunta_protocol::methods::MergeQueueEvictParams {
@@ -9402,11 +9991,35 @@ impl Engine {
                                 ),
                             },
                             now,
+                            cur_rev,
+                            expected_state,
+                            check_lock,
+                        );
+                    }
+                    if still_owned(cur_rev).unwrap_or(false) {
+                        let mut requeued = item;
+                        requeued.repair_count = next_count;
+                        requeued.state = if requeued.requires_human_reapproval
+                            && requeued.human_approved_sha.as_deref()
+                                != Some(requeued.pr_head_sha.as_str())
+                        {
+                            yunta_domain::merge_queue::MergeQueueItemState::AwaitingReapproval
+                        } else {
+                            yunta_domain::merge_queue::MergeQueueItemState::Queued
+                        };
+                        requeued.repair_run_id = None;
+                        requeued.repair_expected_sha = None;
+                        requeued.updated_at_ms =
+                            crate::merge_queue::next_updated_at_ms(cur_rev, now);
+                        // best-effort: account for publication attempt and requeue without stranding.
+                        let _ = store.cas_upsert_merge_queue_item(
+                            &requeued,
+                            cur_rev,
+                            Some(expected_state),
                         );
                     }
                     return Err(pub_err);
                 }
-                let modified_code_files = self.classify_repair_code_changes(st, diff_base);
                 let spec = yunta_domain::merge_queue::MergeRepairSpec {
                     parent_run_id: item.run_id.clone(),
                     pr_number: item.pr_number,
@@ -9415,7 +10028,7 @@ impl Engine {
                     inherited_criteria,
                     modified_code_files,
                 };
-                return crate::merge_queue::record_merge_repair(
+                return crate::merge_queue::record_merge_repair_fenced(
                     store,
                     self.forge.as_ref(),
                     cfg,
@@ -9423,7 +10036,13 @@ impl Engine {
                     &spec,
                     &repaired_sha,
                     now,
+                    true,
+                    Some((cur_rev, expected_state, None)),
+                    check_lock,
                 );
+            }
+            if !still_owned(cur_rev)? {
+                return Ok(None);
             }
             // Repair run did not deliver a new commit (waiting on human decision or failed/no-changes).
             // Never fabricate a synthetic SHA; record attempt count or evict when max_repairs is reached.
@@ -9432,7 +10051,7 @@ impl Engine {
             if !matches!(child.status, RunStatus::Waiting | RunStatus::Running)
                 && repairing.repair_count >= cfg.max_repairs
             {
-                return crate::merge_queue::evict_item(
+                return crate::merge_queue::evict_item_fenced(
                     store,
                     self.forge.as_ref(),
                     &yunta_protocol::methods::MergeQueueEvictParams {
@@ -9443,15 +10062,21 @@ impl Engine {
                         ),
                     },
                     now,
+                    cur_rev,
+                    expected_state,
+                    check_lock,
                 );
             }
             repairing.state = yunta_domain::merge_queue::MergeQueueItemState::Repairing;
             repairing.repair_run_id = Some(child.id.as_str().to_string());
             repairing.repair_expected_sha = Some(repairing.pr_head_sha.clone());
-            repairing.updated_at_ms = now.as_millis();
-            store
-                .upsert_merge_queue_item(&repairing)
+            repairing.updated_at_ms = crate::merge_queue::next_updated_at_ms(cur_rev, now);
+            let ok = store
+                .cas_upsert_merge_queue_item(&repairing, cur_rev, Some(expected_state))
                 .map_err(store_err)?;
+            if !ok {
+                return Ok(None);
+            }
             store
                 .append_merge_queue_event(
                     &repairing.item_id,
@@ -9472,27 +10097,22 @@ impl Engine {
                     repairing.rejudgment_receipt.as_ref(),
                 )
                 .map_err(store_err)?;
-            return Ok(repairing);
+            return Ok(Some(repairing));
         }
 
-        // No repair workflow installed: transition item to `Repairing` and record audit event.
-        let mut repairing = item;
-        repairing.state = yunta_domain::merge_queue::MergeQueueItemState::Repairing;
-        repairing.updated_at_ms = now.as_millis();
-        store
-            .upsert_merge_queue_item(&repairing)
-            .map_err(store_err)?;
-        store
-            .append_merge_queue_event(
-                &repairing.item_id,
-                now.as_millis(),
-                yunta_domain::merge_queue::MergeQueueEventKind::RepairSpawned,
-                failure_summary,
-                Some(&repairing.pr_head_sha),
-                repairing.rejudgment_receipt.as_ref(),
-            )
-            .map_err(store_err)?;
-        Ok(repairing)
+        // No repair workflow installed: evict cleanly rather than leaving an unbound `Repairing` row.
+        crate::merge_queue::evict_item_fenced(
+            store,
+            self.forge.as_ref(),
+            &yunta_protocol::methods::MergeQueueEvictParams {
+                item_id: item.item_id.clone(),
+                reason: format!("no merge-repair workflow installed: {failure_summary}"),
+            },
+            now,
+            cur_rev,
+            expected_state,
+            check_lock,
+        )
     }
 
     fn record_merge_queue_outcome_hooks(
@@ -10382,9 +11002,19 @@ impl Engine {
                 .any(|ev| matches!(ev.body, EventBody::TurnFinished { .. }));
             if has_turn_finished {
                 let mut session_models: BTreeMap<SessionId, String> = BTreeMap::new();
+                let mut fallback_project = "default".to_string();
                 if let Ok(all_events) = self.events_for_run(&params.run_id) {
                     for ev in all_events {
                         match ev.body {
+                            EventBody::RunCreated { spend_project, .. } => {
+                                if let Some(proj) = spend_project
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    fallback_project = proj.to_string();
+                                }
+                            }
                             EventBody::SessionOpened { session, model, .. }
                             | EventBody::SessionModelResolved { session, model, .. } => {
                                 session_models.insert(session, model);
@@ -10398,7 +11028,7 @@ impl Engine {
                         let model = session_models.get(session).map(String::as_str);
                         self.record_turn_spend(
                             &params.run_id,
-                            "default",
+                            &fallback_project,
                             usage.weighted_tokens,
                             model,
                         );
@@ -11141,9 +11771,14 @@ impl Engine {
     }
 
     fn checked_workflow_for_run(&self, run_id: &RunId) -> Option<CheckedWorkflow> {
+        let gen_before = self
+            .policy_generation
+            .load(std::sync::atomic::Ordering::Acquire);
         if let Ok(map) = self.run_workflows.lock() {
-            if let Some(wf) = map.get(run_id) {
-                return Some(wf.clone());
+            if let Some((cached_gen, wf)) = map.get(run_id) {
+                if *cached_gen == gen_before {
+                    return Some(wf.clone());
+                }
             }
         }
         let events = self.events_for_run(run_id).ok()?;
@@ -11192,8 +11827,14 @@ impl Engine {
                 let mut checked = check_workflow(wf, &config, &ctx).ok()?;
                 checked.ignore_given_gates =
                     active_pol.as_ref().is_some_and(|p| p.no_self_approval);
-                if let Ok(mut map) = self.run_workflows.lock() {
-                    map.insert(run_id.clone(), checked.clone());
+                if self
+                    .policy_generation
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == gen_before
+                {
+                    if let Ok(mut map) = self.run_workflows.lock() {
+                        map.insert(run_id.clone(), (gen_before, checked.clone()));
+                    }
                 }
                 return Some(checked);
             }
@@ -11960,6 +12601,22 @@ fn lock_err() -> ProtocolError {
 
 fn io_err(err: std::io::Error) -> ProtocolError {
     ProtocolError::new(ErrorCode::Internal, Some("io"), err.to_string())
+}
+
+/// Generates a globally unique lease holder identifier backed by OS CSPRNG entropy so
+/// pods sharing identical PIDs or clock milliseconds can never collide on a durable lock.
+fn random_lease_holder_id(prefix: &str) -> Result<String, ProtocolError> {
+    /// Number of random entropy bytes (`128` bits) embedded in each distributed lease holder ID.
+    const LEASE_HOLDER_ENTROPY_BYTES: usize = 16;
+    let mut rnd = [0u8; LEASE_HOLDER_ENTROPY_BYTES];
+    getrandom::fill(&mut rnd).map_err(|err| {
+        ProtocolError::new(
+            ErrorCode::Internal,
+            Some("entropy_unavailable"),
+            format!("OS cryptographic randomness unavailable: {err}"),
+        )
+    })?;
+    Ok(format!("{prefix}-{}", const_hex::encode(rnd)))
 }
 
 /// Converts a [`yunta_store::traits::StoreError`] into an actionable [`ProtocolError`],

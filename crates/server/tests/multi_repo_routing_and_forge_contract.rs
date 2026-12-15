@@ -523,6 +523,8 @@ async fn per_project_forge_factory_trusted_token_scope_and_per_project_resume() 
                 ask_always: false,
                 runner_overrides: BTreeMap::new(),
                 merge_repair_item_id: None,
+                workflow_pack: None,
+                workflow_pack_digest: None,
             },
         })
         .unwrap();
@@ -1160,6 +1162,8 @@ async fn multi_repo_isolation_guards_idempotency_branches_draft_prs_unregistered
                     ask_always: false,
                     runner_overrides: BTreeMap::new(),
                     merge_repair_item_id: None,
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
                 },
             })
             .unwrap();
@@ -1497,6 +1501,8 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                     ask_always: false,
                     runner_overrides: BTreeMap::new(),
                     merge_repair_item_id: None,
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
                 },
             })
             .unwrap();
@@ -1588,6 +1594,8 @@ async fn daemon_respawn_dotfiles_home_ingestion_and_preflight_isolation_contract
                     ask_always: false,
                     runner_overrides: BTreeMap::new(),
                     merge_repair_item_id: None,
+                    workflow_pack: None,
+                    workflow_pack_digest: None,
                 },
             })
             .unwrap();
@@ -2878,9 +2886,28 @@ server:
     let proj_a_viewer =
         AuthContext::remote_principal("viewer-a".into(), Role::Viewer, Some("proj-a".into()));
 
+    // Restore `repo_a`'s valid test config after section 8's migration probe.
+    std::fs::write(repo_a.join(".yunta/config.yaml"), cfg_a).unwrap();
+
     // 9a. `merge_queue.status` with scoped `proj-a` token rejects explicit `proj-b` AND filters
     //     omitted `project_id: None` strictly to `proj-a` (returning `proj-a`'s own item while
     //     never leaking `proj-b` items).
+    let proj_a_run: RunView = serde_json::from_value(
+        evict_disp
+            .handle_with_auth(
+                RpcRequest::new(
+                    RpcId::Number(544),
+                    "run.start",
+                    json!({ "workflow": "wf-a", "inputs": {} }),
+                ),
+                Surface::Cli,
+                &proj_a_runner,
+            )
+            .await
+            .result
+            .unwrap(),
+    )
+    .unwrap();
     evict_disp
         .handle_with_auth(
             RpcRequest::new(
@@ -2889,7 +2916,7 @@ server:
                 json!({
                     "project_id": "proj-a",
                     "pr_number": pr_a.number,
-                    "run_id": RunId::from_parts(1_760_000_000_545, 0x545).to_string(),
+                    "run_id": proj_a_run.id.to_string(),
                     "branch_name": "feat-a-scoped",
                     "target_branch": "main",
                     "pr_head_sha": "aaaabbbb"

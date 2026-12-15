@@ -130,6 +130,73 @@ impl HermeticGit {
         self.run_remote(cwd, args, &RemoteGitAuth::default())
     }
 
+    /// Runs `git diff --no-renames --name-only -z <base>..<head>` and returns exact UTF-8 paths
+    /// without whitespace trimming or lossy decoding, failing closed on undecodable filenames.
+    pub fn diff_name_only_strict(
+        &self,
+        cwd: &Path,
+        base_sha: &str,
+        head_sha: &str,
+    ) -> Result<Vec<String>, WorkspaceError> {
+        validate_git_rev_arg(base_sha)?;
+        validate_git_rev_arg(head_sha)?;
+        let range = format!("{base_sha}..{head_sha}");
+        let mut cmd = Command::new("git");
+        cmd.current_dir(cwd)
+            .env_clear()
+            .env("PATH", &self.path_env)
+            .env("HOME", &self.scratch_dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &self.gitconfig_path)
+            .env("GIT_TERMINAL_PROMPT", "0");
+
+        #[cfg(windows)]
+        {
+            for key in ["SystemRoot", "WINDIR", "COMSPEC", "TEMP", "TMP"] {
+                if let Ok(val) = std::env::var(key) {
+                    if !val.is_empty() {
+                        cmd.env(key, val);
+                    }
+                }
+            }
+        }
+
+        cmd.args([
+            "-c",
+            "credential.helper=",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            &format!("core.hooksPath={}", self.empty_hooks_dir.display()),
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            &range,
+        ]);
+        let output = cmd.output()?;
+        if !output.status.success() {
+            return Err(WorkspaceError::GitFailed {
+                args: format!("diff --no-renames --name-only -z {range}"),
+                code: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        let mut paths = Vec::new();
+        for entry in output.stdout.split(|b| *b == 0) {
+            if entry.is_empty() {
+                continue;
+            }
+            let s = std::str::from_utf8(entry).map_err(|err| {
+                WorkspaceError::InvalidInput(format!("non-UTF-8 path in git diff output: {err}"))
+            })?;
+            paths.push(s.to_string());
+        }
+        Ok(paths)
+    }
+
     /// Runs a network `git <args>` command in `cwd` while staying strictly hook-free
     /// (`core.hooksPath` empty, `commit.gpgsign=false`, isolated `GIT_CONFIG_GLOBAL`) and
     /// forwarding only explicit HTTPS (`GIT_ASKPASS` via ephemeral `0600` token file) or

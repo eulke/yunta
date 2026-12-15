@@ -422,7 +422,10 @@ struct SseUsageStream {
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static>>,
     budget_guard: Option<RunTokenBudgetGuard>,
     observed_tokens: u64,
-    saw_usage: bool,
+    anthropic_input_tokens: u64,
+    anthropic_output_tokens: u64,
+    cumulative_total_tokens: u64,
+    saw_terminal_usage: bool,
     feed: Arc<Mutex<SseFeedQueue>>,
     sse_parser: Option<Pin<Box<EventStream<SseFeedStream>>>>,
     bytes_since_event: usize,
@@ -445,7 +448,10 @@ impl SseUsageStream {
             inner,
             budget_guard: Some(budget_guard),
             observed_tokens: 0,
-            saw_usage: false,
+            anthropic_input_tokens: 0,
+            anthropic_output_tokens: 0,
+            cumulative_total_tokens: 0,
+            saw_terminal_usage: false,
             feed,
             sse_parser: Some(sse_parser),
             bytes_since_event: 0,
@@ -515,15 +521,51 @@ impl SseUsageStream {
         if payload.is_empty() || payload == "[DONE]" {
             return;
         }
-        if let Ok(val) = serde_json::from_str::<Value>(payload) {
-            if let Some(used) = extract_usage_tokens(&val) {
-                self.saw_usage = true;
-                if used > 0 {
-                    self.observed_tokens = self.observed_tokens.saturating_add(used);
-                    if let Some(guard) = self.budget_guard.as_mut() {
-                        guard.record_observed(used);
-                    }
+        let Ok(val) = serde_json::from_str::<Value>(payload) else {
+            return;
+        };
+        let Some(frame) = classify_sse_usage(&val) else {
+            return;
+        };
+        match frame {
+            SseUsageFrame::AnthropicStart {
+                input_tokens,
+                output_tokens,
+            } => {
+                // `message_start` reports provisional input tokens only; never mark terminal
+                // accounting complete until a `message_delta` (or terminal cumulative) frame arrives.
+                self.anthropic_input_tokens = self.anthropic_input_tokens.max(input_tokens);
+                self.anthropic_output_tokens = self.anthropic_output_tokens.max(output_tokens);
+            }
+            SseUsageFrame::AnthropicDelta {
+                input_tokens,
+                output_tokens,
+                terminal,
+            } => {
+                if let Some(inp) = input_tokens {
+                    self.anthropic_input_tokens = self.anthropic_input_tokens.max(inp);
                 }
+                self.anthropic_output_tokens = self.anthropic_output_tokens.max(output_tokens);
+                if terminal {
+                    self.saw_terminal_usage = true;
+                }
+            }
+            SseUsageFrame::Cumulative { total, terminal } => {
+                self.cumulative_total_tokens = self.cumulative_total_tokens.max(total);
+                if terminal {
+                    self.saw_terminal_usage = true;
+                }
+            }
+        }
+        let effective = self.cumulative_total_tokens.max(
+            self.anthropic_input_tokens
+                .saturating_add(self.anthropic_output_tokens),
+        );
+        if effective > self.observed_tokens {
+            let delta = effective.saturating_sub(self.observed_tokens);
+            self.observed_tokens = effective;
+            if let Some(guard) = self.budget_guard.as_mut() {
+                guard.record_observed(delta);
             }
         }
     }
@@ -541,9 +583,10 @@ impl Stream for SseUsageStream {
             Poll::Ready(None) => {
                 self.finish_sse();
                 if let Some(guard) = self.budget_guard.take() {
-                    if self.inspection_aborted || !self.saw_usage {
-                        // Fail closed when inspection aborted or no SSE event reported usage so
-                        // an upstream omitting usage can never refund the reserved run budget.
+                    if self.inspection_aborted || !self.saw_terminal_usage {
+                        // Fail closed when inspection aborted or no terminal usage frame arrived
+                        // (including provisional-only `message_start` or zero-usage frames) so an
+                        // upstream cannot release reserved budget with partial accounting.
                         let charge = self.observed_tokens.max(guard.reserved);
                         guard.settle_best_effort(charge);
                     } else {
@@ -1198,6 +1241,110 @@ fn extract_requested_max_tokens(
     Ok(max_seen)
 }
 
+enum SseUsageFrame {
+    AnthropicStart {
+        input_tokens: u64,
+        output_tokens: u64,
+    },
+    AnthropicDelta {
+        input_tokens: Option<u64>,
+        output_tokens: u64,
+        terminal: bool,
+    },
+    Cumulative {
+        total: u64,
+        terminal: bool,
+    },
+}
+
+fn classify_sse_usage(val: &Value) -> Option<SseUsageFrame> {
+    let ev_type = val.get("type").and_then(Value::as_str);
+    if ev_type == Some("message_start") {
+        let obj = val
+            .get("message")
+            .and_then(|m| m.get("usage"))
+            .or_else(|| val.get("usage"))?
+            .as_object()?;
+        let input = obj
+            .get("input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .saturating_add(
+                obj.get("cache_creation_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            )
+            .saturating_add(
+                obj.get("cache_read_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            );
+        let output = obj
+            .get("output_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        return Some(SseUsageFrame::AnthropicStart {
+            input_tokens: input,
+            output_tokens: output,
+        });
+    }
+    if ev_type == Some("message_delta") {
+        let obj = val.get("usage")?.as_object()?;
+        let output = obj.get("output_tokens").and_then(Value::as_u64)?;
+        let input = obj.get("input_tokens").and_then(Value::as_u64).map(|base| {
+            base.saturating_add(
+                obj.get("cache_creation_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            )
+            .saturating_add(
+                obj.get("cache_read_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            )
+        });
+        let terminal = output > 0 || input.is_some_and(|n| n > 0);
+        return Some(SseUsageFrame::AnthropicDelta {
+            input_tokens: input,
+            output_tokens: output,
+            terminal,
+        });
+    }
+    if matches!(ev_type, Some("response.created" | "response.in_progress")) {
+        let total = extract_usage_tokens(val).unwrap_or(0);
+        return Some(SseUsageFrame::Cumulative {
+            total,
+            terminal: false,
+        });
+    }
+    if ev_type == Some("response.completed") {
+        let total = extract_usage_tokens(val)?;
+        return Some(SseUsageFrame::Cumulative {
+            total,
+            terminal: total > 0,
+        });
+    }
+    let usage = val
+        .get("usage")
+        .or_else(|| val.get("message").and_then(|m| m.get("usage")))
+        .or_else(|| val.get("response").and_then(|r| r.get("usage")))?;
+    let obj = usage.as_object()?;
+    let total = extract_usage_tokens(val)?;
+    let has_total_pos = obj
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n > 0);
+    let has_output_pos = obj
+        .get("output_tokens")
+        .or_else(|| obj.get("completion_tokens"))
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n > 0);
+    Some(SseUsageFrame::Cumulative {
+        total,
+        terminal: has_total_pos || has_output_pos,
+    })
+}
+
 fn extract_usage_tokens(val: &Value) -> Option<u64> {
     let usage = val
         .get("usage")
@@ -1211,6 +1358,14 @@ fn extract_usage_tokens(val: &Value) -> Option<u64> {
         .get("input_tokens")
         .or_else(|| obj.get("prompt_tokens"))
         .and_then(Value::as_u64);
+    let cache_creation = obj
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = obj
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let output = obj
         .get("output_tokens")
         .or_else(|| obj.get("completion_tokens"))
@@ -1218,7 +1373,13 @@ fn extract_usage_tokens(val: &Value) -> Option<u64> {
     if input.is_none() && output.is_none() {
         return None;
     }
-    Some(input.unwrap_or(0).saturating_add(output.unwrap_or(0)))
+    Some(
+        input
+            .unwrap_or(0)
+            .saturating_add(cache_creation)
+            .saturating_add(cache_read)
+            .saturating_add(output.unwrap_or(0)),
+    )
 }
 
 #[cfg(test)]
@@ -1554,5 +1715,118 @@ mod tests {
             .unwrap();
         assert_eq!(settled_nested.in_flight, 0);
         assert_eq!(settled_nested.used, 20);
+
+        // Case 3: Provisional Anthropic `message_start` without a subsequent `message_delta`
+        // must fail closed and charge reserved tokens instead of releasing budget on partial input.
+        let guard_prov = RunTokenBudgetGuard {
+            tracker: Arc::clone(&tracker),
+            store: None,
+            run_id: "run-provisional-only".into(),
+            reserved: 200,
+            observed: 0,
+            durable_reserved: false,
+            settled: false,
+        };
+        tracker.lock().unwrap().insert(
+            "run-provisional-only".into(),
+            RunTokenBudget {
+                used: 0,
+                in_flight: 200,
+            },
+        );
+        let upstream_prov = futures_util::stream::iter(vec![
+            Ok::<Bytes, reqwest::Error>(Bytes::from(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":15,\"output_tokens\":1}}}\n\n",
+            )),
+        ]);
+        let mut s_prov = SseUsageStream::new(Box::pin(upstream_prov), guard_prov);
+        while s_prov.next().await.is_some() {}
+        let settled_prov = tracker
+            .lock()
+            .unwrap()
+            .get("run-provisional-only")
+            .copied()
+            .unwrap();
+        assert_eq!(settled_prov.in_flight, 0);
+        assert_eq!(
+            settled_prov.used, 200,
+            "provisional message_start without terminal message_delta must charge reserved tokens"
+        );
+
+        // Case 4: Full Anthropic `message_start` + `message_delta` combines input + final output cleanly.
+        let guard_anth = RunTokenBudgetGuard {
+            tracker: Arc::clone(&tracker),
+            store: None,
+            run_id: "run-anthropic-complete".into(),
+            reserved: 200,
+            observed: 0,
+            durable_reserved: false,
+            settled: false,
+        };
+        tracker.lock().unwrap().insert(
+            "run-anthropic-complete".into(),
+            RunTokenBudget {
+                used: 0,
+                in_flight: 200,
+            },
+        );
+        let upstream_anth = futures_util::stream::iter(vec![
+            Ok::<Bytes, reqwest::Error>(Bytes::from(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":15,\"output_tokens\":1}}}\n\n",
+            )),
+            Ok(Bytes::from(
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":25}}\n\n",
+            )),
+        ]);
+        let mut s_anth = SseUsageStream::new(Box::pin(upstream_anth), guard_anth);
+        while s_anth.next().await.is_some() {}
+        let settled_anth = tracker
+            .lock()
+            .unwrap()
+            .get("run-anthropic-complete")
+            .copied()
+            .unwrap();
+        assert_eq!(settled_anth.in_flight, 0);
+        assert_eq!(settled_anth.used, 40);
+
+        // Case 5: Repeated cumulative OpenAI usage frames take max rather than double-counting.
+        let guard_cum = RunTokenBudgetGuard {
+            tracker: Arc::clone(&tracker),
+            store: None,
+            run_id: "run-cumulative-dup".into(),
+            reserved: 200,
+            observed: 0,
+            durable_reserved: false,
+            settled: false,
+        };
+        tracker.lock().unwrap().insert(
+            "run-cumulative-dup".into(),
+            RunTokenBudget {
+                used: 0,
+                in_flight: 200,
+            },
+        );
+        let upstream_cum = futures_util::stream::iter(vec![
+            Ok::<Bytes, reqwest::Error>(Bytes::from(
+                "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20,\"total_tokens\":30}}\n\n",
+            )),
+            Ok(Bytes::from(
+                "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20,\"total_tokens\":30}}\n\n",
+            )),
+            Ok(Bytes::from("data: [DONE]\n\n")),
+        ]);
+        let mut s_cum = SseUsageStream::new(Box::pin(upstream_cum), guard_cum);
+        while s_cum.next().await.is_some() {}
+        let settled_cum = tracker
+            .lock()
+            .unwrap()
+            .get("run-cumulative-dup")
+            .copied()
+            .unwrap();
+        assert_eq!(settled_cum.in_flight, 0);
+        assert_eq!(
+            settled_cum.used, 30,
+            "duplicate cumulative usage frames must not be summed"
+        );
     }
 }

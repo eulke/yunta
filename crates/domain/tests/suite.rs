@@ -545,6 +545,8 @@ nodes:
                 ask_always: false,
                 runner_overrides: BTreeMap::new(),
                 merge_repair_item_id: None,
+                workflow_pack: None,
+                workflow_pack_digest: None,
             },
         ),
         (
@@ -637,6 +639,8 @@ nodes:
                 ask_always: false,
                 runner_overrides: BTreeMap::new(),
                 merge_repair_item_id: None,
+                workflow_pack: None,
+                workflow_pack_digest: None,
             },
         ),
         (
@@ -904,6 +908,8 @@ proptest! {
                 ask_always: false,
                 runner_overrides: BTreeMap::new(),
                 merge_repair_item_id: None,
+                workflow_pack: None,
+                workflow_pack_digest: None,
             },
         }];
 
@@ -1079,6 +1085,8 @@ fn persisted_events_config_and_receipts_ignore_unknown_json_fields() {
                 ask_always: false,
                 runner_overrides: BTreeMap::new(),
                 merge_repair_item_id: None,
+                workflow_pack: None,
+                workflow_pack_digest: None,
             },
         },
         Event {

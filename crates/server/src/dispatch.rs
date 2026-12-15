@@ -3332,14 +3332,28 @@ impl Dispatcher {
                     ));
                 }
                 let active_policy = self.policy.active_policy();
-                let (target_engine, run_workflow) = if let Some(ref run_id) = p.run_id {
+                let (target_engine, run_audit_ctx) = if let Some(ref run_id) = p.run_id {
                     let eng = self.engine_for_run_store_backed_authorized(
                         auth,
                         run_id,
                         "audit packs for run",
                     )?;
                     let run = eng.get_run(run_id)?;
-                    (eng, Some(run.workflow))
+                    let events = eng.events_for_run(run_id)?;
+                    let created_meta = events.iter().find_map(|ev| match &ev.body {
+                        EventBody::RunCreated {
+                            workflow_digest,
+                            workflow_pack,
+                            workflow_pack_digest,
+                            ..
+                        } => Some((
+                            workflow_digest.clone(),
+                            workflow_pack.clone(),
+                            workflow_pack_digest.clone(),
+                        )),
+                        _ => None,
+                    });
+                    (eng, Some((run.workflow, created_meta)))
                 } else if p.global {
                     let (_, eng) =
                         self.resolve_request_project_or_default_engine(auth, local_ctx)?;
@@ -3354,88 +3368,250 @@ impl Dispatcher {
                     )?;
                     (eng, None)
                 };
-                let mut findings = target_engine
-                    .packs()
-                    .audit_with_policy(p.global, active_policy.as_ref())?;
-                if let Some(wf_name) = run_workflow {
-                    let installed = target_engine.packs().list(p.global).unwrap_or_default();
-                    let mut canonical_packs: Vec<(String, String, PathBuf, Vec<String>)> =
-                        Vec::with_capacity(installed.len());
-                    for pack in &installed {
-                        let src_path = PathBuf::from(&pack.source);
-                        let canon_src =
-                            tokio::fs::canonicalize(&src_path).await.unwrap_or(src_path);
-                        canonical_packs.push((
-                            pack.name.clone(),
-                            pack.publisher.clone(),
-                            canon_src,
-                            pack.manifest.contents.workflows.clone(),
-                        ));
-                    }
-                    let mut owning_packs: BTreeSet<String> = BTreeSet::new();
-                    let mut resolved_non_pack_workflow = false;
-                    let wf_lookup = target_engine.workflows().get_with_path_scoped(
-                        &wf_name,
-                        None,
-                        !auth.remote,
-                    );
-                    let wf_lookup_failed = wf_lookup.is_err();
-                    match wf_lookup {
-                        Ok((_, _, wf_path)) => {
-                            let canon_wf =
-                                tokio::fs::canonicalize(&wf_path).await.unwrap_or(wf_path);
-                            for (pack_name, _, canon_src, _) in &canonical_packs {
-                                if canon_wf.starts_with(canon_src) {
-                                    owning_packs.insert(pack_name.clone());
-                                }
-                            }
-                            if owning_packs.is_empty() && !wf_name.contains('/') {
-                                resolved_non_pack_workflow = true;
-                            }
-                        }
-                        Err(_) => {
-                            if let Some((prefix, _)) = wf_name.split_once('/') {
-                                for (pack_name, publisher, _, _) in &canonical_packs {
-                                    if pack_name == prefix || publisher == prefix {
-                                        owning_packs.insert(pack_name.clone());
+                let findings = if let Some((wf_name, created_meta)) = run_audit_ctx {
+                    let (wf_digest, recorded_pack, recorded_pack_digest) = match created_meta {
+                        Some((d, pk, pkd)) => (Some(d), pk, pkd),
+                        None => (None, None, None),
+                    };
+                    if let Some(origin) = recorded_pack {
+                        let (scope, pack_name) = origin
+                            .split_once(':')
+                            .unwrap_or(("project", origin.as_str()));
+                        match scope {
+                            "repo" => vec![format!(
+                                "{pack_name}: workflow originated from unlocked repository `packs/` directory rather than a locked installed pack"
+                            )],
+                            "person" if auth.remote => vec![format!(
+                                "{pack_name}: run originated from host personal pack unavailable in remote mode"
+                            )],
+                            "project" | "person" => {
+                                let is_global = scope == "person";
+                                let mut scope_findings = target_engine
+                                    .packs()
+                                    .audit_with_policy(is_global, active_policy.as_ref())?;
+                                scope_findings.retain(|f| f.starts_with(&format!("{pack_name}: ")));
+                                let installed = target_engine.packs().list(is_global).unwrap_or_default();
+                                if let Some(found_pack) = installed.iter().find(|pk| pk.name == pack_name) {
+                                    if let Some(ref want_digest) = recorded_pack_digest {
+                                        let pack_dir = PathBuf::from(&found_pack.source);
+                                        match target_engine.packs().hash_pack_dir(&pack_dir) {
+                                            Ok(actual) if actual != *want_digest => {
+                                                scope_findings.push(format!(
+                                                    "{pack_name}: pack content changed since run creation (run {}, disk {})",
+                                                    want_digest.as_str(),
+                                                    actual.as_str()
+                                                ));
+                                            }
+                                            Ok(_) => {}
+                                            Err(err) => {
+                                                scope_findings.push(format!(
+                                                    "{pack_name}: failed verifying pack content digest ({})",
+                                                    err.fix
+                                                ));
+                                            }
+                                        }
                                     }
+                                } else if scope_findings.is_empty() {
+                                    scope_findings.push(format!(
+                                        "{pack_name}: originating pack for run workflow `{wf_name}` is missing or unreadable"
+                                    ));
                                 }
-                            } else {
-                                let expected_rel = format!("workflows/{wf_name}.yaml");
-                                for (pack_name, _, _, workflows) in &canonical_packs {
-                                    if workflows
-                                        .iter()
-                                        .any(|w| w.trim().trim_start_matches("./") == expected_rel)
-                                    {
-                                        owning_packs.insert(pack_name.clone());
-                                    }
-                                }
+                                scope_findings
                             }
-                        }
-                    }
-                    if owning_packs.is_empty() {
-                        if resolved_non_pack_workflow {
-                            findings.clear();
-                        } else {
-                            // Fail closed whenever a run's workflow cannot be resolved to a
-                            // non-pack workflow or an intact installed pack manifest.
-                            findings = vec![format!(
-                                "unresolved pack provenance for run workflow `{wf_name}`: workflow or owning pack is missing or unreadable"
-                            )];
+                            _ => vec![format!(
+                                "unresolved pack provenance `{origin}` for run workflow `{wf_name}`"
+                            )],
                         }
                     } else {
-                        findings.retain(|f| {
-                            owning_packs
-                                .iter()
-                                .any(|pack_name| f.starts_with(&format!("{pack_name}: ")))
-                        });
-                        if wf_lookup_failed && findings.is_empty() {
-                            findings.push(format!(
-                                "unresolved pack provenance for run workflow `{wf_name}`: workflow file is missing or unreadable"
-                            ));
+                        // Legacy run without recorded `workflow_pack`: positively require either an
+                        // intact workflow file inside `.yunta/workflows` (or `~/.yunta/workflows`
+                        // locally) matching `RunCreated.workflow_digest`, or a verified installed
+                        // pack in the matching scope.
+                        let mut project_findings = target_engine
+                            .packs()
+                            .audit_with_policy(false, active_policy.as_ref())?;
+                        let mut person_findings = if !auth.remote {
+                            target_engine
+                                .packs()
+                                .audit_with_policy(true, active_policy.as_ref())?
+                        } else {
+                            Vec::new()
+                        };
+                        let proj_wf_dir = target_engine
+                            .project_root()
+                            .join(".yunta")
+                            .join("workflows");
+                        let canon_proj_wf_dir = tokio::fs::canonicalize(&proj_wf_dir)
+                            .await
+                            .unwrap_or(proj_wf_dir);
+                        let person_wf_dir = target_engine.person_root().join("workflows");
+                        let canon_person_wf_dir = tokio::fs::canonicalize(&person_wf_dir)
+                            .await
+                            .unwrap_or(person_wf_dir);
+                        let proj_packs_dir =
+                            target_engine.project_root().join(".yunta").join("packs");
+                        let canon_proj_packs = tokio::fs::canonicalize(&proj_packs_dir)
+                            .await
+                            .unwrap_or(proj_packs_dir);
+                        let repo_packs_dir = target_engine.project_root().join("packs");
+                        let canon_repo_packs = tokio::fs::canonicalize(&repo_packs_dir)
+                            .await
+                            .unwrap_or(repo_packs_dir);
+                        let person_packs_dir = target_engine.person_root().join("packs");
+                        let canon_person_packs = tokio::fs::canonicalize(&person_packs_dir)
+                            .await
+                            .unwrap_or(person_packs_dir);
+
+                        let wf_lookup = target_engine.workflows().get_with_path_scoped(
+                            &wf_name,
+                            None,
+                            !auth.remote,
+                        );
+                        match wf_lookup {
+                            Ok((_, _, wf_path)) => {
+                                let canon_wf =
+                                    tokio::fs::canonicalize(&wf_path).await.unwrap_or(wf_path);
+                                let parent_is_non_pack_dir = canon_wf.parent()
+                                    == Some(canon_proj_wf_dir.as_path())
+                                    || (!auth.remote
+                                        && canon_wf.parent()
+                                            == Some(canon_person_wf_dir.as_path()));
+                                if !wf_name.contains('/') && parent_is_non_pack_dir {
+                                    let digest_matches = match wf_digest.as_ref() {
+                                        Some(want) => tokio::fs::read(&canon_wf)
+                                            .await
+                                            .ok()
+                                            .is_some_and(|bytes| {
+                                                yunta_domain::id::Digest::of_bytes(&bytes) == *want
+                                            }),
+                                        None => false,
+                                    };
+                                    if digest_matches {
+                                        Vec::new()
+                                    } else {
+                                        vec![format!(
+                                            "unresolved pack provenance for run workflow `{wf_name}`: on-disk workflow does not match recorded run workflow digest"
+                                        )]
+                                    }
+                                } else if canon_wf.starts_with(&canon_repo_packs) {
+                                    let dir_name = canon_wf
+                                        .strip_prefix(&canon_repo_packs)
+                                        .ok()
+                                        .and_then(|rel| rel.components().next())
+                                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| wf_name.clone());
+                                    vec![format!(
+                                        "{dir_name}: workflow resolved from unlocked repository `packs/` directory rather than a locked installed pack"
+                                    )]
+                                } else if canon_wf.starts_with(&canon_proj_packs) {
+                                    let dir_name = canon_wf
+                                        .strip_prefix(&canon_proj_packs)
+                                        .ok()
+                                        .and_then(|rel| rel.components().next())
+                                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                                        .unwrap_or_default();
+                                    let installed =
+                                        target_engine.packs().list(false).unwrap_or_default();
+                                    let mut names: BTreeSet<String> = BTreeSet::new();
+                                    if !dir_name.is_empty() {
+                                        names.insert(dir_name);
+                                    }
+                                    for pk in installed {
+                                        let p_src = PathBuf::from(&pk.source);
+                                        let p_canon =
+                                            tokio::fs::canonicalize(&p_src).await.unwrap_or(p_src);
+                                        if canon_wf.starts_with(&p_canon) {
+                                            names.insert(pk.name);
+                                        }
+                                    }
+                                    project_findings.retain(|f| {
+                                        names.iter().any(|n| f.starts_with(&format!("{n}: ")))
+                                    });
+                                    project_findings
+                                } else if !auth.remote && canon_wf.starts_with(&canon_person_packs)
+                                {
+                                    let dir_name = canon_wf
+                                        .strip_prefix(&canon_person_packs)
+                                        .ok()
+                                        .and_then(|rel| rel.components().next())
+                                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                                        .unwrap_or_default();
+                                    let installed =
+                                        target_engine.packs().list(true).unwrap_or_default();
+                                    let mut names: BTreeSet<String> = BTreeSet::new();
+                                    if !dir_name.is_empty() {
+                                        names.insert(dir_name);
+                                    }
+                                    for pk in installed {
+                                        let p_src = PathBuf::from(&pk.source);
+                                        let p_canon =
+                                            tokio::fs::canonicalize(&p_src).await.unwrap_or(p_src);
+                                        if canon_wf.starts_with(&p_canon) {
+                                            names.insert(pk.name);
+                                        }
+                                    }
+                                    person_findings.retain(|f| {
+                                        names.iter().any(|n| f.starts_with(&format!("{n}: ")))
+                                    });
+                                    person_findings
+                                } else {
+                                    vec![format!(
+                                        "unresolved pack provenance for run workflow `{wf_name}`: workflow path is outside verified workflow and pack roots"
+                                    )]
+                                }
+                            }
+                            Err(_) => {
+                                let mut all_findings = project_findings;
+                                all_findings.extend(person_findings);
+                                let mut installed =
+                                    target_engine.packs().list(false).unwrap_or_default();
+                                if !auth.remote {
+                                    installed.extend(
+                                        target_engine.packs().list(true).unwrap_or_default(),
+                                    );
+                                }
+                                let mut owning_packs: BTreeSet<String> = BTreeSet::new();
+                                if let Some((prefix, _)) = wf_name.split_once('/') {
+                                    for pk in &installed {
+                                        if pk.name == prefix || pk.publisher == prefix {
+                                            owning_packs.insert(pk.name.clone());
+                                        }
+                                    }
+                                } else {
+                                    let expected_rel = format!("workflows/{wf_name}.yaml");
+                                    for pk in &installed {
+                                        if pk.manifest.contents.workflows.iter().any(|w| {
+                                            w.trim().trim_start_matches("./") == expected_rel
+                                        }) {
+                                            owning_packs.insert(pk.name.clone());
+                                        }
+                                    }
+                                }
+                                if owning_packs.is_empty() {
+                                    vec![format!(
+                                        "unresolved pack provenance for run workflow `{wf_name}`: workflow or owning pack is missing or unreadable"
+                                    )]
+                                } else {
+                                    all_findings.retain(|f| {
+                                        owning_packs
+                                            .iter()
+                                            .any(|n| f.starts_with(&format!("{n}: ")))
+                                    });
+                                    if all_findings.is_empty() {
+                                        all_findings.push(format!(
+                                            "unresolved pack provenance for run workflow `{wf_name}`: workflow file is missing or unreadable"
+                                        ));
+                                    }
+                                    all_findings
+                                }
+                            }
                         }
                     }
-                }
+                } else {
+                    target_engine
+                        .packs()
+                        .audit_with_policy(p.global, active_policy.as_ref())?
+                };
                 to_val(AckResult {
                     ok: findings.is_empty(),
                     detail: if findings.is_empty() {
@@ -5422,9 +5598,19 @@ impl Dispatcher {
         let forge = target_engine.forge_arc();
         let git = target_engine.workspace().git().clone();
         let repo_root = target_engine.project_root().to_path_buf();
+        let remote = target_engine.load_config().forge.remote.clone();
+        let remote_auth = target_engine.remote_git_auth();
         let wf_name = workflow_name.to_string();
         tokio::task::spawn_blocking(move || {
-            load_remote_workflow_draft_view_sync(&forge, &git, &repo_root, &wf_name, &draft)
+            load_remote_workflow_draft_view_sync(
+                &forge,
+                &git,
+                &repo_root,
+                &remote,
+                &remote_auth,
+                &wf_name,
+                &draft,
+            )
         })
         .await
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string()))?
@@ -5441,6 +5627,8 @@ impl Dispatcher {
         /// Durable mutation lease duration (`30 s`) serializing remote workflow draft PR edits
         /// across Control Plane pods before external forge mutations execute.
         const WORKFLOW_DRAFT_LOCK_MS: i64 = 30_000;
+        /// Renewal cadence fraction (`1/3` of lock TTL) for background draft lock heartbeats.
+        const WORKFLOW_DRAFT_RENEWAL_DIVISOR: i64 = 3;
 
         let lock_key = (project_id.to_string(), workflow_name.to_string());
         let lock_arc = {
@@ -5462,7 +5650,7 @@ impl Dispatcher {
 
         let store = self.engine.store_arc();
         let durable_lock_key = format!("workflow-draft:{project_id}:{workflow_name}");
-        let lock_holder = format!("wfd-{}-{}", std::process::id(), now_epoch_ms());
+        let lock_holder = random_draft_lease_holder_id()?;
         let acquired = store
             .try_acquire_merge_queue_reconcile_lock(
                 &durable_lock_key,
@@ -5478,13 +5666,49 @@ impl Dispatcher {
                 "another save is currently updating this workflow draft; retry shortly",
             ));
         }
+        let renew_ms = (WORKFLOW_DRAFT_LOCK_MS / WORKFLOW_DRAFT_RENEWAL_DIVISOR).max(1_000);
+        let (renew_tx, mut renew_rx) = tokio::sync::watch::channel(false);
+        let lease_lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let renew_store = Arc::clone(&store);
+        let renew_key = durable_lock_key.clone();
+        let renew_holder = lock_holder.clone();
+        let renew_lost = Arc::clone(&lease_lost);
+        let renew_task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(
+                u64::try_from(renew_ms).unwrap_or(1_000),
+            ));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = renew_rx.changed() => break,
+                    _ = ticker.tick() => {
+                        let still_held = renew_store
+                            .try_acquire_merge_queue_reconcile_lock(
+                                &renew_key,
+                                &renew_holder,
+                                now_epoch_ms(),
+                                WORKFLOW_DRAFT_LOCK_MS,
+                            )
+                            .unwrap_or(false);
+                        if !still_held {
+                            renew_lost.store(true, std::sync::atomic::Ordering::Release);
+                            break;
+                        }
+                    }
+                }
+            }
+        });
         struct DurableDraftLockGuard {
             store: Arc<yunta_store::backend::ControlStore>,
             key: String,
             holder: String,
+            renew_tx: tokio::sync::watch::Sender<bool>,
         }
         impl Drop for DurableDraftLockGuard {
             fn drop(&mut self) {
+                // best-effort: stop draft lease renewal heartbeat task on exit.
+                let _ = self.renew_tx.send(true);
                 // best-effort: release durable workflow draft lock when save completes or errors.
                 let _ = self
                     .store
@@ -5493,8 +5717,27 @@ impl Dispatcher {
         }
         let _durable_guard = DurableDraftLockGuard {
             store: Arc::clone(&store),
-            key: durable_lock_key,
-            holder: lock_holder,
+            key: durable_lock_key.clone(),
+            holder: lock_holder.clone(),
+            renew_tx,
+        };
+        let check_draft_lock = || -> Result<(), ProtocolError> {
+            let still_held = !lease_lost.load(std::sync::atomic::Ordering::Acquire)
+                && store
+                    .is_merge_queue_reconcile_lock_held(
+                        &durable_lock_key,
+                        &lock_holder,
+                        now_epoch_ms(),
+                    )
+                    .map_err(store_err)?;
+            if !still_held {
+                return Err(ProtocolError::conflict(
+                    "workflow_draft_busy",
+                    json!({ "workflow": workflow_name }),
+                    "workflow draft mutation lease expired before completion; reload and retry save",
+                ));
+            }
+            Ok(())
         };
 
         let mut existing_draft = store
@@ -5510,6 +5753,7 @@ impl Dispatcher {
                     .map_err(|e| {
                         ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string())
                     })?;
+            check_draft_lock()?;
             match live_res {
                 Ok(live_pr)
                     if matches!(
@@ -5606,10 +5850,15 @@ impl Dispatcher {
             }
         }
 
+        check_draft_lock()?;
         let branch = existing_draft.as_ref().map_or_else(
             || format!("yunta/workflow/{workflow_name}"),
             |d| d.branch_name.clone(),
         );
+        let expected_draft_head_sha = existing_draft
+            .as_ref()
+            .map(|d| d.head_sha.trim().to_string())
+            .filter(|s| !s.is_empty());
         let base_branch = target_engine.resolve_default_base_branch_async(None).await;
         let commit_spec = WorkflowDraftCommitSpec {
             git: target_engine.workspace().git().clone(),
@@ -5619,6 +5868,7 @@ impl Dispatcher {
             workflow_name: workflow_name.to_string(),
             branch: branch.clone(),
             base_branch: base_branch.clone(),
+            expected_draft_head_sha,
             source: source.to_string(),
         };
         let published_commit_sha = tokio::task::spawn_blocking(move || {
@@ -5627,12 +5877,14 @@ impl Dispatcher {
         .await
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))??;
 
+        check_draft_lock()?;
         let title = format!("Update workflow `{workflow_name}`");
         let body = format!(
             "Draft pull request proposing changes to `.yunta/workflows/{workflow_name}.yaml`.\n\n```yaml\n{source}\n```"
         );
         let content_digest = yunta_engine::engine::Engine::digest_hex(source.as_bytes());
         let short_sha: String = content_digest.chars().take(12).collect();
+        let persisted_head_sha = published_commit_sha.clone().unwrap_or_default();
         let head_sha = published_commit_sha.unwrap_or(content_digest);
         let existing_num = existing_draft.as_ref().map(|d| d.pr_number);
 
@@ -5672,6 +5924,7 @@ impl Dispatcher {
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string()))?
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string()))?
         };
+        check_draft_lock()?;
         let rev = format!("draft-pr#{}:{short_sha}", pr.number);
         let expected_db_rev = existing_draft.as_ref().map(|d| d.revision.as_str());
         let draft_row = yunta_store::server_state::PersistedWorkflowDraftPr {
@@ -5680,11 +5933,15 @@ impl Dispatcher {
             branch_name: branch,
             pr_number: pr.number,
             revision: rev.clone(),
+            head_sha: persisted_head_sha,
             updated_at_ms: now_epoch_ms(),
         };
         let saved = store
             .cas_upsert_workflow_draft_pr(&draft_row, expected_db_rev)
             .map_err(store_err)?;
+        drop(_durable_guard);
+        // best-effort: await cancellation of draft lock renewal task.
+        let _ = renew_task.await;
         if !saved {
             let found = store
                 .get_workflow_draft_pr(project_id, workflow_name)
@@ -6307,9 +6564,9 @@ impl Dispatcher {
         remote: bool,
         allowed_project: Option<&str>,
     ) -> Result<ScheduleFireResult, ProtocolError> {
-        let Some(entry) = self
-            .schedules
-            .claim_slot_scoped(name, fire_at_ms, allowed_project)?
+        let Some((entry, schedule_generation)) =
+            self.schedules
+                .claim_slot_scoped_with_generation(name, fire_at_ms, allowed_project)?
         else {
             return Ok(ScheduleFireResult {
                 fired: false,
@@ -6342,8 +6599,13 @@ impl Dispatcher {
                     });
                 }
                 ScheduleOverlap::Queue => {
-                    self.schedules
-                        .enqueue_slot(name, fire_at_ms, now_epoch_ms())?;
+                    self.schedules.enqueue_slot(
+                        name,
+                        target_project,
+                        schedule_generation,
+                        fire_at_ms,
+                        now_epoch_ms(),
+                    )?;
                     // best-effort: record queued schedule slot outcome.
                     let _ = self
                         .schedules
@@ -6437,23 +6699,27 @@ impl Dispatcher {
         let mut started = 0usize;
         let is_remote = self.is_remote_server.load(Ordering::Acquire);
 
-        // 1. Drain any deferred `overlap: queue` slots whose workflow is now idle.
+        // 1. Drain any deferred `overlap: queue` slots whose workflow is now idle, verifying
+        //    authoritative project ownership and schedule generation before starting any run.
         if let Ok(queued) = self.schedules.list_queued_slots() {
             for slot in queued {
-                let Ok(maybe_entry) = self.schedules.get(&slot.schedule_name) else {
+                let Ok(maybe_entry) = self.schedules.get_with_generation(&slot.schedule_name)
+                else {
                     continue;
                 };
-                let Some(entry) = maybe_entry else {
-                    // best-effort: prune queued slot for removed schedule.
+                let Some((entry, owner_project, current_generation)) = maybe_entry else {
+                    // best-effort: prune queued slot for removed or corrupt schedule.
                     let _ = self.schedules.delete_queued_slot(slot.id);
                     continue;
                 };
-                let target_project = entry
-                    .project
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("default");
+                if owner_project != slot.project_id
+                    || current_generation != slot.schedule_generation
+                {
+                    // best-effort: discard stale deferred slot whose schedule changed project or generation.
+                    let _ = self.schedules.delete_queued_slot(slot.id);
+                    continue;
+                }
+                let target_project = owner_project.as_str();
                 let has_live = self
                     .engine
                     .list_runs()
@@ -6814,16 +7080,19 @@ impl Dispatcher {
                 }
             };
             match target_engine
-                .merge_queue_reconcile_next(Some(proj.as_str()))
+                .merge_queue_reconcile_next_with_activity(Some(proj.as_str()))
                 .await
             {
-                Ok(Some(item)) => {
+                Ok((Some(item), _)) => {
                     self.merge_queue_rr_cursor
                         .store((idx + 1) % len, Ordering::Relaxed);
                     self.publish_merge_queue_change(Some(&item.project_id));
                     return Some(item);
                 }
-                Ok(None) => {
+                Ok((None, watcher_changed)) => {
+                    if watcher_changed {
+                        self.publish_merge_queue_change(Some(proj.as_str()));
+                    }
                     // This project's queue is waiting (e.g. Repairing or AwaitingReapproval) or locked;
                     // continue round-robin to the next candidate project so one project never starves others.
                     continue;
@@ -8156,6 +8425,20 @@ fn extract_endpoint_host(endpoint: &str) -> Option<String> {
     parsed.host_str().map(str::to_ascii_lowercase)
 }
 
+fn random_draft_lease_holder_id() -> Result<String, ProtocolError> {
+    /// Number of OS CSPRNG entropy bytes (`128` bits) embedded in each draft mutation lease holder ID.
+    const DRAFT_LEASE_ENTROPY_BYTES: usize = 16;
+    let mut rnd = [0u8; DRAFT_LEASE_ENTROPY_BYTES];
+    getrandom::fill(&mut rnd).map_err(|err| {
+        ProtocolError::new(
+            ErrorCode::Internal,
+            Some("entropy_unavailable"),
+            format!("OS cryptographic randomness unavailable: {err}"),
+        )
+    })?;
+    Ok(format!("wfd-{}", const_hex::encode(rnd)))
+}
+
 struct WorkflowDraftCommitSpec {
     git: yunta_workspace::git::HermeticGit,
     repo_root: PathBuf,
@@ -8164,6 +8447,7 @@ struct WorkflowDraftCommitSpec {
     workflow_name: String,
     branch: String,
     base_branch: String,
+    expected_draft_head_sha: Option<String>,
     source: String,
 }
 
@@ -8178,40 +8462,108 @@ fn publish_workflow_draft_branch_commit_sync(
         .git
         .run(&spec.repo_root, &["remote", "get-url", "--", &spec.remote])
         .is_ok();
-    let expected_remote_sha = if has_remote {
-        spec.git
+    let (expected_remote_sha, start_sha) = if has_remote {
+        let remote_sha = spec
+            .git
             .ls_remote_branch_sha_with_auth(
                 &spec.repo_root,
                 &spec.remote,
                 &spec.branch,
                 &spec.remote_auth,
             )
-            .ok()
-            .flatten()
-    } else {
-        None
-    };
-    let start_sha = spec
-        .git
-        .rev_parse(&spec.repo_root, &format!("refs/heads/{}", spec.branch))
-        .or_else(|_| {
-            spec.git.rev_parse(
-                &spec.repo_root,
-                &format!("refs/remotes/{}/{}", spec.remote, spec.branch),
-            )
-        })
-        .or_else(|_| {
+            .map_err(|e| {
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("forge_workflow_fetch"),
+                    format!(
+                        "failed checking remote workflow draft branch `{}`: {e}",
+                        spec.branch
+                    ),
+                )
+            })?;
+        if let (Some(ref exp), Some(ref live)) = (&spec.expected_draft_head_sha, &remote_sha) {
+            if exp != live {
+                return Err(ProtocolError::conflict(
+                    "stale_revision",
+                    json!({ "found": live }),
+                    format!(
+                        "workflow draft branch `{}` moved on remote (`{live}` vs expected `{exp}`); reload and retry save",
+                        spec.branch
+                    ),
+                ));
+            }
+        }
+        let start = if let Some(ref rsha) = remote_sha {
             spec.git
-                .rev_parse(&spec.repo_root, &format!("refs/heads/{}", spec.base_branch))
-        })
-        .or_else(|_| {
-            spec.git.rev_parse(
+                .fetch_with_auth(
+                    &spec.repo_root,
+                    &spec.remote,
+                    &spec.branch,
+                    &spec.remote_auth,
+                )
+                .map_err(|e| {
+                    ProtocolError::new(
+                        ErrorCode::Unavailable,
+                        Some("forge_workflow_fetch"),
+                        format!(
+                            "failed fetching remote workflow draft branch `{}`: {e}",
+                            spec.branch
+                        ),
+                    )
+                })?;
+            spec.git.rev_parse(&spec.repo_root, rsha).map_err(|e| {
+                ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    Some("forge_workflow_fetch"),
+                    format!("fetched remote workflow draft commit `{rsha}` missing locally: {e}"),
+                )
+            })?
+        } else {
+            // best-effort: refresh remote base branch before branching a new workflow draft.
+            let _ = spec.git.fetch_with_auth(
                 &spec.repo_root,
-                &format!("refs/remotes/{}/{}", spec.remote, spec.base_branch),
-            )
-        })
-        .or_else(|_| spec.git.rev_parse(&spec.repo_root, "HEAD"))
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))?;
+                &spec.remote,
+                &spec.base_branch,
+                &spec.remote_auth,
+            );
+            spec.git
+                .rev_parse(
+                    &spec.repo_root,
+                    &format!("refs/remotes/{}/{}", spec.remote, spec.base_branch),
+                )
+                .or_else(|_| {
+                    spec.git
+                        .rev_parse(&spec.repo_root, &format!("refs/heads/{}", spec.base_branch))
+                })
+                .or_else(|_| spec.git.rev_parse(&spec.repo_root, "HEAD"))
+                .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))?
+        };
+        (remote_sha, start)
+    } else {
+        let start = spec
+            .expected_draft_head_sha
+            .as_deref()
+            .and_then(|sha| spec.git.rev_parse(&spec.repo_root, sha).ok())
+            .or_else(|| {
+                spec.git
+                    .rev_parse(&spec.repo_root, &format!("refs/heads/{}", spec.branch))
+                    .ok()
+            })
+            .or_else(|| {
+                spec.git
+                    .rev_parse(&spec.repo_root, &format!("refs/heads/{}", spec.base_branch))
+                    .ok()
+            })
+            .or_else(|| spec.git.rev_parse(&spec.repo_root, "HEAD").ok())
+            .ok_or_else(|| {
+                ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("git"),
+                    "unable to resolve base commit",
+                )
+            })?;
+        (None, start)
+    };
 
     let tmp_dir = tempfile::Builder::new()
         .prefix("yunta-wf-draft-")
@@ -8307,16 +8659,6 @@ fn publish_workflow_draft_branch_commit_sync(
         .git
         .rev_parse(&wt_path, "HEAD")
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))?;
-    spec.git
-        .run(
-            &spec.repo_root,
-            &[
-                "update-ref",
-                &format!("refs/heads/{}", spec.branch),
-                &commit_sha,
-            ],
-        )
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))?;
     if has_remote {
         spec.git
             .push_commit_with_auth(
@@ -8338,6 +8680,18 @@ fn publish_workflow_draft_branch_commit_sync(
                 )
             })?;
     }
+    // Update the local branch ref strictly AFTER remote publication succeeds so a failed push
+    // can never leave a pod's local ref ahead of the remote draft branch.
+    spec.git
+        .run(
+            &spec.repo_root,
+            &[
+                "update-ref",
+                &format!("refs/heads/{}", spec.branch),
+                &commit_sha,
+            ],
+        )
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("git"), e.to_string()))?;
     Ok(Some(commit_sha))
 }
 
@@ -8351,6 +8705,8 @@ fn load_remote_workflow_draft_view_sync(
     forge: &Arc<dyn yunta_forge::port::ForgePort>,
     git: &yunta_workspace::git::HermeticGit,
     repo_root: &Path,
+    remote: &str,
+    remote_auth: &yunta_workspace::git::RemoteGitAuth,
     workflow_name: &str,
     draft: &yunta_store::server_state::PersistedWorkflowDraftPr,
 ) -> Result<Option<yunta_protocol::views::WorkflowSourceView>, ProtocolError> {
@@ -8373,15 +8729,42 @@ fn load_remote_workflow_draft_view_sync(
             ));
         }
     };
-    let branch_spec = format!(
-        "refs/heads/{}:.yunta/workflows/{}.yaml",
-        draft.branch_name, workflow_name
-    );
-    let source = git
-        .run(repo_root, &["show", &branch_spec])
-        .ok()
-        .map(|out| out.stdout)
-        .or_else(|| extract_workflow_yaml_from_pr_body(&live_pr.body));
+    let rel_path = format!(".yunta/workflows/{workflow_name}.yaml");
+    let has_git = repo_root.join(".git").exists() && git.rev_parse(repo_root, "HEAD").is_ok();
+    let has_remote = has_git
+        && git
+            .run(repo_root, &["remote", "get-url", "--", remote])
+            .is_ok();
+    let persisted_sha = (!draft.head_sha.trim().is_empty()).then_some(draft.head_sha.trim());
+    let target_sha = persisted_sha
+        .or_else(|| (!live_pr.head_sha.trim().is_empty()).then_some(live_pr.head_sha.trim()));
+    let mut git_source: Option<String> = None;
+    if has_git {
+        if let Some(sha) = target_sha {
+            if git.rev_parse(repo_root, sha).is_err() && has_remote {
+                // best-effort: fetch remote draft branch when another pod published a newer commit.
+                let _ = git.fetch_with_auth(repo_root, remote, &draft.branch_name, remote_auth);
+            }
+            if git.rev_parse(repo_root, sha).is_ok() {
+                git_source = git.show_file_at_rev(repo_root, sha, &rel_path).ok();
+            }
+        }
+    }
+    let source = if let Some(src) = git_source {
+        Some(src)
+    } else if persisted_sha.is_some() && has_git && live_pr.head_sha.trim() != draft.head_sha.trim()
+    {
+        return Err(ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("stale_workflow_draft"),
+            format!(
+                "workflow draft commit `{}` is not available locally and differs from forge PR #{} head `{}`",
+                draft.head_sha, draft.pr_number, live_pr.head_sha
+            ),
+        ));
+    } else {
+        extract_workflow_yaml_from_pr_body(&live_pr.body)
+    };
     let Some(source) = source else {
         return Ok(None);
     };

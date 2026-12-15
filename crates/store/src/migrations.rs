@@ -499,6 +499,7 @@ CREATE TABLE IF NOT EXISTS workflow_draft_prs (
     branch_name TEXT NOT NULL,
     pr_number INTEGER NOT NULL,
     revision TEXT NOT NULL DEFAULT '',
+    head_sha TEXT NOT NULL DEFAULT '',
     updated_at_ms INTEGER NOT NULL,
     PRIMARY KEY (project_id, workflow_name)
 );
@@ -508,10 +509,19 @@ CREATE TABLE IF NOT EXISTS merge_queue_reconcile_locks (
     holder_id TEXT NOT NULL,
     expires_at_ms INTEGER NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_object_refs_digest
+    ON object_refs(digest);
 "#;
 
 const MIGRATION_9_WORKER_LEASE_ALTER_SQL: &str =
     "ALTER TABLE worker_leases ADD COLUMN last_heartbeat_ms INTEGER NOT NULL DEFAULT 0;";
+const MIGRATION_9_SCHEDULE_GENERATION_ALTER_SQL: &str =
+    "ALTER TABLE schedules ADD COLUMN generation INTEGER NOT NULL DEFAULT 1;";
+const MIGRATION_9_SCHEDULE_QUEUE_PROJECT_ALTER_SQL: &str =
+    "ALTER TABLE schedule_queue ADD COLUMN project_id TEXT NOT NULL DEFAULT 'default';";
+const MIGRATION_9_SCHEDULE_QUEUE_GENERATION_ALTER_SQL: &str =
+    "ALTER TABLE schedule_queue ADD COLUMN schedule_generation INTEGER NOT NULL DEFAULT 1;";
 
 const MIGRATION_SQL_PARTS: &[&[&str]] = &[
     &[MIGRATION_1_SQL],
@@ -526,6 +536,12 @@ const MIGRATION_SQL_PARTS: &[&[&str]] = &[
         MIGRATION_9_TABLES_SQL,
         "\n",
         MIGRATION_9_WORKER_LEASE_ALTER_SQL,
+        "\n",
+        MIGRATION_9_SCHEDULE_GENERATION_ALTER_SQL,
+        "\n",
+        MIGRATION_9_SCHEDULE_QUEUE_PROJECT_ALTER_SQL,
+        "\n",
+        MIGRATION_9_SCHEDULE_QUEUE_GENERATION_ALTER_SQL,
     ],
 ];
 
@@ -553,6 +569,15 @@ fn schema_9_add_worker_lease_heartbeat_hook(
 ) -> rusqlite_migration::HookResult {
     if !table_has_column(tx, "worker_leases", "last_heartbeat_ms")? {
         tx.execute_batch(MIGRATION_9_WORKER_LEASE_ALTER_SQL)?;
+    }
+    if !table_has_column(tx, "schedules", "generation")? {
+        tx.execute_batch(MIGRATION_9_SCHEDULE_GENERATION_ALTER_SQL)?;
+    }
+    if !table_has_column(tx, "schedule_queue", "project_id")? {
+        tx.execute_batch(MIGRATION_9_SCHEDULE_QUEUE_PROJECT_ALTER_SQL)?;
+    }
+    if !table_has_column(tx, "schedule_queue", "schedule_generation")? {
+        tx.execute_batch(MIGRATION_9_SCHEDULE_QUEUE_GENERATION_ALTER_SQL)?;
     }
     Ok(())
 }
@@ -2401,6 +2426,8 @@ mod tests {
                         ask_always: false,
                         runner_overrides: std::collections::BTreeMap::new(),
                         merge_repair_item_id: None,
+                        workflow_pack: None,
+                        workflow_pack_digest: None,
                     },
                 })
                 .unwrap();

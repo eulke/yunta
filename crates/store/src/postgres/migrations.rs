@@ -527,6 +527,7 @@ CREATE TABLE IF NOT EXISTS workflow_draft_prs (
     branch_name TEXT NOT NULL,
     pr_number BIGINT NOT NULL,
     revision TEXT NOT NULL DEFAULT '',
+    head_sha TEXT NOT NULL DEFAULT '',
     updated_at_ms BIGINT NOT NULL,
     PRIMARY KEY (project_id, workflow_name)
 );
@@ -537,7 +538,13 @@ CREATE TABLE IF NOT EXISTS merge_queue_reconcile_locks (
     expires_at_ms BIGINT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_object_refs_digest
+    ON object_refs(digest);
+
 ALTER TABLE worker_leases ADD COLUMN IF NOT EXISTS last_heartbeat_ms BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE schedules ADD COLUMN IF NOT EXISTS generation BIGINT NOT NULL DEFAULT 1;
+ALTER TABLE schedule_queue ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE schedule_queue ADD COLUMN IF NOT EXISTS schedule_generation BIGINT NOT NULL DEFAULT 1;
 "#;
 
 const POSTGRES_MIGRATIONS: &[(u32, &str)] = &[

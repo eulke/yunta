@@ -743,6 +743,24 @@
             },
             "workflow_digest": {
               "$ref": "#/$defs/Digest"
+            },
+            "workflow_pack": {
+              "description": "Originating pack scope and slug (`\"project:<name>\"`, `\"person:<name>\"`, or `\"repo:<name>\"`)\nrecorded at run creation when the workflow resolved from a pack directory.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "workflow_pack_digest": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Digest"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Content digest of the originating pack directory captured at run creation."
             }
           },
           "required": [

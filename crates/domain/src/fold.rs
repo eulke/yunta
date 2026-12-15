@@ -220,6 +220,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             ask_always,
             runner_overrides,
             merge_repair_item_id,
+            ..
         } => {
             state.project = Some(project.clone());
             state.workflow = Some(workflow.clone());

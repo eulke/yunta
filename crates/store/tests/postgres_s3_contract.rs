@@ -64,6 +64,8 @@ fn run_created_event(run: &RunId) -> Event {
             ask_always: false,
             runner_overrides: BTreeMap::new(),
             merge_repair_item_id: None,
+            workflow_pack: None,
+            workflow_pack_digest: None,
         },
     }
 }
@@ -835,14 +837,52 @@ fn postgres_projection_version_and_snapshot_fallback_contract() {
     assert!(matches!(
         pg.claim_schedule_slot_scoped("pg-sched", 1_700_000_000_300, Some("proj-a"))
             .unwrap(),
-        yunta_store::server_state::ClaimScheduleSlotResult::Claimed { ref project_id, .. }
-            if project_id == "proj-a"
+        yunta_store::server_state::ClaimScheduleSlotResult::Claimed {
+            ref project_id,
+            generation: 1,
+            ..
+        } if project_id == "proj-a"
     ));
     assert_eq!(
         pg.claim_schedule_slot_scoped("pg-sched", 1_700_000_000_300, Some("proj-a"))
             .unwrap(),
         yunta_store::server_state::ClaimScheduleSlotResult::AlreadyClaimed
     );
+    assert!(pg
+        .enqueue_schedule_slot(
+            "pg-sched",
+            "proj-a",
+            1,
+            1_700_000_000_300,
+            1_700_000_000_305
+        )
+        .unwrap());
+    assert_eq!(pg.list_queued_schedule_slots().unwrap().len(), 1);
+    // Reassigning ownership to proj-b atomically bumps generation and purges queued slots.
+    assert!(pg
+        .upsert_schedule_scoped(
+            "pg-sched",
+            "proj-b",
+            None,
+            "{\"name\":\"pg-sched\",\"project\":\"proj-b\"}"
+        )
+        .unwrap());
+    assert!(pg.list_queued_schedule_slots().unwrap().is_empty());
+    let (_, _, new_gen) = pg
+        .get_schedule_with_generation("pg-sched")
+        .unwrap()
+        .unwrap();
+    assert_eq!(new_gen, 2);
+    // Stale generation enqueue is rejected cleanly.
+    assert!(!pg
+        .enqueue_schedule_slot(
+            "pg-sched",
+            "proj-a",
+            1,
+            1_700_000_000_301,
+            1_700_000_000_306
+        )
+        .unwrap());
 
     let draft = yunta_store::server_state::PersistedWorkflowDraftPr {
         project_id: "proj-a".to_string(),
@@ -850,14 +890,25 @@ fn postgres_projection_version_and_snapshot_fallback_contract() {
         branch_name: "yunta/workflow/fix".to_string(),
         pr_number: 42,
         revision: "draft-pr#42:abc".to_string(),
+        head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
         updated_at_ms: 1_700_000_000_400,
     };
     assert!(pg.cas_upsert_workflow_draft_pr(&draft, None).unwrap());
+    let loaded_draft = pg.get_workflow_draft_pr("proj-a", "fix").unwrap().unwrap();
+    assert_eq!(
+        loaded_draft.head_sha,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    );
     assert!(!pg
         .delete_workflow_draft_pr_if_revision("proj-a", "fix", "draft-pr#42:wrong")
         .unwrap());
     assert!(pg
         .delete_workflow_draft_pr_if_revision("proj-a", "fix", "draft-pr#42:abc")
+        .unwrap());
+
+    assert!(pg.is_object_referenced(&Digest::of_bytes(b"wf")).unwrap());
+    assert!(!pg
+        .is_object_referenced(&Digest::of_bytes(b"unreferenced-pg-blob"))
         .unwrap());
 
     // Admin apply path runs under pg_advisory_lock and recovers projections cleanly.
