@@ -119,16 +119,9 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
             || canon_readable.iter().any(|a| u.starts_with(a))
             || canon_writable.iter().any(|a| u.starts_with(a))
     };
-    let is_specific_deny_over_readable = |u: &Path| {
-        canon_readable.iter().any(|r| r.starts_with(u))
-            && canon_unreadable
-                .iter()
-                .any(|outer| u != outer && u.starts_with(outer))
-    };
-    let must_reapply_last = |u: &Path| is_nested_in_allowed(u) || is_specific_deny_over_readable(u);
 
     for u in &canon_unreadable {
-        if !must_reapply_last(u) {
+        if !is_nested_in_allowed(u) {
             lines.push(format!(
                 "(deny file-read-data (subpath \"{}\"))",
                 escape_scheme(u)
@@ -165,7 +158,7 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
     }
     let mut nested_unreadable: Vec<&PathBuf> = canon_unreadable
         .iter()
-        .filter(|u| must_reapply_last(u))
+        .filter(|u| is_nested_in_allowed(u))
         .collect();
     nested_unreadable.sort_by_key(|p| p.components().count());
     for u in nested_unreadable {
@@ -249,18 +242,31 @@ mod tests {
     }
 
     #[test]
-    fn specific_unreadable_credential_dir_beats_nested_readable_child() {
+    fn default_home_yunta_data_layout_keeps_worktree_session_and_knowledge_readable_while_hiding_nested_credentials(
+    ) {
+        let home = PathBuf::from("/Users/alice");
+        let yunta_dir = home.join(".yunta");
+        let data_dir = yunta_dir.join("data");
+        let tree = data_dir.join("worktrees/proj/run-1");
+        let session = data_dir.join("r/run-1/s/1");
+        let knowledge_ro = data_dir.join("runs/run-1/ro");
+        let cargo_dir = home.join(".cargo");
+        let cargo_creds = cargo_dir.join("credentials.toml");
         let conf = Confinement {
-            tree: PathBuf::from("/tmp/work"),
-            writable: vec![PathBuf::from("/tmp/work")],
+            tree: tree.clone(),
+            writable: vec![tree.clone(), session.clone()],
             protected: Vec::new(),
             unreadable: vec![
-                PathBuf::from("/Users/alice"),
-                PathBuf::from("/Users/alice/.ssh"),
+                home.clone(),
+                yunta_dir.clone(),
+                data_dir.clone(),
+                cargo_creds.clone(),
             ],
             readable: vec![
-                PathBuf::from("/Users/alice/.cargo"),
-                PathBuf::from("/Users/alice/.ssh/id_rsa"),
+                tree.clone(),
+                session.clone(),
+                knowledge_ro.clone(),
+                cargo_dir.clone(),
             ],
             network: Network::None,
             sockets: Vec::new(),
@@ -272,15 +278,36 @@ mod tests {
             helper_binary: None,
         };
         let profile = render_profile(&conf);
-        let allow_key = profile
-            .find("(allow file-read-data (subpath \"/Users/alice/.ssh/id_rsa\"))")
-            .expect("key allow rule");
-        let deny_ssh = profile
-            .rfind("(deny file-read-data (subpath \"/Users/alice/.ssh\"))")
-            .expect("ssh deny rule");
+        let deny_yunta = profile
+            .rfind("(deny file-read-data (subpath \"/Users/alice/.yunta\"))")
+            .expect("yunta deny");
+        let deny_data = profile
+            .rfind("(deny file-read-data (subpath \"/Users/alice/.yunta/data\"))")
+            .expect("data deny");
+        let allow_tree = profile
+            .rfind(
+                "(allow file-read-data (subpath \"/Users/alice/.yunta/data/worktrees/proj/run-1\"))",
+            )
+            .expect("tree allow");
+        let allow_session = profile
+            .rfind("(allow file-read-data (subpath \"/Users/alice/.yunta/data/r/run-1/s/1\"))")
+            .expect("session allow");
+        let allow_ro = profile
+            .rfind("(allow file-read-data (subpath \"/Users/alice/.yunta/data/runs/run-1/ro\"))")
+            .expect("knowledge allow");
+        assert!(allow_tree > deny_yunta && allow_tree > deny_data);
+        assert!(allow_session > deny_yunta && allow_session > deny_data);
+        assert!(allow_ro > deny_yunta && allow_ro > deny_data);
+
+        let allow_cargo = profile
+            .find("(allow file-read-data (subpath \"/Users/alice/.cargo\"))")
+            .expect("cargo allow");
+        let deny_cargo_creds = profile
+            .rfind("(deny file-read-data (subpath \"/Users/alice/.cargo/credentials.toml\"))")
+            .expect("cargo credentials deny");
         assert!(
-            deny_ssh > allow_key,
-            "specific credential deny must appear after child allow under last-match-wins:\n{profile}"
+            deny_cargo_creds > allow_cargo,
+            "nested credential file inside readable toolchain dir must be denied last"
         );
     }
 }

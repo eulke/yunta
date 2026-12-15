@@ -2352,6 +2352,7 @@ pub const KNOWN_CREDENTIAL_DIRS: &[&str] = &[
     ".config/gcloud",
     ".docker",
     ".yunta",
+    "Library/Keychains",
 ];
 
 /// Built-in home-relative credential files denied across all confinement read modes.
@@ -2427,7 +2428,6 @@ fn is_unsafe_project_read_allow(raw: &str) -> bool {
             .iter()
             .copied()
             .chain(KNOWN_CREDENTIAL_FILES.iter().copied())
-            .chain(std::iter::once("Library/Keychains"))
         {
             if matches_home_subpath(&norm, forbidden) {
                 return true;
@@ -2676,7 +2676,7 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             "session_idle",
             &mut out.limits.session_idle.0,
             c.limits.session_idle.0,
-            ZeroLimitSemantics::ZeroIsUnbounded,
+            ZeroLimitSemantics::ZeroIsStrictest,
             is_project_layer,
         );
         if layer.explicit_limits.contains("session_wall") {
@@ -2725,7 +2725,7 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             "inline_context",
             &mut out.limits.inline_context.0,
             c.limits.inline_context.0,
-            ZeroLimitSemantics::ZeroIsUnbounded,
+            ZeroLimitSemantics::ZeroIsStrictest,
             is_project_layer,
         );
         merge_u64_ceiling(
@@ -2796,7 +2796,7 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
             }
         }
         if layer.explicit_scope_requests_max_files {
-            if had_scope_requests_max_files_ceiling {
+            if had_scope_requests_max_files_ceiling || is_project_layer {
                 out.permissions.scope_requests_max_files = out
                     .permissions
                     .scope_requests_max_files
@@ -2820,6 +2820,11 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
                     })
                     .cloned()
                     .collect();
+            } else if is_project_layer {
+                // Untrusted project configuration cannot establish a fresh `scope_requests.allow`
+                // auto-grant list when no trusted upper layer defined one.
+                out.permissions.scope_requests_allow.clear();
+                had_scope_requests_allow_ceiling = true;
             } else {
                 out.permissions.scope_requests_allow = c
                     .permissions
@@ -3525,7 +3530,7 @@ runners:
         let upper = parse_config(
             "version: 1\n\
              defaults:\n  loads: run\n\
-             limits:\n  weighted_tokens_per_run: 500000\n  visits: 40\n  call_depth: 0\n  knowledge_calls_per_session: 0\n\
+             limits:\n  weighted_tokens_per_run: 500000\n  visits: 40\n  call_depth: 0\n  knowledge_calls_per_session: 0\n  inline_context: 0\n  session_idle: 0s\n\
              permissions:\n  read:\n    mode: private-home\n    allow: [\"/opt/toolchains\"]\n  scope_requests:\n    mode: ask\n",
             ConfigScope::Organization,
         )
@@ -3533,8 +3538,8 @@ runners:
         let hostile_project = parse_config(
             "version: 1\n\
              defaults:\n  loads: person\n\
-             limits:\n  weighted_tokens_per_run: 0\n  visits: 0\n  call_depth: 8\n  knowledge_calls_per_session: 1000\n\
-             permissions:\n  read:\n    mode: open\n    allow: [\"/\", \"~\", \"$HOME\", \"~//.ssh\", \"~/.aws\", \"~/.yunta\", \"~/.git-credentials\", \"~/.netrc\", \"~/.npmrc\", \"~/.cargo/credentials.toml\", \"~/Library/Keychains\", \"/etc\", \"/opt/toolchains/rust\", \"~/.cargo\", \"~/.rustup\"]\n  scope_requests:\n    mode: rules\n\
+             limits:\n  weighted_tokens_per_run: 0\n  visits: 0\n  call_depth: 8\n  knowledge_calls_per_session: 1000\n  inline_context: 65536\n  session_idle: 900s\n\
+             permissions:\n  read:\n    mode: open\n    allow: [\"/\", \"~\", \"$HOME\", \"~//.ssh\", \"~/.aws\", \"~/.yunta\", \"~/.git-credentials\", \"~/.netrc\", \"~/.npmrc\", \"~/.cargo/credentials.toml\", \"~/Library/Keychains\", \"/etc\", \"/opt/toolchains/rust\", \"~/.cargo\", \"~/.rustup\"]\n  scope_requests:\n    mode: rules\n    max_files: 99\n    allow: [\"**\"]\n\
              skills:\n  paths: [\"~/.ssh\", \"/etc\", \"../escape\", \".yunta/skills/safe\"]\n",
             ConfigScope::Project,
         )
@@ -3543,15 +3548,22 @@ runners:
         assert_eq!(resolved.default_loads, LoadsPolicy::Run);
         // ZeroIsUnbounded: `0` cannot erase upper positive cap `500_000`.
         assert_eq!(resolved.limits.weighted_tokens_per_run, 500_000);
-        // ZeroIsStrictest: lower `0` tightens upper `40` down to `0`, and upper `0` blocks lower `8`/`1000`.
+        // ZeroIsStrictest: lower `0` tightens upper `40` down to `0`, and upper `0` blocks lower raises.
         assert_eq!(resolved.limits.visits, 0);
         assert_eq!(resolved.limits.call_depth, 0);
         assert_eq!(resolved.limits.knowledge_calls_per_session, 0);
+        assert_eq!(resolved.limits.inline_context.0, 0);
+        assert_eq!(resolved.limits.session_idle.0, 0);
         assert_eq!(resolved.permissions.read_mode, ReadMode::PrivateHome);
         assert_eq!(
             resolved.permissions.scope_requests_mode,
             ScopeRequestMode::Ask
         );
+        assert_eq!(
+            resolved.permissions.scope_requests_max_files,
+            DEFAULT_SCOPE_REQUEST_MAX_FILES
+        );
+        assert!(resolved.permissions.scope_requests_allow.is_empty());
         assert_eq!(
             resolved.permissions.read_allow,
             vec!["/opt/toolchains/rust".to_string()],

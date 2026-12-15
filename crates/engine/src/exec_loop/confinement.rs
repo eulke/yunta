@@ -769,13 +769,31 @@ fn build_session_confinement_with_home(
     readable.push(input.knowledge_ro_dir.to_path_buf());
     readable.push(input.project_root.join(".git"));
 
+    let explicit_read_denies: Vec<PathBuf> = input
+        .config
+        .permissions
+        .read_deny
+        .iter()
+        .map(|d| canonicalize_with_existing_ancestor(&expand_home_path(d, &host_home)))
+        .collect();
     for p in input
         .declaration
         .readable
         .iter()
         .chain(input.declaration.state.iter())
     {
-        readable.push(expand_provider_home_path(&host_home, p));
+        let expanded = expand_provider_home_path(&host_home, p);
+        let canon_expanded = canonicalize_with_existing_ancestor(&expanded);
+        if !explicit_read_denies
+            .iter()
+            .any(|deny| canon_expanded.starts_with(deny))
+        {
+            // Provider-declared auth paths (such as `Library/Keychains` for macOS subscription
+            // login, already absent in key-through-gateway mode) supersede the default credential
+            // deny strictly for the provider that declared them unless explicitly read-denied.
+            unreadable.retain(|u| canonicalize_with_existing_ancestor(u) != canon_expanded);
+            readable.push(expanded);
+        }
     }
     // Under `loads: run` (`load_person_config == false`), hide personal config/skills/hooks
     // inside provider state/readable directories via OS `unreadable` confinement.
@@ -823,9 +841,17 @@ fn build_session_confinement_with_home(
             &path_var,
             &host_home,
         ) {
-            readable.push(resolved.launch_path.clone());
-            readable.push(resolved.canonical_path.clone());
-            readable.extend(resolved.safe_readable_toolchain_dirs(&host_home, &toolchain_denied));
+            if is_safe_readable_override(&resolved.launch_path, &host_home, input.data_dir) {
+                readable.push(resolved.launch_path.clone());
+            }
+            if is_safe_readable_override(&resolved.canonical_path, &host_home, input.data_dir) {
+                readable.push(resolved.canonical_path.clone());
+            }
+            for dir in resolved.safe_readable_toolchain_dirs(&host_home, &toolchain_denied) {
+                if is_safe_readable_override(&dir, &host_home, input.data_dir) {
+                    readable.push(dir);
+                }
+            }
         }
     }
 
@@ -923,7 +949,6 @@ fn is_safe_readable_override(candidate: &Path, host_home: &Path, data_dir: &Path
         .iter()
         .copied()
         .chain(KNOWN_CREDENTIAL_FILES.iter().copied())
-        .chain(std::iter::once("Library/Keychains"))
     {
         let cred_path = canon_home.join(cred);
         let canon_cred = canonicalize_with_existing_ancestor(&cred_path);
@@ -1615,6 +1640,7 @@ mod tests {
             assert!(unreadable.contains(&home.join(".ssh")));
             assert!(unreadable.contains(&home.join(".yunta")));
             assert!(unreadable.contains(&home.join(".config/gh")));
+            assert!(unreadable.contains(&home.join("Library/Keychains")));
             assert!(unreadable.contains(&home.join(".cargo/credentials.toml")));
             assert!(unreadable.contains(&home.join(".netrc")));
             assert!(!readable.contains(&PathBuf::from("/")));
@@ -1632,6 +1658,175 @@ mod tests {
                 );
                 assert!(readable.contains(&home.join(".cargo")));
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_home_data_dir_and_allowlist_sessions_keep_worktree_and_session_readable_in_seatbelt_and_bwrap(
+    ) {
+        let td = tempfile::tempdir().unwrap();
+        let fake_home = td.path().join("home");
+        let yunta_dir = fake_home.join(".yunta");
+        let data_dir = yunta_dir.join("data");
+        let tree = data_dir.join("worktrees/proj/run-1");
+        let session = data_dir.join("r/run-1/s/1");
+        let knowledge_ro = data_dir.join("runs/run-1/ro");
+        let repo = fake_home.join("code/repo");
+        let cargo_dir = fake_home.join(".cargo");
+        let cargo_creds = cargo_dir.join("credentials.toml");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::create_dir_all(&knowledge_ro).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&cargo_dir).unwrap();
+        std::fs::write(&cargo_creds, "token = 'secret'").unwrap();
+        std::fs::write(yunta_dir.join("config.yaml"), "secret: true\n").unwrap();
+
+        let decl = codex_declaration();
+        let empty = BTreeSet::new();
+        let empty_env = BTreeMap::new();
+        let empty_secrets = BTreeMap::new();
+
+        for mode in [ReadMode::PrivateHome, ReadMode::Open, ReadMode::Allowlist] {
+            let mut cfg = Config::default();
+            cfg.permissions.read_mode = mode;
+            cfg.permissions.read_allow = vec!["~/.cargo".to_string()];
+
+            let conf = build_session_confinement_with_home(
+                &SessionConfinementInput {
+                    tree: &tree,
+                    project_root: &repo,
+                    data_dir: &data_dir,
+                    session_dir: &session,
+                    knowledge_ro_dir: &knowledge_ro,
+                    session_mark: "default-layout-test",
+                    step_id: Some("node@1"),
+                    config: &cfg,
+                    declaration: &decl,
+                    program_override: None,
+                    provider_env: &empty_env,
+                    secrets: &empty_secrets,
+                    approved_judge_paths: &empty,
+                    spec_protected_files: &[],
+                    writable_tree: true,
+                    load_person_config: false,
+                    proxy: None,
+                    mcp_socket: None,
+                    external_sandbox: false,
+                    helper_binary: None,
+                },
+                fake_home.clone(),
+            )
+            .expect("build session confinement");
+
+            let canon_yunta = canonicalize_with_existing_ancestor(&yunta_dir);
+            let canon_data = canonicalize_with_existing_ancestor(&data_dir);
+            let canon_tree = canonicalize_with_existing_ancestor(&tree);
+            let canon_session = canonicalize_with_existing_ancestor(&session);
+            let canon_ro = canonicalize_with_existing_ancestor(&knowledge_ro);
+            let canon_creds = canonicalize_with_existing_ancestor(&cargo_creds);
+
+            // 1. macOS Seatbelt profile ordering: worktree, session_dir, and knowledge_ro MUST
+            //    be allowed AFTER `~/.yunta` and `~/.yunta/data` denies in every ReadMode.
+            let profile = yunta_sandbox::seatbelt::render_profile(&conf);
+            let deny_yunta = profile
+                .rfind(&format!(
+                    "(deny file-read-data (subpath \"{}\"))",
+                    canon_yunta.display()
+                ))
+                .expect("yunta deny");
+            let deny_data = profile
+                .rfind(&format!(
+                    "(deny file-read-data (subpath \"{}\"))",
+                    canon_data.display()
+                ))
+                .expect("data deny");
+            let allow_tree = profile
+                .rfind(&format!(
+                    "(allow file-read-data (subpath \"{}\"))",
+                    canon_tree.display()
+                ))
+                .expect("tree allow");
+            let allow_session = profile
+                .rfind(&format!(
+                    "(allow file-read-data (subpath \"{}\"))",
+                    canon_session.display()
+                ))
+                .expect("session allow");
+            let allow_ro = profile
+                .rfind(&format!(
+                    "(allow file-read-data (subpath \"{}\"))",
+                    canon_ro.display()
+                ))
+                .expect("knowledge allow");
+            assert!(
+                allow_tree > deny_yunta && allow_tree > deny_data,
+                "mode={mode:?}: worktree must stay readable after .yunta/data denies:\n{profile}"
+            );
+            assert!(
+                allow_session > deny_yunta && allow_session > deny_data,
+                "mode={mode:?}: session dir must stay readable after .yunta/data denies"
+            );
+            assert!(
+                allow_ro > deny_yunta && allow_ro > deny_data,
+                "mode={mode:?}: knowledge dir must stay readable after .yunta/data denies"
+            );
+            assert!(
+                profile.contains(&format!(
+                    "(deny file-read-data (subpath \"{}\"))",
+                    canon_creds.display()
+                )),
+                "mode={mode:?}: ~/.cargo/credentials.toml must stay denied"
+            );
+
+            // 2. Linux bwrap mount ordering: tree, session_dir, and knowledge_ro MUST be mounted
+            //    AFTER `--tmpfs ~/.yunta` and `--tmpfs ~/.yunta/data`.
+            let wrapped = yunta_sandbox::bwrap::wrap_with_bin(
+                &conf,
+                Path::new("/bin/sh"),
+                &[],
+                yunta_sandbox::bwrap::DevProcMode::FreshDevProc,
+                PathBuf::from("/usr/bin/bwrap"),
+            )
+            .expect("bwrap wrap");
+            let yunta_tmpfs = wrapped
+                .args
+                .windows(2)
+                .rposition(|w| w[0] == "--tmpfs" && w[1] == canon_yunta.to_string_lossy())
+                .expect("yunta tmpfs");
+            let data_tmpfs = wrapped
+                .args
+                .windows(2)
+                .rposition(|w| w[0] == "--tmpfs" && w[1] == canon_data.to_string_lossy())
+                .expect("data tmpfs");
+            let tree_bind = wrapped
+                .args
+                .windows(3)
+                .rposition(|w| w[0] == "--bind" && w[1] == canon_tree.to_string_lossy())
+                .expect("tree bind");
+            let session_bind = wrapped
+                .args
+                .windows(3)
+                .rposition(|w| w[0] == "--bind" && w[1] == canon_session.to_string_lossy())
+                .expect("session bind");
+            let ro_bind = wrapped
+                .args
+                .windows(3)
+                .rposition(|w| w[0] == "--ro-bind" && w[1] == canon_ro.to_string_lossy())
+                .expect("ro bind");
+            assert!(
+                tree_bind > yunta_tmpfs && tree_bind > data_tmpfs,
+                "mode={mode:?}: bwrap worktree bind must follow .yunta/data tmpfs"
+            );
+            assert!(
+                session_bind > yunta_tmpfs && session_bind > data_tmpfs,
+                "mode={mode:?}: bwrap session bind must follow .yunta/data tmpfs"
+            );
+            assert!(
+                ro_bind > yunta_tmpfs && ro_bind > data_tmpfs,
+                "mode={mode:?}: bwrap knowledge ro-bind must follow .yunta/data tmpfs"
+            );
         }
     }
 }

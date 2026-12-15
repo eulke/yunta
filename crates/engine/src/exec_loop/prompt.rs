@@ -244,8 +244,17 @@ pub(crate) fn load_and_render_prompt(
 }
 
 fn load_prompt_file(engine: &Engine, run_id: &RunId, rel: &str) -> Option<String> {
-    if let Some(wf_path) = engine.run_workflow_path(run_id) {
-        let base = WorkflowStore::prompt_base_dir(&wf_path);
+    let wf_path = engine.run_workflow_path(run_id);
+    load_prompt_file_for_workflow(engine, wf_path.as_deref(), rel)
+}
+
+fn load_prompt_file_for_workflow(
+    engine: &Engine,
+    wf_path: Option<&Path>,
+    rel: &str,
+) -> Option<String> {
+    if let Some(wf_path) = wf_path {
+        let base = WorkflowStore::prompt_base_dir(wf_path);
         if wf_path.starts_with(engine.person_root()) {
             // Trusted person-scope workflow: allow symlinked personal prompt repositories.
             let candidate = base.join(rel);
@@ -692,7 +701,8 @@ pub(crate) fn build_compiled_visit_prompt(
     // System rules are delivered once via `SessionSpec.system_prompt` (honored by Claude,
     // Codex, and ACP drivers), so leave `stable_rules` empty here to avoid duplicating them.
     let stable_rules = String::new();
-    let repo_agents = std::fs::read_to_string(inv.tree.join("AGENTS.md")).unwrap_or_default();
+    let repo_agents =
+        crate::workflows::read_confined_text_file(&inv.tree, "AGENTS.md").unwrap_or_default();
     let shared_plan = inv
         .accepted_plan
         .as_ref()
@@ -2260,6 +2270,27 @@ mod tests {
         .unwrap();
         std::fs::create_dir_all(person.join("skills")).unwrap();
         symlink(&personal_skill_repo, person.join("skills/linked-personal")).unwrap();
+        // 4c. Symlinked project AGENTS.md must never be read by the daemon.
+        symlink(&outside_secret, project.join("AGENTS.md")).unwrap();
+        // 4d. Trusted personal workflow with a symlinked prompt file MUST pass BOTH static check
+        //     (`build_check_context_scoped`) AND runtime `load_prompt_file`.
+        let personal_prompt_repo = dir.path().join("cloned-personal-prompts");
+        std::fs::create_dir_all(&personal_prompt_repo).unwrap();
+        std::fs::write(
+            personal_prompt_repo.join("guide.md"),
+            "TRUSTED_PERSONAL_SYMLINK_PROMPT",
+        )
+        .unwrap();
+        std::fs::create_dir_all(person.join("workflows")).unwrap();
+        std::fs::create_dir_all(person.join("prompts")).unwrap();
+        symlink(
+            personal_prompt_repo.join("guide.md"),
+            person.join("prompts/guide.md"),
+        )
+        .unwrap();
+        let personal_wf_src = "version: 1\ndescription: Personal symlink prompt\ndefaults:\n  runner: dev\n  on_failure: { \"*\": ask }\nnodes:\n  step:\n    kind: agent\n    prompt: { file: prompts/guide.md }\n  done:\n    kind: gate\n    after: [step]\n    shows: [findings]\n    options:\n      - { id: approve, label: Approve }\n";
+        let personal_wf_path = person.join("workflows/personal-symlink.yaml");
+        std::fs::write(&personal_wf_path, personal_wf_src).unwrap();
         // 5. Large safe context file to test blob ownership recording on truncation.
         let large_text = "x".repeat(40_000);
         std::fs::write(project.join("large-safe.txt"), &large_text).unwrap();
@@ -2280,6 +2311,52 @@ mod tests {
         assert!(
             load_prompt_file(&engine, &run_id, &outside_secret.display().to_string()).is_none(),
             "absolute prompt file path must be rejected"
+        );
+
+        // Symlinked project AGENTS.md must never expose host secret.
+        assert!(
+            crate::workflows::read_confined_text_file(&project, "AGENTS.md").is_err(),
+            "symlinked project AGENTS.md must be rejected"
+        );
+
+        // Trusted personal workflow with symlinked prompt file passes static check AND runtime load.
+        let check_cfg = yunta_domain::config::parse_config(
+            "version: 1\nproviders:\n  claude: { cli: claude }\nrunners:\n  dev: { provider: claude }\n",
+            yunta_domain::config::ConfigScope::Person,
+        )
+        .unwrap()
+        .config;
+        let personal_check = engine.workflows().check_source_with_context_scoped(
+            personal_wf_src,
+            &check_cfg,
+            Some(&personal_wf_path),
+            yunta_domain::check::CheckProfile::Standard,
+            true,
+        );
+        assert!(
+            personal_check.ok,
+            "trusted personal workflow with symlinked prompt file must pass static check: {:?}",
+            personal_check.diagnostics
+        );
+        assert_eq!(
+            load_prompt_file_for_workflow(&engine, Some(&personal_wf_path), "prompts/guide.md")
+                .as_deref(),
+            Some("TRUSTED_PERSONAL_SYMLINK_PROMPT"),
+            "trusted personal workflow with symlinked prompt file must load at runtime"
+        );
+        // Negative control: project workflow referencing a symlinked prompt file MUST fail static check.
+        let proj_sym_wf_src = "version: 1\ndescription: Project symlink prompt\ndefaults:\n  runner: dev\n  on_failure: { \"*\": ask }\nnodes:\n  step:\n    kind: agent\n    prompt: { file: prompts/evil.md }\n  done:\n    kind: gate\n    after: [step]\n    shows: [findings]\n    options:\n      - { id: approve, label: Approve }\n";
+        let proj_sym_wf_path = project.join(".yunta/workflows/proj-symlink.yaml");
+        let proj_check = engine.workflows().check_source_with_context_scoped(
+            proj_sym_wf_src,
+            &check_cfg,
+            Some(&proj_sym_wf_path),
+            yunta_domain::check::CheckProfile::Standard,
+            false,
+        );
+        assert!(
+            !proj_check.ok,
+            "project workflow with symlinked prompt file must fail static check"
         );
 
         // Symlinked prompt file must fail.

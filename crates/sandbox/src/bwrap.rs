@@ -40,7 +40,8 @@ pub fn wrap(
     wrap_with_bin(confinement, program, args, mode, bwrap_bin)
 }
 
-fn wrap_with_bin(
+/// Wraps `(program, args)` in the given `bwrap_bin` executable path with explicit [`DevProcMode`].
+pub fn wrap_with_bin(
     confinement: &Confinement,
     program: &Path,
     args: &[String],
@@ -102,16 +103,9 @@ fn wrap_with_bin(
             || canon_readable.iter().any(|a| u.starts_with(a))
             || canon_writable.iter().any(|a| u.starts_with(a))
     };
-    let is_specific_deny_over_readable = |u: &Path| {
-        canon_readable.iter().any(|r| r.starts_with(u))
-            && canon_unreadable
-                .iter()
-                .any(|outer| u != outer && u.starts_with(outer))
-    };
-    let must_reapply_last = |u: &Path| is_nested_in_allowed(u) || is_specific_deny_over_readable(u);
 
     for canon in &canon_unreadable {
-        if !must_reapply_last(canon) {
+        if !is_nested_in_allowed(canon) {
             if canon.is_dir() {
                 bwrap_args.extend(["--tmpfs".to_string(), path_str(canon)]);
             } else if canon.is_file() {
@@ -190,7 +184,7 @@ fn wrap_with_bin(
     // enclosing and overlapping protected mounts.
     let mut nested_unreadable: Vec<&PathBuf> = canon_unreadable
         .iter()
-        .filter(|u| must_reapply_last(u))
+        .filter(|u| is_nested_in_allowed(u))
         .collect();
     nested_unreadable.sort_by_key(|p| p.components().count());
     for canon in nested_unreadable {
@@ -614,16 +608,21 @@ mod tests {
     }
 
     #[test]
-    fn wrap_with_bin_keeps_outer_bwrap_env_minimal_and_reapplies_specific_unreadable_over_readable()
-    {
+    fn wrap_with_bin_keeps_outer_bwrap_env_minimal_and_preserves_default_home_data_dir_mounts() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
-        let tree = tmp.path().join("tree");
         let home = tmp.path().join("home");
-        let ssh = home.join(".ssh");
-        let ssh_key = ssh.join("id_rsa");
+        let yunta_dir = home.join(".yunta");
+        let data_dir = yunta_dir.join("data");
+        let tree = data_dir.join("worktrees/proj/run-1");
+        let session = data_dir.join("r/run-1/s/1");
+        let knowledge_ro = data_dir.join("runs/run-1/ro");
+        let cargo_dir = home.join(".cargo");
+        let cargo_creds = cargo_dir.join("credentials.toml");
         std::fs::create_dir_all(&tree).expect("mkdir tree");
-        std::fs::create_dir_all(&ssh).expect("mkdir ssh");
-        std::fs::write(&ssh_key, "PRIVATE").expect("write key");
+        std::fs::create_dir_all(&session).expect("mkdir session");
+        std::fs::create_dir_all(&knowledge_ro).expect("mkdir ro");
+        std::fs::create_dir_all(&cargo_dir).expect("mkdir cargo");
+        std::fs::write(&cargo_creds, "token = 'secret'").expect("write creds");
 
         let mut env = BTreeMap::new();
         env.insert("YUNTA_SESSION".to_string(), "sess-42".to_string());
@@ -632,10 +631,20 @@ mod tests {
 
         let conf = Confinement {
             tree: tree.clone(),
-            writable: vec![tree.clone()],
+            writable: vec![tree.clone(), session.clone()],
             protected: Vec::new(),
-            unreadable: vec![home.clone(), ssh.clone()],
-            readable: vec![ssh_key.clone()],
+            unreadable: vec![
+                home.clone(),
+                yunta_dir.clone(),
+                data_dir.clone(),
+                cargo_creds.clone(),
+            ],
+            readable: vec![
+                tree.clone(),
+                session.clone(),
+                knowledge_ro.clone(),
+                cargo_dir.clone(),
+            ],
             network: Network::None,
             sockets: Vec::new(),
             env_endpoints: Vec::new(),
@@ -668,21 +677,58 @@ mod tests {
             "outer bwrap env must not inherit arbitrary inner session variables"
         );
 
-        let canon_ssh = canonicalize_best_effort(&ssh);
-        let canon_key = canonicalize_best_effort(&ssh_key);
-        let key_bind_pos = wrapped
-            .args
-            .windows(3)
-            .position(|w| w[0] == "--ro-bind" && w[1] == path_str(&canon_key))
-            .expect("readable key ro-bind");
-        let ssh_tmpfs_pos = wrapped
+        let canon_yunta = canonicalize_best_effort(&yunta_dir);
+        let canon_data = canonicalize_best_effort(&data_dir);
+        let canon_tree = canonicalize_best_effort(&tree);
+        let canon_session = canonicalize_best_effort(&session);
+        let canon_ro = canonicalize_best_effort(&knowledge_ro);
+        let canon_cargo = canonicalize_best_effort(&cargo_dir);
+        let canon_creds = canonicalize_best_effort(&cargo_creds);
+
+        let yunta_tmpfs_pos = wrapped
             .args
             .windows(2)
-            .rposition(|w| w[0] == "--tmpfs" && w[1] == path_str(&canon_ssh))
-            .expect("specific ssh tmpfs");
+            .rposition(|w| w[0] == "--tmpfs" && w[1] == path_str(&canon_yunta))
+            .expect("yunta tmpfs");
+        let data_tmpfs_pos = wrapped
+            .args
+            .windows(2)
+            .rposition(|w| w[0] == "--tmpfs" && w[1] == path_str(&canon_data))
+            .expect("data tmpfs");
+        let tree_bind_pos = wrapped
+            .args
+            .windows(3)
+            .rposition(|w| w[0] == "--bind" && w[1] == path_str(&canon_tree))
+            .expect("tree bind");
+        let session_bind_pos = wrapped
+            .args
+            .windows(3)
+            .rposition(|w| w[0] == "--bind" && w[1] == path_str(&canon_session))
+            .expect("session bind");
+        let ro_bind_pos = wrapped
+            .args
+            .windows(3)
+            .rposition(|w| w[0] == "--ro-bind" && w[1] == path_str(&canon_ro))
+            .expect("knowledge ro-bind");
+        assert!(tree_bind_pos > yunta_tmpfs_pos && tree_bind_pos > data_tmpfs_pos);
+        assert!(session_bind_pos > yunta_tmpfs_pos && session_bind_pos > data_tmpfs_pos);
+        assert!(ro_bind_pos > yunta_tmpfs_pos && ro_bind_pos > data_tmpfs_pos);
+
+        let cargo_bind_pos = wrapped
+            .args
+            .windows(3)
+            .position(|w| w[0] == "--ro-bind" && w[1] == path_str(&canon_cargo))
+            .expect("cargo ro-bind");
+        let creds_mask_pos = wrapped
+            .args
+            .windows(3)
+            .rposition(|w| {
+                w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == path_str(&canon_creds)
+            })
+            .expect("cargo credentials mask");
         assert!(
-            ssh_tmpfs_pos > key_bind_pos,
-            "specific credential unreadable mount must be re-applied after child readable mount"
+            creds_mask_pos > cargo_bind_pos,
+            "nested credential file inside readable toolchain dir must be masked after --ro-bind"
         );
     }
 }

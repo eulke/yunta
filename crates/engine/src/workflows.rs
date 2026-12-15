@@ -194,9 +194,13 @@ pub fn ensure_no_symlink_escape_relpath(base: &Path, rel: &str) -> Result<PathBu
     ensure_no_symlink_escape_under(base, &refs)
 }
 
+/// Hard upper bound (16 MiB) on text files read by [`read_confined_text_file`] to prevent
+/// hostile repositories from triggering unbounded daemon memory allocation.
+const MAX_CONFINED_TEXT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Safely reads a UTF-8 text file located at relative path `rel` strictly inside `base`,
-/// rejecting absolute paths, `..`, and any symlink component, and opening with `O_NOFOLLOW`
-/// on Unix to close final-component symlink races.
+/// rejecting absolute paths, `..`, oversized files, and any symlink component, and opening
+/// with `O_NOFOLLOW | O_NONBLOCK` on Unix to close final-component symlink and FIFO races.
 pub fn read_confined_text_file(base: &Path, rel: &str) -> Result<String, ProtocolError> {
     use std::io::Read as _;
 
@@ -208,7 +212,7 @@ pub fn read_confined_text_file(base: &Path, rel: &str) -> Result<String, Protoco
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits());
     }
-    let mut file = opts.open(&safe_path).map_err(|e| {
+    let file = opts.open(&safe_path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             ProtocolError::not_found("file", rel)
         } else {
@@ -229,10 +233,18 @@ pub fn read_confined_text_file(base: &Path, rel: &str) -> Result<String, Protoco
     if !meta.is_file() {
         return Err(ProtocolError::not_found("file", rel));
     }
-    let mut text = String::new();
-    file.read_to_string(&mut text)
+    let mut buf = Vec::new();
+    file.take(MAX_CONFINED_TEXT_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
-    Ok(text)
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_CONFINED_TEXT_FILE_BYTES {
+        return Err(ProtocolError::refused(
+            "file_too_large",
+            format!("file `{rel}` exceeds the {MAX_CONFINED_TEXT_FILE_BYTES}-byte limit"),
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))
 }
 
 struct CachedWorkflow {
@@ -673,6 +685,7 @@ impl WorkflowStore {
             workflow_path.map(|wf_path| {
                 let mut found = BTreeSet::new();
                 let base = Self::prompt_base_dir(wf_path);
+                let is_person_workflow = allow_person && wf_path.starts_with(&self.person_root);
                 let proj_yunta =
                     ensure_no_symlink_escape_under(&self.project_root, &[".yunta"]).ok();
                 for rel in referenced_prompts {
@@ -680,8 +693,11 @@ impl WorkflowStore {
                     if norm.is_empty() {
                         continue;
                     }
-                    let base_ok =
-                        ensure_no_symlink_escape_relpath(&base, norm).is_ok_and(|p| p.is_file());
+                    let base_ok = if is_person_workflow {
+                        base.join(norm).is_file()
+                    } else {
+                        ensure_no_symlink_escape_relpath(&base, norm).is_ok_and(|p| p.is_file())
+                    };
                     let yunta_ok = proj_yunta.as_ref().is_some_and(|py| {
                         py != &base
                             && ensure_no_symlink_escape_relpath(py, norm).is_ok_and(|p| p.is_file())
