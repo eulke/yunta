@@ -5,12 +5,21 @@
 //! `GIT_CONFIG_GLOBAL` pointing to an empty hermetic config file,
 //! `GIT_TERMINAL_PROMPT=0`, and `core.hooksPath` pointing to an empty directory.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Monotonic per-process suffix ensuring temporary git bundle refs never collide across concurrent tasks.
 static BUNDLE_REF_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Restrictive Unix file mode (`0600`) for ephemeral `GIT_ASKPASS` token files.
+#[cfg(unix)]
+const ASKPASS_TOKEN_FILE_MODE: u32 = 0o600;
+
+/// Restrictive Unix executable mode (`0700`) for the hermetic `GIT_ASKPASS` helper script and dir.
+#[cfg(unix)]
+const ASKPASS_SCRIPT_MODE: u32 = 0o700;
 
 use thiserror::Error;
 
@@ -31,6 +40,8 @@ pub enum WorkspaceError {
     },
     #[error("tree `{tree}` is already locked by `{holder}`")]
     LeaseConflict { tree: PathBuf, holder: String },
+    #[error("repository has no commits yet ({0}); create an initial commit (for example `git commit --allow-empty -m \"init\"`) before starting a run")]
+    UnbornRepository(String),
     #[error("invalid git reference or remote URL: {0}")]
     InvalidInput(String),
     #[error("io error: {0}")]
@@ -44,12 +55,55 @@ pub struct GitOutput {
     pub stderr: String,
 }
 
+/// Explicit authentication context supplied strictly to network `git` operations
+/// (`push`, `fetch`, `clone`) while preserving hook-free, config-isolated execution.
+#[derive(Debug, Clone, Default)]
+pub struct RemoteGitAuth {
+    /// Optional HTTPS personal-access or bearer token delivered through an ephemeral `0600`
+    /// token file and `GIT_ASKPASS` helper (never written to git config or CLI args).
+    pub https_token: Option<String>,
+    /// Optional `SSH_AUTH_SOCK` socket path forwarded to SSH remotes.
+    pub ssh_auth_sock: Option<PathBuf>,
+    /// Optional explicit `GIT_SSH_COMMAND` forwarded to SSH remotes.
+    pub git_ssh_command: Option<String>,
+    /// Optional host allowlist (ASCII lowercased hostnames) restricting which HTTPS origins
+    /// may receive `https_token`. When empty, any HTTPS (or loopback HTTP) origin is permitted.
+    pub token_hosts: Vec<String>,
+}
+
+impl RemoteGitAuth {
+    /// Captures ambient `SSH_AUTH_SOCK` and `GIT_SSH_COMMAND` from the daemon environment
+    /// alongside an optional trusted `https_token` and optional HTTPS host allowlist.
+    #[must_use]
+    pub fn from_ambient(https_token: Option<String>, token_hosts: Vec<String>) -> Self {
+        let https_token = https_token.filter(|t| !t.trim().is_empty());
+        let ssh_auth_sock = std::env::var_os("SSH_AUTH_SOCK")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let git_ssh_command = std::env::var("GIT_SSH_COMMAND")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        Self {
+            https_token,
+            ssh_auth_sock,
+            git_ssh_command,
+            token_hosts: token_hosts
+                .into_iter()
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty())
+                .collect(),
+        }
+    }
+}
+
 /// Hermetic `git` runner bound to an isolated scratch config directory.
 #[derive(Debug, Clone)]
 pub struct HermeticGit {
     scratch_dir: PathBuf,
     gitconfig_path: PathBuf,
     empty_hooks_dir: PathBuf,
+    askpass_path: PathBuf,
     path_env: String,
 }
 
@@ -59,18 +113,33 @@ impl HermeticGit {
         let empty_hooks_dir = scratch_dir.join("empty-hooks");
         std::fs::create_dir_all(&empty_hooks_dir)?;
         let gitconfig_path = yunta_sandbox::env::write_session_git_config(&scratch_dir)?;
+        let askpass_path = write_askpass_helper(&scratch_dir)?;
         let path_env = std::env::var("PATH")
             .unwrap_or_else(|_| "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin".to_string());
         Ok(Self {
             scratch_dir,
             gitconfig_path,
             empty_hooks_dir,
+            askpass_path,
             path_env,
         })
     }
 
     /// Runs `git <args>` in `cwd` with zero ambient git configuration or hooks.
     pub fn run(&self, cwd: &Path, args: &[&str]) -> Result<GitOutput, WorkspaceError> {
+        self.run_remote(cwd, args, &RemoteGitAuth::default())
+    }
+
+    /// Runs a network `git <args>` command in `cwd` while staying strictly hook-free
+    /// (`core.hooksPath` empty, `commit.gpgsign=false`, isolated `GIT_CONFIG_GLOBAL`) and
+    /// forwarding only explicit HTTPS (`GIT_ASKPASS` via ephemeral `0600` token file) or
+    /// SSH (`SSH_AUTH_SOCK` / `GIT_SSH_COMMAND`) authentication from `auth`.
+    pub fn run_remote(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        auth: &RemoteGitAuth,
+    ) -> Result<GitOutput, WorkspaceError> {
         let mut cmd = Command::new("git");
         cmd.current_dir(cwd)
             .env_clear()
@@ -82,22 +151,50 @@ impl HermeticGit {
             .env("GIT_AUTHOR_NAME", "Yunta")
             .env("GIT_AUTHOR_EMAIL", "yunta@local")
             .env("GIT_COMMITTER_NAME", "Yunta")
-            .env("GIT_COMMITTER_EMAIL", "yunta@local")
-            .args([
-                "-c",
-                &format!("core.hooksPath={}", self.empty_hooks_dir.display()),
-                "-c",
-                "core.quotepath=false",
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "tag.gpgsign=false",
-            ])
-            .args(args);
+            .env("GIT_COMMITTER_EMAIL", "yunta@local");
+
+        // Keep the ephemeral token file alive across `cmd.output()` and auto-unlink on drop.
+        let mut _token_file_guard: Option<tempfile::TempPath> = None;
+        let active_token = auth
+            .https_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
+        if let Some(tok) = active_token {
+            let token_path = write_ephemeral_token_file(&self.scratch_dir, tok)?;
+            cmd.env("GIT_ASKPASS", &self.askpass_path)
+                .env("YUNTA_GIT_ASKPASS_TOKEN_FILE", &token_path)
+                .args(["-c", "credential.helper="]);
+            _token_file_guard = Some(token_path);
+        }
+        if let Some(ref sock) = auth.ssh_auth_sock {
+            cmd.env("SSH_AUTH_SOCK", sock);
+        }
+        if let Some(ref ssh_cmd) = auth.git_ssh_command {
+            cmd.env("GIT_SSH_COMMAND", ssh_cmd);
+        }
+
+        cmd.args([
+            "-c",
+            &format!("core.hooksPath={}", self.empty_hooks_dir.display()),
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+        ])
+        .args(args);
 
         let output = cmd.output()?;
+        drop(_token_file_guard);
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        if let Some(tok) = active_token {
+            if stderr.contains(tok) {
+                stderr = stderr.replace(tok, "[REDACTED]");
+            }
+        }
         if !output.status.success() {
             return Err(WorkspaceError::GitFailed {
                 args: args.join(" "),
@@ -615,15 +712,89 @@ impl HermeticGit {
         remote: &str,
         branch: &str,
     ) -> Result<(), WorkspaceError> {
+        self.push_branch_with_auth(repo, remote, branch, false, &RemoteGitAuth::default())
+    }
+
+    /// Pushes `branch` to `remote` from `repo` using hook-free authenticated remote git.
+    /// Set `force_with_lease` to `true` on PR branch re-pushes so rewritten history updates
+    /// safely without clobbering un-fetched remote commits.
+    pub fn push_branch_with_auth(
+        &self,
+        repo: &Path,
+        remote: &str,
+        branch: &str,
+        force_with_lease: bool,
+        auth: &RemoteGitAuth,
+    ) -> Result<(), WorkspaceError> {
         validate_branch_name(branch)?;
-        if remote.is_empty() || remote.starts_with('-') {
-            return Err(WorkspaceError::InvalidInput(format!(
-                "invalid git remote `{remote}`"
-            )));
-        }
+        validate_remote_name(remote)?;
+        let effective_auth = self.filter_auth_for_remote(repo, remote, auth);
         let refspec = format!("HEAD:refs/heads/{branch}");
-        self.run(repo, &["push", "--set-upstream", "--", remote, &refspec])?;
+        if force_with_lease {
+            self.run_remote(
+                repo,
+                &[
+                    "push",
+                    "--force-with-lease",
+                    "--set-upstream",
+                    "--",
+                    remote,
+                    &refspec,
+                ],
+                &effective_auth,
+            )?;
+        } else {
+            self.run_remote(
+                repo,
+                &["push", "--set-upstream", "--", remote, &refspec],
+                &effective_auth,
+            )?;
+        }
         Ok(())
+    }
+
+    /// Fetches `refspec` from `remote` into `repo` using hook-free authenticated remote git.
+    pub fn fetch_with_auth(
+        &self,
+        repo: &Path,
+        remote: &str,
+        refspec: &str,
+        auth: &RemoteGitAuth,
+    ) -> Result<(), WorkspaceError> {
+        validate_remote_name(remote)?;
+        validate_git_rev_arg(refspec)?;
+        let effective_auth = self.filter_auth_for_remote(repo, remote, auth);
+        self.run_remote(repo, &["fetch", "--", remote, refspec], &effective_auth)?;
+        Ok(())
+    }
+
+    /// Resolves the remote's default branch from `refs/remotes/<remote>/HEAD` when available.
+    #[must_use]
+    pub fn default_remote_branch(&self, repo: &Path, remote: &str) -> Option<String> {
+        validate_remote_name(remote).ok()?;
+        let symref = format!("refs/remotes/{remote}/HEAD");
+        let out = self
+            .run(repo, &["symbolic-ref", "--quiet", "--short", &symref])
+            .ok()?;
+        let short = out.stdout.trim();
+        let prefix = format!("{remote}/");
+        short
+            .strip_prefix(&prefix)
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .map(String::from)
+    }
+
+    fn filter_auth_for_remote(
+        &self,
+        repo: &Path,
+        remote: &str,
+        auth: &RemoteGitAuth,
+    ) -> RemoteGitAuth {
+        let Ok(url_out) = self.run(repo, &["remote", "get-url", "--", remote]) else {
+            return RemoteGitAuth::default();
+        };
+        filter_auth_for_url(url_out.stdout.trim(), auth)
     }
 
     /// Returns per-file `(path, unified_diff)` entries between `base` and `to_rev` (or working tree).
@@ -655,13 +826,24 @@ impl HermeticGit {
             }
         }
 
-        // Prefer OS CoW clone (`cp -cR` on macOS APFS, `cp -a --reflink=auto` on Linux) for fast warm caches.
+        // Prefer OS CoW clone (`cp -cR --` on macOS APFS, `cp -a --reflink=auto --` on Linux)
+        // with a clean environment so ambient variables and leading-`-` paths cannot inject flags.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let clean_path = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin";
         let cow_ok = {
             #[cfg(target_os = "macos")]
-            let status = Command::new("cp").arg("-cR").arg(src).arg(dst).status();
+            let status = Command::new("cp")
+                .env_clear()
+                .env("PATH", clean_path)
+                .args(["-cR", "--"])
+                .arg(src)
+                .arg(dst)
+                .status();
             #[cfg(target_os = "linux")]
             let status = Command::new("cp")
-                .args(["-a", "--reflink=auto"])
+                .env_clear()
+                .env("PATH", clean_path)
+                .args(["-a", "--reflink=auto", "--"])
                 .arg(src)
                 .arg(dst)
                 .status();
@@ -685,24 +867,38 @@ impl HermeticGit {
         git_ref: Option<&str>,
         mirror_dir: &Path,
     ) -> Result<String, WorkspaceError> {
+        self.sync_knowledge_mirror_with_auth(origin, git_ref, mirror_dir, &RemoteGitAuth::default())
+    }
+
+    /// Clones or updates a local Git mirror for a federated knowledge source using hook-free
+    /// authenticated remote git filtered strictly to `origin`'s scheme and host.
+    pub fn sync_knowledge_mirror_with_auth(
+        &self,
+        origin: &str,
+        git_ref: Option<&str>,
+        mirror_dir: &Path,
+        auth: &RemoteGitAuth,
+    ) -> Result<String, WorkspaceError> {
         validate_git_origin(origin)?;
         let clean_origin = origin.trim();
         let clean_ref = git_ref.map(str::trim).filter(|r| !r.is_empty());
         if let Some(reference) = clean_ref {
             validate_mirror_git_ref(reference)?;
         }
+        let effective_auth = filter_auth_for_url(clean_origin, auth);
         if !mirror_dir.join(".git").exists() {
             if let Some(parent) = mirror_dir.parent() {
                 std::fs::create_dir_all(parent)?;
             }
             let parent = mirror_dir.parent().unwrap_or(mirror_dir);
             let target_s = mirror_dir.to_string_lossy().into_owned();
-            self.run(
+            self.run_remote(
                 parent,
                 &["clone", "--no-tags", "--", clean_origin, &target_s],
+                &effective_auth,
             )?;
         } else {
-            self.run(mirror_dir, &["fetch", "--prune", "origin"])?;
+            self.run_remote(mirror_dir, &["fetch", "--prune", "origin"], &effective_auth)?;
         }
 
         if let Some(reference) = clean_ref {
@@ -727,6 +923,113 @@ impl HermeticGit {
 
         self.rev_parse(mirror_dir, "HEAD")
     }
+}
+
+/// Validates a git remote name against option injection and whitespace/control characters.
+fn validate_remote_name(remote: &str) -> Result<(), WorkspaceError> {
+    if remote.is_empty()
+        || remote.starts_with('-')
+        || remote.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(WorkspaceError::InvalidInput(format!(
+            "invalid git remote `{remote}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Filters [`RemoteGitAuth`] strictly by the remote URL's scheme and host so HTTPS bearer tokens
+/// never travel over plaintext non-loopback HTTP, never leak to SSH remotes, and never reach
+/// unrelated third-party hosts outside `auth.token_hosts`.
+fn filter_auth_for_url(raw_url: &str, auth: &RemoteGitAuth) -> RemoteGitAuth {
+    let Ok(parsed) = gix_url::parse(raw_url.trim().as_bytes()) else {
+        return RemoteGitAuth::default();
+    };
+    let host_lower = parsed.host().map(str::to_ascii_lowercase);
+    let is_loopback_host = matches!(
+        host_lower.as_deref(),
+        Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+    );
+    match parsed.scheme {
+        gix_url::Scheme::Https | gix_url::Scheme::Http => {
+            let allow_scheme = parsed.scheme == gix_url::Scheme::Https || is_loopback_host;
+            let allow_host = auth.token_hosts.is_empty()
+                || host_lower
+                    .as_deref()
+                    .is_some_and(|h| auth.token_hosts.iter().any(|allowed| allowed == h));
+            let https_token = if allow_scheme && allow_host {
+                auth.https_token.clone()
+            } else {
+                None
+            };
+            RemoteGitAuth {
+                https_token,
+                ssh_auth_sock: None,
+                git_ssh_command: None,
+                token_hosts: Vec::new(),
+            }
+        }
+        gix_url::Scheme::Ssh => RemoteGitAuth {
+            https_token: None,
+            ssh_auth_sock: auth.ssh_auth_sock.clone(),
+            git_ssh_command: auth.git_ssh_command.clone(),
+            token_hosts: Vec::new(),
+        },
+        _ => RemoteGitAuth::default(),
+    }
+}
+
+/// Writes the fixed `GIT_ASKPASS` helper once into `scratch_dir` so concurrent network git calls
+/// never race on creating an executable script (`ETXTBSY`) and never interpolate token values
+/// into shell syntax.
+fn write_askpass_helper(scratch_dir: &Path) -> Result<PathBuf, WorkspaceError> {
+    std::fs::create_dir_all(scratch_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script_path = scratch_dir.join("git-askpass.sh");
+        let body = "#!/bin/sh\ncase \"$1\" in\n  *Username*|*username*) printf '%s\\n' \"x-access-token\" ;;\n  *) cat \"$YUNTA_GIT_ASKPASS_TOKEN_FILE\" ;;\nesac\n";
+        let needs_write = std::fs::read_to_string(&script_path).ok().as_deref() != Some(body);
+        if needs_write {
+            let mut tmp = tempfile::Builder::new()
+                .prefix(".yunta-askpass-helper-")
+                .tempfile_in(scratch_dir)?;
+            tmp.write_all(body.as_bytes())?;
+            tmp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(ASKPASS_SCRIPT_MODE))?;
+            tmp.persist(&script_path).map_err(|e| e.error)?;
+        }
+        Ok(script_path)
+    }
+    #[cfg(not(unix))]
+    {
+        let script_path = scratch_dir.join("git-askpass.cmd");
+        let body = "@echo off\r\necho %~1 | findstr /I \"username\" >nul\r\nif %errorlevel%==0 (\r\n  echo x-access-token\r\n) else (\r\n  type \"%YUNTA_GIT_ASKPASS_TOKEN_FILE%\"\r\n)\r\n";
+        if std::fs::read_to_string(&script_path).ok().as_deref() != Some(body) {
+            std::fs::write(&script_path, body)?;
+        }
+        Ok(script_path)
+    }
+}
+
+/// Writes `token` into a fresh `0600` ephemeral file inside `scratch_dir` and closes the write
+/// descriptor before returning its auto-deleting [`tempfile::TempPath`].
+fn write_ephemeral_token_file(
+    scratch_dir: &Path,
+    token: &str,
+) -> Result<tempfile::TempPath, WorkspaceError> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".yunta-askpass-tok-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(ASKPASS_TOKEN_FILE_MODE));
+    }
+    let mut tmp = builder.tempfile_in(scratch_dir)?;
+    tmp.write_all(token.as_bytes())?;
+    tmp.write_all(b"\n")?;
+    tmp.flush()?;
+    Ok(tmp.into_temp_path())
 }
 
 /// Validates a short local git branch name via [`yunta_domain::naming::is_valid_git_branch_ref`].
@@ -946,5 +1249,84 @@ mod tests {
             std::fs::read_to_string(clone_dir.join("delta.txt")).unwrap(),
             "tiny change\n"
         );
+    }
+
+    #[test]
+    fn remote_git_auth_filters_by_scheme_and_host_and_force_with_lease_repushes_safely() {
+        let auth = RemoteGitAuth {
+            https_token: Some("ghp_secret_123".to_string()),
+            ssh_auth_sock: Some(PathBuf::from("/tmp/agent.sock")),
+            git_ssh_command: Some("ssh -o BatchMode=yes".to_string()),
+            token_hosts: vec!["github.com".to_string()],
+        };
+        // HTTPS to allowed host forwards token only (no SSH vars).
+        let gh = filter_auth_for_url("https://github.com/org/repo.git", &auth);
+        assert_eq!(gh.https_token.as_deref(), Some("ghp_secret_123"));
+        assert!(gh.ssh_auth_sock.is_none());
+
+        // HTTPS to unrelated host never receives forge token.
+        let other = filter_auth_for_url("https://evil.example/org/repo.git", &auth);
+        assert!(other.https_token.is_none());
+
+        // Plaintext non-loopback HTTP never receives token.
+        let http = filter_auth_for_url("http://github.com/org/repo.git", &auth);
+        assert!(http.https_token.is_none());
+
+        // SSH remote receives SSH agent/command only (never HTTPS token).
+        let ssh = filter_auth_for_url("git@github.com:org/repo.git", &auth);
+        assert!(ssh.https_token.is_none());
+        assert_eq!(ssh.ssh_auth_sock, Some(PathBuf::from("/tmp/agent.sock")));
+        assert_eq!(ssh.git_ssh_command.as_deref(), Some("ssh -o BatchMode=yes"));
+
+        // Local file remote receives neither token nor SSH env.
+        let file = filter_auth_for_url("/tmp/bare.git", &auth);
+        assert!(file.https_token.is_none());
+        assert!(file.ssh_auth_sock.is_none());
+
+        // Verify initial push + amended re-push via `--force-with-lease` against a local bare remote.
+        let tmp = tempfile::tempdir().unwrap();
+        let git = HermeticGit::new(tmp.path().join("scratch")).unwrap();
+        let bare = tmp.path().join("bare.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        git.run(&bare, &["init", "--bare", "-b", "main"]).unwrap();
+
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git.run(&repo, &["init", "-b", "main"]).unwrap();
+        std::fs::write(repo.join("f.txt"), "first\n").unwrap();
+        git.commit_all(&repo, "initial").unwrap();
+        git.run(&repo, &["remote", "add", "origin", bare.to_str().unwrap()])
+            .unwrap();
+        git.push_branch_with_auth(&repo, "origin", "yunta/fix", false, &auth)
+            .unwrap();
+
+        // Amend commit (non-fast-forward): plain push fails, `--force-with-lease` succeeds.
+        std::fs::write(repo.join("f.txt"), "second\n").unwrap();
+        git.run(&repo, &["add", "f.txt"]).unwrap();
+        git.run(&repo, &["commit", "--amend", "-m", "amended"])
+            .unwrap();
+        assert!(git
+            .push_branch_with_auth(&repo, "origin", "yunta/fix", false, &auth)
+            .is_err());
+        git.push_branch_with_auth(&repo, "origin", "yunta/fix", true, &auth)
+            .unwrap();
+
+        // Option injection on public revision/branch methods must fail closed, and
+        // `link_warm_cache` handles leading-dash paths cleanly.
+        assert!(git.cherry_pick(&repo, "--abort").is_err());
+        assert!(git.cherry_pick_no_commit(&repo, "-n").is_err());
+        assert!(git.reset_hard(&repo, "--hard").is_err());
+        assert!(git.create_branch(&repo, "ok", "-bad").is_err());
+        assert!(git.checkout_branch(&repo, "ok", "-bad").is_err());
+
+        let dash_src = tmp.path().join("-dash-cache");
+        let dash_dst = tmp.path().join("dest/-dash-cache");
+        std::fs::create_dir_all(&dash_src).unwrap();
+        std::fs::write(dash_src.join("a.bin"), "ok").unwrap();
+        assert_eq!(
+            HermeticGit::link_warm_cache(&dash_src, &dash_dst).unwrap(),
+            1
+        );
+        assert!(dash_dst.join("a.bin").is_file());
     }
 }

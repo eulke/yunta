@@ -2360,6 +2360,9 @@ pub const KNOWN_CREDENTIAL_FILES: &[&str] = &[
     ".cargo/credentials",
     ".cargo/credentials.toml",
     ".git-credentials",
+    ".gradle/gradle.properties",
+    ".m2/settings.xml",
+    ".m2/settings-security.xml",
     ".netrc",
     ".npmrc",
     ".pypirc",
@@ -2378,6 +2381,15 @@ pub const KNOWN_PROJECT_TOOLCHAIN_READ_DIRS: &[&str] = &[
     ".bun",
     ".asdf",
     ".local/share/mise",
+    "go",
+    ".npm",
+    ".pnpm-store",
+    ".cache/uv",
+    ".cache/pip",
+    ".local/bin",
+    ".m2",
+    ".gradle",
+    ".rbenv",
 ];
 
 fn normalize_home_relative_segments(raw: &str) -> Option<String> {

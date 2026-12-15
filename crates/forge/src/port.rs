@@ -101,6 +101,16 @@ pub trait ForgePort: Send + Sync {
 
     fn publish_commit_check(&self, number: u64, spec: &CommitCheckSpec) -> Result<(), ForgeError>;
 
+    /// Resolves the repository's default base branch (for example `main` or `master`).
+    fn default_branch(&self) -> Result<String, ForgeError> {
+        Ok("main".to_string())
+    }
+
+    /// Gracefully stops any background forge worker thread.
+    ///
+    /// Callers on async runtimes should invoke this inside `spawn_blocking` during shutdown.
+    fn shutdown_blocking(&self) {}
+
     /// Updates the PR branch against `target_branch` via the forge API and returns the new synced head SHA.
     fn sync_pr_branch(&self, number: u64, _target_branch: &str) -> Result<String, ForgeError> {
         let pr = self.get_pull_request(number)?;
@@ -209,6 +219,10 @@ impl ForgePort for UnconfiguredForge {
         Err(self.err())
     }
 
+    fn default_branch(&self) -> Result<String, ForgeError> {
+        Err(self.err())
+    }
+
     fn sync_pr_branch(&self, _number: u64, _target_branch: &str) -> Result<String, ForgeError> {
         Err(self.err())
     }
@@ -233,6 +247,7 @@ struct InMemoryForgeState {
     next_number: u64,
     sync_seq: u64,
     direct_push_count: u64,
+    default_branch: Option<String>,
     branch_heads: BTreeMap<String, String>,
     pr_synced_base: BTreeMap<u64, String>,
     prs: BTreeMap<u64, PullRequestRecord>,
@@ -245,6 +260,13 @@ impl InMemoryForge {
     /// Creates an empty [`InMemoryForge`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Configures the repository default branch reported by [`ForgePort::default_branch`].
+    pub fn set_default_branch(&self, branch: impl Into<String>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.default_branch = Some(branch.into());
+        }
     }
 
     /// Seeds a pull request record directly under `record.number` for deterministic bridge/sync tests.
@@ -412,6 +434,17 @@ impl ForgePort for InMemoryForge {
             entries.push(spec.clone());
         }
         Ok(())
+    }
+
+    fn default_branch(&self) -> Result<String, ForgeError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| ForgeError::Transport("poisoned lock".to_string()))?;
+        Ok(guard
+            .default_branch
+            .clone()
+            .unwrap_or_else(|| "main".to_string()))
     }
 
     fn sync_pr_branch(&self, number: u64, target_branch: &str) -> Result<String, ForgeError> {

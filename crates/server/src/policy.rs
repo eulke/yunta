@@ -101,6 +101,9 @@ struct PolicyInner {
     /// In-memory fallback spend buckets keyed by `(project_id, bucket_kind, bucket_key)` when no durable store is attached.
     spend_buckets: BTreeMap<(String, String, String), u64>,
     rate_limiter: Option<PolicyRateLimiter>,
+    /// Deferred `(data_dir, seed)` persisted atomically as `<data_dir>/signing.key` (`0600`)
+    /// the first time `save_policy` writes a durable `policy_state` bundle.
+    pending_key_persist: Option<(PathBuf, [u8; SIGNING_SEED_BYTES])>,
 }
 
 /// Typed classification of errors encountered when verifying or attaching a persisted
@@ -239,6 +242,29 @@ impl PolicyManager {
         Ok(seed_opt.map(derive_keypair_from_seed))
     }
 
+    /// Loads an existing signing keypair when configured or present on disk, otherwise creates
+    /// an ephemeral OS-random Ed25519 keypair in memory without writing `<data_dir>/signing.key`.
+    ///
+    /// Keeps local solo data directories free of an unused `signing.key` while preserving
+    /// gateway token signing and JWKS. The first [`PolicyManager::save_policy`] call persists
+    /// `<data_dir>/signing.key` (`0600` on Unix) atomically before writing `policy_state`.
+    pub fn load_or_ephemeral(data_dir: &Path) -> Result<Self, ProtocolError> {
+        if let Some(kp) = Self::load_existing_keypair(data_dir)? {
+            return Ok(Self::from_keypair(kp));
+        }
+        let seed = random_signing_seed()?;
+        let keypair = derive_keypair_from_seed(seed);
+        let inner = PolicyInner {
+            pending_key_persist: Some((data_dir.to_path_buf(), seed)),
+            ..PolicyInner::default()
+        };
+        Ok(Self {
+            keypair,
+            inner: Mutex::new(inner),
+            step_network_calls: AtomicU64::new(0),
+        })
+    }
+
     /// Loads the server Ed25519 signing keypair from environment configuration or `<data_dir>/signing.key`,
     /// generating and persisting a fresh cryptographically random key (`0600` on Unix) when absent.
     ///
@@ -319,6 +345,10 @@ impl PolicyManager {
         let bundle_json = serde_json::to_string(&bundle)
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
+        if let Some((ref data_dir, seed)) = guard.pending_key_persist {
+            persist_ephemeral_signing_seed(data_dir, seed)?;
+            guard.pending_key_persist = None;
+        }
         if let Some(ref db) = guard.store {
             db.save_policy_bundle_json(&bundle_json, now_ms)
                 .map_err(store_err)?;
@@ -910,6 +940,47 @@ fn load_from_file_or_data_dir(data_dir: &Path) -> Result<[u8; SIGNING_SEED_BYTES
     }
 }
 
+fn persist_ephemeral_signing_seed(
+    data_dir: &Path,
+    seed: [u8; SIGNING_SEED_BYTES],
+) -> Result<(), ProtocolError> {
+    let key_path = data_dir.join(SIGNING_KEY_FILENAME);
+    std::fs::create_dir_all(data_dir).map_err(|err| {
+        ProtocolError::new(
+            ErrorCode::Internal,
+            Some("signing_key_io"),
+            format!(
+                "cannot create data directory `{}` for signing key: {err}",
+                data_dir.display()
+            ),
+        )
+    })?;
+    let encoded = format!("{}\n", const_hex::encode(seed));
+    match write_signing_key_atomic(data_dir, &key_path, encoded.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let existing = read_persisted_signing_key(&key_path)?;
+            if existing == seed {
+                Ok(())
+            } else {
+                Err(ProtocolError::new(
+                    ErrorCode::Conflict,
+                    Some("signing_key_conflict"),
+                    format!(
+                        "signing key `{}` already exists with a different key; restart the daemon before saving policy",
+                        key_path.display()
+                    ),
+                ))
+            }
+        }
+        Err(err) => Err(ProtocolError::new(
+            ErrorCode::Internal,
+            Some("signing_key_io"),
+            format!("cannot write signing key `{}`: {err}", key_path.display()),
+        )),
+    }
+}
+
 fn read_persisted_signing_key(key_path: &Path) -> Result<[u8; SIGNING_SEED_BYTES], ProtocolError> {
     let text = std::fs::read_to_string(key_path).map_err(|err| {
         ProtocolError::new(
@@ -1061,6 +1132,72 @@ mod tests {
                 .rule
                 .as_deref(),
             Some("rate_limited")
+        );
+    }
+
+    #[test]
+    fn load_or_ephemeral_defers_signing_key_until_policy_save_and_preserves_recovery() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let key_path = data_dir.join(SIGNING_KEY_FILENAME);
+
+        // 1. Ephemeral startup writes ZERO signing.key on disk while still providing an Ed25519 keypair.
+        let pm = PolicyManager::load_or_ephemeral(&data_dir).unwrap();
+        assert!(
+            !key_path.exists(),
+            "load_or_ephemeral must not create signing.key on disk before policy.save"
+        );
+        let pub_bytes = pm.keypair().public_key_bytes();
+        let kid = pm.keypair().key_id().to_string();
+
+        let store = Arc::new(ControlStore::open_sqlite(data_dir.join("yunta.db")).unwrap());
+        pm.attach_store(Arc::clone(&store)).unwrap();
+        assert!(
+            !key_path.exists(),
+            "attaching store with no policy_state must not create signing.key"
+        );
+
+        // 2. Saving a policy lazily persists signing.key (0600) matching the ephemeral keypair.
+        let policy = OrgPolicy {
+            rate_limit_per_minute: Some(30),
+            ..Default::default()
+        };
+        pm.save_policy(policy, 10_000, None, false).unwrap();
+        assert!(
+            key_path.is_file(),
+            "policy.save must lazily persist signing.key"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "lazily persisted signing.key must be 0600");
+        }
+
+        // 3. Subsequent restart loads the persisted signing.key and verifies persisted policy_state.
+        let reloaded = PolicyManager::load_or_ephemeral(&data_dir).unwrap();
+        assert_eq!(reloaded.keypair().public_key_bytes(), pub_bytes);
+        assert_eq!(reloaded.keypair().key_id(), kid);
+        reloaded.attach_store(Arc::clone(&store)).unwrap();
+        assert!(reloaded.active_policy().is_some());
+
+        // 4. Deleting signing.key while policy_state exists still triggers PolicyAttachError::KeyMismatch.
+        std::fs::remove_file(&key_path).unwrap();
+        let existing_kp = PolicyManager::load_existing_keypair(&data_dir).unwrap();
+        assert!(existing_kp.is_none());
+        let bundle_json = store.load_policy_bundle_json().unwrap();
+        let attach_err =
+            inspect_persisted_policy_bundle(bundle_json.as_deref(), existing_kp.as_ref())
+                .unwrap_err();
+        assert!(
+            matches!(
+                attach_err,
+                PolicyAttachError::KeyMismatch {
+                    local_key_id: None,
+                    ..
+                }
+            ),
+            "missing signing.key with persisted policy_state must yield KeyMismatch, got {attach_err:?}"
         );
     }
 }

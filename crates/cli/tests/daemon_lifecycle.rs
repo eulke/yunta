@@ -1245,3 +1245,48 @@ fn daemon_install_json_server_refusal_and_listen_lock_conflict_contract() {
         String::from_utf8_lossy(&out_pg.stderr)
     );
 }
+
+#[tokio::test]
+async fn solo_local_daemon_start_defers_signing_key_on_disk() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let data = home.join(".yunta/data");
+    std::fs::create_dir_all(&home).unwrap();
+    let sock = tmp.path().join("solo.sock");
+    let _cleanup = DaemonCleanupGuard {
+        socket: sock.clone(),
+        home: home.clone(),
+    };
+    let bin = yunta_bin();
+
+    let mut child = Command::new(&bin)
+        .current_dir(&home)
+        .env("HOME", &home)
+        .env_remove("YUNTA_SIGNING_KEY")
+        .env_remove("YUNTA_SIGNING_KEY_FILE")
+        .args(["--socket", &sock.to_string_lossy(), "daemon", "start"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn solo daemon");
+
+    wait_for_daemon_ready(&sock, &mut child, "solo-signing-key-defer").await;
+
+    let tx = SocketRpcTransport::new(sock.clone(), Surface::Cli, false).with_quiet_notices(true);
+    let _status = tx
+        .invoke(Method::DaemonStatus, json!({}))
+        .await
+        .expect("solo daemon status");
+    assert!(
+        data.join("yunta.db").is_file(),
+        "solo daemon must initialize yunta.db"
+    );
+    assert!(
+        !data.join("signing.key").exists(),
+        "pure local solo daemon start must not write signing.key on disk before policy.save"
+    );
+
+    let _ = tx.invoke(Method::DaemonStop, json!({})).await;
+    let status = child.wait().expect("wait for solo daemon exit");
+    assert!(status.success(), "solo daemon must exit cleanly: {status}");
+}

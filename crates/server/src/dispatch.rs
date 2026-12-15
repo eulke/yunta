@@ -616,6 +616,25 @@ impl Dispatcher {
         self.is_remote_server.load(Ordering::Acquire)
     }
 
+    /// Gracefully shuts down all live sessions, Compose/K8s environments, forge workers,
+    /// and SQLite WAL across the default engine and all cached peer/local-root engines.
+    pub async fn shutdown_async(&self) {
+        let mut engines: Vec<Arc<yunta_engine::engine::Engine>> = vec![Arc::clone(&self.engine)];
+        if let Ok(mut map) = self.project_engines.lock() {
+            engines.extend(std::mem::take(&mut *map).into_values());
+        }
+        if let Ok(mut map) = self.local_root_engines.lock() {
+            engines.extend(std::mem::take(&mut *map).into_values());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for eng in engines {
+            let ptr = Arc::as_ptr(&eng) as usize;
+            if seen.insert(ptr) {
+                eng.shutdown_async().await;
+            }
+        }
+    }
+
     /// Attaches the live model-gateway session token hook to the engine using `server_base_url`
     /// (for example `https://yunta.internal:8443`). When the included model gateway is enabled and
     /// its configured upstream path matches the session's provider protocol, every newly opened
@@ -1670,7 +1689,7 @@ impl Dispatcher {
                         ),
                     ));
                 }
-                if let Some(ref raw_root) = p.project_root {
+                let validated_local_root = if let Some(ref raw_root) = p.project_root {
                     if auth.remote || !allow_local_project_root {
                         return Err(ProtocolError::new(
                             ErrorCode::Forbidden,
@@ -1678,20 +1697,59 @@ impl Dispatcher {
                             "initialize `project_root` is accepted strictly on local Unix socket connections",
                         ));
                     }
-                    drop(self.validate_local_project_root(raw_root)?);
-                }
+                    Some(self.validate_local_project_root(raw_root)?)
+                } else {
+                    None
+                };
                 let active_policy = self.policy.active_policy();
+                let is_team_or_remote =
+                    self.is_remote_mode() || self.engine.store_arc().is_postgres();
                 let mut capabilities = vec![
-                    Capability::Remote,
                     Capability::Web,
                     Capability::Schedules,
                     Capability::Webhooks,
                     Capability::Knowledge,
-                    Capability::MergeQueue,
                     Capability::Environments,
-                    Capability::Cluster,
-                    Capability::Initiatives,
                 ];
+                if is_team_or_remote {
+                    capabilities.push(Capability::Remote);
+                    capabilities.push(Capability::Cluster);
+                    capabilities.push(Capability::MergeQueue);
+                    capabilities.push(Capability::Initiatives);
+                } else {
+                    let default_mq = yunta_domain::merge_queue::MergeQueueConfig::default();
+                    let local_mq_configured = self
+                        .engine
+                        .effective_merge_queue_config()
+                        .is_ok_and(|cfg| cfg != default_mq)
+                        || validated_local_root.as_ref().is_some_and(|ctx| match ctx {
+                            LocalProjectContext::Bound(root) => {
+                                yunta_engine::engine::load_effective_config(
+                                    root,
+                                    self.engine.person_root(),
+                                )
+                                .merge_queue
+                                    != default_mq
+                            }
+                            LocalProjectContext::Unregistered(_) => false,
+                        })
+                        || self
+                            .engine
+                            .store_arc()
+                            .list_merge_queue_items(None)
+                            .is_ok_and(|items| !items.is_empty());
+                    if local_mq_configured {
+                        capabilities.push(Capability::MergeQueue);
+                    }
+                    let has_initiatives = self
+                        .engine
+                        .store_arc()
+                        .list_initiatives()
+                        .is_ok_and(|items| !items.is_empty());
+                    if has_initiatives {
+                        capabilities.push(Capability::Initiatives);
+                    }
+                }
                 if active_policy.as_ref().is_none_or(|p| p.metrics_allowed) {
                     capabilities.push(Capability::Metrics);
                 }
@@ -4758,12 +4816,33 @@ impl Dispatcher {
                     ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string())
                 })?
         } else {
+            let base_branch = target_engine
+                .forge()
+                .default_branch()
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let cfg = target_engine.load_config();
+                    target_engine
+                        .workspace()
+                        .git()
+                        .default_remote_branch(target_engine.project_root(), &cfg.forge.remote)
+                })
+                .unwrap_or_else(|| {
+                    let cfg_base = target_engine.load_config().project_base;
+                    if cfg_base.trim().is_empty() {
+                        "main".to_string()
+                    } else {
+                        cfg_base
+                    }
+                });
             let opened = target_engine
                 .forge()
                 .open_pull_request(
                     &PullRequestSpec {
                         head_branch: branch.clone(),
-                        base_branch: "main".to_string(),
+                        base_branch,
                         title,
                         body,
                         draft: true,

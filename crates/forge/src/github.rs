@@ -11,7 +11,7 @@
 //! `PUT /merge` and `PUT /update-branch`, commit verification check publishing,
 //! branch sync, and strict SHA-verified merges.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -49,8 +49,11 @@ const GITHUB_STATUS_DESC_MAX_CHARS: usize = 140;
 /// Upper bound on cached per-URL ETag entries kept in memory per forge client.
 const MAX_CACHED_PAGES: usize = 512;
 
-/// Upper bound on GitHub pagination hops when fetching pull-request reviews.
-const MAX_REVIEW_PAGES: usize = 50;
+/// Upper bound on GitHub pagination hops when fetching pull-request reviews (20,000 reviews at 100/page).
+const MAX_REVIEW_PAGES: usize = 200;
+
+/// Maximum GitHub REST response body size in bytes buffered in memory to prevent unbounded allocation.
+const MAX_GITHUB_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Configuration for [`GitHubForge`].
 #[derive(Debug, Clone)]
@@ -223,6 +226,9 @@ enum ForgeCommand {
         expected_head_sha: String,
         reply: std_mpsc::SyncSender<Result<String, ForgeError>>,
     },
+    DefaultBranch {
+        reply: std_mpsc::SyncSender<Result<String, ForgeError>>,
+    },
 }
 
 struct GitHubForgeInner {
@@ -230,17 +236,29 @@ struct GitHubForgeInner {
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
-impl Drop for GitHubForgeInner {
-    fn drop(&mut self) {
+impl GitHubForgeInner {
+    fn close_channel(&self) {
         if let Ok(mut tx) = self.tx.lock() {
             tx.take();
         }
+    }
+
+    fn shutdown_blocking(&self) {
+        self.close_channel();
         if let Ok(mut handle) = self.worker.lock() {
             if let Some(join) = handle.take() {
-                // best-effort: join the lightweight HTTP worker on drop.
+                // best-effort: join the background HTTP worker outside Tokio runtime drop paths.
                 let _ = join.join();
             }
         }
+    }
+}
+
+impl Drop for GitHubForgeInner {
+    fn drop(&mut self) {
+        // Close the command channel without blocking the dropping thread (which may be a Tokio worker).
+        // The worker thread observes `rx.recv() == None` and exits cleanly on its own.
+        self.close_channel();
     }
 }
 
@@ -286,8 +304,11 @@ impl GitHubForge {
             ))
         })?;
 
+        // Never follow HTTP redirects automatically so `Authorization: Bearer ...` cannot leak
+        // to an untrusted redirect target.
         let client = Client::builder()
             .default_headers(default_headers)
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(config.timeout)
             .build()
             .map_err(|e| ForgeError::Transport(format!("cannot build GitHub HTTP client: {e}")))?;
@@ -308,6 +329,7 @@ impl GitHubForge {
                         api_base,
                         config,
                         cache: PerUrlEtagCache::default(),
+                        repo_info: None,
                     };
                     while let Some(cmd) = rx.recv().await {
                         match cmd {
@@ -381,6 +403,11 @@ impl GitHubForge {
                                 // best-effort: caller may have dropped its receiver after timeout.
                                 let _ = reply.send(res);
                             }
+                            ForgeCommand::DefaultBranch { reply } => {
+                                let res = runner.default_branch().await;
+                                // best-effort: caller may have dropped its receiver after timeout.
+                                let _ = reply.send(res);
+                            }
                         }
                     }
                 });
@@ -393,6 +420,13 @@ impl GitHubForge {
                 worker: Mutex::new(Some(worker)),
             }),
         })
+    }
+
+    /// Gracefully stops the dedicated GitHub HTTP worker thread without blocking an async executor.
+    pub async fn shutdown(&self) {
+        let inner = Arc::clone(&self.inner);
+        // best-effort: worker thread join during shutdown.
+        let _ = tokio::task::spawn_blocking(move || inner.shutdown_blocking()).await;
     }
 
     fn dispatch<T>(
@@ -468,6 +502,14 @@ impl ForgePort for GitHubForge {
         })
     }
 
+    fn default_branch(&self) -> Result<String, ForgeError> {
+        self.dispatch(|reply| ForgeCommand::DefaultBranch { reply })
+    }
+
+    fn shutdown_blocking(&self) {
+        self.inner.shutdown_blocking();
+    }
+
     fn sync_pr_branch(&self, number: u64, target_branch: &str) -> Result<String, ForgeError> {
         self.dispatch(|reply| ForgeCommand::SyncBranch {
             number,
@@ -500,6 +542,7 @@ struct AsyncGitHubClient {
     api_base: Url,
     config: GitHubForgeConfig,
     cache: PerUrlEtagCache,
+    repo_info: Option<GhRepoInfo>,
 }
 
 impl AsyncGitHubClient {
@@ -541,7 +584,7 @@ impl AsyncGitHubClient {
                     req = req.json(payload);
                 }
 
-                let resp = match req.send().await {
+                let mut resp = match req.send().await {
                     Ok(r) => r,
                     Err(err) => {
                         return Err(RetryAttemptError {
@@ -556,7 +599,34 @@ impl AsyncGitHubClient {
 
                 let status = resp.status();
                 let headers = resp.headers().clone();
-                let text = resp.text().await.unwrap_or_default();
+                let mut buf = Vec::new();
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if buf.len().saturating_add(chunk.len()) > MAX_GITHUB_RESPONSE_BYTES {
+                                return Err(RetryAttemptError {
+                                    retryable: false,
+                                    retry_after_ms: None,
+                                    outcome: Err(ForgeError::Transport(format!(
+                                        "GitHub HTTP response from `{url}` exceeded {MAX_GITHUB_RESPONSE_BYTES} bytes"
+                                    ))),
+                                });
+                            }
+                            buf.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            return Err(RetryAttemptError {
+                                retryable: policy == RetryPolicy::IdempotentRead,
+                                retry_after_ms: None,
+                                outcome: Err(ForgeError::Transport(format!(
+                                    "GitHub HTTP response body read from `{url}` failed: {err}"
+                                ))),
+                            });
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf).into_owned();
 
                 let rate_limited = is_github_rate_limited(status, &headers, &text);
                 let retryable = match policy {
@@ -751,14 +821,33 @@ impl AsyncGitHubClient {
 
     /// Fetches all pages of reviews for PR `#number`, caching and conditionally validating
     /// every page URL independently so updates on page 2+ are never masked by a `304` on page 1.
+    ///
+    /// Fails closed if pagination exceeds [`MAX_REVIEW_PAGES`] or cycles so later reviews are
+    /// never silently truncated.
     async fn fetch_reviews(&mut self, number: u64) -> Result<Vec<GhReview>, ForgeError> {
+        self.fetch_reviews_bounded(number, MAX_REVIEW_PAGES).await
+    }
+
+    async fn fetch_reviews_bounded(
+        &mut self,
+        number: u64,
+        max_pages: usize,
+    ) -> Result<Vec<GhReview>, ForgeError> {
         let mut all_reviews = Vec::new();
         let mut current_url = Some(self.repo_url(&format!("/pulls/{number}/reviews?per_page=100")));
+        let mut seen_urls = BTreeSet::new();
         let mut page = 0usize;
 
         while let Some(url) = current_url {
-            if page >= MAX_REVIEW_PAGES {
-                break;
+            if !seen_urls.insert(url.clone()) {
+                return Err(ForgeError::Transport(format!(
+                    "GitHub PR #{number} review pagination cycle detected at `{url}`"
+                )));
+            }
+            if page >= max_pages {
+                return Err(ForgeError::Transport(format!(
+                    "GitHub PR #{number} review pagination exceeded {max_pages} pages; refusing truncated review verdict"
+                )));
             }
             page += 1;
             let (body, next_url) = self.get_cached_page(&url, Some(number)).await?;
@@ -768,6 +857,37 @@ impl AsyncGitHubClient {
             current_url = next_url;
         }
         Ok(all_reviews)
+    }
+
+    async fn fetch_repo_info(&mut self) -> Result<GhRepoInfo, ForgeError> {
+        if let Some(info) = &self.repo_info {
+            return Ok(info.clone());
+        }
+        let url = self.repo_url("");
+        let (body, _) = self.get_cached_page(&url, None).await?;
+        let info: GhRepoInfo = serde_json::from_str(&body)
+            .map_err(|e| ForgeError::Transport(format!("invalid GitHub repository JSON: {e}")))?;
+        self.repo_info = Some(info.clone());
+        Ok(info)
+    }
+
+    async fn default_branch(&mut self) -> Result<String, ForgeError> {
+        let info = self.fetch_repo_info().await?;
+        let branch = info.default_branch.trim();
+        if branch.is_empty() {
+            return Err(ForgeError::Transport(
+                "GitHub repository metadata omitted default_branch".to_string(),
+            ));
+        }
+        Ok(branch.to_string())
+    }
+
+    async fn fetch_pr_head_sha(&mut self, number: u64) -> Result<String, ForgeError> {
+        let pr_url = self.repo_url(&format!("/pulls/{number}"));
+        let (body, _) = self.get_cached_page(&pr_url, Some(number)).await?;
+        let pr: GhPullRequest = serde_json::from_str(&body)
+            .map_err(|e| ForgeError::Transport(format!("invalid GitHub PR JSON: {e}")))?;
+        Ok(pr.head.sha)
     }
 
     async fn post_comment(&self, number: u64, body: &str) -> Result<(), ForgeError> {
@@ -880,11 +1000,15 @@ impl AsyncGitHubClient {
         const MAX_UPDATE_BRANCH_POLLS: u32 = 3;
 
         let pr_url = self.repo_url(&format!("/pulls/{number}"));
-        let prior_sha = self
+        let prior_sha = match self
             .cache
             .get(&pr_url)
             .and_then(|c| serde_json::from_str::<GhPullRequest>(&c.body).ok())
-            .map(|pr| pr.head.sha);
+            .map(|pr| pr.head.sha)
+        {
+            Some(sha) if !sha.is_empty() => Some(sha),
+            _ => Some(self.fetch_pr_head_sha(number).await?),
+        };
 
         let url = self.repo_url(&format!("/pulls/{number}/update-branch"));
         let (status, headers, text) = self
@@ -901,9 +1025,9 @@ impl AsyncGitHubClient {
         }
 
         // Invalidate cached ETag and fetch fresh PR head SHA; when GitHub returns 202 Accepted,
-        // wait briefly if the reported head SHA has not yet advanced past the cached SHA.
+        // poll until the reported head SHA advances past the pre-sync SHA or the poll cap elapses.
         self.cache.remove(&pr_url);
-        let mut refreshed = self.get_pull_request(number).await?;
+        let mut refreshed_sha = self.fetch_pr_head_sha(number).await?;
         if status == StatusCode::ACCEPTED {
             use backon::BackoffBuilder;
             let mut poll_backoff = ExponentialBuilder::default()
@@ -914,17 +1038,17 @@ impl AsyncGitHubClient {
                 .build();
             while prior_sha
                 .as_deref()
-                .is_some_and(|prev| refreshed.head_sha == prev)
+                .is_some_and(|prev| refreshed_sha == prev)
             {
                 let Some(delay) = poll_backoff.next() else {
                     break;
                 };
                 tokio::time::sleep(delay).await;
                 self.cache.remove(&pr_url);
-                refreshed = self.get_pull_request(number).await?;
+                refreshed_sha = self.fetch_pr_head_sha(number).await?;
             }
         }
-        Ok(refreshed.head_sha)
+        Ok(refreshed_sha)
     }
 
     async fn merge_pull_request_strict(
@@ -932,10 +1056,11 @@ impl AsyncGitHubClient {
         number: u64,
         expected_head_sha: &str,
     ) -> Result<String, ForgeError> {
+        let merge_method = select_merge_method(self.fetch_repo_info().await.ok().as_ref());
         let url = self.repo_url(&format!("/pulls/{number}/merge"));
         let payload = json!({
             "sha": expected_head_sha,
-            "merge_method": "merge",
+            "merge_method": merge_method,
         });
         // Non-idempotent state mutation: never automatically retry `PUT /merge`.
         let (status, headers, text) = self
@@ -950,6 +1075,33 @@ impl AsyncGitHubClient {
             return Ok(parsed.sha);
         }
         Err(map_github_error(status, &headers, &text, Some(number)))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GhRepoInfo {
+    #[serde(default)]
+    default_branch: String,
+    #[serde(default)]
+    allow_merge_commit: Option<bool>,
+    #[serde(default)]
+    allow_squash_merge: Option<bool>,
+    #[serde(default)]
+    allow_rebase_merge: Option<bool>,
+}
+
+fn select_merge_method(info: Option<&GhRepoInfo>) -> &'static str {
+    let Some(repo) = info else {
+        return "merge";
+    };
+    if repo.allow_merge_commit != Some(false) {
+        "merge"
+    } else if repo.allow_squash_merge == Some(true) {
+        "squash"
+    } else if repo.allow_rebase_merge == Some(true) {
+        "rebase"
+    } else {
+        "merge"
     }
 }
 
@@ -1001,7 +1153,7 @@ struct GhMergeResponse {
 
 impl GhPullRequest {
     fn into_record(self, reviews: &[GhReview]) -> PullRequestRecord {
-        let state = derive_pr_state(&self.state, self.merged, reviews);
+        let state = derive_pr_state(&self.state, self.merged, self.draft, reviews);
         PullRequestRecord {
             number: self.number,
             url: self.html_url,
@@ -1016,7 +1168,12 @@ impl GhPullRequest {
     }
 }
 
-fn derive_pr_state(state: &str, merged: bool, reviews: &[GhReview]) -> PullRequestState {
+fn derive_pr_state(
+    state: &str,
+    merged: bool,
+    draft: bool,
+    reviews: &[GhReview],
+) -> PullRequestState {
     if merged {
         return PullRequestState::Merged;
     }
@@ -1047,7 +1204,8 @@ fn derive_pr_state(state: &str, merged: bool, reviews: &[GhReview]) -> PullReque
     {
         return PullRequestState::ChangesRequested;
     }
-    if latest_by_reviewer.values().any(|s| *s == "APPROVED") {
+    // A draft pull request cannot satisfy approval gates until marked ready for review.
+    if !draft && latest_by_reviewer.values().any(|s| *s == "APPROVED") {
         return PullRequestState::Approved;
     }
     PullRequestState::Open
@@ -1167,6 +1325,12 @@ fn map_github_error(
         .ok()
         .and_then(|v| v.get("message").and_then(Value::as_str).map(String::from))
         .unwrap_or_else(|| body.trim().to_string());
+    if status.is_redirection() {
+        return ForgeError::Transport(format!(
+            "GitHub HTTP {} redirect refused to prevent credential leakage",
+            status.as_u16()
+        ));
+    }
     if status == StatusCode::FORBIDDEN && is_github_rate_limited(status, headers, body) {
         return ForgeError::Transport(format!("GitHub HTTP 403 rate limited: {msg}"));
     }
@@ -1230,7 +1394,7 @@ mod tests {
             }),
         };
         assert_eq!(
-            derive_pr_state("open", false, &[rev("alice", "CHANGES_REQUESTED")]),
+            derive_pr_state("open", false, false, &[rev("alice", "CHANGES_REQUESTED")]),
             PullRequestState::ChangesRequested
         );
         // Alice later approves -> clears her earlier request-changes.
@@ -1238,18 +1402,61 @@ mod tests {
             derive_pr_state(
                 "open",
                 false,
+                false,
                 &[rev("alice", "CHANGES_REQUESTED"), rev("alice", "APPROVED"),]
             ),
             PullRequestState::Approved
         );
-        // Merged wins over closed.
+        // Draft PR with approval review stays Open (never satisfies approval gates while draft).
         assert_eq!(
-            derive_pr_state("closed", true, &[]),
+            derive_pr_state("open", false, true, &[rev("alice", "APPROVED")]),
+            PullRequestState::Open
+        );
+        // Draft PR with requested changes still surfaces ChangesRequested.
+        assert_eq!(
+            derive_pr_state("open", false, true, &[rev("alice", "CHANGES_REQUESTED")]),
+            PullRequestState::ChangesRequested
+        );
+        // Merged wins over closed and draft.
+        assert_eq!(
+            derive_pr_state("closed", true, true, &[]),
             PullRequestState::Merged
         );
         assert_eq!(
-            derive_pr_state("closed", false, &[]),
+            derive_pr_state("closed", false, true, &[]),
             PullRequestState::Closed
+        );
+    }
+
+    #[test]
+    fn select_merge_method_respects_repository_capabilities() {
+        assert_eq!(select_merge_method(None), "merge");
+        assert_eq!(
+            select_merge_method(Some(&GhRepoInfo {
+                default_branch: "trunk".into(),
+                allow_merge_commit: Some(false),
+                allow_squash_merge: Some(true),
+                allow_rebase_merge: Some(false),
+            })),
+            "squash"
+        );
+        assert_eq!(
+            select_merge_method(Some(&GhRepoInfo {
+                default_branch: "main".into(),
+                allow_merge_commit: Some(false),
+                allow_squash_merge: Some(false),
+                allow_rebase_merge: Some(true),
+            })),
+            "rebase"
+        );
+        assert_eq!(
+            select_merge_method(Some(&GhRepoInfo {
+                default_branch: "main".into(),
+                allow_merge_commit: Some(true),
+                allow_squash_merge: Some(true),
+                allow_rebase_merge: Some(true),
+            })),
+            "merge"
         );
     }
 

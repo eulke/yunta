@@ -4,13 +4,18 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
+use yunta_domain::id::LeaseId;
 
 use crate::git::{HermeticGit, WorkspaceError};
-use crate::lease::LeaseTable;
+use crate::lease::{LeaseKind, LeaseTable, TreeLease};
+
+/// Monotonic lease sequence for judgment worktrees managed by [`WorkspaceManager`].
+static JUDGMENT_LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Audit summary of changes present in a worktree relative to its base commit.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,13 +26,15 @@ pub struct TreeAudit {
     pub touched_protected: Vec<String>,
 }
 
-/// Prepared clean judgment worktree with separate clone timing telemetry.
+/// Prepared clean judgment worktree with separate clone timing telemetry and an active
+/// [`TreeLease`] preventing concurrent [`WorkspaceManager::gc`] from deleting it while live.
 #[derive(Debug)]
 pub struct JudgmentTree {
     pub path: PathBuf,
     pub commit: String,
     pub clone_duration: Duration,
     pub cache_files_linked: usize,
+    _lease: Option<TreeLease>,
 }
 
 /// Summary returned by [`WorkspaceManager::gc`].
@@ -168,20 +175,37 @@ impl WorkspaceManager {
         }
     }
 
-    /// Resolves the base commit SHA for a run (`base_ref` or `"HEAD"`).
+    /// Resolves the base commit SHA for a run (`base_ref` or `"HEAD"`), returning an actionable
+    /// [`WorkspaceError::UnbornRepository`] when the repository has zero commits yet.
     pub fn resolve_base(&self, base_ref: Option<&str>) -> Result<String, WorkspaceError> {
-        if base_ref.is_none() || base_ref == Some("HEAD") {
+        let is_head = base_ref.is_none() || base_ref == Some("HEAD");
+        if is_head {
             if let Some(sha) = read_fast_git_head_cached(&self.repo_root, &self.head_cache) {
                 return Ok(sha);
             }
         }
-        self.git
+        match self
+            .git
             .rev_parse(&self.repo_root, base_ref.unwrap_or("HEAD"))
+        {
+            Ok(sha) => Ok(sha),
+            Err(err) => {
+                if is_head {
+                    if let Ok(Some(branch)) = self.git.current_branch(&self.repo_root) {
+                        return Err(WorkspaceError::UnbornRepository(format!(
+                            "unborn branch `{branch}`"
+                        )));
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Prepares a run worktree at `base_sha`. When `with_changes` is `true`, copies
-    /// uncommitted modified and untracked files from `repo_root` and records a clean
-    /// snapshot base commit inside the isolated worktree so the person's checkout stays untouched.
+    /// uncommitted modified and untracked files (preserving symlinks verbatim) from
+    /// `repo_root` and records a clean snapshot base commit inside the isolated worktree
+    /// so the person's checkout stays untouched.
     pub fn prepare_run_tree(
         &self,
         run_id: &str,
@@ -201,15 +225,45 @@ impl WorkspaceManager {
             for rel in modified.into_iter().chain(untracked) {
                 let src = self.repo_root.join(&rel);
                 let dst = tree_path.join(&rel);
-                if src.is_file() {
-                    if let Some(parent) = dst.parent() {
-                        std::fs::create_dir_all(parent)?;
+                match std::fs::symlink_metadata(&src) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let target = std::fs::read_link(&src)?;
+                        if let Some(parent) = dst.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        if std::fs::symlink_metadata(&dst).is_ok() {
+                            // best-effort: replace existing file or symlink before recreating link.
+                            let _ = std::fs::remove_file(&dst);
+                        }
+                        #[cfg(unix)]
+                        std::os::unix::fs::symlink(&target, &dst)?;
+                        #[cfg(not(unix))]
+                        {
+                            drop(target);
+                            if src.is_file() {
+                                std::fs::copy(&src, &dst)?;
+                            }
+                        }
                     }
-                    std::fs::copy(&src, &dst)?;
-                } else if !src.exists() && dst.exists() {
-                    // Propagate deletions from the caller's dirty working tree.
-                    // best-effort: mirror deleted file in worktree.
-                    let _ = std::fs::remove_file(&dst);
+                    Ok(meta) if meta.file_type().is_file() => {
+                        if let Some(parent) = dst.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        if std::fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_symlink())
+                        {
+                            // best-effort: unlink prior symlink at destination before copying file.
+                            let _ = std::fs::remove_file(&dst);
+                        }
+                        std::fs::copy(&src, &dst)?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if std::fs::symlink_metadata(&dst).is_ok() {
+                            // Propagate deletions of both regular files and symlinks from the caller's tree.
+                            // best-effort: mirror deleted file or symlink in worktree.
+                            let _ = std::fs::remove_file(&dst);
+                        }
+                    }
+                    Ok(_) | Err(_) => {}
                 }
             }
             if let Some(snap_sha) = self
@@ -314,11 +368,22 @@ impl WorkspaceManager {
                 linked = linked.saturating_add(HermeticGit::link_warm_cache(&canon_src, &dst)?);
             }
         }
+        let seq = JUDGMENT_LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let lease = self
+            .leases
+            .acquire(
+                tree_path.clone(),
+                LeaseId::from_parts(0, u128::from(seq)),
+                format!("judge:{safe}"),
+                LeaseKind::Exclusive,
+            )
+            .ok();
         Ok(JudgmentTree {
             path: tree_path,
             commit: commit.to_string(),
             clone_duration: t0.elapsed(),
             cache_files_linked: linked,
+            _lease: lease,
         })
     }
 
@@ -743,6 +808,16 @@ impl WorkspaceManager {
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_else(|| leaf_name.clone());
 
+            // Never delete a worktree currently protected by an active read or write lease
+            // (including live `judge-*` worktrees and running session trees).
+            if self.leases.active_count(&path) > 0 {
+                continue;
+            }
+            let judge_tokens: Vec<String> = if let Some(rest) = leaf_name.strip_prefix("judge-") {
+                rest.split('-').map(|s| s.to_ascii_uppercase()).collect()
+            } else {
+                Vec::new()
+            };
             let active = keep_runs.iter().any(|run| {
                 let short_prefix = run.get(..8).unwrap_or(run.as_str());
                 let short_suffix_10 = run
@@ -756,7 +831,21 @@ impl WorkspaceManager {
                     .unwrap_or(run.as_str());
                 let leaf_upper = leaf_name.to_ascii_uppercase();
                 let rel_upper = rel_str.to_ascii_uppercase();
-                leaf_name == format!("run-{run}")
+                let run_upper = run.to_ascii_uppercase();
+                let short_prefix_upper = short_prefix.to_ascii_uppercase();
+                let short_suffix_10_upper = short_suffix_10.to_ascii_uppercase();
+                let short_suffix_8_upper = short_suffix_8.to_ascii_uppercase();
+                let short_suffix_6_upper = short_suffix_6.to_ascii_uppercase();
+                let judge_active = !judge_tokens.is_empty()
+                    && judge_tokens.iter().any(|tok| {
+                        tok == &run_upper
+                            || tok == &short_prefix_upper
+                            || tok == &short_suffix_10_upper
+                            || tok == &short_suffix_8_upper
+                            || tok == &short_suffix_6_upper
+                    });
+                judge_active
+                    || leaf_name == format!("run-{run}")
                     || leaf_name.starts_with(&format!("run-{run}-"))
                     || leaf_name == *run
                     || leaf_name == short_prefix
@@ -775,8 +864,8 @@ impl WorkspaceManager {
             if active {
                 continue;
             }
-            // Never delete a dirty worktree containing uncommitted work.
-            if self.git.is_dirty(&path).unwrap_or(false) {
+            // Fail closed: never delete a dirty worktree or one whose git status cannot be verified.
+            if self.git.is_dirty(&path).unwrap_or(true) {
                 continue;
             }
             if !dry_run {
@@ -1539,5 +1628,103 @@ mod tests {
             jt.path.join("target-cache").join("cached.bin").is_file(),
             "valid relative non-symlink warm path must be linked"
         );
+    }
+
+    #[test]
+    fn gc_protects_live_judgment_trees_active_leases_and_fails_closed_on_dirty_errors() {
+        let (dir, repo) = init_temp_repo();
+        let wt_root = dir.path().join("wts");
+        let wm = WorkspaceManager::new(repo.clone(), wt_root.clone()).unwrap();
+        let head = wm.resolve_base(None).unwrap();
+
+        // 1. Live `JudgmentTree` holds an active lease so `gc` preserves it even with empty `keep_runs`.
+        let live_jt = wm
+            .prepare_judgment_tree_with_warm("01ARZ3NDEK-delivery-1", &head, &[], None)
+            .unwrap();
+        let live_path = live_jt.path.clone();
+
+        // 2. Unleased `judge-*` tree belonging to an active run in `keep_runs` is also preserved.
+        let keep_jt = wm
+            .prepare_judgment_tree_with_warm("proof-01KEEP99-2", &head, &[], None)
+            .unwrap();
+        let keep_path = keep_jt.path.clone();
+        drop(keep_jt);
+
+        // 3. Stale unleased `judge-*` tree for an inactive run IS eligible for GC once dropped.
+        let stale_jt = wm
+            .prepare_judgment_tree_with_warm("stale-inactive-3", &head, &[], None)
+            .unwrap();
+        let stale_path = stale_jt.path.clone();
+        drop(stale_jt);
+
+        // 4. Corrupt worktree where `is_dirty()` returns `Err` must fail closed (never deleted).
+        let broken_tree = wt_root.join("run-broken");
+        std::fs::create_dir_all(&broken_tree).unwrap();
+        std::fs::write(
+            broken_tree.join(".git"),
+            "gitdir: /nonexistent/broken/gitdir\n",
+        )
+        .unwrap();
+
+        let keep: BTreeSet<String> = ["01KEEP99".to_string()].into_iter().collect();
+        let report = wm.gc(&keep, false).unwrap();
+        assert!(live_path.exists(), "leased JudgmentTree must survive GC");
+        assert!(
+            keep_path.exists(),
+            "active run's judge-* worktree must survive GC"
+        );
+        assert!(
+            broken_tree.exists(),
+            "worktree whose is_dirty() errors must fail closed and survive GC"
+        );
+        assert!(
+            !stale_path.exists(),
+            "unleased inactive judge-* worktree should be garbage collected"
+        );
+        assert_eq!(report.removed_trees, vec![stale_path]);
+
+        drop(live_jt);
+        let report2 = wm.gc(&keep, false).unwrap();
+        assert!(!live_path.exists());
+        assert_eq!(report2.removed_trees, vec![live_path]);
+    }
+
+    #[test]
+    fn resolve_base_reports_unborn_repository_cleanly_and_with_changes_preserves_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty_repo = tmp.path().join("empty-repo");
+        std::fs::create_dir_all(&empty_repo).unwrap();
+        let wm_empty =
+            WorkspaceManager::new(empty_repo.clone(), tmp.path().join("empty-wts")).unwrap();
+        wm_empty
+            .git()
+            .run(&empty_repo, &["init", "-b", "main"])
+            .unwrap();
+        let err = wm_empty.resolve_base(None).unwrap_err();
+        assert!(
+            matches!(err, WorkspaceError::UnbornRepository(_)),
+            "zero-commit repo must return UnbornRepository, got {err:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            let (dir, repo) = init_temp_repo();
+            let wm = WorkspaceManager::new(repo.clone(), dir.path().join("wts")).unwrap();
+            let head = wm.resolve_base(None).unwrap();
+            std::fs::write(repo.join("real.txt"), "hello\n").unwrap();
+            std::os::unix::fs::symlink(Path::new("real.txt"), repo.join("link.txt")).unwrap();
+
+            let (run_tree, snap_sha) = wm.prepare_run_tree("sym-run", &head, true).unwrap();
+            assert_ne!(snap_sha, head);
+            let meta = std::fs::symlink_metadata(run_tree.join("link.txt")).unwrap();
+            assert!(
+                meta.file_type().is_symlink(),
+                "--with-changes must preserve symlinks instead of dereferencing"
+            );
+            assert_eq!(
+                std::fs::read_link(run_tree.join("link.txt")).unwrap(),
+                PathBuf::from("real.txt")
+            );
+        }
     }
 }

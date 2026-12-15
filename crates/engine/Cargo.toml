@@ -7,6 +7,10 @@ license.workspace = true
 publish = false
 description = "Core workflow execution engine: event-sourced run lifecycle, notes routing and round diffs, tasks integration, run-tool socket server, packs, workflow CAS save, and RunView/DecisionView projections."
 
+[features]
+default = []
+k8s = ["dep:k8s-openapi", "dep:kube"]
+
 [dependencies]
 const-hex.workspace = true
 directories.workspace = true
@@ -16,8 +20,8 @@ globset.workspace = true
 httpdate.workspace = true
 ipnet.workspace = true
 jiff.workspace = true
-k8s-openapi.workspace = true
-kube.workspace = true
+k8s-openapi = { workspace = true, optional = true }
+kube = { workspace = true, optional = true }
 prometheus-client.workspace = true
 reflink-copy.workspace = true
 regex = { workspace = true, features = ["perf", "unicode"] }

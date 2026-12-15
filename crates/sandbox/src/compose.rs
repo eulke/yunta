@@ -15,7 +15,7 @@ use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
 use bollard::models::{ContainerCreateBody, HostConfig, NetworkCreateRequest, PortBinding};
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, CreateImageOptionsBuilder, KillContainerOptionsBuilder,
-    RemoveContainerOptionsBuilder,
+    ListContainersOptions, ListNetworksOptions, RemoveContainerOptionsBuilder,
 };
 use bollard::{Docker, API_DEFAULT_VERSION};
 use bytesize::ByteSize;
@@ -435,6 +435,7 @@ impl ComposeEnvManager {
                     stack_id,
                     run_id,
                     spec,
+                    &self.state_root,
                     &env_dir,
                     bind_host_tcp,
                 )
@@ -576,6 +577,128 @@ impl ComposeEnvManager {
                 self.provision_async(&run_id, &spec, &allowed).await
             }
         }
+    }
+
+    /// Tears down every currently tracked active environment stack (used on graceful daemon shutdown).
+    pub async fn release_all_async(&self) -> Vec<TeardownReport> {
+        let stack_ids: Vec<String> = self
+            .active
+            .lock()
+            .map(|guard| guard.keys().cloned().collect())
+            .unwrap_or_default();
+        let mut reports = Vec::new();
+        for stack_id in stack_ids {
+            if let Ok(rep) = self.release_async(&stack_id).await {
+                reports.push(rep);
+            }
+        }
+        reports
+    }
+
+    /// Reaps orphaned Docker/Podman containers and networks carrying label `com.yunta.stack`
+    /// that do not belong to any currently active or reserving stack (for example left behind
+    /// after a daemon crash or `SIGKILL`), scoped to this manager's `state_root` (or unlabeled
+    /// stacks lacking `com.yunta.state_root`) so separate concurrent daemons on the same container
+    /// host never interfere with each other. Returns the number of reaped containers and networks.
+    pub async fn reap_orphaned_stacks_async(&self) -> usize {
+        let ComposeBackend::Bollard { ref endpoint } = self.backend() else {
+            return 0;
+        };
+        let Ok(docker) = connect_bollard(endpoint.as_deref()) else {
+            return 0;
+        };
+        let my_root = canonical_state_root_label(&self.state_root);
+        let live_stacks = self.live_or_reserving_stack_ids();
+        let mut filters: HashMap<String, Vec<String>> = HashMap::new();
+        filters.insert("label".to_string(), vec!["com.yunta.stack".to_string()]);
+
+        let mut reaped = 0usize;
+        if let Ok(containers) = docker
+            .list_containers(Some(ListContainersOptions {
+                all: true,
+                filters: Some(filters.clone()),
+                ..Default::default()
+            }))
+            .await
+        {
+            let candidates: Vec<(String, String)> = containers
+                .into_iter()
+                .filter_map(|c| {
+                    let labels = c.labels.as_ref()?;
+                    let stack_label = labels.get("com.yunta.stack")?;
+                    if let Some(owner_root) = labels.get("com.yunta.state_root") {
+                        if owner_root != &my_root {
+                            return None;
+                        }
+                    }
+                    if live_stacks.contains(stack_label) {
+                        return None;
+                    }
+                    Some((stack_label.clone(), c.id?))
+                })
+                .collect();
+            if !candidates.is_empty() {
+                // Re-check live stacks right before killing in case provisioning started concurrently.
+                let fresh_live = self.live_or_reserving_stack_ids();
+                let orphan_cids: Vec<String> = candidates
+                    .into_iter()
+                    .filter(|(stack_label, _)| !fresh_live.contains(stack_label))
+                    .map(|(_, cid)| cid)
+                    .collect();
+                if !orphan_cids.is_empty() {
+                    reaped = reaped.saturating_add(orphan_cids.len());
+                    cleanup_bollard_resources(
+                        &docker,
+                        orphan_cids.iter().map(String::as_str),
+                        None,
+                    )
+                    .await;
+                }
+            }
+        }
+
+        if let Ok(networks) = docker
+            .list_networks(Some(ListNetworksOptions {
+                filters: Some(filters),
+            }))
+            .await
+        {
+            let fresh_live = self.live_or_reserving_stack_ids();
+            for net in networks {
+                let Some(labels) = net.labels.as_ref() else {
+                    continue;
+                };
+                let Some(stack_label) = labels.get("com.yunta.stack") else {
+                    continue;
+                };
+                if let Some(owner_root) = labels.get("com.yunta.state_root") {
+                    if owner_root != &my_root {
+                        continue;
+                    }
+                }
+                if fresh_live.contains(stack_label) {
+                    continue;
+                }
+                let target = net.id.as_deref().or(net.name.as_deref());
+                if let Some(id_or_name) = target {
+                    if docker.remove_network(id_or_name).await.is_ok() {
+                        reaped = reaped.saturating_add(1);
+                    }
+                }
+            }
+        }
+        reaped
+    }
+
+    fn live_or_reserving_stack_ids(&self) -> std::collections::BTreeSet<String> {
+        let mut ids = std::collections::BTreeSet::new();
+        if let Ok(active) = self.active.lock() {
+            ids.extend(active.keys().cloned());
+        }
+        if let Ok(reserving) = self.reserving.lock() {
+            ids.extend(reserving.keys().cloned());
+        }
+        ids
     }
 
     /// Tears down every active stack whose `max_total_ttl` has elapsed.
@@ -764,22 +887,32 @@ struct BollardProvisioned {
     forwarder_tasks: Vec<JoinHandle<()>>,
 }
 
+fn canonical_state_root_label(state_root: &Path) -> String {
+    let canon = std::fs::canonicalize(state_root).unwrap_or_else(|_| state_root.to_path_buf());
+    yunta_domain::id::Digest::of_bytes(canon.to_string_lossy().as_bytes())
+        .as_str()
+        .to_string()
+}
+
 async fn provision_bollard_stack(
     endpoint: Option<&str>,
     stack_id: &str,
     run_id: &str,
     spec: &EnvironmentSpec,
+    state_root: &Path,
     env_dir: &Path,
     bind_host_tcp: bool,
 ) -> Result<BollardProvisioned, ComposeError> {
     let docker = connect_bollard(endpoint)?;
     let safe_stack = sanitize_oci_name(stack_id);
     let net_name = format!("yunta-net-{safe_stack}");
+    let state_root_label = canonical_state_root_label(state_root);
 
     let mut net_labels = HashMap::new();
     net_labels.insert("com.yunta.run".to_string(), run_id.to_string());
     net_labels.insert("com.yunta.env".to_string(), spec.name.clone());
     net_labels.insert("com.yunta.stack".to_string(), stack_id.to_string());
+    net_labels.insert("com.yunta.state_root".to_string(), state_root_label.clone());
 
     docker
         .create_network(NetworkCreateRequest {
@@ -819,6 +952,7 @@ async fn provision_bollard_stack(
             labels.insert("com.yunta.env".to_string(), spec.name.clone());
             labels.insert("com.yunta.stack".to_string(), stack_id.to_string());
             labels.insert("com.yunta.service".to_string(), svc_name.clone());
+            labels.insert("com.yunta.state_root".to_string(), state_root_label.clone());
 
             let env_list: Vec<String> = svc.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
             let nano_cpus = parse_nano_cpus(&svc.resources.cpu);
@@ -1510,5 +1644,49 @@ mod tests {
             "socket path `{}` must stay well under macOS 104-byte sun_path limit",
             sock.display()
         );
+    }
+
+    #[tokio::test]
+    async fn release_all_async_tears_down_every_active_stack_and_reaper_is_safe_on_in_memory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ComposeEnvManager::new(ComposeBackend::InMemory, tmp.path().to_path_buf(), 4);
+        let digest = "a".repeat(64);
+        let spec_for = |name: &str| {
+            let mut services = BTreeMap::new();
+            services.insert(
+                "db".to_string(),
+                yunta_domain::environment::EnvServiceSpec {
+                    image: format!("ghcr.io/org/db@sha256:{digest}"),
+                    port: 5432,
+                    env: BTreeMap::new(),
+                    readiness: None,
+                    resources: yunta_domain::environment::EnvServiceResources::default(),
+                },
+            );
+            EnvironmentSpec {
+                name: name.to_string(),
+                max_total_ttl_secs: yunta_domain::environment::DEFAULT_ENV_MAX_TTL_SECS,
+                reset_strategy: EnvResetStrategy::Recreate,
+                seed_command: None,
+                services,
+            }
+        };
+
+        let p1 = mgr
+            .provision_async("run-1", &spec_for("pg"), &["ghcr.io".to_string()])
+            .await
+            .unwrap();
+        let p2 = mgr
+            .provision_async("run-2", &spec_for("redis"), &["ghcr.io".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(mgr.active_count(), 2);
+        assert_eq!(mgr.reap_orphaned_stacks_async().await, 0);
+
+        let reports = mgr.release_all_async().await;
+        assert_eq!(reports.len(), 2);
+        assert_eq!(mgr.active_count(), 0);
+        assert!(!p1.compose_path.exists());
+        assert!(!p2.compose_path.exists());
     }
 }

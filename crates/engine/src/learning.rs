@@ -497,8 +497,9 @@ fn commit_learning_branch(
         // Push the branch if a configured remote exists.
         let remote = engine.load_config().forge.remote;
         if git.run(&wt_path, &["remote", "get-url", &remote]).is_ok() {
+            let remote_auth = engine.remote_git_auth();
             // best-effort: push learning proposal branch when configured remote is reachable.
-            let _ = git.push_branch(&wt_path, &remote, head_branch);
+            let _ = git.push_branch_with_auth(&wt_path, &remote, head_branch, true, &remote_auth);
         }
         Ok(sha)
     })();

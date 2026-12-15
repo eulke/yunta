@@ -34,6 +34,13 @@ struct ServerState {
     pr_head_sha: String,
     pr_state: String,
     pr_merged: bool,
+    pr_draft: bool,
+    redirect_pulls_to: Option<String>,
+    repo_info: Option<Value>,
+    last_merge_method: Option<String>,
+    delayed_sync_polls_remaining: usize,
+    delayed_sync_target_sha: Option<String>,
+    cyclic_review_link: bool,
     reviews: Vec<Value>,
     comments: Vec<String>,
     check_runs: Vec<Value>,
@@ -175,6 +182,17 @@ fn handle_req(
 
     let (route_path, query) = path.split_once('?').unwrap_or((path, ""));
     match (method, route_path) {
+        ("GET", "/repos/eulke/yunta") => {
+            if let Some(info) = &g.repo_info {
+                ("200 OK".to_string(), Vec::new(), info.to_string())
+            } else {
+                (
+                    "404 Not Found".to_string(),
+                    Vec::new(),
+                    json!({"message": "Not Found"}).to_string(),
+                )
+            }
+        }
         ("POST", "/repos/eulke/yunta/pulls") => {
             let head = body.get("head").and_then(Value::as_str).unwrap_or("feat");
             let base = body.get("base").and_then(Value::as_str).unwrap_or("main");
@@ -225,6 +243,22 @@ fn handle_req(
             )
         }
         ("GET", "/repos/eulke/yunta/pulls/42") => {
+            if let Some(loc) = g.redirect_pulls_to.clone() {
+                return (
+                    "302 Found".to_string(),
+                    vec![("Location".to_string(), loc)],
+                    String::new(),
+                );
+            }
+            if g.delayed_sync_polls_remaining > 0 {
+                g.delayed_sync_polls_remaining -= 1;
+                if g.delayed_sync_polls_remaining == 0 {
+                    if let Some(target_sha) = g.delayed_sync_target_sha.take() {
+                        g.pr_head_sha = target_sha;
+                        g.pr_etag = "\"pr-etag-delayed\"".to_string();
+                    }
+                }
+            }
             if headers.get("if-none-match").map(String::as_str) == Some(g.pr_etag.as_str()) {
                 g.not_modified_hits += 1;
                 return ("304 Not Modified".to_string(), Vec::new(), String::new());
@@ -236,7 +270,7 @@ fn handle_req(
                 "body": "Receipt",
                 "state": g.pr_state,
                 "merged": g.pr_merged,
-                "draft": false,
+                "draft": g.pr_draft,
                 "head": { "ref": "yunta/fix", "sha": g.pr_head_sha },
                 "base": { "ref": "main", "sha": "base000" }
             });
@@ -247,6 +281,20 @@ fn handle_req(
             )
         }
         ("GET", "/repos/eulke/yunta/pulls/42/reviews") => {
+            if g.cyclic_review_link {
+                let host = headers
+                    .get("host")
+                    .cloned()
+                    .unwrap_or_else(|| "127.0.0.1".to_string());
+                let self_link = format!(
+                    "<http://{host}/repos/eulke/yunta/pulls/42/reviews?per_page=100>; rel=\"next\""
+                );
+                return (
+                    "200 OK".to_string(),
+                    vec![("Link".to_string(), self_link)],
+                    Value::Array(g.reviews.clone()).to_string(),
+                );
+            }
             if query.contains("page=2") {
                 if !g.reviews_page2_etag.is_empty()
                     && headers.get("if-none-match").map(String::as_str)
@@ -337,8 +385,10 @@ fn handle_req(
                     json!({"message": "temporarily unavailable"}).to_string(),
                 );
             }
-            g.pr_head_sha = "sha-synced".to_string();
-            g.pr_etag = "\"pr-etag-2\"".to_string();
+            if g.delayed_sync_target_sha.is_none() {
+                g.pr_head_sha = "sha-synced".to_string();
+                g.pr_etag = "\"pr-etag-2\"".to_string();
+            }
             (
                 "202 Accepted".to_string(),
                 Vec::new(),
@@ -353,6 +403,10 @@ fn handle_req(
                     json!({"message": "temporarily unavailable"}).to_string(),
                 );
             }
+            g.last_merge_method = body
+                .get("merge_method")
+                .and_then(Value::as_str)
+                .map(String::from);
             let sha = body.get("sha").and_then(Value::as_str).unwrap_or("");
             if sha != g.pr_head_sha {
                 return (
@@ -587,5 +641,128 @@ async fn multipage_reviews_etag_secondary_403_http_date_and_non_retry_mutations(
     assert!(
         matches!(rate_err, ForgeError::Transport(ref msg) if msg.contains("rate limited")),
         "exhausted 403 rate limit must return ForgeError::Transport, got {rate_err:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn github_forge_hardening_redirects_merge_method_cold_sync_draft_pagination_and_shutdown() {
+    // 1. Secondary listener that MUST NEVER receive any forwarded Authorization header on 302.
+    let sink_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = sink_listener.local_addr().unwrap();
+    let sink_hits_bg = Arc::clone(&sink_hits);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = sink_listener.accept().await {
+            sink_hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await;
+        }
+    });
+
+    let state = Arc::new(Mutex::new(ServerState {
+        expected_token: "ghp_hardened_secret".to_string(),
+        pr_etag: "\"pr-hard-1\"".to_string(),
+        reviews_etag: "\"rev-hard-1\"".to_string(),
+        pr_head_sha: "sha-before-sync".to_string(),
+        pr_state: "open".to_string(),
+        pr_merged: false,
+        pr_draft: true,
+        redirect_pulls_to: Some(format!("http://{sink_addr}/steal")),
+        repo_info: Some(json!({
+            "default_branch": "trunk",
+            "allow_merge_commit": false,
+            "allow_squash_merge": true,
+            "allow_rebase_merge": false
+        })),
+        reviews: vec![json!({"state": "APPROVED", "user": { "login": "alice" }})],
+        ..ServerState::default()
+    }));
+    let base_url = spawn_fake_github(Arc::clone(&state)).await;
+
+    let forge = GitHubForge::new(
+        GitHubForgeConfig::new("eulke", "yunta", "ghp_hardened_secret")
+            .with_api_base_url(&base_url)
+            .with_retries(0, 5),
+    )
+    .unwrap();
+
+    // 1a. Redirect MUST be refused without following and without sending Authorization to sink.
+    let redir_err = forge.get_pull_request(42).unwrap_err();
+    assert!(
+        matches!(redir_err, ForgeError::Transport(ref msg) if msg.contains("redirect")),
+        "302 redirect must fail closed as Transport error, got {redir_err:?}"
+    );
+    assert_eq!(
+        sink_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "redirect target must never be contacted"
+    );
+    state.lock().unwrap().redirect_pulls_to = None;
+
+    // 2. Default branch resolves dynamically from repository metadata (`trunk`, not hardcoded `main`).
+    assert_eq!(forge.default_branch().unwrap(), "trunk");
+
+    // 3. Cold-cache `sync_pr_branch` fetches prior SHA first so 202 polling waits for the new SHA.
+    let cold_forge = GitHubForge::new(
+        GitHubForgeConfig::new("eulke", "yunta", "ghp_hardened_secret")
+            .with_api_base_url(&base_url)
+            .with_retries(0, 5),
+    )
+    .unwrap();
+    {
+        let mut g = state.lock().unwrap();
+        // 1st GET (pre-sync prior_sha) + 2nd GET (post-PUT still stale) + 3rd GET (advances SHA)
+        g.delayed_sync_polls_remaining = 3;
+        g.delayed_sync_target_sha = Some("sha-after-delayed-202".to_string());
+    }
+    let synced = cold_forge.sync_pr_branch(42, "trunk").unwrap();
+    assert_eq!(
+        synced, "sha-after-delayed-202",
+        "cold-cache sync_pr_branch must poll after 202 Accepted until head SHA advances"
+    );
+
+    // 4. Draft PR with APPROVED review MUST NOT resolve to PullRequestState::Approved.
+    let draft_pr = forge.get_pull_request(42).unwrap();
+    assert!(draft_pr.draft);
+    assert_eq!(
+        draft_pr.state,
+        PullRequestState::Open,
+        "draft PR must remain Open even with an APPROVED review"
+    );
+
+    // 5. Review pagination cycle fails closed instead of looping or silently truncating.
+    {
+        let mut g = state.lock().unwrap();
+        g.cyclic_review_link = true;
+        g.pr_draft = false;
+    }
+    let cycle_err = forge.get_pull_request(42).unwrap_err();
+    assert!(
+        matches!(cycle_err, ForgeError::Transport(ref msg) if msg.contains("cycle")),
+        "cyclic review pagination must fail closed, got {cycle_err:?}"
+    );
+    state.lock().unwrap().cyclic_review_link = false;
+
+    // 6. Squash-only repository selects `"squash"` instead of hardcoded `"merge"`.
+    let merge_sha = forge
+        .merge_pull_request_strict(42, "sha-after-delayed-202")
+        .unwrap();
+    assert_eq!(merge_sha, "merge-commit-999");
+    assert_eq!(
+        state.lock().unwrap().last_merge_method.as_deref(),
+        Some("squash"),
+        "squash-only repo must send merge_method=squash"
+    );
+
+    // 7. Async shutdown cleanly stops the worker thread and subsequent calls fail closed.
+    forge.shutdown().await;
+    cold_forge.shutdown().await;
+    assert!(
+        matches!(
+            forge.default_branch(),
+            Err(ForgeError::Transport(ref msg)) if msg.contains("shut down")
+        ),
+        "calls after async shutdown must fail closed"
     );
 }

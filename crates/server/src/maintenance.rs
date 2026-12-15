@@ -759,7 +759,7 @@ impl DaemonService {
         }
         if let Some(disp) = self.ready_dispatcher() {
             disp.audit().flush_async().await;
-            disp.engine().flush_storage();
+            disp.shutdown_async().await;
         }
     }
 
@@ -1467,7 +1467,7 @@ impl DaemonService {
 
         let (engine, dispatcher) = tokio::task::spawn_blocking(
             move || -> Result<(Arc<Engine>, Arc<Dispatcher>), ProtocolError> {
-                let policy_manager = Arc::new(PolicyManager::load_or_create(&data_dir)?);
+                let policy_manager = Arc::new(PolicyManager::load_or_ephemeral(&data_dir)?);
                 let store = ControlStore::open_sqlite(&db_path).map_err(store_error_to_protocol)?;
                 let blobs = BlobBackend::Local(
                     LocalBlobStore::open(data_dir.join("objects"))

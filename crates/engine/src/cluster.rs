@@ -1,28 +1,38 @@
 //! Active-Passive Control-Plane leader election (`pg_try_advisory_lock`),
-//! failover coordination, and Kubernetes ephemeral environment controller backed by
-//! typed `k8s-openapi` resources and the `kube` API client.
+//! failover coordination, and Kubernetes ephemeral environment controller.
+//!
+//! Live cluster API provisioning via `kube` and typed `k8s-openapi` resources is gated
+//! behind the opt-in `k8s` Cargo feature so local solo builds stay lean.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+#[cfg(feature = "k8s")]
+use std::time::Duration;
+use std::time::Instant;
 
+#[cfg(feature = "k8s")]
 use k8s_openapi::api::core::v1::{
     Capabilities, Container, ContainerPort, EnvVar, Namespace, Pod, PodSecurityContext, PodSpec,
     ResourceRequirements, SeccompProfile, SecurityContext, Service, ServicePort, ServiceSpec,
 };
+#[cfg(feature = "k8s")]
 use k8s_openapi::api::networking::v1::{NetworkPolicy, NetworkPolicySpec};
+#[cfg(feature = "k8s")]
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+#[cfg(feature = "k8s")]
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta};
+#[cfg(feature = "k8s")]
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+#[cfg(feature = "k8s")]
 use kube::api::{Api, DeleteParams, PostParams};
+#[cfg(feature = "k8s")]
 use kube::Client;
 use yunta_domain::cluster::{
     generate_k8s_environment_manifests, K8sEnvironmentManifests, LeaderLease, LeaderRole,
 };
-use yunta_domain::environment::{
-    validate_environment_spec, EnvValidationError, EnvironmentSpec,
-    DEFAULT_SERVICE_READINESS_TIMEOUT_SECS,
-};
+#[cfg(feature = "k8s")]
+use yunta_domain::environment::DEFAULT_SERVICE_READINESS_TIMEOUT_SECS;
+use yunta_domain::environment::{validate_environment_spec, EnvValidationError, EnvironmentSpec};
 use yunta_store::postgres::{
     PostgresConfig, PostgresLeaderElector, DEFAULT_LEADER_ADVISORY_LOCK_KEY,
 };
@@ -35,9 +45,11 @@ pub const POSTGRES_LEADER_ADVISORY_LOCK_KEY: i64 = DEFAULT_LEADER_ADVISORY_LOCK_
 pub const POSTGRES_TRY_LEADER_LOCK_SQL: &str = yunta_store::postgres::POSTGRES_TRY_LEADER_LOCK_SQL;
 
 /// Non-root UID assigned to ephemeral Kubernetes environment containers under `PodSecurity: restricted`.
+#[cfg(feature = "k8s")]
 const K8S_NON_ROOT_UID: i64 = 1000;
 
 /// Poll interval in milliseconds while waiting for an ephemeral Kubernetes `Pod` to report Ready.
+#[cfg(feature = "k8s")]
 const K8S_POD_READY_POLL_MS: u64 = 250;
 
 /// Shared leader election coordinator supporting both real PostgreSQL
@@ -241,6 +253,7 @@ impl LeaderElector {
 }
 
 /// Typed Kubernetes API resources constructed via `k8s-openapi` for one ephemeral environment.
+#[cfg(feature = "k8s")]
 #[derive(Debug, Clone)]
 pub struct TypedK8sResources {
     pub namespace: Namespace,
@@ -251,6 +264,7 @@ pub struct TypedK8sResources {
 
 /// Builds validated, `PodSecurity: restricted`, default-deny egress `k8s-openapi` objects
 /// (`Namespace`, `NetworkPolicy`, `Pod`, `Service`) with zero host paths or `docker.sock`.
+#[cfg(feature = "k8s")]
 pub fn build_typed_k8s_resources(
     run_id: &str,
     spec: &EnvironmentSpec,
@@ -412,13 +426,14 @@ pub struct ProvisionedK8sEnv {
 #[derive(Clone)]
 enum K8sEnvBackend {
     InMemory,
+    #[cfg(feature = "k8s")]
     Cluster(Client),
 }
 
 /// Kubernetes ephemeral environment controller enforcing registry/digest policy,
 /// `PodSecurity: restricted`, default-deny egress `NetworkPolicy`, and `parallel_environments`,
-/// backed by real `kube::Client` API calls when connected to a cluster (or deterministic
-/// in-memory typed manifest verification for offline tests).
+/// backed by real `kube::Client` API calls when built with the `k8s` feature and connected to a
+/// cluster (or deterministic in-memory manifest verification for offline tests).
 #[derive(Clone)]
 pub struct K8sEnvManager {
     backend: K8sEnvBackend,
@@ -430,10 +445,7 @@ pub struct K8sEnvManager {
 impl std::fmt::Debug for K8sEnvManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("K8sEnvManager")
-            .field(
-                "is_cluster",
-                &matches!(self.backend, K8sEnvBackend::Cluster(_)),
-            )
+            .field("is_cluster", &self.is_cluster_connected())
             .field("parallel_limit", &self.parallel_limit)
             .field("active_count", &self.active_count())
             .finish()
@@ -452,6 +464,7 @@ impl K8sEnvManager {
     }
 
     /// Creates a real cluster-connected [`K8sEnvManager`] using an explicit `kube::Client`.
+    #[cfg(feature = "k8s")]
     pub fn with_client(client: Client, parallel_limit: u32) -> Self {
         Self {
             backend: K8sEnvBackend::Cluster(client),
@@ -463,6 +476,7 @@ impl K8sEnvManager {
 
     /// Attempts to connect to Kubernetes from standard kubeconfig or in-cluster service account
     /// credentials via `kube::Client::try_default`.
+    #[cfg(feature = "k8s")]
     pub async fn try_from_kube_config(parallel_limit: u32) -> Result<Self, String> {
         let client = Client::try_default()
             .await
@@ -470,10 +484,23 @@ impl K8sEnvManager {
         Ok(Self::with_client(client, parallel_limit))
     }
 
+    /// Returns an actionable error when the binary was built without the optional `k8s` feature.
+    #[cfg(not(feature = "k8s"))]
+    pub async fn try_from_kube_config(_parallel_limit: u32) -> Result<Self, String> {
+        Err(
+            "Kubernetes cluster provisioning is disabled in this build; compile `yunta-engine` with the `k8s` feature enabled"
+                .to_string(),
+        )
+    }
+
     /// Returns `true` when connected to a live Kubernetes API server.
     #[must_use]
     pub fn is_cluster_connected(&self) -> bool {
-        matches!(self.backend, K8sEnvBackend::Cluster(_))
+        match &self.backend {
+            K8sEnvBackend::InMemory => false,
+            #[cfg(feature = "k8s")]
+            K8sEnvBackend::Cluster(_) => true,
+        }
     }
 
     /// Validates `spec` and provisions a `PodSecurity: restricted` namespace + default-deny egress
@@ -484,7 +511,8 @@ impl K8sEnvManager {
         spec: &EnvironmentSpec,
         allowed_registries: &[String],
     ) -> Result<ProvisionedK8sEnv, EnvValidationError> {
-        let (_resources, manifests) = build_typed_k8s_resources(run_id, spec, allowed_registries)?;
+        validate_environment_spec(spec, allowed_registries)?;
+        let manifests = generate_k8s_environment_manifests(run_id, spec, allowed_registries)?;
         let stack_id = format!("k8s__{run_id}__{}", spec.name);
         let Ok(mut guard) = self.active.lock() else {
             return Err(EnvValidationError::ParallelLimitExceeded(
@@ -526,8 +554,15 @@ impl K8sEnvManager {
         spec: &EnvironmentSpec,
         allowed_registries: &[String],
     ) -> Result<ProvisionedK8sEnv, String> {
+        #[cfg(feature = "k8s")]
         let (resources, manifests) = build_typed_k8s_resources(run_id, spec, allowed_registries)
             .map_err(|e| e.to_string())?;
+        #[cfg(not(feature = "k8s"))]
+        let manifests = {
+            validate_environment_spec(spec, allowed_registries).map_err(|e| e.to_string())?;
+            generate_k8s_environment_manifests(run_id, spec, allowed_registries)
+                .map_err(|e| e.to_string())?
+        };
         let stack_id = format!("k8s__{run_id}__{}", spec.name);
         struct K8sReservingGuard {
             reserving: Arc<Mutex<BTreeSet<String>>>,
@@ -581,6 +616,7 @@ impl K8sEnvManager {
         };
 
         let apply_all: Result<(), String> = async {
+            #[cfg(feature = "k8s")]
             if let K8sEnvBackend::Cluster(ref client) = self.backend {
                 let ns_name = manifests.namespace.clone();
                 let pp = PostParams::default();
@@ -678,6 +714,7 @@ impl K8sEnvManager {
                 .remove(stack_id)
                 .ok_or_else(|| format!("k8s environment `{stack_id}` not found"))?
         };
+        #[cfg(feature = "k8s")]
         if let K8sEnvBackend::Cluster(ref client) = self.backend {
             let ns_api: Api<Namespace> = Api::all(client.clone());
             // best-effort: delete isolated Kubernetes namespace on environment teardown.
@@ -685,9 +722,27 @@ impl K8sEnvManager {
                 .delete(&removed.manifests.namespace, &DeleteParams::default())
                 .await;
         }
+        #[cfg(not(feature = "k8s"))]
+        drop(removed);
         let remaining = self.active_count();
         let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
         Ok((elapsed_ms, remaining))
+    }
+
+    /// Releases every active Kubernetes ephemeral namespace provisioned across all runs.
+    pub async fn release_all_async(&self) -> usize {
+        let stacks: Vec<String> = self
+            .active
+            .lock()
+            .map(|g| g.keys().cloned().collect())
+            .unwrap_or_default();
+        let mut released = 0usize;
+        for stack_id in stacks {
+            if self.release_async(&stack_id).await.is_ok() {
+                released = released.saturating_add(1);
+            }
+        }
+        released
     }
 
     /// Releases every active Kubernetes ephemeral namespace provisioned for `run_id`
@@ -721,6 +776,7 @@ impl K8sEnvManager {
     }
 }
 
+#[cfg(feature = "k8s")]
 async fn wait_for_k8s_pod_ready(
     pod_api: &Api<Pod>,
     pod_name: &str,
@@ -756,6 +812,7 @@ mod tests {
         EnvResetStrategy, EnvServiceResources, EnvServiceSpec, DEFAULT_ENV_MAX_TTL_SECS,
     };
 
+    #[cfg(feature = "k8s")]
     #[test]
     fn builds_typed_k8s_resources_with_restricted_pod_security_and_deny_all_egress() {
         let digest = "c".repeat(64);
@@ -803,5 +860,43 @@ mod tests {
         assert!(pod_spec.volumes.is_none());
         assert_eq!(typed.services.len(), 1);
         assert!(manifests.namespace.starts_with("yunta-env-"));
+    }
+
+    #[tokio::test]
+    async fn in_memory_k8s_manager_provisions_and_releases_all() {
+        let digest = "d".repeat(64);
+        let mut services = BTreeMap::new();
+        services.insert(
+            "postgres".to_string(),
+            EnvServiceSpec {
+                image: format!("ghcr.io/org/postgres@sha256:{digest}"),
+                port: 5432,
+                env: BTreeMap::new(),
+                readiness: None,
+                resources: EnvServiceResources::default(),
+            },
+        );
+        let spec = EnvironmentSpec {
+            name: "pg".to_string(),
+            max_total_ttl_secs: DEFAULT_ENV_MAX_TTL_SECS,
+            reset_strategy: EnvResetStrategy::Recreate,
+            seed_command: None,
+            services,
+        };
+        let mgr = K8sEnvManager::new(2);
+        assert!(!mgr.is_cluster_connected());
+        let prov = mgr
+            .provision_async("run_01", &spec, &["ghcr.io".to_string()])
+            .await
+            .unwrap();
+        assert!(prov.manifests.namespace.starts_with("yunta-env-"));
+        assert_eq!(mgr.active_count(), 1);
+        assert_eq!(mgr.release_all_async().await, 1);
+        assert_eq!(mgr.active_count(), 0);
+        #[cfg(not(feature = "k8s"))]
+        {
+            let err = K8sEnvManager::try_from_kube_config(1).await.unwrap_err();
+            assert!(err.contains("k8s"));
+        }
     }
 }

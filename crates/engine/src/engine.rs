@@ -1414,6 +1414,99 @@ impl Engine {
         let _ = self.store.checkpoint_wal();
     }
 
+    /// Builds host-filtered remote Git credentials from trusted Machine/Person config
+    /// (`forge.token`) or daemon `GITHUB_TOKEN`/`GH_TOKEN`, plus ambient
+    /// `SSH_AUTH_SOCK`/`GIT_SSH_COMMAND`.
+    ///
+    /// Never reads `forge.token` or trusted token hosts from untrusted Project
+    /// `.yunta/config.yaml` or `.git/config`.
+    pub fn remote_git_auth(&self) -> yunta_workspace::git::RemoteGitAuth {
+        let trusted_cfg = load_trusted_machine_person_config(
+            Path::new("/etc/yunta/config.yaml"),
+            &self.person_root,
+        );
+        let effective_cfg = self.load_config();
+
+        let token = trusted_cfg
+            .forge
+            .token
+            .as_ref()
+            .and_then(|src| yunta_sandbox::env::resolve_secret_source(src).ok())
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("GITHUB_TOKEN")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
+            .or_else(|| {
+                std::env::var("GH_TOKEN")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+
+        let mut hosts = Vec::new();
+        if effective_cfg.forge.kind.eq_ignore_ascii_case("github") {
+            hosts.push("github.com".to_string());
+            if let Ok(api_url) = std::env::var("YUNTA_GITHUB_API_URL") {
+                if let Ok(parsed) = url::Url::parse(api_url.trim()) {
+                    if let Some(host) = parsed.host_str() {
+                        hosts.push(host.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        if let Some(ref trusted_repo) = trusted_cfg.forge.repo {
+            if let Ok(parsed) = url::Url::parse(trusted_repo.trim()) {
+                if let Some(host) = parsed.host_str() {
+                    hosts.push(host.to_ascii_lowercase());
+                }
+            }
+        }
+        let (https_token, token_hosts) = match token {
+            Some(tok) if !hosts.is_empty() => (Some(tok), hosts),
+            _ => (None, Vec::new()),
+        };
+        yunta_workspace::git::RemoteGitAuth::from_ambient(https_token, token_hosts)
+    }
+
+    /// Gracefully interrupts and closes all live provider sessions, tears down active
+    /// Compose and Kubernetes environments, stops the background forge worker, and
+    /// checkpoints SQLite WAL storage.
+    pub async fn shutdown_async(&self) {
+        /// Per-session teardown timeout in seconds during graceful daemon shutdown.
+        const SESSION_SHUTDOWN_TIMEOUT_SECS: u64 = 5;
+
+        let handles: Vec<LiveSessionHandle> = {
+            if let Ok(mut map) = self.live_sessions.lock() {
+                let keys: Vec<SessionId> = map.keys().cloned().collect();
+                keys.into_iter()
+                    .filter_map(|sid| map.remove(&sid))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+        for handle in handles {
+            // best-effort: bound session teardown during daemon shutdown so a wedged CLI cannot hang exit.
+            let _ =
+                tokio::time::timeout(Duration::from_secs(SESSION_SHUTDOWN_TIMEOUT_SECS), async {
+                    // best-effort: interrupt any in-flight provider turn before closing the session.
+                    let _ = handle.control.interrupt().await;
+                    // best-effort: shut down the provider process and release its handle.
+                    let _ = handle.control.close().await;
+                })
+                .await;
+        }
+        // best-effort: tear down active Compose environments provisioned by this engine.
+        let _ = self.compose_envs.release_all_async().await;
+        // best-effort: tear down active Kubernetes environments provisioned by this engine.
+        let _ = self.k8s_envs.release_all_async().await;
+        let forge = Arc::clone(&self.forge);
+        // best-effort: join the background forge HTTP worker thread off the Tokio runtime.
+        let _ = tokio::task::spawn_blocking(move || forge.shutdown_blocking()).await;
+        self.flush_storage();
+    }
+
     /// Returns the project root path.
     pub fn project_root(&self) -> &Path {
         &self.project_root
@@ -2144,8 +2237,9 @@ impl Engine {
         &self,
         params: &KnowledgeSyncParams,
     ) -> Result<KnowledgeSyncResult, ProtocolError> {
+        let auth = self.remote_git_auth();
         self.knowledge
-            .sync(self.workspace.git(), params.source_id.as_deref())
+            .sync_with_auth(self.workspace.git(), params.source_id.as_deref(), &auth)
     }
 
     /// Resolves and compiles federated knowledge sources under RBAC and byte-budget rules.
@@ -2153,7 +2247,9 @@ impl Engine {
         &self,
         params: &KnowledgeResolveParams,
     ) -> Result<KnowledgeResolveResult, ProtocolError> {
-        self.knowledge.resolve(params, Some(self.workspace.git()))
+        let auth = self.remote_git_auth();
+        self.knowledge
+            .resolve_with_auth(params, Some(self.workspace.git()), &auth)
     }
 
     /// Searches mounted federated knowledge sources with RBAC enforcement.
@@ -2161,7 +2257,9 @@ impl Engine {
         &self,
         params: &KnowledgeSearchParams,
     ) -> Result<KnowledgeSearchResult, ProtocolError> {
-        self.knowledge.search(params, Some(self.workspace.git()))
+        let auth = self.remote_git_auth();
+        self.knowledge
+            .search_with_auth(params, Some(self.workspace.git()), &auth)
     }
 
     /// Reads an RBAC-authorized knowledge document slice with 1-based line ranges.
@@ -2169,7 +2267,9 @@ impl Engine {
         &self,
         params: &KnowledgeGetParams,
     ) -> Result<KnowledgeGetResult, ProtocolError> {
-        self.knowledge.get(params, Some(self.workspace.git()))
+        let auth = self.remote_git_auth();
+        self.knowledge
+            .get_with_auth(params, Some(self.workspace.git()), &auth)
     }
 
     /// Registers an immutable `(provider, external_account_id) -> oidc_subject` mapping.
@@ -3963,10 +4063,13 @@ impl Engine {
             ProtocolError::invalid("workflow_check", msg)
         })?;
 
-        let base_raw = self
-            .workspace
-            .resolve_base(req.base.as_deref())
-            .unwrap_or_else(|_| "0000000000000000000000000000000000000000".to_string());
+        let base_raw = match self.workspace.resolve_base(req.base.as_deref()) {
+            Ok(sha) => sha,
+            Err(err @ yunta_workspace::git::WorkspaceError::UnbornRepository(_)) => {
+                return Err(ws_err(err));
+            }
+            Err(_) => "0000000000000000000000000000000000000000".to_string(),
+        };
 
         let run_id = self.next_run_id();
         let effective_base = if req.with_changes && self.project_root.join(".git").exists() {
@@ -7290,8 +7393,14 @@ impl Engine {
                     .run(&self.project_root, &["remote", "get-url", remote])
                     .is_ok()
                 {
+                    let remote_auth = self.remote_git_auth();
                     // best-effort: fetch updated PR branch commit from remote before re-resolving SHA.
-                    let _ = git.run(&self.project_root, &["fetch", remote, &item.branch_name]);
+                    let _ = git.fetch_with_auth(
+                        &self.project_root,
+                        remote,
+                        &item.branch_name,
+                        &remote_auth,
+                    );
                     git.rev_parse(&self.project_root, synced_sha)
                         .map_err(|e| e.to_string())
                 } else {
@@ -10127,7 +10236,12 @@ fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
 }
 
 fn ws_err(err: yunta_workspace::git::WorkspaceError) -> ProtocolError {
-    ProtocolError::new(ErrorCode::Internal, Some("workspace"), err.to_string())
+    match err {
+        err @ yunta_workspace::git::WorkspaceError::UnbornRepository(_) => {
+            ProtocolError::invalid("unborn_repository", err.to_string())
+        }
+        other => ProtocolError::new(ErrorCode::Internal, Some("workspace"), other.to_string()),
+    }
 }
 
 /// Closed allowlist of execution-progress events a remote worker may append under its lease.

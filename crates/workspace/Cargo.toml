@@ -16,14 +16,12 @@ globset.workspace = true
 reflink-copy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 unidiff.workspace = true
 walkdir.workspace = true
 yunta-domain.workspace = true
 yunta-sandbox.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [lints]
 workspace = true

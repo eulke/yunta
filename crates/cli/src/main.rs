@@ -2617,15 +2617,22 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
                     Ok(_) => {
                         let policy_manager = match existing_kp {
                             Some(kp) => Arc::new(PolicyManager::from_keypair(kp)),
-                            None => match PolicyManager::load_or_create(&data_dir) {
-                                Ok(pm) => Arc::new(pm),
-                                Err(err) => {
-                                    eprintln!(
-                                        "yunta daemon start: failed to create signing key: {err}"
-                                    );
-                                    return ExitCode::from(1);
+                            None => {
+                                let pm_res = if remote_listen {
+                                    PolicyManager::load_or_create(&data_dir)
+                                } else {
+                                    PolicyManager::load_or_ephemeral(&data_dir)
+                                };
+                                match pm_res {
+                                    Ok(pm) => Arc::new(pm),
+                                    Err(err) => {
+                                        eprintln!(
+                                            "yunta daemon start: failed to create signing key: {err}"
+                                        );
+                                        return ExitCode::from(1);
+                                    }
                                 }
-                            },
+                            }
                         };
                         ready_store_and_policy = Some((store, policy_manager));
                     }
@@ -2869,6 +2876,22 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     if let Err(err) = configure_dispatcher(&engine, &dispatcher, &runtime_cfg) {
         eprintln!("yunta daemon start: failed to configure dispatcher: {err}");
         return ExitCode::from(1);
+    }
+
+    // Reap orphaned Compose stacks left behind by a prior crashed daemon for this data_dir
+    // without blocking daemon startup if no container runtime is running.
+    {
+        /// Maximum seconds allocated to the background startup Compose orphan reaper.
+        const STARTUP_COMPOSE_REAP_TIMEOUT_SECS: u64 = 5;
+        let compose = engine.compose_envs().clone();
+        tokio::spawn(async move {
+            // best-effort: clean up orphaned `com.yunta.stack` containers/networks from a prior crash.
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(STARTUP_COMPOSE_REAP_TIMEOUT_SECS),
+                compose.reap_orphaned_stacks_async(),
+            )
+            .await;
+        });
     }
 
     let service = DaemonService::ready(Arc::clone(&dispatcher));

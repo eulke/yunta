@@ -790,8 +790,13 @@ pub async fn execute_delivery_judge(
 
     let nonce = next_temp_nonce();
     // Prepare clean judgment tree at `commit` (linking warm caches ONLY from trusted base repo,
-    // never from an untrusted session worktree) when inside a git repo.
-    let (judge_tree_path, clone_ms, cleanup_tree) = if engine.project_root().join(".git").exists() {
+    // never from an untrusted session worktree) when inside a git repo. Keep `delivery_jt` alive
+    // until cleanup so its exclusive `TreeLease` protects the worktree from concurrent GC.
+    let (judge_tree_path, clone_ms, mut delivery_jt) = if engine
+        .project_root()
+        .join(".git")
+        .exists()
+    {
         let label = format!("{}-{delivery_point}-{nonce}", short_run_id(run_id));
         let jt = engine
             .workspace()
@@ -799,13 +804,11 @@ pub async fn execute_delivery_judge(
             .map_err(|e| {
                 ProtocolError::new(ErrorCode::Internal, Some("workspace"), e.to_string())
             })?;
-        (
-            jt.path,
-            u64::try_from(jt.clone_duration.as_millis()).unwrap_or(0),
-            true,
-        )
+        let path = jt.path.clone();
+        let ms = u64::try_from(jt.clone_duration.as_millis()).unwrap_or(0);
+        (path, ms, Some(jt))
     } else {
-        (engine.resolve_tree_for_run(run_id), 0, false)
+        (engine.resolve_tree_for_run(run_id), 0, None)
     };
 
     let mut results = Vec::new();
@@ -901,9 +904,10 @@ pub async fn execute_delivery_judge(
                 if let Some(ref lease) = virgin_lease {
                     crate::environments::release_virgin_envs(engine, &lease.stack_ids).await;
                 }
-                if cleanup_tree {
-                    // best-effort: clean up temporary judgment tree after error.
-                    let _ = engine.workspace().remove_tree(&judge_tree_path);
+                if let Some(jt) = delivery_jt.take() {
+                    // best-effort: clean up temporary judgment tree after error while still holding its lease.
+                    let _ = engine.workspace().remove_tree(&jt.path);
+                    drop(jt);
                 }
                 return Err(err);
             }
@@ -937,9 +941,10 @@ pub async fn execute_delivery_judge(
                 if let Some(ref lease) = virgin_lease {
                     crate::environments::release_virgin_envs(engine, &lease.stack_ids).await;
                 }
-                if cleanup_tree {
-                    // best-effort: clean up temporary judgment tree after error.
-                    let _ = engine.workspace().remove_tree(&judge_tree_path);
+                if let Some(jt) = delivery_jt.take() {
+                    // best-effort: clean up temporary judgment tree after error while still holding its lease.
+                    let _ = engine.workspace().remove_tree(&jt.path);
+                    drop(jt);
                 }
                 return Err(err);
             }
@@ -1219,10 +1224,11 @@ pub async fn execute_delivery_judge(
         });
     }
 
-    // Clean up temporary judgment tree.
-    if cleanup_tree {
+    // Clean up temporary judgment tree while still holding its lease, then drop the lease.
+    if let Some(jt) = delivery_jt.take() {
         // best-effort: remove temporary delivery judgment tree after verdicts are recorded.
-        let _ = engine.workspace().remove_tree(&judge_tree_path);
+        let _ = engine.workspace().remove_tree(&jt.path);
+        drop(jt);
     }
 
     // Record real verdicts in the append-only event log.
@@ -1328,6 +1334,8 @@ pub async fn execute_open_pull_request(
         .or_else(|| engine.run_branch_name(run_id))
         .unwrap_or_else(|| format!("yunta/{}", run_id.as_str()));
 
+    let existing_pr = engine.existing_pr_for_run(run_id);
+
     if let Some(tree) = engine.run_worktree_path(run_id) {
         if let Ok(Some(rebound)) = engine.workspace().detect_branch_rebind(&tree, &head_branch) {
             engine.append_next_event(
@@ -1340,7 +1348,8 @@ pub async fn execute_open_pull_request(
             )?;
             head_branch = rebound;
         }
-        // Push bound branch if the configured git remote exists in this repo.
+        // Push bound branch if the configured git remote exists in this repo, using
+        // `--force-with-lease` when updating an existing pull request branch.
         let remote = &state.config.forge.remote;
         if engine
             .workspace()
@@ -1348,11 +1357,15 @@ pub async fn execute_open_pull_request(
             .run(&tree, &["remote", "get-url", remote])
             .is_ok()
         {
-            if let Err(err) = engine
-                .workspace()
-                .git()
-                .push_branch(&tree, remote, &head_branch)
-            {
+            let force_with_lease = existing_pr.is_some();
+            let remote_auth = engine.remote_git_auth();
+            if let Err(err) = engine.workspace().git().push_branch_with_auth(
+                &tree,
+                remote,
+                &head_branch,
+                force_with_lease,
+                &remote_auth,
+            ) {
                 engine.append_next_event(
                     run_id,
                     Actor::engine(),
@@ -1407,7 +1420,6 @@ pub async fn execute_open_pull_request(
             render_receipt_markdown(&receipt_obj, &pr_receipt, &wf_name, &fresh_events)
         });
 
-    let existing_pr = engine.existing_pr_for_run(run_id);
     let forge = engine.forge_arc();
     let head_commit_for_pr = head_commit.clone();
     let title_for_pr = title.clone();

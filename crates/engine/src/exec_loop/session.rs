@@ -1202,7 +1202,8 @@ pub(crate) async fn run_confined_session(
         .as_ref()
         .map(ToString::to_string)
         .unwrap_or_else(|| "default".to_string());
-    let kb_res = engine.knowledge().materialize_for_run(
+    let kb_auth = engine.remote_git_auth();
+    let kb_res = engine.knowledge().materialize_for_run_with_auth(
         &knowledge_ro_dir,
         &KnowledgeResolveParams {
             project_id: Some(project_id.clone()),
@@ -1211,6 +1212,7 @@ pub(crate) async fn run_confined_session(
             budget_bytes: None,
         },
         Some(engine.workspace().git()),
+        &kb_auth,
     );
     let materialized_knowledge = kb_res.ok();
     let has_on_demand_knowledge = engine
